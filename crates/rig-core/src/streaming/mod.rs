@@ -234,46 +234,38 @@ impl<Op: Operation> Streamed<Op> {
     /// [`Self::poll_item`], or with `usage` the usage the provider reported
     /// since the last look, before the items.
     fn poll_taken(&mut self, cx: &mut Context<'_>, usage: bool) -> Poll<Option<Taken<Op::Event>>> {
-        loop {
-            if matches!(self.progress, Progress::Failed(_)) {
-                return Poll::Ready(None);
+        if matches!(self.progress, Progress::Failed(_)) {
+            return Poll::Ready(None);
+        }
+        let _entered = self.span.enter();
+        let error = loop {
+            match self.reading.take(usage) {
+                Some(Taken::Item(Err(error))) => break Some(error),
+                Some(taken) => return Poll::Ready(Some(taken)),
+                None => {}
             }
-            // The call's span covers the send, every step and what each logs.
-            let _entered = self.span.enter();
-            let (error, state) = match (self.reading.take(usage), &mut self.progress) {
-                (Some(Taken::Item(Err(error))), _) => (error, self.reading.state()),
-                (Some(taken), _) => return Poll::Ready(Some(taken)),
-                (None, Progress::Draining(tail)) => {
-                    let Some(error) = tail.take() else {
-                        // The last items left with the link and the decoder alive.
-                        self.reading.abort();
-                        return Poll::Ready(None);
-                    };
-                    let state = self.reading.state();
-                    (state.stamp(error), state)
-                }
-                (None, Progress::Failed(_)) => return Poll::Ready(None),
-                (None, Progress::AwaitingOrigin | Progress::Running) => {
-                    let clock = self.clock.get_or_insert_with(Instant::now);
-                    let turn = ready!(self.reading.poll_turn(cx, clock));
-                    if !self.opened
-                        && let Some(id) = &self.reading.state().request_id
-                    {
-                        self.opened = true;
-                        record_request_id(&self.span, Some(id));
-                    }
-                    self.progress = Progress::after_turn(turn);
-                    continue;
-                }
-            };
+            if let Progress::Draining(tail) = &mut self.progress {
+                break tail.take().map(|error| self.reading.state().stamp(error));
+            }
+            let clock = self.clock.get_or_insert_with(Instant::now);
+            self.progress = Progress::after_turn(ready!(self.reading.poll_turn(cx, clock)));
+            if !self.opened
+                && let Some(id) = &self.reading.state().request_id
+            {
+                self.opened = true;
+                record_request_id(&self.span, Some(id));
+            }
+        };
+        let last = error.map(|error| {
             let id = error.provider_request_id();
-            if !self.opened || id != state.request_id.as_deref() {
+            if !self.opened || id != self.reading.state().request_id.as_deref() {
                 record_request_id(&self.span, id);
             }
             self.progress = Progress::Failed(error.clone());
-            self.reading.abort();
-            return Poll::Ready(Some(Taken::Item(Err(error))));
-        }
+            Taken::Item(Err(error))
+        });
+        self.reading.abort();
+        Poll::Ready(last)
     }
 
     /// Read the rest of the reply, then fold it with the provider's end into
@@ -368,10 +360,43 @@ impl Streamed<Completion> {
     /// fresh relay waits for its first frame. Its label supplies the origin
     /// only when that frame does not supply one.
     pub fn into_relay(self) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
-        Box::pin(RelayStream {
-            send_origin: true,
-            stream: Some(self),
-        })
+        let mut source = Some(self);
+        let mut send_origin = true;
+        Box::pin(futures::stream::poll_fn(move |cx| {
+            let Some(stream) = source.as_mut() else {
+                return Poll::Ready(None);
+            };
+            if send_origin {
+                if matches!(stream.progress, Progress::AwaitingOrigin) {
+                    // A headerless first item stays queued for the next poll.
+                    let clock = stream.clock.get_or_insert_with(Instant::now);
+                    stream.progress =
+                        Progress::after_turn(ready!(stream.reading.poll_turn(cx, clock)));
+                }
+                send_origin = false;
+                let state = stream.reading.state();
+                let origin = state
+                    .response
+                    .as_ref()
+                    .map_or_else(|| state.fold.origin(), |reply| &reply.origin);
+                return Poll::Ready(Some(Ok(Relayed::Origin(origin.clone()))));
+            }
+            match ready!(stream.poll_taken(cx, true)) {
+                Some(Taken::Usage(usage)) => return Poll::Ready(Some(Ok(Relayed::Usage(usage)))),
+                Some(Taken::Item(Ok(item))) => return Poll::Ready(Some(Ok(Relayed::Item(item)))),
+                // A yielded error is already the stream's terminal result.
+                Some(Taken::Item(Err(_))) | None => {}
+            }
+            let Some(done) = source.take() else {
+                return Poll::Ready(None);
+            };
+            let result = done.finish_drained_routed();
+            Poll::Ready(match result {
+                Ok(response) => Some(Ok(Relayed::Done(Arc::new(response)))),
+                Err((ProviderError::Truncated, _)) => None,
+                Err((error, _)) => Some(Err(ErrorReport::from(&error))),
+            })
+        }))
     }
 
     /// What arrived so far: every part that ended, and the provider's end
@@ -417,18 +442,18 @@ impl Reading<Completion> for RelayedReading {
         let Some(events) = self.events.as_mut() else {
             return Poll::Ready(Ok(ControlFlow::Break(())));
         };
-        let turn = match ready!(events.as_mut().poll_next(cx)) {
+        let ended = match ready!(events.as_mut().poll_next(cx)) {
             Some(Ok(Relayed::Origin(origin))) => {
                 self.state.fold.set_origin(origin);
-                Ok(ControlFlow::Continue(()))
+                return Poll::Ready(Ok(ControlFlow::Continue(())));
             }
             Some(Ok(Relayed::Usage(usage))) => {
                 self.state.usage = Some(usage);
-                Ok(ControlFlow::Continue(()))
+                return Poll::Ready(Ok(ControlFlow::Continue(())));
             }
             Some(Ok(Relayed::Item(item))) => {
                 self.item = Some(item);
-                Ok(ControlFlow::Continue(()))
+                return Poll::Ready(Ok(ControlFlow::Continue(())));
             }
             Some(Ok(Relayed::Done(response))) => {
                 self.state.response = Some(Arc::unwrap_or_clone(response));
@@ -437,10 +462,8 @@ impl Reading<Completion> for RelayedReading {
             Some(Err(why)) => Err(ProviderError::Relayed(Box::new(why))),
             None => Ok(ControlFlow::Break(())),
         };
-        if !matches!(turn, Ok(ControlFlow::Continue(()))) {
-            self.events = None;
-        }
-        Poll::Ready(turn)
+        self.events = None;
+        Poll::Ready(ended)
     }
 
     fn take(&mut self, usage: bool) -> Option<Taken<StreamEvent>> {
@@ -458,60 +481,6 @@ impl Reading<Completion> for RelayedReading {
 
     fn into_state(self: Box<Self>) -> State<Completion> {
         self.state
-    }
-}
-
-/// Concrete stream powering [`Streamed::into_relay`] without `async_stream`
-/// yield-slot overhead on every delta.
-struct RelayStream {
-    send_origin: bool,
-    stream: Option<Streamed<Completion>>,
-}
-
-impl Stream for RelayStream {
-    type Item = Result<Relayed, ErrorReport>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        let Some(stream) = this.stream.as_mut() else {
-            return Poll::Ready(None);
-        };
-        if this.send_origin {
-            if matches!(stream.progress, Progress::AwaitingOrigin) {
-                // Take only the header. A headerless first item stays in the reading.
-                let clock = stream.clock.get_or_insert_with(Instant::now);
-                stream.progress = Progress::after_turn(ready!(stream.reading.poll_turn(cx, clock)));
-            }
-            this.send_origin = false;
-            let state = stream.reading.state();
-            let origin = state
-                .response
-                .as_ref()
-                .map_or_else(|| state.fold.origin(), |reply| &reply.origin);
-            return Poll::Ready(Some(Ok(Relayed::Origin(origin.clone()))));
-        }
-        match ready!(stream.poll_taken(cx, true)) {
-            Some(Taken::Usage(usage)) => Poll::Ready(Some(Ok(Relayed::Usage(usage)))),
-            Some(Taken::Item(Ok(item))) => Poll::Ready(Some(Ok(Relayed::Item(item)))),
-            Some(Taken::Item(Err(ProviderError::Truncated))) => {
-                this.stream = None;
-                Poll::Ready(None)
-            }
-            Some(Taken::Item(Err(error))) => {
-                this.stream = None;
-                Poll::Ready(Some(Err(ErrorReport::from(&error))))
-            }
-            None => {
-                let Some(stream) = this.stream.take() else {
-                    return Poll::Ready(None);
-                };
-                match stream.finish_drained_routed().map_err(|(error, _)| error) {
-                    Ok(response) => Poll::Ready(Some(Ok(Relayed::Done(Arc::new(response))))),
-                    Err(ProviderError::Truncated) => Poll::Ready(None),
-                    Err(error) => Poll::Ready(Some(Err(ErrorReport::from(&error)))),
-                }
-            }
-        }
     }
 }
 

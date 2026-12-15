@@ -25,11 +25,11 @@ pub enum TranscriptFilter {
 
 /// Output of filtering one transcript fragment.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct FilteredFragment {
+pub(crate) struct FilteredFragment<'a> {
     /// Filtered fragment text (empty when the fragment held only sound tags).
     pub(crate) text: String,
     /// Inner text of each removed sound tag (for optional observer reporting).
-    pub(crate) removed_sounds: Vec<String>,
+    pub(crate) removed_sounds: Vec<&'a str>,
     /// Count of complete `[...]` bracket spans left untouched (e.g. digits or
     /// over `max_len`).
     pub(crate) other_tags: usize,
@@ -41,7 +41,7 @@ pub(crate) struct FilteredFragment {
 /// Apply `filter` to a single transcript `fragment` without buffering across
 /// fragments.
 #[must_use]
-pub(crate) fn filter_fragment(filter: TranscriptFilter, fragment: &str) -> FilteredFragment {
+pub(crate) fn filter_fragment(filter: TranscriptFilter, fragment: &str) -> FilteredFragment<'_> {
     let TranscriptFilter::SoundTags { max_len, .. } = filter else {
         return FilteredFragment {
             text: fragment.to_owned(),
@@ -54,65 +54,21 @@ pub(crate) fn filter_fragment(filter: TranscriptFilter, fragment: &str) -> Filte
     let mut out = String::with_capacity(fragment.len());
     let mut removed_sounds = Vec::new();
     let mut other_tags = 0_usize;
-    let mut cursor = 0_usize;
-    // Tracks whether a consecutive run of removed sound tags immediately
-    // precedes `cursor`, so `Thr[gasp][cough]oat` becomes `Thr oat` and
-    // `I said [gasp][cough] yes` collapses double spaces cleanly.
-    let mut after_removed_tag = false;
-
-    while let Some(tail) = fragment.get(cursor..) {
-        let Some(rel_delim) = tail.find(['[', ']']) else {
-            push_segment(&mut out, tail, &mut after_removed_tag);
-            break;
-        };
-        let pos = cursor.saturating_add(rel_delim);
-        if let Some(before) = fragment.get(cursor..pos)
-            && !before.is_empty()
-        {
-            push_segment(&mut out, before, &mut after_removed_tag);
-        }
-        let delim = tail.as_bytes().get(rel_delim).copied();
-        if delim != Some(b'[') {
-            // Stray `]` with no matching `[`: emit verbatim.
-            push_segment(&mut out, "]", &mut after_removed_tag);
-            cursor = pos.saturating_add(1);
-            continue;
-        }
-        let after_open = pos.saturating_add(1);
-        let Some(rest) = fragment.get(after_open..) else {
-            push_segment(&mut out, "[", &mut after_removed_tag);
-            break;
-        };
-        let Some(rel_next) = rest.find(['[', ']']) else {
-            // Unclosed `[` (possibly split across fragments): pass through verbatim.
-            if let Some(unclosed) = fragment.get(pos..) {
-                push_segment(&mut out, unclosed, &mut after_removed_tag);
+    // Each opening bracket supersedes the last unclosed one. A stray
+    // closing bracket belongs to the text, not to the next tag.
+    let mut parts = fragment.split('[');
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        if let Some((inner, tail)) = part.split_once(']') {
+            if is_sound_tag(inner, max_len) {
+                removed_sounds.push(inner.trim());
+                push_after_tag(&mut out, tail);
+                continue;
             }
-            break;
-        };
-        let next_pos = after_open.saturating_add(rel_next);
-        if rest.as_bytes().get(rel_next).copied() == Some(b'[') {
-            // Nested `[` before `]`: emit `[...` up to the inner `[` in O(1)
-            // per character without re-scanning past `]`.
-            if let Some(chunk) = fragment.get(pos..next_pos) {
-                push_segment(&mut out, chunk, &mut after_removed_tag);
-            }
-            cursor = next_pos;
-            continue;
-        }
-        let inner = fragment.get(after_open..next_pos).unwrap_or("");
-        let after_close = next_pos.saturating_add(1);
-        if is_sound_tag(inner, max_len) {
-            removed_sounds.push(inner.trim().to_owned());
-            after_removed_tag = true;
-            cursor = after_close;
-        } else {
             other_tags = other_tags.saturating_add(1);
-            if let Some(raw_tag) = fragment.get(pos..after_close) {
-                push_segment(&mut out, raw_tag, &mut after_removed_tag);
-            }
-            cursor = after_close;
         }
+        out.push('[');
+        out.push_str(part);
     }
 
     // If sound tags were removed and only whitespace remains, treat as empty.
@@ -129,25 +85,19 @@ pub(crate) fn filter_fragment(filter: TranscriptFilter, fragment: &str) -> Filte
     }
 }
 
-fn push_segment(out: &mut String, segment: &str, after_removed_tag: &mut bool) {
-    if segment.is_empty() {
-        return;
-    }
-    if *after_removed_tag {
-        let prev = out.chars().next_back();
-        let next = segment.chars().next();
-        match (prev, next) {
-            // Never merge adjacent words across one or more removed tags (`Thr[gasp][cough]oat` -> `Thr oat`).
-            (Some(p), Some(n)) if p.is_alphabetic() && n.is_alphabetic() => {
-                out.push(' ');
-            }
-            // Collapse whitespace left around removed tags (`I said [gasp] yes` -> `I said yes`).
-            (Some(p), Some(n)) if p.is_whitespace() && n.is_whitespace() => {
-                out.pop();
-            }
-            _ => {}
+fn push_after_tag(out: &mut String, segment: &str) {
+    let prev = out.chars().next_back();
+    let next = segment.chars().next();
+    match (prev, next) {
+        // Never merge adjacent words across one or more removed tags (`Thr[gasp][cough]oat` -> `Thr oat`).
+        (Some(p), Some(n)) if p.is_alphabetic() && n.is_alphabetic() => {
+            out.push(' ');
         }
-        *after_removed_tag = false;
+        // Collapse whitespace left around removed tags (`I said [gasp] yes` -> `I said yes`).
+        (Some(p), Some(n)) if p.is_whitespace() && n.is_whitespace() => {
+            out.pop();
+        }
+        _ => {}
     }
     out.push_str(segment);
 }

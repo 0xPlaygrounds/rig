@@ -548,16 +548,16 @@ fn ended(
         request_body: super::RequestBody::Bytes(Bytes::new()),
         status: status.and_then(|status| StatusCode::from_u16(status).ok()),
         response_headers: Some(headers),
-        response_body: body.map(|body| Bytes::from(body.to_owned())),
-        chunks: chunks.map(|chunks| {
-            chunks
-                .iter()
-                .map(|chunk| (std::time::Duration::ZERO, Bytes::from((*chunk).to_owned())))
-                .collect()
-        }),
+        reply: match chunks {
+            Some(chunks) => super::Reply::Stream(
+                chunks
+                    .iter()
+                    .map(|chunk| (std::time::Duration::ZERO, Bytes::from((*chunk).to_owned())))
+                    .collect(),
+            ),
+            None => super::Reply::Unary(body.unwrap_or_default().as_bytes().to_vec()),
+        },
         headers_at: None,
-        first_byte_at: None,
-        last_byte_at: None,
         ended_at: None,
         error: None,
         end,
@@ -627,8 +627,9 @@ fn whether_a_reply_ended_whole_is_one_rule() {
             Some("stopped before it was complete"),
         ),
     ] {
+        let body = exchange.response_bytes().unwrap_or_default();
         assert_eq!(
-            exchange.incomplete(),
+            exchange.incomplete(|| body.as_ref()),
             expected,
             "{:?} {:?}",
             exchange.status,

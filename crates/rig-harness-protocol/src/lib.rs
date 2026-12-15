@@ -613,14 +613,15 @@ impl Home {
     /// order, with its directory: what every listing and [`Self::find`]
     /// read.
     pub fn saved_sessions(&self) -> Vec<(SessionId, SessionDir)> {
-        let entries = fs::read_dir(self.sessions()).into_iter().flatten();
-        let ids = entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
-        ids.map(|id| {
-            let dir = self.session(&id);
-            (id, dir)
-        })
-        .filter(|(_, dir)| dir.is_saved())
-        .collect()
+        fs::read_dir(self.sessions())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let dir = SessionDir::at(entry.ok()?.path());
+                let id = dir.id()?;
+                dir.is_saved().then_some((id, dir))
+            })
+            .collect()
     }
 
     /// The saved session `name_or_id` names: the one with that id when it
@@ -1527,7 +1528,7 @@ impl Invocation {
     /// `--print`, the first other word is a command, and every word after
     /// it is the command's.
     pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Self, String> {
-        match read_args(args, |flag, _| plugin_flag(flag))? {
+        match read_args(args, Options::Canonical)? {
             (invocation, None) => Ok(invocation),
             (_, Some(_)) => Err("`--resume` is the launcher's".to_owned()),
         }
@@ -1571,81 +1572,104 @@ impl Invocation {
     }
 }
 
-/// Reads a command line left to right, as [`Invocation::parse`] and
-/// [`AgentDescription`] do, into the invocation and the session `-r` names; they
-/// differ in how a plugin option is read: `option` reads one, `--…`,
-/// given the words after it, from which it may take its value.
-fn read_args<'a, S: AsRef<str>>(
-    args: &'a [S],
-    mut option: impl FnMut(
-        &'a str,
-        &mut dyn Iterator<Item = &'a str>,
-    ) -> Result<(String, Option<String>), String>,
+/// The agent gets canonical options. The launcher validates against the
+/// selected build, but scans for a resume even with an incomplete report.
+#[derive(Clone, Copy)]
+enum Options<'a> {
+    Canonical,
+    Validate(&'a AgentDescription),
+    Resume(&'a AgentDescription),
+}
+
+fn read_args<S: AsRef<str>>(
+    args: &[S],
+    options: Options<'_>,
 ) -> Result<(Invocation, Option<String>), String> {
-    let mut print = false;
-    let mut model = None;
+    let mut invocation = Invocation::default();
     let mut resume = None;
-    let mut flags = Vec::new();
-    let mut words: Vec<&str> = Vec::new();
+    let mut prompt = Vec::new();
     let mut args = args.iter().map(AsRef::as_ref);
     while let Some(arg) = args.next() {
         match arg {
-            "-p" | "--print" => print = true,
+            "-p" | "--print" => invocation.print = Some(String::new()),
             "-m" | "--model" => {
-                let name = args.next().ok_or("--model needs a vendor/model")?;
-                model = Some(name.to_owned());
-            }
-            "--" => words.extend(args.by_ref()),
-            flag if flag.starts_with("--model=") => {
-                model = flag.strip_prefix("--model=").map(str::to_owned);
+                let model = args.next().ok_or("--model needs a vendor/model")?;
+                invocation.model = Some(model.to_owned());
             }
             "-r" | "--resume" => {
                 let session = args.next().ok_or("--resume needs a session id or name")?;
                 resume = Some(session.to_owned());
             }
+            "--" => break,
+            flag if flag.starts_with("--model=") => {
+                invocation.model = flag.strip_prefix("--model=").map(str::to_owned);
+            }
             flag if flag.starts_with("--resume=") => {
                 resume = flag.strip_prefix("--resume=").map(str::to_owned);
             }
-            flag if flag.starts_with("--") => flags.push(option(flag, &mut args)?),
+            flag if flag.starts_with("--") => {
+                let option = flag.strip_prefix("--").unwrap_or(flag);
+                let (name, mut value) = match option.split_once('=') {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (option, None),
+                };
+                if !is_name(name) {
+                    return Err(match options {
+                        Options::Validate(report) => report.unknown_option(flag),
+                        _ => format!("unknown option `{flag}`"),
+                    });
+                }
+                if let Options::Validate(report) | Options::Resume(report) = options {
+                    // A partial report may list a flag twice. Scan past a value
+                    // if either declaration takes one, but validate against the first.
+                    let scan = matches!(options, Options::Resume(_));
+                    let known = report
+                        .flags
+                        .iter()
+                        .find(|f| f.name == name && (!scan || f.value.is_some()));
+                    let takes = known.and_then(|f| f.value.as_deref());
+                    if takes.is_some() && value.is_none() {
+                        value = args.next();
+                    }
+                    if scan {
+                        continue;
+                    }
+                    match (known, takes, value) {
+                        (None, _, _) => return Err(report.unknown_option(flag)),
+                        (_, Some(what), None) => {
+                            return Err(format!("--{name} needs a value: --{name} {what}"));
+                        }
+                        (_, None, Some(_)) => return Err(format!("--{name} takes no value")),
+                        _ => {}
+                    }
+                }
+                invocation
+                    .flags
+                    .push((name.to_owned(), value.map(str::to_owned)));
+            }
             flag if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(format!("unknown option `{flag}`"));
             }
-            // A command takes every word after it as it is.
-            word if !print => {
-                words.push(word);
-                words.extend(args.by_ref());
+            word if invocation.print.is_some() => prompt.push(word),
+            word => {
+                invocation.command = Some(word.to_owned());
+                break;
             }
-            word => words.push(word),
         }
     }
-    let mut words = words.into_iter().map(str::to_owned);
-    let (print, command) = if print {
-        (Some(words.by_ref().collect::<Vec<_>>().join(" ")), None)
-    } else {
-        (None, words.next())
-    };
-    let invocation = Invocation {
-        print,
-        model,
-        flags,
-        command,
-        arguments: words.collect(),
-    };
-    Ok((invocation, resume))
-}
-
-/// A plugin's option, `--name` or `--name=value`: the name is lowercase
-/// ASCII letters, digits and dashes, starting with a letter.
-fn plugin_flag(flag: &str) -> Result<(String, Option<String>), String> {
-    let option = flag.strip_prefix("--").unwrap_or(flag);
-    let (name, value) = match option.split_once('=') {
-        Some((name, value)) => (name, Some(value.to_owned())),
-        None => (option, None),
-    };
-    if !is_name(name) {
-        return Err(format!("unknown option `{flag}`"));
+    if matches!(options, Options::Resume(_)) {
+        return Ok((invocation, resume));
     }
-    Ok((name.to_owned(), value))
+    if let Some(text) = &mut invocation.print {
+        prompt.extend(args);
+        *text = prompt.join(" ");
+    } else {
+        if invocation.command.is_none() {
+            invocation.command = args.next().map(str::to_owned);
+        }
+        invocation.arguments = args.map(str::to_owned).collect();
+    }
+    Ok((invocation, resume))
 }
 
 /// Opens the lock file at `path` for writing, creating it when `create`.
@@ -1779,6 +1803,15 @@ pub struct DescribedFlag {
     pub help: String,
 }
 
+impl DescribedFlag {
+    fn option(&self) -> String {
+        match &self.value {
+            Some(value) => format!("--{} {value}", self.name),
+            None => format!("--{}", self.name),
+        }
+    }
+}
+
 /// A secret a plugin asks for, which reaches the agent as
 /// [`secret_variable`] of its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1842,51 +1875,51 @@ impl AgentDescription {
     /// breaks in a field become spaces. An empty usage or value name is
     /// written `-`, so a `-` of its own gets a `\` before it.
     pub fn write(&self) -> String {
-        let clean = |field: &str| field.replace(['\t', '\n', '\r'], " ");
+        let mut report = format!("{DESCRIBED_HEADER}\n");
+        let mut record = |kind: &str, fields: &[&str]| {
+            report.push_str(kind);
+            for &field in fields {
+                report.push('\t');
+                report.extend(field.chars().map(|ch| match ch {
+                    '\t' | '\n' | '\r' => ' ',
+                    _ => ch,
+                }));
+            }
+            report.push('\n');
+        };
         let or_dash = |field: &str| match field {
             "" => "-".to_owned(),
             field if is_dash(field) => format!("\\{field}"),
-            field => clean(field),
+            field => field.to_owned(),
         };
-        let mut lines = vec![DESCRIBED_HEADER.to_owned()];
         for command in &self.commands {
-            lines.push(format!(
-                "command\t{}\t{}\t{}\t{}\t{}",
-                clean(&command.name),
-                or_dash(&command.usage),
-                if command.terminal {
-                    "terminal"
-                } else {
-                    "headless"
-                },
-                if command.sessionless {
-                    "sessionless"
-                } else {
-                    "session"
-                },
-                clean(&command.help),
-            ));
+            let run = if command.terminal {
+                "terminal"
+            } else {
+                "headless"
+            };
+            let session = if command.sessionless {
+                "sessionless"
+            } else {
+                "session"
+            };
+            let usage = or_dash(&command.usage);
+            record(
+                "command",
+                &[&command.name, &usage, run, session, &command.help],
+            );
         }
         for flag in &self.flags {
-            lines.push(format!(
-                "flag\t{}\t{}\t{}",
-                clean(&flag.name),
-                or_dash(flag.value.as_deref().unwrap_or_default()),
-                clean(&flag.help),
-            ));
+            let value = or_dash(flag.value.as_deref().unwrap_or_default());
+            record("flag", &[&flag.name, &value, &flag.help]);
         }
         for secret in &self.secrets {
-            lines.push(format!(
-                "secret\t{}\t{}",
-                clean(&secret.name),
-                clean(&secret.help)
-            ));
+            record("secret", &[&secret.name, &secret.help]);
         }
         for conflict in &self.conflicts {
-            lines.push(format!("conflict\t{}", clean(conflict)));
+            record("conflict", &[conflict]);
         }
-        lines.push(String::new());
-        lines.join("\n")
+        report
     }
 
     /// The command `name`, if a plugin adds it.
@@ -1902,22 +1935,7 @@ impl AgentDescription {
     /// command, and every later word is its argument. An option or command
     /// no plugin adds, and a launcher's word as a command, are refused.
     pub fn invocation<S: AsRef<str>>(&self, args: &[S]) -> Result<Invocation, String> {
-        let invocation = read_args(args, |flag, rest| {
-            let (name, value) = plugin_flag(flag).map_err(|_| self.unknown_option(flag))?;
-            let Some(known) = self.flags.iter().find(|known| known.name == name) else {
-                return Err(self.unknown_option(flag));
-            };
-            match (&known.value, value) {
-                (Some(_), Some(value)) => Ok((name, Some(value))),
-                (Some(what), None) => match rest.next() {
-                    Some(value) => Ok((name, Some(value.to_owned()))),
-                    None => Err(format!("--{name} needs a value: --{name} {what}")),
-                },
-                (None, Some(_)) => Err(format!("--{name} takes no value")),
-                (None, None) => Ok((name, None)),
-            }
-        })?
-        .0;
+        let (invocation, _) = read_args(args, Options::Validate(self))?;
         if let Some(command) = &invocation.command {
             if RESERVED_COMMANDS.contains(&command.as_str()) {
                 let line = launcher_command_line(command, &invocation.arguments);
@@ -1942,23 +1960,7 @@ impl AgentDescription {
     /// option it does not know takes none. `None` without `-r`, or when
     /// the command line cannot be read.
     pub fn resume<S: AsRef<str>>(&self, args: &[S]) -> Option<String> {
-        let read = read_args(args, |flag, rest| {
-            let (name, value) = plugin_flag(flag)?;
-            let spaced = value.is_none()
-                && self
-                    .flags
-                    .iter()
-                    .any(|known| known.name == name && known.value.is_some());
-            Ok((
-                name,
-                if spaced {
-                    rest.next().map(str::to_owned)
-                } else {
-                    value
-                },
-            ))
-        });
-        read.ok().and_then(|(_, resume)| resume)
+        read_args(args, Options::Resume(self)).ok()?.1
     }
 
     /// What `rig help` lists of the build: the plugins' commands, their
@@ -1978,11 +1980,7 @@ impl AgentDescription {
             text.push_str("  (none)\n");
         }
         for flag in &self.flags {
-            let option = match &flag.value {
-                Some(value) => format!("--{} {value}", flag.name),
-                None => format!("--{}", flag.name),
-            };
-            text.push_str(&help_entry(&option, &flag.help));
+            text.push_str(&help_entry(&flag.option(), &flag.help));
         }
         if !self.secrets.is_empty() {
             text.push_str("\nPlugin secrets (of the last build), asked for when not set:\n");
@@ -2008,10 +2006,7 @@ impl AgentDescription {
         let options: Vec<String> = ["-p", "-m"]
             .into_iter()
             .map(str::to_owned)
-            .chain(self.flags.iter().map(|flag| match &flag.value {
-                Some(value) => format!("--{} {value}", flag.name),
-                None => format!("--{}", flag.name),
-            }))
+            .chain(self.flags.iter().map(DescribedFlag::option))
             .collect();
         format!("unknown option {flag}; options: {}", options.join(", "))
     }

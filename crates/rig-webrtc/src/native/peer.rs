@@ -87,13 +87,8 @@ impl Wake for Fan {
 
     /// The wakers are taken out under the lock and woken after it.
     fn wake_by_ref(self: &Arc<Self>) {
-        let (inline, overflow) = {
-            let mut slots = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            (
-                std::mem::take(&mut slots.inline),
-                std::mem::take(&mut slots.overflow),
-            )
-        };
+        let FanSlots { inline, overflow } =
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()));
         inline
             .into_iter()
             .flatten()
@@ -179,7 +174,6 @@ impl Peer {
                 let at = deadline.saturating_duration_since(self.base);
                 self.timer = Some((deadline, self.time.wait(at)));
             }
-            let mut cx = Context::from_waker(&self.fan_waker);
             let fired = self
                 .timer
                 .as_mut()
@@ -218,7 +212,7 @@ impl Peer {
     /// acknowledgement in the same datagram as the end is not seen: still owed.
     pub(crate) fn delivered(&mut self) -> Result<bool, Error> {
         let state = &self.stack.state;
-        match state.ended || state.shut {
+        match state.channel_closed() {
             true if state.owed && !self.closing => Err(Error::Closed),
             true => Ok(true),
             false => Ok(self.unacknowledged(0)?.is_none_or(|held| held == 0)),
@@ -310,7 +304,7 @@ impl Shared {
         answer
     }
 
-    /// Run `ask` on a peer that has not failed, outside a poll. One that
+    /// Run `ask` on a peer that has not failed. One that
     /// failed, before the asking or in it, answers with its failure.
     pub(crate) fn ask<T>(
         &self,
@@ -338,13 +332,11 @@ impl Shared {
         cx: &mut Context<'_>,
         ask: impl FnOnce(&mut Peer) -> Poll<Result<T, Error>>,
     ) -> Poll<Result<T, ProviderError>> {
-        let polled = self.with(|peer| {
-            peer.stack.state.unless_failed(Ok(()))?;
+        self.ask(|peer| {
             peer.fan.add(cx.waker());
-            let more = peer.drive().or_else(|error| {
-                peer.stack.state.fail(error);
-                peer.stack.state.unless_failed(Ok(false))
-            })?;
+            let more = peer
+                .drive()
+                .inspect_err(|error| peer.stack.state.fail(error.clone()))?;
             peer.stack.state.unless_failed(Ok(()))?;
             // What `ask` does to the stack can move its deadline, and the
             // timer is armed for the one before.
@@ -355,11 +347,8 @@ impl Shared {
             if more || peer.stack.deadline() != armed {
                 peer.stack.state.note();
             }
-            peer.stack.state.unless_failed(Ok(asked))
-        });
-        match polled {
-            Ok(asked) => asked.map_err(ProviderError::from),
-            Err(failed) => Poll::Ready(Err(failed.into())),
-        }
+            Ok(asked)
+        })?
+        .map_err(ProviderError::from)
     }
 }

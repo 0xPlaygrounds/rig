@@ -38,7 +38,7 @@ use crate::generation::{
 };
 #[cfg(test)]
 use crate::loader::*;
-use crate::loader::{LoadedModel, load_gguf_model, load_model_with_family};
+use crate::loader::{LoadedModel, ModelSource, load_model_with_family};
 #[cfg(test)]
 use crate::profile::{ArtifactFormat, definition_for};
 #[cfg(test)]
@@ -68,11 +68,6 @@ pub struct CandleModelBuilder<'a> {
     family: Option<ConversationProtocol>,
     generation: GenerationConfig,
     max_concurrent_requests: usize,
-}
-
-enum ModelSource<'a> {
-    Owned(ModelArtifacts),
-    BorrowedGguf(GgufModelData<'a>),
 }
 
 impl CandleModel {
@@ -228,14 +223,8 @@ impl<'a> CandleModelBuilder<'a> {
     pub fn build(self) -> Result<CandleModel, CandleError> {
         validate_generation(&self.generation, None)?;
         let concurrency = ConcurrencyGate::new(self.max_concurrent_requests)?;
-        let loaded = match self.source {
-            ModelSource::Owned(artifacts) => {
-                load_model_with_family(artifacts, self.family, self.generation, concurrency)?
-            }
-            ModelSource::BorrowedGguf(data) => {
-                load_gguf_model(data, self.family, self.generation, concurrency)?
-            }
-        };
+        let loaded =
+            load_model_with_family(self.source, self.family, self.generation, concurrency)?;
         Ok(CandleModel {
             state: Arc::new(loaded),
         })
@@ -437,7 +426,7 @@ impl rig_core::completion::ReplayTarget for Generation {
             verbosity: Mapping::of(verbosity, |_| Mapping::unsupported(LOCAL)),
             parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| Mapping::unsupported(LOCAL)),
             top_p: Mapping::of(top_p, |top_p| {
-                if top_p.is_finite() && 0.0 < top_p && top_p <= 1.0 {
+                if crate::generation::valid_top_p(top_p) {
                     Mapping::Send(serde_json::json!({ "top_p": top_p }))
                 } else {
                     Mapping::unsupported("`top_p` must be in (0, 1]")
@@ -479,7 +468,7 @@ impl rig_core::completion::ReplayTarget for Generation {
     /// another model's tool exchange reaches Llama 3 and SmolLM2 as text.
     fn accepts(&self, _model: &str) -> rig_core::completion::Accepts {
         rig_core::completion::Accepts {
-            tools: self.protocol == ConversationProtocol::Qwen3,
+            tools: self.protocol.accepts_tools(),
             ..rig_core::completion::Accepts::TEXT
         }
     }

@@ -300,17 +300,18 @@ pub fn run(
 /// several sessions have, or one that cannot be read, is refused as
 /// `found` says.
 fn locate(home: &Home, wanted: &str, found: String) -> Result<SessionId, String> {
-    let named = (home.saved_sessions().into_iter()).any(|(_, dir)| {
-        dir.name()
+    let mut started = Vec::new();
+    for (id, dir) in home.saved_sessions() {
+        if dir
+            .name()
             .map_or(true, |name| name.as_deref() == Some(wanted))
-    });
-    if named {
-        return Err(found);
+        {
+            return Err(found);
+        }
+        if id.as_str().starts_with(wanted) {
+            started.push(id);
+        }
     }
-    let mut started: Vec<SessionId> = (home.saved_sessions().into_iter())
-        .map(|(id, _)| id)
-        .filter(|id| id.as_str().starts_with(wanted))
-        .collect();
     started.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     match started.as_slice() {
         [id] => Ok(id.clone()),

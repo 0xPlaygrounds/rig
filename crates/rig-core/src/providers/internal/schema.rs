@@ -30,7 +30,7 @@ pub(crate) fn sanitize_schema(schema: &mut serde_json::Value, options: SanitizeO
             return;
         }
 
-        let is_object_schema = obj.get("type") == Some(&Value::String("object".to_string()))
+        let is_object_schema = obj.get("type").and_then(Value::as_str) == Some("object")
             || obj.contains_key("properties");
 
         if options.inject_empty_properties && is_object_schema && !obj.contains_key("properties") {
@@ -46,36 +46,28 @@ pub(crate) fn sanitize_schema(schema: &mut serde_json::Value, options: SanitizeO
             obj.insert("required".to_string(), Value::Array(prop_keys));
         }
 
-        if options.strip_numeric_constraints {
-            let is_numeric_schema = obj.get("type") == Some(&Value::String("integer".to_string()))
-                || obj.get("type") == Some(&Value::String("number".to_string()));
+        if options.strip_numeric_constraints
+            && matches!(
+                obj.get("type").and_then(Value::as_str),
+                Some("integer" | "number")
+            )
+        {
+            for key in [
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "multipleOf",
+            ] {
+                crate::json_utils::remove_preserving_order(obj, key);
+            }
+        }
 
-            if is_numeric_schema {
-                for key in [
-                    "minimum",
-                    "maximum",
-                    "exclusiveMinimum",
-                    "exclusiveMaximum",
-                    "multipleOf",
-                ] {
-                    crate::json_utils::remove_preserving_order(obj, key);
+        for key in ["$defs", "properties"] {
+            if let Some(Value::Object(children)) = obj.get_mut(key) {
+                for child in children.values_mut() {
+                    sanitize_schema(child, options);
                 }
-            }
-        }
-
-        if let Some(defs) = obj.get_mut("$defs")
-            && let Value::Object(defs_obj) = defs
-        {
-            for (_, def_schema) in defs_obj.iter_mut() {
-                sanitize_schema(def_schema, options);
-            }
-        }
-
-        if let Some(properties) = obj.get_mut("properties")
-            && let Value::Object(props) = properties
-        {
-            for (_, prop_value) in props.iter_mut() {
-                sanitize_schema(prop_value, options);
             }
         }
 
@@ -99,9 +91,7 @@ pub(crate) fn sanitize_schema(schema: &mut serde_json::Value, options: SanitizeO
         }
 
         for key in ["anyOf", "allOf"] {
-            if let Some(variants) = obj.get_mut(key)
-                && let Value::Array(variants_array) = variants
-            {
+            if let Some(Value::Array(variants_array)) = obj.get_mut(key) {
                 for variant in variants_array.iter_mut() {
                     sanitize_schema(variant, options);
                 }

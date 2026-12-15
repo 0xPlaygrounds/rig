@@ -9,9 +9,8 @@
 
 use std::convert::Infallible;
 
-use super::Whole;
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
-use crate::embeddings::Embedding as Vector;
+use crate::embeddings::{EmbeddingResponse, image_document};
 use crate::error::ProviderError;
 use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
 use crate::provider_response::reported;
@@ -34,18 +33,74 @@ pub struct RerankRequest {
     pub documents: Vec<String>,
 }
 
-/// Declare one modality operation.
+/// One reply's telemetry and modality-specific state.
+pub struct Buffered<Op: Operation, S> {
+    state: S,
+    span: tracing::Span,
+    stamp: fn(&mut Op::Response, Reply, &tracing::Span),
+}
+
+/// The state a modality needs before the common metadata stamp.
+pub trait Buffer<R> {
+    /// One streamed chunk, or `Infallible` for a whole response.
+    type Event;
+    /// Accumulate a chunk before forwarding it to the caller.
+    fn absorb(&mut self, event: &Self::Event) -> Result<(), ProviderError>;
+    /// Validate and complete the decoded response.
+    fn assemble(self, response: &mut R) -> Result<(), ProviderError>;
+}
+
+impl<Op, R, S> Fold<Op> for Buffered<Op, S>
+where
+    S: Buffer<R>,
+    Op: Operation<Event = S::Event, End = R, Response = R>,
+{
+    fn absorb(&mut self, event: &S::Event) -> Result<(), ProviderError> {
+        self.state.absorb(event)
+    }
+
+    fn finish(self, mut response: R, reply: Reply) -> Result<R, ProviderError> {
+        self.state.assemble(&mut response)?;
+        (self.stamp)(&mut response, reply, &self.span);
+        Ok(response)
+    }
+}
+
+impl<R> Buffer<R> for () {
+    type Event = Infallible;
+
+    fn absorb(&mut self, event: &Infallible) -> Result<(), ProviderError> {
+        match *event {}
+    }
+
+    fn assemble(self, _: &mut R) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+fn instrument(call: &mut Call<'_>, default: GenAiOperation) -> tracing::Span {
+    let telemetry = call
+        .wire
+        .telemetry
+        .map_or(default, |telemetry| telemetry(call.mode));
+    debug_assert!(!telemetry.is_completion());
+    let span = call.reused_span().unwrap_or_else(|| {
+        SpanBuilder::new(
+            call.wire.name,
+            call.wire.model.unwrap_or_default(),
+            telemetry,
+        )
+        .build()
+    });
+    call.instrument(span.clone());
+    span
+}
+
 macro_rules! modality_operation {
     (
         $(#[$doc:meta])*
-        $op:ident {
-            request: $request:ty,
-            $(event: $event:ty,)?
-            response: $response:ty,
-            telemetry: $telemetry:ident,
-            fold: $fold:ty,
-            seed: $seed:expr,
-        }
+        $op:ident($request:ty => $response:ty, $telemetry:ident,
+            $state:ty, |$input:ident, $call:ident| $seed:expr)
     ) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,115 +108,50 @@ macro_rules! modality_operation {
 
         impl Operation for $op {
             type Request = $request;
-            type Event = modality_operation!(@event $($event)?);
+            type Event = <$state as Buffer<$response>>::Event;
             type End = $response;
             type Response = $response;
-            type Fold = Traced<Self, $fold>;
+            type Fold = Buffered<Self, $state>;
             type Emit = Free;
 
-            fn fold(request: &Self::Request, call: &mut Call<'_>) -> Self::Fold {
-                let telemetry = call
-                    .wire
-                    .telemetry
-                    .map_or(GenAiOperation::$telemetry, |telemetry| telemetry(call.mode));
-                debug_assert!(!telemetry.is_completion());
-                let span = if let Some(existing) = call.reused_span() {
-                    existing
-                } else {
-                    SpanBuilder::new(
-                        call.wire.name,
-                        call.wire.model.unwrap_or_default(),
-                        telemetry,
-                    )
-                    .build()
-                };
-                call.instrument(span.clone());
-                #[allow(clippy::redundant_closure_call)]
-                let inner = ($seed)(request, &*call);
-                Traced {
-                    inner,
-                    span,
-                    record: |span, response| {
+            fn fold($input: &Self::Request, $call: &mut Call<'_>) -> Self::Fold {
+                Buffered {
+                    span: instrument($call, GenAiOperation::$telemetry),
+                    state: $seed,
+                    stamp: |response, reply, span| {
+                        response.provider = reply.provider;
+                        response.provider_request_id = reported(reply.provider_request_id);
+                        response.raw = reply.raw;
+                        response.model = reported(response.model.take());
+                        response.response_id = reported(response.response_id.take());
                         span.record_response(
                             response.response_id.as_deref(),
                             response.model.as_deref(),
                             &response.usage,
-                        )
+                        );
                     },
                 }
             }
         }
     };
     ($(#[$doc:meta])* $op:ident($request:ty => $response:ty, $telemetry:ident)) => {
-        modality_operation!($(#[$doc])* $op {
-            request: $request, response: $response, telemetry: $telemetry,
-            fold: Whole<Self>, seed: |_: &_, _: &Call<'_>| Whole::stamping(stamp_fn!($response)),
-        });
-    };
-    (@event $event:ty) => { $event };
-    (@event) => { Infallible };
-}
-
-/// A fold whose response is recorded on the call's telemetry span.
-pub struct Traced<Op: Operation, F> {
-    inner: F,
-    span: tracing::Span,
-    record: fn(&tracing::Span, &Op::Response),
-}
-
-impl<Op, F> Fold<Op> for Traced<Op, F>
-where
-    Op: Operation,
-    F: Fold<Op>,
-{
-    fn absorb(&mut self, event: &Op::Event) -> Result<(), ProviderError> {
-        self.inner.absorb(event)
-    }
-
-    fn finish(self, end: Op::End, reply: Reply) -> Result<Op::Response, ProviderError> {
-        let response = self.inner.finish(end, reply)?;
-        (self.record)(&self.span, &response);
-        Ok(response)
-    }
-}
-
-/// Build a stamping function that writes the provider, transport request id
-/// and reply document onto a modality response, dropping empty model or id.
-macro_rules! stamp_fn {
-    ($response:ty) => {
-        |response: &mut $response, reply: &Reply| {
-            response.provider.clone_from(&reply.provider);
-            response.provider_request_id = reported(reply.provider_request_id.clone());
-            response.raw.clone_from(&reply.raw);
-            response.model = reported(response.model.take());
-            response.response_id = reported(response.response_id.take());
-        }
+        modality_operation!($(#[$doc])* $op($request => $response, $telemetry, (), |_request, call| ()));
     };
 }
 
 modality_operation!(
     /// Embedding a batch of texts.
-    Embedding {
-        request: Vec<String>,
-        response: crate::embeddings::EmbeddingResponse,
-        telemetry: Embeddings,
-        fold: Embedded,
-        seed: |texts: &Vec<String>, call: &Call<'_>| Embedded::over(texts.clone(), call),
-    }
+    Embedding(Vec<String> => EmbeddingResponse, Embeddings,
+        Embedded, |texts, call| Embedded::over(texts.clone(), call))
 );
 
 modality_operation!(
     /// Embedding a batch of images from their encoded file bytes.
-    ImageEmbedding {
-        request: Vec<Vec<u8>>,
-        response: crate::embeddings::EmbeddingResponse,
-        telemetry: Embeddings,
-        fold: Embedded,
-        seed: |images: &Vec<Vec<u8>>, call: &Call<'_>| Embedded::over(
-            images.iter().map(|bytes| crate::embeddings::image_document(bytes)).collect(),
+    ImageEmbedding(Vec<Vec<u8>> => EmbeddingResponse, Embeddings,
+        Embedded, |images, call| Embedded::over(
+            images.iter().map(|bytes| image_document(bytes)).collect(),
             call,
-        ),
-    }
+        ))
 );
 
 modality_operation!(
@@ -184,48 +174,32 @@ modality_operation!(
     ///
     /// Unary calls return the complete [`AudioGenerationResponse`]. Streaming
     /// calls on raw-audio wires yield [`bytes::Bytes`] chunks incrementally as
-    /// they arrive while `AudioFold` accumulates the full audio in memory;
+    /// they arrive while the fold accumulates the full audio in memory;
     /// pair streaming calls with
     /// [`Limits::max_response_bytes`](crate::driver::Limits::max_response_bytes)
     /// to bound memory use.
-    AudioGeneration {
-        request: AudioGenerationRequest,
-        event: bytes::Bytes,
-        response: AudioGenerationResponse,
-        telemetry: AudioGeneration,
-        fold: AudioFold,
-        seed: |_: &_, _: &Call<'_>| AudioFold { audio: Vec::new() },
-    }
+    AudioGeneration(AudioGenerationRequest => AudioGenerationResponse, AudioGeneration,
+        Vec<u8>, |_request, call| Vec::new())
 );
 
-/// Folds streamed [`bytes::Bytes`] audio chunks into an
-/// [`AudioGenerationResponse`] while preserving whole-document replies from
-/// JSON-envelope speech providers. Rejects empty responses.
-pub struct AudioFold {
-    audio: Vec<u8>,
-}
+impl Buffer<AudioGenerationResponse> for Vec<u8> {
+    type Event = bytes::Bytes;
 
-impl Fold<AudioGeneration> for AudioFold {
     fn absorb(&mut self, chunk: &bytes::Bytes) -> Result<(), ProviderError> {
-        self.audio.extend_from_slice(chunk);
+        self.extend_from_slice(chunk);
         Ok(())
     }
 
-    fn finish(
-        self,
-        mut response: AudioGenerationResponse,
-        reply: Reply,
-    ) -> Result<AudioGenerationResponse, ProviderError> {
-        if response.audio.is_empty() && !self.audio.is_empty() {
-            response.audio = self.audio;
-        }
+    fn assemble(self, response: &mut AudioGenerationResponse) -> Result<(), ProviderError> {
         if response.audio.is_empty() {
-            return Err(ProviderError::Response(
-                "audio generation returned empty audio".to_owned(),
-            ));
+            if self.is_empty() {
+                return Err(ProviderError::Response(
+                    "audio generation returned empty audio".to_owned(),
+                ));
+            }
+            response.audio = self;
         }
-        stamp_fn!(AudioGenerationResponse)(&mut response, &reply);
-        Ok(response)
+        Ok(())
     }
 }
 
@@ -249,9 +223,17 @@ impl Embedded {
             capabilities: call.wire.capabilities,
         }
     }
+}
 
-    /// The reply's vectors, paired with the inputs they belong to.
-    fn zipped(self, vectors: Vec<Vector>) -> Result<Vec<Vector>, ProviderError> {
+impl Buffer<EmbeddingResponse> for Embedded {
+    type Event = Infallible;
+
+    fn absorb(&mut self, event: &Infallible) -> Result<(), ProviderError> {
+        match *event {}
+    }
+
+    fn assemble(self, response: &mut EmbeddingResponse) -> Result<(), ProviderError> {
+        let vectors = &mut response.embeddings;
         self.capabilities.honour_declaration(
             &self.provider,
             vectors.iter().map(|vector| vector.vec.len()),
@@ -263,37 +245,9 @@ impl Embedded {
                 self.documents.len()
             )));
         }
-        Ok(self
-            .documents
-            .into_iter()
-            .zip(vectors)
-            .map(|(document, vector)| Vector {
-                document,
-                vec: vector.vec,
-            })
-            .collect())
-    }
-}
-
-impl<Op> Fold<Op> for Embedded
-where
-    Op: Operation<
-            Event = Infallible,
-            End = crate::embeddings::EmbeddingResponse,
-            Response = crate::embeddings::EmbeddingResponse,
-        >,
-{
-    fn absorb(&mut self, event: &Infallible) -> Result<(), ProviderError> {
-        match *event {}
-    }
-
-    fn finish(
-        self,
-        mut response: crate::embeddings::EmbeddingResponse,
-        reply: Reply,
-    ) -> Result<crate::embeddings::EmbeddingResponse, ProviderError> {
-        response.embeddings = self.zipped(std::mem::take(&mut response.embeddings))?;
-        stamp_fn!(crate::embeddings::EmbeddingResponse)(&mut response, &reply);
-        Ok(response)
+        for (vector, document) in vectors.iter_mut().zip(self.documents) {
+            vector.document = document;
+        }
+        Ok(())
     }
 }

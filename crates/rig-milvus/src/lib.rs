@@ -52,7 +52,7 @@ struct InsertRequest<'a> {
     db_name: &'a str,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchRequest<'a> {
     collection_name: &'a str,
@@ -62,7 +62,7 @@ struct SearchRequest<'a> {
     filter: String,
     anns_field: &'a str,
     limit: u64,
-    output_fields: Vec<&'a str>,
+    output_fields: &'static [&'static str],
 }
 
 /// Status fields of the Milvus response envelope. `code` is 0 or 200 on
@@ -143,57 +143,8 @@ impl MilvusVectorStore {
     /// Sets the credentials sent as a `Bearer username:password` authorization
     /// header on every request.
     pub fn auth(mut self, username: &str, password: &str) -> Self {
-        let str = format!("{username}:{password}");
-        self.token = Some(str);
-
+        self.token = Some(format!("{username}:{password}"));
         self
-    }
-
-    fn create_insert_request(&self, data: Vec<CreateRecord>) -> InsertRequest<'_> {
-        InsertRequest {
-            data,
-            collection_name: &self.collection_name,
-            db_name: &self.database_name,
-        }
-    }
-
-    /// Builds the search body. Any request threshold becomes a
-    /// `distance >= threshold` condition combined with the request filter.
-    fn create_search_request(
-        &self,
-        data: Vec<f64>,
-        req: &VectorSearchRequest<Filter>,
-        id_only: bool,
-    ) -> SearchRequest<'_> {
-        const OUTPUT_FIELDS: [&str; 4] = ["id", "distance", "document", "embeddedText"];
-        const OUTPUT_FIELDS_ID_ONLY: [&str; 2] = ["id", "distance"];
-
-        let output_fields = if id_only {
-            OUTPUT_FIELDS_ID_ONLY.to_vec()
-        } else {
-            OUTPUT_FIELDS.to_vec()
-        };
-
-        let threshold = req
-            .threshold()
-            .map(|thresh| Filter::gte("distance", thresh.into()));
-
-        let filter = match (threshold, req.filter()) {
-            (Some(thresh), Some(filter)) => thresh.and(filter.clone()).into_inner(),
-            (Some(thresh), _) => thresh.into_inner(),
-            (_, Some(filter)) => filter.clone().into_inner(),
-            _ => String::new(),
-        };
-
-        SearchRequest {
-            collection_name: &self.collection_name,
-            db_name: &self.database_name,
-            data,
-            filter,
-            anns_field: "embedding",
-            limit: req.samples(),
-            output_fields,
-        }
     }
 
     /// Posts a body to the `operation` entity endpoint and returns the response
@@ -223,10 +174,27 @@ impl MilvusVectorStore {
     async fn search<Row: DeserializeOwned>(
         &self,
         req: &VectorSearchRequest<Filter>,
-        id_only: bool,
+        output_fields: &'static [&'static str],
     ) -> Result<Vec<Row>, VectorStoreError> {
         let embedding = self.model.embed_text(req.query()).await?;
-        let body = self.create_search_request(embedding.vec, req, id_only);
+        let threshold = req
+            .threshold()
+            .map(|score| Filter::gte("distance", score.into()));
+        let filter = threshold
+            .into_iter()
+            .chain(req.filter().cloned())
+            .reduce(Filter::and)
+            .map(Filter::into_inner)
+            .unwrap_or_default();
+        let body = SearchRequest {
+            collection_name: &self.collection_name,
+            db_name: &self.database_name,
+            data: embedding.vec,
+            filter,
+            anns_field: "embedding",
+            limit: req.samples(),
+            output_fields,
+        };
 
         decode_rows(&self.post_entity("search", &body).await?)
     }
@@ -246,11 +214,12 @@ impl InsertDocuments for MilvusVectorStore {
                 })
             })?;
 
-        let body = self
-            .post_entity("insert", &self.create_insert_request(data))
-            .await?;
-
-        check_status(&body)
+        let body = InsertRequest {
+            data,
+            collection_name: &self.collection_name,
+            db_name: &self.database_name,
+        };
+        check_status(&self.post_entity("insert", &body).await?)
     }
 }
 
@@ -262,18 +231,14 @@ impl VectorStoreIndex for MilvusVectorStore {
         &self,
         req: VectorSearchRequest<Filter>,
     ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let rows: Vec<SearchResultData<T>> = self.search(&req, false).await?;
+        let rows: Vec<SearchResultData<T>> = self
+            .search(&req, &["id", "distance", "document", "embeddedText"])
+            .await?;
 
-        let res = rows
+        Ok(rows
             .into_iter()
-            .map(|x| VectorSearchResult {
-                score: x.distance,
-                id: x.id.to_string(),
-                document: x.document,
-            })
-            .collect();
-
-        Ok(res)
+            .map(|row| VectorSearchResult::new(row.distance, row.id.to_string(), row.document))
+            .collect())
     }
 
     /// Like `top_n` but returns only scores and ids, without requesting documents.
@@ -281,17 +246,12 @@ impl VectorStoreIndex for MilvusVectorStore {
         &self,
         req: VectorSearchRequest<Filter>,
     ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let rows: Vec<SearchResultDataOnlyId> = self.search(&req, true).await?;
+        let rows: Vec<SearchResultDataOnlyId> = self.search(&req, &["id", "distance"]).await?;
 
-        let res = rows
+        Ok(rows
             .into_iter()
-            .map(|x| VectorSearchIdResult {
-                score: x.distance,
-                id: x.id.to_string(),
-            })
-            .collect();
-
-        Ok(res)
+            .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
+            .collect())
     }
 }
 

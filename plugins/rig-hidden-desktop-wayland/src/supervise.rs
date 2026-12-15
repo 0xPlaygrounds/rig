@@ -584,7 +584,7 @@ impl DesktopSession {
         &self,
         deadline: Instant,
         cancel: &CancelToken,
-        work: impl FnOnce(&mut Engine) -> Result<T, DesktopError> + Send + 'static,
+        work: impl FnOnce(&mut Engine, &CancelToken) -> Result<T, DesktopError> + Send + 'static,
     ) -> Result<T, DesktopError> {
         self.engine.run(deadline, cancel, work)
     }
@@ -594,7 +594,7 @@ impl DesktopSession {
     pub fn engine<T: Send + 'static>(
         &self,
         cancel: &CancelToken,
-        work: impl FnOnce(&mut Engine) -> Result<T, DesktopError> + Send + 'static,
+        work: impl FnOnce(&mut Engine, &CancelToken) -> Result<T, DesktopError> + Send + 'static,
     ) -> Result<T, DesktopError> {
         self.engine_until(Instant::now() + ENGINE_TIMEOUT, cancel, work)
     }

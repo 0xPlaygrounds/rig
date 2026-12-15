@@ -380,27 +380,32 @@ fn refuse_unshown(
 /// to pick.
 fn unshown(picker: &Picker) -> String {
     let title = &picker.title;
-    let commands: Vec<String> = (picker.items.iter())
-        .filter(|item| !item.command.is_empty())
-        .map(|item| format!("/{}", item.command))
-        .collect();
     if picker.secret {
         return format!(
             "{title}: rig cannot hide what you type here. Type it in `rig` in a terminal, with \
              this agent's RIG_HOME; a running session does not read what is saved meanwhile."
         );
     }
-    if commands.is_empty() {
+    let mut commands = picker.items.iter().filter(|item| !item.command.is_empty());
+    let shown: Vec<_> = commands
+        .by_ref()
+        .take(PICKS)
+        .map(|item| item.command.as_str())
+        .collect();
+    if shown.is_empty() {
         return format!(
             "{title}: rig cannot show a list to pick from here; give the command what to pick, \
              or use `rig` in a terminal."
         );
     }
-    let shown = commands.get(..PICKS).unwrap_or(&commands);
-    let more = if commands.len() > PICKS { ", …" } else { "" };
+    let more = if commands.next().is_some() {
+        ", …"
+    } else {
+        ""
+    };
     format!(
-        "{title}: rig cannot show a list to pick from here; type one of: {}{more}",
-        shown.join(", ")
+        "{title}: rig cannot show a list to pick from here; type one of: /{}{more}",
+        shown.join(", /")
     )
 }
 
@@ -415,16 +420,17 @@ fn pick(
     shown: Res<ShownAgent>,
     mut commands: Commands,
 ) {
-    let (entity, chosen) = (pick.entity, pick.chosen.clone());
+    let entity = pick.entity;
+    let chosen = pick.chosen.as_ref();
     if let Ok((picker, ticked)) = pickers.get(entity) {
-        let items = chosen.as_ref().map(Chosen::positions).unwrap_or_default();
+        let items = chosen.map(Chosen::positions).unwrap_or_default();
         let from_ticks = picker.multiple && ticked.is_some_and(|ticked| ticked.0 == items);
         // Bounded, so a parent that loops ends.
         let switched_on = |item: &PickItem| {
             !from_ticks
                 || std::iter::successors(item.parent, |branch| picker.items.get(*branch)?.parent)
                     .take(picker.items.len())
-                    .all(|branch| items.contains(&branch))
+                    .all(|branch| items.binary_search(&branch).is_ok())
         };
         let items = (items.iter())
             .filter_map(|index| picker.items.get(*index))
@@ -434,33 +440,36 @@ fn pick(
                 commands.queue(run_chosen(agent, item.command.clone()));
             }
         }
-        commands.trigger(Picked { entity, chosen });
+        commands.trigger(Picked {
+            entity,
+            chosen: pick.chosen.clone(),
+        });
         commands.entity(entity).try_despawn();
         return;
     }
     let Ok((ask, mut decision)) = asks.get_mut(entity) else {
         return;
     };
-    let answer = match chosen {
+    let outcome = match chosen {
         Some(chosen) => {
-            let ids = chosen
+            let choices = chosen
                 .positions()
                 .into_iter()
-                .map(|index| ask.choices.get(index));
-            let ids: Option<Vec<String>> = ids.map(|c| c.map(|c| c.id.clone())).collect();
-            let answer = ids.map(|choices| Answer {
+                .map(|index| Some(ask.choices.get(index)?.id.clone()))
+                .collect::<Option<Vec<_>>>();
+            let Some(choices) = choices else { return };
+            let answer = Answer {
                 choices,
-                text: chosen.text,
-            });
-            answer
-                .filter(|answer| ask.check(answer).is_ok())
-                .map(|answer| answer.outcome())
+                text: chosen.text.clone(),
+            };
+            if ask.check(&answer).is_err() {
+                return;
+            }
+            answer.outcome()
         }
-        None => Some(Outcome::refused("The user closed the question.")),
+        None => Outcome::refused("The user closed the question."),
     };
-    if let Some(answer) = answer {
-        decision.decide(pick.by.clone(), answer);
-    }
+    decision.decide(pick.by.clone(), outcome);
 }
 
 #[cfg(test)]

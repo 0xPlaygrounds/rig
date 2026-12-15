@@ -785,12 +785,8 @@ pub(crate) fn collect_notices(
     }
     let mut read = std::mem::take(&mut kept.read);
     for notice in read.read(&notices) {
-        let about = match notice.agent {
-            Some(agent) => match agents.get(agent) {
-                Ok(about) => Some(about),
-                Err(_) => continue,
-            },
-            None => None,
+        let Ok(about) = notice.agent.map(|agent| agents.get(agent)).transpose() else {
+            continue;
         };
         let written = about.or_else(|| shown.0.and_then(|agent| agents.get(agent).ok()));
         kept.keep(ShownNotice {
@@ -833,27 +829,25 @@ pub(crate) fn recall_messages(
     let Ok(mut input) = input.single_mut() else {
         return;
     };
-    if input.answering().is_some() {
+    if waiting.is_empty() || input.answering().is_some() {
         return;
     }
-    let (now, later) = waiting
-        .drain(..)
-        .partition(|recalled| shown.0 == Some(recalled.agent));
-    *waiting = later;
+    let Some(agent) = shown.0 else { return };
+    let Ok((id, conversation, connected)) = agents.get(agent) else {
+        return;
+    };
     let mut back = Vec::new();
-    for recalled in now {
-        let agent = agents.get(recalled.agent).ok();
+    for recalled in waiting.extract_if(.., |message| message.agent == agent) {
         let (level, text) = match &recalled.why {
             Some(why) => {
                 view.refused = Some(recalled.text.clone());
-                let connected = agent.is_some_and(|(.., connected)| connected);
                 (NoticeLevel::Error, refused_notice(why, connected))
             }
             None => (NoticeLevel::Info, BACK.to_owned()),
         };
         notices.keep(ShownNotice {
-            agent: agent.map(|(id, ..)| id.clone()),
-            at: agent.and_then(|(id, conversation, _)| anchor(id, conversation)),
+            agent: Some(id.clone()),
+            at: anchor(id, conversation),
             level,
             text,
         });

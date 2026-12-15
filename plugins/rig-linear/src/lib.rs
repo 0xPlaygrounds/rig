@@ -42,9 +42,9 @@ pub use rig_basics::external_session::{
 };
 
 use crate::activity::{Activity, Call, Redactor, Reply, head, pull_request};
-use crate::api::Credentials;
+use crate::api::{Credentials, Started};
 use crate::plan::Plan;
-use crate::send::{Config, InitialPlan, Job, Listen, Started, Target, Told};
+use crate::send::{Config, InitialPlan, Job, Listen, Target, Told};
 
 mod activity;
 mod api;
@@ -252,9 +252,7 @@ struct Setup {
     config: Config,
     plan: Vec<PlanStep>,
     redactor: Redactor,
-    prefetch_issue: bool,
     require_outcome: bool,
-    needs_input_state: Option<String>,
     done_state: Option<String>,
 }
 
@@ -334,7 +332,6 @@ impl Linear {
         Self {
             jobs,
             told,
-            pending: Some((setup.config, queued, tell, setup.redactor)),
             redactor,
             plan: Plan::new(static_plan),
             last_external_plan: None,
@@ -349,9 +346,10 @@ impl Linear {
             closed: false,
             halted: false,
             announced_model: None,
-            prefetch_issue: setup.prefetch_issue,
+            prefetch_issue: setup.config.prefetch_issue,
             require_outcome: setup.require_outcome,
-            needs_input_state: setup.needs_input_state,
+            needs_input_state: setup.config.needs_input_state.clone(),
+            pending: Some((setup.config, queued, tell, setup.redactor)),
             done_state: setup.done_state,
             issue_section: None,
             last_elicitation: None,
@@ -379,11 +377,7 @@ impl Linear {
         if !self.halted {
             let by = by.unwrap_or("a person on Linear");
             let stopped = Activity::Error(format!("Stopped at the request of {by}."));
-            if self.last_external_plan.is_none()
-                && stopped.outcome().is_some_and(|end| self.plan.end(end))
-            {
-                self.send_plan();
-            }
+            self.update_plan(|plan| plan.end(OutcomeKind::GaveUp));
             self.queue(Job::Activity(stopped));
             self.reported = true;
             self.halted = true;
@@ -391,17 +385,9 @@ impl Linear {
         }
     }
 
-    /// Queues `activity`, unless the agent reported the outcome since its
-    /// turn started.
-    fn note(&self, activity: Activity) {
-        if !self.reported {
-            self.queue(Job::Activity(activity));
-        }
-    }
-
-    /// Queues the plan whole.
-    fn send_plan(&self) {
-        if self.last_external_plan.is_none() && !self.plan.is_empty() {
+    /// Only the static plan advances in response to local events.
+    fn update_plan(&mut self, advance: impl FnOnce(&mut Plan) -> bool) {
+        if self.last_external_plan.is_none() && advance(&mut self.plan) {
             self.queue(Job::Plan {
                 plan: self.plan.json(),
                 external: false,
@@ -413,9 +399,7 @@ impl Linear {
     fn end(&mut self, activity: Activity) {
         if let Some(outcome) = activity.outcome() {
             self.queue(Job::Activity(activity));
-            if self.last_external_plan.is_none() && self.plan.end(outcome) {
-                self.send_plan();
-            }
+            self.update_plan(|plan| plan.end(outcome));
             self.reported = true;
         }
     }
@@ -434,11 +418,13 @@ impl Linear {
                     Ok(Answered::Completion(response)) => {
                         let reply = Reply::of(response);
                         self.last_error = response.error.clone();
-                        if !reply.text.is_empty() {
-                            self.last_reply = Some(reply.text.clone());
+                        if !self.reported {
+                            for activity in reply.activities(&self.redactor) {
+                                self.queue(Job::Activity(activity));
+                            }
                         }
-                        for activity in reply.activities(&self.redactor) {
-                            self.note(activity);
+                        if !reply.text.is_empty() {
+                            self.last_reply = Some(reply.text);
                         }
                     }
                     Err(report) => self.last_error = Some(report.message.clone()),
@@ -446,33 +432,27 @@ impl Linear {
                 }
             }
             EffectKind::ToolCall { name, args } => {
-                let call = Call {
-                    name,
-                    args,
-                    outcome,
-                    published: record.published.as_ref(),
-                };
-                let command = (name == "shell").then(|| call.arg("command")).flatten();
-                if let Some(link) = command
-                    .as_deref()
-                    .and_then(|command| pull_request(command, &call.output()))
+                let show = main && name != OUTCOME_TOOL && !self.reported;
+                if !show && name != "shell" {
+                    return;
+                }
+                let call = Call::new(name, args, outcome, record.published.as_ref());
+                if name == "shell"
+                    && let Some(link) = call
+                        .arg("command")
+                        .and_then(|command| pull_request(command, call.output()))
                 {
                     commands.spawn(link);
                 }
-                if !main || name == OUTCOME_TOOL || self.reported {
+                if !show {
                     return;
                 }
-                if self.last_external_plan.is_none() {
-                    let moved = match (name.as_str(), command, call.arg("path")) {
-                        ("shell", Some(command), _) => self.plan.ran(&command),
-                        ("read", _, Some(path)) => self.plan.read(&path),
-                        _ => false,
-                    };
-                    if moved {
-                        self.send_plan();
-                    }
-                }
-                self.note(call.activity(&self.redactor));
+                self.update_plan(|plan| match name.as_str() {
+                    "shell" => call.arg("command").is_some_and(|command| plan.ran(command)),
+                    "read" => call.arg("path").is_some_and(|path| plan.read(path)),
+                    _ => false,
+                });
+                self.queue(Job::Activity(call.activity(&self.redactor)));
             }
             _ => {}
         }
@@ -532,7 +512,7 @@ impl Plugin for LinearPlugin {
                 Target::Session(_) | Target::Saved(_) => None,
             },
         };
-        if setup.prefetch_issue {
+        if setup.config.prefetch_issue {
             app.run_after_start();
             app.world_mut()
                 .spawn((Name::new("linear"), LinearStarting, Starting));
@@ -666,7 +646,6 @@ fn configure(
         },
         None => settings.plan.clone(),
     };
-    let plan_json = (!plan.is_empty()).then(|| InitialPlan::Static(Plan::new(plan.clone()).json()));
     let listen = match (
         given(env(LISTEN_ENV)).or_else(|| given(settings.listen.clone())),
         webhook_secret,
@@ -695,7 +674,7 @@ fn configure(
             api_url: settings.api_url.clone(),
             credentials,
             target,
-            plan: plan_json,
+            plan: None,
             skip_creation_prompt: false,
             model: None,
             heartbeat: Duration::from_secs(settings.heartbeat_minutes.max(1) * 60),
@@ -705,14 +684,12 @@ fn configure(
             claim,
             prefetch_issue,
             started_state,
-            needs_input_state: needs_input_state.clone(),
+            needs_input_state,
             protected_states,
         },
         plan,
         redactor,
-        prefetch_issue,
         require_outcome,
-        needs_input_state,
         done_state,
     })
 }
@@ -795,7 +772,7 @@ fn section_with_elicitation(
 /// attachments, linked issues and chronological comments, scrubbed and capped at [`ISSUE_MAX_CHARS`].
 fn render_issue_section(
     details: &crate::api::IssueDetails,
-    source_comment: Option<&crate::api::SourceComment>,
+    source_comment: Option<&str>,
     redactor: &Redactor,
 ) -> Option<String> {
     let has_content = !details.title.is_empty()
@@ -827,14 +804,14 @@ fn render_issue_section(
             None => out.push_str(&format!("- State: {state}\n")),
         }
     }
-    if let Some(priority) = &details.priority_label {
-        out.push_str(&format!("- Priority: {priority}\n"));
-    }
-    if let Some(assignee) = &details.assignee_name {
-        out.push_str(&format!("- Assignee: {assignee}\n"));
-    }
-    if let Some(branch) = &details.branch_name {
-        out.push_str(&format!("- Branch: {branch}\n"));
+    for (label, value) in [
+        ("Priority", &details.priority_label),
+        ("Assignee", &details.assignee_name),
+        ("Branch", &details.branch_name),
+    ] {
+        if let Some(value) = value {
+            out.push_str(&format!("- {label}: {value}\n"));
+        }
     }
     if let Some((parent_id, parent_title)) = &details.parent {
         if parent_title.is_empty() {
@@ -859,40 +836,16 @@ fn render_issue_section(
         out.push_str(description);
         out.push('\n');
     }
-    if let Some(comment) = source_comment.filter(|c| !c.body.trim().is_empty()) {
-        out.push_str(&format!("\n## Triggering Comment ({})\n", comment.author));
-        out.push_str(comment.body.trim());
-        out.push('\n');
+    if let Some(comment) = source_comment {
+        out.push_str(comment);
     }
     if !details.attachments.is_empty() {
         out.push_str("\n## Attachments\n");
-        for att in &details.attachments {
-            match &att.source_type {
-                Some(kind) => out.push_str(&format!("- [{}]({}) ({kind})\n", att.title, att.url)),
-                None => out.push_str(&format!("- [{}]({})\n", att.title, att.url)),
-            }
-        }
+        out.push_str(&details.attachments);
     }
     if !details.linked_issues.is_empty() {
         out.push_str("\n## Linked Issues\n");
-        for linked in &details.linked_issues {
-            let label = if linked.title.is_empty() {
-                linked.identifier.clone()
-            } else {
-                format!("{}: {}", linked.identifier, linked.title)
-            };
-            let target = if linked.url.is_empty() {
-                label
-            } else {
-                format!("[{label}]({})", linked.url)
-            };
-            match &linked.state_name {
-                Some(state) => {
-                    out.push_str(&format!("- {} {target} ({state})\n", linked.relation));
-                }
-                None => out.push_str(&format!("- {} {target}\n", linked.relation)),
-            }
-        }
+        out.push_str(&details.linked_issues);
     }
     if !details.comments.is_empty() || details.comments_has_next_page {
         out.push_str("\n## Comments\n");
@@ -902,18 +855,7 @@ fn render_issue_section(
                  chronological order).\n\n",
             );
         }
-        for comment in &details.comments {
-            if comment.created_at.is_empty() {
-                out.push_str(&format!("### {}\n", comment.author));
-            } else {
-                out.push_str(&format!(
-                    "### {} ({})\n",
-                    comment.author, comment.created_at
-                ));
-            }
-            out.push_str(comment.body.trim());
-            out.push_str("\n\n");
-        }
+        out.push_str(&details.comments);
     }
     let scrubbed = redactor.text(&out);
     Some(head(scrubbed.trim(), ISSUE_MAX_CHARS))
@@ -993,12 +935,9 @@ fn start(
     } else if let Some(plan) = plan {
         let value = plan::external_json(&plan.0);
         linear.last_external_plan = Some(plan.0.clone());
-        config.plan = match &config.target {
-            Target::Session(_) => Some(InitialPlan::External(value)),
-            Target::Issue(_) | Target::Saved(_) => {
-                (!plan.0.is_empty()).then_some(InitialPlan::External(value))
-            }
-        };
+        config.plan = Some(InitialPlan::External(value));
+    } else if !linear.plan.is_empty() {
+        config.plan = Some(InitialPlan::Static(linear.plan.json()));
     }
     runtime.0.spawn(send::run_with_wake(
         config,
@@ -1042,7 +981,9 @@ fn sync_model(
         return;
     }
     linear.announced_model = Some(model.clone());
-    linear.note(Activity::Note(format!("Using model {model}.")));
+    linear.queue(Job::Activity(Activity::Note(format!(
+        "Using model {model}."
+    ))));
 }
 
 /// Keeps the plugin's `<linear>` and pre-fetched `<issue>` prompt sections
@@ -1134,13 +1075,10 @@ fn take_told(
 ) {
     while let Ok(told) = linear.told.try_recv() {
         match told {
-            Told::Started(started) => {
-                linear.started(started, &mut saved, external.as_deref_mut(), &mut commands);
-                for entity in &starting {
-                    commands.entity(entity).despawn();
+            Told::Started(_) | Told::StartFailed => {
+                if let Told::Started(started) = told {
+                    linear.started(started, &mut saved, external.as_deref_mut(), &mut commands);
                 }
-            }
-            Told::StartFailed => {
                 for entity in &starting {
                     commands.entity(entity).despawn();
                 }
@@ -1233,7 +1171,7 @@ impl Linear {
             && let Some(details) = &started.issue_details
         {
             self.issue_section =
-                render_issue_section(details, started.source_comment.as_ref(), &self.redactor);
+                render_issue_section(details, started.source_comment.as_deref(), &self.redactor);
         }
         if let Some(url) = started.url {
             self.session_url = Some(url.clone());
@@ -1458,11 +1396,14 @@ fn close(
     if linear.closed || linear.pending.is_some() {
         return;
     }
-    while let Ok(told) = linear.told.try_recv() {
-        if let Told::Started(started) = told {
-            linear.save_started(&started, &mut saved, external.as_deref_mut());
+    let mut save_start = |linear: &mut Linear| {
+        while let Ok(told) = linear.told.try_recv() {
+            if let Told::Started(started) = told {
+                linear.save_started(&started, &mut saved, external.as_deref_mut());
+            }
         }
-    }
+    };
+    save_start(&mut linear);
     let effective_reason = reason
         .map(|r| (*r).clone())
         .or_else(|| exits.read().find(|e| !e.is_success()).map(ExitReason::of));
@@ -1484,11 +1425,7 @@ fn close(
     linear.queue(Job::Close(done));
     linear.closed = true;
     let timed_out = wait.recv_timeout(FLUSH_WAIT).is_err();
-    while let Ok(told) = linear.told.try_recv() {
-        if let Told::Started(started) = told {
-            linear.save_started(&started, &mut saved, external.as_deref_mut());
-        }
-    }
+    save_start(&mut linear);
     if timed_out {
         if goes_on && saved.session_id.is_none() {
             warn!(

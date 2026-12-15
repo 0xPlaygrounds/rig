@@ -16,12 +16,10 @@
 
 use std::sync::Arc;
 
-use futures::StreamExt;
 use tracing_futures::Instrument;
 
 use super::{
     completion::{Agent, AgentConfig},
-    engine::{DriveItem, Medium, drive_agent},
     hook::{AgentHook, HookContext},
     telemetry::acquire_agent_span,
 };
@@ -33,7 +31,7 @@ use rig_core::error::ProviderError;
 use rig_core::message::ToolChoice;
 
 use crate::{
-    completion::{Document, Message, PromptError, Usage},
+    completion::{Document, Message, PromptError},
     tool::{ToolContext, server::ToolServerHandle},
 };
 
@@ -316,7 +314,8 @@ impl<O> AgentRunner<O> {
     /// for those fields, and a shortcut called after it sets its one field
     /// on top.
     pub fn options(mut self, options: rig_core::completion::GenerationOptions) -> Self {
-        self.config.spec_mut().options = self.config.spec.options.clone().overlay(&options);
+        let spec = self.config.spec_mut();
+        spec.options = std::mem::take(&mut spec.options).overlay(&options);
         self
     }
 
@@ -462,27 +461,17 @@ impl<O> AgentRunner<O> {
 
     /// This runner recovering `output` instead, and the output it replaced.
     pub(crate) fn replace_output<P>(self, output: P) -> (AgentRunner<P>, O) {
-        let Self {
-            config,
-            origin,
-            chat_history,
-            tool_server_handle,
-            tool_context,
-            concurrency,
-            ordered,
-            output: replaced,
-        } = self;
         let runner = AgentRunner {
-            config,
-            origin,
-            chat_history,
-            tool_server_handle,
-            tool_context,
-            concurrency,
-            ordered,
+            config: self.config,
+            origin: self.origin,
+            chat_history: self.chat_history,
+            tool_server_handle: self.tool_server_handle,
+            tool_context: self.tool_context,
+            concurrency: self.concurrency,
+            ordered: self.ordered,
             output,
         };
-        (runner, replaced)
+        (runner, self.output)
     }
 
     pub(crate) fn agent_name_or_default(&self) -> &str {
@@ -542,28 +531,6 @@ impl AgentRunner {
         let ambient = tracing::Span::current();
         let run_under = ambient.clone();
         async move { self.run_under(run_under).await.map_err(|(err, _)| err) }.instrument(ambient)
-    }
-
-    pub(super) async fn run_under(
-        self,
-        ambient: tracing::Span,
-    ) -> Result<PromptResponse, (PromptError, Usage)> {
-        // Boxed, so the futures awaiting the run stay small.
-        let mut driver = Box::pin(drive_agent(self, Medium::Unary, ambient));
-        let mut response = None;
-        while let Some(item) = driver.next().await {
-            match item {
-                Ok(DriveItem::Done(done)) => response = Some(done),
-                Ok(DriveItem::Surfaced(_) | DriveItem::Live(_) | DriveItem::Projected(_)) => {}
-                Err(err) => {
-                    // Drain through termination so engine teardown completes
-                    // rather than being dropped at the error yield.
-                    while driver.next().await.is_some() {}
-                    return Err(err);
-                }
-            }
-        }
-        response.ok_or_else(|| (no_final_response(), Usage::default()))
     }
 }
 

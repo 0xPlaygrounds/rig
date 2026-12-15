@@ -9,23 +9,12 @@ use super::RawTextProcessor;
 use super::errors::EpubLoaderError;
 use super::text_processors::TextProcessor;
 
-loadable_trait!(
-    Loadable,
-    EpubLoaderError,
-    EpubDoc<BufReader<File>>,
-    load,
-    load_with_path
-);
-
-impl Loadable for PathBuf {
-    fn load(self) -> Result<EpubDoc<BufReader<File>>, EpubLoaderError> {
-        EpubDoc::new(self).map_err(EpubLoaderError::EpubError)
-    }
-
-    fn load_with_path(self) -> Result<(PathBuf, EpubDoc<BufReader<File>>), EpubLoaderError> {
-        let contents = EpubDoc::new(&self).map_err(EpubLoaderError::EpubError);
-        Ok((self, contents?))
-    }
+fn open(
+    path: Result<PathBuf, EpubLoaderError>,
+) -> Result<(PathBuf, EpubDoc<BufReader<File>>), EpubLoaderError> {
+    let path = path?;
+    let doc = EpubDoc::new(&path)?;
+    Ok((path, doc))
 }
 
 /// Iterator pipeline for synchronous EPUB loading and chapter processing.
@@ -35,6 +24,15 @@ impl Loadable for PathBuf {
 pub struct EpubFileLoader<'a, T, P = RawTextProcessor> {
     iterator: Box<dyn Iterator<Item = T> + 'a>,
     _processor: PhantomData<P>,
+}
+
+impl<'a, T: 'a, P> EpubFileLoader<'a, T, P> {
+    fn map<U>(self, f: impl FnMut(T) -> U + 'a) -> EpubFileLoader<'a, U, P> {
+        EpubFileLoader {
+            iterator: Box::new(self.iterator.map(f)),
+            _processor: PhantomData,
+        }
+    }
 }
 
 impl<'a, P> EpubFileLoader<'a, Result<PathBuf, EpubLoaderError>, P> {
@@ -55,10 +53,7 @@ impl<'a, P> EpubFileLoader<'a, Result<PathBuf, EpubLoaderError>, P> {
     /// # }
     /// ```
     pub fn load(self) -> EpubFileLoader<'a, Result<EpubDoc<BufReader<File>>, EpubLoaderError>, P> {
-        EpubFileLoader {
-            iterator: Box::new(self.iterator.map(Loadable::load)),
-            _processor: PhantomData,
-        }
+        self.map(|path| open(path).map(|(_, doc)| doc))
     }
 
     /// Loads each EPUB paired with its source path, yielding loading errors.
@@ -80,10 +75,7 @@ impl<'a, P> EpubFileLoader<'a, Result<PathBuf, EpubLoaderError>, P> {
     pub fn load_with_path(
         self,
     ) -> EpubFileLoader<'a, Result<(PathBuf, EpubDoc<BufReader<File>>), EpubLoaderError>, P> {
-        EpubFileLoader {
-            iterator: Box::new(self.iterator.map(Loadable::load_with_path)),
-            _processor: PhantomData,
-        }
+        self.map(open)
     }
 }
 
@@ -108,13 +100,7 @@ where
     /// # }
     /// ```
     pub fn read(self) -> EpubFileLoader<'a, Result<String, EpubLoaderError>, P> {
-        EpubFileLoader {
-            iterator: Box::new(
-                self.iterator
-                    .map(|res| chapters::<P>(res.load()?).collect()),
-            ),
-            _processor: PhantomData,
-        }
+        self.map(|path| chapters::<P>(open(path)?.1).collect())
     }
 
     /// Pairs each path with concatenated processed chapters, yielding loading
@@ -136,13 +122,10 @@ where
     pub fn read_with_path(
         self,
     ) -> EpubFileLoader<'a, Result<(PathBuf, String), EpubLoaderError>, P> {
-        EpubFileLoader {
-            iterator: Box::new(self.iterator.map(|res| {
-                let (path, doc) = res.load_with_path()?;
-                Ok((path, chapters::<P>(doc).collect::<Result<_, _>>()?))
-            })),
-            _processor: PhantomData,
-        }
+        self.map(|input| {
+            let (path, doc) = open(input)?;
+            Ok((path, chapters::<P>(doc).collect::<Result<_, _>>()?))
+        })
     }
 }
 
@@ -201,13 +184,7 @@ impl<'a, P: TextProcessor> EpubFileLoader<'a, (PathBuf, EpubDoc<BufReader<File>>
     pub fn by_chapter(
         self,
     ) -> EpubFileLoader<'a, (PathBuf, Vec<(usize, Result<String, EpubLoaderError>)>), P> {
-        EpubFileLoader {
-            iterator: Box::new(
-                self.iterator
-                    .map(|(path, doc)| (path, chapters::<P>(doc).enumerate().collect())),
-            ),
-            _processor: PhantomData,
-        }
+        self.map(|(path, doc)| (path, chapters::<P>(doc).enumerate().collect()))
     }
 }
 
@@ -233,16 +210,7 @@ where
     /// # }
     /// ```
     pub fn ignore_errors(self) -> EpubFileLoader<'a, (PathBuf, Vec<(usize, String)>), P> {
-        EpubFileLoader {
-            iterator: Box::new(self.iterator.map(|(path, chapters)| {
-                let chapters = chapters
-                    .into_iter()
-                    .filter_map(|(idx, res)| res.ok().map(|content| (idx, content)))
-                    .collect::<Vec<_>>();
-                (path, chapters)
-            })),
-            _processor: PhantomData,
-        }
+        self.map(crate::loaders::successful)
     }
 }
 

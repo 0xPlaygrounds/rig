@@ -17,12 +17,7 @@ fn timed_out(text: &str) -> Result<Answered, ErrorReport> {
 }
 
 fn call<'a>(name: &'a str, args: &'a str, outcome: &'a Result<Answered, ErrorReport>) -> Call<'a> {
-    Call {
-        name,
-        args,
-        outcome,
-        published: None,
-    }
+    Call::new(name, args, outcome, None)
 }
 
 #[test]

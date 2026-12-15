@@ -45,10 +45,7 @@ pub(crate) mod tool;
 #[cfg(test)]
 mod tests;
 
-use git::{
-    DEFAULT_REF_PREFIX, GitStore, RestoreStatus, discover_repo_root, inspect_worktree,
-    ref_for_issue,
-};
+use git::{GitStore, RestoreStatus, discover_repo_root, inspect_worktree, ref_for_issue};
 use model::{CommandRecord, DevlogState, RunEntry, RunOutcome, scrub_text};
 use render::render_prompt_section;
 
@@ -134,7 +131,6 @@ pub(crate) struct DevlogRuntime {
     pub(crate) saved_on_exit: bool,
     pub(crate) settings: DevlogSettings,
     pub(crate) store: Option<GitStore>,
-    pub(crate) repo_root: Option<PathBuf>,
     pub(crate) restore_status: RestoreStatus,
     pub(crate) state: DevlogState,
     pub(crate) current_run_summary: Option<String>,
@@ -174,10 +170,7 @@ impl Plugin for DevlogPlugin {
             rig_harness::load::<RedactPlugin>(app, "rig-basics", "");
         }
 
-        if !app.world().contains_resource::<DevlogRuntime>() {
-            app.init_resource::<DevlogRuntime>();
-        }
-
+        app.init_resource::<DevlogRuntime>();
         app.configure_sets(
             Last,
             DevlogSaveSystems
@@ -340,12 +333,6 @@ fn startup_load(
         return;
     }
 
-    let prefix = runtime
-        .settings
-        .ref_prefix
-        .as_deref()
-        .and_then(non_empty_trim)
-        .or_else(|| Some(DEFAULT_REF_PREFIX.to_owned()));
     let issue = resolve_issue(&runtime.settings, external.as_deref());
     let ref_name = runtime
         .settings
@@ -355,7 +342,7 @@ fn startup_load(
         .or_else(|| {
             issue
                 .as_deref()
-                .map(|key| ref_for_issue(prefix.as_deref(), key))
+                .map(|key| ref_for_issue(runtime.settings.ref_prefix.as_deref(), key))
         });
     let Some(ref_name) = ref_name else {
         return;
@@ -365,10 +352,8 @@ fn startup_load(
         .as_deref()
         .map(Processes::launcher)
         .unwrap_or_default();
-    let settings = runtime.settings.clone();
     load_store_and_attach(
         &launcher,
-        &settings,
         &ref_name,
         issue,
         &agents,
@@ -395,13 +380,7 @@ fn ensure_prompt_section(
     let Some(agent) = main_agent(&agents) else {
         return;
     };
-    spawn_prompt_section(
-        agent,
-        &runtime.state,
-        &runtime.restore_status,
-        &mut commands,
-    );
-    runtime.prompt_attached = true;
+    spawn_prompt_section(agent, &mut runtime, &mut commands);
 }
 
 fn release_devlog_starting(
@@ -430,30 +409,28 @@ fn release_devlog_starting(
 
 fn load_store_and_attach(
     launcher: &Launcher,
-    settings: &DevlogSettings,
     ref_name: &str,
     issue: Option<String>,
     agents: &MainAgentQuery,
     runtime: &mut DevlogRuntime,
     commands: &mut Commands,
 ) {
-    let Some(repo_root) = resolve_repo_root(launcher, settings) else {
+    runtime.loaded = true;
+    let Some(repo_root) = resolve_repo_root(launcher, &runtime.settings) else {
         handoff_failure(&format!("no git repository found for ref {ref_name}"), None);
         runtime.active = false;
         runtime.store = None;
-        runtime.loaded = true;
         return;
     };
 
-    let remote = effective_remote(settings);
-    let mut store = GitStore::new(repo_root.clone(), ref_name.to_owned(), remote);
+    let remote = effective_remote(&runtime.settings);
+    let mut store = GitStore::new(repo_root, ref_name.to_owned(), remote);
 
     let loaded = match store.load_from_ref(launcher) {
         Ok(value) => value,
         Err(err) => {
             handoff_failure(&format!("unable to load {ref_name}: {err}"), None);
             runtime.active = false;
-            runtime.loaded = true;
             return;
         }
     };
@@ -475,70 +452,57 @@ fn load_store_and_attach(
         Err(err) => {
             handoff_failure(&format!("unable to restore {ref_name}: {err}"), None);
             runtime.active = false;
-            runtime.loaded = true;
             return;
         }
     };
-    match loaded {
-        Some(loaded) => {
-            info!(
-                "devlog: loaded {} prior run(s) from {}",
-                loaded.state.runs.len(),
-                ref_name
-            );
-            let in_flight_tasks = std::mem::take(&mut runtime.state.tasks);
-            let in_flight_decisions = std::mem::take(&mut runtime.state.decisions);
-            runtime.state = loaded.state;
-            if !in_flight_tasks.is_empty() {
-                runtime.state.tasks = in_flight_tasks;
-            }
-            for decision in in_flight_decisions {
-                if !runtime.state.decisions.contains(&decision) {
-                    runtime.state.decisions.push(decision);
-                }
-            }
-            if runtime.state.issue.is_none() {
-                runtime.state.issue = issue;
-            }
-            if !runtime.state.tasks.is_empty() {
-                let items = runtime.state.to_plan_items();
-                commands.queue(move |world: &mut World| {
-                    sync_session_plan(world, items);
-                });
-            }
-            if (runtime.state.has_history()
-                || !matches!(runtime.restore_status, RestoreStatus::CleanNoWip))
-                && let Some(agent) = main_agent(agents)
-            {
-                spawn_prompt_section(agent, &runtime.state, &runtime.restore_status, commands);
-                runtime.prompt_attached = true;
-            }
+    let state_loaded = loaded.is_some();
+    if let Some(loaded) = loaded {
+        info!(
+            "devlog: loaded {} prior run(s) from {}",
+            loaded.state.runs.len(),
+            ref_name
+        );
+        let in_flight_tasks = std::mem::take(&mut runtime.state.tasks);
+        let in_flight_decisions = std::mem::take(&mut runtime.state.decisions);
+        runtime.state = loaded.state;
+        if !in_flight_tasks.is_empty() {
+            runtime.state.tasks = in_flight_tasks;
         }
-        None => {
-            if runtime.state.issue.is_none() {
-                runtime.state.issue = issue;
+        for decision in in_flight_decisions {
+            if !runtime.state.decisions.contains(&decision) {
+                runtime.state.decisions.push(decision);
             }
         }
     }
-
-    runtime.repo_root = Some(repo_root);
+    if runtime.state.issue.is_none() {
+        runtime.state.issue = issue;
+    }
+    if state_loaded {
+        if !runtime.state.tasks.is_empty() {
+            let items = runtime.state.to_plan_items();
+            commands.queue(move |world: &mut World| {
+                sync_session_plan(world, items);
+            });
+        }
+        if (runtime.state.has_history()
+            || !matches!(runtime.restore_status, RestoreStatus::CleanNoWip))
+            && let Some(agent) = main_agent(agents)
+        {
+            spawn_prompt_section(agent, runtime, commands);
+        }
+    }
     runtime.store = Some(store);
-    runtime.loaded = true;
 }
 
-fn spawn_prompt_section(
-    agent: Entity,
-    state: &DevlogState,
-    restore_status: &RestoreStatus,
-    commands: &mut Commands,
-) {
-    let text = render_prompt_section(state, restore_status);
+fn spawn_prompt_section(agent: Entity, runtime: &mut DevlogRuntime, commands: &mut Commands) {
+    let text = render_prompt_section(&runtime.state, &runtime.restore_status);
     commands.spawn((
         Name::new("prompt:devlog"),
         DevlogPromptSection,
         PromptSection::new(PromptSection::ORDER_PROJECT, PROMPT_TAG, text),
         SectionOf(agent),
     ));
+    runtime.prompt_attached = true;
 }
 
 fn observe_effects(
@@ -551,7 +515,6 @@ fn observe_effects(
     let main_id = main_agent(&agents)
         .and_then(|agent| ids.get(agent).ok())
         .map(|id| id.0.as_str());
-    let repo_root = runtime.repo_root.clone();
     for EffectRecorded(record) in recorded.read() {
         if !runtime.active {
             continue;
@@ -560,20 +523,13 @@ fn observe_effects(
             (Some(main), Some(scope)) => scope == main,
             (None, _) | (_, None) => true,
         };
-        ingest_effect(
-            record,
-            is_main,
-            repo_root.as_deref(),
-            &mut runtime,
-            secrets.as_deref(),
-        );
+        ingest_effect(record, is_main, &mut runtime, secrets.as_deref());
     }
 }
 
 fn ingest_effect(
     record: &EffectRecord,
     is_main: bool,
-    repo_root: Option<&Path>,
     runtime: &mut DevlogRuntime,
     secrets: Option<&Secrets>,
 ) {
@@ -599,6 +555,7 @@ fn ingest_effect(
     }
 
     if let EffectKind::ToolCall { name, args } = &record.kind {
+        let repo_root = runtime.store.as_ref().map(|store| store.repo.as_path());
         let parsed_args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
         let tool_succeeded = matches!(
             &record.outcome,
@@ -606,34 +563,20 @@ fn ingest_effect(
                 if result.error().is_none() && result.refusal().is_none()
         );
 
-        match name.as_str() {
-            "read" | "read_file" => {
-                if tool_succeeded
-                    && let Some(path) = parsed_args.get("path").and_then(Value::as_str)
-                {
-                    let rel = normalize_repo_path(path, repo_root);
-                    push_unique_bounded(&mut runtime.files_read, rel, MAX_FILES_PER_RUN);
-                }
-            }
-            "edit" | "edit_file" | "write" | "write_file" | "delete" => {
-                if !tool_succeeded {
-                    return;
-                }
-                let mut recorded_any = false;
+        let files = match name.as_str() {
+            "read" | "read_file" if tool_succeeded => &mut runtime.files_read,
+            "edit" | "edit_file" | "write" | "write_file" | "delete" if tool_succeeded => {
                 if let Some(published) = &record.published
                     && let Ok(Some(FilesChanged(changes))) = published.get::<FilesChanged>()
+                    && !changes.is_empty()
                 {
                     for change in changes {
                         let rel = normalize_repo_path(&change.path, repo_root);
                         push_unique_bounded(&mut runtime.files_modified, rel, MAX_FILES_PER_RUN);
-                        recorded_any = true;
                     }
+                    return;
                 }
-                if !recorded_any && let Some(path) = parsed_args.get("path").and_then(Value::as_str)
-                {
-                    let rel = normalize_repo_path(path, repo_root);
-                    push_unique_bounded(&mut runtime.files_modified, rel, MAX_FILES_PER_RUN);
-                }
+                &mut runtime.files_modified
             }
             "shell" | "bash" => {
                 let Some(command) = parsed_args.get("command").and_then(Value::as_str) else {
@@ -661,8 +604,16 @@ fn ingest_effect(
                         succeeded: cmd_succeeded,
                     },
                 );
+                return;
             }
-            _ => {}
+            _ => return,
+        };
+        if let Some(path) = parsed_args.get("path").and_then(Value::as_str) {
+            push_unique_bounded(
+                files,
+                normalize_repo_path(path, repo_root),
+                MAX_FILES_PER_RUN,
+            );
         }
     }
 }
@@ -678,14 +629,15 @@ fn save_on_exit(
     mut runtime: ResMut<DevlogRuntime>,
     mut commands: Commands,
 ) {
-    let Some(last_exit) = exits.read().last().cloned() else {
+    let Some(last_exit) = exits.read().last() else {
         return;
     };
     if !runtime.active || runtime.saved_on_exit {
         return;
     }
 
-    let Some(store) = runtime.store.clone() else {
+    let runtime = &mut *runtime;
+    let Some(store) = &runtime.store else {
         return;
     };
     runtime.saved_on_exit = true;
@@ -697,11 +649,11 @@ fn save_on_exit(
     let exit_reason = reason_res
         .as_deref()
         .cloned()
-        .unwrap_or_else(|| ExitReason::of(&last_exit));
+        .unwrap_or_else(|| ExitReason::of(last_exit));
     let secrets = secrets.as_deref();
 
     let (outcome, summary, options) =
-        resolve_run_outcome(reported.as_deref(), &exit_reason, &runtime);
+        resolve_run_outcome(reported.as_deref(), &exit_reason, runtime);
     let snapshot = inspect_worktree(&launcher, &store.repo, store.remote.as_deref());
 
     let preserve_checkout = matches!(
@@ -710,9 +662,7 @@ fn save_on_exit(
             | RestoreStatus::SkippedCheckout { .. }
             | RestoreStatus::WipConflict { .. }
     );
-    let mut wip_skipped_files = Vec::new();
-    let mut run_wip = None;
-    let wip = if preserve_checkout {
+    let (wip, wip_skipped_files) = if preserve_checkout {
         if outcome.should_capture_wip() && store.checkout_is_dirty(&launcher).unwrap_or(true) {
             handoff_failure(
                 &format!(
@@ -723,15 +673,11 @@ fn save_on_exit(
                 secrets,
             );
         }
-        store.observed.wip.clone()
+        (store.observed.wip.clone(), Vec::new())
     } else if outcome.should_capture_wip() {
         match store.save_wip_commit(&launcher, secrets) {
-            Ok(Some(saved)) => {
-                wip_skipped_files = saved.skipped_files;
-                run_wip = Some(saved.commit.clone());
-                Some(saved.commit)
-            }
-            Ok(None) => None,
+            Ok(Some(saved)) => (Some(saved.commit), saved.skipped_files),
+            Ok(None) => (None, Vec::new()),
             Err(err) => {
                 handoff_failure(
                     &format!("unable to capture WIP for {}: {err}", store.ref_name),
@@ -741,7 +687,7 @@ fn save_on_exit(
             }
         }
     } else {
-        None
+        (None, Vec::new())
     };
 
     if runtime.state.issue.is_none() {
@@ -764,7 +710,7 @@ fn save_on_exit(
         files_read: std::mem::take(&mut runtime.files_read),
         files_modified: std::mem::take(&mut runtime.files_modified),
         commands: std::mem::take(&mut runtime.commands),
-        wip_commit: run_wip,
+        wip_commit: if preserve_checkout { None } else { wip.clone() },
         wip_skipped_files,
     };
     runtime.state.runs.push(entry);

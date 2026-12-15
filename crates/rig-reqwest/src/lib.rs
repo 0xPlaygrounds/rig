@@ -179,12 +179,13 @@ impl From<reqwest::Client> for ReqwestClient {
     }
 }
 
+#[cfg(any(test, not(target_family = "wasm")))]
 use bytes::Bytes;
 use rig_http::http_client::{
     DynHttpClient, Error, HttpClientExt, MultipartForm, Request, RequestBody, Response,
     ResponseBody, multipart::PartContent, retryable_status,
 };
-use rig_http::wasm_compat::{WasmCompatSend, WasmCompatSync};
+use rig_http::wasm_compat::WasmCompatSend;
 use std::sync::Arc;
 
 /// A transport build failure that displays the source chain and retains the
@@ -241,27 +242,22 @@ fn is_transient(err: &reqwest::Error) -> bool {
     }
 }
 
-/// The status, headers (moved out) and, on native, HTTP version of `response`.
-fn response_head(response: &mut reqwest::Response) -> http::response::Builder {
-    #[cfg(not(target_family = "wasm"))]
-    let mut res = Response::builder()
-        .status(response.status())
-        .version(response.version());
-
-    #[cfg(target_family = "wasm")]
-    let mut res = Response::builder().status(response.status());
-
-    if let Some(hs) = res.headers_mut() {
-        *hs = std::mem::take(response.headers_mut());
+/// Every status is a response. The body streams with the request's reactor context.
+fn into_response(
+    mut response: reqwest::Response,
+    expected: Option<reqwest::Url>,
+) -> Result<Response<ResponseBody>, Error> {
+    if expected.is_some_and(|url| response.url() != &url) {
+        return Err(Error::permanent("redirect refused for no-redirect request"));
     }
-    res
-}
-
-/// `response` as a transport-agnostic response whose body streams with the
-/// request's reactor context. Every status is a response.
-fn into_response(mut response: reqwest::Response) -> Result<Response<ResponseBody>, Error> {
-    let res = response_head(&mut response);
-
+    let mut res = Response::builder().status(response.status());
+    #[cfg(not(target_family = "wasm"))]
+    {
+        res = res.version(response.version());
+    }
+    if let Some(headers) = res.headers_mut() {
+        *headers = std::mem::take(response.headers_mut());
+    }
     use futures::StreamExt;
     let stream = response
         .bytes_stream()
@@ -322,70 +318,40 @@ pub fn multipart_form(value: MultipartForm) -> Result<reqwest::multipart::Form, 
     Ok(form)
 }
 
-/// What a request carries: bytes, or a multipart form.
-enum Payload {
-    Bytes(Bytes),
-    Form(reqwest::multipart::Form),
-}
-
-/// A reqwest client, plain or with middleware.
-trait Execute: WasmCompatSend + WasmCompatSync {
-    /// The send of `parts` with `payload`, or why it cannot be sent.
-    fn execute(
+impl HttpClientExt for ReqwestClient {
+    fn send(
         &self,
-        parts: http::request::Parts,
-        payload: Result<Payload, Error>,
-    ) -> Result<
-        impl Future<Output = Result<reqwest::Response, Error>> + WasmCompatSend + 'static,
-        Error,
-    >;
-}
-
-impl Execute for ReqwestClient {
-    fn execute(
-        &self,
-        parts: http::request::Parts,
-        payload: Result<Payload, Error>,
-    ) -> Result<
-        impl Future<Output = Result<reqwest::Response, Error>> + WasmCompatSend + 'static,
-        Error,
-    > {
-        let client = match &self.0 {
-            Built::Shared(client) | Built::Client(client) => client,
-            Built::Failed(error) => return Err(unbuilt(error)),
-        };
-        let no_redirects = parts
-            .extensions
-            .get::<rig_http::http_client::NoRedirects>()
-            .is_some();
-        #[cfg(not(target_family = "wasm"))]
-        let follow =
-            (matches!(self.0, Built::Shared(_)) && !no_redirects).then(|| match &payload {
-                Ok(Payload::Bytes(bytes)) => Some(bytes.clone()),
-                _ => None,
-            });
-        let request = client
-            .request(parts.method, parts.uri.to_string())
-            .headers(parts.headers);
-        let request = match payload? {
-            Payload::Bytes(bytes) => request.body(bytes),
-            Payload::Form(form) => request.multipart(form),
-        };
-        let request = request.build().map_err(from_reqwest)?;
-        let requested_url = no_redirects.then(|| request.url().clone());
-        let client = Arc::clone(client);
-        Ok(async move {
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        send_with(req, |parts, body, no_redirects| {
+            let client = match &self.0 {
+                Built::Shared(client) | Built::Client(client) => client,
+                Built::Failed(error) => return Err(unbuilt(error)),
+            };
             #[cfg(not(target_family = "wasm"))]
-            if let Some(body) = follow {
-                return follow_redirects(client, request, body).await;
-            }
-            let response = client.execute(request).await.map_err(from_reqwest)?;
-            if let Some(expected) = requested_url
-                && response.url() != &expected
-            {
-                return Err(Error::permanent("redirect refused for no-redirect request"));
-            }
-            Ok(response)
+            let follow =
+                (matches!(self.0, Built::Shared(_)) && !no_redirects).then(|| match &body {
+                    RequestBody::Bytes(bytes) => Some(bytes.clone()),
+                    RequestBody::Multipart(_) => None,
+                });
+            let request = client
+                .request(parts.method, parts.uri.to_string())
+                .headers(parts.headers);
+            let request = match body {
+                RequestBody::Bytes(bytes) => request.body(bytes),
+                RequestBody::Multipart(form) => request.multipart(multipart_form(form)?),
+            };
+            let request = request.build().map_err(from_reqwest)?;
+            let requested_url = no_redirects.then(|| request.url().clone());
+            let client = Arc::clone(client);
+            Ok((requested_url, async move {
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(body) = follow {
+                    return follow_redirects(client, request, body).await;
+                }
+                client.execute(request).await.map_err(from_reqwest)
+            }))
         })
     }
 }
@@ -467,33 +433,29 @@ async fn follow_redirects(
 }
 
 /// The reactor selected on first poll also binds the response body.
-fn send_with(
-    client: &impl Execute,
+fn send_with<F>(
     req: Request<RequestBody>,
-) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    prepare: impl FnOnce(
+        http::request::Parts,
+        RequestBody,
+        bool,
+    ) -> Result<(Option<reqwest::Url>, F), Error>,
+) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+where
+    F: Future<Output = Result<reqwest::Response, Error>> + WasmCompatSend + 'static,
+{
     let (parts, body) = req.into_parts();
-    // Reject invalid MIME types locally rather than sending incomplete metadata.
-    let payload = match body {
-        RequestBody::Bytes(bytes) => Ok(Payload::Bytes(bytes)),
-        RequestBody::Multipart(form) => multipart_form(form).map(Payload::Form),
-    };
-    let sent = client.execute(parts, payload);
+    let no_redirects = parts
+        .extensions
+        .get::<rig_http::http_client::NoRedirects>()
+        .is_some();
+    let prepared = prepare(parts, body, no_redirects);
     async move {
-        let sent = sent?;
-        let operation = async move { into_response(sent.await?) };
+        let (expected, sent) = prepared?;
+        let operation = async move { into_response(sent.await?, expected) };
         #[cfg(not(target_family = "wasm"))]
         let operation = rig_http::runtime::bind(operation)?;
         operation.await
-    }
-}
-
-impl HttpClientExt for ReqwestClient {
-    fn send(
-        &self,
-        req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
-    {
-        send_with(self, req)
     }
 }
 

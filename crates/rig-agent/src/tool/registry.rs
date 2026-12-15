@@ -56,13 +56,7 @@ impl RegisteredTool {
     where
         T: Tool + 'static,
     {
-        let definition = tool_definition(&tool);
-        Self::from_parts(
-            definition,
-            None,
-            ErasedHandler::new(ToolAdapter::new(tool)),
-            ToolLiveness::default(),
-        )
+        Self::from_adapter(ToolAdapter::new(tool))
     }
 
     /// Register a retrievable tool with embedding context in its descriptor.
@@ -71,15 +65,16 @@ impl RegisteredTool {
     where
         T: ToolEmbedding + 'static,
     {
-        let adapter = ToolAdapter::retrievable(tool)?;
-        let definition = tool_definition(adapter.tool());
-        let embedding = adapter.embedding().cloned();
-        Ok(Self::from_parts(
-            definition,
-            embedding,
+        Ok(Self::from_adapter(ToolAdapter::retrievable(tool)?))
+    }
+
+    fn from_adapter<T: Tool + 'static>(adapter: ToolAdapter<T>) -> Self {
+        Self::from_parts(
+            tool_definition(adapter.tool()),
+            adapter.embedding().cloned(),
             ErasedHandler::new(adapter),
             ToolLiveness::default(),
-        ))
+        )
     }
 
     /// Register a runtime-defined tool.
@@ -118,14 +113,7 @@ impl RegisteredTool {
             )
         })?;
         Ok(Self {
-            definition: Arc::new(ToolDefinition {
-                name,
-                description,
-                parameters,
-                annotations: Default::default(),
-                strict: None,
-                provenance: None,
-            }),
+            definition: Arc::new(ToolDefinition::new(name, description, parameters)),
             embedding,
             key: Key::new_unchecked(descriptor.key),
             handler: ErasedHandler::new(handler),
@@ -226,6 +214,8 @@ impl RegisteredTool {
 pub(crate) struct ToolRegistration {
     pub(crate) tool: RegisteredTool,
     pub(crate) always_exposed: bool,
+    /// Only the server that installed this registration may refresh it.
+    pub(super) generation: Option<rig_core::tool::ManagedToolToken>,
 }
 
 /// Insertion-ordered named tool registrations and their advertisement policy.
@@ -258,12 +248,12 @@ impl ToolSet {
     where
         T: Tool + 'static,
     {
-        self.insert(RegisteredTool::from_tool(tool), true)
+        self.add_registered_tool(RegisteredTool::from_tool(tool))
     }
 
     /// Register a runtime-defined tool; returns its name.
     pub fn add_dynamic_tool(&mut self, tool: DynamicTool) -> String {
-        self.insert(RegisteredTool::from_dynamic(tool), true)
+        self.add_registered_tool(RegisteredTool::from_dynamic(tool))
     }
 
     /// Register a retrievable tool; returns its name. A context that does
@@ -272,27 +262,23 @@ impl ToolSet {
     where
         T: ToolEmbedding + 'static,
     {
-        RegisteredTool::from_retrievable(tool).map(|registered| self.insert(registered, true))
+        RegisteredTool::from_retrievable(tool)
+            .map(|registered| self.add_registered_tool(registered))
     }
 
     /// Register an already-built registration; returns its name.
     pub fn add_registered_tool(&mut self, tool: RegisteredTool) -> String {
-        self.insert(tool, true)
-    }
-
-    /// Register `tool`, advertised on every request or only when retrieved;
-    /// a replaced registration that was always exposed stays so.
-    pub(crate) fn insert(&mut self, tool: RegisteredTool, always_exposed: bool) -> String {
         let name = tool.name();
         let registration = ToolRegistration {
             tool,
-            always_exposed,
+            always_exposed: true,
+            generation: None,
         };
         self.insert_registration(name.clone(), registration);
         name
     }
 
-    fn insert_registration(&mut self, name: String, mut registration: ToolRegistration) {
+    pub(super) fn insert_registration(&mut self, name: String, mut registration: ToolRegistration) {
         if let Some(current) = self.tools.get_mut(&name) {
             registration.always_exposed |= current.always_exposed;
             *current = registration;

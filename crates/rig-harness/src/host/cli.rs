@@ -293,36 +293,38 @@ impl Declared {
 
 /// Every declaration of a `T` not turned off, in the order made, with its
 /// entity.
-pub(crate) fn declared<T: Component + Clone>(world: &mut World) -> Vec<(Entity, T)> {
-    let mut declared: Vec<(Declared, Entity, T)> = world
+pub(crate) fn declared<T: Component + Clone>(
+    world: &mut World,
+) -> impl Iterator<Item = (Entity, T)> + use<T> {
+    let mut declared: Vec<_> = world
         .query::<(&Declared, Entity, &T)>()
         .iter(world)
         .map(|(&order, entity, it)| (order, entity, it.clone()))
         .collect();
     // Spawned ahead, the entity orders declarations of the same place.
     declared.sort_unstable_by_key(|&(order, entity, _)| (order, entity));
-    declared
-        .into_iter()
-        .map(|(_, entity, it)| (entity, it))
-        .collect()
+    declared.into_iter().map(|(_, entity, it)| (entity, it))
 }
 
 /// The declared options, the fronts' included, in order.
-pub(crate) fn flags(world: &mut World) -> Vec<Flag> {
-    let fronts = declared::<Front>(world);
+pub(crate) fn flags(
+    world: &mut World,
+    fronts: impl IntoIterator<Item = (Entity, Front)>,
+) -> Vec<Flag> {
     declared::<Flag>(world)
-        .into_iter()
         .map(|(_, flag)| flag)
         .chain(fronts.into_iter().filter_map(|(_, front)| front.flag))
         .collect()
 }
 
-/// Why the command line does not fit this build: an option no plugin
-/// declared, a value where none goes or none where one does, an unknown
-/// command, two fronts given the run, or a front that keeps no session
-/// given a resumed one.
-fn refusal_of(world: &mut World, invoked: &Invoked) -> Option<String> {
-    let flags = flags(world);
+/// Checks plugin flags against the declarations still enabled at startup.
+fn flag_refusal(world: &mut World) -> Option<String> {
+    if world.get_resource::<Invoked>()?.args.flags.is_empty() {
+        return None;
+    }
+    let fronts = declared::<Front>(world);
+    let flags = flags(world, fronts);
+    let invoked = world.resource::<Invoked>();
     for (name, value) in &invoked.args.flags {
         let Some(flag) = flags.iter().find(|flag| flag.name == name) else {
             let known: String = flags.iter().fold(String::new(), |mut text, flag| {
@@ -343,20 +345,7 @@ fn refusal_of(world: &mut World, invoked: &Invoked) -> Option<String> {
             _ => {}
         }
     }
-    let resumed = world
-        .get_resource::<AppStart>()
-        .is_some_and(|start| start.0 == StartReason::Resumed);
-    match world
-        .get_resource::<Cli>()
-        .and_then(|cli| cli.chosen.as_ref())
-    {
-        Some(Err(why)) => Some(why.clone()),
-        Some(Ok(Some(front))) if front.sessionless && resumed => Some(format!(
-            "the front `{}` keeps no session, so it cannot resume one",
-            front.name
-        )),
-        _ => None,
-    }
+    None
 }
 
 /// Chooses the front of the run, once: none while the build describes
@@ -366,12 +355,13 @@ pub(crate) fn choose(world: &mut World) -> Option<&'static str> {
         let chosen = if world.contains_resource::<Describing>() {
             Ok(None)
         } else {
-            let invoked = world.get_resource::<Invoked>().cloned().unwrap_or_default();
-            let fronts: Vec<Front> = declared::<Front>(world)
-                .into_iter()
-                .map(|(_, front)| front)
-                .collect();
-            front_of(&fronts, &invoked)
+            let fronts = declared::<Front>(world).map(|(_, front)| front);
+            front_of(
+                fronts,
+                world
+                    .get_resource::<Invoked>()
+                    .unwrap_or(&Invoked::default()),
+            )
         };
         world.resource_mut::<Cli>().chosen = Some(chosen);
     }
@@ -379,57 +369,45 @@ pub(crate) fn choose(world: &mut World) -> Option<&'static str> {
 }
 
 /// The front of `fronts` that takes the run `invoked` describes.
-fn front_of(fronts: &[Front], invoked: &Invoked) -> Result<Option<Front>, String> {
+fn front_of(
+    fronts: impl Iterator<Item = Front>,
+    invoked: &Invoked,
+) -> Result<Option<Front>, String> {
     let command = invoked.command().map(|(name, _)| name);
-    let given: Vec<&Front> = fronts
-        .iter()
-        .filter(|front| {
-            let flagged = front
-                .flag
-                .as_ref()
-                .is_some_and(|flag| invoked.flag(flag.name));
-            let commanded = front
-                .command
-                .as_ref()
-                .is_some_and(|given| Some(given.name) == command);
-            flagged || commanded
-        })
-        .collect();
-    let interactive = invoked.interactive();
-    match given.as_slice() {
-        [front] => Ok(Some((*front).clone())),
-        [] => match command {
+    let mut fallback = None;
+    let mut chosen = None;
+    let mut names = Vec::new();
+    for front in fronts {
+        let suitable = if invoked.interactive() {
+            front.terminal
+        } else {
+            front.headless
+        };
+        match (&front.command, &front.flag) {
+            (Some(cmd), _) if Some(cmd.name) == command => {
+                names.push(format!("the command `{}`", cmd.name))
+            }
+            (_, Some(flag)) if invoked.flag(flag.name) => names.push(format!("--{}", flag.name)),
+            (None, None) if suitable && fallback.is_none() => {
+                fallback = Some(front);
+                continue;
+            }
+            _ => continue,
+        }
+        chosen = Some(front);
+    }
+    match names.len() {
+        0 => match command {
             Some(command) => Err(format!(
                 "unknown command `{command}`: no plugin of this build adds it"
             )),
-            None => Ok(fronts
-                .iter()
-                .filter(|front| front.command.is_none() && front.flag.is_none())
-                .find(|front| {
-                    if interactive {
-                        front.terminal
-                    } else {
-                        front.headless
-                    }
-                })
-                .cloned()),
+            None => Ok(fallback),
         },
-        several => {
-            let names: Vec<String> = several
-                .iter()
-                .filter_map(|front| match (&front.command, &front.flag) {
-                    (Some(given), _) if Some(given.name) == command => {
-                        Some(format!("the command `{}`", given.name))
-                    }
-                    (_, Some(flag)) => Some(format!("--{}", flag.name)),
-                    _ => None,
-                })
-                .collect();
-            Err(format!(
-                "{} each choose the front; give one",
-                names.join(" and ")
-            ))
-        }
+        1 => Ok(chosen),
+        _ => Err(format!(
+            "{} each choose the front; give one",
+            names.join(" and ")
+        )),
     }
 }
 
@@ -493,18 +471,23 @@ impl AppCliExt for App {
 }
 
 impl Invoked {
-    /// Whether the command line has the plugin option `--name`.
-    pub fn flag(&self, name: &str) -> bool {
-        self.args.flags.iter().any(|(flag, _)| flag == name)
-    }
-
-    /// The value of the plugin option `--name VALUE`, if given.
-    pub fn flag_value(&self, name: &str) -> Option<&str> {
+    /// The first occurrence, including a flag given without a value.
+    pub(crate) fn option(&self, name: &str) -> Option<&Option<String>> {
         self.args
             .flags
             .iter()
             .find(|(flag, _)| flag == name)
-            .and_then(|(_, value)| value.as_deref())
+            .map(|(_, value)| value)
+    }
+
+    /// Whether the command line has the plugin option `--name`.
+    pub fn flag(&self, name: &str) -> bool {
+        self.option(name).is_some()
+    }
+
+    /// The value of the plugin option `--name VALUE`, if given.
+    pub fn flag_value(&self, name: &str) -> Option<&str> {
+        self.option(name)?.as_deref()
     }
 
     /// The command `rig <command> …` runs and the words after it, if the
@@ -541,16 +524,29 @@ pub(crate) fn refusal(app: &mut App) -> Option<String> {
     if world.contains_resource::<Describing>() {
         return None;
     }
-    let invoked = world.get_resource::<Invoked>().cloned().unwrap_or_default();
-    let front = choose(world);
-    if let Some(why) = refusal_of(world, &invoked) {
+    choose(world);
+    if let Some(why) = flag_refusal(world) {
         return Some(why);
     }
-    (invoked.interactive() && front.is_none()).then(|| {
-        "this build has no front for an interactive terminal: enable an \
-         interactive front plugin, or run with -p or with stdin piped in"
-            .to_owned()
-    })
+    let resumed = world
+        .get_resource::<AppStart>()
+        .is_some_and(|start| start.0 == StartReason::Resumed);
+    let interactive = world
+        .get_resource::<Invoked>()
+        .is_some_and(Invoked::interactive);
+    match world.resource::<Cli>().chosen.as_ref()? {
+        Err(why) => Some(why.clone()),
+        Ok(Some(front)) if front.sessionless && resumed => Some(format!(
+            "the front `{}` keeps no session, so it cannot resume one",
+            front.name
+        )),
+        Ok(None) if interactive => Some(
+            "this build has no front for an interactive terminal: enable an \
+             interactive front plugin, or run with -p or with stdin piped in"
+                .to_owned(),
+        ),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

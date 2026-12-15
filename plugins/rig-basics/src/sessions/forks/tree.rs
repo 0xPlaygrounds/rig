@@ -9,6 +9,7 @@ use rig_core::message::Message;
 use rig_ecs::agent::AgentId;
 use rig_ecs::fork::{ForkBase, ForkedFrom};
 use rig_ecs::session_log::{Never, ReflectSaved};
+use rig_harness::pick::{PickItem, Picker};
 use rig_memory::{LogRecord, Stamp, fork::at_rest, summary_author, summary_in};
 use serde::{Deserialize, Serialize};
 
@@ -194,16 +195,12 @@ pub(super) struct Tree {
     nodes: Vec<Node>,
     roots: Vec<usize>,
     tips: Vec<(Entity, Option<usize>)>,
-    active: Entity,
+    pub active: Entity,
 }
 
-pub(super) struct Row {
-    pub label: String,
-    pub preview: String,
-    pub parent: Option<usize>,
-    pub selected: bool,
-    pub node: Option<usize>,
-    pub tip: Option<Entity>,
+pub(super) enum Row {
+    Message(usize, String),
+    Tip(Entity),
 }
 
 fn same_prefix(source: &Snapshot, child: &Snapshot, base: &ForkBase) -> bool {
@@ -317,8 +314,7 @@ pub(super) fn project_tree(family: &[Snapshot], active: Entity) -> Tree {
                 seq: at.seq,
             };
             let (action, target) = if is_user(&entry) {
-                let text =
-                    rig_core::conversation::Conversation::from_messages([(*entry.message).clone()]);
+                let text = Conversation::from_messages([entry.message.clone()]);
                 let draft = rig_harness::prelude::typed(&text, 0).unwrap_or_default();
                 (
                     Selection::RewindUser {
@@ -436,13 +432,33 @@ impl Tree {
             .collect()
     }
 
-    pub fn rows(
+    pub fn rows<'a>(
         &self,
+        picker: &mut Picker,
+        agent: impl Fn(Entity) -> Option<&'a AgentId>,
         filter: TreeFilter,
         label: impl Fn(&NodeKey, Lineage) -> Option<String>,
     ) -> Vec<Row> {
         let active: HashSet<_> = self.path(self.leaf(self.active)).collect();
         let mut rows = Vec::new();
+        let tip_item = |tip, parent, picker: &mut Picker| {
+            let marker = if tip == self.active {
+                picker.selected = picker.items.len();
+                "● current"
+            } else {
+                "○"
+            };
+            let label = match agent(tip) {
+                Some(id) => format!("{marker} branch tip · {}", id.short()),
+                None => format!("{marker} branch tip"),
+            };
+            picker.items.push(PickItem {
+                label,
+                parent,
+                ..Default::default()
+            });
+            Row::Tip(tip)
+        };
         let mut pending: Vec<_> = self
             .roots
             .iter()
@@ -501,17 +517,15 @@ impl Tree {
                 if node.children.len() > 1 {
                     owner = Some(rows.len());
                 }
-                rows.push(Row {
+                picker.items.push(PickItem {
                     label: format!(
                         "{gutter}{connector}{marker} {role} {}{bookmark} {excerpt}",
                         node.key.id
                     ),
-                    preview: text,
                     parent,
-                    selected: false,
-                    node: Some(index),
-                    tip: None,
+                    ..Default::default()
                 });
+                rows.push(Row::Message(index, text));
             }
             let split = node.children.len() > 1;
             for (at, &child) in node.children.iter().enumerate().rev() {
@@ -531,31 +545,18 @@ impl Tree {
                 };
                 pending.push((child, owner, gutter, connector));
             }
-            for (tip, leaf) in &self.tips {
-                if *leaf == Some(index) {
-                    rows.push(Self::tip_row(*tip, owner, self.active));
+            for &(tip, leaf) in &self.tips {
+                if leaf == Some(index) {
+                    rows.push(tip_item(tip, owner, picker));
                 }
             }
         }
-        rows.extend(
-            self.tips
-                .iter()
-                .filter(|(_, leaf)| leaf.is_none())
-                .map(|(tip, _)| Self::tip_row(*tip, None, self.active)),
-        );
-        rows
-    }
-
-    fn tip_row(tip: Entity, parent: Option<usize>, active: Entity) -> Row {
-        let marker = if tip == active { "● current" } else { "○" };
-        Row {
-            label: format!("{marker} branch tip"),
-            preview: String::new(),
-            parent,
-            selected: tip == active,
-            node: None,
-            tip: Some(tip),
+        for &(tip, leaf) in &self.tips {
+            if leaf.is_none() {
+                rows.push(tip_item(tip, None, picker));
+            }
         }
+        rows
     }
 }
 

@@ -191,7 +191,8 @@ pub enum DecisionPart {
 
 /// A choice alternative value that keeps booleans distinct from strings
 /// (`true` vs `"true"`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(untagged)]
 pub enum ChoiceValue {
     /// JSON boolean choice (`true` or `false`).
     Boolean(bool),
@@ -257,15 +258,6 @@ impl From<String> for ChoiceValue {
 impl From<&str> for ChoiceValue {
     fn from(value: &str) -> Self {
         Self::String(value.to_owned())
-    }
-}
-
-impl Serialize for ChoiceValue {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Boolean(value) => serializer.serialize_bool(*value),
-            Self::String(value) => serializer.serialize_str(value),
-        }
     }
 }
 
@@ -397,16 +389,12 @@ impl Question {
     /// Return a copy of this question with its name set to `name`.
     #[must_use]
     pub fn with_name(mut self, new_name: impl Into<String>) -> Self {
-        self.set_name(new_name.into());
-        self
-    }
-
-    pub(super) fn set_name(&mut self, id: String) {
-        match self {
+        match &mut self {
             Self::Predicate { name, .. } | Self::Choice { name, .. } | Self::Score { name, .. } => {
-                *name = Some(id);
+                *name = Some(new_name.into());
             }
         }
+        self
     }
 
     /// Convenience constructor for a string-instructed predicate question.

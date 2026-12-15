@@ -8,14 +8,14 @@
 //! [`Signed`](rig_core::driver::Signed) + [`AdcCredentials`](crate::AdcCredentials).
 //!
 //! ```no_run
-//! use rig_core::audio_generation::AudioGenerationRequestBuilder;
+//! use rig_core::audio_generation::AudioGenerationRequest;
 //! use rig_vertexai::VertexAi;
 //! use rig_vertexai::google_tts::GoogleTts;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let client = VertexAi::from_env()?;
 //! let model = client.google_tts(GoogleTts::regional("us")?.with_language("en-US"));
-//! let req = AudioGenerationRequestBuilder::new("Hello.", "en-US-Chirp3-HD-Aoede").build();
+//! let req = AudioGenerationRequest::new("Hello.", "en-US-Chirp3-HD-Aoede");
 //! let reply = model.call(req).await?;
 //! # let _ = reply;
 //! # Ok(())
@@ -28,12 +28,12 @@ use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest, AudioGen
 use rig_core::driver::{Exchange, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::operation::AudioGeneration;
-use rig_core::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame};
+use rig_core::wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::VertexAi;
-use crate::client::{validate_https_or_loopback_origin, validate_location};
+use crate::client::{post_json, validate_https_or_loopback_origin, validate_location};
 
 /// Default global Google Cloud Text-to-Speech endpoint.
 pub const DEFAULT_BASE_URL: &str = "https://texttospeech.googleapis.com/v1";
@@ -162,6 +162,15 @@ fn infer_language_from_voice(voice: &str) -> Option<String> {
     }
 }
 
+fn section<const N: usize>(fields: [(&str, Option<Value>); N]) -> Value {
+    Value::Object(
+        fields
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value)))
+            .collect(),
+    )
+}
+
 impl Wire for GoogleTts {
     type Op = AudioGeneration;
     type Payload = Encoded;
@@ -190,47 +199,34 @@ impl Wire for GoogleTts {
             ));
         }
 
-        let mut input = Map::new();
-        input.insert("text".to_owned(), Value::String(request.text));
-        if let Some(instructions) = request.instructions {
-            input.insert("prompt".to_owned(), Value::String(instructions));
-        }
-
-        let mut voice = Map::new();
+        let input = section([
+            ("text", Some(request.text.into())),
+            ("prompt", request.instructions.map(Value::String)),
+        ]);
         let language = self
             .language_code
             .clone()
             .or_else(|| infer_language_from_voice(&request.voice));
-        if let Some(language) = language {
-            voice.insert("languageCode".to_owned(), Value::String(language));
-        }
-        if !request.voice.trim().is_empty() {
-            voice.insert("name".to_owned(), Value::String(request.voice));
-        }
-        if let Some(model) = &self.model {
-            voice.insert("modelName".to_owned(), Value::String(model.clone()));
-        }
-
+        let name = (!request.voice.trim().is_empty()).then_some(request.voice);
+        let voice = section([
+            ("languageCode", language.map(Value::String)),
+            ("name", name.map(Value::String)),
+            ("modelName", self.model.as_deref().map(Value::from)),
+        ]);
         let encoding = cloud_tts_encoding(request.format.as_ref())?;
-        let mut audio_config = Map::new();
-        audio_config.insert(
-            "audioEncoding".to_owned(),
-            Value::String(encoding.to_owned()),
-        );
-        if (request.speed - 1.0).abs() > f32::EPSILON {
-            audio_config.insert(
-                "speakingRate".to_owned(),
-                serde_json::json!(f64::from(request.speed)),
-            );
-        }
-        if let Some(hz) = self.sample_rate_hz {
-            audio_config.insert("sampleRateHertz".to_owned(), Value::from(hz));
-        }
-
+        let speed = (request.speed - 1.0).abs() > f32::EPSILON;
+        let audio_config = section([
+            ("audioEncoding", Some(encoding.into())),
+            (
+                "speakingRate",
+                speed.then(|| f64::from(request.speed).into()),
+            ),
+            ("sampleRateHertz", self.sample_rate_hz.map(Value::from)),
+        ]);
         let mut body = Map::from_iter([
-            ("input".to_owned(), Value::Object(input)),
-            ("voice".to_owned(), Value::Object(voice)),
-            ("audioConfig".to_owned(), Value::Object(audio_config)),
+            ("input".to_owned(), input),
+            ("voice".to_owned(), voice),
+            ("audioConfig".to_owned(), audio_config),
         ]);
         if let Some(additional_params) = request.additional_params {
             let Value::Object(extra_map) = additional_params else {
@@ -241,11 +237,7 @@ impl Wire for GoogleTts {
             rig_core::json_utils::deep_merge(&mut body, extra_map);
         }
 
-        let bytes = serde_json::to_vec(&Value::Object(body))?;
-        let http_request = http::Request::post(uri)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Body::Bytes(bytes))?;
-        Ok(Encoded::new(http_request, Framing::Whole))
+        post_json(uri, &body, Framing::Whole)
     }
 
     fn decoder(&self) -> Self::Decoder {

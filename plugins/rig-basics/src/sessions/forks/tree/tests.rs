@@ -139,13 +139,27 @@ fn verify(tree: &Tree, a: Entity, b: Entity, c: Entity) {
         (TreeFilter::NoTools, 8),
         (TreeFilter::LabeledOnly, 1),
     ] {
-        let rows = tree.rows(filter, |key, _| {
-            (key.origin.0 == "root" && key.id == MessageId::default())
-                .then(|| "bookmark".to_owned())
-        });
-        assert_eq!(rows.iter().filter(|r| r.node.is_some()).count(), count);
-        assert!(
+        let mut picker = Picker::default();
+        let rows = tree.rows(
+            &mut picker,
+            |_| None,
+            filter,
+            |key, _| {
+                (key.origin.0 == "root" && key.id == MessageId::default())
+                    .then(|| "bookmark".to_owned())
+            },
+        );
+        assert_eq!(rows.len(), picker.items.len());
+        assert_eq!(
             rows.iter()
+                .filter(|r| matches!(r, Row::Message(..)))
+                .count(),
+            count
+        );
+        assert!(
+            picker
+                .items
+                .iter()
                 .enumerate()
                 .all(|(i, r)| r.parent.is_none_or(|p| p < i))
         );
@@ -209,9 +223,9 @@ fn mid_turn_tool_row_snaps_to_the_prior_resting_record() {
         })
     ));
     let count = |filter| {
-        tree.rows(filter, |_, _| None)
+        tree.rows(&mut Picker::default(), |_| None, filter, |_, _| None)
             .into_iter()
-            .filter(|row| row.node.is_some())
+            .filter(|row| matches!(row, Row::Message(..)))
             .count()
     };
     assert_eq!(count(TreeFilter::Default), 4);
@@ -399,21 +413,27 @@ fn r1_a_tip_on_a_split_is_a_child_of_the_foldable_split_row() {
     let built = build();
     assert!(built.is_ok(), "{:?}", built.as_ref().err());
     if let Ok((tree, left)) = built {
-        let rows = tree.rows(TreeFilter::All, |_, _| None);
-        let split = rows
+        let mut picker = Picker::default();
+        let rows = tree.rows(&mut picker, |_| None, TreeFilter::All, |_, _| None);
+        assert_eq!(rows.len(), picker.items.len());
+        let split = picker
+            .items
             .iter()
             .position(|row| row.label.contains("assistant m1"));
         assert!(split.is_some());
         assert_eq!(
             rows.iter()
-                .find(|row| row.tip == Some(Entity::PLACEHOLDER))
-                .map(|row| row.parent),
+                .zip(&picker.items)
+                .find(|(row, _)| matches!(row, Row::Tip(tip) if *tip == Entity::PLACEHOLDER))
+                .map(|(_, item)| item.parent),
             Some(split),
             "{:?}",
-            rows.iter()
+            picker
+                .items
+                .iter()
                 .map(|row| (&row.label, row.parent))
                 .collect::<Vec<_>>()
         );
-        assert!(rows.iter().any(|row| row.tip == Some(left)));
+        assert!(matches!(rows.get(picker.selected), Some(Row::Tip(tip)) if *tip == left));
     }
 }

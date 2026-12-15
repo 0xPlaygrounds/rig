@@ -38,7 +38,7 @@ pub struct RerankResult {
 
 /// Ranked documents and normalized provider metadata.
 /// Provider-specific response data is available through [`Self::raw`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RerankResponse {
     /// Reranked results sorted by relevance (highest first).
     pub results: Vec<RerankResult>,
@@ -70,12 +70,7 @@ impl RerankResponse {
     pub fn new(results: Vec<RerankResult>) -> Self {
         Self {
             results,
-            model: None,
-            usage: Usage::default(),
-            provider: String::new(),
-            response_id: None,
-            provider_request_id: None,
-            raw: serde_json::Value::Null,
+            ..Self::default()
         }
     }
 }

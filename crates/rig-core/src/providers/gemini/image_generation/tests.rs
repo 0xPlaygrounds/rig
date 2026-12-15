@@ -196,6 +196,14 @@ fn parts_of_reads_text_and_images_in_order() {
         {"inlineData": {"mimeType": "image/png", "data": "not base64!"}}
     ]}}]});
     assert!(parts_of(&corrupt).is_err());
+    let later_corrupt = json!({"candidates": [{"content": {"parts": [
+        {"inlineData": {"mimeType": "image/png", "data": "AA=="}},
+        {"inlineData": {"mimeType": "image/png", "data": "not base64!"}}
+    ]}}]});
+    assert!(
+        image_of(&later_corrupt).is_err(),
+        "later images are validated"
+    );
 }
 
 #[test]

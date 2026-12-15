@@ -28,14 +28,14 @@ use rig_core::embeddings::{Embedding as Vector, EmbeddingResponse};
 use rig_core::error::EncodeError;
 use rig_core::operation::Embedding;
 use rig_core::wire::{
-    Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame,
+    Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::VertexAi;
 use crate::client::{
-    host_for_location, validate_https_or_loopback_origin, validate_location,
+    host_for_location, post_json, validate_https_or_loopback_origin, validate_location,
     validate_resource_segment,
 };
 use crate::types::completion_response::PROVIDER_NAME;
@@ -89,18 +89,20 @@ impl<'de> Deserialize<'de> for VertexEmbeddingTaskType {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        Ok(match s.as_str() {
-            "RETRIEVAL_QUERY" => Self::RetrievalQuery,
-            "RETRIEVAL_DOCUMENT" => Self::RetrievalDocument,
-            "SEMANTIC_SIMILARITY" => Self::SemanticSimilarity,
-            "CLASSIFICATION" => Self::Classification,
-            "CLUSTERING" => Self::Clustering,
-            "QUESTION_ANSWERING" => Self::QuestionAnswering,
-            "FACT_VERIFICATION" => Self::FactVerification,
-            "CODE_RETRIEVAL_QUERY" => Self::CodeRetrievalQuery,
-            _ => Self::Other(s),
-        })
+        let name = String::deserialize(deserializer)?;
+        Ok([
+            Self::RetrievalQuery,
+            Self::RetrievalDocument,
+            Self::SemanticSimilarity,
+            Self::Classification,
+            Self::Clustering,
+            Self::QuestionAnswering,
+            Self::FactVerification,
+            Self::CodeRetrievalQuery,
+        ]
+        .into_iter()
+        .find(|task| task.as_str() == name)
+        .unwrap_or(Self::Other(name)))
     }
 }
 
@@ -269,19 +271,13 @@ struct PredictionStatistics {
 }
 
 impl PredictionStatistics {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn parsed_token_count(&self) -> Option<u64> {
-        match self.token_count.as_ref()? {
-            Value::Number(n) => n.as_u64().or_else(|| {
-                let f = n.as_f64()?;
-                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    Some(f as u64)
-                } else {
-                    None
-                }
-            }),
-            _ => None,
-        }
+        let count = self.token_count.as_ref()?;
+        count.as_u64().or_else(|| {
+            let f = count.as_f64()?;
+            (f.is_finite() && f >= 0.0 && f.fract() == 0.0).then_some(f as u64)
+        })
     }
 }
 
@@ -326,40 +322,46 @@ impl Wire for PredictEmbedding {
             )));
         }
 
-        let instances: Vec<Value> = texts
-            .into_iter()
-            .map(|content| {
-                let mut obj = Map::new();
-                obj.insert("content".to_owned(), Value::String(content));
-                if let Some(ref task) = self.task_type {
-                    obj.insert(
-                        "task_type".to_owned(),
-                        Value::String(task.as_str().to_owned()),
-                    );
-                }
-                Value::Object(obj)
+        #[derive(Serialize)]
+        struct Instance<'a> {
+            content: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            task_type: Option<&'a VertexEmbeddingTaskType>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Parameters {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            output_dimensionality: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            auto_truncate: Option<bool>,
+        }
+        #[derive(Serialize)]
+        struct Batch<'a> {
+            instances: Vec<Instance<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            parameters: Option<Parameters>,
+        }
+        let instances = texts
+            .iter()
+            .map(|content| Instance {
+                content,
+                task_type: self.task_type.as_ref(),
             })
             .collect();
-
-        let mut root = Map::new();
-        root.insert("instances".to_owned(), Value::Array(instances));
-
-        let mut params = Map::new();
-        if let Some(dim) = self.dimensions {
-            params.insert("outputDimensionality".to_owned(), Value::from(dim));
-        }
-        if let Some(auto_truncate) = self.auto_truncate {
-            params.insert("autoTruncate".to_owned(), Value::Bool(auto_truncate));
-        }
-        if !params.is_empty() {
-            root.insert("parameters".to_owned(), Value::Object(params));
-        }
-
-        let bytes = serde_json::to_vec(&Value::Object(root))?;
-        let request = http::Request::post(endpoint)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Body::Bytes(bytes))?;
-        Ok(Encoded::new(request, Framing::Whole))
+        let parameters =
+            (self.dimensions.is_some() || self.auto_truncate.is_some()).then_some(Parameters {
+                output_dimensionality: self.dimensions,
+                auto_truncate: self.auto_truncate,
+            });
+        post_json(
+            endpoint,
+            &Batch {
+                instances,
+                parameters,
+            },
+            Framing::Whole,
+        )
     }
 
     fn decoder(&self) -> Self::Decoder {

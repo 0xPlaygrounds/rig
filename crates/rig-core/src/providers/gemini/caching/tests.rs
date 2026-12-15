@@ -763,9 +763,12 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
     use crate::providers::gemini::cached_content::{
         CacheExpiry, CachedContentRequest, NewCachedContent,
     };
-    use crate::providers::gemini::model_listing::Models;
-    use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
-    use crate::transcription::TranscriptionRequestBuilder;
+    use crate::providers::gemini::{
+        CachedContents, GeminiConfig, Models, VerifyKey, completion::GenerateContent,
+        embedding::Embeddings, image_generation::Images, interactions_api::Interactions,
+        transcription::Transcriptions,
+    };
+    use crate::transcription::TranscriptionRequest;
     use crate::wire::{Mode, Wire};
 
     const KEY: &str = "not-a-real-gemini-key";
@@ -777,38 +780,32 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
         );
         assert_eq!(header, Some(KEY), "{wire} sent no key header");
     };
-    let gemini = GeminiConfig::new(KEY);
-    let completion = || CompletionRequest::new("probe");
-    let cached = gemini.cached_contents();
+    let provider = || GeminiConfig::new(KEY);
+    let generate = GenerateContent::new(provider(), MODEL);
+    let completion = |mode| generate.encode(CompletionRequest::new("probe"), mode);
+    let cached = CachedContents::new(provider());
     let cache = |request| cached.encode(request, Mode::Unary);
     let name = || "cachedContents/abc".to_owned();
-    let mut encoded = vec![
-        (
-            "completion",
-            gemini.completion(MODEL).encode(completion(), Mode::Unary),
-        ),
-        (
-            "streaming completion",
-            gemini
-                .completion(MODEL)
-                .encode(completion(), Mode::Streaming),
-        ),
+    let encoded = [
+        ("completion", completion(Mode::Unary)),
+        ("streaming completion", completion(Mode::Streaming)),
         (
             "interactions",
-            gemini.interactions(MODEL).encode(completion(), Mode::Unary),
+            Interactions::new(provider(), MODEL)
+                .encode(CompletionRequest::new("probe"), Mode::Unary),
         ),
         (
             "embedding",
-            gemini
-                .embedding("gemini-embedding-001", None)
+            Embeddings::new(provider(), "gemini-embedding-001", None)
                 .encode(vec!["probe".to_owned()], Mode::Unary),
         ),
         (
             "transcription",
-            gemini.transcription(MODEL).encode(
-                TranscriptionRequestBuilder::new(b"audio".to_vec()).build(),
-                Mode::Unary,
-            ),
+            Transcriptions {
+                provider: provider(),
+                model: MODEL.into(),
+            }
+            .encode(TranscriptionRequest::new(b"audio".to_vec()), Mode::Unary),
         ),
         (
             "cache create",
@@ -832,19 +829,29 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
         (
             "model listing",
             Models {
-                provider: gemini.clone(),
+                provider: provider(),
             }
             .encode(None, Mode::Unary),
         ),
-    ];
-    encoded.push((
-        "image generation",
-        gemini.image_generation(MODEL).encode(
-            crate::image_generation::ImageGenerationRequestBuilder::new("probe").build(),
-            Mode::Unary,
+        (
+            "image generation",
+            Images {
+                provider: provider(),
+                model: MODEL.into(),
+            }
+            .encode(
+                crate::image_generation::ImageGenerationRequest::new("probe"),
+                Mode::Unary,
+            ),
         ),
-    ));
-    encoded.push(("credential check", gemini.verify().encode((), Mode::Unary)));
+        (
+            "credential check",
+            VerifyKey {
+                provider: provider(),
+            }
+            .encode((), Mode::Unary),
+        ),
+    ];
     for (wire, encoded) in encoded {
         let request = encoded.expect("the request encodes").request;
         let header = request
@@ -857,7 +864,7 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
     // The second conversation on a prefix makes a cache, on a request the
     // caching transport builds without a wire.
     let spy = KeySpy::default();
-    let model = crate::driver::Model::new(GenerateContent::new(gemini, MODEL), spy.clone())
+    let model = crate::driver::Model::new(generate, spy.clone())
         .caching(&CacheBook::new(AutoCache::default()));
     for n in 0..2 {
         let request = CompletionRequest::new(format!("question {n}")).preamble("x".repeat(8192));

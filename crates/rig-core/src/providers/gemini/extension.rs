@@ -31,7 +31,7 @@ use crate::completion::{
     IntoOpt, MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
 };
 
-use super::ImageSize;
+pub use super::image_generation::ImageConfig;
 
 /// The API name of the GenerateContent route.
 const GENERATE_CONTENT: &str = "gemini.generate_content";
@@ -272,38 +272,6 @@ pub enum MediaResolution {
     /// `MEDIA_RESOLUTION_HIGH`.
     #[serde(rename = "MEDIA_RESOLUTION_HIGH")]
     High,
-}
-
-/// How generated images are shaped.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImageConfig {
-    /// `aspectRatio`, such as `"16:9"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub aspect_ratio: Option<String>,
-    /// `imageSize`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_size: Option<ImageSize>,
-}
-
-impl ImageConfig {
-    /// No entry set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// `aspectRatio`.
-    pub fn aspect_ratio(mut self, ratio: impl Into<String>) -> Self {
-        self.aspect_ratio = Some(ratio.into());
-        self
-    }
-
-    /// `imageSize`.
-    pub fn image_size(mut self, size: ImageSize) -> Self {
-        self.image_size = Some(size);
-        self
-    }
 }
 
 /// How generated speech sounds: one voice, or one per speaker.

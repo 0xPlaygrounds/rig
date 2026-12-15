@@ -441,7 +441,7 @@ fn azure_transcribes_rather_than_translates() {
         .with_api_version("2024-10-21")
         .transcription("whisper")
         .encode(
-            crate::transcription::TranscriptionRequestBuilder::new(b"RIFF".to_vec()).build(),
+            crate::transcription::TranscriptionRequest::new(b"RIFF".to_vec()),
             Mode::Unary,
         )
         .expect("the request encodes");
@@ -761,9 +761,8 @@ fn the_huggingface_image_body_is_the_routers_own_shape() {
 /// refused before anything is sent.
 #[test]
 fn reference_images_are_refused() {
-    let request = crate::image_generation::ImageGenerationRequestBuilder::new("a cat")
-        .image(crate::message::Image::default())
-        .build();
+    let request = crate::image_generation::ImageGenerationRequest::new("a cat")
+        .image(crate::message::Image::default());
     let refused = OpenAIConfig::with_key(&crate::providers::openai::wire::OPENAI, "key")
         .image_generation("gpt-image-1")
         .encode(request, Mode::Unary);

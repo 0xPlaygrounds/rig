@@ -106,6 +106,11 @@ enum Work {
     },
 }
 
+/// Takes only the items already queued, so a busy producer cannot hold the frame.
+pub(crate) fn arrived<T>(items: &Receiver<T>) -> impl Iterator<Item = T> + '_ {
+    std::iter::from_fn(move || items.try_recv().ok()).take(items.len())
+}
+
 impl Running {
     /// Spawns `work` on `pool`; it ends as a [`Done<T>`] on the entity, and
     /// wakes the loop.
@@ -205,11 +210,7 @@ impl Running {
         match &mut self.0 {
             Work::Task(task) => check_ready(task).is_some(),
             Work::Stream { items, task } => {
-                // Only what came before this look, as in `finish`.
-                let came = items.len();
-                std::iter::from_fn(|| items.try_recv().ok())
-                    .take(came)
-                    .for_each(drop);
+                arrived(items).for_each(drop);
                 check_ready(task).is_some()
             }
         }
@@ -367,13 +368,11 @@ pub(crate) fn finish<F: QueryFilter>(
                 }
             }
             Work::Stream { items, task } => {
-                // Every item was sent before the task ended. Only what came
-                // before this look is taken, so a source that keeps sending
-                // never holds the frame.
+                // Check completion first so the final batch includes every send.
                 let ended = check_ready(task).is_some();
-                let came = items.len();
+                let batch = arrived(items);
                 let mut entity = commands.entity(entity);
-                for insert in std::iter::from_fn(|| items.try_recv().ok()).take(came) {
+                for insert in batch {
                     entity.queue(insert);
                 }
                 if ended {

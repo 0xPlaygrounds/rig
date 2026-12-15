@@ -70,11 +70,11 @@ use super::effects::{Effects, Handler, HandlerOutput};
 use super::fork::{Forking, make_forks};
 use super::inbox::{Inboxes, Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
 use super::requests::RequestOf;
-use super::restore::{Interrupted, answer_interrupted, mark_started, stop_restored};
+use super::restore::{Interrupted, answer_interrupted, mark_call, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
 use super::tasks::{Running, Wake, drain_or_drop, finish};
 use super::tools::{
-    CallHandler, Footprint, InReply, ToolRequest, ToolStart, ToolStarts, complete_calls,
+    CallHandler, Footprint, InReply, Serves, ToolRequest, ToolStarts, complete_calls,
     compute_footprints, refuse_calls,
 };
 use super::turn::{
@@ -667,17 +667,24 @@ pub struct EffectRecorded(pub EffectRecord);
 #[reflect(Component, Default)]
 pub struct Waiting;
 
+/// Calls eligible for a gate decision, including the kernel's fallbacks
+/// for interrupted and waiting calls.
+#[derive(QueryFilter)]
+pub(crate) struct PendingDecision {
+    _admitted: With<Admitted>,
+    _started: Without<Started>,
+    _outcome: Without<Outcome>,
+    _holds: Without<Holds>,
+    _settled: Without<Settled>,
+}
+
 /// A gate's filter. Matches [`Admitted`] effects without [`Waiting`],
 /// [`Started`], [`Outcome`], [`Holds`], [`Settled`], [`SupersededBy`] or
 /// [`Interrupted`].
 #[derive(QueryFilter)]
 pub struct ReadyToStart {
-    _admitted: With<Admitted>,
+    _pending: PendingDecision,
     _waiting: Without<Waiting>,
-    _started: Without<Started>,
-    _outcome: Without<Outcome>,
-    _holds: Without<Holds>,
-    _settled: Without<Settled>,
     _superseded_by: Without<SupersededBy>,
     _interrupted: Without<Interrupted>,
 }
@@ -1229,23 +1236,19 @@ fn apply_decisions(
         .collect();
     decided.sort_unstable();
     for (_, entity) in decided {
-        commands.queue(move |world: &mut World| apply_decision(world, entity));
+        commands.entity(entity).queue_silenced(apply_decision);
     }
 }
 
-/// Applies `entity`'s decision as its [`Outcome`] at once, as Start
-/// would, unless it was answered, settled, or nobody decided it.
-pub(crate) fn apply_decision(world: &mut World, entity: Entity) {
-    let Ok(mut effect) = world.get_entity_mut(entity) else {
-        return;
-    };
-    if effect.contains::<Settled>() {
+/// Applies the effect's decision unless it was answered or settled meanwhile.
+pub(crate) fn apply_decision(mut effect: EntityWorldMut) {
+    if effect.contains::<Settled>() || effect.contains::<Outcome>() {
         return;
     }
     let decided = effect
         .get::<Decision>()
         .and_then(|decision| decision.0.clone());
-    let Some((outcome, by)) = decided.filter(|_| !effect.contains::<Outcome>()) else {
+    let Some((outcome, by)) = decided else {
         return;
     };
     if let Some(mut record) = effect.get_mut::<Effect>() {
@@ -1296,7 +1299,7 @@ fn start(
     agents: Query<&AgentId>,
     (turns, replies, inboxes): (
         Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
-        Query<ReplyCall>,
+        Query<ReplyCall, With<Decision>>,
         Inboxes,
     ),
     tools: ToolStarts,
@@ -1323,18 +1326,20 @@ fn start(
     let mut ready: Vec<_> = ready
         .iter_mut()
         .filter(|item| {
-            let turn = item.of.and_then(|of| turns.get(of.0).ok());
-            let stopping = turn
-                .and_then(|(_, _, _, ending)| ending)
-                .is_some_and(TurnOutcome::is_stopping);
+            if item.message || item.decision.is_decided() {
+                return false;
+            }
+            let Some((&TurnOf(agent), state, calls, ending)) =
+                item.of.and_then(|of| turns.get(of.0).ok())
+            else {
+                return true;
+            };
             let steered = item.tool.is_some()
-                && turn.is_some_and(|(&TurnOf(agent), state, calls, _)| {
-                    state.reply.is_some_and(|reply| {
-                        inboxes.user_steering(agent)
-                            && is_reply_call(item.entity, reply, calls, &replies)
-                    })
+                && state.reply.is_some_and(|reply| {
+                    inboxes.user_steering(agent)
+                        && is_reply_call(item.entity, reply, calls, &replies)
                 });
-            !item.message && !item.decision.is_decided() && !stopping && !steered
+            !steered && !ending.is_some_and(TurnOutcome::is_stopping)
         })
         .collect();
     ready.sort_unstable_by_key(|item| item.effect.id());
@@ -1344,17 +1349,18 @@ fn start(
     // effect starts: a restart could not tell that it may have run. An
     // effect of no reply has no place to mark, but it too waits for that
     // write.
-    let changing: Vec<_> = (ready.iter())
+    let mut changing = ready
+        .iter()
         .filter(|item| changes(item.tool.is_some(), item.footprint))
-        .collect();
+        .peekable();
     let mut unsaved = None;
-    if !changing.is_empty() {
+    if changing.peek().is_some() {
         let mut conversations = saving.p1();
         for item in changing {
             if let (Some(agent), Some(tool), Some(at)) = (item.agent, item.tool, item.in_reply)
                 && let Ok(mut conversation) = conversations.get_mut(agent.0)
             {
-                mark_started(&mut conversation, (&tool.call.id, at.at()));
+                mark_call(&mut conversation, (&tool.call.id, at.at()), None);
             }
         }
         if let Some(agent) = saving.p0().save() {
@@ -1425,9 +1431,14 @@ fn start(
                 _,
             ) => (handler.clone(), kind.clone()),
             (_, Some(ToolRequest { call })) => {
-                match tools.start(call, item.handler, agent, item.from_caller) {
-                    ToolStart::Run(handler, kind) => (handler, kind),
-                    ToolStart::Open(open, tool) => {
+                // Recheck access at Start, even for a handler replaced in Prepare.
+                match (tools.tool(call, agent, item.from_caller), item.handler) {
+                    (Ok(_), Some(CallHandler(handler)))
+                    | (Ok((_, Serves::Handler(handler))), None) => {
+                        (handler.clone(), EffectKind::from(call))
+                    }
+                    (Ok((tool, Serves::Open(open))), None) => {
+                        let open = *open;
                         commands.queue(move |world: &mut World| {
                             if let Err(report) = open(world, tool, entity, Started { at })
                                 && let Ok(mut call) = world.get_entity_mut(entity)
@@ -1437,7 +1448,7 @@ fn start(
                         });
                         continue;
                     }
-                    ToolStart::Refused(report) => {
+                    (Err((report, _)), _) => {
                         started.try_insert_if_new(Outcome(Err(report)));
                         continue;
                     }
@@ -1609,15 +1620,13 @@ pub(crate) fn release(commands: &mut Commands, holds: Option<&Holds>) {
 /// it is answered with its [`IfStopped`], else `why`, unless it has an
 /// answer, its work is cancelled for `reason`, and its record is written.
 pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str, reason: CancelReason) {
-    let unsettled = world
-        .get_entity(entity)
-        .is_ok_and(|effect| effect.contains::<Effect>() && !effect.contains::<Settled>());
-    if !unsettled {
+    let Ok(mut effect) = world.get_entity_mut(entity) else {
+        return;
+    };
+    if !effect.contains::<Effect>() || effect.contains::<Settled>() {
         return;
     }
-    if let Ok(mut effect) = world.get_entity_mut(entity) {
-        effect.despawn_related::<Holds>();
-    }
+    effect.despawn_related::<Holds>();
     let Ok(mut effect) = world.get_entity_mut(entity) else {
         return;
     };

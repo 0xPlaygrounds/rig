@@ -46,44 +46,11 @@ impl Default for GenerationConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-enum OptionalGenerationOverride<T> {
-    #[default]
-    Inherit,
-    Set(T),
-    Disable,
-}
-
-impl<'de, T> Deserialize<'de> for OptionalGenerationOverride<T>
-where
-    T: Deserialize<'de>,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Option::<T>::deserialize(deserializer).map(|value| match value {
-            Some(value) => Self::Set(value),
-            None => Self::Disable,
-        })
-    }
-}
-
-impl<T> OptionalGenerationOverride<T> {
-    fn resolve(self, default: Option<T>) -> Option<T> {
-        match self {
-            Self::Inherit => default,
-            Self::Set(value) => Some(value),
-            Self::Disable => None,
-        }
-    }
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RequestGenerationOverrides {
-    top_k: OptionalGenerationOverride<usize>,
-    top_p: OptionalGenerationOverride<f64>,
+    top_k: Option<usize>,
+    top_p: Option<f64>,
     seed: Option<u64>,
     repeat_penalty: Option<f32>,
     repeat_last_n: Option<usize>,
@@ -101,17 +68,30 @@ pub(crate) fn effective_generation(
     let overrides = params
         .deserialize::<RequestGenerationOverrides>()
         .map_err(|error| CandleError::InvalidGeneration(error.to_string()))?;
+    // Missing keys inherit the defaults. Explicit null disables the cutoff.
     let generation = GenerationConfig {
         max_tokens: request.max_tokens.unwrap_or(defaults.max_tokens),
         temperature: request.temperature.unwrap_or(defaults.temperature),
-        top_k: overrides.top_k.resolve(defaults.top_k),
-        top_p: overrides.top_p.resolve(defaults.top_p),
+        top_k: if params.get("top_k").is_some() {
+            overrides.top_k
+        } else {
+            defaults.top_k
+        },
+        top_p: if params.get("top_p").is_some() {
+            overrides.top_p
+        } else {
+            defaults.top_p
+        },
         seed: overrides.seed.unwrap_or(defaults.seed),
         repeat_penalty: overrides.repeat_penalty.unwrap_or(defaults.repeat_penalty),
         repeat_last_n: overrides.repeat_last_n.unwrap_or(defaults.repeat_last_n),
     };
     validate_generation(&generation, Some(vocab_size))?;
     Ok(generation)
+}
+
+pub(crate) fn valid_top_p(top_p: f64) -> bool {
+    top_p.is_finite() && 0.0 < top_p && top_p <= 1.0
 }
 
 pub(crate) fn validate_generation(
@@ -136,7 +116,7 @@ pub(crate) fn validate_generation(
         ));
     }
     if let Some(top_p) = generation.top_p
-        && !(top_p.is_finite() && 0.0 < top_p && top_p <= 1.0)
+        && !valid_top_p(top_p)
     {
         return Err(CandleError::InvalidGeneration(
             "top_p must be finite and in (0, 1]".to_string(),
@@ -151,27 +131,13 @@ pub(crate) fn validate_generation(
 }
 
 pub(crate) fn sampling(config: &GenerationConfig) -> Sampling {
-    if config.temperature == 0.0 {
-        Sampling::ArgMax
-    } else {
-        match (config.top_k, config.top_p) {
-            (Some(k), Some(p)) => Sampling::TopKThenTopP {
-                k,
-                p,
-                temperature: config.temperature,
-            },
-            (Some(k), None) => Sampling::TopK {
-                k,
-                temperature: config.temperature,
-            },
-            (None, Some(p)) => Sampling::TopP {
-                p,
-                temperature: config.temperature,
-            },
-            (None, None) => Sampling::All {
-                temperature: config.temperature,
-            },
-        }
+    let temperature = config.temperature;
+    match (config.top_k, config.top_p) {
+        _ if temperature == 0.0 => Sampling::ArgMax,
+        (Some(k), Some(p)) => Sampling::TopKThenTopP { k, p, temperature },
+        (Some(k), None) => Sampling::TopK { k, temperature },
+        (None, Some(p)) => Sampling::TopP { p, temperature },
+        (None, None) => Sampling::All { temperature },
     }
 }
 
@@ -243,13 +209,6 @@ use crate::types::{CandleCompletionResponse, FinishReason};
 /// Maximum cached quantized weight clones retained per model for reuse across requests.
 const MAX_POOLED_WEIGHTS: usize = 4;
 
-enum GenerationStep {
-    /// A token was sampled. Some token sequences need more IDs before they decode to valid UTF-8.
-    Token(Option<String>),
-    /// Generation and incremental decoding are complete.
-    Finished(CandleCompletionResponse),
-}
-
 pub(crate) struct IncrementalTextDecoder<'a> {
     tokenizer: &'a Tokenizer,
     stream: DecodeStream<
@@ -315,13 +274,6 @@ impl<'a> IncrementalTextDecoder<'a> {
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
-}
-
-enum TextAccumulator<'a> {
-    /// Non-streaming or turn-buffered generation: decode all generated tokens once at the end.
-    Buffered(&'a Tokenizer),
-    /// Streaming generation: decode incrementally as each token is sampled.
-    Streaming(IncrementalTextDecoder<'a>),
 }
 
 /// Deterministic seeded PRNG (SplitMix64) driven strictly by `generation.seed`.
@@ -421,45 +373,25 @@ impl Sampler {
             }
         }
 
-        match self.sampling {
-            Sampling::ArgMax => argmax(&self.logits),
-            Sampling::All { temperature } => {
-                let sum = softmax_in_place(&mut self.logits, temperature)?;
-                Ok(sample_linear(&self.logits, sum, self.rng.next_f32()))
+        let (temperature, top_k, top_p) = match self.sampling {
+            Sampling::ArgMax => return argmax(&self.logits),
+            Sampling::All { temperature } | Sampling::GumbelSoftmax { temperature } => {
+                (temperature, None, None)
             }
-            Sampling::TopK { k, temperature } => {
-                let sum = softmax_in_place(&mut self.logits, temperature)?;
-                if k >= self.logits.len() {
-                    Ok(sample_linear(&self.logits, sum, self.rng.next_f32()))
-                } else {
-                    self.sample_top_k(k)
-                }
-            }
-            Sampling::TopP { p, temperature } => {
-                let sum = softmax_in_place(&mut self.logits, temperature)?;
-                if p <= 0.0 || p >= 1.0 {
-                    Ok(sample_linear(&self.logits, sum, self.rng.next_f32()))
-                } else {
-                    self.sample_top_p(p as f32)
-                }
-            }
-            Sampling::TopKThenTopP { k, p, temperature } => {
-                let sum = softmax_in_place(&mut self.logits, temperature)?;
-                if k >= self.logits.len() {
-                    if p <= 0.0 || p >= 1.0 {
-                        Ok(sample_linear(&self.logits, sum, self.rng.next_f32()))
-                    } else {
-                        self.sample_top_p(p as f32)
-                    }
-                } else {
-                    self.sample_top_k_top_p(k, p as f32)
-                }
-            }
-            Sampling::GumbelSoftmax { temperature } => {
-                let sum = softmax_in_place(&mut self.logits, temperature)?;
-                Ok(sample_linear(&self.logits, sum, self.rng.next_f32()))
-            }
+            Sampling::TopK { k, temperature } => (temperature, Some(k), None),
+            Sampling::TopP { p, temperature } => (temperature, None, Some(p)),
+            Sampling::TopKThenTopP { k, p, temperature } => (temperature, Some(k), Some(p)),
+        };
+        let sum = softmax_in_place(&mut self.logits, temperature)?;
+        if let Some(k) = top_k.filter(|&k| k < self.logits.len()) {
+            return self.sample_top_k(k, top_p);
         }
+        if let Some(p) = top_p
+            && !(p <= 0.0 || p >= 1.0)
+        {
+            return self.sample_top_p(p as f32);
+        }
+        Ok(sample_linear(&self.logits, sum, self.rng.next_f32()))
     }
 
     fn fill_all_candidates(&mut self) {
@@ -470,15 +402,6 @@ impl Sampler {
                 .enumerate()
                 .map(|(idx, &prob)| (prob, idx as u32)),
         );
-    }
-
-    fn sample_top_k(&mut self, k: usize) -> Result<u32, CandleError> {
-        self.fill_all_candidates();
-        let (top, _, _) = self
-            .candidates
-            .select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
-        let sum: f32 = top.iter().map(|&(prob, _)| prob).sum();
-        Ok(sample_pairs(top, sum, self.rng.next_f32()))
     }
 
     fn sample_top_p(&mut self, top_p: f32) -> Result<u32, CandleError> {
@@ -503,12 +426,13 @@ impl Sampler {
         Ok(sample_pairs(keep, keep_sum, self.rng.next_f32()))
     }
 
-    fn sample_top_k_top_p(&mut self, k: usize, top_p: f32) -> Result<u32, CandleError> {
+    fn sample_top_k(&mut self, k: usize, top_p: Option<f64>) -> Result<u32, CandleError> {
         self.fill_all_candidates();
         let (top, _, _) = self
             .candidates
             .select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
         let sum_k: f32 = top.iter().map(|&(prob, _)| prob).sum();
+        let top_p = top_p.unwrap_or_default() as f32;
         if top_p <= 0.0 || top_p >= sum_k {
             return Ok(sample_pairs(top, sum_k, self.rng.next_f32()));
         }
@@ -610,26 +534,6 @@ fn sample_pairs(candidates: &[(f32, u32)], sum: f32, u: f32) -> u32 {
     last
 }
 
-struct GenerationSession<'a> {
-    loaded: &'a LoadedModel,
-    generation: GenerationConfig,
-    cancellation: &'a CancellationSignal,
-    accumulator: TextAccumulator<'a>,
-    weights: SessionWeights<'a>,
-    logits: Tensor,
-    sampler: Sampler,
-    prompt_tokens: usize,
-    max_tokens: usize,
-    effective_max_tokens: u64,
-    all_tokens: Vec<u32>,
-    generated_tokens: usize,
-    finish_reason: Option<FinishReason>,
-    started: Instant,
-    prefill_duration: Duration,
-    time_to_first_token: Option<Duration>,
-    delivery_duration: Duration,
-}
-
 enum SessionWeights<'a> {
     Safetensors {
         model: &'a Llama,
@@ -645,27 +549,30 @@ enum SessionWeights<'a> {
     },
 }
 
+fn return_weights<T>(pool: &Mutex<Vec<T>>, model: &mut Option<T>, clear: impl FnOnce(&mut T)) {
+    if let Some(mut weights) = model.take() {
+        clear(&mut weights);
+        let mut guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() < MAX_POOLED_WEIGHTS {
+            guard.push(weights);
+        }
+    }
+}
+
+fn checkout<T: Clone>(pool: &Mutex<Vec<T>>, template: &T) -> T {
+    let cached = pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
+    cached.unwrap_or_else(|| template.clone())
+}
+
 impl Drop for SessionWeights<'_> {
     fn drop(&mut self) {
         match self {
             Self::Safetensors { .. } => {}
             Self::QuantizedLlama { model, pool } => {
-                if let Some(mut weights) = model.take() {
-                    weights.clear_kv_cache();
-                    let mut guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
-                    if guard.len() < MAX_POOLED_WEIGHTS {
-                        guard.push(weights);
-                    }
-                }
+                return_weights(pool, model, |m| m.clear_kv_cache())
             }
             Self::QuantizedQwen3 { model, pool } => {
-                if let Some(mut weights) = model.take() {
-                    weights.clear_kv_cache();
-                    let mut guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
-                    if guard.len() < MAX_POOLED_WEIGHTS {
-                        guard.push(weights);
-                    }
-                }
+                return_weights(pool, model, |m| m.clear_kv_cache())
             }
         }
     }
@@ -674,256 +581,22 @@ impl Drop for SessionWeights<'_> {
 impl SessionWeights<'_> {
     fn forward(&mut self, input: &Tensor, position: usize) -> Result<Tensor, CandleError> {
         match self {
-            Self::Safetensors { model, cache } => model
-                .forward(input, position, cache)
-                .and_then(|tensor| tensor.squeeze(0)),
-            Self::QuantizedLlama { model, .. } => {
-                let Some(model) = model.as_mut() else {
-                    return Err(CandleError::Inference(
-                        "quantized Llama weights unavailable".to_string(),
-                    ));
-                };
-                model
-                    .forward(input, position)
-                    .and_then(|tensor| tensor.squeeze(0))
-            }
-            Self::QuantizedQwen3 { model, .. } => {
-                let Some(model) = model.as_mut() else {
-                    return Err(CandleError::Inference(
-                        "quantized Qwen3 weights unavailable".to_string(),
-                    ));
-                };
-                model
-                    .forward(input, position)
-                    .and_then(|tensor| tensor.squeeze(0))
-            }
+            Self::Safetensors { model, cache } => model.forward(input, position, cache),
+            Self::QuantizedLlama { model, .. } => model
+                .as_mut()
+                .ok_or_else(|| {
+                    CandleError::Inference("quantized Llama weights unavailable".to_string())
+                })?
+                .forward(input, position),
+            Self::QuantizedQwen3 { model, .. } => model
+                .as_mut()
+                .ok_or_else(|| {
+                    CandleError::Inference("quantized Qwen3 weights unavailable".to_string())
+                })?
+                .forward(input, position),
         }
+        .and_then(|tensor| tensor.squeeze(0))
         .map_err(|error| CandleError::Inference(error.to_string()))
-    }
-}
-
-impl<'a> GenerationSession<'a> {
-    pub(crate) fn new(
-        loaded: &'a LoadedModel,
-        payload: &CandleRequest,
-        cancellation: &'a CancellationSignal,
-        streaming: bool,
-    ) -> Result<Self, CandleError> {
-        let CandleRequest { request, params } = payload;
-        // Hosted tools have no local form.
-        if params.get("tools").is_some() {
-            return Err(CandleError::UnsupportedFeature(
-                "provider-native hosted tools".to_string(),
-            ));
-        }
-        // A prepared request names the loaded checkpoint; any other model is
-        // an override this runtime cannot serve.
-        if let Some(model) = request
-            .model
-            .as_deref()
-            .filter(|model| *model != loaded.model_id)
-        {
-            return Err(CandleError::UnsupportedFeature(format!(
-                "model override `{model}`; byte-loaded models do not support request-time model selection"
-            )));
-        }
-        let prompt = crate::protocol::render_prompt(request, loaded.profile.definition.protocol)?;
-        let generation = effective_generation(
-            request,
-            params,
-            &loaded.generation,
-            loaded.profile.vocab_size,
-        )?;
-        let encoding = loaded
-            .tokenizer
-            .encode(prompt, false)
-            .map_err(|error| CandleError::TokenizerEncoding(error.to_string()))?;
-        let prompt_ids = encoding.get_ids();
-        if prompt_ids.is_empty() {
-            return Err(CandleError::TokenizerEncoding(
-                "the rendered prompt produced no tokens".to_string(),
-            ));
-        }
-        let max_tokens = effective_output_limit(
-            prompt_ids.len(),
-            generation.max_tokens,
-            loaded.profile.context_limit,
-        )?;
-        let effective_max_tokens =
-            u64::try_from(max_tokens).map_err(|_| CandleError::NumericConversion {
-                field: "effective_max_tokens",
-                value: u64::MAX,
-            })?;
-
-        check_cancellation(cancellation)?;
-        let started = Instant::now();
-        let device = loaded.runtime.device();
-        let input = Tensor::new(prompt_ids, device)
-            .and_then(|tensor| tensor.unsqueeze(0))
-            .map_err(|error| CandleError::Inference(error.to_string()))?;
-        let mut weights = match &loaded.model {
-            LoadedWeights::Safetensors { model, base_cache } => SessionWeights::Safetensors {
-                model,
-                cache: base_cache.clone(),
-            },
-            LoadedWeights::QuantizedLlama { template, pool } => {
-                let model = pool
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop()
-                    .unwrap_or_else(|| template.clone());
-                SessionWeights::QuantizedLlama {
-                    model: Some(model),
-                    pool,
-                }
-            }
-            LoadedWeights::QuantizedQwen3 { template, pool } => {
-                let model = pool
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop()
-                    .unwrap_or_else(|| template.clone());
-                SessionWeights::QuantizedQwen3 {
-                    model: Some(model),
-                    pool,
-                }
-            }
-        };
-        check_cancellation(cancellation)?;
-        let logits = weights.forward(&input, 0)?;
-        let prefill_duration = started.elapsed();
-        let sampler = Sampler::new(generation.seed, sampling(&generation));
-        let mut all_tokens =
-            Vec::with_capacity(prompt_ids.len().saturating_add(max_tokens.min(4096)));
-        all_tokens.extend_from_slice(prompt_ids);
-        let accumulator = if streaming {
-            TextAccumulator::Streaming(IncrementalTextDecoder::new(&loaded.tokenizer))
-        } else {
-            TextAccumulator::Buffered(&loaded.tokenizer)
-        };
-
-        Ok(Self {
-            loaded,
-            sampler,
-            accumulator,
-            weights,
-            logits,
-            prompt_tokens: prompt_ids.len(),
-            max_tokens,
-            effective_max_tokens,
-            all_tokens,
-            generated_tokens: 0,
-            finish_reason: None,
-            started,
-            prefill_duration,
-            time_to_first_token: None,
-            delivery_duration: Duration::ZERO,
-            generation,
-            cancellation,
-        })
-    }
-
-    fn next_token(&mut self) -> Result<GenerationStep, CandleError> {
-        check_cancellation(self.cancellation)?;
-
-        if self.finish_reason.is_some() {
-            return self.finish();
-        }
-
-        let recent = if self.generation.repeat_penalty != 1.0 && self.generation.repeat_last_n > 0 {
-            recent_tokens(&self.all_tokens, self.generation.repeat_last_n)
-        } else {
-            &[]
-        };
-        let token = self
-            .sampler
-            .sample(&self.logits, self.generation.repeat_penalty, recent)?;
-        self.generated_tokens = self.generated_tokens.checked_add(1).ok_or_else(|| {
-            CandleError::Inference("generated token count overflowed usize".to_string())
-        })?;
-        if self.time_to_first_token.is_none() {
-            self.time_to_first_token = Some(self.started.elapsed());
-        }
-
-        if self.loaded.profile.stop_tokens.contains(&token) {
-            self.finish_reason = Some(FinishReason::Eos);
-            return Ok(GenerationStep::Token(None));
-        }
-
-        // The sequence holds the prompt and every earlier non-EOS token, so
-        // its length is this token's cache position.
-        let position = self.all_tokens.len();
-        self.all_tokens.push(token);
-        let fragment = match &mut self.accumulator {
-            TextAccumulator::Buffered(_) => None,
-            TextAccumulator::Streaming(decoder) => decoder.push(token)?,
-        };
-
-        if self.generated_tokens >= self.max_tokens {
-            self.finish_reason = Some(FinishReason::MaxTokens);
-        } else {
-            check_cancellation(self.cancellation)?;
-            let next = Tensor::from_slice(&[token], (1, 1), self.loaded.runtime.device())
-                .map_err(|error| CandleError::Inference(error.to_string()))?;
-            self.logits = self.weights.forward(&next, position)?;
-        }
-
-        Ok(GenerationStep::Token(fragment))
-    }
-
-    pub(crate) fn finish(&mut self) -> Result<GenerationStep, CandleError> {
-        if let TextAccumulator::Streaming(decoder) = &mut self.accumulator
-            && let Some(suffix) = decoder.finish()?
-        {
-            return Ok(GenerationStep::Token(Some(suffix)));
-        }
-
-        let finish_reason = self.finish_reason.ok_or_else(|| {
-            CandleError::Inference("generation finished without a finish reason".to_string())
-        })?;
-        let prompt_tokens = u64::try_from(self.prompt_tokens).map_err(|_| {
-            CandleError::Inference("prompt token count does not fit in u64".to_string())
-        })?;
-        let generated_tokens = u64::try_from(self.generated_tokens).map_err(|_| {
-            CandleError::Inference("generated token count does not fit in u64".to_string())
-        })?;
-        let text = match &mut self.accumulator {
-            TextAccumulator::Buffered(tokenizer) => {
-                let ids = self
-                    .all_tokens
-                    .get(self.prompt_tokens..)
-                    .unwrap_or_default();
-                tokenizer
-                    .decode(ids, true)
-                    .map_err(|error| CandleError::TokenizerDecoding(error.to_string()))?
-            }
-            TextAccumulator::Streaming(decoder) => std::mem::take(&mut decoder.text),
-        };
-        let generation_duration = self
-            .started
-            .elapsed()
-            .saturating_sub(self.delivery_duration);
-        let tokens_per_second = if generation_duration.is_zero() {
-            None
-        } else {
-            Some(generated_tokens as f64 / generation_duration.as_secs_f64())
-        };
-        Ok(GenerationStep::Finished(CandleCompletionResponse {
-            text,
-            prompt_tokens,
-            generated_tokens,
-            requested_max_tokens: self.generation.max_tokens,
-            effective_max_tokens: self.effective_max_tokens,
-            finish_reason,
-            prefill_duration_ms: duration_millis(self.prefill_duration),
-            time_to_first_token_ms: self.time_to_first_token.map(duration_millis),
-            generation_duration_ms: duration_millis(generation_duration),
-            tokens_per_second,
-        }))
-    }
-
-    fn record_delivery_duration(&mut self, duration: Duration) {
-        self.delivery_duration = self.delivery_duration.saturating_add(duration);
     }
 }
 
@@ -931,9 +604,56 @@ fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).map_or(u64::MAX, |value| value)
 }
 
-pub(crate) fn generate(
+fn prepare_generation(
     loaded: &LoadedModel,
-    request: &CandleRequest,
+    payload: &CandleRequest,
+) -> Result<(GenerationConfig, tokenizers::Encoding, usize), CandleError> {
+    let CandleRequest { request, params } = payload;
+    // Hosted tools have no local form.
+    if params.get("tools").is_some() {
+        return Err(CandleError::UnsupportedFeature(
+            "provider-native hosted tools".to_string(),
+        ));
+    }
+    // A prepared request names the loaded checkpoint; any other model is
+    // an override this runtime cannot serve.
+    if let Some(model) = request
+        .model
+        .as_deref()
+        .filter(|model| *model != loaded.model_id)
+    {
+        return Err(CandleError::UnsupportedFeature(format!(
+            "model override `{model}`; byte-loaded models do not support request-time model selection"
+        )));
+    }
+    let prompt = crate::protocol::render_prompt(request, loaded.profile.definition.protocol)?;
+    let generation = effective_generation(
+        request,
+        params,
+        &loaded.generation,
+        loaded.profile.vocab_size,
+    )?;
+    let encoding = loaded
+        .tokenizer
+        .encode(prompt, false)
+        .map_err(|error| CandleError::TokenizerEncoding(error.to_string()))?;
+    let prompt_ids = encoding.get_ids();
+    if prompt_ids.is_empty() {
+        return Err(CandleError::TokenizerEncoding(
+            "the rendered prompt produced no tokens".to_string(),
+        ));
+    }
+    let max_tokens = effective_output_limit(
+        prompt_ids.len(),
+        generation.max_tokens,
+        loaded.profile.context_limit,
+    )?;
+    Ok((generation, encoding, max_tokens))
+}
+
+fn generate(
+    loaded: &LoadedModel,
+    payload: &CandleRequest,
     cancellation: &CancellationSignal,
     streaming: bool,
     mut emit: impl FnMut(String) -> Result<(), CandleError>,
@@ -942,19 +662,103 @@ pub(crate) fn generate(
     if let Some(control) = &loaded.test_control {
         control.enter_generation()?;
     }
-    let mut session = GenerationSession::new(loaded, request, cancellation, streaming)?;
-    loop {
-        match session.next_token()? {
-            GenerationStep::Token(Some(fragment)) if !fragment.is_empty() => {
-                let delivery_started = Instant::now();
-                let result = emit(fragment);
-                session.record_delivery_duration(delivery_started.elapsed());
-                result?;
-            }
-            GenerationStep::Token(_) => {}
-            GenerationStep::Finished(response) => return Ok(response),
+    let (generation, encoding, max_tokens) = prepare_generation(loaded, payload)?;
+    let prompt_ids = encoding.get_ids();
+    check_cancellation(cancellation)?;
+    let started = Instant::now();
+    let device = loaded.runtime.device();
+    let input = Tensor::new(prompt_ids, device)
+        .and_then(|tensor| tensor.unsqueeze(0))
+        .map_err(|error| CandleError::Inference(error.to_string()))?;
+    let mut weights = match &loaded.model {
+        LoadedWeights::Safetensors { model, base_cache } => SessionWeights::Safetensors {
+            model,
+            cache: base_cache.clone(),
+        },
+        LoadedWeights::QuantizedLlama { template, pool } => SessionWeights::QuantizedLlama {
+            model: Some(checkout(pool, template)),
+            pool,
+        },
+        LoadedWeights::QuantizedQwen3 { template, pool } => SessionWeights::QuantizedQwen3 {
+            model: Some(checkout(pool, template)),
+            pool,
+        },
+    };
+    check_cancellation(cancellation)?;
+    let mut logits = weights.forward(&input, 0)?;
+    let prefill_duration = started.elapsed();
+    let mut sampler = Sampler::new(generation.seed, sampling(&generation));
+    let mut all_tokens = Vec::with_capacity(prompt_ids.len().saturating_add(max_tokens.min(4096)));
+    all_tokens.extend_from_slice(prompt_ids);
+    let prompt_tokens = prompt_ids.len();
+    drop(encoding);
+    drop(input);
+    let mut decoder = streaming.then(|| IncrementalTextDecoder::new(&loaded.tokenizer));
+    let mut delivery = Duration::ZERO;
+    let mut deliver = |fragment: Option<String>| -> Result<(), CandleError> {
+        if let Some(text) = fragment.filter(|text| !text.is_empty()) {
+            let start = Instant::now();
+            emit(text)?;
+            delivery = delivery.saturating_add(start.elapsed());
         }
-    }
+        Ok(())
+    };
+    let mut time_to_first_token = None;
+    let mut generated_tokens = 0usize;
+    let finish_reason = loop {
+        check_cancellation(cancellation)?;
+        let recent = recent_tokens(&all_tokens, generation.repeat_last_n);
+        let token = sampler.sample(&logits, generation.repeat_penalty, recent)?;
+        // The nonzero output limit bounds this counter, including EOS.
+        generated_tokens += 1;
+        time_to_first_token.get_or_insert_with(|| started.elapsed());
+        if loaded.profile.stop_tokens.contains(&token) {
+            break FinishReason::Eos;
+        }
+        let position = all_tokens.len();
+        all_tokens.push(token);
+        let fragment = match &mut decoder {
+            Some(decoder) => decoder.push(token)?,
+            None => None,
+        };
+        if generated_tokens == max_tokens {
+            deliver(fragment)?;
+            break FinishReason::MaxTokens;
+        }
+        check_cancellation(cancellation)?;
+        let next = Tensor::from_slice(&[token], (1, 1), device)
+            .map_err(|error| CandleError::Inference(error.to_string()))?;
+        logits = weights.forward(&next, position)?;
+        deliver(fragment)?;
+    };
+    check_cancellation(cancellation)?;
+    let text = match decoder {
+        Some(mut decoder) => {
+            if let Some(suffix) = decoder.finish()? {
+                deliver(Some(suffix))?;
+                check_cancellation(cancellation)?;
+            }
+            decoder.text
+        }
+        None => loaded
+            .tokenizer
+            .decode(all_tokens.get(prompt_tokens..).unwrap_or_default(), true)
+            .map_err(|error| CandleError::TokenizerDecoding(error.to_string()))?,
+    };
+    let generation_duration = started.elapsed().saturating_sub(delivery);
+    Ok(CandleCompletionResponse {
+        text,
+        prompt_tokens: prompt_tokens as u64,
+        generated_tokens: generated_tokens as u64,
+        requested_max_tokens: generation.max_tokens,
+        effective_max_tokens: max_tokens as u64,
+        finish_reason,
+        prefill_duration_ms: duration_millis(prefill_duration),
+        time_to_first_token_ms: time_to_first_token.map(duration_millis),
+        generation_duration_ms: duration_millis(generation_duration),
+        tokens_per_second: (!generation_duration.is_zero())
+            .then(|| generated_tokens as f64 / generation_duration.as_secs_f64()),
+    })
 }
 
 pub(crate) fn infer(
@@ -1019,14 +823,8 @@ pub(crate) fn stream_generate(
     // Qwen tool syntax can straddle arbitrary token boundaries. Buffer one
     // model turn so control markup is never leaked as assistant text; complete
     // tool calls are still delivered through Rig's streaming agent driver.
-    let mut response = generate(loaded, request, cancellation, false, |_| Ok(()))?;
-    let parsed = crate::protocol::parse_assistant(
-        std::mem::take(&mut response.text),
-        &request.request,
-        loaded.profile.definition.protocol,
-    )?;
-    response.text = parsed.visible_text;
-    emit_parsed_items(parsed.items, emit)?;
+    let InferredCompletion { response, choice } = infer(loaded, request, cancellation)?;
+    emit_parsed_items(choice, emit)?;
     Ok(response)
 }
 

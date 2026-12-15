@@ -35,7 +35,8 @@ use serde_json::{Number, Value};
 /// When `args` does not fit `A` either way: the error of the second try
 /// when there was one, else of the arguments as sent.
 pub fn decode_args<A: DeserializeOwned>(args: &Value) -> Result<A, serde_json::Error> {
-    crate::json_utils::from_value(args).or_else(|error| as_integers(args).unwrap_or(Err(error)))
+    crate::json_utils::from_value(args)
+        .or_else(|error| as_integers(args.clone()).unwrap_or(Err(error)))
 }
 
 /// [`decode_args`] for arguments as JSON text, decoded straight from the
@@ -46,16 +47,15 @@ pub fn decode_args<A: DeserializeOwned>(args: &Value) -> Result<A, serde_json::E
 /// always have.
 pub(crate) fn decode_text<A: DeserializeOwned>(args: &str) -> Result<A, serde_json::Error> {
     serde_json::from_str(args).or_else(|error| match serde_json::from_str::<Value>(args) {
-        Ok(value) => as_integers(&value).unwrap_or(Err(error)),
+        Ok(value) => as_integers(value).unwrap_or(Err(error)),
         Err(_) => Err(error),
     })
 }
 
 /// `args` decoded with each integral float as its integer; `None` when it
 /// has none, so a second try would fail as the first did.
-fn as_integers<A: DeserializeOwned>(args: &Value) -> Option<Result<A, serde_json::Error>> {
-    let mut whole = args.clone();
-    integers(&mut whole).then(|| crate::json_utils::from_value(&whole))
+fn as_integers<A: DeserializeOwned>(mut args: Value) -> Option<Result<A, serde_json::Error>> {
+    integers(&mut args).then(|| crate::json_utils::from_value(&args))
 }
 
 /// Makes each float in `value` that is a [`Whole`] number that integer;

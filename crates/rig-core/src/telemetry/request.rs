@@ -40,6 +40,10 @@ pub struct ResponseTelemetry {
 /// for `served_tier` so untrusted provider strings cannot carry free-form text
 /// into content-free telemetry spans.
 pub(crate) fn sanitize_served_tier(raw: &str) -> Option<String> {
+    served_tier(raw).map(str::to_owned)
+}
+
+fn served_tier(raw: &str) -> Option<&str> {
     if raw.is_empty()
         || raw.len() > 32
         || !raw
@@ -48,7 +52,7 @@ pub(crate) fn sanitize_served_tier(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(raw.to_owned())
+    Some(raw)
 }
 
 /// Handle to one per-attempt content-free `provider_request` tracing span.
@@ -132,25 +136,18 @@ impl ProviderRequestSpan {
         }
         let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         self.span.record("duration_ms", ms);
-        if let Some(tier) = response
-            .served_tier
-            .as_deref()
-            .and_then(sanitize_served_tier)
-        {
-            self.span.record("served_tier", tier.as_str());
+        if let Some(tier) = response.served_tier.as_deref().and_then(served_tier) {
+            self.span.record("served_tier", tier);
         }
-        if let Some(v) = response.input_tokens {
-            self.span.record("input_tokens", v);
-        }
-        if let Some(v) = response.output_tokens {
-            self.span.record("output_tokens", v);
-        }
-        if let Some(v) = response.cache_read_tokens {
-            self.span.record("cache_read_tokens", v);
-        }
-        if let Some(v) = response.cache_write_tokens {
-            self.span.record("cache_write_tokens", v);
-        }
+        super::record_counts(
+            &self.span,
+            &[
+                ("input_tokens", response.input_tokens),
+                ("output_tokens", response.output_tokens),
+                ("cache_read_tokens", response.cache_read_tokens),
+                ("cache_write_tokens", response.cache_write_tokens),
+            ],
+        );
         self.span.record("outcome", outcome);
     }
 }

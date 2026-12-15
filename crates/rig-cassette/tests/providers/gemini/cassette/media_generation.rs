@@ -1,7 +1,7 @@
 //! Gemini 3 image generation and Gemini text-to-speech, recorded.
 
-use rig::audio_generation::AudioGenerationRequestBuilder;
-use rig::image_generation::ImageGenerationRequestBuilder;
+use rig::audio_generation::AudioGenerationRequest;
+use rig::image_generation::ImageGenerationRequest;
 use rig::message::{DocumentSourceKind, Image, ImageMediaType};
 use rig::providers::gemini::ImageSize;
 use rig::providers::gemini::audio_generation::{
@@ -24,7 +24,7 @@ async fn gemini_3_image_with_reference_size_and_text() {
     with_gemini_cassette(
         "image_generation/gemini_3_reference_size_text",
         |client| async move {
-            let request = ImageGenerationRequestBuilder::new(
+            let request = ImageGenerationRequest::new(
                 "Write one sentence describing a small flat banana icon in the colour of this \
                  square, then draw the icon.",
             )
@@ -40,8 +40,7 @@ async fn gemini_3_image_with_reference_size_and_text() {
                     .image_size(ImageSize::FiveTwelve)
                     .with_text()
                     .params(),
-            )
-            .build();
+            );
             let response = client
                 .image_generation(GEMINI_3_1_FLASH_IMAGE)
                 .call(request)
@@ -81,7 +80,7 @@ async fn speech_in_one_voice_is_wav() {
     with_gemini_cassette("audio_generation/one_voice_wav", |client| async move {
         let response = client
             .audio_generation(GEMINI_3_8_FLASH_LITE_TTS)
-            .call(AudioGenerationRequestBuilder::new("Have a wonderful day!", "Kore").build())
+            .call(AudioGenerationRequest::new("Have a wonderful day!", "Kore"))
             .await
             .expect("the speech generates");
         assert!(response.audio.starts_with(b"RIFF"), "a WAV file");

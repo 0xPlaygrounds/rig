@@ -343,6 +343,13 @@ impl Query for Predicate {
     }
 }
 
+const fn check_choice_count(count: usize) {
+    assert!(
+        count >= 2 && count <= MAX_CHOICES,
+        "choice requires 2 to 255 alternatives"
+    );
+}
+
 /// A choice question whose successful answer contains `T`.
 /// Values serialize to strings or booleans, keeping `true` distinct from `"true"`.
 /// Alternatives must be unique both as serialized labels and as keys in the probability map.
@@ -372,12 +379,7 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
         instructions: impl Serialize,
         alternatives: [(T, D); N],
     ) -> Result<Self, ProviderError> {
-        const {
-            assert!(
-                N >= 2 && N <= MAX_CHOICES,
-                "choice requires 2 to 255 alternatives"
-            )
-        };
+        const { check_choice_count(N) };
         Self::try_from_iter(instructions, alternatives)
     }
 
@@ -386,16 +388,8 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
         instructions: impl Serialize,
         alternatives: [T; N],
     ) -> Result<Self, ProviderError> {
-        const {
-            assert!(
-                N >= 2 && N <= MAX_CHOICES,
-                "choice requires 2 to 255 alternatives"
-            )
-        };
-        Self::try_from_iter(
-            instructions,
-            alternatives.into_iter().map(|v| (v, Value::Null)),
-        )
+        const { check_choice_count(N) };
+        Self::try_from_iter(instructions, alternatives.into_iter().map(|v| (v, ())))
     }
 
     /// Define runtime-supplied alternatives, validating their count and round-trip fidelity.
@@ -486,7 +480,7 @@ impl<T: Serialize + DeserializeOwned + Ord + WasmCompatSend + WasmCompatSync> Qu
 /// A score question with a statically known ordered rubric.
 #[derive(Debug, Clone)]
 pub struct Score<L> {
-    question: Question,
+    rubric: DynamicScore,
     labels: Vec<L>,
 }
 
@@ -515,65 +509,15 @@ impl<L: Ord> Score<L> {
         D: Serialize,
     {
         let mut labels = Vec::new();
-        let mut rubric = Vec::new();
-        for (value, (label, desc)) in (0_i64..).zip(levels).take(MAX_LEVELS + 1) {
+        let descriptions = levels.into_iter().map(|(label, desc)| {
             if labels.contains(&label) {
                 return Err(ProviderError::request("score levels must be unique"));
             }
             labels.push(label);
-            rubric.push(ScoreLevel {
-                value,
-                description: description(content(desc)?),
-            });
-        }
-        validate_level_count(rubric.len())?;
-        let question = Question::Score {
-            name: None,
-            instructions: content(instructions)?,
-            levels: rubric,
-        };
-        Ok(Self { question, labels })
-    }
-
-    fn project<'a>(
-        &self,
-        answers: &'a [Answer],
-    ) -> Result<
-        (
-            ScoreAnswer<L>,
-            Option<&'a BTreeMap<usize, Value>>,
-            &'a [Answer],
-        ),
-        ProviderError,
-    >
-    where
-        L: Clone,
-    {
-        let (answer, rest) = self.question.take_one(answers)?;
-        let Answer::Score {
-            score,
-            confidence,
-            distribution,
-            legend,
-            ..
-        } = answer
-        else {
-            return Err(refused_error());
-        };
-        let mut probabilities = BTreeMap::new();
-        for (&index, &p) in distribution.iter().flatten() {
-            let label = usize::try_from(index)
-                .ok()
-                .and_then(|i| self.labels.get(i))
-                .ok_or_else(|| ProviderError::Response("unknown score level".into()))?;
-            probabilities.insert(label.clone(), p);
-        }
-        let output = ScoreAnswer {
-            score: *score,
-            probabilities,
-            confidence: *confidence,
-        };
-        Ok((output, legend.as_ref(), rest))
+            Ok(desc)
+        });
+        let rubric = DynamicScore::build(instructions, descriptions)?;
+        Ok(Self { rubric, labels })
     }
 }
 
@@ -581,22 +525,23 @@ impl<L: Ord + Clone + WasmCompatSend + WasmCompatSync> Query for Score<L> {
     type Output = ScoreAnswer<L>;
 
     fn collect(&self, name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError> {
-        out.push(self.question.named_copy(name));
-        Ok(())
+        self.rubric.collect(name, out)
     }
 
     fn decode<'a>(
         &self,
         answers: &'a [Answer],
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
-        let (score, _, rest) = self.project(answers)?;
+        let (score, _, rest) = self
+            .rubric
+            .project(answers, |i| self.labels.get(i).cloned())?;
         Ok((score, rest))
     }
 }
 
 /// A score question whose rubric is supplied at runtime.
 #[derive(Debug, Clone)]
-pub struct DynamicScore(Score<usize>);
+pub struct DynamicScore(Question);
 
 impl DynamicScore {
     /// Define a fixed rubric with two to ten levels, checked at compile time.
@@ -622,7 +567,65 @@ impl DynamicScore {
         I: IntoIterator<Item = D>,
         D: Serialize,
     {
-        Score::try_from_iter(instructions, levels.into_iter().enumerate()).map(Self)
+        Self::build(instructions, levels.into_iter().map(Ok))
+    }
+
+    fn build<D: Serialize>(
+        instructions: impl Serialize,
+        descriptions: impl Iterator<Item = Result<D, ProviderError>>,
+    ) -> Result<Self, ProviderError> {
+        let mut levels = Vec::new();
+        for (value, desc) in (0_i64..).zip(descriptions).take(MAX_LEVELS + 1) {
+            levels.push(ScoreLevel {
+                value,
+                description: description(content(desc?)?),
+            });
+        }
+        validate_level_count(levels.len())?;
+        Ok(Self(Question::Score {
+            name: None,
+            instructions: content(instructions)?,
+            levels,
+        }))
+    }
+
+    fn project<'a, L: Ord>(
+        &self,
+        answers: &'a [Answer],
+        label_for: impl Fn(usize) -> Option<L>,
+    ) -> Result<
+        (
+            ScoreAnswer<L>,
+            Option<&'a BTreeMap<usize, Value>>,
+            &'a [Answer],
+        ),
+        ProviderError,
+    > {
+        let (answer, rest) = self.0.take_one(answers)?;
+        let Answer::Score {
+            score,
+            confidence,
+            distribution,
+            legend,
+            ..
+        } = answer
+        else {
+            return Err(refused_error());
+        };
+        let mut probabilities = BTreeMap::new();
+        for (&index, &p) in distribution.iter().flatten() {
+            let label = usize::try_from(index)
+                .ok()
+                .and_then(&label_for)
+                .ok_or_else(|| ProviderError::Response("unknown score level".into()))?;
+            probabilities.insert(label, p);
+        }
+        let output = ScoreAnswer {
+            score: *score,
+            probabilities,
+            confidence: *confidence,
+        };
+        Ok((output, legend.as_ref(), rest))
     }
 }
 
@@ -630,14 +633,15 @@ impl Query for DynamicScore {
     type Output = DynamicScoreAnswer;
 
     fn collect(&self, name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError> {
-        self.0.collect(name, out)
+        out.push(self.0.named_copy(name));
+        Ok(())
     }
 
     fn decode<'a>(
         &self,
         answers: &'a [Answer],
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
-        let (score, legend, rest) = self.0.project(answers)?;
+        let (score, legend, rest) = self.project(answers, Some)?;
         let output = DynamicScoreAnswer {
             score: score.score,
             probabilities: score.probabilities,
@@ -650,21 +654,21 @@ impl Query for DynamicScore {
 
 /// Runtime-defined questions with runtime-keyed answers.
 #[derive(Debug, Clone)]
-pub struct DynamicQuery {
-    definitions: BTreeMap<String, Question>,
-}
+pub struct DynamicQuery(Vec<Question>);
 
 impl DynamicQuery {
     /// Validate runtime question definitions before accepting them.
-    pub fn new(mut definitions: BTreeMap<String, Question>) -> Result<Self, ProviderError> {
+    pub fn new(definitions: BTreeMap<String, Question>) -> Result<Self, ProviderError> {
         if definitions.is_empty() {
             return Err(ProviderError::request("at least one question is required"));
         }
-        for (id, question) in &mut definitions {
-            question.set_name(id.clone());
-            validate_question(question)?;
+        let mut questions = Vec::with_capacity(definitions.len());
+        for (id, question) in definitions {
+            let question = question.with_name(id);
+            validate_question(&question)?;
+            questions.push(question);
         }
-        Ok(Self { definitions })
+        Ok(Self(questions))
     }
 }
 
@@ -672,7 +676,7 @@ impl Query for DynamicQuery {
     type Output = BTreeMap<String, Answer>;
 
     fn collect(&self, _name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError> {
-        out.extend(self.definitions.values().cloned());
+        out.extend_from_slice(&self.0);
         Ok(())
     }
 
@@ -681,9 +685,12 @@ impl Query for DynamicQuery {
         mut answers: &'a [Answer],
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
         let mut out = BTreeMap::new();
-        for (id, question) in &self.definitions {
+        for question in &self.0 {
+            let id = question
+                .name()
+                .ok_or_else(|| ProviderError::request("question ID cannot be empty"))?;
             let (answer, rest) = question.take_one(answers)?;
-            out.insert(id.clone(), answer.clone());
+            out.insert(id.to_owned(), answer.clone());
             answers = rest;
         }
         Ok((out, answers))

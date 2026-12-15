@@ -20,7 +20,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize, Serializer};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
+
+use super::completion::{content, text_part};
 
 use crate::error::EncodeError;
 use crate::error::ProviderError;
@@ -128,11 +132,8 @@ impl NewCachedContent {
     }
 
     /// Append a user-role text content block.
-    pub fn content(mut self, text: impl Into<String>) -> Self {
-        let text = text.into();
-        self.contents
-            .push(json!({ "parts": [{ "text": text, "thought": false }], "role": "user" }));
-        self
+    pub fn content(self, text: impl Into<String>) -> Self {
+        self.content_block(content(vec![text_part(text)], "user"))
     }
 
     /// Append a content block in Gemini's REST JSON (multimodal payloads).
@@ -142,9 +143,7 @@ impl NewCachedContent {
     }
 
     pub fn system_instruction(mut self, text: impl Into<String>) -> Self {
-        let text = text.into();
-        self.system_instruction =
-            Some(json!({ "parts": [{ "text": text, "thought": false }], "role": "model" }));
+        self.system_instruction = Some(content(vec![text_part(text)], "model"));
         self
     }
 
@@ -417,11 +416,8 @@ pub fn with_cached_content(
     }
     // Cached function declarations need caller-side dispatch; hosted tools
     // run on Gemini's side.
-    let tools = body
-        .get("tools")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    let declares_functions = tools.iter().any(|tool| {
+    let tools = body.get("tools").and_then(Value::as_array);
+    let declares_functions = tools.into_iter().flatten().any(|tool| {
         !tool.arr("functionDeclarations").is_empty()
             || !tool.arr("function_declarations").is_empty()
     });
@@ -441,13 +437,6 @@ pub fn with_cached_content(
     ))
 }
 
-impl super::GeminiConfig {
-    /// Build a wire for Gemini's explicit context cache (`cachedContents`).
-    pub(crate) fn cached_contents(&self) -> CachedContents {
-        CachedContents::new(self.clone())
-    }
-}
-
 impl Wire for CachedContents {
     type Op = ContextCache;
     type Payload = crate::wire::Encoded;
@@ -463,16 +452,19 @@ impl Wire for CachedContents {
     /// A handle is validated by `resource_path` before anything is built,
     /// and an empty cache is refused before it bills.
     fn encode(&self, request: CachedContentRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
+        let empty = |method, name: &str| -> Result<_, EncodeError> {
+            Ok(self
+                .provider
+                .request(method, &resource_path(name)?)
+                .body(Body::empty())?)
+        };
         let request = match request {
             CachedContentRequest::Create(new) => {
                 new.validate()?;
                 self.provider
                     .post_json(CACHED_CONTENTS_PATH, Body::Bytes(serde_json::to_vec(&new)?))?
             }
-            CachedContentRequest::Get(name) => self
-                .provider
-                .request(http::Method::GET, &resource_path(&name)?)
-                .body(Body::empty())?,
+            CachedContentRequest::Get(name) => empty(http::Method::GET, &name)?,
             CachedContentRequest::List { page_token } => {
                 self.list_request(page_token.as_deref())?
             }
@@ -485,10 +477,7 @@ impl Wire for CachedContents {
                     .header(http::header::CONTENT_TYPE, "application/json")
                     .body(Body::Bytes(patch))?
             }
-            CachedContentRequest::Delete(name) => self
-                .provider
-                .request(http::Method::DELETE, &resource_path(&name)?)
-                .body(Body::empty())?,
+            CachedContentRequest::Delete(name) => empty(http::Method::DELETE, &name)?,
         };
         Ok(Encoded::new(request, Framing::Whole))
     }

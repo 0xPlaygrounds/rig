@@ -93,19 +93,14 @@ fn scrub_setup_value(raw: &str) -> String {
     if looks_like_secret {
         return "<redacted>".to_owned();
     }
-    let mut out = String::new();
-    let mut count = 0usize;
-    for ch in raw.chars() {
-        if count == MAX_CHARS {
-            out.push_str("...");
-            break;
-        }
-        if ch.is_control() {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-        count = count.saturating_add(1);
+    let mut chars = raw.chars();
+    let mut out: String = chars
+        .by_ref()
+        .take(MAX_CHARS)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    if chars.next().is_some() {
+        out.push_str("...");
     }
     out
 }
@@ -138,6 +133,37 @@ pub enum HistoryItem {
     /// Pre-encoded backend conversation item (for example a Responses tool call
     /// or result item).
     Backend(Value),
+}
+
+impl HistoryItem {
+    pub(crate) fn validate_tool(&self) -> Result<(), SetupError> {
+        let invalid = |why| SetupError::new("history", "tool_history", why);
+        if let Self::ToolCall { id, name, .. } | Self::ToolResult { id, name, .. } = self
+            && (id.trim().is_empty() || name.trim().is_empty())
+        {
+            return Err(invalid("tool history items require non-empty id and name"));
+        }
+        if let Self::ToolCall { arguments, .. } = self
+            && !arguments.is_object()
+        {
+            return Err(invalid("tool call history arguments must be a JSON object"));
+        }
+        Ok(())
+    }
+}
+
+impl super::LiveSetup {
+    pub(crate) fn validate_named_voice(&self, provider: &str) -> Result<(), SetupError> {
+        match &self.voice {
+            None => Ok(()),
+            Some(VoiceId::Named(name)) => validate_named_voice(name),
+            Some(VoiceId::Custom { id }) => Err(SetupError::new(
+                "voice",
+                id,
+                format!("{provider} does not support custom voice ids"),
+            )),
+        }
+    }
 }
 
 /// How a live provider supports cutting an in-progress reply.
@@ -272,39 +298,23 @@ pub(crate) fn validate_tool_object_schema(
     field: &'static str,
     case_insensitive_type: bool,
 ) -> Result<(), SetupError> {
-    let Some(obj) = tool.parameters.as_object() else {
-        return Err(SetupError::new(
-            field,
-            tool.name.as_str(),
-            "tool parameters must be a JSON object schema",
-        ));
+    let invalid = |reason: String| SetupError::new(field, tool.name.as_str(), reason);
+    let obj = tool
+        .parameters
+        .as_object()
+        .ok_or_else(|| invalid("tool parameters must be a JSON object schema".into()))?;
+    let kind = obj
+        .get("type")
+        .ok_or_else(|| invalid("tool parameters must declare `type: \"object\"`".into()))?;
+    let got = match kind.as_str() {
+        Some("object") => return Ok(()),
+        Some(s) if case_insensitive_type && s.eq_ignore_ascii_case("object") => return Ok(()),
+        Some(s) => scrub_setup_value(s),
+        None => json_kind(kind).to_owned(),
     };
-    let Some(kind) = obj.get("type") else {
-        return Err(SetupError::new(
-            field,
-            tool.name.as_str(),
-            "tool parameters must declare `type: \"object\"`",
-        ));
-    };
-    let ok = kind.as_str().is_some_and(|s| {
-        if case_insensitive_type {
-            s.eq_ignore_ascii_case("object")
-        } else {
-            s == "object"
-        }
-    });
-    if !ok {
-        let got = kind
-            .as_str()
-            .map(scrub_setup_value)
-            .unwrap_or_else(|| json_kind(kind).to_owned());
-        return Err(SetupError::new(
-            field,
-            tool.name.as_str(),
-            format!("tool parameters `type` must be `object`, got `{got}`"),
-        ));
-    }
-    Ok(())
+    Err(invalid(format!(
+        "tool parameters `type` must be `object`, got `{got}`"
+    )))
 }
 
 /// Validate a built-in voice name (non-empty ASCII identifier characters).

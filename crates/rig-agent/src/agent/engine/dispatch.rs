@@ -101,10 +101,11 @@ impl CompletionScope {
         hook_ctx: &HookContext,
         run: &AgentRun,
         request: CompletionRequest,
-        prepared: &PreparedCompletionRequest,
+        model: &crate::handlers::Handle<CompletionRequest>,
+        output_tool: Option<&str>,
         chat_span: &tracing::Span,
     ) -> Result<(Self, CompletionReply), PromptError> {
-        hook_ctx.set_output_tool(prepared.policy.output_tool());
+        hook_ctx.set_output_tool(output_tool);
         let streams = hook_ctx.is_streaming();
         let kind = EffectKind::Completion {
             request: request.into(),
@@ -127,7 +128,6 @@ impl CompletionScope {
             );
         }
         let handlers = &runner.config.handlers;
-        let model = &prepared.model;
         let (id, key, kind) = (scope.id, model.key().clone(), scope.kind.clone());
         let reply = if streams {
             chat_span.in_scope(|| {

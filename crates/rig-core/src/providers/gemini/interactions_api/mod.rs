@@ -17,17 +17,18 @@ use url::form_urlencoded;
 use crate::completion::{CompletionRequest, Media, Replay, ReplayTarget};
 use crate::error::EncodeError;
 use crate::message::{
-    AssistantContent, DocumentData, DocumentMediaType, DocumentSourceKind as Source, Message,
+    AssistantContent, Attachment, DocumentData, DocumentSourceKind as Source, MediaLink, Message,
     MimeType, ToolChoice as Choice, ToolResultContent, UserContent,
 };
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{object, set_fields};
 use crate::telemetry::GenAiOperation;
 use crate::wire::{Descriptor, Mode};
 
 /// Streaming helpers for the Interactions API.
 pub mod streaming;
 
-use super::completion::PROVIDER_NAME;
+use super::completion::{PROVIDER_NAME, instructions, user_runs};
 
 /// `deep-research-preview-04-2026`, the Deep Research agent, built for
 /// speed. Name it with
@@ -193,7 +194,7 @@ impl ReplayTarget for Interactions {
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap {
         let model = request.model.as_deref().unwrap_or(&self.model);
-        super::options::interactions(&self.facts, model, fields)
+        super::options::Api::Interactions.options(&self.facts, model, fields)
     }
 
     fn facts(&self) -> Option<&crate::catalog::ModelFacts> {
@@ -218,7 +219,15 @@ impl ReplayTarget for Interactions {
     }
 
     fn encodes(&self, _model: &str, media: Media<'_>) -> bool {
-        encodes(media)
+        // Interactions requires a type even for YouTube and PDF even by URL.
+        match media {
+            Media::Video(video) if video.media_type.is_none() => false,
+            Media::Document(document) => matches!(
+                document.attachment(false),
+                Some(Attachment::Text(_) | Attachment::Link(_))
+            ),
+            _ => super::completion::encodes(media, true),
+        }
     }
 
     /// A request naming `previous_interaction_id` continues an interaction
@@ -256,25 +265,6 @@ impl ReplayTarget for Interactions {
         item.get("id")
             .map(|id| Map::from_iter([("id".to_owned(), id.clone())]))
             .unwrap_or_default()
-    }
-}
-
-/// Whether this API takes `media`: data or a URL with a media type, an
-/// image of a type Gemini reads, a PDF, and a text document, which is sent
-/// as text. A file id is never taken.
-fn encodes(media: Media<'_>) -> bool {
-    let carried = |source: &Source| matches!(source, Source::Url(_) | Source::Base64(_));
-    match media {
-        Media::Image(image, place) => {
-            super::completion::reads_image(image.media_type.as_ref(), place) && carried(&image.data)
-        }
-        Media::Audio(audio) => audio.media_type.is_some() && carried(&audio.data),
-        Media::Video(video) => video.media_type.is_some() && carried(&video.data),
-        Media::Document(document) => match (&document.media_type, &document.data) {
-            (_, DocumentData::Text(_)) => true,
-            (Some(DocumentMediaType::PDF), DocumentData::File(data)) => carried(data),
-            _ => false,
-        },
     }
 }
 
@@ -505,7 +495,7 @@ fn create_base(
     request: &CompletionRequest,
     input: &mut crate::completion::options::BaseInput<'_>,
 ) -> Result<Map<String, Value>, EncodeError> {
-    let model = request.model.clone().unwrap_or_else(|| wire.model.clone());
+    let model = request.model.as_deref().unwrap_or(&wire.model);
     let set = |key: &str| input.param(key).is_some_and(|value| !value.is_null());
     let agent = set("agent");
     if set("response_format") && !set("response_mime_type") {
@@ -513,7 +503,7 @@ fn create_base(
             "response_mime_type is required when response_format is set",
         ));
     }
-    let choice = request.tool_choice.clone().map(|choice| match choice {
+    let choice = request.tool_choice.as_ref().map(|choice| match choice {
         Choice::Auto => json!("auto"),
         Choice::None => json!("none"),
         Choice::Required => json!("any"),
@@ -521,7 +511,7 @@ fn create_base(
             json!({ "allowed_tools": { "mode": "validated", "tools": function_names } })
         }
     });
-    let config = crate::providers::internal::set_fields([
+    let config = set_fields([
         ("temperature", request.temperature.map(Value::from)),
         ("max_output_tokens", request.max_tokens.map(Value::from)),
         ("tool_choice", choice),
@@ -532,58 +522,48 @@ fn create_base(
         .map(|tool| json!({ "type": "function", "name": tool.name, "description": tool.description, "parameters": tool.parameters }))
         .collect();
     tools.extend(input.raw_tools()?);
-    let (mut system, mut history) = (Vec::new(), Vec::new());
-    for message in &request.chat_history {
-        match &**message {
-            Message::System { content } => system.push(content.as_str()),
-            message => history.push(message),
-        }
-    }
-    let mut body = Map::new();
-    if !config.is_empty() {
-        body.insert("generation_config".to_owned(), Value::Object(config));
-    }
-    if !tools.is_empty() {
-        body.insert("tools".to_owned(), Value::Array(tools));
-    }
-    if !system.is_empty() {
-        body.insert("system_instruction".to_owned(), json!(system.join("\n\n")));
-    }
-    if !agent {
-        body.insert("model".to_owned(), json!(model));
-    }
-    body.insert(
-        "input".to_owned(),
-        Value::Array(steps(&history, wire, &model)?),
-    );
-    Ok(body)
+    let system: Vec<_> = instructions(request).collect();
+    Ok(set_fields([
+        (
+            "generation_config",
+            (!config.is_empty()).then_some(Value::Object(config)),
+        ),
+        ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
+        (
+            "system_instruction",
+            (!system.is_empty()).then(|| Value::String(system.join("\n\n"))),
+        ),
+        ("model", (!agent).then(|| Value::from(model))),
+        (
+            "input",
+            Some(Value::Array(steps(&request.chat_history, wire, model)?)),
+        ),
+    ]))
 }
 
 /// The steps `history` sends: a user message's content grouped into
 /// `user_input` steps around its function results, each a step of its own,
 /// and one step per assistant block.
 fn steps(
-    history: &[&Message],
+    history: &[std::sync::Arc<Message>],
     target: &dyn ReplayTarget,
     model: &str,
 ) -> Result<Vec<Value>, EncodeError> {
     let ids = WireIds::for_target(history, target, model);
     let mut steps = Vec::new();
     for message in history {
-        match message {
-            Message::System { content } => {
-                steps.push(json!({ "type": "user_input", "content": [{ "type": "text", "text": content }] }));
-            }
+        match &**message {
+            Message::System { .. } => {}
             Message::User { content } => {
-                let mut run = Vec::new();
-                for part in content {
-                    let UserContent::ToolResult(result) = part else {
-                        run.push(user_content(part)?);
+                for run in user_runs(content, false) {
+                    let [UserContent::ToolResult(result)] = run else {
+                        let items = run
+                            .iter()
+                            .map(user_content)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        steps.push(object! { "type": "user_input", "content": items });
                         continue;
                     };
-                    if !run.is_empty() {
-                        steps.push(user_input(std::mem::take(&mut run)));
-                    }
                     let value = match result.content.as_slice() {
                         [ToolResultContent::Text(text)] => Value::from(text.text.as_str()),
                         // A scalar or array JSON result is wrapped as the
@@ -613,9 +593,6 @@ fn steps(
                     }
                     steps.push(Value::Object(step));
                 }
-                if !run.is_empty() {
-                    steps.push(user_input(run));
-                }
             }
             Message::Assistant(turn) => {
                 for block in &turn.content {
@@ -627,20 +604,12 @@ fn steps(
     Ok(steps)
 }
 
-/// A `user_input` step of `content`.
-fn user_input(content: Vec<Value>) -> Value {
-    Value::Object(Map::from_iter([
-        ("type".to_owned(), Value::from("user_input")),
-        ("content".to_owned(), Value::Array(content)),
-    ]))
-}
-
 /// A block of a tool result as a content item.
 fn result_content(content: &ToolResultContent) -> Result<Value, EncodeError> {
     Ok(match content {
         ToolResultContent::Text(text) => json!({ "type": "text", "text": text.text }),
         ToolResultContent::Json { value } => json!({ "type": "text", "text": value.to_string() }),
-        ToolResultContent::Image(image) => media("image", image.media_type.clone(), &image.data)?,
+        ToolResultContent::Image(image) => media("image", image.media_type.as_ref(), &image.data)?,
     })
 }
 
@@ -649,12 +618,12 @@ fn result_content(content: &ToolResultContent) -> Result<Value, EncodeError> {
 fn user_content(part: &UserContent) -> Result<Value, EncodeError> {
     match part {
         UserContent::Text(text) => Ok(json!({ "type": "text", "text": text.text })),
-        UserContent::Image(image) => media("image", image.media_type.clone(), &image.data),
-        UserContent::Audio(audio) => media("audio", audio.media_type.clone(), &audio.data),
-        UserContent::Video(video) => media("video", video.media_type.clone(), &video.data),
+        UserContent::Image(image) => media("image", image.media_type.as_ref(), &image.data),
+        UserContent::Audio(audio) => media("audio", audio.media_type.as_ref(), &audio.data),
+        UserContent::Video(video) => media("video", video.media_type.as_ref(), &video.data),
         UserContent::Document(document) => match &document.data {
             DocumentData::Text(text) => Ok(json!({ "type": "text", "text": text })),
-            DocumentData::File(data) => media("document", document.media_type.clone(), data),
+            DocumentData::File(data) => media("document", document.media_type.as_ref(), data),
         },
         UserContent::ToolResult(_) => {
             Err(EncodeError::request("a tool result is a step of its own"))
@@ -663,10 +632,10 @@ fn user_content(part: &UserContent) -> Result<Value, EncodeError> {
 }
 
 /// A media content item of `kind`: a URL as its `uri`, and base64 data as its
-/// `data`. [`encodes`] refuses every other form, so the adapter passes none.
-fn media<M: MimeType>(
+/// `data`. Both forms require a media type.
+fn media(
     kind: &str,
-    media_type: Option<M>,
+    media_type: Option<&impl MimeType>,
     source: &Source,
 ) -> Result<Value, EncodeError> {
     let unsendable = || {
@@ -674,12 +643,15 @@ fn media<M: MimeType>(
             "Gemini Interactions cannot receive this {kind} in its form"
         ))
     };
-    let mime_type = media_type.ok_or_else(unsendable)?.to_mime_type().to_owned();
-    let key = match super::completion::carried(source)? {
-        (true, uri) => ("uri", uri),
-        (false, data) => ("data", data),
+    let mime_type = media_type.ok_or_else(unsendable)?.to_mime_type();
+    let (key, data) = match source
+        .link(media_type)
+        .ok_or_else(super::completion::unsendable)?
+    {
+        MediaLink::Url(uri) => ("uri", uri),
+        MediaLink::Inline(data, _) => ("data", data),
     };
-    Ok(json!({ "type": kind, key.0: key.1, "mime_type": mime_type }))
+    Ok(json!({ "type": kind, key: data, "mime_type": mime_type }))
 }
 
 /// An assistant block as its step: the provider's step while the block is
@@ -695,12 +667,7 @@ fn assistant_step(
         Replay::Identity(identity) => identity,
         Replay::Rebuild => Map::new(),
     };
-    let output = |content: Value| {
-        Value::Object(Map::from_iter([
-            ("type".to_owned(), Value::from("model_output")),
-            ("content".to_owned(), Value::Array(vec![content])),
-        ]))
-    };
+    let output = |item: Value| object! { "type": "model_output", "content": vec![item] };
     let mut step = match block {
         AssistantContent::Text(text) => output(json!({ "type": "text", "text": text.text })),
         AssistantContent::Reasoning(reasoning)
@@ -717,7 +684,7 @@ fn assistant_step(
             "arguments": call.function.arguments,
         }),
         AssistantContent::Image(image) => {
-            output(media("image", image.media_type.clone(), &image.data)?)
+            output(media("image", image.media_type.as_ref(), &image.data)?)
         }
         AssistantContent::Opaque(opaque) => return Ok(Some(opaque.item.clone())),
     };

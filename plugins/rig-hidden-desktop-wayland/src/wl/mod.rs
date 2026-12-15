@@ -148,7 +148,7 @@ impl EngineHandle {
         &self,
         deadline: Instant,
         cancel: &CancelToken,
-        work: impl FnOnce(&mut Engine) -> Result<T, DesktopError> + Send + 'static,
+        work: impl FnOnce(&mut Engine, &CancelToken) -> Result<T, DesktopError> + Send + 'static,
     ) -> Result<T, DesktopError> {
         if cancel.is_cancelled() {
             return Err(DesktopError::Cancelled);
@@ -160,7 +160,7 @@ impl EngineHandle {
                 if token.is_cancelled() {
                     return Err(DesktopError::Cancelled);
                 }
-                work(engine)
+                work(engine, &token)
             });
             let _ = reply_tx.send(result);
         });

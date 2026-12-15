@@ -22,6 +22,12 @@ const NEW_MODEL_NEEDS: [&str; 3] = ["reasoning", "tool_call", "modalities"];
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub struct OverrideErrors(pub Vec<OverrideError>);
 
+impl OverrideErrors {
+    fn push(&mut self, path: String, kind: OverrideErrorKind) {
+        self.0.push(OverrideError { path, kind });
+    }
+}
+
 impl fmt::Display for OverrideErrors {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "the catalog override file has ")?;
@@ -161,23 +167,22 @@ impl Catalog {
         };
         let sections: IndexMap<String, &RawValue> =
             serde_json::from_str(json).map_err(|error| whole(error.to_string()))?;
-        let mut errors = Vec::new();
-        let mut error = |path: String, kind| errors.push(OverrideError { path, kind });
+        let mut errors = OverrideErrors(Vec::new());
         let mut catalog = Catalog::default();
         for (key, section) in &sections {
             let Some(provider) = ProviderId::catalog(vendor_of(key)) else {
                 let suggestion = closest_name(key, vendor_keys());
-                error(key.clone(), OverrideErrorKind::UnknownVendor { suggestion });
+                errors.push(key.clone(), OverrideErrorKind::UnknownVendor { suggestion });
                 continue;
             };
             let Ok(section) = serde_json::from_str::<IndexMap<String, &RawValue>>(section.get())
             else {
-                error(key.clone(), invalid("expected an object with `models`"));
+                errors.push(key.clone(), invalid("expected an object with `models`"));
                 continue;
             };
             for field in section.keys().filter(|field| *field != "models") {
                 let suggestion = closest_name(field, ["models"]);
-                error(
+                errors.push(
                     format!("{key}.{field}"),
                     OverrideErrorKind::UnknownField { suggestion },
                 );
@@ -187,7 +192,7 @@ impl Catalog {
             };
             let Ok(models) = serde_json::from_str::<IndexMap<String, &RawValue>>(models.get())
             else {
-                error(
+                errors.push(
                     format!("{key}.models"),
                     invalid("expected an object of model ids"),
                 );
@@ -197,15 +202,14 @@ impl Catalog {
                 let path = format!("{key}.models.{id}");
                 let Ok(fields) = serde_json::from_str::<IndexMap<String, &RawValue>>(value.get())
                 else {
-                    error(path, invalid("expected an object"));
+                    errors.push(path, invalid("expected an object"));
                     continue;
                 };
-                let mut problems = Vec::new();
                 let row = unknown_fields(&fields, &[], &mut |at, suggestion| {
-                    problems.push((
+                    errors.push(
                         format!("{path}.{at}"),
                         OverrideErrorKind::UnknownField { suggestion },
-                    ));
+                    );
                 })
                 .and_then(|()| {
                     serde_path_to_error::deserialize::<_, Row>(
@@ -215,50 +219,45 @@ impl Catalog {
                         path: failed.path().to_string(),
                         kind: invalid(&failed.into_inner().to_string()),
                     })
+                })
+                .map_err(|failed| {
+                    let at = match failed.path.as_str() {
+                        "." => path.clone(),
+                        at => format!("{path}.{at}"),
+                    };
+                    errors.push(at, failed.kind);
                 });
-                let row = match row {
-                    Ok(row) => Some(row),
-                    Err(failed) => {
-                        let at = failed.path;
-                        let at = if at == "." {
-                            path.clone()
-                        } else {
-                            format!("{path}.{at}")
-                        };
-                        problems.push((at, failed.kind));
-                        None
-                    }
-                };
-                if let Some((key, why)) = row.as_ref().and_then(|row| unserved(provider, row)) {
-                    problems.push((format!("{path}.{key}"), invalid(&why)));
+                if let Ok(row) = &row
+                    && let Some((key, why)) = unserved(provider, row)
+                {
+                    errors.push(format!("{path}.{key}"), invalid(&why));
                 }
-                if base.exact(provider.vendor(), id).is_none() {
+                if base.get_exact(provider, id).is_none() {
                     let missing: Vec<&'static str> = NEW_MODEL_NEEDS
                         .into_iter()
                         .filter(|needed| !fields.contains_key(*needed))
                         .collect();
                     if !missing.is_empty() {
                         let suggestion = closest_model(base, provider, id);
-                        problems.push((
-                            path.clone(),
+                        errors.push(
+                            path,
                             OverrideErrorKind::NewModel {
                                 missing,
                                 suggestion,
                             },
-                        ));
+                        );
                     }
                 }
-                match (row, problems.is_empty()) {
-                    (Some(row), true) => catalog.put(provider, id, row, Row::overlay),
-                    _ => problems
-                        .into_iter()
-                        .for_each(|(path, kind)| error(path, kind)),
+                if let Ok(row) = row
+                    && errors.0.is_empty()
+                {
+                    catalog.put(provider, id, row, Row::overlay);
                 }
             }
         }
-        match errors.is_empty() {
+        match errors.0.is_empty() {
             true => Ok(catalog),
-            false => Err(OverrideErrors(errors)),
+            false => Err(errors),
         }
     }
 
@@ -348,7 +347,7 @@ fn invalid(message: &str) -> OverrideErrorKind {
 /// whose keys are free is not checked, but the objects below it are.
 fn unknown_fields(
     object: &IndexMap<String, &RawValue>,
-    path: &[String],
+    path: &[&str],
     report: &mut dyn FnMut(String, Option<&'static str>),
 ) -> Result<(), OverrideError> {
     // RawValue scans below each object without serde_json's recursion limit.
@@ -358,11 +357,10 @@ fn unknown_fields(
             kind: invalid("catalog override nesting limit exceeded"),
         });
     }
-    let keys: Vec<&str> = path.iter().map(String::as_str).collect();
-    let known = known_fields(&keys);
+    let known = known_fields(path);
     for (key, value) in object {
         let mut at = path.to_vec();
-        at.push(key.clone());
+        at.push(key);
         if let Some(known) = &known
             && !known.contains(&key.as_str())
         {
@@ -374,9 +372,10 @@ fn unknown_fields(
         } else if let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(value.get()) {
             for (index, item) in items.iter().enumerate() {
                 if let Ok(inner) = serde_json::from_str::<IndexMap<String, &RawValue>>(item.get()) {
-                    let mut at = at.clone();
-                    at.push(index.to_string());
-                    unknown_fields(&inner, &at, report)?;
+                    let index = index.to_string();
+                    let mut item_path = at.clone();
+                    item_path.push(&index);
+                    unknown_fields(&inner, &item_path, report)?;
                 }
             }
         }
@@ -393,18 +392,14 @@ fn vendor_keys() -> impl Iterator<Item = &'static str> {
 /// The id `base` lists for `provider`'s vendor that `id` most likely means:
 /// the model a dated snapshot id extends, else the closest listed id.
 fn closest_model(base: &Catalog, provider: ProviderId, id: &str) -> Option<String> {
-    if let Some(found) = base.get_vendor(provider.vendor(), id) {
-        return Some(found.spec.id.clone());
-    }
     let vendor = provider.vendor();
-    let reference = format!("{vendor}/{id}");
-    lookup::suggestions(
-        &reference,
-        base.iter().filter(|spec| spec.provider.vendor() == vendor),
-    )
-    .into_iter()
-    .next()
-    .and_then(|close| close.strip_prefix(&format!("{vendor}/")).map(str::to_owned))
+    if let Some(found) = base.matching_entry(vendor, id) {
+        return Some(found.id.clone());
+    }
+    let candidates = base.iter().filter(|spec| spec.provider.vendor() == vendor);
+    lookup::suggestions(&format!("{vendor}/{id}"), candidates, false)
+        .next()
+        .map(|(_, spec)| spec.id.clone())
 }
 
 #[cfg(test)]

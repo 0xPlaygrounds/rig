@@ -20,7 +20,6 @@ mod project;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bevy_app::prelude::*;
@@ -33,8 +32,7 @@ use rig_ecs::tasks::{Running, Wake};
 use rig_ecs::tools::{AppToolsExt, ToolCalled, ToolOptions};
 use rig_harness::prelude::{Processes, ProjectRoot, RigHome, Scratch, ShellOutput, WorkDir};
 use rig_tools::process::{Ended, Launcher, OutputLine, Spawn};
-use rig_tools::workspace::Local;
-use rig_tools::{OutputLimit, Shell, ShellArgs, Spill};
+use rig_tools::{Shell, ShellArgs};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -102,18 +100,6 @@ struct RustArgs {
     timeout_secs: Option<u64>,
 }
 
-/// One run: what it builds, and where and how it builds and runs it.
-struct Run {
-    args: RustArgs,
-    project: Project,
-    launcher: Launcher,
-    base: PathBuf,
-    spill: Option<Spill>,
-    cut: Option<OutputLimit>,
-    caller: AgentCaller,
-    agent: AgentId,
-}
-
 fn on_call(
     called: On<ToolCalled<RustArgs>>,
     caller: Res<AgentCaller>,
@@ -128,116 +114,98 @@ fn on_call(
     wake: Res<Wake>,
     mut commands: Commands,
 ) {
-    let run = Run {
-        args: called.args.clone(),
-        project: Project::new(home.0.root().join("cache/rust-codemode")),
-        launcher: processes.launcher(),
-        base: dirs
-            .get(called.agent)
-            .map_or_else(|_| root.0.clone(), |dir| dir.0.clone()),
+    let base = dirs.get(called.agent).map_or(&root.0, |dir| &dir.0);
+    let shell = Shell {
+        launcher: processes.launcher().in_dir(base),
         spill: scratch.and_then(|scratch| scratch.spill()),
         cut: output.cut(),
-        caller: caller.within(called.call),
-        agent: called.agent_id.clone(),
+        ..Shell::default()
     };
+    let project = Project::new(home.0.root().join("cache/rust-codemode"));
     commands.entity(called.call).insert(Running::answering(
         AsyncComputeTaskPool::get_or_init(TaskPool::default),
         &wake,
-        run.run(),
+        run(
+            called.args.clone(),
+            project,
+            shell,
+            caller.within(called.call),
+            called.agent_id.clone(),
+        ),
     ));
 }
 
-impl Run {
-    /// Builds the program and runs it. Dropping the future, as a stop
-    /// does, stops whichever of the two runs, with its process group.
-    async fn run(self) -> ToolResult {
-        if self.args.timeout_secs == Some(0) {
-            return ToolResult::failed(ToolExecutionError::invalid_args(
-                "timeout_secs must be at least 1; leave it out to wait until the program ends",
-            ));
+/// Builds the program and runs it. Dropping the future, as a stop
+/// does, stops whichever of the two runs, with its process group.
+async fn run(
+    args: RustArgs,
+    project: Project,
+    mut shell: Shell,
+    caller: AgentCaller,
+    agent: AgentId,
+) -> ToolResult {
+    if args.timeout_secs == Some(0) {
+        return ToolResult::failed(ToolExecutionError::invalid_args(
+            "timeout_secs must be at least 1; leave it out to wait until the program ends",
+        ));
+    }
+    let slot = loop {
+        match project.try_slot() {
+            Ok(Some(slot)) => break slot,
+            Ok(None) => futures_timer::Delay::new(SLOT_POLL).await,
+            Err(error) => return failure(format!("Could not prepare the build: {error}")),
         }
-        let slot = loop {
-            match self.project.try_slot() {
-                Ok(Some(slot)) => break slot,
-                Ok(None) => futures_timer::Delay::new(SLOT_POLL).await,
-                Err(error) => return failure(format!("Could not prepare the build: {error}")),
-            }
-        };
-        match slot.write(&self.args.code, &self.args.dependencies) {
-            Ok(()) => {}
-            Err(WriteError::Invalid(why)) => {
-                return ToolResult::failed(ToolExecutionError::invalid_args(why));
-            }
-            Err(WriteError::Io(error)) => {
-                return failure(format!("Could not prepare the build: {error}"));
-            }
+    };
+    match slot.write(&args.code, &args.dependencies) {
+        Ok(()) => {}
+        Err(WriteError::Invalid(why)) => {
+            return ToolResult::failed(ToolExecutionError::invalid_args(why));
         }
-        // From the working directory, so its cargo configuration (a
-        // registry mirror, vendored crates, offline builds) applies.
-        let launcher = self
-            .launcher
-            .clone()
-            .in_dir(&self.base)
-            .with_env("CARGO_TARGET_DIR", self.project.target())
-            .with_env("CARGO_TERM_COLOR", "never");
-        // The build owns the slot: a stop ends cargo, and the slot is free
-        // only once cargo and what it started are gone, so no other run
-        // rewrites the package while it still builds. The program runs from
-        // a copy of its own, so its slot is free while it runs.
-        let project = self.project.clone();
-        let launched = match rig_tools::blocking(move || Ok(build(slot, &launcher, &project))).await
-        {
-            Ok(Ok(launched)) => launched,
-            Ok(Err(why)) => return failure(why),
-            Err(error) => return failure(format!("Could not run cargo: {error}")),
-        };
-        let program = launched.program();
-        let Some(binary) = program.to_str() else {
-            return failure(format!(
-                "The program's path is not UTF-8: {}",
-                program.display()
-            ));
-        };
-        let bridge = match Bridge::serve(self.caller.clone(), self.agent.clone()) {
-            Ok(bridge) => bridge,
-            Err(error) => return failure(format!("Could not open the tool socket: {error}")),
-        };
-        // `exec`, so a signal that ends the program is reported as its own.
-        let program = ShellArgs {
-            command: format!("exec {}", quote(binary)),
-            timeout_secs: self.args.timeout_secs,
-            cwd: None,
-        };
-        let ran = self
-            .shell(
-                self.launcher
-                    .clone()
-                    .in_dir(&self.base)
-                    .with_env(SOCKET_ENV, bridge.socket()),
-            )
-            .run(program)
-            .await;
-        drop(bridge);
-        drop(launched);
-        match ran {
-            Ok(ran) if ran.status == ExitStatus::Exited(0) => {
-                ToolResult::success(ran.output.into())
-            }
-            Ok(ran) => failure(ran.output),
-            Err(error) => failure(format!("Could not run the program: {error}")),
+        Err(WriteError::Io(error)) => {
+            return failure(format!("Could not prepare the build: {error}"));
         }
     }
-
-    /// The shell that starts the program as `launcher` says, its output cut
-    /// and spilled as the `shell` tool's is.
-    fn shell(&self, launcher: Launcher) -> Shell {
-        Shell {
-            workspace: Arc::new(Local),
-            launcher,
-            spill: self.spill.clone(),
-            cut: self.cut,
-            ..Shell::default()
-        }
+    // From the working directory, so its cargo configuration (a
+    // registry mirror, vendored crates, offline builds) applies.
+    let launcher = shell
+        .launcher
+        .clone()
+        .with_env("CARGO_TARGET_DIR", project.target())
+        .with_env("CARGO_TERM_COLOR", "never");
+    // The build owns the slot: a stop ends cargo, and the slot is free
+    // only once cargo and what it started are gone, so no other run
+    // rewrites the package while it still builds. The program runs from
+    // a copy of its own, so its slot is free while it runs.
+    let launched = match rig_tools::blocking(move || Ok(build(slot, &launcher, &project))).await {
+        Ok(Ok(launched)) => launched,
+        Ok(Err(why)) => return failure(why),
+        Err(error) => return failure(format!("Could not run cargo: {error}")),
+    };
+    let program = launched.program();
+    let Some(binary) = program.to_str() else {
+        return failure(format!(
+            "The program's path is not UTF-8: {}",
+            program.display()
+        ));
+    };
+    let bridge = match Bridge::serve(caller, agent) {
+        Ok(bridge) => bridge,
+        Err(error) => return failure(format!("Could not open the tool socket: {error}")),
+    };
+    // `exec`, so a signal that ends the program is reported as its own.
+    let program = ShellArgs {
+        command: format!("exec {}", quote(binary)),
+        timeout_secs: args.timeout_secs,
+        cwd: None,
+    };
+    shell.launcher = shell.launcher.with_env(SOCKET_ENV, bridge.socket());
+    let ran = shell.run(program).await;
+    drop(bridge);
+    drop(launched);
+    match ran {
+        Ok(ran) if ran.status == ExitStatus::Exited(0) => ToolResult::success(ran.output.into()),
+        Ok(ran) => failure(ran.output),
+        Err(error) => failure(format!("Could not run the program: {error}")),
     }
 }
 
@@ -256,10 +224,9 @@ fn build(slot: Slot, launcher: &Launcher, project: &Project) -> Result<Launched,
         OsStr::new("--manifest-path"),
         manifest.as_os_str(),
     ];
-    let mut process = match launcher.spawn("cargo", args, Spawn::default()) {
-        Ok(process) => process,
-        Err(error) => return Err(format!("Could not run cargo: {error}")),
-    };
+    let mut process = launcher
+        .spawn("cargo", args, Spawn::default())
+        .map_err(|error| format!("Could not run cargo: {error}"))?;
     let (mut binary, mut diagnostics) = (None, String::new());
     let ended = process.run(None, |line| {
         match line {
@@ -272,26 +239,17 @@ fn build(slot: Slot, launcher: &Launcher, project: &Project) -> Result<Launched,
         }
         true
     });
-    let built = match (ended, binary) {
-        (Ok(Ended::Exited(status) | Ended::EndedJobs(status)), Some(binary))
-            if status.success() =>
-        {
-            Ok(binary)
-        }
-        (Ok(Ended::Exited(status) | Ended::EndedJobs(status)), None) if status.success() => {
-            Err("cargo reported no program".to_owned())
-        }
-        (Ok(_), _) => Err(format!(
+    let ended = ended.map_err(|error| format!("Waiting for cargo failed: {error}"))?;
+    if !matches!(ended, Ended::Exited(status) | Ended::EndedJobs(status) if status.success()) {
+        return Err(format!(
             "The program did not build:\n{}",
             cut(diagnostics.trim_end(), MAX_DIAGNOSTICS)
-        )),
-        (Err(error), _) => Err(format!("Waiting for cargo failed: {error}")),
-    };
-    built.and_then(|binary: PathBuf| {
-        project
-            .launch(&binary)
-            .map_err(|error| format!("Could not copy the program to run: {error}"))
-    })
+        ));
+    }
+    let binary = binary.ok_or_else(|| "cargo reported no program".to_owned())?;
+    project
+        .launch(&binary)
+        .map_err(|error| format!("Could not copy the program to run: {error}"))
 }
 
 /// The executable a line of cargo's JSON output reports for the binary
@@ -317,10 +275,7 @@ fn executable(json: &[u8], name: &str) -> Option<PathBuf> {
 
 /// `text`: its first `most` bytes and a note, when it is longer.
 fn cut(text: &str, most: usize) -> String {
-    let mut end = most.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(most);
     match text.get(..end) {
         Some(kept) if end < text.len() => {
             format!("{kept}\n[{} more bytes cut]", text.len() - end)

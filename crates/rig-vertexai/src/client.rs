@@ -14,7 +14,7 @@ use crate::google_tts::GoogleTts;
 use futures::StreamExt;
 use rig_core::Model;
 use rig_core::driver::{Exchange, Opening, Transport};
-use rig_core::error::ProviderError;
+use rig_core::error::{EncodeError, ProviderError};
 use rig_core::http_client::{DynHttpClient, HeaderMap, HttpClientExt};
 use rig_core::json_utils::remove_preserving_order;
 use rig_core::providers::gemini::streaming::GenerateContentChunk;
@@ -63,10 +63,19 @@ pub(crate) fn validate_resource_segment(
     }
 }
 
-/// True when `host` is a loopback address safe for local `http://` testing.
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
-        || host.strip_suffix(".localhost").is_some()
+/// Apply the same destination policy to configured origins and final signed requests.
+fn signed_host(uri: &http::Uri) -> Result<&str, VertexAiClientError> {
+    let host = uri.host().ok_or(VertexAiClientError::InvalidBaseUrl)?;
+    match uri.scheme_str() {
+        Some("https") => Ok(host),
+        Some("http")
+            if matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+                || host.ends_with(".localhost") =>
+        {
+            Ok(host)
+        }
+        _ => Err(VertexAiClientError::InvalidBaseUrl),
+    }
 }
 
 /// True when `host` is `googleapis.com` or a subdomain of `googleapis.com`.
@@ -86,19 +95,8 @@ pub(crate) fn validate_https_or_loopback_origin(raw: &str) -> Result<String, Ver
     let uri: http::Uri = trimmed
         .parse()
         .map_err(|_| VertexAiClientError::InvalidBaseUrl)?;
-    let scheme = uri
-        .scheme_str()
-        .ok_or(VertexAiClientError::InvalidBaseUrl)?;
-    let host = uri.host().ok_or(VertexAiClientError::InvalidBaseUrl)?;
+    signed_host(&uri)?;
     if uri.query().is_some() {
-        return Err(VertexAiClientError::InvalidBaseUrl);
-    }
-    let allowed = match scheme {
-        "https" => true,
-        "http" => is_loopback_host(host),
-        _ => false,
-    };
-    if !allowed {
         return Err(VertexAiClientError::InvalidBaseUrl);
     }
     Ok(trimmed.to_owned())
@@ -176,7 +174,19 @@ pub enum VertexAiClientError {
     InvalidBaseUrl,
 }
 
-#[derive(Clone)]
+pub(crate) fn post_json(
+    uri: String,
+    body: &impl serde::Serialize,
+    framing: Framing,
+) -> Result<Encoded, EncodeError> {
+    let bytes = serde_json::to_vec(body)?;
+    let request = http::Request::post(uri)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::Bytes(bytes))?;
+    Ok(Encoded::new(request, framing))
+}
+
+#[derive(Clone, Default)]
 pub struct VertexAiBuilder {
     project: Option<String>,
     location: Option<String>,
@@ -204,15 +214,7 @@ impl fmt::Debug for VertexAiBuilder {
 
 impl VertexAiBuilder {
     pub fn new() -> Self {
-        Self {
-            project: None,
-            location: None,
-            credentials: None,
-            prediction_service: None,
-            http: None,
-            headers: HeaderMap::new(),
-            base_url: None,
-        }
+        Self::default()
     }
 
     /// Set the Google Cloud project ID explicitly.
@@ -356,12 +358,6 @@ impl VertexAiBuilder {
             headers: self.headers,
             base_url,
         })
-    }
-}
-
-impl Default for VertexAiBuilder {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -526,11 +522,6 @@ impl VertexAi {
         }
     }
 
-    /// The HTTP transport REST requests travel on.
-    pub(crate) fn http(&self) -> &DynHttpClient {
-        &self.http
-    }
-
     /// True when the caller configured HTTP-level options (`with_headers`,
     /// `with_http_client`, or `with_base_url`) that require the REST path
     /// rather than the default SDK `PredictionService`.
@@ -555,16 +546,7 @@ impl VertexAi {
             let credentials = client
                 .credentials()
                 .ok_or_else(|| ProviderError::request(VertexAiClientError::NoCredentials))?;
-            let uri = payload.request.uri();
-            let scheme = uri
-                .scheme_str()
-                .ok_or_else(|| ProviderError::request(VertexAiClientError::InvalidBaseUrl))?;
-            let host = uri
-                .host()
-                .ok_or_else(|| ProviderError::request(VertexAiClientError::InvalidBaseUrl))?;
-            if scheme != "https" && !(scheme == "http" && is_loopback_host(host)) {
-                return Err(ProviderError::request(VertexAiClientError::InvalidBaseUrl));
-            }
+            let host = signed_host(payload.request.uri()).map_err(ProviderError::request)?;
             if is_google_api_host(host)
                 && let Some(domain) = credentials.universe_domain().await
                 && domain != "googleapis.com"
@@ -574,9 +556,9 @@ impl VertexAi {
                 ));
             }
             let auth = resolve_headers(credentials).await?;
-            payload.request.headers_mut().extend(client.headers.clone());
+            payload.request.headers_mut().extend(client.headers);
             payload.request.headers_mut().extend(auth);
-            <_ as Transport<W>>::send(client.http(), payload, exchange).await
+            <_ as Transport<W>>::send(&client.http, payload, exchange).await
         })
     }
 
@@ -588,13 +570,27 @@ impl VertexAi {
         request: vertexai::model::GenerateContentRequest,
         exchange: Exchange,
     ) -> Opening<GenerateContentChunk> {
-        let model_id = request.model.clone();
-        if let Err(err) = validate_resource_segment("model", &model_id) {
-            return Opening::failed(ProviderError::request(err));
-        }
-        let method = match exchange.mode {
-            Mode::Unary => "generateContent",
-            Mode::Streaming => "streamGenerateContent?alt=sse",
+        let encoded = match self.generate_content_payload(&request, exchange.mode) {
+            Ok(encoded) => encoded,
+            Err(error) => return Opening::failed(error),
+        };
+        let opening = self.send_signed_http::<PredictEmbedding>(encoded, exchange);
+        Opening::new(async move {
+            let opened = opening.await?;
+            Ok(opened.map_frames(|frames| frames.map(|item| item.and_then(parse_rest_chunk))))
+        })
+    }
+
+    fn generate_content_payload(
+        &self,
+        request: &vertexai::model::GenerateContentRequest,
+        mode: Mode,
+    ) -> Result<Encoded, ProviderError> {
+        let model_id = &request.model;
+        validate_resource_segment("model", model_id).map_err(ProviderError::request)?;
+        let (method, framing) = match mode {
+            Mode::Unary => ("generateContent", Framing::Whole),
+            Mode::Streaming => ("streamGenerateContent?alt=sse", Framing::Sse),
         };
         let uri = format!(
             "{}/v1/projects/{}/locations/{}/publishers/google/models/{model_id}:{method}",
@@ -602,34 +598,11 @@ impl VertexAi {
             self.project(),
             self.location(),
         );
-        let mut body_value = match serde_json::to_value(&request) {
-            Ok(value) => value,
-            Err(err) => return Opening::failed(ProviderError::request(err)),
-        };
-        if let Some(obj) = body_value.as_object_mut() {
+        let mut body = serde_json::to_value(request).map_err(ProviderError::request)?;
+        if let Some(obj) = body.as_object_mut() {
             remove_preserving_order(obj, "model");
         }
-        let bytes = match serde_json::to_vec(&body_value) {
-            Ok(bytes) => bytes,
-            Err(err) => return Opening::failed(ProviderError::request(err)),
-        };
-        let http_req = match http::Request::post(uri)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Body::Bytes(bytes))
-        {
-            Ok(req) => req,
-            Err(err) => return Opening::failed(ProviderError::request(err)),
-        };
-        let framing = match exchange.mode {
-            Mode::Unary => Framing::Whole,
-            Mode::Streaming => Framing::Sse,
-        };
-        let encoded = Encoded::new(http_req, framing);
-        let opening = self.send_signed_http::<PredictEmbedding>(encoded, exchange);
-        Opening::new(async move {
-            let opened = opening.await?;
-            Ok(opened.map_frames(|frames| frames.map(|item| item.and_then(parse_rest_chunk))))
-        })
+        Ok(post_json(uri, &body, framing)?)
     }
 
     /// The underlying Vertex AI prediction service, built on first use unless

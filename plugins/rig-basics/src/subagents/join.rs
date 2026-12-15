@@ -6,7 +6,7 @@ use rig_harness::prelude::*;
 
 use super::lifecycle::{StoppedEarly, final_answer};
 use super::spawn::Brief;
-use super::{Awaiting, Awaits, Lifecycle, ORIGIN, Report, answered, refused};
+use super::{Awaiting, Awaits, Lifecycle, ORIGIN, Report, Request, answered, refused};
 
 #[derive(Component)]
 pub(super) struct Inputs {
@@ -31,7 +31,7 @@ fn publish(
     {
         commands.entity(worker.0).try_insert(Published {
             run: inputs.run,
-            request: join.request.clone(),
+            request: join.request.id.clone(),
         });
     }
 }
@@ -93,8 +93,7 @@ pub(super) fn add(app: &mut App) {
 /// after the report arrives. Neither event alone completes the call.
 #[derive(Component)]
 pub(super) struct Join {
-    pub(super) request: RequestId,
-    pub(super) worker: AgentId,
+    pub(super) request: Request,
     pub(super) spawned: bool,
     pub(super) result: Option<Outcome>,
 }
@@ -126,53 +125,47 @@ fn track(
         return;
     };
     let author = &message.author;
-    let (Some(from), Some(request)) = (&author.from, &author.request) else {
+    let (Some(from), Some(_)) = (&author.from, &author.request) else {
         return;
     };
-    if !report {
-        if let Ok((Brief(brief, Some(call)), parent, worker)) = briefs.get(to)
-            && brief.message.author == *author
-        {
-            commands.entity(added.entity).insert(Tracked {
-                call: *call,
-                to,
-                author: author.clone(),
-                kind: Kind::Brief {
-                    parent: parent.parent(),
-                    worker: worker.clone(),
-                },
-            });
-        }
-        return;
-    }
-    for (call, &ForAgent(parent), &Awaits(worker), join) in &joins {
-        if to != parent {
-            continue;
-        }
-        let Ok((id, log, stopped)) = agents.get(worker) else {
-            continue;
-        };
-        // A correction can change the last request named by the report.
-        // Its prefix for this worker still has to contain the joined one.
-        if id.0 != *from
-            || id != &join.worker
-            || !ledgers.get(parent).is_ok_and(|ledger| {
-                let mut requests = ledger.0.iter().rev().filter(|r| &r.to == id);
-                requests.any(|r| &r.id == request)
-                    && (request == &join.request || requests.any(|r| r.id == join.request))
-            })
-        {
-            continue;
-        }
-        let success = !stopped && final_answer(log).is_some();
-        let kind = Kind::Report { success };
+    let mut bind = |call, kind| {
         commands.entity(added.entity).insert(Tracked {
             call,
             to,
             author: author.clone(),
             kind,
         });
-        break;
+    };
+    if !report {
+        if let Ok((Brief(brief, Some(call)), parent, worker)) = briefs.get(to)
+            && brief.message.author == *author
+        {
+            bind(
+                *call,
+                Kind::Brief {
+                    parent: parent.parent(),
+                    worker: worker.clone(),
+                },
+            );
+        }
+        return;
+    }
+    // A later correction can answer the joined request too.
+    let Ok(ledger) = ledgers.get(to) else { return };
+    let Some(prefix) = ledger.through(author).and_then(|range| ledger.0.get(range)) else {
+        return;
+    };
+    for (call, parent, worker, join) in &joins {
+        if parent.0 == to
+            && join.request.to.0 == *from
+            && let Ok((id, log, stopped)) = agents.get(worker.0)
+            && *id == join.request.to
+            && prefix.contains(&join.request)
+        {
+            let success = !stopped && final_answer(log).is_some();
+            bind(call, Kind::Report { success });
+            break;
+        }
     }
 }
 
@@ -186,8 +179,7 @@ fn delivery(
         Has<Report>,
         Has<Outcome>,
     )>,
-    mut calls: Query<(&mut Join, &mut Decision), Without<Outcome>>,
-    declarations: Query<(), With<Inputs>>,
+    mut calls: Query<(&mut Join, &mut Decision, Has<Inputs>), Without<Outcome>>,
     idle: Query<(), (With<Agent>, Without<ActiveTurn>)>,
     mut commands: Commands,
 ) {
@@ -209,7 +201,7 @@ fn delivery(
             ));
         }
     }
-    let Ok((mut join, mut decision)) = calls.get_mut(mail.call) else {
+    let Ok((mut join, mut decision, public)) = calls.get_mut(mail.call) else {
         return;
     };
     if join.result.is_some() || decision.is_decided() {
@@ -218,8 +210,10 @@ fn delivery(
     let result = if unavailable {
         refused("The worker's report was unavailable.".into())
     } else if matches!(mail.kind, Kind::Report { success: true }) {
-        if declarations.contains(mail.call) {
-            answered(serde_json::json!({"handle":join.request.0,"text":text(message)}).to_string())
+        if public {
+            answered(
+                serde_json::json!({"handle":join.request.id.0,"text":text(message)}).to_string(),
+            )
         } else {
             answered(text(message))
         }
@@ -244,7 +238,7 @@ fn worker_removed(
     {
         // Removing the guest call alone leaves the parent responsible.
         if let Ok(mut ledger) = open.get_mut(of.0) {
-            ledger.0.retain(|request| request.to != join.worker);
+            ledger.0.retain(|request| request.to != join.request.to);
         }
         decision.decide(
             Decider::plugin(ORIGIN),

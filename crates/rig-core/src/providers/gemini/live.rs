@@ -21,6 +21,7 @@
 //! # }
 //! ```
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::ops::ControlFlow;
@@ -33,16 +34,16 @@ use serde_json::{Value, json, value::RawValue};
 use super::GeminiConfig;
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{NoBody, Request};
-#[cfg(test)]
-use crate::live::encode;
 use crate::live::{
-    AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
-    HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
-    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
-    OptObj, OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId,
-    admitted, closed, decode, encode_audio_frame, merged, parse_object, send, send_mic_frame,
-    send_typed, text, validate_extra_object, validate_named_voice, validate_tool_object_schema,
+    AudioFormat, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass, HistoryItem,
+    InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane,
+    LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj,
+    OptStr, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, closed, decode,
+    encode_audio_frame, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
+    validate_tool_object_schema,
 };
+#[cfg(test)]
+use crate::live::{ReplyEndReason, encode};
 use crate::session::{Input, Machine, Tx};
 
 /// Gemini Live–specific events emitted inside [`LiveEvent::Native`].
@@ -113,47 +114,25 @@ impl ContextWindowCompression {
     }
 }
 
-/// Exact setup lifecycle phase so at most one recovery setup can ever be sent
-/// and a refused initial setup is never sent again on reconnect.
-#[derive(Clone)]
+/// Only an unaccepted setup can have a one-shot fallback.
 enum SetupPhase {
-    Initial {
-        setup: LiveSetup,
-        recovery: Option<LiveSetup>,
-    },
-    AwaitingInitial {
-        sent: LiveSetup,
-        recovery: Option<LiveSetup>,
-    },
-    AwaitingRecovered {
-        sent: LiveSetup,
-    },
-    Accepted {
-        active: LiveSetup,
-    },
+    Initial(Option<LiveSetup>),
+    Awaiting(Option<LiveSetup>),
+    Accepted,
 }
 
 impl SetupPhase {
-    fn current_setup(&self) -> &LiveSetup {
-        match self {
-            Self::Initial { setup, .. } => setup,
-            Self::AwaitingInitial { sent, .. } | Self::AwaitingRecovered { sent } => sent,
-            Self::Accepted { active } => active,
-        }
-    }
-
     fn pending_recovery(&self) -> Option<&LiveSetup> {
         match self {
-            Self::Initial { recovery, .. } | Self::AwaitingInitial { recovery, .. } => {
-                recovery.as_ref()
-            }
-            Self::AwaitingRecovered { .. } | Self::Accepted { .. } => None,
+            Self::Initial(recovery) | Self::Awaiting(recovery) => recovery.as_ref(),
+            Self::Accepted => None,
         }
     }
 }
 
 /// The Gemini Live machine.
 pub struct GeminiLive {
+    setup: LiveSetup,
     phase: SetupPhase,
     options: LiveOptions,
     ids: CommandIds,
@@ -167,7 +146,6 @@ pub struct GeminiLive {
     last_activity: Option<Duration>,
     /// The model the setup named on the wire, once it was sent.
     model: String,
-    ready: bool,
     replies: Replies,
 }
 
@@ -176,10 +154,8 @@ impl GeminiLive {
     #[must_use]
     pub fn new(setup: LiveSetup) -> Self {
         Self {
-            phase: SetupPhase::Initial {
-                setup,
-                recovery: None,
-            },
+            setup,
+            phase: SetupPhase::Initial(None),
             options: LiveOptions::default(),
             ids: CommandIds::new("gm"),
             resumption: false,
@@ -191,7 +167,6 @@ impl GeminiLive {
             silent_timeout: None,
             last_activity: None,
             model: String::new(),
-            ready: false,
             replies: Replies::new(AudioFormat::PCM_24K),
         }
     }
@@ -247,11 +222,7 @@ impl GeminiLive {
     /// rejected handle cannot stall the fallback session.
     #[must_use]
     pub fn with_setup_recovery(mut self, fallback: LiveSetup) -> Self {
-        if let SetupPhase::Initial {
-            recovery: ref mut slot,
-            ..
-        } = self.phase
-        {
+        if let SetupPhase::Initial(slot) = &mut self.phase {
             *slot = Some(fallback);
         }
         self
@@ -303,7 +274,7 @@ impl GeminiLive {
     /// The currently active (or recovered) setup retained by this machine.
     #[must_use]
     pub fn active_setup(&self) -> &LiveSetup {
-        self.phase.current_setup()
+        &self.setup
     }
 
     /// Latest session-resumption handle emitted by Gemini Live, if any.
@@ -326,31 +297,23 @@ impl GeminiLive {
     /// and preserves options.
     #[must_use]
     pub fn for_reconnect(&self) -> Self {
-        let next_setup = self.phase.current_setup().clone();
-        let next_resume = self
-            .last_resumption_handle
-            .clone()
-            .or_else(|| self.resume.clone());
-        let recovery = self.phase.pending_recovery().cloned();
         Self {
-            phase: SetupPhase::Initial {
-                setup: next_setup,
-                recovery,
-            },
+            phase: SetupPhase::Initial(self.phase.pending_recovery().cloned()),
             options: self.options.clone(),
-            ids: CommandIds::new("gm"),
             resumption: self.resumption,
-            resume: next_resume,
-            last_resumption_handle: None,
+            resume: self
+                .last_resumption_handle
+                .clone()
+                .or_else(|| self.resume.clone()),
             context_compression: self.context_compression,
             pre_roll_cap: self.pre_roll_cap,
-            pre_roll_buf: VecDeque::new(),
             silent_timeout: self.silent_timeout,
-            last_activity: None,
-            model: String::new(),
-            ready: false,
-            replies: Replies::new(AudioFormat::PCM_24K),
+            ..Self::new(self.setup.clone())
         }
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self.phase, SetupPhase::Accepted)
     }
 
     /// How many chunks of audio came for a reply after it was cut.
@@ -359,41 +322,8 @@ impl GeminiLive {
         self.replies.held()
     }
 
-    /// The reply in progress, begun now if none is.
-    fn reply(
-        &mut self,
-        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Result<u64, crate::ProviderError> {
-        if let Some(reply) = self.replies.open() {
-            return Ok(reply);
-        }
-        let reply = self.replies.start()?;
-        out.emit(LiveEvent::ReplyStarted { reply })?;
-        Ok(reply)
-    }
-
-    /// End the reply in progress, if one is, and with it the wait of its
-    /// calls. It ends as cut when the provider `interrupted` it.
-    fn end(
-        &mut self,
-        interrupted: bool,
-        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Result<(), crate::ProviderError> {
-        let (status, why) = match interrupted {
-            true => (ReplyStatus::Cut, ReplyEndReason::Cut),
-            false => (ReplyStatus::Completed, ReplyEndReason::Provider),
-        };
-        if let Some(reply) = self.replies.open()
-            && let Some(ended) = self.replies.end(reply, status, why)
-        {
-            self.replies.retire(reply, CallClosed::ReplyEnded, out)?;
-            out.emit(ended)?;
-        }
-        Ok(())
-    }
-
     fn validate_all(&self) -> Result<(), SetupError> {
-        validate_gemini_live_setup(self.phase.current_setup())?;
+        validate_gemini_live_setup(&self.setup)?;
         if let Some(recovery) = self.phase.pending_recovery() {
             validate_gemini_live_setup(recovery)?;
         }
@@ -420,22 +350,6 @@ impl GeminiLive {
             ));
         }
         Ok(())
-    }
-
-    fn send_setup(
-        &mut self,
-        setup: &LiveSetup,
-        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Result<(), ProviderError> {
-        validate_gemini_live_setup(setup).map_err(|err| ProviderError::request(err.to_string()))?;
-        let message = setup_message(
-            setup,
-            self.resumption,
-            self.resume.as_deref(),
-            self.context_compression,
-        );
-        text(&message, "/setup/model").clone_into(&mut self.model);
-        send(out, message)
     }
 
     fn buffer_pre_roll(&mut self, samples: &[u8]) -> Result<(), LiveError> {
@@ -500,13 +414,15 @@ fn format_gemini_model_name(model: &str) -> String {
     }
 }
 
-/// Build the `setup` message for `setup`.
-fn setup_message(
+/// Queue a validated setup and retain the model named on the wire.
+fn send_setup(
     setup: &LiveSetup,
     resumption: bool,
     resume: Option<&str>,
     context_compression: Option<ContextWindowCompression>,
-) -> Value {
+    model: &mut String,
+    out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+) -> Result<(), ProviderError> {
     let voice = setup.voice.as_ref().and_then(VoiceId::as_named).map(|voice| {
         json!({"speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}})
     });
@@ -549,85 +465,72 @@ fn setup_message(
     let message = merged(message, compression_field);
 
     let message = merged(message, setup.extra.clone());
-    json!({"setup": message})
+    let frame = json!({"setup": message});
+    text(&frame, "/setup/model").clone_into(model);
+    send(out, frame)
 }
 
 /// Group startup `HistoryItem`s into Gemini `clientContent.turns`, merging
 /// adjacent same-role items into a single turn while preserving tool calls
 /// (`functionCall`) and tool results (`functionResponse`).
-fn encode_initial_history_turns(history: &[HistoryItem]) -> Vec<Value> {
-    let mut turns: Vec<(String, Vec<Value>)> = Vec::new();
-    let push_part = |turns: &mut Vec<(String, Vec<Value>)>, role: &str, part: Value| {
-        if let Some((last_role, parts)) = turns.last_mut()
-            && last_role == role
+fn encode_initial_history_turns<'a>(history: &'a [HistoryItem]) -> Vec<ClientTurn<'a>> {
+    let mut turns: Vec<ClientTurn<'a>> = Vec::new();
+    let mut push = |role: &'a str, part: ClientPart<'a>| {
+        if let Some(last) = turns.last_mut()
+            && last.role == role
         {
-            parts.push(part);
+            last.parts.to_mut().push(part);
         } else {
-            turns.push((role.to_owned(), vec![part]));
+            turns.push(ClientTurn {
+                role,
+                parts: Cow::Owned(vec![part]),
+            });
         }
     };
-
     for item in history {
         match item {
-            HistoryItem::Person(text) => push_part(&mut turns, "user", json!({"text": text})),
-            HistoryItem::Assistant(text) => push_part(&mut turns, "model", json!({"text": text})),
+            HistoryItem::Person(text) => push("user", ClientPart::Text(text)),
+            HistoryItem::Assistant(text) => push("model", ClientPart::Text(text)),
             HistoryItem::ToolCall {
                 id,
                 name,
                 arguments,
             } => {
                 let args = if arguments.is_object() {
-                    arguments.clone()
+                    Cow::Borrowed(arguments)
                 } else {
-                    json!({})
+                    Cow::Owned(json!({}))
                 };
-                push_part(
-                    &mut turns,
-                    "model",
-                    json!({
-                        "functionCall": {
-                            "id": id,
-                            "name": name,
-                            "args": args,
-                        }
-                    }),
-                );
+                push("model", ClientPart::FunctionCall { id, name, args });
             }
             HistoryItem::ToolResult { id, name, output } => {
                 let response = if output.is_object() {
-                    output.clone()
+                    ToolOutput::Value(output)
                 } else {
-                    json!({"output": output})
+                    ToolOutput::Wrapped { output }
                 };
-                push_part(
-                    &mut turns,
+                push(
                     "user",
-                    json!({
-                        "functionResponse": {
-                            "id": id,
-                            "name": name,
-                            "response": response,
-                        }
-                    }),
+                    ClientPart::FunctionResponse(FunctionResponse { id, name, response }),
                 );
             }
-            HistoryItem::Backend(val) => {
-                if let Some(obj) = val.as_object()
-                    && let Some(role) = obj.get("role").and_then(Value::as_str)
-                    && let Some(parts) = obj.get("parts").and_then(Value::as_array)
-                {
+            HistoryItem::Backend(value) => {
+                if let Some((role, parts)) = history_parts(value) {
                     for part in parts {
-                        push_part(&mut turns, role, part.clone());
+                        push(role, ClientPart::Backend(part));
                     }
                 }
             }
         }
     }
-
     turns
-        .into_iter()
-        .map(|(role, parts)| json!({"role": role, "parts": parts}))
-        .collect()
+}
+
+fn history_parts(value: &Value) -> Option<(&str, &[Value])> {
+    Some((
+        value.get("role")?.as_str()?,
+        value.get("parts")?.as_array()?,
+    ))
 }
 
 /// Parse a Google protobuf JSON duration (for example `"30s"`, `"1.5s"`,
@@ -687,31 +590,24 @@ fn is_setup_refusal_close(close: Option<&crate::link::Close>) -> bool {
     matches!(close.map(|c| c.code), Some(1003 | 1007 | 1008))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct GeminiFrame<'a> {
-    #[serde(default)]
     setup_complete: Option<IgnoredAny>,
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     tool_call: OptObj<GeminiToolCall<'a>>,
-    #[serde(default, borrow)]
     tool_call_cancellation: OptObj<GeminiToolCancel<'a>>,
-    #[serde(default, borrow)]
     server_content: OptObj<GeminiServerContent<'a>>,
-    #[serde(default, borrow)]
     session_resumption_update: OptObj<GeminiResumptionUpdate<'a>>,
-    #[serde(default, borrow)]
     go_away: OptObj<GeminiGoAway<'a>>,
-    #[serde(default, borrow)]
     error: OptObj<GeminiError<'a>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct GeminiResumptionUpdate<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     new_handle: OptStr<'a>,
-    #[serde(default)]
     resumable: Option<bool>,
 }
 
@@ -722,13 +618,12 @@ struct GeminiGoAway<'a> {
     time_left: OptStr<'a>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct GeminiError<'a> {
-    #[serde(default)]
     code: Option<i64>,
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     status: OptStr<'a>,
-    #[serde(default, borrow)]
     message: OptStr<'a>,
 }
 
@@ -739,13 +634,12 @@ struct GeminiToolCall<'a> {
     function_calls: InlineList<GeminiFunctionCall<'a>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct GeminiFunctionCall<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     id: OptStr<'a>,
-    #[serde(default, borrow)]
     name: OptStr<'a>,
-    #[serde(default, borrow)]
     args: Option<&'a RawValue>,
 }
 
@@ -755,20 +649,15 @@ struct GeminiToolCancel<'a> {
     ids: InlineList<OptStr<'a>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct GeminiServerContent<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     input_transcription: OptObj<GeminiTranscription<'a>>,
-    #[serde(default, borrow)]
     output_transcription: OptObj<GeminiTranscription<'a>>,
-    #[serde(default, borrow)]
     model_turn: OptObj<GeminiModelTurn<'a>>,
-    #[serde(default)]
     interrupted: OptBool,
-    #[serde(default)]
     generation_complete: OptBool,
-    #[serde(default)]
     turn_complete: OptBool,
 }
 
@@ -798,51 +687,51 @@ struct GeminiInlineData<'a> {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClientContentFrame<'a> {
-    client_content: ClientContent<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClientContent<'a> {
-    turns: [ClientTurn<'a>; 1],
-    turn_complete: bool,
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum ClientFrame<'a> {
+    ClientContent {
+        turns: &'a [ClientTurn<'a>],
+        turn_complete: bool,
+    },
+    ToolResponse {
+        function_responses: [FunctionResponse<'a>; 1],
+    },
 }
 
 #[derive(Serialize)]
 struct ClientTurn<'a> {
-    role: &'static str,
-    parts: [ClientTextPart<'a>; 1],
+    role: &'a str,
+    parts: Cow<'a, [ClientPart<'a>]>,
 }
 
-#[derive(Serialize)]
-struct ClientTextPart<'a> {
-    text: &'a str,
-}
-
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ToolResponseFrame<'a, R: Serialize> {
-    tool_response: ToolResponseBody<'a, R>,
+enum ClientPart<'a> {
+    Text(&'a str),
+    FunctionCall {
+        id: &'a str,
+        name: &'a str,
+        args: Cow<'a, Value>,
+    },
+    FunctionResponse(FunctionResponse<'a>),
+    #[serde(untagged)]
+    Backend(&'a Value),
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ToolResponseBody<'a, R: Serialize> {
-    function_responses: [FunctionResponse<'a, R>; 1],
-}
-
-#[derive(Serialize)]
-struct FunctionResponse<'a, R: Serialize> {
+#[derive(Clone, Serialize)]
+struct FunctionResponse<'a> {
     id: &'a str,
     name: &'a str,
-    response: R,
+    response: ToolOutput<'a>,
 }
 
-#[derive(Serialize)]
-struct OutputObject<'a> {
-    output: &'a str,
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum ToolOutput<'a> {
+    Value(&'a Value),
+    Wrapped { output: &'a Value },
+    Object(&'a RawValue),
+    Text { output: &'a str },
 }
 
 impl LiveMachine for GeminiLive {
@@ -926,62 +815,19 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             "Gemini Live sets no input transcription language at startup",
         ));
     }
-    if let Some(voice) = &setup.voice {
-        match voice {
-            VoiceId::Named(name) => validate_named_voice(name)?,
-            VoiceId::Custom { id } => {
-                return Err(SetupError::new(
-                    "voice",
-                    id,
-                    "Gemini Live does not support custom voice ids",
-                ));
-            }
-        }
-    }
+    setup.validate_named_voice("Gemini Live")?;
     for tool in &setup.tools {
         validate_tool_object_schema(tool, "tools", true)?;
     }
     for item in &setup.history {
         match item {
             HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
-            HistoryItem::ToolCall {
-                id,
-                name,
-                arguments,
-            } => {
-                if id.trim().is_empty() || name.trim().is_empty() {
-                    return Err(SetupError::new(
-                        "history",
-                        "tool_history",
-                        "tool history items require non-empty id and name",
-                    ));
-                }
-                if !arguments.is_object() {
-                    return Err(SetupError::new(
-                        "history",
-                        "tool_history",
-                        "tool call history arguments must be a JSON object",
-                    ));
-                }
-            }
-            HistoryItem::ToolResult { id, name, .. } => {
-                if id.trim().is_empty() || name.trim().is_empty() {
-                    return Err(SetupError::new(
-                        "history",
-                        "tool_history",
-                        "tool history items require non-empty id and name",
-                    ));
-                }
+            HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } => {
+                item.validate_tool()?
             }
             HistoryItem::Backend(val) => {
-                let ok = val.as_object().is_some_and(|obj| {
-                    obj.get("role")
-                        .and_then(Value::as_str)
-                        .is_some_and(|r| matches!(r, "user" | "model"))
-                        && obj
-                            .get("parts")
-                            .and_then(Value::as_array)
-                            .is_some_and(|parts| !parts.is_empty())
+                let ok = history_parts(val).is_some_and(|(role, parts)| {
+                    matches!(role, "user" | "model") && !parts.is_empty()
                 });
                 if !ok {
                     return Err(SetupError::new(
@@ -1057,23 +903,23 @@ impl GeminiLive {
         &mut self,
         out: Option<&mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>>,
     ) -> Result<bool, ProviderError> {
-        let SetupPhase::AwaitingInitial {
-            recovery: Some(fallback),
-            ..
-        } = &self.phase
-        else {
+        let SetupPhase::Awaiting(Some(fallback)) = &mut self.phase else {
             return Ok(false);
         };
-        if self.ready {
-            return Ok(false);
-        }
-        let fallback = fallback.clone();
         self.resume = None;
         self.last_resumption_handle = None;
         if let Some(out) = out {
-            self.send_setup(&fallback, out)?;
+            send_setup(
+                fallback,
+                self.resumption,
+                None,
+                self.context_compression,
+                &mut self.model,
+                out,
+            )?;
         }
-        self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
+        self.setup = std::mem::take(fallback);
+        self.phase = SetupPhase::Awaiting(None);
         Ok(true)
     }
 
@@ -1090,24 +936,34 @@ impl GeminiLive {
             }
             Input::Opened(_) => {
                 self.last_activity = Some(now);
-                // The setup is sent once from `Initial`; repeated `Opened`
-                // events leave the active phase untouched. Validate and enqueue
-                // before mutating `self.phase` so a failed send never drops the
-                // setup.
-                if let SetupPhase::Initial { setup, recovery } = &self.phase {
-                    let setup = setup.clone();
-                    let recovery = recovery.clone();
+                if matches!(self.phase, SetupPhase::Initial(_)) {
                     self.validate_all()
                         .map_err(|err| ProviderError::request(err.to_string()))?;
-                    self.send_setup(&setup, out)?;
-                    self.phase = SetupPhase::AwaitingInitial {
-                        sent: setup,
-                        recovery,
-                    };
+                    send_setup(
+                        &self.setup,
+                        self.resumption,
+                        self.resume.as_deref(),
+                        self.context_compression,
+                        &mut self.model,
+                        out,
+                    )?;
+                    if let SetupPhase::Initial(recovery) = &mut self.phase {
+                        self.phase = SetupPhase::Awaiting(recovery.take());
+                    }
                 }
                 return Ok(ControlFlow::Continue(()));
             }
-            Input::Command(command) => return self.ask(now, command, out),
+            Input::Command(LiveInput::Media(LiveMedia::Audio(samples)))
+                if !self.ready() && self.pre_roll_cap > 0 =>
+            {
+                if let Err(error) = self.buffer_pre_roll(&samples) {
+                    out.emit(LiveEvent::Error(error))?;
+                }
+                return Ok(ControlFlow::Continue(()));
+            }
+            Input::Command(command) => {
+                return command.apply(self.ready(), out, |input, out| self.ask(now, input, out));
+            }
             Input::Closed(close) => {
                 if is_setup_refusal_close(close.as_ref()) {
                     self.recover(None)?;
@@ -1155,7 +1011,7 @@ impl GeminiLive {
                 .map(str::to_owned)
                 .or_else(|| err.code.map(|c| c.to_string()));
             let message = err.message.into_owned();
-            let class = if !self.ready {
+            let class = if !self.ready() {
                 ErrorClass::EndsSession
             } else {
                 self.options
@@ -1181,23 +1037,20 @@ impl GeminiLive {
 
         if event.setup_complete.is_some() {
             recognized = true;
-            if !std::mem::replace(&mut self.ready, true) {
-                let active = self.phase.current_setup().clone();
-                let should_seed_history = self.resume.is_none() && !active.history.is_empty();
-                let history_turns = should_seed_history
-                    .then(|| encode_initial_history_turns(&active.history))
+            if !self.ready() {
+                self.phase = SetupPhase::Accepted;
+                let history_turns = self
+                    .resume
+                    .is_none()
+                    .then(|| encode_initial_history_turns(&self.setup.history))
                     .filter(|turns| !turns.is_empty());
-                self.phase = SetupPhase::Accepted { active };
-
                 if let Some(turns) = history_turns {
                     send(
                         out,
-                        json!({
-                            "clientContent": {
-                                "turns": turns,
-                                "turnComplete": false,
-                            }
-                        }),
+                        ClientFrame::ClientContent {
+                            turns: &turns,
+                            turn_complete: false,
+                        },
                     )?;
                 }
                 self.flush_pre_roll(now, out)?;
@@ -1214,7 +1067,7 @@ impl GeminiLive {
             recognized = true;
             // Ignore resumption updates before setup acceptance so a refused
             // initial setup can never poison a recovered session's handle.
-            if self.ready
+            if self.ready()
                 && update.resumable != Some(false)
                 && let Some(handle) = update.new_handle.as_option().filter(|h| !h.is_empty())
             {
@@ -1237,37 +1090,30 @@ impl GeminiLive {
             // Filter out malformed entries (missing id or name) and deduplicate
             // against both previously known calls and earlier entries in this
             // batch before opening a reply or mutating `Replies`.
-            let mut candidates: Vec<(&str, &str, String)> = Vec::new();
+            let capacity = self.replies.remaining_call_capacity();
+            let mut candidates = Vec::new();
             for call in tool_call.function_calls.as_slice() {
                 let (id, name) = (call.id.as_str(), call.name.as_str());
-                if id.is_empty() || name.is_empty() {
+                if id.is_empty()
+                    || name.is_empty()
+                    || self.replies.made(id)
+                    || candidates.iter().any(|(seen, _, _)| *seen == id)
+                {
                     continue;
                 }
-                if self.replies.made(id) || candidates.iter().any(|(seen, _, _)| *seen == id) {
-                    continue;
-                }
-                let arguments = call
-                    .args
-                    .map(|raw| raw.get().to_owned())
-                    .unwrap_or_default();
-                candidates.push((id, name, arguments));
-            }
-            if !candidates.is_empty() {
-                let remaining = self
-                    .replies
-                    .open()
-                    .and_then(|reply| self.replies.remaining_call_capacity(reply))
-                    .unwrap_or_else(Replies::max_calls_per_reply);
-                if candidates.len() > remaining {
+                if candidates.len() == capacity {
                     return Err(ProviderError::Response(
                         "too many tool calls in one reply".to_owned(),
                     ));
                 }
-                let reply = self.reply(out)?;
+                candidates.push((id, name, call.args.map_or("", RawValue::get)));
+            }
+            if !candidates.is_empty() {
+                let reply = self.replies.current(out)?;
                 let mut admitted: Vec<LiveEvent<GeminiLiveEvent>> =
                     Vec::with_capacity(candidates.len());
                 for (id, name, arguments) in candidates {
-                    if let Some(ev) = self.replies.call(reply, (id, name), arguments)? {
+                    if let Some(ev) = self.replies.call(reply, (id, name), arguments.to_owned())? {
                         admitted.push(ev);
                     }
                 }
@@ -1323,14 +1169,14 @@ impl GeminiLive {
                 else {
                     continue;
                 };
-                let (data, reply) = (decode(data)?, self.reply(out)?);
+                let (data, reply) = (decode(data)?, self.replies.current(out)?);
                 if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
                     out.emit(LiveEvent::Audio(chunk))?;
                 }
             }
         }
         if let Some(said) = content.output_transcription.0.and_then(|t| t.text.0) {
-            let reply = self.reply(out)?;
+            let reply = self.replies.current(out)?;
             out.emit(LiveEvent::Said {
                 reply,
                 item: None,
@@ -1353,10 +1199,16 @@ impl GeminiLive {
         // The provider heard the person over its reply and stopped it.
         if content.interrupted.0 {
             out.emit(LiveEvent::PersonStarted { item: None })?;
-            self.end(true, out)?;
         }
-        if content.turn_complete.0 {
-            self.end(false, out)?;
+        if (content.interrupted.0 || content.turn_complete.0)
+            && let Some(reply) = self.replies.open()
+        {
+            let status = if content.interrupted.0 {
+                ReplyStatus::Cut
+            } else {
+                ReplyStatus::Completed
+            };
+            self.replies.provider_end(reply, status, true, out)?;
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -1366,21 +1218,7 @@ impl GeminiLive {
         now: Duration,
         input: LiveInput,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Result<ControlFlow<()>, ProviderError> {
-        // When pre-roll buffering is enabled, accept microphone audio before
-        // `setupComplete` and retain the newest `pre_roll_cap` bytes until ready.
-        if !self.ready
-            && self.pre_roll_cap > 0
-            && let LiveInput::Media(LiveMedia::Audio(samples)) = input
-        {
-            if let Err(err) = self.buffer_pre_roll(&samples) {
-                out.emit(LiveEvent::Error(err))?;
-            }
-            return Ok(ControlFlow::Continue(()));
-        }
-        if !admitted(AudioRoute::Events, self.ready, &input, out)? {
-            return Ok(ControlFlow::Continue(()));
-        }
+    ) -> Result<(), Stop> {
         match input {
             LiveInput::Media(LiveMedia::Audio(samples)) => {
                 let frame = encode_audio_frame(
@@ -1400,87 +1238,54 @@ impl GeminiLive {
                 )?;
             }
             LiveInput::Control(_, LiveControl::Text(said)) => {
-                send_typed(
+                send(
                     out,
-                    &ClientContentFrame {
-                        client_content: ClientContent {
-                            turns: [ClientTurn {
-                                role: "user",
-                                parts: [ClientTextPart { text: &said }],
-                            }],
-                            turn_complete: true,
-                        },
+                    ClientFrame::ClientContent {
+                        turns: &[ClientTurn {
+                            role: "user",
+                            parts: Cow::Borrowed(&[ClientPart::Text(&said)]),
+                        }],
+                        turn_complete: true,
                     },
                 )?;
             }
-            // The provider takes no cut: the rest of the reply is held back here.
-            LiveInput::Control(command, LiveControl::Cut { reply, played }) => {
-                match self.replies.cut(reply, played) {
-                    Ok(Some(_)) => {
-                        self.replies.cut_calls(reply, out)?;
-                        out.emit(LiveEvent::NotTruncated { reply })?;
-                    }
-                    Ok(None) => {}
-                    Err(unknown) => out.emit(LiveEvent::Refused {
-                        command,
-                        error: unknown,
-                    })?,
-                }
+            LiveInput::Control(_, LiveControl::Cut { reply, played }) => {
+                self.replies.local_cut(reply, played, out)?
             }
             LiveInput::Control(
-                command,
+                _,
                 LiveControl::ToolResult {
                     reply,
                     call,
                     output,
                 },
             ) => {
-                match self.replies.name(reply, &call) {
-                    Ok(name) => {
-                        // The provider takes an object: pass valid JSON objects through
-                        // directly as raw JSON without DOM parsing; wrap anything else.
-                        let trimmed = output.trim();
-                        if trimmed.starts_with('{')
-                            && let Ok(raw) = serde_json::from_str::<&RawValue>(trimmed)
-                        {
-                            send_typed(
-                                out,
-                                &ToolResponseFrame {
-                                    tool_response: ToolResponseBody {
-                                        function_responses: [FunctionResponse {
-                                            id: &call,
-                                            name,
-                                            response: raw,
-                                        }],
-                                    },
-                                },
-                            )?;
-                        } else {
-                            send_typed(
-                                out,
-                                &ToolResponseFrame {
-                                    tool_response: ToolResponseBody {
-                                        function_responses: [FunctionResponse {
-                                            id: &call,
-                                            name,
-                                            response: OutputObject { output: &output },
-                                        }],
-                                    },
-                                },
-                            )?;
-                        }
-                        self.replies.queued(&call, out)?;
-                    }
-                    Err(unknown) => out.emit(LiveEvent::Refused {
-                        command,
-                        error: unknown,
-                    })?,
-                }
+                let name = self.replies.name(reply, &call)?;
+                // Preserve JSON objects verbatim. Wrap any other output as a string.
+                let trimmed = output.trim();
+                let response = if trimmed.starts_with('{')
+                    && let Ok(raw) = serde_json::from_str::<&RawValue>(trimmed)
+                {
+                    ToolOutput::Object(raw)
+                } else {
+                    ToolOutput::Text { output: &output }
+                };
+                send(
+                    out,
+                    ClientFrame::ToolResponse {
+                        function_responses: [FunctionResponse {
+                            id: &call,
+                            name,
+                            response,
+                        }],
+                    },
+                )?;
+                self.replies.queued(&call, out)?;
             }
             LiveInput::Control(_, LiveControl::Native(never)) => match never {},
             LiveInput::Control(_, LiveControl::Close) => self.replies.local_close(out)?,
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 }
 

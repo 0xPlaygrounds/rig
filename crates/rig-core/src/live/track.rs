@@ -32,66 +32,6 @@ impl TrackAt {
     }
 }
 
-/// Pure sans-I/O periodic timer helper whose `next_due` always advances
-/// strictly past `now` on fire so `session/core.rs`'s single-shot tick mark
-/// never stalls.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Periodic {
-    period: Duration,
-    next_due: Option<Duration>,
-}
-
-impl Periodic {
-    pub(crate) const fn new(period: Duration) -> Self {
-        Self {
-            period,
-            next_due: None,
-        }
-    }
-
-    pub(crate) fn arm_if_idle(&mut self, now: Duration) {
-        if self.next_due.is_none() && !self.period.is_zero() {
-            self.next_due = Some(now.saturating_add(self.period));
-        }
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.next_due = None;
-    }
-
-    pub(crate) const fn deadline(&self) -> Option<Duration> {
-        self.next_due
-    }
-
-    /// Returns `true` if due at `now`, advancing `next_due` strictly past `now`
-    /// while preserving phase alignment.
-    pub(crate) fn poll_fire(&mut self, now: Duration) -> bool {
-        let Some(due) = self.next_due else {
-            return false;
-        };
-        if now < due || self.period.is_zero() {
-            return false;
-        }
-        let mut next = due.saturating_add(self.period);
-        if next <= now {
-            let behind = now.saturating_sub(due);
-            let period_nanos = self.period.as_nanos();
-            if let Some(quot) = behind.as_nanos().checked_div(period_nanos) {
-                let steps = quot.saturating_add(1);
-                let advance_nanos = steps.saturating_mul(period_nanos);
-                let secs = u64::try_from(advance_nanos / 1_000_000_000).unwrap_or(u64::MAX);
-                let nanos = u32::try_from(advance_nanos % 1_000_000_000).unwrap_or(0);
-                next = due.saturating_add(Duration::new(secs, nanos));
-            }
-            if next <= now {
-                next = now.saturating_add(self.period);
-            }
-        }
-        self.next_due = Some(next);
-        true
-    }
-}
-
 /// How outbound microphone frames are scheduled onto a live session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Pacing {
@@ -151,15 +91,13 @@ impl InputTrack {
         fill_silence: bool,
     ) -> Self {
         Self {
-            format,
             pacing: Pacing::WallTime {
                 tick,
                 max_per_tick,
                 fill_silence,
             },
             stale_after: None,
-            backlog_report: None,
-            capacity_bytes: DEFAULT_INPUT_TRACK_CAPACITY_BYTES,
+            ..Self::as_received(format)
         }
     }
 
@@ -193,11 +131,7 @@ impl InputTrack {
             fill_silence,
         } = self.pacing
         {
-            if tick.is_zero()
-                || max_per_tick.is_zero()
-                || self.format.bytes_for(tick) == 0
-                || self.format.bytes_for(max_per_tick) == 0
-            {
+            if self.format.bytes_for(tick.min(max_per_tick)) == 0 {
                 return Err(LiveError::Invalid(SetupError::new(
                     "input_track.pacing",
                     format!("tick={tick:?}, max_per_tick={max_per_tick:?}"),
@@ -230,23 +164,19 @@ pub(crate) struct InputTrackState {
     config: InputTrack,
     queue: VecDeque<u8>,
     handed_bytes: u64,
-    pacer: Option<Periodic>,
+    next_due: Option<Duration>,
     next_backlog_threshold: Option<Duration>,
 }
 
 impl InputTrackState {
-    pub(crate) fn new(config: InputTrack) -> Self {
-        let pacer = match config.pacing {
-            Pacing::AsReceived => None,
-            Pacing::WallTime { tick, .. } => Some(Periodic::new(tick)),
-        };
-        let next_backlog_threshold = config.backlog_report.filter(|d| !d.is_zero());
+    pub(crate) fn new(mut config: InputTrack) -> Self {
+        config.backlog_report = config.backlog_report.filter(|d| !d.is_zero());
         Self {
             config,
             queue: VecDeque::new(),
             handed_bytes: 0,
-            pacer,
-            next_backlog_threshold,
+            next_due: None,
+            next_backlog_threshold: config.backlog_report,
         }
     }
 
@@ -267,42 +197,46 @@ impl InputTrackState {
     /// Arm the wall-time pacer once the session becomes ready (only when
     /// silence fill is enabled or audio is already queued).
     pub(crate) fn on_ready(&mut self, now: Duration) {
-        let should_arm = match self.config.pacing {
-            Pacing::WallTime { fill_silence, .. } => fill_silence || !self.queue.is_empty(),
-            Pacing::AsReceived => false,
-        };
-        if should_arm && let Some(pacer) = self.pacer.as_mut() {
-            pacer.arm_if_idle(now);
+        if let Pacing::WallTime {
+            tick, fill_silence, ..
+        } = self.config.pacing
+            && (fill_silence || !self.queue.is_empty())
+        {
+            self.arm(now, tick);
+        }
+    }
+
+    fn arm(&mut self, now: Duration, tick: Duration) {
+        if !tick.is_zero() && self.next_due.is_none() {
+            self.next_due = Some(now.saturating_add(tick));
         }
     }
 
     pub(crate) fn deadline(&self) -> Option<Duration> {
-        self.pacer.and_then(|p| p.deadline())
+        self.next_due
+    }
+
+    fn frame(&self, now: Duration, data: Bytes) -> (Bytes, Option<Duration>) {
+        (
+            data,
+            self.config.stale_after.map(|age| now.saturating_add(age)),
+        )
     }
 
     /// Hand new microphone bytes to the track at session time `now`.
     pub(crate) fn push(&mut self, now: Duration, data: Bytes) -> PushOutput {
         self.handed_bytes = self.handed_bytes.saturating_add(data.len() as u64);
         match self.config.pacing {
-            Pacing::AsReceived => {
-                let stale_until = self
-                    .config
-                    .stale_after
-                    .map(|stale| now.saturating_add(stale));
-                PushOutput {
-                    send_now: Some((data, stale_until)),
-                    backlogs: Vec::new(),
-                }
-            }
-            Pacing::WallTime { .. } => {
-                if let Some(pacer) = self.pacer.as_mut() {
-                    pacer.arm_if_idle(now);
-                }
+            Pacing::AsReceived => PushOutput {
+                send_now: Some(self.frame(now, data)),
+                backlogs: Vec::new(),
+            },
+            Pacing::WallTime { tick, .. } => {
+                self.arm(now, tick);
                 self.enqueue_bounded(&data);
-                let backlogs = self.collect_backlog_reports();
                 PushOutput {
                     send_now: None,
-                    backlogs,
+                    backlogs: self.collect_backlog_reports(),
                 }
             }
         }
@@ -319,48 +253,42 @@ impl InputTrackState {
         else {
             return None;
         };
-        if !self.pacer.as_mut()?.poll_fire(now) {
-            return None;
-        }
-        let stale_until = self
-            .config
-            .stale_after
-            .map(|stale| now.saturating_add(stale));
-        let bps = self.config.format.bytes_per_sample();
-        if self.queue.len() >= bps {
-            let max_bytes = self.config.format.bytes_for(max_per_tick).max(bps);
-            let take = max_bytes.min(self.queue.len());
-            // Send only complete samples so PCM16 byte phase is never shifted.
-            let count = take - (take % bps);
-            let mut chunk = Vec::with_capacity(count);
-            for byte in self.queue.drain(..count) {
-                chunk.push(byte);
-            }
-            self.maybe_reset_backlog();
-            if self.queue.len() < bps
-                && !fill_silence
-                && let Some(pacer) = self.pacer.as_mut()
+        let due = self.next_due.filter(|&due| now >= due)?;
+        let format = self.format();
+        let bps = format.bytes_per_sample();
+        let chunk = if self.queue.len() >= bps {
+            let take = format
+                .bytes_for(max_per_tick)
+                .max(bps)
+                .min(self.queue.len());
+            let chunk: Vec<_> = self.queue.drain(..take - take % bps).collect();
+            if let Some(base) = self.config.backlog_report
+                && self.queued_duration() < base
             {
-                pacer.disarm();
+                self.next_backlog_threshold = Some(base);
             }
-            return Some((Bytes::from(chunk), stale_until));
-        }
-        // Never inject silence while a partial sample is buffered, or phase shifts.
-        if !self.queue.is_empty() {
-            if !fill_silence && let Some(pacer) = self.pacer.as_mut() {
-                pacer.disarm();
+            Some(Bytes::from(chunk))
+        } else if fill_silence && self.queue.is_empty() {
+            // Never inject silence into a partial sample.
+            let silence = format.silence_bytes(tick);
+            (!silence.is_empty()).then_some(silence)
+        } else {
+            None
+        };
+        self.next_due = (fill_silence || self.queue.len() >= bps).then(|| {
+            // Skip missed ticks without moving the phase to the current time.
+            let late = now.saturating_sub(due);
+            if late < tick {
+                return due.saturating_add(tick);
             }
-            return None;
-        }
-        if fill_silence {
-            let silence = self.config.format.silence_bytes(tick);
-            if !silence.is_empty() {
-                return Some((silence, stale_until));
-            }
-        } else if let Some(pacer) = self.pacer.as_mut() {
-            pacer.disarm();
-        }
-        None
+            let remaining = tick.as_nanos() - late.as_nanos() % tick.as_nanos();
+            let until = Duration::new(
+                (remaining / 1_000_000_000) as u64,
+                (remaining % 1_000_000_000) as u32,
+            );
+            now.saturating_add(until)
+        });
+        Some(self.frame(now, chunk?))
     }
 
     fn enqueue_bounded(&mut self, data: &[u8]) {
@@ -369,52 +297,27 @@ impl InputTrackState {
         if cap == 0 {
             return;
         }
-        let total = self.queue.len().saturating_add(data.len());
-        if total <= cap {
-            self.queue.extend(data.iter().copied());
-            return;
-        }
-        // Drop the smallest whole number of samples from the oldest end of the
-        // combined stream (`queue ++ data`) so PCM16 byte phase stays intact.
-        let excess = total.saturating_sub(cap);
-        let rem = excess % bps;
-        let drop_total = if rem == 0 {
-            excess
-        } else {
-            excess.saturating_add(bps - rem)
-        };
-        if drop_total <= self.queue.len() {
-            self.queue.drain(..drop_total);
-            self.queue.extend(data.iter().copied());
-        } else {
-            let skip_in_data = drop_total.saturating_sub(self.queue.len());
-            self.queue.clear();
-            if let Some(tail) = data.get(skip_in_data..) {
-                self.queue.extend(tail.iter().copied());
-            }
-        }
+        // Drop whole samples from the combined stream, even across the slice boundary.
+        let excess = self
+            .queue
+            .len()
+            .saturating_add(data.len())
+            .saturating_sub(cap);
+        let drop = excess.checked_next_multiple_of(bps).unwrap_or(usize::MAX);
+        let queued = drop.min(self.queue.len());
+        self.queue.drain(..queued);
+        self.queue
+            .extend(data.get(drop - queued..).unwrap_or_default());
     }
 
     fn collect_backlog_reports(&mut self) -> Vec<Duration> {
         let queued = self.queued_duration();
         let mut reports = Vec::new();
-        while let Some(threshold) = self.next_backlog_threshold {
-            if queued >= threshold {
-                reports.push(threshold);
-                let doubled = threshold.saturating_mul(2);
-                self.next_backlog_threshold = (doubled > threshold).then_some(doubled);
-            } else {
-                break;
-            }
+        while let Some(threshold) = self.next_backlog_threshold.filter(|&at| at <= queued) {
+            reports.push(threshold);
+            let doubled = threshold.saturating_mul(2);
+            self.next_backlog_threshold = (doubled > threshold).then_some(doubled);
         }
         reports
-    }
-
-    fn maybe_reset_backlog(&mut self) {
-        if let Some(base) = self.config.backlog_report.filter(|d| !d.is_zero())
-            && self.queued_duration() < base
-        {
-            self.next_backlog_threshold = Some(base);
-        }
     }
 }

@@ -98,25 +98,29 @@ pub trait Intercept: WasmCompatSend + WasmCompatSync + 'static {
     }
 }
 
-/// A handler wrapped in a policy: a [`Serve`] like any other, registered
-/// under the inner handler's descriptor (with the layer's name added,
-/// outermost first). Built with [`ErasedHandler::layered`].
-pub(super) struct Layer<I: Intercept> {
-    inner: ErasedHandler,
-    intercept: Arc<I>,
+/// A layer controls delivery, not routing or scheduling. The wrapped
+/// handler remains the authority for its key, footprint and option checks.
+pub(super) struct Layer<P> {
+    pub(super) inner: ErasedHandler,
+    pub(super) policy: P,
 }
 
-impl<I: Intercept> Layer<I> {
-    /// `intercept` around `inner`.
+pub(super) trait Around: WasmCompatSend + WasmCompatSync + 'static {
+    fn layer_name(&self) -> String;
+    fn around(
+        &self,
+        inner: &ErasedHandler,
+        kind: EffectKind,
+        dispatch: Dispatch,
+    ) -> impl Future<Output = Reply> + WasmCompatSend;
+}
+
+impl<I: Intercept> Layer<Arc<I>> {
     pub(super) fn new(inner: ErasedHandler, intercept: I) -> Self {
         Self {
             inner,
-            intercept: Arc::new(intercept),
+            policy: Arc::new(intercept),
         }
-    }
-
-    fn internal(&self, message: String) -> ErrorReport {
-        internal(&*self.intercept, message)
     }
 }
 
@@ -126,10 +130,10 @@ fn internal(intercept: &impl Intercept, message: String) -> ErrorReport {
     ErrorReport::new(ErrorKind::Internal, message).with_retryable(false)
 }
 
-impl<I: Intercept> Serve for Layer<I> {
+impl<P: Around> Serve for Layer<P> {
     fn descriptor(&self) -> HandlerDescriptor {
         let mut descriptor = self.inner.descriptor();
-        descriptor.layers.insert(0, self.intercept.name());
+        descriptor.layers.insert(0, self.policy.layer_name());
         descriptor
     }
 
@@ -145,18 +149,40 @@ impl<I: Intercept> Serve for Layer<I> {
         self.inner.check(kind)
     }
 
-    async fn serve(&self, kind: EffectKind, mut dispatch: Dispatch) -> Reply {
+    async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+        self.policy.around(&self.inner, kind, dispatch).await
+    }
+}
+
+impl<I: Intercept> Around for Arc<I> {
+    fn layer_name(&self) -> String {
+        self.name()
+    }
+
+    async fn around(
+        &self,
+        inner: &ErasedHandler,
+        kind: EffectKind,
+        mut dispatch: Dispatch,
+    ) -> Reply {
         let id = dispatch.id();
-        let kind = match self.intercept.before(id, &kind).await {
+        let kind = match self.before(id, &kind).await {
             BeforeServe::Proceed => kind,
+            BeforeServe::Deny(report) => {
+                dispatch.discard();
+                return Reply::Outcome(Err(report));
+            }
             BeforeServe::Patch(patched) => {
-                if patched.family() != kind.family() {
+                let mut invalid = |message| {
                     dispatch.discard();
-                    return Reply::Outcome(Err(self.internal(format!(
+                    Reply::Outcome(Err(internal(self.as_ref(), message)))
+                };
+                if patched.family() != kind.family() {
+                    return invalid(format!(
                         "patched a {} effect into a {} effect; a layer never changes the family",
                         kind.family(),
                         patched.family()
-                    ))));
+                    ));
                 }
                 if let (
                     EffectKind::ToolCall { name: original, .. },
@@ -166,36 +192,29 @@ impl<I: Intercept> Serve for Layer<I> {
                 ) = (&kind, &patched)
                     && original != replacement
                 {
-                    dispatch.discard();
-                    return Reply::Outcome(Err(self.internal(format!(
+                    return invalid(format!(
                         "patched tool target `{original}` into `{replacement}`; a layer never changes the bound tool"
-                    ))));
+                    ));
                 }
                 dispatch.patched(&patched);
                 patched
             }
-            BeforeServe::Deny(report) => {
-                dispatch.discard();
-                return Reply::Outcome(Err(report));
-            }
         };
-        let reply = self.inner.handle(kind.clone(), dispatch.inner()).await;
-        if !dispatch.is_stream() {
+        let streaming = dispatch.is_stream();
+        let reply = inner.handle(kind.clone(), dispatch.inner()).await;
+        if !streaming {
             let outcome = reply.into_outcome().await;
-            return Reply::Outcome(match self.intercept.after(id, &kind, &outcome).await {
+            return Reply::Outcome(match self.after(id, &kind, &outcome).await {
                 AfterServe::Keep => outcome,
                 AfterServe::Replace(replacement) => replacement,
             });
         }
         let stream = reply.into_stream().fuse();
-        let intercept = self.intercept.clone();
+        let intercept = Arc::clone(self);
         Reply::Stream(Box::pin(futures::stream::unfold(
             (stream, intercept, kind, false),
             move |(mut stream, intercept, kind, mut decided)| async move {
                 let item = stream.next().await;
-                if decided && item.is_none() {
-                    return None;
-                }
                 // The first terminal item, or the end of a stream without one.
                 let outcome = match &item {
                     _ if decided => None,

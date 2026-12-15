@@ -189,24 +189,19 @@ impl ToolExecutionError {
         E: Error + WasmCompatSend + WasmCompatSync + 'static,
     {
         #[cfg(not(target_family = "wasm"))]
-        {
-            let source: Box<dyn Error + Send + Sync + 'static> = Box::new(error);
-            return match source.downcast::<Self>() {
-                Ok(error) => *error,
-                Err(source) => {
-                    let message = source.to_string();
-                    let mut error = Self::other(message).redact_model_feedback();
-                    error.source = Some(Arc::from(source));
-                    error
-                }
-            };
-        }
+        let source: Box<dyn Error + Send + Sync> = Box::new(error);
         #[cfg(target_family = "wasm")]
-        {
-            let source: Box<dyn Error + 'static> = Box::new(error);
-            match source.downcast::<Self>() {
-                Ok(error) => *error,
-                Err(source) => Self::other(source.to_string()).redact_model_feedback(),
+        let source: Box<dyn Error> = Box::new(error);
+        match source.downcast::<Self>() {
+            Ok(error) => *error,
+            Err(source) => {
+                let error = Self::other(source.to_string()).redact_model_feedback();
+                #[cfg(not(target_family = "wasm"))]
+                let error = Self {
+                    source: Some(Arc::from(source)),
+                    ..error
+                };
+                error
             }
         }
     }
@@ -322,14 +317,7 @@ impl ToolExecutionError {
     where
         E: Error + WasmCompatSend + WasmCompatSync + 'static,
     {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.source.as_ref()?.downcast_ref::<E>()
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            None
-        }
+        self.source()?.downcast_ref::<E>()
     }
 
     /// Whether the concrete source has type `E`.
@@ -356,21 +344,8 @@ impl std::fmt::Debug for ToolExecutionError {
             .field("http_status", &self.http_status)
             .field("refusal", &self.refusal)
             .field("model_output", &"<redacted>")
-            .field("source_configured", &self.has_source())
+            .field("source_configured", &self.source().is_some())
             .finish()
-    }
-}
-
-impl ToolExecutionError {
-    fn has_source(&self) -> bool {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.source.is_some()
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            false
-        }
     }
 }
 
@@ -412,10 +387,7 @@ pub struct ToolResult {
 
 impl std::fmt::Debug for ToolResult {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let error = match &self.disposition {
-            ToolDisposition::Error(error) | ToolDisposition::Refused(error) => Some(error),
-            ToolDisposition::Success(_) | ToolDisposition::Skipped(_) => None,
-        };
+        let error = self.error().or_else(|| self.refusal());
         formatter
             .debug_struct("ToolResult")
             .field("status", &self.status_name())
@@ -458,18 +430,16 @@ impl ToolResult {
     /// The same result with its model-visible output replaced, keeping its
     /// disposition: a success or a skip carries the new output; a failure or
     /// refusal keeps its error and presents the new output to the model.
-    pub fn with_output(self, output: ToolOutput) -> Self {
-        let disposition = match self.disposition {
-            ToolDisposition::Success(_) => ToolDisposition::Success(output),
-            ToolDisposition::Skipped(_) => ToolDisposition::Skipped(output),
-            ToolDisposition::Error(error) => {
-                ToolDisposition::Error(error.with_model_output(output))
+    pub fn with_output(mut self, output: ToolOutput) -> Self {
+        match &mut self.disposition {
+            ToolDisposition::Success(current) | ToolDisposition::Skipped(current) => {
+                *current = output
             }
-            ToolDisposition::Refused(error) => {
-                ToolDisposition::Refused(error.with_model_output(output))
+            ToolDisposition::Error(error) | ToolDisposition::Refused(error) => {
+                error.model_output = output
             }
-        };
-        Self { disposition }
+        }
+        self
     }
 
     /// Current model-visible output, including replacements made by [`Self::with_output`].
@@ -514,7 +484,7 @@ impl ToolResult {
     /// An intentional refusal is not an execution error; inspect
     /// [`Self::is_refused`] instead.
     pub fn is_error(&self) -> bool {
-        matches!(&self.disposition, ToolDisposition::Error(_))
+        self.error().is_some()
     }
 
     /// Whether the framework skipped execution before the tool body ran. A
@@ -525,7 +495,7 @@ impl ToolResult {
 
     /// Whether the tool, or a policy that denied the call, refused execution.
     pub fn is_refused(&self) -> bool {
-        matches!(&self.disposition, ToolDisposition::Refused(_))
+        self.refusal().is_some()
     }
 
     /// Whether this is an error of exactly `kind`.

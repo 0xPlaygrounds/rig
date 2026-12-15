@@ -23,7 +23,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::catalog::{Catalog, ModelFacts, ModelSpec, NotFound, Reference};
 use crate::client::env::{self, EnvError};
-use crate::driver::DynModel;
+use crate::driver::{DynModel, Model};
 use crate::http_client::{DynHttpClient, HttpClientExt};
 use crate::operation::Completion;
 use crate::providers::{anthropic, gemini, openai};
@@ -113,128 +113,6 @@ impl fmt::Display for Format {
     }
 }
 
-/// Registered dialect definition and its configuration family.
-#[derive(Debug, Clone, Copy)]
-enum Registered {
-    OpenAi(openai::wire::Dialect),
-    Anthropic(anthropic::wire::Dialect),
-    Gemini,
-}
-
-impl Registered {
-    fn vendor(&self) -> &'static str {
-        match self {
-            Self::OpenAi(dialect) => dialect.name,
-            Self::Anthropic(dialect) => dialect.name,
-            Self::Gemini => gemini::PROVIDER_NAME,
-        }
-    }
-
-    fn format(&self) -> Format {
-        match self {
-            Self::OpenAi(_) => Format::OpenAi,
-            Self::Anthropic(_) => Format::Anthropic,
-            Self::Gemini => Format::Gemini,
-        }
-    }
-
-    fn config(&self, api_key: impl Into<Secret>) -> ProviderConfig {
-        match self {
-            Self::OpenAi(dialect) => {
-                ProviderConfig::OpenAi(openai::wire::OpenAIConfig::with_key(dialect, api_key))
-            }
-            Self::Anthropic(dialect) => ProviderConfig::Anthropic(
-                anthropic::wire::AnthropicConfig::with_key(dialect, api_key),
-            ),
-            Self::Gemini => ProviderConfig::Gemini(gemini::GeminiConfig::new(api_key)),
-        }
-    }
-
-    /// This selection's preset, configured from the environment variables
-    /// its dialect names: the key from the first of
-    /// [`key_envs`](Self::key_envs) set to a non-empty value, and the base
-    /// URL and other settings the dialect reads.
-    fn config_from_env(&self) -> Result<ProviderConfig, ConnectError> {
-        let tried = self.key_envs();
-        let (api_key, name) = key_from_env(self.vendor(), tried, self.requires_credential())?;
-        Ok(match self {
-            Self::OpenAi(dialect) => {
-                let auth = openai_auth(dialect, name);
-                ProviderConfig::OpenAi(openai::wire::OpenAIConfig::from_env_with_credential(
-                    dialect, api_key, auth,
-                )?)
-            }
-            Self::Anthropic(dialect) => ProviderConfig::Anthropic(
-                anthropic::wire::AnthropicConfig::from_env_with_credential(dialect, api_key)?,
-            ),
-            Self::Gemini => ProviderConfig::Gemini(gemini::GeminiConfig::new(api_key)),
-        })
-    }
-
-    /// The variables this selection reads its key from, in order.
-    fn key_envs(&self) -> Vec<&'static str> {
-        match self {
-            Self::OpenAi(dialect) => openai_key_envs(dialect),
-            Self::Anthropic(dialect) => vec![dialect.api_key_env],
-            Self::Gemini => vec![gemini::API_KEY_ENV],
-        }
-    }
-
-    /// The variables that point this selection at a server: its base-URL
-    /// override and that override's alias.
-    fn base_url_envs(&self) -> Vec<&'static str> {
-        let envs = match self {
-            Self::OpenAi(dialect) => [dialect.base_url_env, dialect.quirks.base_url_env_alias],
-            Self::Anthropic(dialect) => [dialect.base_url_env, None],
-            Self::Gemini => [None, None],
-        };
-        envs.into_iter().flatten().collect()
-    }
-
-    /// Whether this selection's key expires within the hour.
-    fn short_lived_key(&self) -> bool {
-        matches!(self, Self::OpenAi(dialect) if dialect.quirks.short_lived_key)
-    }
-
-    /// Whether the catalog's API prices apply to this selection's replies.
-    fn catalog_priced(&self) -> bool {
-        match self {
-            Self::OpenAi(dialect) => dialect.quirks.catalog_priced,
-            Self::Anthropic(dialect) => dialect.quirks.catalog_priced,
-            Self::Gemini => true,
-        }
-    }
-
-    /// Whether this selection needs a credential at all.
-    fn requires_credential(&self) -> bool {
-        match self {
-            Self::OpenAi(dialect) => openai_requires_credential(dialect),
-            Self::Anthropic(dialect) => {
-                dialect.quirks.auth != anthropic::wire::Auth::OptionalBearer
-            }
-            Self::Gemini => true,
-        }
-    }
-}
-
-/// The variables an OpenAI-family `dialect` reads its key from: its own,
-/// then its alternative's.
-fn openai_key_envs(dialect: &openai::wire::Dialect) -> Vec<&'static str> {
-    std::iter::once(dialect.api_key_env)
-        .chain(
-            dialect
-                .alternate_auth
-                .map(|alternative| alternative.api_key_env),
-        )
-        .collect()
-}
-
-/// Whether an OpenAI-family `dialect` needs a credential: a local
-/// `llama-server` or Ollama daemon authenticates optionally.
-fn openai_requires_credential(dialect: &openai::wire::Dialect) -> bool {
-    !matches!(dialect.quirks.auth, openai::wire::Auth::OptionalBearer)
-}
-
 /// How an OpenAI-family `dialect` sends a key read from the variable
 /// `name`: its alternative's way for the alternative's variable, its own
 /// otherwise.
@@ -312,8 +190,9 @@ static CATALOG_ONLY: [CatalogOnly; 5] = [
 /// What a [`ProviderId`] names.
 #[derive(Debug, Clone, Copy)]
 enum Kind {
-    /// A selection the registry configures.
-    Registered(Registered),
+    OpenAi(&'static openai::wire::Dialect),
+    Anthropic(&'static anthropic::wire::Dialect),
+    Gemini,
     /// A provider only the model catalog names.
     CatalogOnly(&'static CatalogOnly),
     /// A vendor declared at run time ([`ProviderId::declare`]).
@@ -369,25 +248,16 @@ impl ProviderId {
     /// are not selections.
     pub fn all() -> impl Iterator<Item = ProviderId> {
         openai::wire::all()
-            .map(|dialect| Registered::OpenAi(*dialect))
-            .chain(anthropic::wire::all().map(|dialect| Registered::Anthropic(*dialect)))
-            .chain(std::iter::once(Registered::Gemini))
-            .map(|registered| ProviderId(Kind::Registered(registered)))
+            .map(Kind::OpenAi)
+            .chain(anthropic::wire::all().map(Kind::Anthropic))
+            .chain(std::iter::once(Kind::Gemini))
+            .map(Self)
     }
 
     /// The selection `vendor` names in `format`, or `None` when this build
     /// registers no such pair.
     pub fn new(vendor: &str, format: Format) -> Option<Self> {
-        let registered = match format {
-            Format::OpenAi => {
-                openai::wire::by_name(vendor).map(|dialect| Registered::OpenAi(*dialect))
-            }
-            Format::Anthropic => {
-                anthropic::wire::Dialect::by_name(vendor).map(Registered::Anthropic)
-            }
-            Format::Gemini => (vendor == gemini::PROVIDER_NAME).then_some(Registered::Gemini),
-        };
-        registered.map(|registered| Self(Kind::Registered(registered)))
+        Self::vendor_selections(vendor).find(|id| id.format() == Some(format))
     }
 
     /// The id the model catalog files `vendor`'s models under: its
@@ -482,7 +352,9 @@ impl ProviderId {
     /// The vendor, spelled as the provider's own descriptor name.
     pub fn vendor(&self) -> &'static str {
         match &self.0 {
-            Kind::Registered(registered) => registered.vendor(),
+            Kind::OpenAi(dialect) => dialect.name,
+            Kind::Anthropic(dialect) => dialect.name,
+            Kind::Gemini => gemini::PROVIDER_NAME,
             Kind::CatalogOnly(provider) => provider.vendor,
             Kind::Declared(vendor) => vendor,
         }
@@ -492,7 +364,9 @@ impl ProviderId {
     /// provider.
     pub fn format(&self) -> Option<Format> {
         match &self.0 {
-            Kind::Registered(registered) => Some(registered.format()),
+            Kind::OpenAi(_) => Some(Format::OpenAi),
+            Kind::Anthropic(_) => Some(Format::Anthropic),
+            Kind::Gemini => Some(Format::Gemini),
             Kind::CatalogOnly(_) | Kind::Declared(_) => None,
         }
     }
@@ -501,7 +375,7 @@ impl ProviderId {
     /// provider is served by its companion crate instead, and a declared one
     /// by whoever declared it.
     pub fn is_registered(&self) -> bool {
-        matches!(self.0, Kind::Registered(_))
+        self.format().is_some()
     }
 
     /// Whether this is a vendor declared at run time ([`Self::declare`]).
@@ -532,24 +406,13 @@ impl ProviderId {
         if vendor.is_empty() {
             return Err(malformed());
         }
-        let Some(format) = format else {
-            let mut registered = Self::vendor_selections(vendor);
-            let first = registered.next().ok_or_else(|| SelectionError::Unknown {
-                vendor: vendor.to_owned(),
-            })?;
-            return match registered.next() {
-                None => Ok(first),
-                Some(_) => Err(SelectionError::Ambiguous {
-                    vendor: vendor.to_owned(),
-                    alternatives: alternatives(vendor),
-                }),
-            };
-        };
-        let Some(family) = Format::named(format) else {
-            return Err(SelectionError::UnknownFormat {
-                format: format.to_owned(),
-            });
-        };
+        let family = format
+            .map(|format| {
+                Format::named(format).ok_or_else(|| SelectionError::UnknownFormat {
+                    format: format.to_owned(),
+                })
+            })
+            .transpose()?;
         Self::selection(vendor, family)
     }
 
@@ -557,10 +420,16 @@ impl ProviderId {
     /// catalog-only or declared provider. Copilot requires an exchanged
     /// session token, not a GitHub OAuth token.
     pub fn config(&self, api_key: impl Into<Secret>) -> Option<ProviderConfig> {
-        match &self.0 {
-            Kind::Registered(registered) => Some(registered.config(api_key)),
-            Kind::CatalogOnly(_) | Kind::Declared(_) => None,
-        }
+        Some(match self.0 {
+            Kind::OpenAi(dialect) => {
+                ProviderConfig::OpenAi(openai::wire::OpenAIConfig::with_key(dialect, api_key))
+            }
+            Kind::Anthropic(dialect) => ProviderConfig::Anthropic(
+                anthropic::wire::AnthropicConfig::with_key(dialect, api_key),
+            ),
+            Kind::Gemini => ProviderConfig::Gemini(gemini::GeminiConfig::new(api_key)),
+            Kind::CatalogOnly(_) | Kind::Declared(_) => return None,
+        })
     }
 
     /// The environment variables tried for the key, in order: the
@@ -570,7 +439,15 @@ impl ProviderId {
     /// credentials, and for a declared one.
     pub fn api_key_envs(&self) -> Vec<&'static str> {
         match &self.0 {
-            Kind::Registered(registered) => registered.key_envs(),
+            Kind::OpenAi(dialect) => std::iter::once(dialect.api_key_env)
+                .chain(
+                    dialect
+                        .alternate_auth
+                        .map(|alternative| alternative.api_key_env),
+                )
+                .collect(),
+            Kind::Anthropic(dialect) => vec![dialect.api_key_env],
+            Kind::Gemini => vec![gemini::API_KEY_ENV],
             Kind::CatalogOnly(_) | Kind::Declared(_) => Vec::new(),
         }
     }
@@ -582,7 +459,13 @@ impl ProviderId {
     /// variable is a hint rather than a requirement.
     pub fn requires_credential(&self) -> bool {
         match &self.0 {
-            Kind::Registered(registered) => registered.requires_credential(),
+            Kind::OpenAi(dialect) => {
+                !matches!(dialect.quirks.auth, openai::wire::Auth::OptionalBearer)
+            }
+            Kind::Anthropic(dialect) => {
+                dialect.quirks.auth != anthropic::wire::Auth::OptionalBearer
+            }
+            Kind::Gemini => true,
             Kind::CatalogOnly(provider) => provider.credential,
             Kind::Declared(_) => false,
         }
@@ -593,63 +476,115 @@ impl ProviderId {
     /// such as a local server, configured rather than merely reachable at
     /// its default address. `false` for a catalog-only or declared provider.
     pub(crate) fn configured_in_env(&self) -> bool {
-        let Kind::Registered(registered) = &self.0 else {
-            return false;
+        let urls = match self.0 {
+            Kind::OpenAi(dialect) => [dialect.base_url_env, dialect.quirks.base_url_env_alias],
+            Kind::Anthropic(dialect) => [dialect.base_url_env, None],
+            Kind::Gemini => [None, None],
+            Kind::CatalogOnly(_) | Kind::Declared(_) => return false,
         };
         let set = |name: &'static str| {
             env::optional(name).is_ok_and(|value| value.is_some_and(|value| !value.is_empty()))
         };
-        let mut envs = registered
-            .key_envs()
+        self.api_key_envs()
             .into_iter()
-            .chain(registered.base_url_envs());
-        envs.any(set)
+            .chain(urls.into_iter().flatten())
+            .any(set)
     }
 
     /// Whether this selection's key is a session token that expires within
     /// the hour, so a key saved for later runs soon stops working.
     pub fn short_lived_key(&self) -> bool {
-        matches!(&self.0, Kind::Registered(registered) if registered.short_lived_key())
+        matches!(self.0, Kind::OpenAi(dialect) if dialect.quirks.short_lived_key)
     }
 
     /// Whether the catalog's API prices apply to this provider's replies: a
     /// subscription backend or a usually local server has none.
     pub(crate) fn catalog_priced(&self) -> bool {
         match &self.0 {
-            Kind::Registered(registered) => registered.catalog_priced(),
-            Kind::CatalogOnly(_) | Kind::Declared(_) => true,
+            Kind::OpenAi(dialect) => dialect.quirks.catalog_priced,
+            Kind::Anthropic(dialect) => dialect.quirks.catalog_priced,
+            Kind::Gemini | Kind::CatalogOnly(_) | Kind::Declared(_) => true,
         }
     }
 
-    /// The registered selection, or [`ConnectError::CatalogOnly`].
-    fn registered(self) -> Result<Registered, ConnectError> {
-        match self.0 {
-            Kind::Registered(registered) => Ok(registered),
-            Kind::CatalogOnly(provider) => Err(ConnectError::CatalogOnly {
-                vendor: provider.vendor.to_owned(),
-                served_by: provider.home,
-            }),
-            Kind::Declared(vendor) => Err(ConnectError::CatalogOnly {
-                vendor: vendor.to_owned(),
-                served_by: "whoever declared it: provide it with `Connector::provide`",
-            }),
+    /// Use an explicit credential without reading the environment, or load the
+    /// key and endpoint settings together from the dialect's variables.
+    fn preset(self, api_key: Option<Secret>) -> Result<ProviderConfig, ConnectError> {
+        if let Some(config) = api_key.and_then(|key| self.config(key)) {
+            return Ok(config);
         }
-    }
-
-    /// `vendor` in `format`, or why this build registers no such pair.
-    fn selection(vendor: &str, format: Format) -> Result<Self, SelectionError> {
-        Self::new(vendor, format).ok_or_else(|| {
-            let alternatives = alternatives(vendor);
-            match alternatives.is_empty() {
-                true => SelectionError::Unknown {
-                    vendor: vendor.to_owned(),
-                },
-                false => SelectionError::Unregistered {
-                    vendor: vendor.to_owned(),
-                    format,
-                    alternatives,
-                },
+        let credential = || {
+            key_from_env(
+                self.vendor(),
+                self.api_key_envs(),
+                self.requires_credential(),
+            )
+        };
+        Ok(match self.0 {
+            Kind::OpenAi(dialect) => {
+                let (key, name) = credential()?;
+                ProviderConfig::OpenAi(openai::wire::OpenAIConfig::from_env_with_credential(
+                    dialect,
+                    key,
+                    openai_auth(dialect, name),
+                )?)
             }
+            Kind::Anthropic(dialect) => ProviderConfig::Anthropic(
+                anthropic::wire::AnthropicConfig::from_env_with_credential(
+                    dialect,
+                    credential()?.0,
+                )?,
+            ),
+            Kind::Gemini => ProviderConfig::Gemini(gemini::GeminiConfig::new(credential()?.0)),
+            Kind::CatalogOnly(provider) => {
+                return Err(ConnectError::CatalogOnly {
+                    vendor: provider.vendor.to_owned(),
+                    served_by: provider.home,
+                });
+            }
+            Kind::Declared(vendor) => {
+                return Err(ConnectError::CatalogOnly {
+                    vendor: vendor.to_owned(),
+                    served_by: "whoever declared it: provide it with `Connector::provide`",
+                });
+            }
+        })
+    }
+
+    fn selecting(self, format: Option<Format>) -> Result<Self, SelectionError> {
+        match format {
+            Some(_) if self.is_registered() => Self::selection(self.vendor(), format),
+            _ => Ok(self),
+        }
+    }
+
+    /// Select a registered pair, inferring a missing family only when unique.
+    fn selection(vendor: &str, format: Option<Format>) -> Result<Self, SelectionError> {
+        let selected = match format {
+            Some(family) => Self::new(vendor, family),
+            None => {
+                let mut registered = Self::vendor_selections(vendor);
+                registered.next().filter(|_| registered.next().is_none())
+            }
+        };
+        if let Some(id) = selected {
+            return Ok(id);
+        }
+        let alternatives: Vec<_> = Self::vendor_selections(vendor)
+            .map(|id| id.to_string())
+            .collect();
+        let vendor = vendor.to_owned();
+        Err(match format {
+            _ if alternatives.is_empty() => SelectionError::Unknown { vendor },
+            Some(format) => SelectionError::Unregistered {
+                vendor,
+                format,
+                alternatives,
+            },
+            None => SelectionError::Ambiguous {
+                vendor,
+                alternatives,
+            },
         })
     }
 }
@@ -664,13 +599,6 @@ fn primary(vendor: &str) -> Option<Format> {
         }
         _ => None,
     }
-}
-
-/// The qualified spellings registered for `vendor`, in registration order.
-fn alternatives(vendor: &str) -> Vec<String> {
-    ProviderId::vendor_selections(vendor)
-        .map(|id| id.to_string())
-        .collect()
 }
 
 impl fmt::Display for ProviderId {
@@ -875,21 +803,19 @@ impl ProviderConfig {
         facts: ModelFacts,
     ) -> DynModel<Completion> {
         match self {
-            Self::OpenAi(provider) => {
-                let wire = openai::wire::OpenAiWire::routed(provider.clone(), model, &facts)
-                    .with_facts(facts);
-                provider.clone().connect(http).model(wire).erase()
-            }
+            Self::OpenAi(provider) => Model::new(
+                openai::wire::OpenAiWire::routed(provider.clone(), model, &facts).with_facts(facts),
+                http,
+            )
+            .erase(),
             Self::Anthropic(provider) => {
-                let mut model = provider.clone().connect(http).completion(model);
-                model.wire = model.wire.with_facts(facts);
-                model.erase()
+                Model::new(provider.completion(model).with_facts(facts), http).erase()
             }
-            Self::Gemini(provider) => {
-                let mut model = provider.clone().connect(http).completion(model);
-                model.wire = model.wire.with_facts(facts);
-                model.erase()
-            }
+            Self::Gemini(provider) => Model::new(
+                gemini::completion::GenerateContent::new(provider.clone(), model).with_facts(facts),
+                http,
+            )
+            .erase(),
         }
     }
 }
@@ -1129,33 +1055,18 @@ impl Catalog {
                 })?;
                 let vendor =
                     ProviderId::catalog(reference.vendor).ok_or_else(|| self.not_found(text))?;
-                let provider = self
-                    .get_vendor(reference.vendor, reference.model)
-                    .map_or(vendor, |resolved| resolved.spec.provider);
-                let provider = match reference.format {
-                    Some(format) if provider.is_registered() => {
-                        ProviderId::selection(reference.vendor, format)?
-                    }
-                    _ => provider,
-                };
+                let facts = self.facts(vendor, reference.model);
+                let provider = facts.spec().map_or(vendor, |spec| spec.provider);
                 (
-                    provider,
+                    provider.selecting(reference.format)?,
                     reference.model,
-                    self.facts(provider, reference.model),
+                    facts,
                 )
             }
         };
-        let provider = match options.format {
-            Some(format) if provider.is_registered() => {
-                ProviderId::selection(provider.vendor(), format)?
-            }
-            _ => provider,
-        };
-        let registered = provider.registered()?;
-        let config = match options.api_key {
-            Some(api_key) => registered.config(api_key),
-            None => registered.config_from_env()?,
-        };
+        let config = provider
+            .selecting(options.format)?
+            .preset(options.api_key)?;
         let config = match (config, options.account_id) {
             (ProviderConfig::OpenAi(provider), Some(account_id)) => {
                 ProviderConfig::OpenAi(provider.with_account_id(account_id))

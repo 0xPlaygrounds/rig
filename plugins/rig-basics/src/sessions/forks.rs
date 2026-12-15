@@ -67,7 +67,7 @@ fn saved(world: &mut World, agent: Entity) -> Result<(), SessionError> {
     Ok(())
 }
 
-fn tree(world: &mut World, agent: Entity) -> Result<Tree, SessionError> {
+fn snapshots(world: &mut World, agent: Entity) -> Result<Vec<Snapshot>, SessionError> {
     let missing = || io::Error::other("the session is not logged or the agent is gone");
     let id = world.get::<AgentId>(agent).ok_or_else(missing)?;
     let family = tree::family(id, world.get::<ForkedFrom>(agent)).to_owned();
@@ -77,9 +77,8 @@ fn tree(world: &mut World, agent: Entity) -> Result<Tree, SessionError> {
         .filter(|(_, id, from)| tree::family(id, *from) == family)
         .map(|(entity, id, _)| (id.0.clone(), entity))
         .collect();
-    members.sort();
     // Prefer cuts in the shown branch when multiple logs hold the same node.
-    members.sort_by_key(|(_, entity)| *entity != agent);
+    members.sort_by(|a, b| (a.1 != agent, a).cmp(&(b.1 != agent, b)));
     let store = world
         .get_resource::<SessionStore>()
         .cloned()
@@ -90,21 +89,20 @@ fn tree(world: &mut World, agent: Entity) -> Result<Tree, SessionError> {
         let live = world.get::<Conversation>(entity).ok_or_else(missing)?;
         snapshots.push(Snapshot {
             entity,
-            id: AgentId(id.clone()),
             base: world.get::<ForkBase>(entity).cloned(),
             from: world.get::<ForkedFrom>(entity).cloned(),
             live: live.0.clone(),
             history: history(&*store.0, &id)?,
             archives: summarized_in_log(&*store.0, &id)?,
+            id: AgentId(id),
         });
     }
-    Ok(project_tree(&snapshots, agent))
+    Ok(snapshots)
 }
 
 #[derive(Component)]
 struct Browsing {
     tree: Tree,
-    active: Entity,
     rows: Vec<Row>,
     versions: HashMap<Entity, (Lineage, u64)>,
 }
@@ -112,13 +110,14 @@ struct Browsing {
 fn browse(In(args): In<CommandArgs>, mut commands: Commands) {
     commands.queue(move |world: &mut World| {
         let agent = args.agent;
-        let tree = match tree(world, agent) {
-            Ok(tree) => tree,
+        let snapshots = match snapshots(world, agent) {
+            Ok(snapshots) => snapshots,
             Err(error) => {
                 world.write_message(Notice::error(agent, format!("Cannot open branch history: {error}")));
                 return;
             }
         };
+        let tree = project_tree(&snapshots, agent);
         let input = args.args.trim();
         let (command, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
         if command == "label" {
@@ -135,21 +134,15 @@ fn browse(In(args): In<CommandArgs>, mut commands: Commands) {
                 return;
             }
         };
+        let versions = snapshots.into_iter().map(|s| (s.entity, (s.live.lineage(), s.live.revision()))).collect();
         let mut labels = world.query::<(&AgentId, &BranchLabels)>();
         let labels: HashMap<_, _> = labels.iter(world).collect();
-        let rows = tree.rows(filter, |key, lineage| {
-            labels.get(&key.origin)?.0.iter().find(|label| (label.id, label.seq, label.lineage) == (key.id, key.seq, lineage)).map(|label| label.text.clone())
-        });
         let mut picker = Picker::new("Session branches").for_agent(agent).body("Choose a message to branch there or a tip to switch. /tree label [m4] [text] bookmarks a message.");
         picker.open_all = true;
-        for row in &rows {
-            if row.selected { picker.selected = picker.items.len(); }
-            let label = row.tip.and_then(|tip| world.get::<AgentId>(tip)).map_or_else(|| row.label.clone(), |id| format!("{} · {}", row.label, id.short()));
-            picker.items.push(rig_harness::pick::PickItem { label, parent: row.parent, ..Default::default() });
-        }
-        let mut agents = world.query::<(Entity, &Conversation)>();
-        let versions = agents.iter(world).map(|(entity, c)| (entity, (c.lineage(), c.revision()))).collect();
-        world.spawn((picker, Browsing { tree, active: agent, rows, versions })).observe(picked);
+        let rows = tree.rows(&mut picker, |tip| world.get::<AgentId>(tip), filter, |key, lineage| {
+            labels.get(&key.origin)?.0.iter().find(|label| (label.id, label.seq, label.lineage) == (key.id, key.seq, lineage)).map(|label| label.text.clone())
+        });
+        world.spawn((picker, Browsing { tree, rows, versions })).observe(picked);
     });
 }
 
@@ -161,22 +154,26 @@ fn preview(
         let Some(row) = browsing.rows.get(highlighted.0) else {
             continue;
         };
-        let preview = if let Some(tip) = row.tip {
-            commands.queue(move |world: &mut World| {
-                if let Some(conversation) = world.get::<Conversation>(tip).map(|c| c.0.clone())
-                    && let Ok(mut picker) = world.get_entity_mut(picker)
-                {
-                    picker.insert(PickPreview::Conversation {
-                        conversation,
-                        at: None,
-                    });
-                }
-            });
-            continue;
-        } else {
-            PickPreview::Text(row.preview.clone())
-        };
-        commands.entity(picker).try_insert(preview);
+        match row {
+            Row::Message(_, text) => {
+                commands
+                    .entity(picker)
+                    .try_insert(PickPreview::Text(text.clone()));
+            }
+            Row::Tip(tip) => {
+                let tip = *tip;
+                commands.queue(move |world: &mut World| {
+                    if let Some(conversation) = world.get::<Conversation>(tip).map(|c| c.0.clone())
+                        && let Ok(mut picker) = world.get_entity_mut(picker)
+                    {
+                        picker.insert(PickPreview::Conversation {
+                            conversation,
+                            at: None,
+                        });
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -253,21 +250,25 @@ fn picked(pick: On<Picked>, browsers: Query<&Browsing>, mut commands: Commands) 
     else {
         return;
     };
-    let action = row
-        .tip
-        .map(Selection::SwitchToExistingTip)
-        .or_else(|| browser.tree.resolve_selection(row.node?, true));
-    let Some(action) = action else { return };
+    let (index, action) = match row {
+        Row::Tip(tip) => (None, Selection::SwitchToExistingTip(*tip)),
+        Row::Message(index, _) => {
+            let Some(action) = browser.tree.resolve_selection(*index, true) else {
+                return;
+            };
+            (Some(*index), action)
+        }
+    };
     let Some((&old, &source)) = browser
         .versions
-        .get(&browser.active)
+        .get(&browser.tree.active)
         .zip(browser.versions.get(&action.source()))
     else {
         return;
     };
-    let abandoned = browser.tree.abandoned_suffix((row.node, &action));
+    let abandoned = browser.tree.abandoned_suffix((index, &action));
     let plan = Plan {
-        old: browser.active,
+        old: browser.tree.active,
         action,
         versions: (old, source),
         abandoned,
@@ -277,8 +278,9 @@ fn picked(pick: On<Picked>, browsers: Query<&Browsing>, mut commands: Commands) 
 
 #[cfg(feature = "tui")]
 fn rewind_at(world: &mut World, agent: Entity, id: MessageId) {
-    let action = tree(world, agent)
+    let action = snapshots(world, agent)
         .ok()
+        .map(|family| project_tree(&family, agent))
         .and_then(|tree| tree.resolve_selection(tree.node_at(agent, id)?, false));
     if let Some((action, version)) = action.zip(version(world, agent)) {
         // The keyboard shortcut remains an immediate rewind without a summary.

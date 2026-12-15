@@ -128,6 +128,13 @@ impl std::fmt::Debug for Scratchpad {
     }
 }
 
+/// The first `flushed` entries are already in the run.
+#[derive(Debug, Default)]
+struct HookEntries {
+    log: Vec<Aside>,
+    flushed: usize,
+}
+
 /// Run-scoped context supplied to hooks.
 #[derive(Debug)]
 pub struct HookContext {
@@ -147,10 +154,7 @@ pub struct HookContext {
     /// a dispatch patch must keep.
     output_tool: std::sync::Mutex<Option<String>>,
     /// Seeded and newly appended entries, in append order.
-    entries: std::sync::Mutex<Vec<Aside>>,
-    /// Appends not yet flushed into the [`AgentRun`](crate::agent::AgentRun)
-    /// by the driver.
-    pending_entries: std::sync::Mutex<Vec<Aside>>,
+    entries: std::sync::Mutex<HookEntries>,
 }
 
 impl HookContext {
@@ -163,8 +167,7 @@ impl HookContext {
             scratchpad: Scratchpad::default(),
             salvaged_patches: std::sync::Mutex::new(HashMap::new()),
             output_tool: std::sync::Mutex::new(None),
-            entries: std::sync::Mutex::new(Vec::new()),
-            pending_entries: std::sync::Mutex::new(Vec::new()),
+            entries: Default::default(),
         }
     }
 
@@ -187,13 +190,18 @@ impl HookContext {
     /// Seed the entries a resumed run carried; called by the driver at run
     /// start, before any hook fires.
     pub(crate) fn seed_entries(&self, entries: &[Aside]) {
-        crate::lock(&self.entries).extend_from_slice(entries);
+        let mut state = crate::lock(&self.entries);
+        state.log.extend_from_slice(entries);
+        state.flushed = state.log.len();
     }
 
     /// Drain the appends not yet flushed into the run; called by the driver
     /// at each step boundary.
     pub(crate) fn drain_pending_entries(&self) -> Vec<Aside> {
-        std::mem::take(&mut *crate::lock(&self.pending_entries))
+        let mut state = crate::lock(&self.entries);
+        let pending = state.log.iter().skip(state.flushed).cloned().collect();
+        state.flushed = state.log.len();
+        pending
     }
 
     pub(crate) fn set_output_tool(&self, name: Option<&str>) {
@@ -250,8 +258,7 @@ impl HookContext {
         value: &T,
     ) -> Result<(), serde_json::Error> {
         let entry = Aside::new(kind, Author::rig(), serde_json::to_value(value)?);
-        crate::lock(&self.entries).push(entry.clone());
-        crate::lock(&self.pending_entries).push(entry);
+        crate::lock(&self.entries).log.push(entry);
         Ok(())
     }
 
@@ -259,6 +266,7 @@ impl HookContext {
     /// in append order. Reading does not consume entries.
     pub fn entries(&self, kind: &str) -> Vec<Aside> {
         crate::lock(&self.entries)
+            .log
             .iter()
             .filter(|entry| entry.kind == kind)
             .cloned()
@@ -268,6 +276,7 @@ impl HookContext {
     /// Clone the most recent entry of `kind`, if present.
     pub fn last_entry(&self, kind: &str) -> Option<Aside> {
         crate::lock(&self.entries)
+            .log
             .iter()
             .rev()
             .find(|entry| entry.kind == kind)
@@ -1164,6 +1173,10 @@ impl HookStack {
         self.names.clone()
     }
 
+    fn observing(&self, kind: StepEventKind) -> impl Iterator<Item = &Arc<dyn DynAgentHook>> {
+        self.hooks.iter().filter(move |hook| hook.observes(kind))
+    }
+
     /// Returns `true` when the stack contains no hooks.
     pub fn is_empty(&self) -> bool {
         self.hooks.is_empty()
@@ -1195,10 +1208,7 @@ macro_rules! stack_first_non_continue {
 impl AgentHook for HookStack {
     async fn on_run_start(&self, ctx: &HookContext, event: RunStart<'_>) -> HookAction<Message> {
         let mut rewritten: Option<Message> = None;
-        for hook in &self.hooks {
-            if !hook.observes(StepEventKind::RunStart) {
-                continue;
-            }
+        for hook in self.observing(StepEventKind::RunStart) {
             let current = RunStart {
                 prompt: rewritten.as_ref().unwrap_or(event.prompt),
                 ..event
@@ -1213,10 +1223,8 @@ impl AgentHook for HookStack {
     }
 
     async fn on_run_settled(&self, ctx: &HookContext, event: RunSettled<'_>) {
-        for hook in &self.hooks {
-            if hook.observes(StepEventKind::RunSettled) {
-                hook.run_settled(ctx, event).await;
-            }
+        for hook in self.observing(StepEventKind::RunSettled) {
+            hook.run_settled(ctx, event).await;
         }
     }
 
@@ -1285,35 +1293,27 @@ impl AgentHook for HookStack {
     async fn on_dispatch(&self, ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         let kind = StepEventKind::for_family(event.kind.family());
         let mut patched: Option<EffectKind> = None;
-        for hook in &self.hooks {
-            if !hook.observes(kind) {
-                continue;
-            }
+        for hook in self.observing(kind) {
             let current = DispatchEvent {
                 kind: patched.as_ref().unwrap_or(event.kind),
                 ..event
             };
-            match hook.dispatch(ctx, current).await {
-                DispatchAction::Proceed => {}
+            let patch = match hook.dispatch(ctx, current).await {
+                DispatchAction::Proceed => continue,
+                DispatchAction::Deny(report) => Err(report),
                 DispatchAction::Patch(next) => {
-                    let output_tool = ctx.output_tool();
-                    if let Err(report) =
-                        validate_dispatch_patch(output_tool.as_deref(), current.kind, &next)
-                    {
-                        if let Some(kind) = patched {
-                            ctx.salvage_patch(event.id, kind);
-                        }
-                        return DispatchAction::Deny(report);
-                    }
-                    patched = Some(next);
+                    validate_dispatch_patch(ctx.output_tool().as_deref(), current.kind, &next)
+                        .map(|()| next)
                 }
-                deny @ DispatchAction::Deny(_) => {
-                    // The denial wins, but an earlier hook's patch is what
-                    // the skipped or refused result must report: keep it for the engine.
+            };
+            match patch {
+                Ok(next) => patched = Some(next),
+                Err(report) => {
+                    // A skipped or refused result reports the last valid rewrite.
                     if let Some(kind) = patched {
                         ctx.salvage_patch(event.id, kind);
                     }
-                    return deny;
+                    return DispatchAction::Deny(report);
                 }
             }
         }
@@ -1323,10 +1323,7 @@ impl AgentHook for HookStack {
     async fn on_outcome(&self, ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let kind = StepEventKind::for_family(event.kind.family());
         let mut replaced: Option<Result<Answered, ErrorReport>> = None;
-        for hook in &self.hooks {
-            if !hook.observes(kind) {
-                continue;
-            }
+        for hook in self.observing(kind) {
             let current = OutcomeEvent {
                 outcome: replaced.as_ref().unwrap_or(event.outcome),
                 ..event
@@ -1345,7 +1342,7 @@ impl AgentHook for HookStack {
     }
 
     fn observes(&self, kind: StepEventKind) -> bool {
-        self.hooks.iter().any(|hook| hook.observes(kind))
+        self.observing(kind).next().is_some()
     }
 }
 

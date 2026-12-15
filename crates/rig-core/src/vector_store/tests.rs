@@ -162,3 +162,16 @@ fn datastore_wraps_backend_errors() {
     assert!(matches!(err, VectorStoreError::DatastoreError(_)));
     assert_eq!(err.to_string(), "Datastore error: db down");
 }
+
+#[test]
+fn only_document_results_run_the_decoder() {
+    let mut calls = 0;
+    let mut decode = || {
+        calls += 1;
+        Err(VectorStoreError::MissingIdError("malformed row".into()))
+    };
+    let id = VectorSearchIdResult::project(-0.5, "id".into(), &mut decode);
+    assert_eq!(id.ok(), Some(VectorSearchIdResult::new(-0.5, "id".into())));
+    assert!(VectorSearchResult::<()>::project(-0.5, "id".into(), decode).is_err());
+    assert_eq!(calls, 1);
+}

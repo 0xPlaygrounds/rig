@@ -16,18 +16,18 @@ impl Recording {
 impl Transport<Embeddings> for Recording {
     fn send(
         &self,
-        requests: Vec<(String, EmbedContentRequest)>,
+        requests: Vec<EmbedContentRequest>,
         _exchange: Exchange,
-    ) -> Opening<(String, proto::EmbedContentResponse)> {
+    ) -> Opening<proto::EmbedContentResponse> {
         let mut sent = self.0.lock().expect("record lock");
         let frames = requests
             .into_iter()
-            .map(|(text, request)| {
+            .map(|request| {
                 sent.push(request);
                 let response = proto::EmbedContentResponse {
                     embedding: Some(proto::ContentEmbedding { values: vec![1.0] }),
                 };
-                Ok((text, response))
+                Ok(response)
             })
             .collect::<Vec<_>>();
         Opening::ready(Opened::new(futures::stream::iter(frames)))
@@ -49,7 +49,8 @@ fn the_width_reaches_the_request_only_when_it_fits() {
     assert!(transport.sent().is_empty());
 
     let narrow = Model::new(Embeddings::new(EMBEDDING_001, Some(256)), transport.clone());
-    futures::executor::block_on(narrow.embed_text("hello")).expect("the width fits");
+    let vector = futures::executor::block_on(narrow.embed_text("hello")).expect("the width fits");
+    assert_eq!(vector.document, "hello");
     let widths = transport
         .sent()
         .iter()

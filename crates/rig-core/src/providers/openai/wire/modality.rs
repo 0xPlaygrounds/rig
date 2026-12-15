@@ -17,7 +17,7 @@ use crate::operation::{
     Embedding, ModelListing, Rerank as RerankOp, Transcription, Verify as VerifyOp,
 };
 use crate::providers::internal::set_fields;
-use crate::providers::internal::wire::classify_untyped_line;
+use crate::providers::internal::wire::{classify_untyped_line, decode_known};
 use crate::providers::openai::embedding::{
     CompatibleEmbeddingResponse, model_dimensions_from_identifier,
 };
@@ -289,6 +289,24 @@ impl OpenAIConfig {
     }
 }
 
+const CODESTRAL_WIDTH: ModelWidth = ModelWidth {
+    model: crate::providers::mistral::embedding::CODESTRAL_EMBED,
+    default: Some(1_536),
+    accepted: AcceptedWidths::Range {
+        // Mistral documents only a ceiling. The floor is rig's own
+        // "unknown" sentinel, which never reaches the wire.
+        min: 0,
+        max: 3_072,
+        requirement: "to be at most 3072 for Codestral Embed",
+    },
+};
+
+const MISTRAL_WIDTH: ModelWidth = ModelWidth {
+    model: crate::providers::mistral::embedding::MISTRAL_EMBED,
+    default: Some(1_024),
+    accepted: AcceptedWidths::Fixed,
+};
+
 /// The width contract of Mistral's embedding models.
 ///
 /// `mistral-embed` is fixed at 1024 and reads no width field: Mistral
@@ -301,35 +319,15 @@ impl OpenAIConfig {
 /// pinning `mistral-embed-2312` gets the same model, and a model absent from
 /// this table reports `ndims() == 0`.
 pub(super) const MISTRAL_EMBEDDING_WIDTHS: &[ModelWidth] = &[
-    ModelWidth {
-        model: crate::providers::mistral::embedding::MISTRAL_EMBED,
-        default: Some(1_024),
-        accepted: AcceptedWidths::Fixed,
-    },
+    MISTRAL_WIDTH,
     ModelWidth {
         model: "mistral-embed-2312",
-        default: Some(1_024),
-        accepted: AcceptedWidths::Fixed,
+        ..MISTRAL_WIDTH
     },
-    ModelWidth {
-        model: crate::providers::mistral::embedding::CODESTRAL_EMBED,
-        default: Some(1_536),
-        accepted: AcceptedWidths::Range {
-            // Mistral documents only a ceiling. The floor is rig's own
-            // "unknown" sentinel, which never reaches the wire.
-            min: 0,
-            max: 3_072,
-            requirement: "to be at most 3072 for Codestral Embed",
-        },
-    },
+    CODESTRAL_WIDTH,
     ModelWidth {
         model: "codestral-embed-2505",
-        default: Some(1_536),
-        accepted: AcceptedWidths::Range {
-            min: 0,
-            max: 3_072,
-            requirement: "to be at most 3072 for Codestral Embed",
-        },
+        ..CODESTRAL_WIDTH
     },
 ];
 
@@ -449,71 +447,49 @@ impl Embeddings {
             .unwrap_or_default()
     }
 
-    /// Validate declared widths against the dialect's zero-width and model policies.
-    /// Return a request error for unsupported widths; unknown models are unchecked.
-    fn refuse_unhonourable_width(&self) -> Result<(), EncodeError> {
+    /// Validate and select a width only for dialects that read one. A fixed
+    /// model never takes a parameter, even for its native width.
+    fn requested_width(&self) -> Result<Option<(&'static str, usize)>, EncodeError> {
         let quirks = &self.provider.dialect.quirks.embedding;
+        let Some(field) = quirks.dimensions.name() else {
+            return Ok(None);
+        };
         let provider = self.provider.dialect.name;
-        let invalid = |requirement, parameter| {
+        let invalid = |requirement| {
             EncodeError::request(format!(
-                "{provider} embeddings require `{parameter}` {requirement}"
+                "{provider} embeddings require `{field}` {requirement}"
             ))
         };
-        // A dialect that reads no width field has nothing to refuse: the
-        // caller's number never reaches the wire, and the shared driver
-        // catches the disagreement against the reply instead.
-        let Some(parameter) = quirks.dimensions.name() else {
-            return Ok(());
-        };
-        let Some(declared) = self.ndims else {
-            return Ok(());
-        };
-        if declared == 0 {
-            return match quirks.refuse_zero_width {
-                Some(requirement) => Err(invalid(requirement, parameter)),
-                None => Ok(()),
-            };
+        if self.ndims == Some(0) {
+            return quirks
+                .refuse_zero_width
+                .map_or(Ok(None), |why| Err(invalid(why)));
         }
-        // A model the dialect does not document: the caller's width is the
-        // only width there is, so it goes out unvalidated and the API rules.
-        let Some(width) = self.model_width() else {
-            return Ok(());
-        };
-        // Native widths require no truncation parameter.
-        if width.default == Some(declared) {
-            return Ok(());
+        if let Some(width) = self.model_width() {
+            if let Some(n) = self.ndims
+                && width.default != Some(n)
+            {
+                match width.accepted {
+                    AcceptedWidths::Fixed => return Err(unsupported_parameter(provider, field)),
+                    AcceptedWidths::Range {
+                        min,
+                        max,
+                        requirement,
+                    } if !(min..=max).contains(&n) => return Err(invalid(requirement)),
+                    AcceptedWidths::Range { .. } => {}
+                }
+            }
+            if width.accepted == AcceptedWidths::Fixed
+                || (self.ndims.is_none() && width.default.is_some())
+            {
+                return Ok(None);
+            }
         }
-        match width.accepted {
-            AcceptedWidths::Fixed => Err(unsupported_parameter(provider, parameter)),
-            AcceptedWidths::Range { min, max, .. } if (min..=max).contains(&declared) => Ok(()),
-            AcceptedWidths::Range { requirement, .. } => Err(invalid(requirement, parameter)),
-        }
-    }
-
-    /// The width to send, in the field this dialect spells it with.
-    ///
-    /// OpenAI's legacy Ada model does not accept a width at all, and
-    /// `llama-server` reads no width field, so neither is sent one.
-    fn requested_width(&self) -> Option<(&'static str, usize)> {
-        let field = self.provider.dialect.quirks.embedding.dimensions.name()?;
-        if self.model == crate::providers::openai::embedding::TEXT_EMBEDDING_ADA_002 {
-            return None;
-        }
-        // Unknown widths are metadata sentinels, not request parameters.
-        let ndims = match self.resolved_ndims() {
-            0 => return None,
-            ndims => ndims,
-        };
-        // A fixed-width model reads no width field, and a documented model
-        // asked for nothing emits its native width unasked. A width the
-        // caller named goes out as asked.
-        if self.model_width().is_some_and(|width| {
-            width.accepted == AcceptedWidths::Fixed
-                || (self.ndims.is_none() && width.default == Some(ndims))
-        }) {
-            return None;
-        }
-        Some((field, ndims))
+        let n = self.resolved_ndims();
+        Ok(
+            (n != 0 && self.model != crate::providers::openai::embedding::TEXT_EMBEDDING_ADA_002)
+                .then_some((field, n)),
+        )
     }
 }
 
@@ -526,70 +502,38 @@ pub struct EmbeddingsDecoder {
     model: String,
 }
 
-/// A reply's vectors in request order. Every entry must name a distinct input
-/// position `0..n`; dialects that omit `index` on every entry are normalized
-/// to arrival positions in [`EmbeddingsDecoder::classify`].
-fn in_request_order(
-    data: Vec<super::super::embedding::EmbeddingData>,
-    provider: &str,
-) -> Result<Vec<Vec<f64>>, ProviderError> {
-    let mut ordered: Vec<Option<Vec<f64>>> = vec![None; data.len()];
-    for datum in data {
-        let slot = ordered
-            .get_mut(datum.index)
-            .filter(|slot| slot.is_none())
-            .ok_or_else(|| {
-                ProviderError::Response(format!(
-                    "{provider} embedding response has a missing, repeated or out-of-range index"
-                ))
-            })?;
-        *slot = Some(datum.embedding);
-    }
-    Ok(ordered.into_iter().flatten().collect())
-}
-
 impl Decoder<Embedding> for EmbeddingsDecoder {
     type Event = CompatibleEmbeddingResponse;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
+        // The typed event rejects null and defaults a missing index to zero.
+        // Only presence is still needed, not a second copy of the indices.
         #[derive(Deserialize)]
         struct Indexed {
             data: Vec<Entry>,
         }
         #[derive(Deserialize)]
         struct Entry {
-            index: Option<usize>,
+            index: Option<serde::de::IgnoredAny>,
         }
         let frame = frame.as_str();
-        let mut event = match classify_untyped_line::<Self::Event>(frame.as_bytes()) {
-            WireEvent::Known(event) => event,
-            other => return other,
+        let bytes = frame.as_bytes();
+        let mut event = match decode_known::<Self::Event>(bytes) {
+            Ok(event) => event,
+            Err(error) => return WireEvent::Corrupt(error),
         };
-        let indexed = match classify_untyped_line::<Indexed>(frame.as_bytes()) {
-            WireEvent::Known(indexed) => indexed,
-            WireEvent::Corrupt(err) => return WireEvent::Corrupt(err),
-            WireEvent::Unknown { event_type, value } => {
-                return WireEvent::Unknown { event_type, value };
-            }
-        };
-        if indexed.data.len() != event.data.len() {
+        classify_untyped_line::<Indexed>(bytes).map(|indexed| {
+            // Both views read the same data array. In a mixed batch, mark
+            // missing indices out of range for the decoder's permutation check.
+            let explicit = indexed.data.iter().any(|entry| entry.index.is_some());
             let invalid = event.data.len();
-            for datum in &mut event.data {
-                datum.index = invalid;
-            }
-        } else if indexed.data.iter().all(|entry| entry.index.is_none()) {
-            for (position, datum) in event.data.iter_mut().enumerate() {
-                datum.index = position;
-            }
-        } else {
-            let invalid = event.data.len();
-            for (datum, entry) in event.data.iter_mut().zip(indexed.data) {
+            for (position, (datum, entry)) in event.data.iter_mut().zip(indexed.data).enumerate() {
                 if entry.index.is_none() {
-                    datum.index = invalid;
+                    datum.index = if explicit { invalid } else { position };
                 }
             }
-        }
-        WireEvent::Known(event)
+            event
+        })
     }
 
     fn decode(
@@ -604,7 +548,17 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
             )));
         }
         let usage = event.usage.as_ref().map(Into::into).unwrap_or_default();
-        let vectors = in_request_order(event.data, self.provider)?;
+        // Placing n vectors into n distinct slots proves every input is covered.
+        let mut ordered = vec![None; event.data.len()];
+        for datum in event.data {
+            let Some(slot) = ordered.get_mut(datum.index).filter(|slot| slot.is_none()) else {
+                return Err(ProviderError::Response(format!(
+                    "{} embedding response has a missing, repeated or out-of-range index",
+                    self.provider
+                )));
+            };
+            *slot = Some(datum.embedding);
+        }
         let model = if event.model.is_empty() {
             self.model.clone()
         } else {
@@ -613,7 +567,7 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
         Ok(out.end(embeddings::EmbeddingResponse {
             model: Some(model),
             usage,
-            ..embeddings::EmbeddingResponse::from_vectors(vectors)
+            ..embeddings::EmbeddingResponse::from_vectors(ordered.into_iter().flatten())
         }))
     }
 }
@@ -640,10 +594,10 @@ impl Wire for Embeddings {
 
     fn encode(&self, request: Vec<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
         let quirks = &self.provider.dialect.quirks.embedding;
-        self.refuse_unhonourable_width()?;
+        let width = self.requested_width()?;
 
         let mut body = set_fields([
-            ("input", Some(serde_json::json!(request))),
+            ("input", Some(serde_json::Value::from(request))),
             (
                 "model",
                 quirks
@@ -651,7 +605,7 @@ impl Wire for Embeddings {
                     .then(|| serde_json::json!(self.model)),
             ),
         ]);
-        if let Some((field, ndims)) = self.requested_width() {
+        if let Some((field, ndims)) = width {
             body.insert(field.to_owned(), serde_json::json!(ndims));
         }
 
@@ -701,7 +655,7 @@ impl Transcriptions {
         if self.provider.deployment(&self.model).is_none() {
             form = form.text("model", self.model.clone());
         }
-        let mut file_part = Part::bytes("file", request.data).filename(request.filename.clone());
+        let mut file_part = Part::bytes("file", request.data).filename(request.filename);
         if let Some(mime_str) = request.content_type.as_deref() {
             let parsed: mime::Mime = mime_str.parse().map_err(|err| {
                 EncodeError::request(std::io::Error::new(
@@ -722,7 +676,7 @@ impl Transcriptions {
             form = form.text("temperature", temperature.to_string());
         }
         if let Some(additional_params) = request.additional_params {
-            for (name, value) in additional_params_object(&additional_params)? {
+            for (name, value) in additional_params_object(additional_params)? {
                 match value {
                     // Arrays go as one `name[]` field per item, the form
                     // encoding these endpoints read for lists such as
@@ -732,7 +686,7 @@ impl Transcriptions {
                             form = form.text(format!("{name}[]"), form_text(item));
                         }
                     }
-                    other => form = form.text(name.clone(), form_text(other)),
+                    other => form = form.text(name, form_text(other)),
                 }
             }
         }
@@ -758,51 +712,50 @@ impl Transcriptions {
             .as_deref()
             .and_then(audio_format_from_mime)
             .unwrap_or_else(|| audio_format_of(&request.filename));
-        let mut body = serde_json::Map::new();
-        body.insert("model".to_owned(), serde_json::json!(self.model));
-        body.insert(
-            "input_audio".to_owned(),
-            serde_json::json!({
-                "data": base64::engine::general_purpose::STANDARD.encode(&request.data),
-                "format": format,
-            }),
-        );
-        if let Some(language) = request.language {
-            body.insert("language".to_owned(), serde_json::json!(language));
+        let audio = set_fields([
+            (
+                "data",
+                Some(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(request.data)
+                        .into(),
+                ),
+            ),
+            ("format", Some(format.into())),
+        ]);
+        let mut body = set_fields([
+            ("model", Some(self.model.clone().into())),
+            ("input_audio", Some(audio.into())),
+            ("language", request.language.map(Into::into)),
+            ("temperature", request.temperature.map(Into::into)),
+        ]);
+        if let Some(params) = request.additional_params {
+            body.extend(additional_params_object(params)?);
         }
-        if let Some(temperature) = request.temperature {
-            body.insert("temperature".to_owned(), serde_json::json!(temperature));
-        }
-        if let Some(additional_params) = request.additional_params {
-            for (name, value) in additional_params_object(&additional_params)? {
-                body.insert(name.clone(), value.clone());
-            }
-        }
-        Ok(Body::Bytes(serde_json::to_vec(
-            &serde_json::Value::Object(body),
-        )?))
+        Ok(Body::Bytes(serde_json::to_vec(&body)?))
     }
 }
 
 /// A form field's text: strings as they are, without JSON quotation marks,
 /// and other values as JSON.
-fn form_text(value: &serde_json::Value) -> String {
+fn form_text(value: serde_json::Value) -> String {
     match value {
-        serde_json::Value::String(value) => value.clone(),
+        serde_json::Value::String(value) => value,
         other => other.to_string(),
     }
 }
 
 /// A transcription request's `additional_params`, as an object.
 fn additional_params_object(
-    params: &serde_json::Value,
-) -> Result<&serde_json::Map<String, serde_json::Value>, EncodeError> {
-    params.as_object().ok_or_else(|| {
-        EncodeError::request(std::io::Error::new(
+    params: serde_json::Value,
+) -> Result<serde_json::Map<String, serde_json::Value>, EncodeError> {
+    match params {
+        serde_json::Value::Object(fields) => Ok(fields),
+        _ => Err(EncodeError::request(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "additional transcription parameters must be a JSON object",
-        ))
-    })
+        ))),
+    }
 }
 
 /// Map a container MIME type to the short format name `input_audio.format` expects.
@@ -1194,9 +1147,9 @@ impl Decoder<crate::operation::AudioGeneration> for SpeechDecoder {
         out: Out<'_, crate::operation::AudioGeneration>,
     ) -> Result<Flow, ProviderError> {
         match self.body {
-            SpeechBody::OpenAi | SpeechBody::Xai => Ok(out.end(
-                crate::audio_generation::AudioGenerationResponse::new(Vec::new()),
-            )),
+            SpeechBody::OpenAi | SpeechBody::Xai => {
+                Ok(out.end(crate::audio_generation::AudioGenerationResponse::default()))
+            }
             SpeechBody::MiniMax | SpeechBody::Hyperbolic => Ok(Flow::More),
         }
     }
@@ -1218,7 +1171,6 @@ impl Wire for Speech {
         request: crate::audio_generation::AudioGenerationRequest,
         mode: Mode,
     ) -> Result<Encoded, EncodeError> {
-        let mut additional_params = request.additional_params;
         if !matches!(self.provider.dialect.quirks.speech_body, SpeechBody::OpenAi) {
             if request.format.is_some() {
                 return Err(EncodeError::request(format!(
@@ -1234,23 +1186,14 @@ impl Wire for Speech {
             }
         }
         let mut body = match self.provider.dialect.quirks.speech_body {
-            SpeechBody::OpenAi => {
-                let mut obj = serde_json::Map::new();
-                obj.insert("model".to_owned(), serde_json::json!(self.model));
-                obj.insert("input".to_owned(), serde_json::json!(request.text));
-                obj.insert("voice".to_owned(), serde_json::json!(request.voice));
-                obj.insert("speed".to_owned(), serde_json::json!(request.speed));
-                if let Some(format) = request.format {
-                    obj.insert(
-                        "response_format".to_owned(),
-                        serde_json::json!(format.as_str()),
-                    );
-                }
-                if let Some(instructions) = request.instructions {
-                    obj.insert("instructions".to_owned(), serde_json::json!(instructions));
-                }
-                serde_json::Value::Object(obj)
-            }
+            SpeechBody::OpenAi => serde_json::Value::Object(set_fields([
+                ("model", Some(self.model.clone().into())),
+                ("input", Some(request.text.into())),
+                ("voice", Some(request.voice.into())),
+                ("speed", Some(request.speed.into())),
+                ("response_format", request.format.map(|f| f.as_str().into())),
+                ("instructions", request.instructions.map(Into::into)),
+            ])),
             // xAI requires a default voice when the caller leaves it empty.
             SpeechBody::Xai => serde_json::json!({
                 "text": request.text,
@@ -1277,22 +1220,11 @@ impl Wire for Speech {
                 },
             }),
         };
-        // A caller's `voice_setting` adds to the derived one, so setting the
-        // volume keeps the voice.
-        if let Some(derived) = body
-            .get_mut("voice_setting")
-            .and_then(serde_json::Value::as_object_mut)
-            && let Some(params) = additional_params
-                .as_mut()
-                .and_then(serde_json::Value::as_object_mut)
-            && let Some(serde_json::Value::Object(caller)) = params.get("voice_setting")
+        // Only MiniMax has nested defaults. Setting volume must retain the voice.
+        if let Some(serde_json::Value::Object(params)) = request.additional_params
+            && let serde_json::Value::Object(fields) = &mut body
         {
-            derived.extend(caller.clone());
-            crate::json_utils::remove_preserving_order(params, "voice_setting");
-        }
-        // Caller parameters take precedence, including response format and instructions.
-        if let Some(additional_params) = additional_params {
-            body = crate::json_utils::merge(body, additional_params);
+            crate::json_utils::deep_merge(fields, params);
         }
 
         // Azure versions its speech endpoint separately from every other
@@ -1550,8 +1482,8 @@ impl Wire for Rerank {
             )));
         }
         let body = set_fields([
-            ("query", Some(serde_json::json!(request.query))),
-            ("documents", Some(serde_json::json!(request.documents))),
+            ("query", Some(request.query.into())),
+            ("documents", Some(request.documents.into())),
             (
                 "model",
                 quirks

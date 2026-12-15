@@ -529,7 +529,7 @@ impl ProviderPreferences {
 pub struct OpenRouterChat(());
 
 impl Supports<OpenRouterChat> for OpenRouterExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
 }
 
 impl OptionSchema for OpenRouterChat {
@@ -541,7 +541,7 @@ impl OptionSchema for OpenRouterChat {
 pub struct OpenRouterResponses(());
 
 impl Supports<OpenRouterResponses> for OpenRouterExt {
-    const SECTION: &'static str = "openai.responses";
+    const SECTION: &'static str = crate::providers::openai::extension::RESPONSES_API;
 }
 
 impl OptionSchema for OpenRouterResponses {

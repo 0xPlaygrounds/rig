@@ -1,6 +1,7 @@
 //! The agent entity: its components, the calls it owns, and the requests a
 //! view sends it.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 
@@ -315,32 +316,45 @@ pub struct ToolAccess {
     kept: Kept,
     /// This run's tools, which only the kernel sets.
     #[serde(skip)]
-    run: Option<Granted>,
+    run: Kept,
 }
 
-/// What the session saves of a [`ToolAccess`].
+/// One independent limit on tools. Only the agent's own limit is saved.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum Kept {
     /// Every registered tool.
     #[default]
     All,
     /// Only the tools named.
-    Only(Granted),
+    Only(Vec<String>),
 }
 
-/// Tool names, each once, in the order given.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-struct Granted(Vec<String>);
-
-impl Granted {
-    fn has(&self, name: &str) -> bool {
-        self.0.iter().any(|it| it == name)
+impl Kept {
+    fn only<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut unique = Vec::new();
+        for name in names {
+            if !unique.iter().any(|kept| kept == name) {
+                unique.push(name.to_owned());
+            }
+        }
+        Self::Only(unique)
     }
 
-    /// These names that `allows` allows.
-    fn within(&self, allows: impl Fn(&str) -> bool) -> Self {
-        Self(self.0.iter().filter(|name| allows(name)).cloned().collect())
+    fn has(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(names) => names.iter().any(|it| it == name),
+        }
+    }
+
+    fn within(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::All, _) => other.clone(),
+            (_, Self::All) => self.clone(),
+            (Self::Only(names), _) => {
+                Self::Only(names.iter().filter(|it| other.has(it)).cloned().collect())
+            }
+        }
     }
 }
 
@@ -349,12 +363,12 @@ impl Granted {
 /// never saves them, so a later run has every tool the session kept.
 /// Without it, a run leaves every tool.
 #[derive(Resource, Clone, Debug, PartialEq, Eq)]
-pub struct RunTools(Granted);
+pub struct RunTools(Kept);
 
 impl RunTools {
     /// The tools `names`, each once.
     pub fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
-        Self(Granted(unique(names)))
+        Self(Kept::only(names))
     }
 }
 
@@ -380,47 +394,38 @@ impl ToolAccess {
     /// the kernel keeps every access within those.
     pub fn only<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
         Self {
-            kept: Kept::Only(Granted(unique(names))),
-            run: None,
+            kept: Kept::only(names),
+            run: Kept::All,
         }
     }
 
     /// Whether the tool `name` may be called in this run. A child's tools
     /// are built with [`keeps`](Self::keeps), so they outlive the run.
     pub fn allows(&self, name: &str) -> bool {
-        self.keeps(name) && self.run.as_ref().is_none_or(|run| run.has(name))
+        self.keeps(name) && self.run.has(name)
     }
 
     /// Whether the agent keeps the tool `name`, whatever this run's tools:
     /// what the session saves, and what a child it starts may be given.
     pub fn keeps(&self, name: &str) -> bool {
-        match &self.kept {
-            Kept::All => true,
-            Kept::Only(granted) => granted.has(name),
-        }
+        self.kept.has(name)
     }
 
     /// The names it keeps, in the order granted; `None` for every tool.
     pub fn names(&self) -> Option<&[String]> {
         match &self.kept {
             Kept::All => None,
-            Kept::Only(granted) => Some(&granted.0),
+            Kept::Only(names) => Some(names),
         }
     }
 
     /// This access kept within `other`: the tools both allow, in this
     /// one's order, or `other`'s when this one allows every tool.
     pub fn within(&self, other: &Self) -> Self {
-        let kept = match (&self.kept, &other.kept) {
-            (_, Kept::All) => self.kept.clone(),
-            (Kept::All, Kept::Only(_)) => other.kept.clone(),
-            (Kept::Only(mine), Kept::Only(theirs)) => Kept::Only(mine.within(|it| theirs.has(it))),
-        };
-        let run = match (&self.run, &other.run) {
-            (Some(mine), Some(theirs)) => Some(mine.within(|it| theirs.has(it))),
-            (mine, theirs) => mine.as_ref().or(theirs.as_ref()).cloned(),
-        };
-        Self { kept, run }
+        Self {
+            kept: self.kept.within(&other.kept),
+            run: self.run.within(&other.run),
+        }
     }
 
     /// This access kept to `names`, each once: never more than it was, such
@@ -439,19 +444,17 @@ impl ToolAccess {
         asked: &[String],
         registered: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, NotYours> {
-        let mut yours: Vec<&str> = registered
+        let yours: BTreeSet<&str> = registered
             .into_iter()
             .filter(|name| self.keeps(name))
             .collect();
-        yours.sort_unstable();
-        yours.dedup();
-        match asked.iter().find(|name| !yours.contains(&name.as_str())) {
+        match asked.iter().find(|name| !yours.contains(name.as_str())) {
             Some(name) => Err(NotYours {
                 name: name.clone(),
                 yours: yours.into_iter().map(str::to_owned).collect(),
             }),
             None => Ok(Self {
-                kept: Kept::Only(Granted(unique(asked.iter().map(String::as_str)))),
+                kept: Kept::only(asked.iter().map(String::as_str)),
                 run: self.run.clone(),
             }),
         }
@@ -459,23 +462,11 @@ impl ToolAccess {
 
     /// This access within the run's tools `run`, the kernel's to set.
     pub(crate) fn for_run(&self, run: Option<&RunTools>) -> Self {
-        let run = run.map(|run| run.0.clone());
         Self {
             kept: self.kept.clone(),
-            run,
+            run: run.map_or(Kept::All, |run| run.0.clone()),
         }
     }
-}
-
-/// `names` in their order, each once.
-fn unique<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut unique: Vec<String> = Vec::new();
-    for name in names {
-        if !unique.iter().any(|kept| kept == name) {
-            unique.push(name.to_owned());
-        }
-    }
-    unique
 }
 
 /// A running turn of the agent it names, from a user message to the reply

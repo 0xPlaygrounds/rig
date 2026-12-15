@@ -378,12 +378,13 @@ pub(crate) struct LogLines {
     bytes: Vec<u8>,
     /// Where each complete line, newline included, ends.
     ends: Vec<usize>,
+    checked_tail: bool,
 }
 
 impl LogLines {
     pub fn parse(bytes: Vec<u8>) -> Self {
         let mut lines = Self::split(bytes);
-        lines.drop_torn_last();
+        lines.drop_torn_last(lines.ends.len());
         lines
     }
 
@@ -394,46 +395,50 @@ impl LogLines {
         let ends: Vec<usize> = memchr::memchr_iter(b'\n', &bytes)
             .map(|at| at + 1)
             .collect();
-        Self { bytes, ends }
+        Self {
+            bytes,
+            ends,
+            checked_tail: false,
+        }
     }
 
-    /// Pops the last terminated line if it is non-empty and not valid JSON.
-    pub fn drop_torn_last(&mut self) -> bool {
-        let last_start = self
-            .ends
-            .len()
-            .checked_sub(2)
-            .and_then(|at| self.ends.get(at))
-            .copied();
-        let last = self.ends.last().and_then(|end| {
-            self.bytes
-                .get(last_start.unwrap_or(0)..end.saturating_sub(1))
-        });
-        if last.is_some_and(|line| {
-            !line.is_empty() && serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err()
-        }) {
+    /// Only the original last physical line can be a tear, even when two lines fail.
+    pub fn drop_torn_last(&mut self, line: usize) -> bool {
+        if self.checked_tail || line != self.ends.len() {
+            return false;
+        }
+        self.checked_tail = true;
+        if let Some((_, bytes)) = self.line(line)
+            && serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err()
+        {
             self.ends.pop();
             return true;
         }
         false
     }
 
-    /// The number of `\n`-terminated lines currently held.
     pub fn line_count(&self) -> usize {
         self.ends.len()
     }
 
-    /// Each complete line that is not blank, without its newline, with its
-    /// number from 1 and the byte offset just past it.
+    /// Nonblank line numbered from one, with the byte offset past its newline.
+    pub fn line(&self, line: usize) -> Option<(u64, &[u8])> {
+        let at = line.checked_sub(1)?;
+        let end = *self.ends.get(at)?;
+        let start = at
+            .checked_sub(1)
+            .and_then(|i| self.ends.get(i))
+            .copied()
+            .unwrap_or(0);
+        let bytes = self.bytes.get(start..end.saturating_sub(1))?;
+        (!bytes.is_empty()).then_some((end as u64, bytes))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (usize, u64, &[u8])> {
-        let starts = std::iter::once(0).chain(self.ends.iter().copied());
-        starts
-            .zip(self.ends.iter().copied())
-            .enumerate()
-            .filter_map(|(at, (start, end))| {
-                let line = self.bytes.get(start..end.saturating_sub(1))?;
-                (!line.is_empty()).then_some((at + 1, end as u64, line))
-            })
+        (1..=self.line_count()).filter_map(|line| {
+            let (end, bytes) = self.line(line)?;
+            Some((line, end, bytes))
+        })
     }
 
     /// The bytes the complete lines cover.

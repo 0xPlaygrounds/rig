@@ -148,30 +148,28 @@ pub(super) fn notices(
     mut out: Out,
 ) {
     let agent = main_agent(&out.primary);
-    let said: Vec<_> = notices
+    let said = notices
         .read()
         .filter(|notice| notice.agent.is_none() || notice.agent == agent)
-        .map(|notice| (notice.text.clone(), notice.level))
-        .collect();
+        .map(|notice| (notice.text.clone(), notice.level));
     let cancelled = out
         .session
         .prompt
         .as_ref()
         .is_some_and(|prompt| prompt.cancelled);
-    let refused: Vec<_> = recalled
+    let refused = recalled
         .read()
         .filter(|recalled| Some(recalled.agent) == agent && !cancelled)
         .map(|recalled| match &recalled.why {
             Some(why) => why.clone(),
             None => format!("{TAKEN_OUT} It said: {}", recalled.text),
         })
-        .map(|why| (why, NoticeLevel::Error))
-        .collect();
-    if said.is_empty() && refused.is_empty() {
-        return;
-    }
-    out.stream();
-    for (text, level) in said.into_iter().chain(refused) {
-        out.session.note(text, level);
+        .map(|why| (why, NoticeLevel::Error));
+    let mut notes = said.chain(refused).peekable();
+    if notes.peek().is_some() {
+        out.stream();
+        for (text, level) in notes {
+            out.session.note(text, level);
+        }
     }
 }

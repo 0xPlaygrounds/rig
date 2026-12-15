@@ -24,15 +24,14 @@ use std::time::Duration;
 use base64::Engine;
 use rig_harness::prelude::Processes;
 use rig_harness::rig_core::completion::{
-    AssistantContent, AssistantMessage, CompletionRequest, Effort, FinishReason, Message,
-    Reasoning, ToolDefinition, UnsupportedOption, Usage,
+    AssistantContent, CompletionRequest, Effort, FinishReason, Message, Reasoning, ToolDefinition,
+    UnsupportedOption, Usage,
 };
 use rig_harness::rig_core::conversation::STOPPED;
 use rig_harness::rig_core::effect::{self, EffectKind, FamilyDescriptor, HandlerDescriptor};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport, FailureClass};
 use rig_harness::rig_core::message::{
-    Api, CallId, DocumentSourceKind, Image, MimeType, Origin, ToolResult, ToolResultContent,
-    UserContent,
+    Api, DocumentSourceKind, Image, MimeType, Origin, ToolResult, ToolResultContent, UserContent,
 };
 use rig_harness::rig_core::operation::Finish;
 use rig_harness::rig_core::serve::{Dispatch, Reply, Serve};
@@ -142,9 +141,8 @@ pub(crate) struct Bridge {
     /// Where each session's directory is, and stays once its conversation
     /// can go on from it.
     kept_root: PathBuf,
-    /// The requests being answered, each under a number: what a session
-    /// for it is set up with, its history, and where its reply is written.
-    flights: Mutex<(u64, Vec<Flown>)>,
+    /// Requests being answered, each identified by its reply channel.
+    flights: Mutex<Vec<Flown>>,
     /// Told when one of them is answered or given up.
     landed: Notify,
     /// Per-vendor usage and diagnostic state.
@@ -156,21 +154,21 @@ pub(crate) struct Bridge {
 }
 
 struct Flown {
-    number: u64,
     setup: Setup,
     history: Vec<Arc<Message>>,
     written: mpsc::UnboundedSender<Wrote>,
 }
 
 /// A request being answered, until it is dropped.
-struct Flight<'a>(&'a Bridge, u64);
+struct Flight<'a> {
+    bridge: &'a Bridge,
+    out: &'a mpsc::UnboundedSender<Wrote>,
+}
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        lock(&self.0.flights)
-            .1
-            .retain(|flight| flight.number != self.1);
-        self.0.landed.notify_waiters();
+        lock(&self.bridge.flights).retain(|flight| !flight.written.same_channel(self.out));
+        self.bridge.landed.notify_waiters();
     }
 }
 
@@ -234,12 +232,12 @@ impl Bridge {
     /// being answered, once the requests it goes on from whose replies were
     /// dropped are given up: the turn of one is being stopped, and its
     /// session is the one to go on in once it waits.
-    async fn fly(
-        &self,
+    async fn fly<'a>(
+        &'a self,
         setup: &Setup,
         history: &[Arc<Message>],
-        out: &mpsc::UnboundedSender<Wrote>,
-    ) -> Flight<'_> {
+        out: &'a mpsc::UnboundedSender<Wrote>,
+    ) -> Flight<'a> {
         let earlier = |flight: &Flown| {
             flight.written.is_closed()
                 && flight.setup.fits(setup, true)
@@ -251,23 +249,19 @@ impl Bridge {
                 let landed = self.landed.notified();
                 tokio::pin!(landed);
                 landed.as_mut().enable();
-                if !lock(&self.flights).1.iter().any(earlier) {
+                if !lock(&self.flights).iter().any(earlier) {
                     return;
                 }
                 landed.await;
             }
         };
         let _ = tokio::time::timeout(STOP.saturating_mul(2), landed).await;
-        let mut flights = lock(&self.flights);
-        flights.0 = flights.0.wrapping_add(1);
-        let number = flights.0;
-        flights.1.push(Flown {
-            number,
+        lock(&self.flights).push(Flown {
             setup: setup.clone(),
             history: history.to_vec(),
             written: out.clone(),
         });
-        Flight(self, number)
+        Flight { bridge: self, out }
     }
 
     /// The kept directory of a saved session that `history` goes on from,
@@ -290,14 +284,12 @@ impl Bridge {
                 return None;
             }
             let after = history.get(stands.seen..)?;
-            match &stands.said {
-                Replied::Whole(said) => asked(after, false, |reply| {
-                    Said::of(&reply.content).digest() == *said
-                }),
-                Replied::Cut(said) => {
-                    asked(after, true, |reply| Said::of(&reply.content).starts(said))
-                }
-            }
+            let (Next::Prompt(parts), previous) =
+                continuation(after, 0, &stands.said, |key, reply| *key == reply.digest())?
+            else {
+                return None;
+            };
+            Some((parts, previous))
         };
         let (dir, record) = saved::find(&self.kept_root, |record, stands| {
             (record.vendor.as_str(), &record.model, &record.system)
@@ -306,10 +298,8 @@ impl Bridge {
                 && asked(stands).is_some()
         })?;
         let stands = record.stands.as_ref()?;
-        let parts = asked(stands)?;
+        let (parts, last_reply) = asked(stands)?;
         let seen = history.get(..stands.seen)?.to_vec();
-        let last_reply =
-            LastReply::from_saved(&stands.said, history.get(stands.seen).map(Arc::as_ref))?;
         Some((
             dir,
             Resumed {
@@ -419,7 +409,11 @@ impl Bridge {
     }
 
     /// Keeps `session` for its next request, ending those past the limit.
-    fn keep(&self, session: Session) {
+    fn keep(&self, mut session: Session) {
+        // An open tool call leaves the saved conversation mid-turn.
+        if session.open.is_empty() {
+            session.record(true);
+        }
         let ended: Vec<Session> = {
             let mut waiting = lock(&self.waiting);
             waiting.push_back(session);
@@ -583,9 +577,9 @@ impl Model {
 
     async fn run(self, request: Arc<CompletionRequest>, out: mpsc::UnboundedSender<Wrote>) {
         let _ = out.send(match self.answer(&request, &out).await {
-            Some(Ok(finish)) => Wrote::Finish(Box::new(finish)),
-            Some(Err(why)) => Wrote::Failed(why),
-            None => return,
+            Ok(Some(finish)) => Wrote::Finish(Box::new(finish)),
+            Err(why) => Wrote::Failed(why),
+            Ok(None) => return,
         });
     }
 
@@ -596,7 +590,7 @@ impl Model {
         &self,
         request: &CompletionRequest,
         out: &mpsc::UnboundedSender<Wrote>,
-    ) -> Option<Result<Finish, ErrorReport>> {
+    ) -> Result<Option<Finish>, ErrorReport> {
         let (mut system, history) = split(&request.chat_history);
         // Grok retains its discovery tools with an empty Rig tool set. Include
         // that distinction in the session key so a later grant gets a fresh note.
@@ -617,10 +611,7 @@ impl Model {
         let _flight = self.bridge.fly(&setup, &history, out).await;
         // A reply dropped meanwhile is seen below, with a session to stop:
         // one dropped here would be ended in the middle of its turn.
-        let (mut session, mut warm) = match self.open(&setup, &history).await {
-            Ok(opened) => opened,
-            Err(why) => return Some(Err(why)),
-        };
+        let (mut session, mut warm) = self.open(&setup, &history).await?;
         // Collect what this reply says separately so a refused prompt leaves
         // `session.last_reply` untouched.
         let mut said = Said::default();
@@ -642,11 +633,10 @@ impl Model {
                     self.bridge.record_note(self.vendor, note.to_owned());
                     if stopped {
                         session.seen = history;
-                        session.last_reply = LastReply::Cut(said.text);
-                        session.stand();
+                        session.last_reply = Replied::Cut(said.text);
                         self.bridge.keep(session);
                     }
-                    return None;
+                    return Ok(None);
                 }
                 Some(Ok(finish)) => break finish,
                 // The harness is as it was before the prompt: its session
@@ -656,10 +646,9 @@ impl Model {
                     if !session.seen.is_empty() {
                         session.queued = std::mem::take(&mut session.unread);
                         session.prompts = session.prompts.saturating_sub(1);
-                        session.stand();
                         self.bridge.keep(session);
                     }
-                    return Some(Err(why));
+                    return Err(why);
                 }
                 // Transparently recover once if a session that was gone on
                 // in fails before streaming any output (e.g. corrupt session
@@ -672,12 +661,9 @@ impl Model {
                     drop(session);
                     warm = false;
                     said = Said::default();
-                    session = match self.start(setup.clone(), &history).await {
-                        Ok(session) => session,
-                        Err(why) => return Some(Err(why)),
-                    };
+                    session = self.start(setup.clone(), &history).await?;
                 }
-                Some(Err(Failed::Ended(why))) => return Some(Err(why)),
+                Some(Err(Failed::Ended(why))) => return Err(why),
             }
         };
         session.turns = session.turns.saturating_add(1);
@@ -702,14 +688,9 @@ impl Model {
             });
         }
         session.seen = history;
-        session.last_reply = LastReply::Whole(said);
-        // With a call open the harness is in a turn: nothing goes on from
-        // what it saved until the turn ends.
-        if session.open.is_empty() {
-            session.stand();
-        }
+        session.last_reply = Replied::Whole(said);
         self.bridge.keep(session);
-        Some(Ok(finish))
+        Ok(Some(finish))
     }
 
     /// A session sent what `history` goes on with, and whether it went on
@@ -736,9 +717,6 @@ impl Model {
                 } else if session.send(next).await.is_err() {
                     "warm session could not accept the continuation"
                 } else {
-                    if is_prompt {
-                        session.prompts = session.prompts.saturating_add(1);
-                    }
                     return Ok((session, is_prompt));
                 }
             }
@@ -799,7 +777,7 @@ impl Model {
         let system = self.system(&setup);
         let (saved, seen, last_reply) = match resumed {
             Some(resumed) => (Some(resumed.name), resumed.seen, resumed.last_reply),
-            None => (None, Vec::new(), LastReply::Whole(Said::default())),
+            None => (None, Vec::new(), Replied::Whole(Said::default())),
         };
         let running = self.harness.start(Launch {
             command: self.bridge.processes.launcher().command(&setup.program),
@@ -816,7 +794,7 @@ impl Model {
             setup,
             changes_effort: self.harness.changes_effort(),
             turns: 0,
-            prompts: 1,
+            prompts: 0,
             sent: 0,
             cache_health: CacheHealth::Healthy,
             last_context_tokens: None,
@@ -979,45 +957,7 @@ impl Failed {
 struct Resumed {
     name: String,
     seen: Vec<Arc<Message>>,
-    last_reply: LastReply,
-}
-
-/// What the harness last replied with, and whether the user cut it short.
-enum LastReply {
-    Whole(Said),
-    /// The reply was stopped; Rig keeps at most a prefix of its text and no calls.
-    Cut(String),
-}
-
-impl LastReply {
-    fn is_cut(&self) -> bool {
-        matches!(self, Self::Cut(_))
-    }
-
-    fn matches(&self, reply: &AssistantMessage) -> bool {
-        let reply = Said::of(&reply.content);
-        match self {
-            Self::Whole(said) => reply == *said,
-            Self::Cut(text) => reply.starts(text),
-        }
-    }
-
-    fn to_saved(&self) -> Replied {
-        match self {
-            Self::Whole(said) => Replied::Whole(said.digest()),
-            Self::Cut(text) => Replied::Cut(text.clone()),
-        }
-    }
-
-    fn from_saved(saved: &Replied, next: Option<&Message>) -> Option<Self> {
-        match saved {
-            Replied::Whole(_) => match next {
-                Some(Message::Assistant(reply)) => Some(Self::Whole(Said::of(&reply.content))),
-                _ => None,
-            },
-            Replied::Cut(text) => Some(Self::Cut(text.clone())),
-        }
-    }
+    last_reply: Replied<Said>,
 }
 
 /// Tracks consecutive warm prompts with zero cached tokens to warn once on prefix drift.
@@ -1066,19 +1006,6 @@ fn history_matches(prefix: &[Arc<Message>], full: &[Arc<Message>]) -> bool {
         .all(|(then, now)| Arc::ptr_eq(then, now) || then == now)
 }
 
-/// Flattens a slice of user-only messages into their content items, returning
-/// `None` if any message is not a `Message::User`.
-fn trailing_user_content(messages: &[Arc<Message>]) -> Option<Vec<&UserContent>> {
-    let mut contents = Vec::new();
-    for message in messages {
-        let Message::User { content } = &**message else {
-            return None;
-        };
-        contents.extend(content);
-    }
-    Some(contents)
-}
-
 /// What a waiting session is sent to go on.
 #[derive(Debug, PartialEq)]
 enum Next {
@@ -1100,29 +1027,6 @@ struct Said {
 }
 
 impl Said {
-    /// What an assistant message in a history says.
-    fn of(content: &[AssistantContent]) -> Self {
-        let mut said = Self::default();
-        for content in content {
-            match content {
-                AssistantContent::Text(text) => said.text.push_str(&text.text),
-                AssistantContent::ToolCall(call) => said.calls.push((
-                    call.function.name.as_str().to_owned(),
-                    call.function.arguments.clone(),
-                )),
-                _ => {}
-            }
-        }
-        said
-    }
-
-    /// Whether this is what Rig kept of a reply the user stopped after
-    /// `text` was said: the start of that text, and no tool call, which Rig
-    /// keeps none of.
-    fn starts(&self, text: &str) -> bool {
-        self.calls.is_empty() && text.starts_with(&self.text)
-    }
-
     /// The digest of it, for the record of a saved session.
     fn digest(&self) -> String {
         saved::digest(&json!([self.text, self.calls]).to_string())
@@ -1152,7 +1056,7 @@ struct Session {
     /// it is the message after.
     seen: Vec<Arc<Message>>,
     /// What the last reply said, and whether the user stopped it.
-    last_reply: LastReply,
+    last_reply: Replied<Said>,
     /// The tool calls Rig is running, in the order the reply made them.
     open: Vec<oneshot::Sender<Outcome>>,
     /// What the user said beside tool results that the harness did not take
@@ -1176,61 +1080,21 @@ impl Session {
         if !history_matches(&self.seen, seen) {
             return None;
         }
-        let replied = |reply: &AssistantMessage| self.last_reply.matches(reply);
-        if self.open.is_empty() {
-            return asked(after, self.last_reply.is_cut(), replied).map(Next::Prompt);
-        }
-        let (reply, since) = after.split_first()?;
-        let Message::Assistant(reply) = &**reply else {
-            return None;
-        };
-        if since.is_empty() || !replied(reply) {
-            return None;
-        }
-        let contents = trailing_user_content(since)?;
-        let calls: Vec<&CallId> = reply
-            .content
-            .iter()
-            .filter_map(|content| match content {
-                AssistantContent::ToolCall(call) => Some(&call.id),
-                _ => None,
-            })
-            .collect();
-        if calls.len() != self.open.len() {
-            return None;
-        }
-        let mut outcomes: Vec<Option<Outcome>> = vec![None; calls.len()];
-        let mut said = Vec::new();
-        for content in contents {
-            match content {
-                UserContent::ToolResult(result) => {
-                    let index = calls.iter().position(|call| **call == result.call)?;
-                    let slot = outcomes.get_mut(index)?;
-                    if slot.is_some() {
-                        return None;
-                    }
-                    *slot = Some(outcome(result));
-                }
-                other => said.push(other),
-            }
-        }
-        let outcomes = outcomes.into_iter().collect::<Option<Vec<_>>>()?;
-        Some(Next::Results {
-            outcomes,
-            said: parts(said),
-        })
+        continuation(after, self.open.len(), &self.last_reply, Said::eq).map(|(next, _)| next)
     }
 
-    /// Offers the harness `said` as a message for its running turn: what
-    /// tells whether it took it, if it takes such messages at all.
-    fn steer(&self, said: &[Part]) -> Option<oneshot::Receiver<Result<(), String>>> {
+    /// Whether the harness acknowledged `said` in time for this turn.
+    async fn steer(&mut self, said: &[Part]) -> bool {
+        let Some(steers) = &self.running.steers else {
+            return false;
+        };
         let (taken, held) = oneshot::channel();
         let steer = Steer {
             parts: said.to_vec(),
             taken,
         };
-        self.running.steers.as_ref()?.send(steer).ok()?;
-        Some(held)
+        steers.send(steer).is_ok()
+            && matches!(tokio::time::timeout(STEER, held).await, Ok(Ok(Ok(()))))
     }
 
     /// Offers `tools` in place of the session's, if they differ: whether
@@ -1269,7 +1133,10 @@ impl Session {
             key: saved::prefixes(self.seen.iter().map(|message| digested(message)))
                 .pop()
                 .unwrap_or_default(),
-            said: self.last_reply.to_saved(),
+            said: match &self.last_reply {
+                Replied::Whole(said) => Replied::Whole(said.digest()),
+                Replied::Cut(text) => Replied::Cut(text.clone()),
+            },
         });
         if stands.is_none() && !self.dir.is_kept() {
             return true;
@@ -1282,12 +1149,6 @@ impl Session {
             session,
             stands,
         })
-    }
-
-    /// Records that the conversation stands where this session last saw
-    /// it, its turn ended.
-    fn stand(&mut self) {
-        self.record(true);
     }
 
     /// Has the harness end the turn it answers, the reply to which was
@@ -1338,6 +1199,7 @@ impl Session {
                 self.unread.clone_from(&asked);
                 asked.extend(parts);
                 self.sent += 1;
+                self.prompts = self.prompts.saturating_add(1);
                 // A call that comes before the prompt is of a turn that is
                 // over: nothing waits for its answer.
                 self.running.tools.drain_buffered();
@@ -1350,14 +1212,8 @@ impl Session {
                     .map_err(|_| "the harness is gone".to_owned())
             }
             Next::Results { outcomes, said } => {
-                if !said.is_empty() {
-                    let taken = match self.steer(&said) {
-                        Some(held) => tokio::time::timeout(STEER, held).await,
-                        None => Ok(Ok(Err(String::new()))),
-                    };
-                    if !matches!(taken, Ok(Ok(Ok(())))) {
-                        self.queued.extend(said);
-                    }
+                if !said.is_empty() && !self.steer(&said).await {
+                    self.queued.extend(said);
                 }
                 let mut given_up = false;
                 for (answer, outcome) in self.open.drain(..).zip(outcomes) {
@@ -1433,7 +1289,6 @@ impl Session {
                     }
                     Some(Event::Done(Ok(_))) if !self.queued.is_empty() => {
                         self.send(Next::Prompt(Vec::new())).await.map_err(|why| Failed::ended(&why))?;
-                        self.prompts = self.prompts.saturating_add(1);
                         apart = !said.text.is_empty();
                         went_on = true;
                         // An inference of the turn that ended is not one
@@ -1562,34 +1417,90 @@ impl TurnUsage {
     }
 }
 
-/// What the user said after a reply, as the next prompt: `after` is the
-/// reply, which `replied` knows, and then the user's messages, with no tool
-/// result among them. Where the user `cut` the reply off, Rig may have kept
-/// none of it, and its note that the reply was stopped comes next: a
-/// history without the note is of a conversation whose reply was whole,
-/// which a harness that has part of it cannot go on.
-fn asked(
+/// Validate the same suffix for a warm or saved session. Saved whole replies
+/// match by digest; return their actual content for subsequent warm comparisons.
+fn continuation<T>(
     after: &[Arc<Message>],
-    cut: bool,
-    replied: impl FnOnce(&AssistantMessage) -> bool,
-) -> Option<Vec<Part>> {
-    let (first, since) = after.split_first()?;
-    let since = match &**first {
-        Message::Assistant(reply) if replied(reply) => since,
-        Message::User { .. } if cut => after,
+    open: usize,
+    previous: &Replied<T>,
+    matches: impl FnOnce(&T, &Said) -> bool,
+) -> Option<(Next, Replied<Said>)> {
+    let (first, rest) = after.split_first()?;
+    let (reply, since) = match first.as_ref() {
+        Message::Assistant(reply) => (Some(reply), rest),
+        Message::User { .. } if matches!(previous, Replied::Cut(_)) => (None, after),
         _ => return None,
     };
-    let stopped = |message: &Arc<Message>| {
-        matches!(&**message, Message::User { content }
-            if matches!(content.as_slice(), [UserContent::Text(text)] if text.text == STOPPED))
-    };
-    if cut && !since.first().is_some_and(stopped) {
+    let calls: Vec<_> = reply
+        .into_iter()
+        .flat_map(|reply| reply.tool_calls())
+        .collect();
+    if calls.len() != open || since.is_empty() {
         return None;
     }
-    let contents = trailing_user_content(since)?;
-    let results = |content: &&UserContent| matches!(content, UserContent::ToolResult(_));
-    let asks = !contents.is_empty() && !contents.iter().any(results);
-    asks.then(|| parts(contents))
+    let text = reply.map_or_else(String::new, |reply| reply.text());
+    let last = match previous {
+        Replied::Whole(expected) => {
+            let said = Said {
+                text,
+                calls: calls
+                    .iter()
+                    .map(|call| {
+                        (
+                            call.function.name.as_str().to_owned(),
+                            call.function.arguments.clone(),
+                        )
+                    })
+                    .collect(),
+            };
+            if !matches(expected, &said) {
+                return None;
+            }
+            Replied::Whole(said)
+        }
+        // Rig retains at most a prefix of a stopped reply and no calls.
+        Replied::Cut(full) => {
+            if open != 0
+                || !full.starts_with(&text)
+                || !matches!(since.first()?.as_ref(), Message::User { content }
+                if matches!(content.as_slice(), [UserContent::Text(note)] if note.text == STOPPED))
+            {
+                return None;
+            }
+            Replied::Cut(full.clone())
+        }
+    };
+    let mut outcomes = vec![None; open];
+    let mut said = Vec::new();
+    for message in since {
+        let Message::User { content } = message.as_ref() else {
+            return None;
+        };
+        for item in content {
+            if let UserContent::ToolResult(result) = item {
+                let index = calls.iter().position(|call| call.id == result.call)?;
+                let slot = outcomes.get_mut(index)?;
+                if slot.is_some() {
+                    return None;
+                }
+                *slot = Some(outcome(result));
+            } else {
+                said.push(user_part(item)?);
+            }
+        }
+    }
+    let next = if open == 0 {
+        if said.is_empty() {
+            return None;
+        }
+        Next::Prompt(said)
+    } else {
+        Next::Results {
+            outcomes: outcomes.into_iter().collect::<Option<_>>()?,
+            said,
+        }
+    };
+    Some((next, last))
 }
 
 /// A message as text for the digest of a history: all of it, each part in
@@ -1641,45 +1552,16 @@ fn picture(image: &Image) -> Part {
     }
 }
 
-/// User content as prompt parts. Content with no text form is named.
-fn parts<'a>(contents: impl IntoIterator<Item = &'a UserContent>) -> Vec<Part> {
-    contents
-        .into_iter()
-        .map(|content| match content {
-            UserContent::Text(text) => Part::Text(text.text.clone()),
-            UserContent::Image(image) => picture(image),
-            UserContent::ToolResult(result) => Part::Text(told(result)),
-            UserContent::Audio(_) => Part::Text("[audio that could not be sent]".to_owned()),
-            UserContent::Video(_) => Part::Text("[a video that could not be sent]".to_owned()),
-            UserContent::Document(_) => {
-                Part::Text("[a document that could not be sent]".to_owned())
-            }
-        })
-        .collect()
-}
-
-/// A tool result as transcript text.
-fn told(result: &ToolResult) -> String {
-    format!("[{}]\n{}", result_title(result), returned(result))
-}
-
-/// What a tool result is a result of, and whether it is an error.
-fn result_title(result: &ToolResult) -> String {
-    let error = if result.is_error { ", an error" } else { "" };
-    format!("result of `{}`{error}", result.name.as_str())
-}
-
-/// What a tool returned, as text.
-fn returned(result: &ToolResult) -> String {
-    result
-        .content
-        .iter()
-        .map(|content| match content {
-            ToolResultContent::Text(said) => format!("{}\n", said.text),
-            ToolResultContent::Image(_) => "[an image]\n".to_owned(),
-            ToolResultContent::Json { value } => format!("{value}\n"),
-        })
-        .collect()
+/// Tool results are delivered separately, never as a user's prompt.
+fn user_part(content: &UserContent) -> Option<Part> {
+    Some(match content {
+        UserContent::Text(text) => Part::Text(text.text.clone()),
+        UserContent::Image(image) => picture(image),
+        UserContent::ToolResult(_) => return None,
+        UserContent::Audio(_) => Part::Text("[audio that could not be sent]".to_owned()),
+        UserContent::Video(_) => Part::Text("[a video that could not be sent]".to_owned()),
+        UserContent::Document(_) => Part::Text("[a document that could not be sent]".to_owned()),
+    })
 }
 
 /// Write a transcript entry. Only active inputs have a destination for images.
@@ -1696,9 +1578,16 @@ fn render_message(
                 let parts = match item {
                     UserContent::ToolResult(result) => {
                         users = false;
-                        out.push_str(&format!("## Tool {}\n", result_title(result)));
+                        let error = if result.is_error { ", an error" } else { "" };
+                        out.push_str(&format!(
+                            "## Tool result of `{}`{error}\n",
+                            result.name.as_str()
+                        ));
                         if !unanswered {
-                            out.push_str(&returned(result));
+                            for part in &result.content {
+                                out.push_str(&part.to_text("[an image]"));
+                                out.push('\n');
+                            }
                             out.push('\n');
                             continue;
                         }
@@ -1708,7 +1597,7 @@ fn render_message(
                         if !std::mem::replace(&mut users, true) {
                             out.push_str("## User\n");
                         }
-                        parts([other])
+                        user_part(other).into_iter().collect()
                     }
                 };
                 for part in parts {
@@ -1784,7 +1673,7 @@ pub(crate) fn opening(history: &[Arc<Message>]) -> Vec<Part> {
         prompt.push(Part::Text(text));
     }
     prompt.extend(latest.iter().flat_map(|message| match &**message {
-        Message::User { content } => parts(content),
+        Message::User { content } => content.iter().filter_map(user_part).collect(),
         _ => Vec::new(),
     }));
     prompt

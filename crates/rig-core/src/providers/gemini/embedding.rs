@@ -9,11 +9,11 @@
 //! # }
 //! ```
 
+#[cfg(test)]
 use serde_json::json;
 
 use crate::embeddings;
 use crate::error::EncodeError;
-use crate::providers::internal::object;
 use crate::providers::internal::wire::classify_marker_keyed_frame;
 use crate::wire::{Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 
@@ -80,16 +80,37 @@ impl Wire for Embeddings {
     }
 
     fn encode(&self, request: Vec<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
-        let model = format!("models/{}", self.model);
-        let requests = request.iter().map(|doc| {
-            json!({
-                "model": model,
-                "content": { "parts": [{ "text": doc }] },
-                "output_dimensionality": self.ndims,
-            })
-        });
-        let body = object! { "requests": requests.collect::<Vec<_>>() };
+        #[derive(serde::Serialize)]
+        struct Request<'a> {
+            content: Content<'a>,
+            model: &'a str,
+            output_dimensionality: usize,
+        }
+        #[derive(serde::Serialize)]
+        struct Content<'a> {
+            parts: [Part<'a>; 1],
+        }
+        #[derive(serde::Serialize)]
+        struct Part<'a> {
+            text: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct Batch<'a> {
+            requests: Vec<Request<'a>>,
+        }
 
+        let model = format!("models/{}", self.model);
+        let requests = request
+            .iter()
+            .map(|text| Request {
+                content: Content {
+                    parts: [Part { text }],
+                },
+                model: &model,
+                output_dimensionality: self.ndims,
+            })
+            .collect();
+        let body = Batch { requests };
         let path = format!("/v1beta/models/{}:batchEmbedContents", self.model);
         let request = self
             .provider
@@ -133,14 +154,6 @@ pub mod gemini_api_types {
     pub struct EmbeddingValues {
         #[serde(default)]
         pub values: Vec<f64>,
-    }
-}
-
-impl super::GeminiConfig {
-    /// The `batchEmbedContents` embedding wire. `ndims` defaults from the
-    /// model identifier.
-    pub(crate) fn embedding(&self, model: impl Into<String>, ndims: Option<usize>) -> Embeddings {
-        Embeddings::new(self.clone(), model, ndims)
     }
 }
 

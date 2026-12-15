@@ -211,20 +211,13 @@ impl Wire for JevConfig {
                 ));
             }
         }
-        #[derive(Serialize)]
-        struct Payload<'a> {
-            model: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            provider: Option<&'a ProviderPreferences>,
-            state: Value,
-            questions: BTreeMap<String, types::Question>,
+        let mut body = serde_json::Map::new();
+        body.insert("model".into(), Value::String(self.model.clone()));
+        if let Some(provider) = &self.provider {
+            body.insert("provider".into(), serde_json::to_value(provider)?);
         }
-        let mut body = serde_json::to_value(Payload {
-            model: &self.model,
-            provider: self.provider.as_ref(),
-            state,
-            questions,
-        })?;
+        body.insert("state".into(), state);
+        body.insert("questions".into(), serde_json::to_value(questions)?);
         if let Some(extra) = request.extra {
             let Value::Object(extra) = extra else {
                 return Err(EncodeError::request("Jev extra must be a JSON object"));
@@ -234,9 +227,7 @@ impl Wire for JevConfig {
                     "Jev extra must not override questions",
                 ));
             }
-            if let Value::Object(map) = &mut body {
-                rig_core::json_utils::deep_merge(map, extra);
-            }
+            rig_core::json_utils::deep_merge(&mut body, extra);
         }
         let mut authorization =
             http::HeaderValue::from_str(&format!("Bearer {}", self.token.expose()))
@@ -289,21 +280,15 @@ fn convert_question(question: Question) -> Result<types::Question, EncodeError> 
             levels,
             ..
         } => {
-            for (idx, level) in levels.iter().enumerate() {
-                if i64::try_from(idx).ok() != Some(level.value) {
+            let mut criteria = Vec::with_capacity(levels.len());
+            for (index, level) in (0_i64..).zip(levels) {
+                if index != level.value {
                     return Err(EncodeError::request(
                         "Jev score levels must be zero-based consecutive indices",
                     ));
                 }
+                criteria.push(level.description.unwrap_or_else(|| Value::from(index)));
             }
-            let criteria = levels
-                .into_iter()
-                .map(|level| {
-                    level
-                        .description
-                        .unwrap_or_else(|| Value::from(level.value))
-                })
-                .collect();
             Ok(types::Question::Score {
                 instructions,
                 criteria,
@@ -314,16 +299,18 @@ fn convert_question(question: Question) -> Result<types::Question, EncodeError> 
 
 // Jev rounds weights independently. Use the same rounding decision for mass and mean.
 fn check_mass(probabilities: &BTreeMap<String, f64>) -> Result<(f64, bool), ProviderError> {
-    let rounded = probabilities.values().all(|value| {
+    let mut rounded = true;
+    let mut total = 0.0_f64;
+    for value in probabilities.values() {
+        total += value;
         let cents = value * 100.0;
-        (cents - cents.round()).abs() <= 1e-9
-    });
+        rounded &= (cents - cents.round()).abs() <= 1e-9;
+    }
     let tolerance = if rounded {
         (probabilities.len() as f64 * 0.005).min(0.02) + 1e-12
     } else {
         1e-3
     };
-    let total = probabilities.values().sum::<f64>();
     if (total - 1.0).abs() > tolerance {
         return Err(ProviderError::Response(
             "probabilities do not sum to one".into(),
@@ -367,15 +354,15 @@ fn convert_answer((id, answer): (String, types::Answer)) -> Result<Answer, Provi
             let selected = probabilities.get(&choice).copied().ok_or_else(|| {
                 ProviderError::Response("selected choice has no probability".into())
             })?;
-            if probabilities.values().any(|p| *p > selected + 1e-6) {
-                return Err(ProviderError::Response(
-                    "selected choice is not a maximum".into(),
-                ));
+            let mut distribution = BTreeMap::new();
+            for (key, p) in probabilities {
+                if p > selected + 1e-6 {
+                    return Err(ProviderError::Response(
+                        "selected choice is not a maximum".into(),
+                    ));
+                }
+                distribution.insert(ChoiceValue::String(key), p);
             }
-            let distribution = probabilities
-                .into_iter()
-                .map(|(k, p)| (ChoiceValue::String(k), p))
-                .collect();
             Ok(Answer::Choice {
                 name,
                 extra: Default::default(),

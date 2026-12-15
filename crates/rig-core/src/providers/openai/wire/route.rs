@@ -10,11 +10,17 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::catalog::ModelFacts;
-use crate::completion::CompletionRequest;
+use crate::completion::{CompletionRequest, Strictness};
 use crate::error::{EncodeError, ProviderError};
+use crate::message::{
+    Attachment, DocumentContent, DocumentSourceKind as Source, Image, ImageDetail, MediaLink,
+    ToolResultContent,
+};
 use crate::operation::Completion;
+use crate::providers::internal::object;
 use crate::providers::openai::responses_api::streaming::{ResponsesDecoder, ResponsesEvent};
 use crate::providers::openai::responses_api::wire::Responses;
 use crate::providers::openai::responses_api::{
@@ -43,6 +49,111 @@ pub enum Route {
     Chat,
     /// `POST /responses`: the flagship of OpenAI, xAI and ChatGPT.
     Responses,
+}
+
+impl Route {
+    pub(in crate::providers::openai) fn image(self, image: &Image, user: bool) -> Option<Value> {
+        let default = ImageDetail::default();
+        let detail = image.detail.as_ref().unwrap_or(&default).as_str();
+        let link = || image.link().map(MediaLink::url);
+        Some(match self {
+            Self::Chat => {
+                let fields = if user || image.detail.is_some() {
+                    object! {"url": link()?, "detail": detail}
+                } else {
+                    object! {"url": link()?}
+                };
+                object! {"type": "image_url", "image_url": fields}
+            }
+            Self::Responses => match &image.data {
+                Source::FileId(id) => {
+                    object! {"type": "input_image", "detail": detail, "file_id": id.as_str()}
+                }
+                _ => object! {"type": "input_image", "detail": detail, "image_url": link()?},
+            },
+        })
+    }
+
+    pub(in crate::providers::openai) fn document_part(
+        self,
+        document: &DocumentContent,
+    ) -> Option<Value> {
+        let mut fields = serde_json::Map::new();
+        if self == Self::Responses {
+            fields.insert("type".to_owned(), Value::from("input_file"));
+        }
+        match document.attachment(self == Self::Responses)? {
+            Attachment::Text(text) => return Some(self.text_part(text.into_owned())),
+            Attachment::Id(id) => {
+                fields.insert("file_id".to_owned(), Value::from(id));
+            }
+            Attachment::Link(MediaLink::Url(url)) if self == Self::Responses => {
+                fields.insert("file_url".to_owned(), Value::from(url));
+            }
+            Attachment::Link(link) => {
+                fields.insert("file_data".to_owned(), Value::String(link.url()));
+                fields.insert("filename".to_owned(), Value::from("document.pdf"));
+            }
+        }
+        Some(match self {
+            Self::Chat => object! {"type": "file", "file": fields},
+            Self::Responses => Value::Object(fields),
+        })
+    }
+
+    pub(in crate::providers::openai) fn text_part(self, text: String) -> Value {
+        let kind = match self {
+            Self::Chat => "text",
+            Self::Responses => "input_text",
+        };
+        object! {"type": kind, "text": text}
+    }
+
+    /// Chat joins plain results unless arrays were requested. Responses
+    /// sends a single text as a string and keeps all other part boundaries.
+    pub(in crate::providers::openai) fn result_output(
+        self,
+        content: &[ToolResultContent],
+        array: bool,
+    ) -> Option<Value> {
+        if !array
+            && !content
+                .iter()
+                .any(|part| matches!(part, ToolResultContent::Image(_)))
+        {
+            if let [only] = content {
+                return Some(Value::String(only.to_text("")));
+            }
+            if self == Self::Chat {
+                use std::borrow::Cow;
+                let texts: Vec<Cow<'_, str>> = content
+                    .iter()
+                    .map(|part| match part.as_text() {
+                        Some(text) => Cow::Borrowed(text),
+                        None => Cow::Owned(part.to_text("")),
+                    })
+                    .collect();
+                return Some(Value::String(texts.join("\n")));
+            }
+        }
+        content
+            .iter()
+            .map(|part| match part {
+                ToolResultContent::Image(image) => self.image(image, false),
+                _ => Some(self.text_part(part.to_text(""))),
+            })
+            .collect::<Option<_>>()
+            .map(Value::Array)
+    }
+}
+
+/// Both APIs omit the strictness field for provider policy.
+pub(in crate::providers::openai) fn strict_flag(strictness: Strictness) -> Option<bool> {
+    match strictness {
+        Strictness::ProviderDefault => None,
+        Strictness::Off => Some(false),
+        Strictness::On => Some(true),
+    }
 }
 
 /// The API a catalog row says serves its model, as models.dev names it: the

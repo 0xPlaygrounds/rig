@@ -50,8 +50,8 @@ impl Embeddings {
 
 impl Wire for Embeddings {
     type Op = Embedding;
-    type Payload = Vec<(String, EmbedContentRequest)>;
-    type Frame = (String, proto::EmbedContentResponse);
+    type Payload = Vec<EmbedContentRequest>;
+    type Frame = proto::EmbedContentResponse;
     type Decoder = EmbeddingsDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 
@@ -65,7 +65,7 @@ impl Wire for Embeddings {
         &self,
         texts: Vec<String>,
         _mode: Mode,
-    ) -> Result<Vec<(String, EmbedContentRequest)>, EncodeError> {
+    ) -> Result<Vec<EmbedContentRequest>, EncodeError> {
         let width = i32::try_from(self.ndims).map_err(|_| {
             EncodeError::request(format!(
                 "embedding width {} does not fit the request's i32 field",
@@ -74,21 +74,18 @@ impl Wire for Embeddings {
         })?;
         Ok(texts
             .into_iter()
-            .map(|text| {
-                let request = EmbedContentRequest {
-                    model: format!("models/{}", self.model),
-                    content: Some(proto::Content {
-                        parts: vec![proto::Part {
-                            data: Some(proto::part::Data::Text(text.clone())),
-                            ..proto::Part::default()
-                        }],
-                        role: String::new(),
-                    }),
-                    task_type: None,
-                    title: None,
-                    output_dimensionality: Some(width),
-                };
-                (text, request)
+            .map(|text| EmbedContentRequest {
+                model: format!("models/{}", self.model),
+                content: Some(proto::Content {
+                    parts: vec![proto::Part {
+                        data: Some(proto::part::Data::Text(text)),
+                        ..proto::Part::default()
+                    }],
+                    role: String::new(),
+                }),
+                task_type: None,
+                title: None,
+                output_dimensionality: Some(width),
             })
             .collect())
     }
@@ -101,17 +98,17 @@ impl Wire for Embeddings {
 impl Transport<Embeddings> for GeminiGrpc {
     fn send(
         &self,
-        requests: Vec<(String, EmbedContentRequest)>,
+        requests: Vec<EmbedContentRequest>,
         _exchange: Exchange,
-    ) -> Opening<(String, proto::EmbedContentResponse)> {
+    ) -> Opening<proto::EmbedContentResponse> {
         let mut client = self.grpc_client();
         // Sequential calls, each completed inside the send so they run under
         // the attempt's span; the first RPC error ends the batch.
         Opening::new(async move {
             let mut frames = Vec::with_capacity(requests.len());
-            for (text, request) in requests {
+            for request in requests {
                 match client.embed_content(request).await {
-                    Ok(response) => frames.push(Ok((text, response.into_inner()))),
+                    Ok(response) => frames.push(Ok(response.into_inner())),
                     Err(status) => {
                         frames.push(Err(super::completion::rpc_error(&status)));
                         break;
@@ -130,24 +127,25 @@ pub struct EmbeddingsDecoder {
     failure: Option<ProviderError>,
 }
 
-impl Decoder<Embedding, (String, proto::EmbedContentResponse)> for EmbeddingsDecoder {
-    type Event = (String, proto::EmbedContentResponse);
+impl Decoder<Embedding, proto::EmbedContentResponse> for EmbeddingsDecoder {
+    type Event = proto::EmbedContentResponse;
 
     fn classify(
         &self,
-        frame: (String, proto::EmbedContentResponse),
-    ) -> WireEvent<(String, proto::EmbedContentResponse)> {
+        frame: proto::EmbedContentResponse,
+    ) -> WireEvent<proto::EmbedContentResponse> {
         WireEvent::Known(frame)
     }
 
     fn decode(
         &mut self,
-        (document, response): Self::Event,
+        response: Self::Event,
         _out: Out<'_, Embedding>,
     ) -> Result<Flow, ProviderError> {
         match response.embedding {
             Some(embedding) => self.embeddings.push(embeddings::Embedding {
-                document,
+                // The operation fold owns and pairs the input documents.
+                document: String::new(),
                 vec: embedding.values.into_iter().map(f64::from).collect(),
             }),
             None => {

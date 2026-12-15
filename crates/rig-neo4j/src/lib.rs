@@ -171,6 +171,14 @@ fn serialize_cypher(value: serde_json::Value) -> String {
     }
 }
 
+fn bolt_map(object: &serde_json::Map<String, serde_json::Value>) -> BoltMap {
+    let mut map = BoltMap::new();
+    for (key, value) in object {
+        map.put(BoltString::new(key), value.to_bolt_type());
+    }
+    map
+}
+
 /// Conversion into a Bolt parameter value.
 pub trait ToBoltType {
     /// Converts through JSON, yielding `BoltType::Null` for values that fail to
@@ -204,13 +212,7 @@ where
                         .collect::<Vec<BoltType>>()
                         .into(),
                 ),
-                serde_json::Value::Object(obj) => {
-                    let mut bolt_map = BoltMap::new();
-                    for (k, v) in obj {
-                        bolt_map.put(BoltString::new(&k), v.to_bolt_type());
-                    }
-                    BoltType::Map(bolt_map)
-                }
+                serde_json::Value::Object(obj) => BoltType::Map(bolt_map(&obj)),
             },
             Err(_) => {
                 println!("Couldn't serialize to JSON, will ignore.");

@@ -109,17 +109,10 @@ impl CostDetails {
             .collect();
         if !brackets.is_empty() {
             brackets.sort_by_key(|(size, _)| *size);
-            let mut deduped: Vec<(u64, Rates)> = Vec::with_capacity(brackets.len());
-            for (size, rates) in brackets {
-                if let Some(last) = deduped.last_mut()
-                    && last.0 == size
-                {
-                    last.1 = rates;
-                } else {
-                    deduped.push((size, rates));
-                }
-            }
-            let mut iter = deduped.into_iter();
+            // For equal thresholds the last listed rate wins.
+            brackets.reverse();
+            brackets.dedup_by_key(|(size, _)| *size);
+            let mut iter = brackets.into_iter().rev();
             let (threshold, rates) = iter.next()?;
             let mut schedule = super::spec::LongContext::new(threshold, rates);
             for (extra_threshold, extra_rates) in iter {

@@ -152,11 +152,27 @@ pub struct InReply(CallRef);
 #[derive(Resource, Clone)]
 pub struct ResultFilter(pub Arc<dyn Fn(&Outcome) -> Option<Outcome> + Send + Sync>);
 
-impl InReply {
-    pub(crate) fn new(at: CallRef) -> Self {
-        Self(at)
+impl ToolRequest {
+    /// A call in a live or restored reply, identified by position even
+    /// when the provider reused a call id.
+    pub(crate) fn in_reply(
+        self,
+        at: CallRef,
+        reply: EffectId,
+        turn: Entity,
+        agent: Entity,
+    ) -> impl Bundle {
+        (
+            self,
+            InReply(at),
+            Effect::with_parent_id(Some(reply)),
+            CallOf(turn),
+            ForAgent(agent),
+        )
     }
+}
 
+impl InReply {
     /// The call it is.
     pub fn at(&self) -> CallRef {
         self.0
@@ -436,7 +452,7 @@ fn register_tool(
     options: ToolOptions,
     default: Touches,
 ) -> Option<Entity> {
-    let name = definition.name.as_str().to_owned();
+    let name = definition.name.as_str();
     if world
         .query::<&ToolDef>()
         .iter(world)
@@ -531,19 +547,6 @@ pub(crate) fn compute_footprints(
             commands.entity(entity).try_insert(footprint);
         }
     }
-}
-
-/// How Start starts a tool call.
-pub(crate) enum ToolStart {
-    /// The kernel runs `kind` through the handler.
-    Run(Handler, EffectKind),
-    /// The open call is started by its tool, the entity.
-    Open(
-        fn(&mut World, Entity, Entity, Started) -> Result<(), ErrorReport>,
-        Entity,
-    ),
-    /// Refused before it started.
-    Refused(ErrorReport),
 }
 
 /// The tools a model working for an agent with `access` is offered: every
@@ -654,7 +657,7 @@ impl ToolStarts<'_, '_> {
     /// tried to call a [`HostsProgram`] tool (`Denied`), or its arguments do
     /// not fit the tool's parameters; with the refusal, whether the agent's
     /// request offers a tool of that name, served or not.
-    fn tool(
+    pub(crate) fn tool(
         &self,
         call: &ToolCall,
         agent: Option<Entity>,
@@ -701,25 +704,6 @@ impl ToolStarts<'_, '_> {
             return Err((tool_error(ToolErrorKind::InvalidArgs, why), false));
         }
         Ok((tool, serves))
-    }
-
-    /// How `call`, with `handler`, starts for `agent`: run through
-    /// `handler`, or opened for an open tool; refused as
-    /// [`refuse_calls`] refuses it, should it have changed since.
-    pub(crate) fn start(
-        &self,
-        call: &ToolCall,
-        handler: Option<&CallHandler>,
-        agent: Option<Entity>,
-        from_caller: bool,
-    ) -> ToolStart {
-        match (self.tool(call, agent, from_caller), handler) {
-            (Err((report, _)), _) => ToolStart::Refused(report),
-            (Ok(_), Some(CallHandler(handler))) | (Ok((_, Serves::Handler(handler))), None) => {
-                ToolStart::Run(handler.clone(), EffectKind::from(call))
-            }
-            (Ok((tool, Serves::Open(open))), None) => ToolStart::Open(*open, tool),
-        }
     }
 }
 

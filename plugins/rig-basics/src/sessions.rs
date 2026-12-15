@@ -132,11 +132,14 @@ impl SessionTitle {
     /// ([`SessionMeta`]); `None` when it has neither. Generic, as
     /// [`SessionMeta::read`] is.
     pub fn read(dir: &SessionDir, store: &(impl Files + ?Sized)) -> Option<Self> {
+        Self::from_listing(dir, SessionMeta::read(store).map(|meta| meta.title))
+    }
+
+    fn from_listing(dir: &SessionDir, typed: Option<String>) -> Option<Self> {
         let name = dir.name().ok().flatten();
-        let meta = SessionMeta::read(store);
-        (name.is_some() || meta.is_some()).then(|| Self {
+        (name.is_some() || typed.is_some()).then(|| Self {
             name,
-            typed: meta.map(|meta| meta.title).unwrap_or_default(),
+            typed: typed.unwrap_or_default(),
         })
     }
 
@@ -192,12 +195,10 @@ pub struct NameSession {
     pub name: String,
 }
 
-/// What the session's listing holds, as last written or read back,
-/// its time left out: a title, label, model or listed value set to what it
-/// already says is no change, so resuming a session leaves its place in
-/// `/resume`.
+/// The name and last listing. Compare with the old timestamp so resuming
+/// without a change leaves the session in place in `/resume`.
 #[derive(Resource, Default, PartialEq)]
-struct Listed(SessionTitle, SessionMeta);
+struct Listed(Option<String>, SessionMeta);
 
 /// The values of the session plugins list (rig-harness's
 /// `saved_as(..).listed()`), by key, as last read: copied into the
@@ -210,17 +211,14 @@ struct ListedType {
     key: String,
     id: TypeId,
     reflect: ReflectComponent,
+    seen: Option<(Entity, Tick)>,
 }
 
 /// Reads each listed value that changed since it was last read, or whose
 /// holder changed: a saved resource's, else the main agent's, else another
 /// agent's. Every saved value is listed or not once the app is built, so
 /// the listed types are found once.
-fn read_listed(
-    world: &mut World,
-    mut types: Local<Option<Vec<ListedType>>>,
-    mut seen: Local<BTreeMap<String, (Entity, Tick)>>,
-) {
+fn read_listed(world: &mut World, mut types: Local<Option<Vec<ListedType>>>) {
     let types = types.get_or_insert_with(|| listed_types(world));
     if types.is_empty() {
         return;
@@ -233,12 +231,11 @@ fn read_listed(
     let mut agents: Vec<_> = agents.iter(world).collect();
     agents.sort_by_key(|&(entity, id, spawned)| (Some(entity) != main, spawned, &id.0));
     let agents: Vec<Entity> = agents.into_iter().map(|(entity, ..)| entity).collect();
-    let mut values = world.resource::<ListedValues>().0.clone();
     let Some(registry) = world.get_resource::<AppTypeRegistry>().cloned() else {
         return;
     };
     let registry = registry.read();
-    for listed in types.iter() {
+    for listed in types {
         let component = world.components().get_id(listed.id);
         let holder = component.and_then(|component| {
             let resource = world.resource_entities().get(component);
@@ -248,30 +245,27 @@ fn read_listed(
             let ticks = world.entity(holder).get_change_ticks_by_id(component)?;
             Some((holder, ticks.changed))
         });
-        let Some((holder, changed)) = holder else {
-            values.remove(&listed.key);
-            seen.remove(&listed.key);
-            continue;
-        };
-        if seen.get(&listed.key) == Some(&(holder, changed)) {
+        if listed.seen == holder {
             continue;
         }
-        seen.insert(listed.key.clone(), (holder, changed));
+        listed.seen = holder;
+        let Some((holder, _)) = holder else {
+            world.resource_mut::<ListedValues>().0.remove(&listed.key);
+            continue;
+        };
         let Some(reflect) = listed.reflect.reflect(world.entity(holder)) else {
             continue;
         };
         let value = TypedReflectSerializer::new(reflect.as_partial_reflect(), &registry);
         match serde_json::to_value(value) {
             Ok(value) => {
-                values.insert(listed.key.clone(), value);
+                let mut values = world.resource_mut::<ListedValues>();
+                if values.0.get(&listed.key) != Some(&value) {
+                    values.0.insert(listed.key.clone(), value);
+                }
             }
             Err(failure) => error!("not listing `{}`: {failure}", listed.key),
         }
-    }
-    drop(registry);
-    let mut listed = world.resource_mut::<ListedValues>();
-    if listed.0 != values {
-        listed.0 = values;
     }
 }
 
@@ -284,15 +278,15 @@ fn listed_types(world: &World) -> Vec<ListedType> {
         return Vec::new();
     };
     let registry = registry.read();
-    registry
+    keys.listed()
         .iter()
-        .filter_map(|registration| {
-            let path = registration.type_info().type_path();
-            let key = keys.key(path).filter(|key| keys.is_listed(key))?;
+        .filter_map(|key| {
+            let registration = registry.get_with_type_path(keys.path(key)?)?;
             Some(ListedType {
-                key: key.to_owned(),
+                key: key.clone(),
                 id: registration.type_id(),
                 reflect: registration.data::<ReflectComponent>()?.clone(),
+                seen: None,
             })
         })
         .collect()
@@ -308,11 +302,11 @@ fn restore_title(
     let (Some(paths), Some(store)) = (paths, store) else {
         return;
     };
-    if let Some(read) = SessionTitle::read(&paths, &*store.0) {
-        let meta = SessionMeta::read(&*store.0).unwrap_or_default();
-        // Not a change: nothing to write back.
-        *title.bypass_change_detection() = read.clone();
-        *listed_now = Listed(read, SessionMeta { updated: 0, ..meta });
+    let meta = SessionMeta::read(&*store.0);
+    let typed = meta.as_ref().map(|meta| meta.title.clone());
+    if let Some(read) = SessionTitle::from_listing(&paths, typed) {
+        *listed_now = Listed(read.name.clone(), meta.unwrap_or_default());
+        *title.bypass_change_detection() = read;
     }
 }
 
@@ -361,12 +355,12 @@ fn update_meta(
         .map(|label| (label.tag.clone(), title_of(&label.text)))
         .collect();
     let main = agents.first();
-    let now = Listed(
-        title.clone(),
+    let mut now = Listed(
+        title.name.clone(),
         SessionMeta {
             title: title.typed.clone(),
             labels,
-            updated: 0,
+            updated: listed.1.updated,
             model: main
                 .and_then(|(.., model)| model.map(|model| model.0.clone()))
                 .unwrap_or_default(),
@@ -377,11 +371,8 @@ fn update_meta(
     if !changed && *listed == now {
         return;
     }
-    let meta = SessionMeta {
-        updated: now_ms(),
-        ..now.1.clone()
-    };
-    match meta.write(&*store.0) {
+    now.1.updated = now_ms();
+    match now.1.write(&*store.0) {
         Ok(()) => *listed = now,
         Err(failure) => error!("could not write the session's meta.json: {failure}"),
     }

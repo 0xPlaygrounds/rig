@@ -808,15 +808,7 @@ impl<W: Wire> ActiveAttempt<W> {
         );
     }
 
-    fn finish_cancelled(&mut self, now: Duration) {
-        self.finish(now, Ok(FailureClass::Cancelled.as_str()));
-    }
-
-    fn finish_stream_turn(
-        &mut self,
-        now: Duration,
-        turn: &Result<ControlFlow<()>, ProviderError>,
-    ) -> bool {
+    fn finish_stream_turn(&mut self, turn: &Result<ControlFlow<()>, ProviderError>) -> bool {
         let state = &self.session.machine.state;
         let truncated = ProviderError::Truncated;
         let events = &self.session.tx.events;
@@ -831,7 +823,7 @@ impl<W: Wire> ActiveAttempt<W> {
             Ok("ok")
         };
         self.guard.finish(
-            now,
+            self.guard.clock.now(),
             state.status,
             &<W::Op as Operation>::response_telemetry(state),
             outcome,
@@ -891,9 +883,28 @@ enum Stage<W: Wire> {
     Done,
 }
 
+enum Decision<W: Wire> {
+    Replay {
+        now: Duration,
+        wait: Duration,
+    },
+    Publish(
+        Option<ActiveAttempt<W>>,
+        Result<ControlFlow<()>, ProviderError>,
+    ),
+}
+
 /// Unified [`Reading`] executing a [`RequestPlan`] with canonical nesting:
 /// `Deadline ⊃ Permits ⊃ Fallback ⊃ Retry / StallResend ⊃ Hedge ⊃ Attempt`.
 struct PlannedReading<W: Wire, T: Transport<W>> {
+    dispatch: Dispatch<W, T>,
+    stage: Stage<W>,
+    permit: Option<Permit>,
+    output: State<W::Op>,
+}
+
+/// The inputs and budgets shared by all attempts. No live links or published state.
+struct Dispatch<W: Wire, T: Transport<W>> {
     model: Model<W, T>,
     exchange: Exchange,
     call_span: tracing::Span,
@@ -911,9 +922,6 @@ struct PlannedReading<W: Wire, T: Transport<W>> {
     omitted_retry_delay: Option<Duration>,
     stall_resends_used: u8,
     deadline: Option<Timer>,
-    permit: Option<Permit>,
-    stage: Stage<W>,
-    placeholder_state: State<W::Op>,
 }
 
 impl<W: Wire, T: Transport<W>> Model<W, T> {
@@ -950,7 +958,7 @@ impl<W: Wire, T: Transport<W>> Model<W, T> {
         let mut placeholder_call = Call::with_span(&describe, mode, span.clone());
         let placeholder_fold = <W::Op as Operation>::fold(&request, &mut placeholder_call);
         let payload = self.wire.encode(request, mode)?;
-        let reading = Box::new(PlannedReading {
+        let dispatch = Dispatch {
             model: self.clone(),
             exchange,
             call_span: span.clone(),
@@ -967,45 +975,24 @@ impl<W: Wire, T: Transport<W>> Model<W, T> {
             omitted_retry_delay: None,
             stall_resends_used: 0,
             deadline: None,
-            permit: None,
+        };
+        let reading = Box::new(PlannedReading {
+            dispatch,
             stage: Stage::Init,
-            placeholder_state: State::new(placeholder_fold),
+            permit: None,
+            output: State::new(placeholder_fold),
         });
         Ok(Streamed::new(reading, span, provider))
     }
 }
 
-impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
-    fn current_model_name(&self) -> String {
-        if self.model_index == 0 {
-            self.primary_model.clone()
-        } else {
-            self.model
-                .plan
-                .fallback
-                .as_ref()
-                .and_then(|fb| fb.models.get(self.model_index.saturating_sub(1)))
-                .cloned()
-                .unwrap_or_else(|| self.primary_model.clone())
-        }
-    }
-
+impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
     fn can_fallback_to(&self, model: &str) -> bool {
         let Some(base) = self.raw_request.as_ref().or(self.prepared_request.as_ref()) else {
             return false;
         };
         <W::Op as Operation>::with_model_override(base, model).is_some()
             || self.model.wire.with_model(model).is_some()
-    }
-
-    fn effective_idle(&self) -> Option<Duration> {
-        let raw = self
-            .model
-            .plan
-            .stall
-            .map(|stall| stall.idle)
-            .or(self.model.idle_timeout);
-        raw.filter(|idle| *idle <= LONGEST_TIMER)
     }
 
     fn expired(&self) -> Option<ProviderError> {
@@ -1015,53 +1002,50 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
     }
 
     fn build_attempt(&mut self, now: Duration) -> Result<ActiveAttempt<W>, ProviderError> {
-        let model_name = self.current_model_name();
-
+        let fallback = self
+            .model
+            .plan
+            .fallback
+            .as_ref()
+            .and_then(|plan| plan.models.get(self.model_index.checked_sub(1)?));
+        let model_name = fallback.unwrap_or(&self.primary_model);
         let (wire, payload, state) = if let Some((payload, state)) = self.first.take() {
             (self.model.wire.clone(), payload, state)
         } else {
-            let (wire, request) = if self.model_index == 0 {
-                let Some(base_request) = self.prepared_request.as_ref() else {
-                    return Err(ProviderError::request(
-                        "this operation does not support cloning requests for retry, hedge, or fallback",
-                    ));
-                };
-                let req = <W::Op as Operation>::clone_request(base_request).ok_or_else(|| {
-                    ProviderError::request("request cannot be cloned for retry or hedge")
-                })?;
-                (self.model.wire.clone(), req)
-            } else {
-                let source = self
-                    .raw_request
-                    .as_ref()
-                    .or(self.prepared_request.as_ref())
-                    .ok_or_else(|| {
-                        ProviderError::request(
-                            "this operation does not support cloning requests for fallback",
-                        )
-                    })?;
-                let (wire, req) = if let Some(overridden) =
-                    <W::Op as Operation>::with_model_override(source, &model_name)
-                {
-                    (self.model.wire.clone(), overridden)
-                } else if let Some(retargeted) = self.model.wire.with_model(&model_name) {
-                    let req = <W::Op as Operation>::clone_request(source).ok_or_else(|| {
-                        ProviderError::request("request cannot be cloned for fallback")
-                    })?;
-                    (retargeted, req)
+            let raw = fallback.and(self.raw_request.as_ref());
+            let source = raw.or(self.prepared_request.as_ref()).ok_or_else(|| {
+                ProviderError::request(if fallback.is_some() {
+                    "this operation does not support cloning requests for fallback"
                 } else {
-                    return Err(ProviderError::request(format!(
-                        "model fallback to `{model_name}` is not supported by this operation or wire"
-                    )));
-                };
-                let describe = self.model.descriptor(&wire);
-                let prepared_req = if self.raw_request.is_some() {
-                    <W::Op as Operation>::prepare(req, &describe)?
-                } else {
-                    req
-                };
-                (wire, prepared_req)
+                    "this operation does not support cloning requests for retry, hedge, or fallback"
+                })
+            })?;
+            let clone = || {
+                <W::Op as Operation>::clone_request(source).ok_or_else(|| {
+                    ProviderError::request(if fallback.is_some() {
+                        "request cannot be cloned for fallback"
+                    } else {
+                        "request cannot be cloned for retry or hedge"
+                    })
+                })
             };
+            let (wire, mut request) = match fallback {
+                None => (self.model.wire.clone(), clone()?),
+                Some(name) => match <W::Op as Operation>::with_model_override(source, name) {
+                    Some(req) => (self.model.wire.clone(), req),
+                    None => {
+                        let wire = self.model.wire.with_model(name).ok_or_else(|| {
+                            ProviderError::request(format!(
+                                "model fallback to `{name}` is not supported by this operation or wire"
+                            ))
+                        })?;
+                        (wire, clone()?)
+                    }
+                },
+            };
+            if raw.is_some() {
+                request = <W::Op as Operation>::prepare(request, &self.model.descriptor(&wire))?;
+            }
             let describe = self.model.descriptor(&wire);
             let mut call = Call::with_span(&describe, self.exchange.mode, self.call_span.clone());
             let fold = <W::Op as Operation>::fold(&request, &mut call);
@@ -1083,10 +1067,14 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             return Err(timeout);
         }
         let telemetry =
-            ProviderRequestSpan::open(&self.provider, &model_name, &self.request_telemetry);
+            ProviderRequestSpan::open(&self.provider, model_name, &self.request_telemetry);
         let idle = self
-            .effective_idle()
-            .filter(|_| exchange.mode == Mode::Streaming);
+            .model
+            .plan
+            .stall
+            .map(|stall| stall.idle)
+            .or(self.model.idle_timeout)
+            .filter(|idle| exchange.mode == Mode::Streaming && *idle <= LONGEST_TIMER);
         let provisional = idle.map(|_| Arc::default());
         exchange.provisional = provisional.clone();
         let opening = {
@@ -1106,10 +1094,8 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             ((!whole).then(|| wire.reassembler()), Some(wire.decoder()))
         }));
         reply.provisional = provisional;
-        match self.exchange.mode {
-            Mode::Streaming => reply.idle = idle,
-            Mode::Unary => reply.http = Some(Default::default()),
-        }
+        reply.idle = idle;
+        reply.http = (self.exchange.mode == Mode::Unary).then(Default::default);
         let session = LinkSession::new(reply, opening);
         Ok(ActiveAttempt {
             session,
@@ -1121,50 +1107,31 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         })
     }
 
-    fn start_racing(&mut self, now: Duration) -> Result<(), ProviderError> {
-        let primary = self.build_attempt(now)?;
-        let launch = self
-            .model
-            .plan
-            .hedge
-            .filter(|_| self.prepared_request.is_some())
-            .map(|hedge| Timer::new(&self.model.clock, now.saturating_add(hedge.after)));
-        self.stage = Stage::Racing {
-            primary: Some(primary),
-            hedge: None,
-            launch,
-            refusal: None,
-        };
-        Ok(())
-    }
-
-    // Pending leaves the race open. Ready(None) scheduled a replay. Only a
-    // published turn or the last failure can leave the race as Ready(Some).
-    fn poll_racer(
+    // A pending slot may be absent, blocked, or retired in favor of its sibling.
+    // Only a winner or the last failure decides the round.
+    fn poll_slot(
         &mut self,
         cx: &mut Context<'_>,
         slot: &mut Option<ActiveAttempt<W>>,
         sibling: &mut Option<ActiveAttempt<W>>,
         refusal: &mut Option<Box<(ProviderError, State<W::Op>)>>,
-    ) -> Poll<Option<Result<ControlFlow<()>, ProviderError>>> {
+        output: &mut State<W::Op>,
+    ) -> Poll<Decision<W>> {
+        let Some(attempt) = slot.as_mut() else {
+            return Poll::Pending;
+        };
+        let turn = ready!(attempt.poll_candidate(cx, self.exchange.mode));
         let Some(mut attempt) = slot.take() else {
             return Poll::Pending;
         };
-        let turn = match attempt.poll_candidate(cx, self.exchange.mode) {
-            Poll::Pending => {
-                *slot = Some(attempt);
-                return Poll::Pending;
-            }
-            Poll::Ready(turn) => turn,
-        };
         let now = self.model.clock.now();
-        // Even a failing turn can have queued successful items before the error.
+        // The first queued item precedes even a failure in the same turn.
         let (visible, turn) = match attempt.session.tx.events.front() {
             Some(Ok(_)) => (true, turn),
             Some(Err(error)) => (false, Err(error.clone())),
             None => (false, turn),
         };
-        let (winner, turn) = match turn {
+        let winner = match turn {
             Err(error) if !visible => {
                 attempt.finish(now, Err(&error));
                 let state = attempt.session.into_machine().state;
@@ -1181,22 +1148,20 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                     (ProviderError::Stalled(_), Some(saved)) => *saved,
                     (error, _) => (error, state),
                 };
-                return self.reject(error, |output| *output = state);
+                if let Some(replay) = self.replay(&error) {
+                    return Poll::Ready(replay);
+                }
+                *output = state;
+                return Poll::Ready(Decision::Publish(None, Err(error)));
             }
-            Ok(flow) if self.exchange.mode == Mode::Unary => {
+            Ok(_) if self.exchange.mode == Mode::Unary => {
+                // Only routing metadata and the concluded response can escape the fold.
                 let ActiveAttempt { session, mut guard } = attempt;
                 let mut state = session.into_machine().state;
                 let response = <W::Op as Operation>::response_telemetry(&state);
                 let status = state.status;
                 let route = std::mem::take(&mut state.route);
                 let request_id = state.request_id.clone();
-                let metadata = |output: &mut State<W::Op>| {
-                    output.status = status;
-                    output.route = route;
-                    output.request_id = request_id;
-                };
-                // The fold consumes the documents. Only the response and routing
-                // metadata escape a private unary attempt.
                 let result = state.conclude(&self.provider);
                 guard.finish(
                     self.model.clock.now(),
@@ -1204,84 +1169,57 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                     &response,
                     result.as_ref().map(|_| "ok"),
                 );
-                let response = match result {
-                    Ok(response) => response,
-                    Err(_) if sibling.is_some() => return Poll::Pending,
-                    Err(error) => return self.reject(error, metadata),
-                };
-                metadata(&mut self.placeholder_state);
-                self.placeholder_state.response = Some(response);
-                (Stage::Done, Ok(flow))
-            }
-            turn => (Stage::Committed(attempt), turn),
-        };
-        if let Some(mut loser) = sibling.take() {
-            loser.finish_cancelled(now);
-        }
-        self.stage = winner;
-        self.publish(turn).map(Some)
-    }
-
-    // Keep failed metadata private unless this is the error the caller receives.
-    fn reject(
-        &mut self,
-        error: ProviderError,
-        save: impl FnOnce(&mut State<W::Op>),
-    ) -> Poll<Option<Result<ControlFlow<()>, ProviderError>>> {
-        let now = self.model.clock.now();
-        let Some(wait) = self.replay_delay(now, &error) else {
-            save(&mut self.placeholder_state);
-            return self.fail_all(now, error).map(Some);
-        };
-        if wait.is_zero() {
-            if let Err(error) = self.start_racing(now) {
-                return self.fail_all(now, error).map(Some);
-            }
-        } else {
-            self.stage = Stage::Backoff(Timer::new(&self.model.clock, now.saturating_add(wait)));
-        }
-        Poll::Ready(None)
-    }
-
-    fn publish(
-        &mut self,
-        turn: Result<ControlFlow<()>, ProviderError>,
-    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
-        if let Stage::Committed(attempt) = &mut self.stage
-            && !attempt.finish_stream_turn(self.model.clock.now(), &turn)
-        {
-            return Poll::Ready(turn);
-        }
-        self.permit = None;
-        Poll::Ready(turn)
-    }
-
-    fn fail_all(
-        &mut self,
-        now: Duration,
-        error: ProviderError,
-    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
-        match std::mem::replace(&mut self.stage, Stage::Done) {
-            Stage::Racing { primary, hedge, .. } => {
-                for mut attempt in primary.into_iter().chain(hedge) {
-                    attempt.finish(now, Err(&error));
+                if let Err(error) = &result {
+                    if sibling.is_some() {
+                        return Poll::Pending;
+                    }
+                    if let Some(replay) = self.replay(error) {
+                        return Poll::Ready(replay);
+                    }
                 }
+                output.status = status;
+                output.route = route;
+                output.request_id = request_id;
+                match result {
+                    Ok(response) => output.response = Some(response),
+                    Err(error) => return Poll::Ready(Decision::Publish(None, Err(error))),
+                }
+                None
             }
-            Stage::Committed(mut attempt) => {
-                attempt.finish(now, Err(&error));
-                // Preserve already-delivered items, request_id, status, and
-                // route so `Streamed::partial()` and metadata remain intact
-                // after a post-commit deadline timeout.
-                self.placeholder_state = attempt.session.into_machine().state;
-            }
-            Stage::Init | Stage::WaitingPermit(_) | Stage::Backoff(_) | Stage::Done => {}
+            _ => Some(attempt),
+        };
+        if let Some(loser) = sibling {
+            loser.finish(now, Ok(FailureClass::Cancelled.as_str()));
         }
-        self.permit = None;
-        Poll::Ready(Err(error))
+        Poll::Ready(Decision::Publish(winner, turn))
+    }
+
+    fn launch(&mut self, now: Duration, wait: Duration) -> Result<Stage<W>, ProviderError> {
+        if !wait.is_zero() {
+            return Ok(Stage::Backoff(Timer::new(
+                &self.model.clock,
+                now.saturating_add(wait),
+            )));
+        }
+        let primary = self.build_attempt(now)?;
+        let launch = self
+            .model
+            .plan
+            .hedge
+            .filter(|_| self.prepared_request.is_some())
+            .map(|hedge| Timer::new(&self.model.clock, now.saturating_add(hedge.after)));
+        Ok(Stage::Racing {
+            primary: Some(primary),
+            hedge: None,
+            launch,
+            refusal: None,
+        })
     }
 
     /// Select a replay and its delay, or return `None` to surface the original failure.
-    fn replay_delay(&mut self, now: Duration, error: &ProviderError) -> Option<Duration> {
+    fn replay(&mut self, error: &ProviderError) -> Option<Decision<W>> {
+        let now = self.model.clock.now();
+        let replay = |wait| Some(Decision::Replay { now, wait });
         // 1. Pre-output stall resend (`T3`).
         if self.prepared_request.is_some()
             && matches!(error, ProviderError::Stalled(_))
@@ -1289,7 +1227,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             && self.stall_resends_used < stall.resend_before_output
         {
             self.stall_resends_used = self.stall_resends_used.saturating_add(1);
-            return Some(Duration::ZERO);
+            return replay(Duration::ZERO);
         }
 
         // 2. Typed retry policy (`X2`).
@@ -1307,7 +1245,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                 self.omitted_retry_delay = Some(wait);
                 return None;
             }
-            return Some(wait);
+            return replay(wait);
         }
 
         // 3. Fallback model (`T8`).
@@ -1319,10 +1257,99 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             self.model_index = self.model_index.saturating_add(1);
             self.retries_used = 0;
             self.stall_resends_used = 0;
-            return Some(Duration::ZERO);
+            return replay(Duration::ZERO);
         }
 
         None
+    }
+}
+
+impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
+    // Discard the links before returning capacity. Only committed state survives.
+    fn stop(&mut self, outcome: Result<&str, &ProviderError>) {
+        match std::mem::replace(&mut self.stage, Stage::Done) {
+            Stage::Racing { primary, hedge, .. } => {
+                let now = self.dispatch.model.clock.now();
+                for mut attempt in primary.into_iter().chain(hedge) {
+                    attempt.finish(now, outcome);
+                }
+            }
+            Stage::Committed(mut attempt) => {
+                attempt.finish(self.dispatch.model.clock.now(), outcome);
+                self.output = attempt.session.into_machine().state;
+            }
+            _ => {}
+        }
+        self.permit = None;
+    }
+
+    fn advance(&mut self, cx: &mut Context<'_>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+        let call = &mut self.dispatch;
+        if matches!(self.stage, Stage::Init) {
+            call.deadline = call.model.plan.effective_deadline().map(|total| {
+                Timer::new(
+                    &call.model.clock,
+                    call.model.clock.now().saturating_add(total),
+                )
+            });
+            if let Some(pool) = &call.model.plan.permits {
+                self.stage = Stage::WaitingPermit(pool.acquire());
+            }
+        }
+        loop {
+            if let Some(deadline) = &mut call.deadline
+                && deadline.poll(cx, &call.model.clock).is_ready()
+                && let Some(error) = call.expired()
+            {
+                self.stop(Err(&error));
+                return Poll::Ready(Err(error));
+            }
+            match &mut self.stage {
+                Stage::Init => {}
+                Stage::WaitingPermit(acquire) => {
+                    self.permit = Some(ready!(Pin::new(acquire).poll(cx)))
+                }
+                Stage::Backoff(timer) => ready!(timer.poll(cx, &call.model.clock)),
+                Stage::Committed(attempt) => return attempt.poll_turn(cx),
+                Stage::Done => return Poll::Ready(Ok(ControlFlow::Break(()))),
+                Stage::Racing {
+                    primary,
+                    hedge,
+                    launch,
+                    refusal,
+                } => {
+                    // Poll the primary first. A hedge that has not started yet
+                    // cannot rescue an already failed primary.
+                    let mut decision =
+                        call.poll_slot(cx, primary, hedge, refusal, &mut self.output);
+                    if decision.is_pending() {
+                        if let Some(timer) = launch
+                            && timer.poll(cx, &call.model.clock).is_ready()
+                        {
+                            *launch = None;
+                            *hedge = call.build_attempt(call.model.clock.now()).ok();
+                            if hedge.is_none()
+                                && let Some(timeout) = call.expired()
+                            {
+                                return Poll::Ready(Err(timeout));
+                            }
+                        }
+                        decision = call.poll_slot(cx, hedge, primary, refusal, &mut self.output);
+                    }
+                    match ready!(decision) {
+                        Decision::Replay { now, wait } => {
+                            self.stage = call.launch(now, wait)?;
+                            continue;
+                        }
+                        Decision::Publish(winner, turn) => {
+                            self.stage = winner.map_or(Stage::Done, Stage::Committed);
+                            return Poll::Ready(turn);
+                        }
+                    }
+                }
+            }
+            self.stage = call.launch(call.model.clock.now(), Duration::ZERO)?;
+        }
     }
 }
 
@@ -1332,143 +1359,46 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
         cx: &mut Context<'_>,
         _clock: &Instant,
     ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
-        if matches!(self.stage, Stage::Init)
-            && let Some(total) = self.model.plan.effective_deadline()
+        let turn = ready!(self.advance(cx));
+        if let Stage::Committed(attempt) = &mut self.stage {
+            if !attempt.finish_stream_turn(&turn) {
+                return Poll::Ready(turn);
+            }
+        } else if let Err(error) = &turn
+            && !matches!(self.stage, Stage::Done)
         {
-            self.deadline = Some(Timer::new(
-                &self.model.clock,
-                self.model.clock.now().saturating_add(total),
-            ));
+            self.stop(Err(error));
         }
-
-        loop {
-            if let Some(deadline) = &mut self.deadline
-                && deadline.poll(cx, &self.model.clock).is_ready()
-                && let Some(error) = self.expired()
-            {
-                return self.fail_all(self.model.clock.now(), error);
-            }
-
-            match &mut self.stage {
-                Stage::Init => {
-                    if let Some(pool) = &self.model.plan.permits {
-                        self.stage = Stage::WaitingPermit(pool.acquire());
-                        continue;
-                    }
-                }
-                Stage::WaitingPermit(acquire) => {
-                    self.permit = Some(ready!(Pin::new(acquire).poll(cx)));
-                }
-                Stage::Backoff(timer) => ready!(timer.poll(cx, &self.model.clock)),
-                Stage::Racing {
-                    primary,
-                    hedge,
-                    launch,
-                    refusal,
-                } => {
-                    let mut primary = primary.take();
-                    let mut hedge = hedge.take();
-                    let mut launch = launch.take();
-                    let mut refusal = refusal.take();
-                    let mut race = self.poll_racer(cx, &mut primary, &mut hedge, &mut refusal);
-                    if race.is_pending() {
-                        if let Some(timer) = &mut launch
-                            && timer.poll(cx, &self.model.clock).is_ready()
-                        {
-                            launch = None;
-                            // A failed hedge launch does not displace a live primary.
-                            hedge = self.build_attempt(self.model.clock.now()).ok();
-                            if hedge.is_none()
-                                && let Some(timeout) = self.expired()
-                            {
-                                self.stage = Stage::Racing {
-                                    primary,
-                                    hedge,
-                                    launch,
-                                    refusal,
-                                };
-                                return self.fail_all(self.model.clock.now(), timeout);
-                            }
-                        }
-                        race = self.poll_racer(cx, &mut hedge, &mut primary, &mut refusal);
-                    }
-                    match race {
-                        Poll::Pending => {
-                            self.stage = Stage::Racing {
-                                primary,
-                                hedge,
-                                launch,
-                                refusal,
-                            };
-                            return Poll::Pending;
-                        }
-                        Poll::Ready(None) => continue,
-                        Poll::Ready(Some(turn)) => return Poll::Ready(turn),
-                    }
-                }
-                Stage::Committed(attempt) => {
-                    let turn = ready!(attempt.poll_turn(cx));
-                    return self.publish(turn);
-                }
-                Stage::Done => return Poll::Ready(Ok(ControlFlow::Break(()))),
-            }
-            let now = self.model.clock.now();
-            if let Err(error) = self.start_racing(now) {
-                return self.fail_all(now, error);
-            }
-        }
+        self.permit = None;
+        Poll::Ready(turn)
     }
 
     fn take(&mut self, usage: bool) -> Option<Taken<<W::Op as Operation>::Event>> {
         match &mut self.stage {
             Stage::Committed(attempt) => Reading::take(&mut attempt.session, usage),
-            _ => self.placeholder_state.take_next(usage, || None),
+            _ => self.output.take_next(usage, || None),
         }
     }
 
     fn state(&self) -> &State<W::Op> {
         match &self.stage {
             Stage::Committed(attempt) => &attempt.session.machine.state,
-            _ => &self.placeholder_state,
+            _ => &self.output,
         }
     }
 
     fn omitted_retry_delay(&self) -> Option<Duration> {
-        self.omitted_retry_delay
+        self.dispatch.omitted_retry_delay
     }
 
     fn abort(&mut self) {
-        let now = self.model.clock.0.now();
-        match &mut self.stage {
-            Stage::Committed(attempt) => {
-                attempt.finish_cancelled(now);
-                Reading::abort(&mut attempt.session);
-            }
-            _ => {
-                if let Stage::Racing { primary, hedge, .. } = &mut self.stage {
-                    for attempt in primary.iter_mut().chain(hedge) {
-                        attempt.finish_cancelled(now);
-                    }
-                }
-                self.stage = Stage::Done;
-            }
+        if !matches!(self.stage, Stage::Done) {
+            self.stop(Ok(FailureClass::Cancelled.as_str()));
         }
-        self.permit = None;
     }
 
     fn into_state(self: Box<Self>) -> State<W::Op> {
-        let PlannedReading {
-            stage,
-            placeholder_state,
-            ..
-        } = *self;
-        match stage {
-            Stage::Committed(mut attempt) => {
-                let now = attempt.guard.clock.0.now();
-                attempt.finish(now, Ok("ok"));
-                attempt.session.into_machine().state
-            }
-            _ => placeholder_state,
-        }
+        // The drain has already detached any committed session in `abort`.
+        self.output
     }
 }

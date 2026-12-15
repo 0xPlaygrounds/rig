@@ -46,12 +46,8 @@ pub struct GenerateContentChunk(pub Map<String, Value>);
 /// the reply ends.
 #[derive(Debug, Default)]
 pub struct GenerateContentDecoder {
-    /// The latest `finishReason`.
-    finish: Option<String>,
-    /// The latest `usageMetadata`, as Gemini sent it.
-    usage: Option<Value>,
-    model_version: Option<String>,
-    response_id: Option<String>,
+    /// Last reported metadata, including intermediate hosted-tool stops.
+    finish: Finish,
     /// The text or thought run later parts continue, and whether it is
     /// thought.
     open: Option<(usize, bool)>,
@@ -61,8 +57,10 @@ pub struct GenerateContentDecoder {
     last: Option<usize>,
     /// A signature sent alone before any block, which the next block takes.
     signature: Option<String>,
-    /// The answer text written so far, which grounding segments cite.
-    answer: grounding::AnswerText,
+    /// Wire indices of the answer blocks, in the order the fold holds them.
+    answer: Vec<usize>,
+    /// Bytes already written to the open text block.
+    offset: usize,
     /// The text block and byte offset in it of each part of the latest
     /// chunk; `None` for a part that is not answer text.
     placed: Vec<Option<(usize, usize)>>,
@@ -106,25 +104,29 @@ impl Decoder<Completion> for GenerateContentDecoder {
             .map(Value::take);
         // Gemini repeats both on every chunk. Record a value when it changes:
         // every span record counts against the exporter's attribute limit.
-        if let Some(id) = data.str("responseId").filter(|id| !id.is_empty())
-            && self.response_id.as_deref() != Some(id)
-        {
-            out.note(Note::Record("gen_ai.response.id", id.to_owned()));
-            self.response_id = Some(id.to_owned());
+        for (field, note, held) in [
+            (
+                "responseId",
+                "gen_ai.response.id",
+                &mut self.finish.response_id,
+            ),
+            (
+                "modelVersion",
+                "gen_ai.response.model",
+                &mut self.finish.model,
+            ),
+        ] {
+            if let Some(Value::String(value)) = data.get_mut(field)
+                && !value.is_empty()
+                && held.as_deref() != Some(value.as_str())
+            {
+                out.note(Note::Record(note, value.clone()));
+                *held = Some(std::mem::take(value));
+            }
         }
-        if let Some(model) = data.str("modelVersion").filter(|model| !model.is_empty())
-            && self.model_version.as_deref() != Some(model)
-        {
-            out.note(Note::Record("gen_ai.response.model", model.to_owned()));
-            self.model_version = Some(model.to_owned());
-        }
-        if let Some(usage) = data
-            .get_mut("usageMetadata")
-            .filter(|usage| usage.is_object())
-        {
-            let usage = usage.take();
-            out.usage(usage_of(&usage));
-            self.usage = Some(usage);
+        if let Some(usage) = data.get("usageMetadata").filter(|value| value.is_object()) {
+            self.finish.usage = usage_of(usage);
+            out.usage(self.finish.usage);
         }
         if let Some(error) = data.at("/error") {
             // An in-band failure is a provider error, not a truncation.
@@ -151,8 +153,12 @@ impl Decoder<Completion> for GenerateContentDecoder {
         // reason the turn actually ended on. Proto3 JSON spells an enum
         // value its schema does not know as its number.
         match candidate.get("finishReason") {
-            Some(Value::String(name)) => self.finish = Some(name.clone()),
-            Some(Value::Number(number)) => self.finish = Some(format!("FINISH_REASON_{number}")),
+            Some(Value::String(name)) => self.finish.reason = Some(map_google_finish_reason(name)),
+            Some(Value::Number(number)) => {
+                self.finish.reason = Some(crate::completion::FinishReason::Other(format!(
+                    "FINISH_REASON_{number}"
+                )))
+            }
             _ => {}
         }
         let parts = match candidate.get("content") {
@@ -173,18 +179,20 @@ impl Decoder<Completion> for GenerateContentDecoder {
             Some(_) => return Err(malformed("candidate parts that are not a list")),
         }
         // Each chunk restates the grounding whole; recitation sources add up.
+        let answer = grounding::AnswerText {
+            indices: &self.answer,
+            out: &out,
+        };
         if let Some(metadata) = candidate.get("groundingMetadata") {
-            self.grounding =
-                grounding::grounding(metadata, &self.placed, &self.answer, self.chunks > 1);
+            self.grounding = grounding::grounding(metadata, &self.placed, &answer, self.chunks > 1);
         }
         if let Some(metadata) = candidate.get("citationMetadata") {
-            let recitations = grounding::recitations(metadata, &self.answer);
+            let recitations = grounding::recitations(metadata, &answer);
             self.recitations.extend(recitations);
         }
         // A failure is final: nothing after it is read.
         use crate::completion::FinishReason::{Length, Stop};
-        let reason = self.finish.as_deref().map(map_google_finish_reason);
-        match (reason, candidate.get("finishReason")) {
+        match (&self.finish.reason, candidate.get("finishReason")) {
             (None | Some(Stop | Length), _) | (_, None) => Ok(Flow::More),
             _ => self.end(out),
         }
@@ -223,9 +231,9 @@ impl GenerateContentDecoder {
     /// End the reply on the finish reason the candidate holds. Without one
     /// the reply did not end.
     fn end(&mut self, mut out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
-        let Some(reason) = self.finish.take() else {
+        if self.finish.reason.is_none() {
             return Err(ProviderError::Truncated);
-        };
+        }
         self.close(&mut out)?;
         let citations = std::mem::take(&mut self.grounding)
             .into_iter()
@@ -233,16 +241,7 @@ impl GenerateContentDecoder {
         for (index, citation) in citations {
             out.cite(index, citation);
         }
-        let usage = self.usage.as_ref().map(usage_of).unwrap_or_default();
-        let model = self.model_version.take();
-        let response_id = self.response_id.take();
-        Ok(out.end(Finish {
-            usage,
-            reason: Some(map_google_finish_reason(&reason)),
-            response_id,
-            model,
-            ..Finish::default()
-        }))
+        Ok(out.end(std::mem::take(&mut self.finish)))
     }
 
     /// Finish the open text or thought run: Gemini states each part whole.
@@ -273,7 +272,8 @@ impl GenerateContentDecoder {
         self.last = Some(index);
         self.signed = signature(&item).is_some();
         if matches!(block, Block::Text) {
-            self.answer.open(index, text);
+            self.answer.push(index);
+            self.offset = text.len();
             self.placement = Some((index, 0));
         }
         let run = match &block {
@@ -309,7 +309,8 @@ impl GenerateContentDecoder {
                 Some((index, kind)) if kind == thought && !(self.signed && signature.is_some()) => {
                     self.signed |= signature.is_some();
                     if !thought {
-                        self.placement = self.answer.push(index, text).map(|at| (index, at));
+                        self.placement = Some((index, self.offset));
+                        self.offset += text.len();
                     }
                     out.push(index, text)?;
                     out.edit(index, |item| merge_part(item, &part))

@@ -142,7 +142,7 @@ enum Open {
     /// its block's writer index.
     Output(Value, Vec<(usize, Value)>),
     /// A function call, with the argument JSON streamed so far.
-    Call(String),
+    Call(Arguments),
     Opaque,
 }
 
@@ -235,16 +235,13 @@ impl InteractionsDecoder {
     ) -> Result<(), ProviderError> {
         let open = match step.str("type") {
             Some("thought") => {
-                let summary: Vec<String> = step
-                    .arr("summary")
-                    .iter()
-                    .filter(|summary| summary.str("type") == Some("text"))
-                    .filter_map(|summary| summary.str("text").map(str::to_owned))
-                    .collect();
-                out.open(index, Block::Reasoning { redacted: false }, step)?;
-                for text in summary {
-                    out.push(index, &text)?;
+                out.open(index, Block::Reasoning { redacted: false }, Value::Null)?;
+                for item in step.arr("summary") {
+                    if let Some(text) = summary_text(item) {
+                        out.push(index, text)?;
+                    }
                 }
+                out.edit(index, |slot| *slot = step)?;
                 Open::Thought
             }
             Some("model_output") => {
@@ -260,9 +257,11 @@ impl InteractionsDecoder {
                 Open::Output(step, items.collect::<Result<_, _>>()?)
             }
             Some("function_call") => {
-                call_fields(index, &step, out)?;
+                if let Some(fields) = step.as_object() {
+                    call_fields(index, fields, out)?;
+                }
                 out.edit(index, |slot| *slot = step)?;
-                Open::Call(String::new())
+                Open::Call(Arguments::default())
             }
             // Input a reply restates is kept and never sent back; a
             // hosted-tool step, or one rig does not know, replays.
@@ -299,10 +298,7 @@ impl InteractionsDecoder {
             // Text and its annotations extend the last text item and its
             // block; any other delta is a content item of its own.
             (Open::Output(_, items), _) => match items.last_mut() {
-                Some((block, item))
-                    if matches!(kind, "text" | "text_annotation_delta")
-                        && item.str("type") == Some("text") =>
-                {
+                Some((block, item)) if extends_text(item, kind) => {
                     if let Some(fragment) = delta.get("text").and_then(Value::as_str)
                         && kind == "text"
                     {
@@ -318,20 +314,17 @@ impl InteractionsDecoder {
             },
             (Open::Thought, "thought_summary") => {
                 let content = remove_preserving_order(&mut delta, "content").unwrap_or_default();
-                if let Some(text) = content
-                    .str("text")
-                    .filter(|_| content.str("type") == Some("text"))
-                {
+                if let Some(text) = summary_text(&content) {
                     out.push(index, text)?;
                 }
-                let summary = Value::Array(vec![content]);
                 out.edit(index, |item| {
-                    merge(item, &Map::from_iter([("summary".to_owned(), summary)]))
+                    if let Some(summary) = crate::wire::document::list(item, "summary") {
+                        summary.push(content);
+                    }
                 })
             }
             (Open::Call(arguments), "arguments_delta") => {
-                let fragment = arguments_fragment(&delta);
-                arguments.push_str(&fragment);
+                let fragment = arguments.push(&delta);
                 let fragment = CallFragment {
                     arguments: Some(&fragment),
                     ..CallFragment::default()
@@ -340,7 +333,7 @@ impl InteractionsDecoder {
             }
             (open, _) => {
                 if matches!(open, Open::Call(_)) && kind == "function_call" {
-                    call_fields(index, &Value::Object(delta.clone()), out)?;
+                    call_fields(index, &delta, out)?;
                 }
                 // A delta that restates its step (it carries the step's own
                 // `type`) replaces the fields it names; any other merges.
@@ -360,17 +353,7 @@ impl InteractionsDecoder {
         match self.steps.remove(&index) {
             None => Ok(()),
             Some(Open::Call(arguments)) => {
-                // Streamed fragments supersede the arguments the start
-                // announced.
-                if !arguments.is_empty()
-                    && let Ok(arguments) = crate::json_utils::parse_tool_arguments(&arguments)
-                {
-                    out.edit(index, |item| {
-                        if let Some(item) = item.as_object_mut() {
-                            item.insert("arguments".to_owned(), arguments);
-                        }
-                    })?;
-                }
+                out.edit(index, |item| arguments.finish(item))?;
                 out.finish(index)
             }
             // An output with no content is one empty text block holding it.
@@ -379,14 +362,19 @@ impl InteractionsDecoder {
                 out.open(block, Block::Text, step)?;
                 out.finish(block)
             }
-            Some(Open::Output(step, items)) => {
-                for (block, item) in items {
+            Some(Open::Output(mut step, items)) => {
+                let mut items = items.into_iter();
+                while let Some((block, item)) = items.next() {
                     for annotation in item.arr("annotations") {
                         if let Some(citation) = annotation_citation(annotation) {
                             out.cite(block, citation);
                         }
                     }
-                    let mut step = step.clone();
+                    let mut step = if items.len() == 0 {
+                        step.take()
+                    } else {
+                        step.clone()
+                    };
                     if let Some(step) = step.as_object_mut() {
                         step.insert("content".to_owned(), Value::Array(vec![item]));
                     }
@@ -521,28 +509,53 @@ fn step_kind(delta: &str) -> &str {
     }
 }
 
-/// The arguments text an `arguments_delta` adds: its string, or the JSON of
-/// any other value.
-fn arguments_fragment(delta: &Map<String, Value>) -> Cow<'_, str> {
-    match delta.get("arguments") {
-        Some(Value::String(fragment)) => Cow::Borrowed(fragment),
-        Some(Value::Null) | None => Cow::Borrowed(""),
-        Some(other) => Cow::Owned(other.to_string()),
+fn summary_text(item: &Value) -> Option<&str> {
+    item.str("text")
+        .filter(|_| item.str("type") == Some("text"))
+}
+
+fn extends_text(item: &Value, kind: &str) -> bool {
+    matches!(kind, "text" | "text_annotation_delta") && item.str("type") == Some("text")
+}
+
+/// The streamed arguments supersede the announced ones only at step.stop,
+/// and only if the complete fragment sequence parses.
+#[derive(Default)]
+struct Arguments(String);
+
+impl Arguments {
+    fn push<'a>(&mut self, delta: &'a Map<String, Value>) -> Cow<'a, str> {
+        let fragment = match delta.get("arguments") {
+            Some(Value::String(text)) => Cow::Borrowed(text.as_str()),
+            Some(Value::Null) | None => Cow::Borrowed(""),
+            Some(other) => Cow::Owned(other.to_string()),
+        };
+        self.0.push_str(&fragment);
+        fragment
+    }
+
+    fn finish(self, step: &mut Value) {
+        if !self.0.is_empty()
+            && let Some(step) = step.as_object_mut()
+            && let Ok(args) = crate::json_utils::parse_tool_arguments(&self.0)
+        {
+            step.insert("arguments".to_owned(), args);
+        }
     }
 }
 
 /// Write the id, name and announced arguments a call step states.
 fn call_fields(
     index: usize,
-    step: &Value,
+    step: &Map<String, Value>,
     out: &mut Out<'_, Completion>,
 ) -> Result<(), ProviderError> {
-    let (id, name) = (step.str("id"), step.str("name"));
+    let field = |key: &str| step.get(key).and_then(Value::as_str);
     out.fragment(
         Some(index),
         CallFragment {
-            id,
-            name,
+            id: field("id"),
+            name: field("name"),
             arguments: None,
         },
     )?;

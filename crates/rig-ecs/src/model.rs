@@ -99,6 +99,10 @@ pub struct ModelChoice(pub String);
 pub struct ModelRefused(pub String);
 
 impl ModelChoice {
+    fn is_connected(&self, connection: Option<&Connection>) -> bool {
+        connection.is_some_and(|connection| connection.spec.reference() == self.0)
+    }
+
     /// The model and reasoning setting of an agent spawned by an agent with
     /// `parent`'s: `model`, a reference to a catalog model that calls tools,
     /// when given, else the parent's; the reasoning setting `effort` names
@@ -241,56 +245,40 @@ pub(crate) fn on_set_model(
         commands.write_message(Notice::turn_running(set.entity));
         return;
     }
-    let why = match models.0.catalog().resolve(&set.model) {
-        Ok(found) => {
-            let model = ModelChoice(found.spec.reference());
-            match models.connect(&model.0) {
-                Ok(connection) => {
-                    match connected {
-                        Some(old) if old.spec.reference() == model.0 => {
-                            commands.entity(set.entity).insert(model.clone());
-                        }
-                        // One insert, so `check_effort` never sees the old
-                        // setting with the new model.
-                        Some(old) => {
-                            let effort = effort.copied().unwrap_or_default();
-                            let effort = carried(&old.spec, effort, &connection.spec);
-                            commands.write_message(Notice::info(set.entity, switched(&connection)));
-                            commands
-                                .entity(set.entity)
-                                .insert((model.clone(), connection, effort))
-                                .remove::<ModelRefused>();
-                        }
-                        None => {
-                            commands
-                                .entity(set.entity)
-                                .insert((model.clone(), connection))
-                                .remove::<ModelRefused>();
-                        }
-                    }
-                    commands.trigger(ChoiceTaken {
-                        entity: set.entity,
-                        kind: set.kind,
-                        model: Some(model),
-                    });
-                    return;
-                }
-                Err(why) if current == Some(&model) => {
-                    return refuse(&mut commands, world, set.entity, (&model.0, &why));
-                }
-                Err(why) => refusal(world, &model.0, &why),
-            }
-        }
+    let agent = set.entity;
+    let keep = |why: String| match current {
+        Some(ModelChoice(model)) => Notice::error(agent, format!("{why} Still on {model}.")),
+        None => Notice::error(agent, why),
+    };
+    let model = match models.0.catalog().resolve(&set.model) {
+        Ok(found) => ModelChoice(found.spec.reference()),
         Err(why) => {
             let stop = if why.suggestions.is_empty() { "." } else { "" };
-            format!("Not picked: {why}{stop}")
+            commands.write_message(keep(format!("Not picked: {why}{stop}")));
+            return;
         }
     };
-    let kept = match current {
-        Some(ModelChoice(model)) => format!(" Still on {model}."),
-        None => String::new(),
-    };
-    commands.write_message(Notice::error(set.entity, format!("{why}{kept}")));
+    match models.connect(&model.0) {
+        Ok(connection) => {
+            if model.is_connected(connected) {
+                commands.entity(agent).insert(model.clone());
+            } else {
+                let choice = (model.clone(), effort.copied().unwrap_or_default());
+                connection.install(&mut commands, agent, connected, Some(choice));
+            }
+            commands.trigger(ChoiceTaken {
+                entity: agent,
+                kind: set.kind,
+                model: Some(model),
+            });
+        }
+        Err(why) if current == Some(&model) => {
+            refuse(&mut commands, world, agent, (&model.0, &why))
+        }
+        Err(why) => {
+            commands.write_message(keep(refusal(world, &model.0, &why)));
+        }
+    }
 }
 
 /// Connects an agent whose [`ModelChoice`] was inserted, by [`SetModel`],
@@ -310,19 +298,11 @@ pub(crate) fn connect(
     let Ok((choice, connected)) = agents.get(agent) else {
         return;
     };
-    if connected.is_some_and(|connection| connection.spec.reference() == choice.0) {
+    if choice.is_connected(connected) {
         return;
     }
     match models.connect(&choice.0) {
-        Ok(connection) => {
-            if connected.is_some() {
-                commands.write_message(Notice::info(agent, switched(&connection)));
-            }
-            commands
-                .entity(agent)
-                .insert(connection)
-                .remove::<ModelRefused>();
-        }
+        Ok(connection) => connection.install(&mut commands, agent, connected, None),
         Err(why) => refuse(&mut commands, world, agent, (&choice.0, &why)),
     }
 }
@@ -334,12 +314,6 @@ fn refuse(commands: &mut Commands, world: &World, agent: Entity, why: (&str, &Co
     commands.write_message(Notice::error(agent, why.clone()));
     let mut refused = commands.entity(agent);
     refused.remove::<Connection>().insert(ModelRefused(why));
-}
-
-/// The notice that an agent now uses the model of `connection`.
-fn switched(connection: &Connection) -> String {
-    let spec = &connection.spec;
-    format!("Model: {} ({}).", spec.display_name, spec.reference())
 }
 
 /// `effort`, set on the model `from`, for the model `to`: by the name
@@ -370,6 +344,33 @@ pub(crate) fn reconnect(
 }
 
 impl Connection {
+    /// Applies a new choice and its connection together, or just the
+    /// connection when the choice is already on the agent.
+    fn install(
+        self,
+        commands: &mut Commands,
+        agent: Entity,
+        previous: Option<&Self>,
+        choice: Option<(ModelChoice, ReasoningSetting)>,
+    ) {
+        let spec = &self.spec;
+        if previous.is_some() {
+            let text = format!("Model: {} ({}).", spec.display_name, spec.reference());
+            commands.write_message(Notice::info(agent, text));
+        }
+        let mut agent = commands.entity(agent);
+        // One insert, so `check_effort` never sees an old setting with a new model.
+        match (choice, previous) {
+            (Some((model, effort)), Some(old)) => {
+                let effort = carried(&old.spec, effort, spec);
+                agent.insert((model, self, effort))
+            }
+            (Some((model, _)), None) => agent.insert((model, self)),
+            (None, _) => agent.insert(self),
+        }
+        .remove::<ModelRefused>();
+    }
+
     /// Why this model cannot take `effort`: its catalog entry refuses it
     /// ([`ModelSpec::validate`]), or its route does, as the handler's check
     /// says with nothing sent. `None` when it takes it.

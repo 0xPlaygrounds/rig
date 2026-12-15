@@ -8,7 +8,7 @@
 //! ```
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -22,6 +22,7 @@ use rig_core::{
 };
 
 use rig_core::serve::{Dispatch, Reply, Serve};
+use rig_core::streaming::Relayed;
 use serde_json::Value;
 
 use super::log::{canonical_tool_args, stable_hash_value};
@@ -136,22 +137,17 @@ impl EffectLogReplayer {
             .find(|installed| &installed.key == key)
         {
             installed.family.clone()
-        } else if let Some(first) = first {
-            describe(key, &first.kind, log)
         } else {
-            let family = required_rows(log)
-                .find_map(|row| row.get(key))
-                .copied()
-                .ok_or_else(|| {
-                    ErrorReport::new(
-                        ErrorKind::HandlerUnavailable,
-                        format!(
-                            "`{key}` has no records in the log, no entry in its handler table and no place in its required row: nothing describes it"
-                        ),
-                    )
-                })?;
-            describe_required(key, family, log)?
+            describe(key, first.map(|record| &record.kind), log)?
         };
+        let mut stream_errors = BTreeMap::new();
+        let records = records.inspect(|record| {
+            if let Some(errors) = log.header.stream_errors.get(&record.id) {
+                stream_errors
+                    .entry(record.id)
+                    .or_insert_with(|| errors.clone());
+            }
+        });
         let queue = if by_id {
             let mut map = BTreeMap::new();
             for record in records {
@@ -169,16 +165,6 @@ impl EffectLogReplayer {
         } else {
             ReplayQueue::Ordered(records.cloned().collect())
         };
-        let stream_errors = log
-            .header
-            .stream_errors
-            .iter()
-            .filter(|(id, _)| match &queue {
-                ReplayQueue::Ordered(records) => records.iter().any(|record| record.id == **id),
-                ReplayQueue::ById(records) => records.contains_key(id),
-            })
-            .map(|(id, errors)| (*id, errors.clone()))
-            .collect();
         Ok(Self {
             descriptor: HandlerDescriptor {
                 key: key.clone(),
@@ -230,17 +216,11 @@ impl EffectLogReplayer {
 
     fn build_for_log(log: &EffectLog, by_id: bool) -> Result<Vec<Self>, ErrorReport> {
         Self::check_header(log)?;
-        let mut keys: Vec<&HandlerKey> = Vec::new();
-        for key in log
-            .iter()
+        let mut seen = BTreeSet::new();
+        log.iter()
             .map(|record| &record.key)
             .chain(required_rows(log).flat_map(|row| row.keys()))
-        {
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-        keys.into_iter()
+            .filter(|key| seen.insert(*key))
             .map(|key| Self::build_for_key(log, key, by_id))
             .collect()
     }
@@ -350,95 +330,86 @@ impl EffectLogReplayer {
 /// An effect a replay compares with its records under a [`RequestCheck`]:
 /// its canonical form ([`canonical`]) is made once, whatever it is
 /// compared with.
-pub(super) struct Incoming<'a> {
-    kind: &'a EffectKind,
-    compared: Compared,
-}
-
-/// What of an incoming effect a [`RequestCheck`] compares.
-enum Compared {
-    /// Tool calls compare name and canonicalized arguments directly without
-    /// materializing a JSON value tree.
-    ToolCall {
-        canonical_args: std::cell::OnceCell<String>,
+pub(super) enum Incoming<'a> {
+    Tool {
+        name: &'a str,
+        args: &'a str,
+        canonical: std::cell::OnceCell<String>,
     },
-    Payload(serde_json::Result<Value>),
-    /// The stable hash of the canonical form, `None` when it has none.
+    Payload(EffectFamily, serde_json::Result<Value>),
     Hash(Option<u64>),
     Nothing,
 }
 
 impl<'a> Incoming<'a> {
     pub(super) fn new(check: RequestCheck, kind: &'a EffectKind) -> Self {
-        let compared = match check {
-            RequestCheck::Payload => match kind {
-                EffectKind::ToolCall { .. } => Compared::ToolCall {
-                    canonical_args: std::cell::OnceCell::new(),
-                },
-                _ => Compared::Payload(canonical(kind)),
+        match (check, kind) {
+            (RequestCheck::Payload, EffectKind::ToolCall { name, args }) => Self::Tool {
+                name,
+                args,
+                canonical: std::cell::OnceCell::new(),
             },
-            RequestCheck::Hash => Compared::Hash(hash(canonical(kind))),
-            RequestCheck::Skip => Compared::Nothing,
-        };
-        Self { kind, compared }
+            (RequestCheck::Payload, _) => Self::Payload(kind.family(), canonical(kind)),
+            (RequestCheck::Hash, _) => Self::Hash(hash(kind)),
+            (RequestCheck::Skip, _) => Self::Nothing,
+        }
     }
 
     /// How it differs from `recorded`, or `None` when it matches or the
     /// check compares nothing.
     pub(super) fn divergence(&self, recorded: &EffectKind) -> Option<String> {
-        match &self.compared {
-            Compared::ToolCall { canonical_args } => {
-                if recorded.family() != self.kind.family() {
-                    return Some(format!(
-                        "family {:?} was recorded, {:?} arrived",
-                        recorded.family(),
-                        self.kind.family()
-                    ));
+        let mismatch = |family: EffectFamily| {
+            format!(
+                "family {:?} was recorded, {family:?} arrived",
+                recorded.family()
+            )
+        };
+        match self {
+            Self::Tool {
+                name,
+                args,
+                canonical,
+            } => {
+                let EffectKind::ToolCall {
+                    name: rec_name,
+                    args: rec_args,
+                } = recorded
+                else {
+                    return Some(mismatch(EffectFamily::Tool));
+                };
+                if rec_name != *name {
+                    return Some(format!("tool `{rec_name}` was recorded, `{name}` arrived"));
                 }
-                if let (
-                    EffectKind::ToolCall {
-                        name: rec_name,
-                        args: rec_args,
-                    },
-                    EffectKind::ToolCall { name, args },
-                ) = (recorded, self.kind)
-                {
-                    if rec_name != name {
-                        return Some(format!("tool `{rec_name}` was recorded, `{name}` arrived"));
-                    }
-                    if rec_args == args {
-                        return None;
-                    }
-                    let got_canon = canonical_args.get_or_init(|| canonical_tool_args(args));
-                    let rec_canon = canonical_tool_args(rec_args);
-                    if rec_canon == *got_canon {
-                        return None;
-                    }
-                    return Some(format!(
-                        "arguments differ for `{name}`: recorded `{rec_canon}`, arrived `{got_canon}`"
-                    ));
+                if rec_args == *args {
+                    return None;
                 }
-                divergence(
-                    recorded,
-                    canonical(recorded),
-                    self.kind,
-                    &canonical(self.kind),
-                )
+                let got = canonical.get_or_init(|| canonical_tool_args(args));
+                let expected = canonical_tool_args(rec_args);
+                (expected != *got).then(|| {
+                    format!("arguments differ for `{name}`: recorded `{expected}`, arrived `{got}`")
+                })
             }
-            Compared::Payload(got) => divergence(recorded, canonical(recorded), self.kind, got),
-            Compared::Hash(got) => match (hash(canonical(recorded)), got) {
+            Self::Payload(family, got) => {
+                if recorded.family() != *family {
+                    return Some(mismatch(*family));
+                }
+                let (Ok(expected), Ok(got)) = (canonical(recorded), got) else {
+                    return Some("the payload could not be compared".to_owned());
+                };
+                (expected != *got).then(|| first_difference(&expected, got, "payload"))
+            }
+            Self::Hash(got) => match (hash(recorded), got) {
                 (Some(recorded), Some(got)) => (recorded != *got)
                     .then(|| format!("hash {recorded:#018x} was recorded, {got:#018x} arrived")),
                 _ => Some("the payload could not be hashed".to_owned()),
             },
-            Compared::Nothing => None,
+            Self::Nothing => None,
         }
     }
 }
 
-/// The [`stable_hash`](super::stable_hash) of a canonical form, if it has one.
-fn hash(canonical: serde_json::Result<Value>) -> Option<u64> {
-    canonical.map(|value| stable_hash_value(&value)).ok()
+fn hash(kind: &EffectKind) -> Option<u64> {
+    canonical(kind).as_ref().ok().map(stable_hash_value)
 }
 
 /// The effect as a replay compares it: serialized, with its rig-issued
@@ -465,53 +436,6 @@ fn canonical(kind: &EffectKind) -> serde_json::Result<Value> {
         *args = canonical_tool_args(args);
     }
     Ok(value)
-}
-
-/// A diagnostic for how `got` differs from `recorded`, by their canonical
-/// forms, or `None` when they match.
-fn divergence(
-    recorded_kind: &EffectKind,
-    recorded: serde_json::Result<Value>,
-    got_kind: &EffectKind,
-    got: &serde_json::Result<Value>,
-) -> Option<String> {
-    if recorded_kind.family() != got_kind.family() {
-        return Some(format!(
-            "family {:?} was recorded, {:?} arrived",
-            recorded_kind.family(),
-            got_kind.family()
-        ));
-    }
-    let (Ok(recorded), Ok(got)) = (recorded, got) else {
-        return Some("the payload could not be compared".to_owned());
-    };
-    if recorded == *got {
-        return None;
-    }
-    if let EffectKind::ToolCall { .. } = got_kind {
-        // The tool and its arguments first; the live tool context travels
-        // beside the sink and is not on the wire.
-        let text = |value: &Value, field: &str| {
-            value
-                .get(field)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let (recorded_name, name) = (text(&recorded, "name"), text(got, "name"));
-        if recorded_name != name {
-            return Some(format!(
-                "tool `{recorded_name}` was recorded, `{name}` arrived"
-            ));
-        }
-        let (recorded_args, args) = (text(&recorded, "args"), text(got, "args"));
-        if recorded_args != args {
-            return Some(format!(
-                "arguments differ for `{name}`: recorded `{recorded_args}`, arrived `{args}`"
-            ));
-        }
-    }
-    Some(first_difference(&recorded, got, "payload"))
 }
 
 /// The path of the first differing field between two serialized payloads.
@@ -554,14 +478,24 @@ fn first_difference(recorded: &Value, got: &Value, path: &str) -> String {
     }
 }
 
-/// Return a recorded or inferred descriptor for an undispatched required key.
-/// Returns an error when the family needs unavailable metadata or a tool has no
-/// advertised definition.
-fn describe_required(
+/// Infer the descriptor from the first dispatch or, for an undispatched
+/// key, only the required row and advertised tools.
+fn describe(
     key: &HandlerKey,
-    family: EffectFamily,
+    kind: Option<&EffectKind>,
     log: &EffectLog,
 ) -> Result<FamilyDescriptor, ErrorReport> {
+    let family = kind
+        .map(EffectKind::family)
+        .or_else(|| required_rows(log).find_map(|row| row.get(key)).copied())
+        .ok_or_else(|| {
+            ErrorReport::new(
+                ErrorKind::HandlerUnavailable,
+                format!(
+                    "`{key}` has no records in the log, no entry in its handler table and no place in its required row: nothing describes it"
+                ),
+            )
+        })?;
     let gap = |what: &str| {
         ErrorReport::new(
             ErrorKind::HandlerUnavailable,
@@ -570,67 +504,40 @@ fn describe_required(
             ),
         )
     };
-    match family {
-        EffectFamily::Tool => {
-            let name = match key.kind() {
-                Some("tool") => key.label(),
-                _ => return Err(gap("the key does not name a tool")),
-            };
-            let advertised = advertised_tool(name, log)
-                .ok_or_else(|| gap("no recorded request advertises the tool"))?;
-            Ok(tool_descriptor(advertised))
-        }
-        EffectFamily::Completion => Ok(FamilyDescriptor::Completion {
-            model: ModelRef::new(format!("replay:{key}")),
-            capabilities: ProviderCapabilities::default(),
-        }),
-        EffectFamily::Retrieve => Ok(FamilyDescriptor::Retrieve {}),
-        // These families require modality, document limits, or custom labels
-        // absent from the effect row.
-        EffectFamily::Embed | EffectFamily::Rerank | EffectFamily::Custom => Err(gap(
-            "a descriptor of this family is not derivable from the row",
-        )),
-    }
-}
-
-fn tool_descriptor(tool: rig_core::completion::ToolDefinition) -> FamilyDescriptor {
-    FamilyDescriptor::Tool {
-        name: tool.name.into(),
-        description: tool.description,
-        parameters: tool.parameters,
-        embedding: None,
-    }
-}
-
-/// The definition of the tool `name` as some completion request in `log`
-/// advertised it.
-fn advertised_tool(name: &str, log: &EffectLog) -> Option<rig_core::completion::ToolDefinition> {
-    log.iter().find_map(|record| match &record.kind {
-        EffectKind::Completion { request, .. } => request
-            .tools
-            .iter()
-            .find(|tool| tool.name == name)
-            .map(|tool| (**tool).clone()),
-        _ => None,
-    })
-}
-
-fn describe(key: &HandlerKey, kind: &EffectKind, log: &EffectLog) -> FamilyDescriptor {
-    match kind {
-        EffectKind::Completion { .. } => FamilyDescriptor::Completion {
+    Ok(match (family, kind) {
+        (EffectFamily::Completion, _) => FamilyDescriptor::Completion {
             model: ModelRef::new(format!("replay:{key}")),
             capabilities: ProviderCapabilities::default(),
         },
-        EffectKind::ToolCall { name, .. } => advertised_tool(name, log).map_or_else(
-            || FamilyDescriptor::Tool {
-                name: name.clone(),
-                description: format!("replayed from the effect log under `{key}`"),
-                parameters: serde_json::json!({"type": "object"}),
+        (EffectFamily::Retrieve, _) => FamilyDescriptor::Retrieve {},
+        (EffectFamily::Tool, _) => {
+            let name = match kind {
+                Some(EffectKind::ToolCall { name, .. }) => name.as_str(),
+                _ if key.kind() == Some("tool") => key.label(),
+                _ => return Err(gap("the key does not name a tool")),
+            };
+            let advertised = log.iter().find_map(|record| match &record.kind {
+                EffectKind::Completion { request, .. } => {
+                    request.tools.iter().find(|tool| tool.name == name)
+                }
+                _ => None,
+            });
+            let (description, parameters) = match advertised {
+                Some(tool) => (tool.description.clone(), tool.parameters.clone()),
+                None if kind.is_some() => (
+                    format!("replayed from the effect log under `{key}`"),
+                    serde_json::json!({"type": "object"}),
+                ),
+                None => return Err(gap("no recorded request advertises the tool")),
+            };
+            FamilyDescriptor::Tool {
+                name: name.into(),
+                description,
+                parameters,
                 embedding: None,
-            },
-            tool_descriptor,
-        ),
-        EffectKind::Embed { inputs } => FamilyDescriptor::Embed {
+            }
+        }
+        (_, Some(EffectKind::Embed { inputs })) => FamilyDescriptor::Embed {
             model: format!("replay:{key}"),
             dims: None,
             max_documents: usize::MAX,
@@ -639,15 +546,19 @@ fn describe(key: &HandlerKey, kind: &EffectKind, log: &EffectLog) -> FamilyDescr
                 rig_core::effect::EmbedInputs::Images(_) => EmbedModality::Image,
             },
         },
-        EffectKind::Rerank { .. } => FamilyDescriptor::Rerank {
+        (_, Some(EffectKind::Rerank { .. })) => FamilyDescriptor::Rerank {
             model: format!("replay:{key}"),
             max_documents: usize::MAX,
         },
-        EffectKind::Retrieve { .. } => FamilyDescriptor::Retrieve {},
-        EffectKind::Custom { .. } => FamilyDescriptor::Custom {
-            kind: kind.name().to_owned(),
+        (_, Some(EffectKind::Custom { kind, .. })) => FamilyDescriptor::Custom {
+            kind: kind.to_string(),
         },
-    }
+        _ => {
+            return Err(gap(
+                "a descriptor of this family is not derivable from the row",
+            ));
+        }
+    })
 }
 
 impl Serve for EffectLogReplayer {
@@ -709,7 +620,7 @@ impl Serve for EffectLogReplayer {
         let errors = self
             .stream_errors
             .get(&record.id)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         // A reply that ended well ended before any error it went on to carry:
         // an earlier error would have been its outcome.
@@ -720,31 +631,26 @@ impl Serve for EffectLogReplayer {
             }
             Ok(_) | Err(_) => (None, None),
         };
-        let items = events.into_items();
-        let events = items.len();
-        let mut replayed = Vec::with_capacity(events + errors.len() + 2);
-        replayed.extend(
-            (record.stream_origin).map(|origin| Ok(rig_core::streaming::Relayed::Origin(origin))),
-        );
-        let mut errors = errors.into_iter().peekable();
-        let mut items = items.into_iter();
-        for position in 0..events + errors.len() {
-            if errors.peek().is_some_and(|error| error.item == position) {
-                if position >= events
-                    && let Some(response) = done.take()
-                {
-                    replayed.push(Ok(rig_core::streaming::Relayed::Done(response)));
-                }
-                replayed.extend(errors.next().map(|error| Err(error.error)));
-            } else {
-                replayed.extend(
-                    items
-                        .next()
-                        .map(|item| Ok(rig_core::streaming::Relayed::Item(item))),
-                );
-            }
+        let events = events.into_items();
+        let event_count = events.len();
+        let total = event_count + errors.len();
+        let mut replayed = Vec::with_capacity(total + 2);
+        if let Some(origin) = record.stream_origin {
+            replayed.push(Ok(Relayed::Origin(origin)));
         }
-        replayed.extend(done.map(|response| Ok(rig_core::streaming::Relayed::Done(response))));
+        let mut items = events.into_iter().map(|item| Ok(Relayed::Item(item)));
+        let mut position = 0;
+        for error in errors.iter().take_while(|error| error.item < total) {
+            // Header validation guarantees strictly increasing error positions.
+            replayed.extend(items.by_ref().take(error.item - position));
+            if error.item >= event_count {
+                replayed.extend(done.take().map(|response| Ok(Relayed::Done(response))));
+            }
+            replayed.push(Err(error.error.clone()));
+            position = error.item + 1;
+        }
+        replayed.extend(items);
+        replayed.extend(done.map(|response| Ok(Relayed::Done(response))));
         replayed.extend(ending);
         Reply::Stream(Box::pin(futures::stream::iter(replayed)))
     }

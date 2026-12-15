@@ -63,10 +63,7 @@ pub struct RunSpec {
     /// reprompted before failing the run. Defaults to
     /// [`RunSpec::DEFAULT_OUTPUT_RETRIES`]. Omitted from the serialized spec
     /// while at its default.
-    #[serde(
-        default = "default_output_retries",
-        skip_serializing_if = "is_default_output_retries"
-    )]
+    #[serde(skip_serializing_if = "is_default_output_retries")]
     pub max_output_retries: usize,
     /// How structured output is obtained.
     pub output_mode: OutputMode,
@@ -103,6 +100,11 @@ pub enum UnhandledInvalidToolCall {
 }
 
 impl RunSpec {
+    /// How many times a run re-prompts for structured output that failed
+    /// validation before giving up. The default a run built from a spec
+    /// carries; drivers that construct runs by hand pass it explicitly.
+    pub const DEFAULT_OUTPUT_RETRIES: usize = 1;
+
     /// Create a spec with a one-call budget, no preamble, tool choice, or schema,
     /// and output-preamble augmentation enabled.
     pub fn new() -> Self {
@@ -142,19 +144,8 @@ impl Default for RunSpec {
     }
 }
 
-fn default_output_retries() -> usize {
-    RunSpec::DEFAULT_OUTPUT_RETRIES
-}
-
 fn is_default_output_retries(retries: &usize) -> bool {
     *retries == RunSpec::DEFAULT_OUTPUT_RETRIES
-}
-
-impl RunSpec {
-    /// How many times a run re-prompts for structured output that failed
-    /// validation before giving up. The default a run built from a spec
-    /// carries; drivers that construct runs by hand pass it explicitly.
-    pub const DEFAULT_OUTPUT_RETRIES: usize = 1;
 }
 
 #[cfg(test)]

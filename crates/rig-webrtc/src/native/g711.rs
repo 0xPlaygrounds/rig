@@ -8,6 +8,8 @@
 //! assert_eq!(Law::Mu.decode(&bytes).len(), 3);
 //! ```
 
+use rig_core::live::AudioFormat;
+
 use crate::Codec;
 
 /// The segment `magnitude` falls in (`0..=7`), computed in O(1) without
@@ -21,42 +23,6 @@ const fn segment(magnitude: i32) -> u8 {
     let bit = 32 - shifted.leading_zeros();
     if bit >= 7 { 7 } else { bit as u8 }
 }
-
-/// Precomputed 256-entry decode tables for mu-law and A-law.
-#[allow(clippy::indexing_slicing)]
-const MU_DECODE: [i16; 256] = {
-    let mut table = [0_i16; 256];
-    let mut i = 0;
-    while i < 256 {
-        let byte = !(i as u8);
-        let at = (byte >> 4) & 7;
-        let low = (byte & 0xf) as i16;
-        let magnitude = (((low << 1) + 33) << at) - 33;
-        let sample = magnitude << 2;
-        table[i] = if byte & 0x80 == 0 { sample } else { -sample };
-        i += 1;
-    }
-    table
-};
-
-#[allow(clippy::indexing_slicing)]
-const A_DECODE: [i16; 256] = {
-    let mut table = [0_i16; 256];
-    let mut i = 0;
-    while i < 256 {
-        let byte = (i as u8) ^ 0x55;
-        let at = (byte >> 4) & 7;
-        let low = (byte & 0xf) as i16;
-        let magnitude = match at {
-            0 => (low << 1) + 1,
-            _ => ((low << 1) + 33) << (at - 1),
-        };
-        let sample = magnitude << 3;
-        table[i] = if byte & 0x80 == 0 { -sample } else { sample };
-        i += 1;
-    }
-    table
-};
 
 /// The low byte of `value`: every caller has masked it to fit.
 #[inline]
@@ -110,14 +76,18 @@ impl Law {
         }
     }
 
+    fn table(self) -> &'static [i16; 256] {
+        match self {
+            Self::Mu => &AudioFormat::MU_DECODE,
+            Self::A => &AudioFormat::A_DECODE,
+        }
+    }
+
     /// One byte as the 16-bit sample in the middle of its step.
     #[cfg(test)]
     #[inline]
     fn expand(self, byte: u8) -> i16 {
-        let table = match self {
-            Self::Mu => &MU_DECODE,
-            Self::A => &A_DECODE,
-        };
+        let table = self.table();
         table.get(usize::from(byte)).copied().unwrap_or(0)
     }
 
@@ -149,10 +119,7 @@ impl Law {
     pub fn decode_into(self, data: &[u8], out: &mut Vec<i16>) {
         out.clear();
         out.reserve(data.len());
-        let table = match self {
-            Self::Mu => &MU_DECODE,
-            Self::A => &A_DECODE,
-        };
+        let table = self.table();
         out.extend(
             data.iter()
                 .map(|&b| table.get(usize::from(b)).copied().unwrap_or(0)),

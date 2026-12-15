@@ -4,7 +4,7 @@
 use rig_http::http_client::{HttpClientExt, Request, RequestBody, Response, ResponseBody};
 use rig_http::wasm_compat::WasmCompatSend;
 
-use super::{Error, Execute, Payload, from_reqwest, is_transient, send_with};
+use super::{Error, from_reqwest, is_transient, multipart_form, send_with};
 
 /// A configured middleware client implementing [`HttpClientExt`].
 ///
@@ -40,36 +40,25 @@ impl AsRef<reqwest_middleware::ClientWithMiddleware> for ReqwestMiddlewareClient
     }
 }
 
-impl Execute for ReqwestMiddlewareClient {
-    fn execute(
+impl HttpClientExt for ReqwestMiddlewareClient {
+    fn send(
         &self,
-        parts: http::request::Parts,
-        payload: Result<Payload, Error>,
-    ) -> Result<
-        impl Future<Output = Result<reqwest::Response, Error>> + WasmCompatSend + 'static,
-        Error,
-    > {
-        let no_redirects = parts
-            .extensions
-            .get::<rig_http::http_client::NoRedirects>()
-            .is_some();
-        let uri = parts.uri.to_string();
-        let requested_url = no_redirects
-            .then(|| reqwest::Url::parse(&uri).ok())
-            .flatten();
-        let request = self.0.request(parts.method, uri).headers(parts.headers);
-        let request = match payload? {
-            Payload::Bytes(bytes) => request.body(bytes),
-            Payload::Form(form) => request.multipart(form),
-        };
-        Ok(async move {
-            let response = request.send().await.map_err(from_middleware)?;
-            if let Some(expected) = requested_url
-                && response.url() != &expected
-            {
-                return Err(Error::permanent("redirect refused for no-redirect request"));
-            }
-            Ok(response)
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        send_with(req, |parts, body, no_redirects| {
+            let uri = parts.uri.to_string();
+            let requested_url = no_redirects
+                .then(|| reqwest::Url::parse(&uri).ok())
+                .flatten();
+            let request = self.0.request(parts.method, uri).headers(parts.headers);
+            let request = match body {
+                RequestBody::Bytes(bytes) => request.body(bytes),
+                RequestBody::Multipart(form) => request.multipart(multipart_form(form)?),
+            };
+            Ok((requested_url, async move {
+                request.send().await.map_err(from_middleware)
+            }))
         })
     }
 }
@@ -113,14 +102,4 @@ fn wrapped_transient(error: &(dyn std::error::Error + 'static)) -> bool {
         link = error.source();
     }
     true
-}
-
-impl HttpClientExt for ReqwestMiddlewareClient {
-    fn send(
-        &self,
-        req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
-    {
-        send_with(self, req)
-    }
 }

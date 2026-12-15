@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use axum::http;
 use futures::future::{BoxFuture, Either};
-use futures::{Sink, Stream};
+use futures::{Sink, Stream, StreamExt};
 use rig_core::http_client::{Error, NoBody, Request};
 use rig_core::ws_client::{CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,7 @@ use serde_json::Value;
 
 use super::{
     CassetteError, CassetteInteraction, CassetteResponse, DirectRecorder, IncomingRequest,
-    LinkFault, ReplayBody, ReplayState, recorded_request, recorded_response, request_line_matches,
+    LinkFault, ReplayState, recorded_request, recorded_response, request_line_matches,
     unplayed_matching_index,
 };
 use crate::lock;
@@ -312,25 +312,6 @@ fn held(
     }
 }
 
-/// A close as it is held under its `layout`: its reason through [`held`]
-/// where the layout keeps it, and `''` otherwise. A reason the layout drops
-/// still teaches the scrubber. Replay holds a sent close the same way.
-fn held_close(
-    layout: Layout,
-    scrubber: &mut Scrubber,
-    close: Option<(u16, &str)>,
-) -> std::result::Result<Closed, &'static str> {
-    let Some((code, reason)) = close else {
-        return Ok(Closed::Bare {});
-    };
-    let reason = held(scrubber, reason, document(reason)?)?;
-    let reason = match layout {
-        Layout::Whole => reason,
-        Layout::Fields(_) => String::new(),
-    };
-    Ok(Closed::Status { code, reason })
-}
-
 /// The kind of a frame, as a refusal names it.
 fn kind(frame: &Frame) -> &'static str {
     match frame {
@@ -444,6 +425,12 @@ fn capture(
         }
         (rules.classify)(dir, message).ok_or("classify")
     };
+    let hold = |text: &str, json: Option<Value>| {
+        if sends.is_some() {
+            scrubbed(&mut lock(scrubber), text, json.clone());
+        }
+        held(&mut lock(sends.unwrap_or(scrubber)), text, json)
+    };
     let (text, binary) = match frame {
         Frame::Ping(_) | Frame::Pong(_) if dir == Dir::Down => return Ok(None),
         Frame::Ping(_) | Frame::Pong(_) => return Err("control"),
@@ -456,10 +443,17 @@ fn capture(
                 .as_ref()
                 .map(|close| (close.code, close.reason.as_str()));
             let layout = layout(&Message::Close(status))?;
-            if let (Some(_), Some((_, reason))) = (sends, status) {
-                scrubbed(&mut lock(scrubber), reason, document(reason)?);
-            }
-            let close = held_close(layout, &mut lock(sends.unwrap_or(scrubber)), status)?;
+            let close = match status {
+                None => Closed::Bare {},
+                Some((code, reason)) => {
+                    // Even a discarded reason must pass the gate and teach the scrubber.
+                    let mut reason = hold(reason, document(reason)?)?;
+                    if matches!(layout, Layout::Fields(_)) {
+                        reason = String::new();
+                    }
+                    Closed::Status { code, reason }
+                }
+            };
             return Ok(Some(What::Close { close }));
         }
         Frame::Text(text) => (text.as_str(), false),
@@ -471,10 +465,7 @@ fn capture(
         (Layout::Fields(kept), Some(json)) => described(json, kept)?,
         (Layout::Fields(_), None) => return Err("layout"),
     };
-    if sends.is_some() {
-        scrubbed(&mut lock(scrubber), text, json.clone());
-    }
-    let text = held(&mut lock(sends.unwrap_or(scrubber)), text, json)?;
+    let text = hold(text, json)?;
     Ok(Some(What::Text {
         text,
         media,
@@ -878,23 +869,24 @@ async fn replay(
         let found = unplayed_matching_index(policy, &state.interactions, dialled, |_| 0);
         let found = found.and_then(|index| {
             let interaction = state.interactions.get_mut(index)?;
-            Some((index, interaction.link.clone()?, interaction))
+            let withheld = interaction.withheld().is_some();
+            Some((
+                index,
+                interaction.link.take()?,
+                interaction.reply.take()?,
+                withheld,
+            ))
         });
-        let Some((index, link, interaction)) = found else {
+        let Some((index, link, reply, withheld)) = found else {
             // The dial's request line is not named: no fixture vouches for it.
             let unnamed = "a dial matches no unplayed interaction that holds a link";
             return Err(missed(&mut state, unnamed.to_owned()));
         };
-        interaction.consumed = true;
-        let (reply, asked) = (&interaction.reply, &interaction.when.withheld);
-        // A dial's reply is parsed whole, never in chunks: the other arm is no reply.
-        let (ReplayBody::Whole(body), None, None) = (&reply.body, asked, &reply.withheld) else {
+        if withheld {
             // Refused as an HTTP exchange recorded without a body is.
             let bodiless = format!("interaction {index}, a dial, was recorded without a body");
             return Err(missed(&mut state, bodiless));
-        };
-        let body = String::from_utf8_lossy(body).into_owned();
-        let reply = (reply.status, reply.headers.clone(), body);
+        }
         // An `end` is a tape's only where the wire's rules keep one.
         let ended =
             |tape: &[Entry]| matches!(tape.last().map(|it| &it.what), Some(What::End { .. }));
@@ -905,20 +897,27 @@ async fn replay(
         }
         (index, link, reply)
     };
-    let (status, headers, body) = reply;
-    let clock = links;
+    let super::ReplayReply {
+        status,
+        headers,
+        body,
+        ..
+    } = reply;
     // The reply comes when it came: a refusal at its time, and the socket
     // when its tape's `open` is due. Either is before a timeout at its instant.
-    let (refused, tape) = match link.dial {
-        Dial::Rejected { rejected_us } => (Some(Duration::from_micros(rejected_us)), Vec::new()),
-        Dial::Accepted { tape } => (None, tape),
+    let opening = match link.dial {
+        Dial::Rejected { rejected_us } => Err(links.wait_until(Duration::from_micros(rejected_us))),
+        Dial::Accepted { tape } => Ok(tape),
     };
-    let refused = refused.map(|at| clock.wait_until(at));
     let dialled = async {
-        if let Some(refused) = refused {
-            refused.await;
-            return Err(Error::non_success_with_details(status, headers, body));
-        }
+        let tape = match opening {
+            Ok(tape) => tape,
+            Err(refused) => {
+                refused.await;
+                let body = String::from_utf8_lossy(&body).into_owned();
+                return Err(Error::non_success_with_details(status, headers, body));
+            }
+        };
         let slot = {
             let mut deck = lock(deck);
             let player = Player::new(index, tape, links.0.rules, scrubber);
@@ -926,14 +925,12 @@ async fn replay(
             deck.players.len() - 1
         };
         let mut guard = OpeningGuard(deck.clone(), Some(slot));
-        let taped = Taped {
+        let mut taped = Taped {
             deck: deck.clone(),
             slot,
         };
-        let mut opening = taped.clone();
-        let opened = std::future::poll_fn(|cx| Pin::new(&mut opening).poll_next(cx));
-        if let Some(Err(error)) = opened.await {
-            return Err(error);
+        if let Some(open) = taped.next().await {
+            open?;
         }
         guard.1 = None;
         let (sink, stream) = (Box::pin(taped.clone()), Box::pin(taped));
@@ -947,7 +944,7 @@ async fn replay(
     let Some(within) = options.timeout else {
         return dialled.await;
     };
-    let late = std::pin::pin!(clock.wait_until(clock.now().saturating_add(within)));
+    let late = std::pin::pin!(links.wait_until(links.now().saturating_add(within)));
     match futures::future::select(std::pin::pin!(dialled), late).await {
         Either::Left((dialled, _)) => dialled,
         Either::Right(_) => {
@@ -1127,10 +1124,7 @@ async fn record(
             link,
             ..recorded_response(status.as_u16(), headers, body.as_bytes())
         };
-        CassetteInteraction {
-            when: when.clone(),
-            then,
-        }
+        CassetteInteraction { when, then }
     };
     let dialled = live(request, options).await;
     std::mem::forget(dialling);
@@ -1290,9 +1284,8 @@ struct Taping {
 #[derive(Default)]
 struct Held {
     tape: Vec<Entry>,
-    /// How many entries were reached, kept or refused.
-    reached: usize,
-    refused: bool,
+    /// Entries reached but not kept.
+    refused: usize,
 }
 
 impl Taping {
@@ -1304,9 +1297,9 @@ impl Taping {
         captured: std::result::Result<Option<What>, &'static str>,
     ) {
         let mut held = lock(&self.held);
-        let place = (self.number, Some(held.reached));
+        let place = (self.number, Some(held.tape.len() + held.refused));
         match captured {
-            Ok(None) => return,
+            Ok(None) => {}
             Ok(Some(what)) => {
                 let us = since(self.zero);
                 self.recorder.mark(place.0, place.1, &[dir.name(), kind]);
@@ -1315,10 +1308,9 @@ impl Taping {
             Err(rule) => {
                 let refused = [dir.name(), kind, "refused by", rule];
                 self.recorder.mark(place.0, place.1, &refused);
-                held.refused = true;
+                held.refused += 1;
             }
         }
-        held.reached += 1;
     }
 
     /// The stream ended: hold `end` unless the peer's close was read or an
@@ -1352,12 +1344,14 @@ impl Taping {
 /// of its dial or its payload.
 impl Drop for Taping {
     fn drop(&mut self) {
-        let Held { tape, refused, .. } = std::mem::take(&mut *lock(&self.held));
-        let mut interaction = self.accepted.clone();
-        let (v, dial) = (FORMAT, Dial::Accepted { tape });
-        let link = Link { v, dial };
+        let Held { tape, refused } = std::mem::take(&mut *lock(&self.held));
+        let link = Link {
+            v: FORMAT,
+            dial: Dial::Accepted { tape },
+        };
         match link.check() {
-            Ok(()) if !refused => {
+            Ok(()) if refused == 0 => {
+                let mut interaction = self.accepted.clone();
                 interaction.then.link = Some(link);
                 self.recorder.keep(self.number, interaction);
             }

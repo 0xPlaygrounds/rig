@@ -220,41 +220,30 @@ pub fn request_tokens(
         .saturating_add(estimate(messages))
 }
 
-/// Whether `message` answers tool calls: a user message holding a tool result.
-fn is_tool_result(message: &Message) -> bool {
-    matches!(message, Message::User { content } if content.iter().any(|item| matches!(item, UserContent::ToolResult(_))))
-}
-
 /// Whether `message` starts a turn: a user or system message that is no tool result.
 fn is_turn_start(message: &Message) -> bool {
-    !matches!(message, Message::Assistant(_)) && !is_tool_result(message)
+    !matches!(message, Message::Assistant(_)) && message.results().next().is_none()
 }
 
 /// For each of `messages`, whether a compaction may keep from it: no tool result, and nothing
 /// between a call and its result, so a result is never kept without its call. Keeping from the
 /// reply that made a call keeps its results too.
 fn cut_points(messages: &[Arc<Message>]) -> Vec<bool> {
-    let mut allowed: Vec<bool> = messages
-        .iter()
-        .map(|message| !is_tool_result(message))
-        .collect();
-    let mut calls: Vec<(usize, &rig_core::message::CallId)> = Vec::new();
+    let mut allowed = vec![true; messages.len()];
+    let mut calls = Vec::new();
     for (at, message) in messages.iter().enumerate() {
-        match &**message {
-            Message::Assistant(reply) => {
-                calls.extend(reply.tool_calls().map(|call| (at, &call.id)))
+        if let Message::Assistant(reply) = &**message {
+            calls.extend(reply.tool_calls().map(|call| (at, &call.id)));
+        }
+        for result in message.results() {
+            let first = calls
+                .iter()
+                .rev()
+                .find(|(_, id)| **id == result.call)
+                .map_or(at, |(made, _)| made + 1);
+            if let Some(exchange) = allowed.get_mut(first..=at) {
+                exchange.fill(false);
             }
-            Message::User { content } => {
-                for result in content.iter().filter_map(UserContent::as_tool_result) {
-                    let made = calls.iter().rev().find(|(_, id)| **id == result.call);
-                    if let Some(&(made, _)) = made {
-                        for inside in allowed.iter_mut().take(at.saturating_add(1)).skip(made + 1) {
-                            *inside = false;
-                        }
-                    }
-                }
-            }
-            Message::System { .. } => {}
         }
     }
     allowed
@@ -282,13 +271,10 @@ pub fn find_cut_point(
 ) -> usize {
     let end = end.min(messages.len());
     let allowed = cut_points(messages);
-    let cut_points: Vec<usize> = (start..end)
-        .filter(|&at| allowed.get(at).copied().unwrap_or(false))
-        .collect();
-    let Some(&first) = cut_points.first() else {
+    let mut cuts = (start..end).filter(|&at| allowed.get(at) == Some(&true));
+    let Some(first) = cuts.clone().next() else {
         return start;
     };
-    let mut cut = first;
     let mut accumulated = 0u64;
     for at in (start..end).rev() {
         let tokens = messages
@@ -299,19 +285,15 @@ pub fn find_cut_point(
         }
         accumulated = accumulated.saturating_add(tokens);
         if accumulated >= keep_recent_tokens {
-            // Trailing tool results over the budget keep the reply that called them.
-            let after = cut_points
-                .iter()
-                .copied()
-                .find(|&candidate| candidate >= at);
-            cut = after.or(cut_points.last().copied()).unwrap_or(first);
-            if overflowed && (after.is_none() || cut.saturating_add(1) == end) {
-                cut = end;
-            }
-            break;
+            // Trailing tool results over budget keep their reply unless retrying an overflow.
+            return match cuts.clone().find(|&candidate| candidate >= at) {
+                Some(cut) if !overflowed || cut + 1 < end => cut,
+                _ if overflowed => end,
+                _ => cuts.next_back().unwrap_or(first),
+            };
         }
     }
-    cut
+    first
 }
 
 /// When keeping from `first_kept` splits a turn (it keeps from a reply, or nothing of the last
@@ -382,74 +364,52 @@ pub fn prepare_compaction_at(
     if first_kept <= start || !may_keep_from(messages, first_kept) {
         return None;
     }
-    let turn_start = split_turn_start(messages, start, first_kept);
-    let to_summarize = messages.get(start..turn_start.unwrap_or(first_kept))?;
-    let turn_prefix = turn_start.and_then(|turn_start| messages.get(turn_start..first_kept));
-    let turn_prefix = turn_prefix.unwrap_or_default();
+    let split = split_turn_start(messages, start, first_kept).unwrap_or(first_kept);
     let previous = (start > 0).then(|| super::summary_state(conversation));
-    let mut ops = FileOperations::default();
-    if let Some(state) = &previous {
-        ops.read.extend(state.read_files.iter().cloned());
-        ops.edited.extend(state.modified_files.iter().cloned());
-    }
-    for message in to_summarize.iter().chain(turn_prefix) {
-        ops.extract(message);
-    }
     Some(CompactionPreparation {
         replaces: messages.get(..first_kept)?.to_vec(),
-        to_summarize: to_summarize.to_vec(),
-        turn_prefix: turn_prefix.to_vec(),
+        to_summarize: messages.get(start..split)?.to_vec(),
+        turn_prefix: messages.get(split..first_kept)?.to_vec(),
+        files: file_lists(previous.as_ref(), messages.get(start..first_kept)?),
         previous,
-        files: ops.lists(),
     })
 }
 
-/// The files the built-in file tools were called with.
-#[derive(Default)]
-struct FileOperations {
-    read: BTreeSet<String>,
-    written: BTreeSet<String>,
-    edited: BTreeSet<String>,
-}
-
-impl FileOperations {
-    /// Adds the `path` of each `read`, `write` and `edit` call of `message`.
-    fn extract(&mut self, message: &Message) {
-        let Message::Assistant(reply) = message else {
-            return;
+/// Combine previous file lists with the built-in file calls being summarized.
+fn file_lists(previous: Option<&SummaryState>, messages: &[Arc<Message>]) -> FileLists {
+    let mut read = BTreeSet::new();
+    let mut modified = BTreeSet::new();
+    if let Some(state) = previous {
+        read.extend(state.read_files.iter().map(String::as_str));
+        modified.extend(state.modified_files.iter().map(String::as_str));
+    }
+    for message in messages {
+        let Message::Assistant(reply) = &**message else {
+            continue;
         };
         for call in reply.tool_calls() {
-            let Some(path) = call
+            let set = match call.function.name.as_str() {
+                "read" => &mut read,
+                "write" | "edit" => &mut modified,
+                _ => continue,
+            };
+            let path = call
                 .function
                 .arguments
                 .get("path")
-                .and_then(|path| path.as_str())
-                .filter(|path| is_listed(path))
-            else {
-                continue;
-            };
-            let set = match call.function.name.as_str() {
-                "read" => &mut self.read,
-                "write" => &mut self.written,
-                "edit" => &mut self.edited,
-                _ => continue,
-            };
-            set.insert(path.to_owned());
+                .and_then(|path| path.as_str());
+            if let Some(path) = path.filter(|path| is_listed(path)) {
+                set.insert(path);
+            }
         }
     }
-
-    /// The files only read, and the files changed.
-    fn lists(&self) -> FileLists {
-        let modified: BTreeSet<&String> = self.edited.iter().chain(&self.written).collect();
-        FileLists {
-            read_files: self
-                .read
-                .iter()
-                .filter(|path| !modified.contains(path))
-                .cloned()
-                .collect(),
-            modified_files: modified.into_iter().cloned().collect(),
-        }
+    FileLists {
+        read_files: read
+            .difference(&modified)
+            .copied()
+            .map(str::to_owned)
+            .collect(),
+        modified_files: modified.into_iter().map(str::to_owned).collect(),
     }
 }
 
@@ -512,15 +472,14 @@ const TOOL_RESULT_MAX_CHARS: usize = 2_000;
 /// `messages` as labeled text, so the model reads them rather than continues them. Thinking is
 /// left out. Long tool results keep the first and last 1000 UTF-16 units around a notice.
 pub fn serialize_conversation(messages: &[impl Borrow<Message>]) -> String {
-    transcript(messages, TOOL_RESULT_MAX_CHARS)
+    transcript_parts(messages, TOOL_RESULT_MAX_CHARS).join("\n\n")
 }
 
-fn transcript(messages: &[impl Borrow<Message>], tool_chars: usize) -> String {
-    let parts: Vec<String> = messages
+fn transcript_parts(messages: &[impl Borrow<Message>], tool_chars: usize) -> Vec<String> {
+    messages
         .iter()
         .flat_map(|message| message_parts(message.borrow(), tool_chars))
-        .collect();
-    parts.join("\n\n")
+        .collect()
 }
 
 /// What separates two parts of a serialized conversation.
@@ -563,10 +522,7 @@ pub fn fit_prefix(messages: &[impl Borrow<Message>], budget: u64) -> usize {
 /// that does not fit, the whole text is cut to its head and tail, and below the length of that
 /// note it is cut to its head alone. Characters are never split.
 pub fn serialize_bounded(messages: &[impl Borrow<Message>], budget: u64) -> String {
-    let parts: Vec<String> = messages
-        .iter()
-        .flat_map(|message| message_parts(message.borrow(), TOOL_RESULT_MAX_CHARS))
-        .collect();
+    let mut parts = transcript_parts(messages, TOOL_RESULT_MAX_CHARS);
     let lengths: Vec<u64> = parts.iter().map(|part| chars(part)).collect();
     let separators = PART_SEPARATOR_CHARS.saturating_mul(lengths.len().saturating_sub(1) as u64);
     let allowed = budget_chars(budget);
@@ -596,15 +552,12 @@ pub fn serialize_bounded(messages: &[impl Borrow<Message>], budget: u64) -> Stri
             false => high = middle - 1,
         }
     }
-    let cut: Vec<String> = parts
-        .iter()
-        .zip(&lengths)
-        .map(|(part, &length)| match cuts(length, low) {
-            true => head_and_tail(part, low),
-            false => part.clone(),
-        })
-        .collect();
-    cut.join("\n\n")
+    for (part, length) in parts.iter_mut().zip(lengths) {
+        if cuts(length, low) {
+            *part = head_and_tail(part, low);
+        }
+    }
+    parts.join("\n\n")
 }
 
 /// Whether a part `length` characters long is cut when parts are held to `cap`: when it is
@@ -898,12 +851,9 @@ pub fn summarization_request(
     if spec.default_options(None).cache.is_some() {
         options.cache = Some(rig_core::completion::CacheRetention::None);
     }
-    let input = request_tokens(
-        (Some(system), None),
-        &[Message::user(prompt.as_str())],
-        None,
-    );
-    let request = CompletionRequest::new(Message::user(prompt))
+    let message = Message::user(prompt);
+    let input = request_tokens((Some(system), None), std::slice::from_ref(&message), None);
+    let request = CompletionRequest::new(message)
         .preamble(system.to_owned())
         .options(options);
     let fitted = |most| clamp_max_tokens(spec, input, u64::from(most));
@@ -1016,7 +966,7 @@ pub fn serialize_turn_prefix(messages: &[impl Borrow<Message>], budget: Option<u
     budget
         .filter(|&room| estimate_tokens(messages) <= room)
         .and_then(|room| {
-            let full = transcript(messages, usize::MAX);
+            let full = transcript_parts(messages, usize::MAX).join("\n\n");
             (chars(&full) <= budget_chars(room)).then_some(full)
         })
         .unwrap_or_else(|| conversation_text(messages, budget))

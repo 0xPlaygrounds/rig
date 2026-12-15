@@ -7,14 +7,13 @@
 //! Rig asks for hex audio, which is the only form it decodes.
 //!
 //! ```no_run
-//! use rig_core::audio_generation::AudioGenerationRequestBuilder;
+//! use rig_core::audio_generation::AudioGenerationRequest;
 //! use rig_core::providers::minimax;
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let model = minimax::from_env()?.audio_generation(minimax::SPEECH_2_8_HD);
-//! let request = AudioGenerationRequestBuilder::new("Hello", "English_Graceful_Lady")
-//!     .additional_params(serde_json::json!({ "audio_setting": { "format": "wav" } }))
-//!     .build();
+//! let request = AudioGenerationRequest::new("Hello", "English_Graceful_Lady")
+//!     .additional_params(serde_json::json!({ "audio_setting": { "format": "wav" } }));
 //! let audio = model.call(request).await?.audio;
 //! # let _ = audio;
 //! # Ok(())

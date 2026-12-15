@@ -6,7 +6,7 @@ use crate::driver::Model;
 use crate::error::ProviderError;
 use crate::model::ModelList;
 
-use crate::providers::anthropic::wire::{AnthropicConfig, Messages};
+use crate::providers::anthropic::{AnthropicConfig, Messages, Models, Verify};
 
 http_client!(
     /// A Messages-format provider: its [`AnthropicConfig`] on a transport.
@@ -39,12 +39,14 @@ impl Anthropic {
 
     /// The models this provider serves, every page followed.
     pub async fn list_models(&self) -> Result<ModelList, ProviderError> {
-        self.model(self.config.models()).list().await
+        let provider = self.config.clone();
+        self.model(Models { provider }).list().await
     }
 
     /// Check that the provider accepts the configured credential. A 401 or
     /// 403 reply is [`ProviderError::InvalidAuthentication`].
     pub async fn verify(&self) -> Result<(), ProviderError> {
-        self.model(self.config.verify()).verify().await
+        let provider = self.config.clone();
+        self.model(Verify { provider }).verify().await
     }
 }

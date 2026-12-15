@@ -336,6 +336,25 @@ fn media_the_encoder_cannot_carry_becomes_a_placeholder_or_its_text() {
 }
 
 #[test]
+fn normalized_media_reuses_the_user_message() {
+    let original = Arc::new(Message::User {
+        content: vec![
+            UserContent::audio_base64("SUQz", None),
+            UserContent::video_url("https://example.invalid/video", None),
+            UserContent::document_text("notes", None),
+            UserContent::document_base64("JVBERi0=", Some(crate::message::DocumentMediaType::PDF)),
+        ],
+    });
+    let sent = super::adapt_for(
+        vec![original.clone()],
+        &TARGET,
+        &Request::default(),
+        &mut Memo::default(),
+    );
+    assert!(matches!(sent.as_slice(), [only] if Arc::ptr_eq(only, &original)));
+}
+
+#[test]
 fn inline_images_are_base64_with_the_type_their_bytes_name() {
     let raw_jpeg = Image {
         data: DocumentSourceKind::Raw(vec![0xFF, 0xD8, 0xFF, 0xE0]),

@@ -26,9 +26,9 @@ use std::path::PathBuf;
 use std::process::{
     Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
 };
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -215,6 +215,12 @@ pub const STOP_GRACE: Duration = Duration::from_secs(2);
 /// The longest piece of a line [`forward`] hands over at once.
 const MAX_PIECE: usize = 64 * 1024;
 
+fn remaining(deadline: Option<Instant>) -> Duration {
+    deadline.map_or(Duration::MAX, |end| {
+        end.saturating_duration_since(Instant::now())
+    })
+}
+
 impl Process {
     /// Starts `command` as the agent's own: in a session and process group
     /// of its own ([`detach`]), its group listed in the ledger until it is
@@ -247,50 +253,42 @@ impl Process {
     /// stopped or dropped: so a transport's end on the other machine sees
     /// it close when this end goes, however it goes.
     pub(crate) fn start_holding(mut command: Command, how: Spawn, hold: bool) -> io::Result<Self> {
-        command.stdin(match how.stdin {
-            Some(_) => Stdio::piped(),
-            None if hold => Stdio::piped(),
-            None => Stdio::null(),
+        command.stdin(if hold || how.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
         });
-        let mut pipes: Vec<(Box<dyn Read + Send>, fn(Vec<u8>) -> OutputLine)> = Vec::new();
-        if how.merge_stderr {
-            // One pipe for both keeps their order.
+        let merged = if how.merge_stderr {
             let (reader, writer) = io::pipe()?;
             command.stdout(writer.try_clone()?).stderr(writer);
-            pipes.push((Box::new(reader), OutputLine::Out));
+            Some(reader)
         } else {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        }
-        // From here on, an error drops the process, which kills it.
-        let grace = how.grace.map_or(STOP_GRACE, |grace| grace.max(STOP_GRACE));
-        let (mut process, sender) = Self::owned(command, grace)?;
-        let (stdout, stderr) = (process.child.stdout.take(), process.child.stderr.take());
-        #[cfg(unix)]
-        let (stdout, stderr) = match (stdout, stderr) {
-            (Some(stdout), Some(stderr)) => {
-                let sender = sender.clone();
-                thread::Builder::new()
-                    .name("rig-process-output".to_owned())
-                    .spawn(reading(process.reading.clone(), move || {
-                        forward_both(stdout, stderr, &sender);
-                    }))?;
-                (None, None)
-            }
-            apart => apart,
+            None
         };
-        if let Some(stdout) = stdout {
-            pipes.push((Box::new(stdout), OutputLine::Out));
-        }
-        if let Some(stderr) = stderr {
-            pipes.push((Box::new(stderr), OutputLine::Err));
-        }
-        for (pipe, tag) in pipes {
-            let sender = sender.clone();
-            thread::Builder::new()
-                .name("rig-process-output".to_owned())
-                .spawn(reading(process.reading.clone(), move || {
-                    forward(pipe, tag, &sender)
-                }))?;
+        // From here on, an error drops the process, which kills it.
+        let grace = how.grace.unwrap_or_default().max(STOP_GRACE);
+        let (mut process, sender) = Self::owned(command, grace)?;
+        if let Some(pipe) = merged {
+            read_output(move || forward(pipe, OutputLine::Out, &sender))?;
+        } else {
+            let pipes = (process.take_stdout(), process.take_stderr());
+            #[cfg(unix)]
+            let pipes = match pipes {
+                (Some(out), Some(err)) => {
+                    let lines = sender.clone();
+                    read_output(move || forward_both(out, err, &lines))?;
+                    (None, None)
+                }
+                apart => apart,
+            };
+            if let Some(pipe) = pipes.0 {
+                let lines = sender.clone();
+                read_output(move || forward(pipe, OutputLine::Out, &lines))?;
+            }
+            if let Some(pipe) = pipes.1 {
+                read_output(move || forward(pipe, OutputLine::Err, &sender))?;
+            }
         }
         if let Some(bytes) = how.stdin
             && let Some(mut stdin) = process.child.stdin.take()
@@ -318,25 +316,36 @@ impl Process {
 /// `SIGPIPE`, as after any closed pipe.
 fn forward(mut pipe: impl Read, tag: fn(Vec<u8>) -> OutputLine, lines: &Sender<OutputLine>) {
     let mut pending = Vec::new();
+    while matches!(read_piece(&mut pipe, &mut pending, tag, lines), Ok(true)) {}
+}
+
+/// One read, keeping an unfinished line until EOF or a read error.
+/// `false` closes this pipe; a send error stops the whole reader.
+fn read_piece(
+    pipe: &mut dyn Read,
+    pending: &mut Vec<u8>,
+    tag: fn(Vec<u8>) -> OutputLine,
+    lines: &Sender<OutputLine>,
+) -> Result<bool, std::sync::mpsc::SendError<OutputLine>> {
     let mut buffer = [0; 8192];
-    loop {
-        let read = match pipe.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                lines.send(tag(lost(pending, &error))).ok();
-                return;
+    match pipe.read(&mut buffer) {
+        Ok(0) if pending.is_empty() => return Ok(false),
+        Ok(0) => lines.send(tag(std::mem::take(pending)))?,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(true),
+        Err(error) => lines.send(tag(lost(std::mem::take(pending), &error)))?,
+        Ok(read) => {
+            pending.extend_from_slice(buffer.get(..read).unwrap_or_default());
+            let mut start = 0;
+            while let Some(end) = pending.get(start..).and_then(piece_end) {
+                let piece = pending.get(start..start + end).unwrap_or_default();
+                lines.send(tag(piece.to_vec()))?;
+                start += end;
             }
-        };
-        pending.extend_from_slice(buffer.get(..read).unwrap_or_default());
-        if !drain_pieces(&mut pending, tag, lines) {
-            return;
+            pending.drain(..start);
+            return Ok(true);
         }
     }
-    if !pending.is_empty() {
-        lines.send(tag(pending)).ok();
-    }
+    Ok(false)
 }
 
 /// Reads a process's stdout and stderr on one thread, whichever has data
@@ -345,30 +354,19 @@ fn forward(mut pipe: impl Read, tag: fn(Vec<u8>) -> OutputLine, lines: &Sender<O
 /// written in, as far as one reader can tell, and a line one writes in
 /// pieces is never split by the other's.
 #[cfg(unix)]
-fn forward_both(
-    stdout: std::process::ChildStdout,
-    stderr: std::process::ChildStderr,
-    lines: &Sender<OutputLine>,
-) {
+fn forward_both(mut stdout: ChildStdout, mut stderr: ChildStderr, lines: &Sender<OutputLine>) {
     use std::os::fd::AsRawFd;
 
-    let fds = [stdout.as_raw_fd(), stderr.as_raw_fd()];
-    let mut pipes: [(Box<dyn Read>, fn(Vec<u8>) -> OutputLine, Vec<u8>, bool); 2] = [
-        (Box::new(stdout), OutputLine::Out, Vec::new(), true),
-        (Box::new(stderr), OutputLine::Err, Vec::new(), true),
+    let mut polled = [stdout.as_raw_fd(), stderr.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let mut pipes: [(&mut dyn Read, fn(Vec<u8>) -> OutputLine, Vec<u8>); 2] = [
+        (&mut stdout, OutputLine::Out, Vec::new()),
+        (&mut stderr, OutputLine::Err, Vec::new()),
     ];
-    let mut buffer = [0; 8192];
-    while pipes.iter().any(|(.., open)| *open) {
-        let mut polled = fds.map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        for (poll, (.., open)) in polled.iter_mut().zip(&pipes) {
-            if !*open {
-                poll.fd = -1;
-            }
-        }
+    while polled.iter().any(|poll| poll.fd >= 0) {
         // SAFETY: `polled` is an array of two initialized `pollfd`s that
         // outlives the call, and its length is passed with it.
         let ready = unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) };
@@ -377,55 +375,23 @@ fn forward_both(
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            for (_, tag, pending, _) in pipes.iter_mut().filter(|(.., open)| *open) {
-                lines.send(tag(lost(std::mem::take(pending), &error))).ok();
+            for (poll, (_, tag, pending)) in polled.iter().zip(pipes) {
+                if poll.fd >= 0 {
+                    lines.send(tag(lost(pending, &error))).ok();
+                }
             }
             return;
         }
-        for (poll, (pipe, tag, pending, open)) in polled.iter().zip(&mut pipes) {
-            if !*open || poll.revents == 0 {
-                continue;
-            }
-            let ended = match pipe.read(&mut buffer) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Ok(0) => Some(std::mem::take(pending)),
-                Err(error) => Some(lost(std::mem::take(pending), &error)),
-                Ok(read) => {
-                    pending.extend_from_slice(buffer.get(..read).unwrap_or_default());
-                    None
+        for (poll, (pipe, tag, pending)) in polled.iter_mut().zip(&mut pipes) {
+            if poll.revents != 0 {
+                match read_piece(*pipe, pending, *tag, lines) {
+                    Ok(true) => {}
+                    Ok(false) => poll.fd = -1,
+                    Err(_) => return,
                 }
-            };
-            if let Some(rest) = ended {
-                *open = false;
-                if !rest.is_empty() && lines.send(tag(rest)).is_err() {
-                    return;
-                }
-                continue;
-            }
-            if !drain_pieces(pending, *tag, lines) {
-                return;
             }
         }
     }
-}
-
-/// Sends each whole piece at the start of `pending` ([`piece_end`]) on,
-/// tagged, and keeps the rest; whether the receiver is still there.
-fn drain_pieces(
-    pending: &mut Vec<u8>,
-    tag: fn(Vec<u8>) -> OutputLine,
-    lines: &Sender<OutputLine>,
-) -> bool {
-    let mut start = 0;
-    while let Some(end) = pending.get(start..).and_then(piece_end) {
-        let piece = pending.get(start..start + end).unwrap_or_default();
-        if lines.send(tag(piece.to_vec())).is_err() {
-            return false;
-        }
-        start += end;
-    }
-    pending.drain(..start);
-    true
 }
 
 /// The last piece of a pipe whose read failed: `pending`, the line it was
@@ -454,13 +420,11 @@ fn piece_end(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-/// `read`, counted in `reading` while it runs.
-fn reading(reading: Arc<AtomicUsize>, read: impl FnOnce()) -> impl FnOnce() {
-    reading.fetch_add(1, Ordering::SeqCst);
-    move || {
-        read();
-        reading.fetch_sub(1, Ordering::SeqCst);
-    }
+fn read_output(read: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    thread::Builder::new()
+        .name("rig-process-output".to_owned())
+        .spawn(read)?;
+    Ok(())
 }
 
 /// A process [`Process::start`] started, the leader of a process group of
@@ -473,9 +437,9 @@ pub struct Process {
     remote: Option<String>,
     /// How long a stop gives it to end before it is killed.
     grace: Duration,
-    /// How many threads still read its pipes: none once every process
-    /// holding them closed them.
-    reading: Arc<AtomicUsize>,
+    /// Only readers own senders. Once gone, all queued output can be drained
+    /// without a deadline, even if the sink itself takes longer than the grace.
+    reading: Weak<Sender<OutputLine>>,
 }
 
 impl Process {
@@ -495,7 +459,7 @@ impl Process {
     /// gives it, and adds it to the current scope, all while the scope
     /// cannot stop, so no process is ever outside both; also the sender of
     /// its lines.
-    fn owned(mut command: Command, grace: Duration) -> io::Result<(Self, Sender<OutputLine>)> {
+    fn owned(mut command: Command, grace: Duration) -> io::Result<(Self, Arc<Sender<OutputLine>>)> {
         detach(&mut command);
         let scope = Scope::current();
         let mut calls = scope.as_ref().map(Scope::calls);
@@ -519,13 +483,14 @@ impl Process {
             calls.groups.push(group.clone());
         }
         let (sender, lines) = channel();
+        let sender = Arc::new(sender);
         let process = Self {
             child,
             lines,
             group,
             remote: None,
             grace,
-            reading: Arc::default(),
+            reading: Arc::downgrade(&sender),
         };
         Ok((process, sender))
     }
@@ -618,9 +583,7 @@ impl Process {
             if let Some(status) = self.try_wait()? {
                 return Ok(Some(status));
             }
-            let left = deadline.map_or(POLL, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
+            let left = remaining(deadline);
             if left.is_zero() {
                 return Ok(None);
             }
@@ -650,43 +613,34 @@ impl Process {
     /// ```
     pub fn output(mut self, timeout: Option<Duration>) -> io::Result<Output> {
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-        let timed_out = || {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the process ran past its timeout and was killed",
-            )
-        };
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        // Every byte, to the pipes' end, as `wait_with_output` reads.
+        // Unlike `run`, wait for every writer to close its pipe.
         loop {
-            let left = deadline.map_or(POLL, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
+            let left = remaining(deadline);
             if left.is_zero() {
-                self.stop(self.grace).ok();
-                return Err(timed_out());
+                break;
             }
             match self.lines.recv_timeout(left.min(POLL)) {
                 Ok(OutputLine::Out(bytes)) => stdout.extend(bytes),
                 Ok(OutputLine::Err(bytes)) => stderr.extend(bytes),
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    if let Some(status) = self.wait_for(remaining(deadline))? {
+                        return Ok(Output {
+                            status,
+                            stdout,
+                            stderr,
+                        });
+                    }
+                    break;
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
-        let left = deadline.map_or(Duration::MAX, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
-        });
-        match self.wait_for(left)? {
-            Some(status) => Ok(Output {
-                status,
-                stdout,
-                stderr,
-            }),
-            None => {
-                self.stop(self.grace).ok();
-                Err(timed_out())
-            }
-        }
+        self.stop(self.grace).ok();
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the process ran past its timeout and was killed",
+        ))
     }
 
     /// Waits for it to end, at most until `deadline` (`None` waits as long
@@ -765,7 +719,7 @@ impl Process {
     fn read_rest(&self, take: &mut impl FnMut(OutputLine)) -> bool {
         let end = Instant::now() + PIPE_GRACE;
         loop {
-            let open = self.reading.load(Ordering::SeqCst) > 0;
+            let open = self.reading.strong_count() > 0;
             let left = end.saturating_duration_since(Instant::now());
             if open && left.is_zero() {
                 return false;
@@ -830,7 +784,7 @@ pub enum Ended {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if self.group.0.load(Ordering::SeqCst) != 0 {
+        if self.group.running() {
             self.kill().ok();
         }
     }
@@ -898,11 +852,7 @@ fn stop_groups(ids: Vec<Key>) {
         return;
     }
     signal_listed(&ids, Signal::Terminate);
-    let grace = {
-        let mut ledger = ledger();
-        ledger.mark_stopping(&ids, true);
-        ledger.grace(&ids)
-    };
+    let grace = ledger().mark_stopping(&ids, true);
     let later = ids.clone();
     let spawned = thread::Builder::new()
         .name("rig-process-stop".to_owned())
@@ -1044,7 +994,6 @@ struct Ledger {
 /// its leader exited with members still in it, which is checked every
 /// [`SWEEP`], and whether it was asked to stop, to be killed after its
 /// grace ([`stop_groups`]).
-#[derive(Default)]
 struct Listed {
     grace: Duration,
     generation: u64,
@@ -1074,22 +1023,22 @@ impl Ledger {
     /// Lists the group `id` under a generation of its own, with the
     /// `grace` a stop gives it, in place of a group its id named before.
     fn list(&mut self, id: u32, grace: Duration) -> Key {
-        self.listed += 1;
-        let group = Listed {
-            grace,
-            generation: self.listed,
-            ..Listed::default()
-        };
-        if self.groups.insert(id, group).is_none() {
+        if self.insert(id, grace, false) {
             self.write();
         }
         Key(id, self.listed)
     }
 
-    /// The longest grace of the groups `ids`, at least [`STOP_GRACE`].
-    fn grace(&mut self, ids: &[Key]) -> Duration {
-        let graces = ids.iter().filter_map(|&key| Some(self.get(key)?.grace));
-        graces.fold(STOP_GRACE, Duration::max)
+    /// Whether the ledger file gains an id.
+    fn insert(&mut self, id: u32, grace: Duration, left: bool) -> bool {
+        self.listed += 1;
+        let group = Listed {
+            grace,
+            generation: self.listed,
+            left,
+            stopping: false,
+        };
+        self.groups.insert(id, group).is_none()
     }
 
     /// The listed groups `pick` picks.
@@ -1101,12 +1050,16 @@ impl Ledger {
     }
 
     /// Marks those of `ids` listed as asked to stop, or no more.
-    fn mark_stopping(&mut self, ids: &[Key], stopping: bool) {
+    /// Returns their longest grace, at least [`STOP_GRACE`].
+    fn mark_stopping(&mut self, ids: &[Key], stopping: bool) -> Duration {
+        let mut grace = STOP_GRACE;
         for &key in ids {
             if let Some(group) = self.get(key) {
                 group.stopping = stopping;
+                grace = grace.max(group.grace);
             }
         }
+        grace
     }
 
     /// Mirrors the list in the file, if one is kept; a file that cannot be
@@ -1133,13 +1086,11 @@ impl Ledger {
     }
 
     fn start_sweeping(&mut self) {
-        if !std::mem::replace(&mut self.sweeping, true) {
-            let swept = thread::Builder::new()
+        if !self.sweeping {
+            self.sweeping = thread::Builder::new()
                 .name("rig-process-sweep".to_owned())
-                .spawn(sweep);
-            if swept.is_err() {
-                self.sweeping = false;
-            }
+                .spawn(sweep)
+                .is_ok();
         }
     }
 }
@@ -1156,25 +1107,11 @@ impl Ledger {
 pub fn record_groups(path: impl Into<PathBuf>, adopted: impl IntoIterator<Item = u32>) {
     let mut ledger = ledger();
     ledger.path = Some(path.into());
-    let mut adopted_any = false;
-    for id in adopted.into_iter().filter(|&id| has_members(id)) {
-        if !ledger.groups.contains_key(&id) {
-            ledger.listed += 1;
-            let generation = ledger.listed;
-            ledger.groups.insert(
-                id,
-                Listed {
-                    grace: STOP_GRACE,
-                    left: true,
-                    stopping: false,
-                    generation,
-                },
-            );
-            adopted_any = true;
+    for id in adopted {
+        if !ledger.groups.contains_key(&id) && has_members(id) {
+            ledger.insert(id, STOP_GRACE, true);
+            ledger.start_sweeping();
         }
-    }
-    if adopted_any {
-        ledger.start_sweeping();
     }
     ledger.write();
 }

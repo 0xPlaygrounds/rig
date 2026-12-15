@@ -45,23 +45,17 @@ pub struct Document {
 
 impl std::fmt::Display for Document {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            concat!("<file id: {}>\n", "{}\n", "</file>\n"),
-            self.id,
-            if self.additional_props.is_empty() {
-                self.text.clone()
-            } else {
-                let mut sorted_props = self.additional_props.iter().collect::<Vec<_>>();
-                sorted_props.sort_by(|a, b| a.0.cmp(b.0));
-                let metadata = sorted_props
-                    .iter()
-                    .map(|(k, v)| format!("{k}: {v:?}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!("<metadata {} />\n{}", metadata, self.text)
+        writeln!(f, "<file id: {}>", self.id)?;
+        if !self.additional_props.is_empty() {
+            let mut props: Vec<_> = self.additional_props.iter().collect();
+            props.sort_unstable_by_key(|(key, _)| *key);
+            f.write_str("<metadata")?;
+            for (key, value) in props {
+                write!(f, " {key}: {value:?}")?;
             }
-        )
+            f.write_str(" />\n")?;
+        }
+        writeln!(f, "{}\n</file>", self.text)
     }
 }
 
@@ -1021,33 +1015,24 @@ impl Add for Usage {
 /// [`Usage::default`]: `empty_call + call` leaves no mark.
 impl AddAssign for Usage {
     fn add_assign(&mut self, other: Self) {
-        let gap = |lhs: Option<u64>, rhs: Option<u64>| lhs.is_some() != rhs.is_some();
-        let incomplete_tokens = self.incomplete_tokens
-            || other.incomplete_tokens
-            || !other.is_reported()
-            || (self.is_reported()
-                && (gap(self.input_tokens, other.input_tokens)
-                    || gap(self.output_tokens, other.output_tokens)
-                    || gap(self.total_tokens, other.total_tokens)));
-        self.add_figures(other);
-        self.incomplete_tokens = incomplete_tokens;
-    }
-}
-
-impl Usage {
-    /// Sums the counters and cost of `other` into this one.
-    fn add_figures(&mut self, other: Self) {
         if !other.is_reported() {
+            self.incomplete_tokens = true;
             return;
         }
         if !self.is_reported() {
-            *self = other;
+            *self = Self {
+                incomplete_tokens: self.incomplete_tokens || other.incomplete_tokens,
+                ..other
+            };
             return;
         }
-        self.cost = match (self.cost, other.cost) {
-            (Some(lhs), Some(rhs)) => Some(lhs + rhs),
-            _ => None,
-        };
+        let gap = |lhs: Option<u64>, rhs: Option<u64>| lhs.is_some() != rhs.is_some();
+        self.incomplete_tokens = self.incomplete_tokens
+            || other.incomplete_tokens
+            || gap(self.input_tokens, other.input_tokens)
+            || gap(self.output_tokens, other.output_tokens)
+            || gap(self.total_tokens, other.total_tokens);
+        self.cost = self.cost.zip(other.cost).map(|(lhs, rhs)| lhs + rhs);
         self.input_tokens = add_counter(self.input_tokens, other.input_tokens);
         self.output_tokens = add_counter(self.output_tokens, other.output_tokens);
         self.total_tokens = add_counter(self.total_tokens, other.total_tokens);
@@ -1092,14 +1077,11 @@ impl UsageTotals {
     /// Adds a finished call's `usage`.
     pub fn record(&mut self, usage: &Usage) {
         self.calls += 1;
-        match usage.cost {
-            Some(cost) => {
-                self.cost += cost.total;
-                if !cost.is_complete() {
-                    self.unpriced += 1;
-                }
-            }
-            None => self.unpriced += 1,
+        if let Some(cost) = usage.cost {
+            self.cost += cost.total;
+        }
+        if usage.cost.is_none_or(|cost| !cost.is_complete()) {
+            self.unpriced += 1;
         }
         self.tokens += usage.cost(None);
     }
@@ -1158,15 +1140,13 @@ impl std::fmt::Display for UsageTotals {
             calls => write!(f, "{calls} model calls")?,
         }
         write!(f, ": {} in", tokens_label(self.uncached_input()))?;
-        if let Some(read) = self.tokens.cached_input_tokens.filter(|read| *read > 0) {
-            write!(f, ", {} cache read", tokens_label(read))?;
-        }
-        if let Some(written) = self
-            .tokens
-            .cache_creation_input_tokens
-            .filter(|written| *written > 0)
-        {
-            write!(f, ", {} cache written", tokens_label(written))?;
+        for (tokens, label) in [
+            (self.tokens.cached_input_tokens, "cache read"),
+            (self.tokens.cache_creation_input_tokens, "cache written"),
+        ] {
+            if let Some(count) = tokens.filter(|count| *count > 0) {
+                write!(f, ", {} {label}", tokens_label(count))?;
+            }
         }
         write!(
             f,
@@ -1385,11 +1365,7 @@ impl OutputSchema {
 
     /// Wrap `schema` with explicit wire `name` and sanitization enabled.
     pub fn named(name: impl Into<String>, schema: schemars::Schema) -> Self {
-        Self {
-            name: Some(name.into()),
-            schema,
-            sanitize: true,
-        }
+        Self::new(schema).with_name(name)
     }
 
     /// Set the explicit wire name for this schema.
@@ -1471,10 +1447,10 @@ impl IntoOutputSchema for Option<schemars::Schema> {
 const OUTPUT_SCHEMA_ENVELOPE: &str = "$rig_output_schema";
 
 #[derive(Serialize, Deserialize)]
-struct OutputSchemaEnvelope {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    schema: schemars::Schema,
+struct OutputSchemaEnvelope<N, S> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<N>,
+    schema: S,
     #[serde(default = "default_sanitize_true")]
     sanitize: bool,
 }
@@ -1502,8 +1478,8 @@ impl Serialize for OutputSchema {
         map.serialize_entry(
             OUTPUT_SCHEMA_ENVELOPE,
             &OutputSchemaEnvelope {
-                name: self.name.clone(),
-                schema: self.schema.clone(),
+                name: self.name.as_deref(),
+                schema: &self.schema,
                 sanitize: self.sanitize,
             },
         )?;
@@ -1516,13 +1492,13 @@ impl<'de> Deserialize<'de> for OutputSchema {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        if let serde_json::Value::Object(ref map) = value
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        if let serde_json::Value::Object(map) = &mut value
             && map.len() == 1
-            && let Some(inner) = map.get(OUTPUT_SCHEMA_ENVELOPE)
+            && let Some(inner) = remove_preserving_order(map, OUTPUT_SCHEMA_ENVELOPE)
         {
-            let env: OutputSchemaEnvelope =
-                serde_json::from_value(inner.clone()).map_err(serde::de::Error::custom)?;
+            let env: OutputSchemaEnvelope<String, schemars::Schema> =
+                serde_json::from_value(inner).map_err(serde::de::Error::custom)?;
             return Ok(Self {
                 name: env.name,
                 schema: env.schema,
@@ -1602,18 +1578,12 @@ impl CompletionRequest {
             ));
         }
 
-        if let Some((index, role)) =
-            self.chat_history
-                .iter()
-                .enumerate()
-                .find_map(|(index, message)| match &**message {
-                    Message::User { content } if content.is_empty() => Some((index, "user")),
-                    Message::Assistant(turn) if turn.content.is_empty() => {
-                        Some((index, "assistant"))
-                    }
-                    Message::System { .. } | Message::User { .. } | Message::Assistant(_) => None,
-                })
-        {
+        for (index, message) in self.chat_history.iter().enumerate() {
+            let role = match message.as_ref() {
+                Message::User { content } if content.is_empty() => "user",
+                Message::Assistant(turn) if turn.content.is_empty() => "assistant",
+                Message::System { .. } | Message::User { .. } | Message::Assistant(_) => continue,
+            };
             return Err(ProviderError::request(format!(
                 "{role} message at index {index} has no content; \
                  providers reject empty content blocks"
@@ -1674,35 +1644,6 @@ pub(crate) fn insert_after_leading_system(chat_history: &mut Vec<Arc<Message>>, 
     }
 }
 
-fn merge_provider_tools_into_additional_params(
-    additional_params: Option<serde_json::Value>,
-    provider_tools: Vec<ProviderToolDefinition>,
-) -> Option<serde_json::Value> {
-    if provider_tools.is_empty() {
-        return additional_params;
-    }
-
-    let mut params_map = match additional_params {
-        None | Some(serde_json::Value::Null) => serde_json::Map::new(),
-        Some(serde_json::Value::Object(map)) => map,
-        Some(other) => return Some(other),
-    };
-
-    let mut merged_tools = match remove_preserving_order(&mut params_map, "tools") {
-        Some(serde_json::Value::Array(existing)) => existing,
-        _ => Vec::new(),
-    };
-    merged_tools.extend(provider_tools.into_iter().map(
-        |ProviderToolDefinition { kind, mut config }| {
-            // Force the provider tool type from the strongly-typed field.
-            config.insert("type".to_string(), serde_json::Value::String(kind));
-            serde_json::Value::Object(config)
-        },
-    ));
-    params_map.insert("tools".to_string(), serde_json::Value::Array(merged_tools));
-    Some(serde_json::Value::Object(params_map))
-}
-
 impl CompletionRequest {
     /// A request whose conversation is the one user message `prompt`, with
     /// no preamble, documents or tools. The setters below add to it and
@@ -1760,7 +1701,7 @@ impl CompletionRequest {
     /// Override the model for this request.
     pub fn model<S: Into<String>>(mut self, model: impl Into<Option<S>>) -> Self {
         self.model = model.into().map(Into::into);
-        self.warn_if_shadowed("model", self.model.is_some());
+        self.warn_if_shadowed("model");
         self
     }
 
@@ -1804,7 +1745,9 @@ impl CompletionRequest {
     ) -> Self {
         let first = self.tools.is_empty();
         self.tools.extend(tools.into_iter().map(Into::into));
-        self.warn_if_shadowed("tools", first && !self.tools.is_empty());
+        if first {
+            self.warn_if_shadowed("tools");
+        }
         self
     }
 
@@ -1822,8 +1765,28 @@ impl CompletionRequest {
     /// invalid non-null, non-object value, it is preserved unchanged so
     /// request encoding rejects it rather than silently discarding it.
     pub fn provider_tools(mut self, tools: Vec<ProviderToolDefinition>) -> Self {
-        self.additional_params =
-            merge_provider_tools_into_additional_params(self.additional_params.take(), tools);
+        use serde_json::Value;
+        if tools.is_empty() {
+            return self;
+        }
+        let params = self.additional_params.get_or_insert(Value::Null);
+        if params.is_null() {
+            *params = Value::Object(serde_json::Map::new());
+        }
+        let Value::Object(params) = params else {
+            return self;
+        };
+        let mut merged = match remove_preserving_order(params, "tools") {
+            Some(Value::Array(existing)) => existing,
+            _ => Vec::new(),
+        };
+        merged.reserve(tools.len());
+        for ProviderToolDefinition { kind, mut config } in tools {
+            // The typed tool kind wins over any configured type.
+            config.insert("type".to_owned(), Value::String(kind));
+            merged.push(Value::Object(config));
+        }
+        params.insert("tools".to_owned(), Value::Array(merged));
         self
     }
 
@@ -1836,19 +1799,7 @@ impl CompletionRequest {
         additional_params: impl Into<Option<serde_json::Value>>,
     ) -> Self {
         let additional_params = additional_params.into();
-        for key in shadowed_typed_fields(
-            additional_params.as_ref(),
-            &[
-                ("temperature", self.temperature.is_some()),
-                ("max_tokens", self.max_tokens.is_some()),
-                ("tool_choice", self.tool_choice.is_some()),
-                ("model", self.model.is_some()),
-                ("tools", !self.tools.is_empty()),
-                ("response_format", self.output_schema.is_some()),
-            ],
-        ) {
-            warn_shadowed(key);
-        }
+        self.warn_shadowed_in(additional_params.as_ref(), None);
         self.additional_params =
             json_utils::merge_params(self.additional_params.take(), additional_params);
         self
@@ -1857,7 +1808,7 @@ impl CompletionRequest {
     /// Set, or with `None` clear, the temperature.
     pub fn temperature(mut self, temperature: impl Into<Option<f64>>) -> Self {
         self.temperature = temperature.into();
-        self.warn_if_shadowed("temperature", self.temperature.is_some());
+        self.warn_if_shadowed("temperature");
         self
     }
 
@@ -1865,14 +1816,14 @@ impl CompletionRequest {
     /// defaults and requirements apply.
     pub fn max_tokens(mut self, max_tokens: impl Into<Option<u64>>) -> Self {
         self.max_tokens = max_tokens.into();
-        self.warn_if_shadowed("max_tokens", self.max_tokens.is_some());
+        self.warn_if_shadowed("max_tokens");
         self
     }
 
     /// Set the tool-selection policy.
     pub fn tool_choice(mut self, tool_choice: ToolChoice) -> Self {
         self.tool_choice = Some(tool_choice);
-        self.warn_if_shadowed("tool_choice", true);
+        self.warn_if_shadowed("tool_choice");
         self
     }
 
@@ -1882,7 +1833,7 @@ impl CompletionRequest {
     /// deserialized.
     pub fn output_schema(mut self, schema: impl IntoOutputSchema) -> Self {
         self.output_schema = schema.into_output_schema();
-        self.warn_if_shadowed("response_format", self.output_schema.is_some());
+        self.warn_if_shadowed("response_format");
         self
     }
 
@@ -1925,7 +1876,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn reasoning(mut self, reasoning: impl Into<Reasoning>) -> Self {
-        self.options = std::mem::take(&mut self.options).reasoning(reasoning);
+        self.options = self.options.reasoning(reasoning);
         self
     }
 
@@ -1934,7 +1885,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn cache(mut self, cache: CacheRetention) -> Self {
-        self.options = std::mem::take(&mut self.options).cache(cache);
+        self.options = self.options.cache(cache);
         self
     }
 
@@ -1943,7 +1894,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn cache_mode(mut self, mode: CacheMode) -> Self {
-        self.options = std::mem::take(&mut self.options).cache_mode(mode);
+        self.options = self.options.cache_mode(mode);
         self
     }
 
@@ -1952,7 +1903,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn service_tier(mut self, tier: ServiceTier) -> Self {
-        self.options = std::mem::take(&mut self.options).service_tier(tier);
+        self.options = self.options.service_tier(tier);
         self
     }
 
@@ -1961,7 +1912,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn verbosity(mut self, verbosity: Verbosity) -> Self {
-        self.options = std::mem::take(&mut self.options).verbosity(verbosity);
+        self.options = self.options.verbosity(verbosity);
         self
     }
 
@@ -1971,7 +1922,7 @@ impl CompletionRequest {
     /// fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn parallel_tool_calls(mut self, parallel: bool) -> Self {
-        self.options = std::mem::take(&mut self.options).parallel_tool_calls(parallel);
+        self.options = self.options.parallel_tool_calls(parallel);
         self
     }
 
@@ -1980,7 +1931,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn top_p(mut self, top_p: f64) -> Self {
-        self.options = std::mem::take(&mut self.options).top_p(top_p);
+        self.options = self.options.top_p(top_p);
         self
     }
 
@@ -1989,7 +1940,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn seed(mut self, seed: u64) -> Self {
-        self.options = std::mem::take(&mut self.options).seed(seed);
+        self.options = self.options.seed(seed);
         self
     }
 
@@ -1998,7 +1949,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn stop<S: Into<String>>(mut self, stop: impl IntoIterator<Item = S>) -> Self {
-        self.options = std::mem::take(&mut self.options).stop(stop);
+        self.options = self.options.stop(stop);
         self
     }
 
@@ -2007,7 +1958,7 @@ impl CompletionRequest {
     /// [`GenerationOptions::on_unsupported`] does, keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn on_unsupported(mut self, policy: OnUnsupported) -> Self {
-        self.options = std::mem::take(&mut self.options).on_unsupported(policy);
+        self.options = self.options.on_unsupported(policy);
         self
     }
 
@@ -2036,7 +1987,7 @@ impl CompletionRequest {
     /// assert!(request.provider_options.contains::<AzureExt>());
     /// ```
     pub fn opt<V>(mut self, key: OptionKey<impl KeyTarget, V>, value: impl IntoOpt<V>) -> Self {
-        self.provider_options = std::mem::take(&mut self.provider_options).set(key, value);
+        self.provider_options = self.provider_options.set(key, value);
         self
     }
 
@@ -2047,7 +1998,7 @@ impl CompletionRequest {
         key: OptionKey<impl KeyTarget, Vec<T>>,
         item: impl IntoOpt<T>,
     ) -> Self {
-        self.provider_options = std::mem::take(&mut self.provider_options).push(key, item);
+        self.provider_options = self.provider_options.push(key, item);
         self
     }
 
@@ -2059,7 +2010,7 @@ impl CompletionRequest {
         name: impl IntoOpt<K>,
         value: impl IntoOpt<V>,
     ) -> Self {
-        self.provider_options = std::mem::take(&mut self.provider_options).insert(key, name, value);
+        self.provider_options = self.provider_options.insert(key, name, value);
         self
     }
 
@@ -2073,10 +2024,26 @@ impl CompletionRequest {
         messages
     }
 
-    /// Log a typed field `key` that `additional_params` already overrides.
-    fn warn_if_shadowed(&self, key: &'static str, set: bool) {
-        if !shadowed_typed_fields(self.additional_params.as_ref(), &[(key, set)]).is_empty() {
-            warn_shadowed(key);
+    fn warn_if_shadowed(&self, key: &'static str) {
+        self.warn_shadowed_in(self.additional_params.as_ref(), Some(key));
+    }
+
+    /// Check the changed field, or all fields when setting additional parameters.
+    fn warn_shadowed_in(&self, params: Option<&serde_json::Value>, only: Option<&str>) {
+        let Some(serde_json::Value::Object(params)) = params else {
+            return;
+        };
+        for (key, set) in [
+            ("temperature", self.temperature.is_some()),
+            ("max_tokens", self.max_tokens.is_some()),
+            ("tool_choice", self.tool_choice.is_some()),
+            ("model", self.model.is_some()),
+            ("tools", !self.tools.is_empty()),
+            ("response_format", self.output_schema.is_some()),
+        ] {
+            if set && only.is_none_or(|changed| changed == key) && params.contains_key(key) {
+                warn_shadowed(key);
+            }
         }
     }
 }
@@ -2119,24 +2086,6 @@ impl From<Vec<Message>> for CompletionRequest {
     fn from(chat_history: Vec<Message>) -> Self {
         Self::conversation(chat_history.into_iter().map(Arc::new).collect())
     }
-}
-
-/// The passthrough keys that will override a typed field the caller also set.
-/// The override itself is the documented precedence (see
-/// [`CompletionRequest::additional_params`]); naming the collisions
-/// makes an accidental one visible instead of silent.
-pub(crate) fn shadowed_typed_fields<'a>(
-    additional_params: Option<&serde_json::Value>,
-    typed: &[(&'a str, bool)],
-) -> Vec<&'a str> {
-    let Some(serde_json::Value::Object(params)) = additional_params else {
-        return Vec::new();
-    };
-    typed
-        .iter()
-        .filter(|(key, set)| *set && params.contains_key(*key))
-        .map(|(key, _)| *key)
-        .collect()
 }
 
 #[cfg(test)]

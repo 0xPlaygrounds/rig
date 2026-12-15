@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::completion::{FinishReason, token_sum};
+use crate::completion::{FinishReason, Usage, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
 use crate::message::{DocumentRange, Source, SourceLocation, ToolName};
@@ -68,9 +68,11 @@ impl MessagesEvent {
     }
 
     /// The block or delta under `key`, which must name its `type`.
-    fn item(&self, key: &str) -> Result<&Map<String, Value>, ProviderError> {
+    fn item(&self, key: &str) -> Result<(usize, &Map<String, Value>), ProviderError> {
         match self.fields.get(key) {
-            Some(Value::Object(item)) if item.get("type").is_some_and(Value::is_string) => Ok(item),
+            Some(Value::Object(item)) if item.get("type").is_some_and(Value::is_string) => {
+                Ok((self.index()?, item))
+            }
             _ => Err(ProviderError::Response(format!(
                 "Anthropic `{}` carries no `{key}` with a string `type`",
                 self.kind()
@@ -79,62 +81,80 @@ impl MessagesEvent {
     }
 }
 
+/// A gateway can omit the start of a text or thinking block.
+fn implicit_block(kind: &str) -> Option<Map<String, Value>> {
+    let key = match kind {
+        "text_delta" => "text",
+        "thinking_delta" => "thinking",
+        _ => return None,
+    };
+    Some(set_fields([
+        ("type", Some(Value::from(key))),
+        (key, Some(Value::String(String::new()))),
+    ]))
+}
+
+/// Merge the same delta into the replay item and the raw document.
+fn merge_delta(item: &mut Value, kind: &str, delta: &Map<String, Value>) {
+    if kind == "citations_delta" {
+        if let Some(citations) = list(item, "citations") {
+            citations.push(delta.get("citation").cloned().unwrap_or_default());
+        }
+    } else {
+        crate::operation::completion::merge(item, delta);
+    }
+}
+
 /// Anthropic's usage counters, read leniently.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Counts {
-    input: Option<u64>,
-    output: Option<u64>,
-    cache_read: Option<u64>,
-    cache_creation: Option<u64>,
-    /// The per-TTL breakdown of `cache_creation`, as sent. A malformed one is
-    /// kept, so it replaces an earlier one and leaves the writes unpriced.
-    cache_creation_split: Option<Value>,
-    thinking: Option<u64>,
+    uncached: Option<u64>,
+    /// The counters the provider reports directly, without the two sums.
+    reported: Usage,
+    /// Five-minute and one-hour writes, when the latest split is valid.
+    split: Option<(u64, u64)>,
 }
 
 impl Counts {
-    fn of(usage: Option<&Value>) -> Self {
-        let count = |pointer: &str| usage?.at(pointer)?.as_u64_lenient();
-        Self {
-            input: count("/input_tokens"),
-            output: count("/output_tokens"),
-            cache_read: count("/cache_read_input_tokens"),
-            cache_creation: count("/cache_creation_input_tokens"),
-            cache_creation_split: usage
-                .and_then(|usage| usage.get("cache_creation"))
-                .filter(|split| !split.is_null())
-                .cloned(),
-            thinking: count("/output_tokens_details/thinking_tokens"),
+    /// Delta counters replace earlier readings. Only the input count uses
+    /// zero as a gateway's placeholder for the start value.
+    fn update(&mut self, usage: &Value, initial: bool) {
+        let count = |pointer: &str| usage.at(pointer)?.as_u64_lenient();
+        if let Some(input) = count("/input_tokens").filter(|n| initial || *n != 0) {
+            self.uncached = Some(input);
+        }
+        let reported = &mut self.reported;
+        reported.output_tokens = count("/output_tokens").or(reported.output_tokens);
+        reported.cached_input_tokens =
+            count("/cache_read_input_tokens").or(reported.cached_input_tokens);
+        reported.cache_creation_input_tokens =
+            count("/cache_creation_input_tokens").or(reported.cache_creation_input_tokens);
+        reported.reasoning_tokens =
+            count("/output_tokens_details/thinking_tokens").or(reported.reasoning_tokens);
+        // A malformed split supersedes earlier readings, leaving writes unpriced.
+        if let Some(split) = usage.at("/cache_creation") {
+            let tokens = |key: &str| split.get(key)?.as_u64();
+            self.split =
+                tokens("ephemeral_5m_input_tokens").zip(tokens("ephemeral_1h_input_tokens"));
         }
     }
 
-    /// Rig's usage: its input is `input_tokens` plus the cache reads and
-    /// writes counted beside it, its output `output_tokens` (thinking
-    /// included), and its total their sum when both are known; an error
-    /// when a sum overflows.
-    fn usage(&self) -> Result<crate::completion::Usage, ProviderError> {
-        let (read, written) = (
-            self.cache_read.unwrap_or(0),
-            self.cache_creation.unwrap_or(0),
-        );
-        let input = self
-            .input
-            .map(|uncached| token_sum([uncached, read, written]))
-            .transpose()?;
-        let total = input
-            .zip(self.output)
-            .map(|(input, output)| token_sum([input, output]))
-            .transpose()?;
-        Ok(crate::completion::Usage {
-            input_tokens: input,
-            output_tokens: self.output,
-            cached_input_tokens: self.cache_read,
-            cache_creation_input_tokens: self.cache_creation,
-            reasoning_tokens: self.thinking,
-            total_tokens: total,
-            tool_use_prompt_tokens: None,
-            ..Default::default()
-        })
+    /// Input includes cache reads and writes. Only report a total when
+    /// both input and output are known. Overflow fails the reply.
+    fn usage(&self) -> Result<Usage, ProviderError> {
+        let mut usage = self.reported;
+        if let Some(uncached) = self.uncached {
+            let input = token_sum([
+                uncached,
+                usage.cached_input_tokens.unwrap_or(0),
+                usage.cache_creation_input_tokens.unwrap_or(0),
+            ])?;
+            usage.input_tokens = Some(input);
+            if let Some(output) = usage.output_tokens {
+                usage.total_tokens = Some(token_sum([input, output])?);
+            }
+        }
+        Ok(usage)
     }
 
     /// What the cache writes cost at `(input_rate, cache_write_rate)` by their
@@ -144,44 +164,27 @@ impl Counts {
     /// These are standard API list prices, not subscription charges or a custom
     /// endpoint's invoice.
     fn write_cost(&self, input_rate: f64, cache_write_rate: Option<f64>) -> Option<f64> {
-        let written = self.cache_creation.unwrap_or(0);
+        let written = self.reported.cache_creation_input_tokens.unwrap_or(0);
         if written == 0 {
             return Some(0.0);
         }
-        let split = self.cache_creation_split.as_ref()?;
-        let short = split.get("ephemeral_5m_input_tokens")?.as_u64()?;
-        let long = split.get("ephemeral_1h_input_tokens")?.as_u64()?;
+        let (short, long) = self.split?;
         if short.checked_add(long)? != written {
             return None;
         }
-        let short_cost = if short == 0 {
-            0.0
-        } else {
-            let rate = cache_write_rate.filter(|rate| rate.is_finite() && *rate >= 0.0)?;
-            short as f64 * rate
+        // A missing rate matters only for a nonzero bucket.
+        let rate = |tokens, rate: Option<f64>| match tokens {
+            0 => Some(0.0),
+            _ => rate.filter(|rate| rate.is_finite() && *rate >= 0.0),
         };
-        let long_cost = if long == 0 {
-            0.0
+        let short_rate = rate(short, cache_write_rate)?;
+        let long_rate = rate(long, Some(input_rate))?;
+        let subtotal = short as f64 * short_rate + long as f64 * long_rate * 2.0;
+        let total = if subtotal.is_finite() {
+            subtotal / 1_000_000.0
         } else {
-            if !input_rate.is_finite() || input_rate < 0.0 {
-                return None;
-            }
-            long as f64 * input_rate * 2.0
-        };
-        let total = if (short_cost + long_cost).is_finite() {
-            (short_cost + long_cost) / 1_000_000.0
-        } else {
-            let s = if short == 0 {
-                0.0
-            } else {
-                (short as f64 / 1_000_000.0) * cache_write_rate?
-            };
-            let l = if long == 0 {
-                0.0
-            } else {
-                (long as f64 / 1_000_000.0) * (input_rate * 2.0)
-            };
-            s + l
+            (short as f64 / 1_000_000.0) * short_rate
+                + (long as f64 / 1_000_000.0) * (long_rate * 2.0)
         };
         (total.is_finite() && total >= 0.0).then_some(total)
     }
@@ -262,14 +265,35 @@ fn citation_of(citation: &Value) -> Option<WireCitation> {
     Some(WireCitation::new(None, vec![source]))
 }
 
-/// What an open content block is, for the checks its end makes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Text,
-    Thinking,
-    Redacted,
-    Call,
-    Opaque,
+/// Only tool calls and opaque provider blocks accept streamed input.
+#[derive(Debug)]
+enum Open {
+    Content,
+    Call(String),
+    Opaque(String),
+}
+
+/// A streamed input replaces the initial value. Only client tools default
+/// a missing or null input to an empty object.
+fn settle_input(item: &mut Value, json: &str, call: bool) -> bool {
+    if !json.is_empty() {
+        match crate::json_utils::parse_tool_arguments(json) {
+            Ok(input @ Value::Object(_)) => {
+                crate::operation::completion::merge(item, &set_fields([("input", Some(input))]));
+                return true;
+            }
+            Ok(Value::Null) if call => {}
+            _ => return false,
+        }
+    } else {
+        match item.get("input") {
+            None if !call => return true,
+            None | Some(Value::Null) if call => {}
+            input => return input.is_some_and(Value::is_object),
+        }
+    }
+    crate::operation::completion::merge(item, &set_fields([("input", Some(json!({})))]));
+    true
 }
 
 /// What a reconnecting gateway replays of a reply under way, tracked alike
@@ -280,7 +304,7 @@ enum Kind {
 struct Replays {
     /// Every accepted start at each wire index. Complete starts are compared
     /// because a gateway may reuse both wire indexes and tool ids.
-    started: BTreeMap<usize, Vec<Map<String, Value>>>,
+    started: BTreeMap<usize, Vec<Value>>,
     reconnecting: bool,
     /// Closed blocks a reconnecting gateway is replaying.
     replayed: BTreeSet<usize>,
@@ -295,23 +319,21 @@ impl Replays {
         !std::mem::replace(&mut self.message_started, true)
     }
 
-    /// Whether `block`, started at an `index` with no block open, is a new
-    /// block to take rather than a replay to skip.
-    fn takes(&mut self, index: usize, block: &Map<String, Value>) -> bool {
-        let previous = self.started.get(&index);
-        if self.reconnecting && previous.is_some_and(|previous| previous.contains(block)) {
+    /// Record a new start, returning its stored fields. Only a closed
+    /// index can be replayed after a reconnect.
+    fn start(&mut self, index: usize, block: &Map<String, Value>, closed: bool) -> Option<&Value> {
+        let starts = self.started.entry(index).or_default();
+        if closed
+            && self.reconnecting
+            && starts.iter().any(|start| start.as_object() == Some(block))
+        {
             self.replayed.insert(index);
-            return false;
+            return None;
         }
-        self.accept(index, block);
-        true
-    }
-
-    /// Note `block` as a start taken at `index`, which ends replay context.
-    fn accept(&mut self, index: usize, block: &Map<String, Value>) {
         self.replayed.remove(&index);
         self.reconnecting = false;
-        self.started.entry(index).or_default().push(block.clone());
+        starts.push(Value::Object(block.clone()));
+        starts.last()
     }
 }
 
@@ -321,7 +343,7 @@ impl Replays {
 #[derive(Debug)]
 pub struct MessagesDecoder {
     /// Each open block's kind and the input JSON streamed to it.
-    open: BTreeMap<usize, (Kind, String)>,
+    open: BTreeMap<usize, Open>,
     replays: Replays,
     /// Whether a block other than a leading `fallback` marker opened.
     opened: bool,
@@ -332,7 +354,7 @@ pub struct MessagesDecoder {
     cache_ttl_pricing: bool,
     /// The counters `message_start` and each later `message_delta` before the
     /// last reported, for a terminal `message_delta` that does not repeat them.
-    start: Counts,
+    counts: Counts,
     message_id: Option<String>,
     response_model: Option<String>,
     container: Option<Value>,
@@ -347,7 +369,7 @@ impl MessagesDecoder {
             opened: false,
             unsigned_thinking: quirks.unsigned_thinking,
             cache_ttl_pricing: quirks.cache_ttl_pricing,
-            start: Counts::default(),
+            counts: Counts::default(),
             message_id: None,
             response_model: None,
             container: None,
@@ -358,48 +380,44 @@ impl MessagesDecoder {
     fn start(
         &mut self,
         index: usize,
-        block: Map<String, Value>,
+        fields: Map<String, Value>,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        if self.open.contains_key(&index) || !self.replays.takes(index, &block) {
+        if self.open.contains_key(&index) {
             return Ok(());
         }
-        let block = Value::Object(block);
+        let Some(block) = self.replays.start(index, &fields, true) else {
+            return Ok(());
+        };
+        let item = Value::Object(fields);
         let kind = block.str("type").unwrap_or_default();
         // A leading `fallback` names the model that took over; one after
         // output began is a fallback rig cannot represent (pi's rule).
-        if kind == "fallback" {
-            if self.opened {
-                return Err(ProviderError::Response(
-                    "Anthropic performed an unsupported mid-output model fallback".to_owned(),
-                ));
-            }
-            self.open.insert(index, (Kind::Opaque, String::new()));
-            return out.open(index, Block::Opaque { replay: false }, block);
+        if kind == "fallback" && self.opened {
+            return Err(ProviderError::Response(
+                "Anthropic performed an unsupported mid-output model fallback".to_owned(),
+            ));
         }
-        self.opened = true;
-        let (opened, kind, text) = match kind {
-            "text" => (Block::Text, Kind::Text, block.str("text")),
-            "thinking" => (
-                Block::Reasoning { redacted: false },
-                Kind::Thinking,
-                block.str("thinking"),
-            ),
-            "redacted_thinking" => (Block::Reasoning { redacted: true }, Kind::Redacted, None),
+        self.opened |= kind != "fallback";
+        let opened = match kind {
+            "text" => Block::Text,
+            "thinking" | "redacted_thinking" => Block::Reasoning {
+                redacted: kind == "redacted_thinking",
+            },
             "tool_use" => {
-                self.open.insert(index, (Kind::Call, String::new()));
-                let id = block.str("id").unwrap_or_default().to_owned();
+                self.open.insert(index, Open::Call(String::new()));
+                let id = block.str("id").unwrap_or_default();
                 let input = block.get("input").cloned().unwrap_or_default();
                 match ToolName::new(block.str("name").unwrap_or_default()) {
                     Ok(name) => {
-                        let id = out.call_id(&id);
-                        out.open(index, Block::Call { id, name }, block)?;
+                        let id = out.call_id(id);
+                        out.open(index, Block::Call { id, name }, item)?;
                     }
                     // A nameless call: the writer drops it with a warning.
                     Err(_) => out.fragment(
                         Some(index),
                         CallFragment {
-                            id: Some(&id),
+                            id: Some(id),
                             ..CallFragment::default()
                         },
                     )?,
@@ -408,23 +426,25 @@ impl MessagesDecoder {
                 // streams it, and the fragments win.
                 return out.announce(index, input);
             }
-            _ => (Block::Opaque { replay: true }, Kind::Opaque, None),
+            _ => {
+                self.open.insert(index, Open::Opaque(String::new()));
+                let replay = kind != "fallback";
+                return out.open(index, Block::Opaque { replay }, item);
+            }
         };
-        let text = text.unwrap_or_default().to_owned();
-        let citations: Vec<WireCitation> = match kind {
-            Kind::Text => block
-                .arr("citations")
-                .iter()
-                .filter_map(citation_of)
-                .collect(),
-            _ => Vec::new(),
-        };
-        self.open.insert(index, (kind, String::new()));
-        out.open(index, opened, block)?;
-        for citation in citations {
-            out.cite(index, citation);
+        self.open.insert(index, Open::Content);
+        out.open(index, opened, item)?;
+        if kind == "text" {
+            for citation in block.arr("citations").iter().filter_map(citation_of) {
+                out.cite(index, citation);
+            }
         }
-        out.push(index, &text)
+        if kind != "redacted_thinking"
+            && let Some(text) = block.str(kind)
+        {
+            out.push(index, text)?;
+        }
+        Ok(())
     }
 
     /// Apply a delta to the open block at `index`: text and reasoning grow
@@ -450,55 +470,39 @@ impl MessagesDecoder {
                 ProviderError::Response(format!("Anthropic `{kind}` carries no string `{key}`"))
             })
         };
-        // A gateway that skips `content_block_start` still streams the
-        // block's text, so the first delta opens it.
-        if !self.replays.started.contains_key(&index) {
-            let opened = match kind {
-                "text_delta" => Some(json!({"type": "text", "text": ""})),
-                "thinking_delta" => Some(json!({"type": "thinking", "thinking": ""})),
-                _ => None,
-            };
-            if let Some(Value::Object(block)) = opened {
-                self.start(index, block, out)?;
-            }
+        if !self.replays.started.contains_key(&index)
+            && let Some(block) = implicit_block(kind)
+        {
+            self.start(index, block, out)?;
         }
         match kind {
             "text_delta" => out.push(index, fragment("text")?)?,
             "thinking_delta" => out.push(index, fragment("thinking")?)?,
             "input_json_delta" => {
                 let fragment = fragment("partial_json")?;
-                let Some((kind @ (Kind::Call | Kind::Opaque), json)) = self.open.get_mut(&index)
-                else {
-                    return Err(ProviderError::Response(format!(
-                        "Anthropic streamed input to content block {index}, which takes none"
-                    )));
-                };
-                json.push_str(fragment);
-                if *kind == Kind::Call {
-                    out.push(index, fragment)?;
-                }
-                return Ok(());
-            }
-            "citations_delta" => {
-                let citation = delta.get("citation").cloned().unwrap_or_default();
-                let cited = citation_of(&citation);
-                out.edit(index, |item| {
-                    if let Some(citations) = list(item, "citations") {
-                        citations.push(citation);
+                match self.open.get_mut(&index) {
+                    Some(Open::Call(json)) => {
+                        json.push_str(fragment);
+                        out.push(index, fragment)?;
                     }
-                })?;
-                if let Some(cited) = cited {
-                    out.cite(index, cited);
+                    Some(Open::Opaque(json)) => json.push_str(fragment),
+                    _ => {
+                        return Err(ProviderError::Response(format!(
+                            "Anthropic streamed input to content block {index}, which takes none"
+                        )));
+                    }
                 }
                 return Ok(());
             }
             _ => {}
         }
-        // Text and signatures concatenate; `compaction_delta` and kinds
-        // rig has never seen land in the item too.
-        out.edit(index, |item| {
-            crate::operation::completion::merge(item, delta)
-        })
+        out.edit(index, |item| merge_delta(item, kind, delta))?;
+        if kind == "citations_delta"
+            && let Some(cited) = delta.get("citation").and_then(citation_of)
+        {
+            out.cite(index, cited);
+        }
+        Ok(())
     }
 
     /// End the block at `index` as stated complete. Its item becomes the
@@ -511,42 +515,23 @@ impl MessagesDecoder {
         if self.replays.replayed.remove(&index) {
             return Ok(());
         }
-        let Some((kind, json)) = self.open.remove(&index) else {
+        let Some(open) = self.open.remove(&index) else {
             return out.finish(index);
         };
-        let streamed = (!json.is_empty()).then(|| crate::json_utils::parse_tool_arguments(&json));
-        let unsigned = self.unsigned_thinking;
         let mut complete = true;
         out.edit(index, |item| {
-            let input = match streamed {
-                Some(Ok(parsed)) => Ok(Some(parsed)),
-                Some(Err(_)) => Err(()),
-                None => Ok(item.get("input").cloned()),
-            };
-            let kept = match (kind, input) {
-                (Kind::Text, _) => !item.str("text").unwrap_or_default().trim().is_empty(),
-                (Kind::Thinking, _) => {
-                    unsigned || item.str("signature").is_some_and(|s| !s.is_empty())
-                }
-                (Kind::Redacted, _) => item.str("data").is_some_and(|data| !data.is_empty()),
-                (Kind::Opaque, Ok(None)) => true,
-                (Kind::Call | Kind::Opaque, Ok(Some(input @ Value::Object(_)))) => {
-                    crate::operation::completion::merge(
-                        item,
-                        &set_fields([("input", Some(input))]),
-                    );
-                    true
-                }
-                (Kind::Call, Ok(None | Some(Value::Null))) => {
-                    crate::operation::completion::merge(
-                        item,
-                        &set_fields([("input", Some(json!({})))]),
-                    );
-                    true
-                }
-                (Kind::Call, _) => false,
-                (Kind::Opaque, _) => {
-                    complete = false;
+            let kept = match &open {
+                Open::Content => match item.str("type") {
+                    Some("text") => item.str("text").is_some_and(|s| !s.trim().is_empty()),
+                    Some("thinking") => {
+                        self.unsigned_thinking
+                            || item.str("signature").is_some_and(|s| !s.is_empty())
+                    }
+                    _ => item.str("data").is_some_and(|s| !s.is_empty()),
+                },
+                Open::Call(json) => settle_input(item, json, true),
+                Open::Opaque(json) => {
+                    complete = settle_input(item, json, false);
                     true
                 }
             };
@@ -563,17 +548,19 @@ impl MessagesDecoder {
 
     /// Note the metadata a whole message or `message_start` states.
     fn metadata(&mut self, message: &Value) {
-        self.start = Counts::of(message.get("usage"));
+        self.counts = Counts::default();
+        if let Some(usage) = message.get("usage") {
+            self.counts.update(usage, true);
+        }
         self.message_id = message.str("id").map(str::to_owned);
         self.response_model = message.str("model").map(str::to_owned);
         self.note_container(message.get("container"));
     }
 
     fn note_container(&mut self, container: Option<&Value>) {
-        self.container = container
-            .filter(|c| !c.is_null())
-            .or(self.container.as_ref())
-            .cloned();
+        if let Some(container) = container.filter(|value| !value.is_null()) {
+            self.container = Some(container.clone());
+        }
     }
 
     /// End the reply with Anthropic's terminal record. Every block still
@@ -583,24 +570,19 @@ impl MessagesDecoder {
     /// the reply ran in is a last opaque block.
     fn end(
         &mut self,
-        usage: &Counts,
         stop_reason: Option<&str>,
         details: Option<&Value>,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         let (reason, error) = stop_reason.map_or((None, None), |reason| finish_of(reason, details));
         let cut = reason.as_ref().is_some_and(FinishReason::truncated_output);
-        let open: Vec<usize> = self
+        let open: Vec<_> = self
             .open
             .iter()
-            .filter(|(_, (kind, json))| {
-                *kind != Kind::Call
-                    || !cut
-                        && (json.is_empty()
-                            || crate::json_utils::parse_tool_arguments(json)
-                                .is_ok_and(|v| v.is_object()))
+            .filter_map(|(&index, block)| match block {
+                Open::Call(json) if cut || !crate::json_utils::is_whole_object(json) => None,
+                _ => Some(index),
             })
-            .map(|(index, _)| *index)
             .collect();
         for index in open {
             self.stop(index, &mut out)?;
@@ -610,13 +592,13 @@ impl MessagesDecoder {
             let item = json!({ "type": "container", "container": container });
             out.whole(index, Block::Opaque { replay: true }, item, "")?;
         }
-        let mut counted = usage.usage()?;
+        let mut counted = self.counts.usage()?;
         if self.cache_ttl_pricing {
             counted.cost = out
                 .catalog_pricing(self.response_model.as_deref())
                 .and_then(|pricing| {
                     pricing.cost_with_resolved_write(&counted, |input_rate, cache_write_rate| {
-                        usage.write_cost(input_rate, cache_write_rate)
+                        self.counts.write_cost(input_rate, cache_write_rate)
                     })
                 });
         }
@@ -654,36 +636,13 @@ impl MessagesDecoder {
             self.start(index, block, &mut out)?;
             self.stop(index, &mut out)?;
         }
-        let usage = self.start.clone();
-        self.end(
-            &usage,
-            message.str("stop_reason"),
-            message.get("stop_details"),
-            out,
-        )
+        self.end(message.str("stop_reason"), message.get("stop_details"), out)
     }
 
     /// Reports the running counters as the usage so far.
     fn report(&self, out: &mut Out<'_, Completion>) {
-        if let Ok(usage) = self.start.usage() {
+        if let Ok(usage) = self.counts.usage() {
             out.usage(usage);
-        }
-    }
-
-    /// A `message_delta`'s counters, falling back to `message_start` for
-    /// input/cache counts and to earlier `message_delta` frames for any
-    /// counter it omits (including output and thinking).
-    fn terminal(&self, usage: Option<&Value>) -> Counts {
-        let (terminal, start) = (Counts::of(usage), self.start.clone());
-        Counts {
-            // Zero-as-missing is a gateway heuristic for the input count
-            // only; explicit zeros on output, thinking, and cache counts stand.
-            input: terminal.input.filter(|tokens| *tokens > 0).or(start.input),
-            output: terminal.output.or(start.output),
-            cache_read: terminal.cache_read.or(start.cache_read),
-            cache_creation: terminal.cache_creation.or(start.cache_creation),
-            cache_creation_split: terminal.cache_creation_split.or(start.cache_creation_split),
-            thinking: terminal.thinking.or(start.thinking),
         }
     }
 }
@@ -722,35 +681,33 @@ impl Decoder<Completion> for MessagesDecoder {
                     // `message_start` carries placeholder output/thinking
                     // counts (often 0 or 1); only later `message_delta`
                     // frames report real output/thinking totals.
-                    self.start.output = None;
-                    self.start.thinking = None;
+                    self.counts.reported.output_tokens = None;
+                    self.counts.reported.reasoning_tokens = None;
                 }
             }
             "content_block_start" => {
-                let block = event.item("content_block")?.clone();
-                self.start(event.index()?, block, &mut out)?;
+                let (index, block) = event.item("content_block")?;
+                self.start(index, block.clone(), &mut out)?;
             }
             "content_block_delta" => {
-                let delta = event.item("delta")?;
-                self.delta(event.index()?, delta, &mut out)?;
+                let (index, delta) = event.item("delta")?;
+                self.delta(index, delta, &mut out)?;
             }
             "content_block_stop" => self.stop(event.index()?, &mut out)?,
             "message_delta" => {
                 let delta = event.fields.get("delta");
                 self.note_container(delta.and_then(|delta| delta.get("container")));
-                // Only a `message_delta` carrying a stop reason is the
-                // provider's end; without one its counters update the
-                // running ones, as they do the reassembled reply.
-                let Some(reason) = delta.and_then(|delta| delta.str("stop_reason")) else {
-                    if let Some(usage) = event.fields.get("usage") {
-                        self.start = self.terminal(Some(usage));
-                        self.report(&mut out);
-                    }
-                    return Ok(Flow::More);
-                };
-                let usage = self.terminal(event.fields.get("usage"));
-                let details = delta.and_then(|delta| delta.get("stop_details"));
-                return self.end(&usage, Some(reason), details, out);
+                let usage = event.fields.get("usage");
+                if let Some(usage) = usage {
+                    self.counts.update(usage, false);
+                }
+                if let Some(reason) = delta.and_then(|delta| delta.str("stop_reason")) {
+                    let details = delta.and_then(|delta| delta.get("stop_details"));
+                    return self.end(Some(reason), details, out);
+                }
+                if usage.is_some() {
+                    self.report(&mut out);
+                }
             }
             // Preserve the complete error envelope rather than re-encode
             // modeled fields.

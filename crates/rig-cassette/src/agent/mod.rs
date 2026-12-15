@@ -15,6 +15,7 @@
 
 use crate::effect_log::EffectLog;
 use rig_agent::Agent;
+use rig_core::error::{ErrorKind, ErrorReport};
 
 pub mod replay;
 
@@ -27,7 +28,7 @@ pub trait AgentReplayExt {
     fn stamp(&self, log: EffectLog) -> EffectLog;
 
     /// Refuse logs whose identity or required handlers differ from this agent.
-    fn check_replayable(&self, log: &EffectLog) -> Result<(), rig_core::error::ErrorReport>;
+    fn check_replayable(&self, log: &EffectLog) -> Result<(), ErrorReport>;
 }
 
 impl AgentReplayExt for Agent {
@@ -47,13 +48,13 @@ impl AgentReplayExt for Agent {
     }
     /// Validate the log header, run-spec hash, hook stack and required
     /// handlers against this agent. Return an error for any mismatch.
-    fn check_replayable(&self, log: &EffectLog) -> Result<(), rig_core::error::ErrorReport> {
+    fn check_replayable(&self, log: &EffectLog) -> Result<(), ErrorReport> {
         crate::effect_log::EffectLogReplayer::check_header(log)?;
         if let Some(recorded) = log.header.run_spec {
             let mine = self.run_spec_hash();
             if recorded != mine {
-                return Err(rig_core::error::ErrorReport::new(
-                    rig_core::error::ErrorKind::Internal,
+                return Err(ErrorReport::new(
+                    ErrorKind::Internal,
                     format!(
                         "replay refused: the log was recorded under run spec {recorded:#018x}, this agent runs under {mine:#018x}"
                     ),
@@ -63,52 +64,46 @@ impl AgentReplayExt for Agent {
         // Hooks execute again during replay, so their identities must match.
         let mine = self.program_names();
         if log.header.hooks != mine {
-            return Err(rig_core::error::ErrorReport::new(
-                rig_core::error::ErrorKind::Internal,
+            return Err(ErrorReport::new(
+                ErrorKind::Internal,
                 format!(
                     "replay refused: the log was recorded under the hook stack {:?}, this agent runs under {mine:?}",
                     log.header.hooks
                 ),
             ));
         }
+        let unavailable = |why: String| {
+            ErrorReport::new(
+                ErrorKind::HandlerUnavailable,
+                format!("replay refused: {why}"),
+            )
+        };
         for (key, family) in &log.header.signature {
-            match self.handler_descriptor(key) {
-                Some(descriptor) if descriptor.family.family() == *family => {}
-                Some(descriptor) => {
-                    return Err(rig_core::error::ErrorReport::new(
-                        rig_core::error::ErrorKind::HandlerUnavailable,
-                        format!(
-                            "replay refused: `{key}` serves {} on this bus, the log needs {family}",
-                            descriptor.family.family()
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(rig_core::error::ErrorReport::new(
-                        rig_core::error::ErrorKind::HandlerUnavailable,
-                        format!("replay refused: nothing serves `{key}`, which the log needs"),
-                    ));
-                }
+            let served = self
+                .handler_descriptor(key)
+                .ok_or_else(|| unavailable(format!("nothing serves `{key}`, which the log needs")))?
+                .family
+                .family();
+            if served != *family {
+                return Err(unavailable(format!(
+                    "`{key}` serves {served} on this bus, the log needs {family}"
+                )));
             }
         }
-        if let Err(gap) = self.required_row().is_subset_of(&log.header.handlers) {
-            return Err(rig_core::error::ErrorReport::new(
-                rig_core::error::ErrorKind::HandlerUnavailable,
-                format!("replay refused: this agent needs a handler the log never served: {gap}"),
-            ));
-        }
         let mine = self.required_row();
+        mine.is_subset_of(&log.header.handlers).map_err(|gap| {
+            unavailable(format!(
+                "this agent needs a handler the log never served: {gap}"
+            ))
+        })?;
         let diffs = log.header.required.diff(&mine);
         if !diffs.is_empty() {
             let diffs: Vec<String> = diffs.iter().map(ToString::to_string).collect();
-            return Err(rig_core::error::ErrorReport::new(
-                rig_core::error::ErrorKind::HandlerUnavailable,
-                format!(
-                    "replay refused: the log was recorded by a program requiring {:?}, this agent requires {mine:?}: {}",
-                    log.header.required,
-                    diffs.join("; ")
-                ),
-            ));
+            return Err(unavailable(format!(
+                "the log was recorded by a program requiring {:?}, this agent requires {mine:?}: {}",
+                log.header.required,
+                diffs.join("; ")
+            )));
         }
         Ok(())
     }

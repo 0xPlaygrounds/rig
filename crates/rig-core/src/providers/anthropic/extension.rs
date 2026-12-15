@@ -315,7 +315,7 @@ impl McpServer {
 pub struct AnthropicReply(());
 
 impl Supports<AnthropicReply> for AnthropicExt {
-    const SECTION: &'static str = "anthropic.messages";
+    const SECTION: &'static str = super::wire::MESSAGES_API;
 }
 
 impl OptionSchema for AnthropicReply {

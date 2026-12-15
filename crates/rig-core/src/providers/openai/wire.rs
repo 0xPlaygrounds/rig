@@ -27,7 +27,7 @@ mod dialects;
 /// The merge that assembles a streamed provider object from its fragments.
 pub(crate) mod dto;
 mod modality;
-mod route;
+pub(super) mod route;
 
 use auth::default_user_agent;
 pub use auth::{Auth, AuthAlternative, CallerIdentity, Identity};

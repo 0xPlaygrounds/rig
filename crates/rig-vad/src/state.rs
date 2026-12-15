@@ -27,72 +27,31 @@ pub trait ProbScorer: Send {
     fn reset(&mut self);
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TierMode {
-    Quiet { pending_speech: Duration },
-    Speaking { pending_silence: Duration },
-}
-
-#[derive(Clone, Copy, Debug)]
+#[derive(Default)]
 struct TierTracker {
-    tier: VadTier,
-    mode: TierMode,
+    speaking: bool,
+    pending: Duration,
 }
 
 impl TierTracker {
-    fn new(tier: VadTier) -> Self {
-        Self {
-            tier,
-            mode: TierMode::Quiet {
-                pending_speech: Duration::ZERO,
-            },
-        }
-    }
-
-    fn reset(&mut self) {
-        self.mode = TierMode::Quiet {
-            pending_speech: Duration::ZERO,
+    /// Return true only for voiced windows, not the trailing silence hold.
+    fn step(&mut self, tier: VadTier, prob: f32, window: Duration) -> bool {
+        let (threshold, minimum) = if self.speaking {
+            (tier.end_threshold, tier.min_silence)
+        } else {
+            (tier.start_threshold, tier.min_speech)
         };
-    }
-
-    fn is_speaking(&self) -> bool {
-        matches!(self.mode, TierMode::Speaking { .. })
-    }
-
-    /// Step this tier on one scored window. Returns `true` when this window
-    /// qualifies as active speech for this tier (either starting or sustaining
-    /// speech).
-    fn step(&mut self, prob: f32, window_dur: Duration) -> bool {
-        match &mut self.mode {
-            TierMode::Quiet { pending_speech } => {
-                if prob >= self.tier.start_threshold {
-                    *pending_speech = pending_speech.saturating_add(window_dur);
-                    if *pending_speech >= self.tier.min_speech {
-                        self.mode = TierMode::Speaking {
-                            pending_silence: Duration::ZERO,
-                        };
-                        return true;
-                    }
-                } else {
-                    *pending_speech = Duration::ZERO;
-                }
-                false
-            }
-            TierMode::Speaking { pending_silence } => {
-                if prob >= self.tier.end_threshold {
-                    *pending_silence = Duration::ZERO;
-                    true
-                } else {
-                    *pending_silence = pending_silence.saturating_add(window_dur);
-                    if *pending_silence >= self.tier.min_silence {
-                        self.mode = TierMode::Quiet {
-                            pending_speech: Duration::ZERO,
-                        };
-                    }
-                    false
-                }
+        let voiced = prob >= threshold;
+        if voiced == self.speaking {
+            self.pending = Duration::ZERO;
+        } else {
+            self.pending = self.pending.saturating_add(window);
+            if self.pending >= minimum {
+                self.speaking = voiced;
+                self.pending = Duration::ZERO;
             }
         }
+        voiced && self.speaking
     }
 }
 
@@ -114,13 +73,7 @@ impl LagTracker {
         track_pos: Duration,
         clock: Duration,
     ) -> Option<Duration> {
-        let (base_track, base_clock) = match self.anchor {
-            Some(pair) => pair,
-            None => {
-                self.anchor = Some((track_pos, clock));
-                return None;
-            }
-        };
+        let &mut (base_track, base_clock) = self.anchor.get_or_insert((track_pos, clock));
         let audio_elapsed = track_pos.saturating_sub(base_track);
         let wall_elapsed = clock.saturating_sub(base_clock);
         let behind = wall_elapsed.saturating_sub(audio_elapsed);
@@ -165,14 +118,12 @@ pub struct VadDetector<S> {
     scorer: S,
     config: SileroConfig,
     primary: TierTracker,
-    secondary: Option<TierTracker>,
-    speaking: bool,
+    secondary: TierTracker,
     utterance_last_speech: Option<TrackAt>,
     /// Holds strictly fewer than `window_samples` trailing samples between calls.
     pending: Vec<f32>,
     pending_start: Option<TrackAt>,
     expected_next: Option<TrackAt>,
-    window_buf: Vec<f32>,
     pending_marks: VecDeque<Activity>,
     lag: LagTracker,
     origin: Instant,
@@ -191,14 +142,12 @@ impl<S: ProbScorer> VadDetector<S> {
         Ok(Self {
             scorer,
             config,
-            primary: TierTracker::new(config.primary),
-            secondary: config.secondary.map(TierTracker::new),
-            speaking: false,
+            primary: TierTracker::default(),
+            secondary: TierTracker::default(),
             utterance_last_speech: None,
             pending: Vec::with_capacity(window_samples),
             pending_start: None,
             expected_next: None,
-            window_buf: Vec::with_capacity(window_samples),
             pending_marks: VecDeque::new(),
             lag: LagTracker::default(),
             origin: Instant::now(),
@@ -216,7 +165,7 @@ impl<S: ProbScorer> VadDetector<S> {
     /// Whether the detector is currently inside a spoken segment.
     #[must_use]
     pub const fn is_speaking(&self) -> bool {
-        self.speaking
+        self.utterance_last_speech.is_some()
     }
 
     /// Whether the detector is currently lagging behind real time.
@@ -260,97 +209,69 @@ impl<S: ProbScorer> VadDetector<S> {
         batch
     }
 
-    fn handle_discontinuity(&mut self, at: TrackAt, out: &mut Vec<Activity>) {
-        // Never stitch audio across a gap or backward seek.
+    fn reset_audio(&mut self) {
         self.pending.clear();
         self.pending_start = None;
         self.scorer.reset();
         self.lag.reset();
-
-        if self.speaking {
-            let ended_at = self.utterance_last_speech.unwrap_or(TrackAt::ZERO);
-            let min_silence = self.secondary.map_or(self.config.primary.min_silence, |s| {
-                self.config.primary.min_silence.max(s.tier.min_silence)
-            });
-            let backward = self
-                .expected_next
-                .is_some_and(|exp| at.as_duration() < exp.as_duration());
-            let gap = self.expected_next.map_or(Duration::ZERO, |exp| {
-                at.as_duration().saturating_sub(exp.as_duration())
-            });
-            if backward || gap >= min_silence {
-                self.speaking = false;
-                self.utterance_last_speech = None;
-                self.primary.reset();
-                if let Some(secondary) = self.secondary.as_mut() {
-                    secondary.reset();
-                }
-                out.push(Activity::EndedAt(ended_at));
-            }
-        } else {
-            self.primary.reset();
-            if let Some(secondary) = self.secondary.as_mut() {
-                secondary.reset();
-            }
-        }
     }
 
-    fn score_window(&mut self, window_start: TrackAt, out: &mut Vec<Activity>) -> bool {
-        let window_dur = self.config.sample_rate.window_duration();
-        let window_end = TrackAt(window_start.as_duration().saturating_add(window_dur));
+    fn reset_tiers(&mut self) {
+        self.primary = TierTracker::default();
+        self.secondary = TierTracker::default();
+        self.utterance_last_speech = None;
+    }
 
-        let score = self.scorer.score(&self.window_buf, self.config.sample_rate);
-        let prob = match score {
-            Ok(p) if p.is_finite() && (0.0..=1.0).contains(&p) => p,
-            Ok(p) => {
-                self.stop_with_error(
-                    VadError::Inference(format!("speech probability out of [0.0, 1.0]: {p}")),
-                    out,
-                );
-                return false;
-            }
-            Err(err) => {
-                self.stop_with_error(err, out);
-                return false;
-            }
-        };
-
-        let primary_voiced = self.primary.step(prob, window_dur);
-        let secondary_voiced = self
-            .secondary
-            .as_mut()
-            .is_some_and(|s| s.step(prob, window_dur));
-
-        let now_speaking = self.primary.is_speaking()
-            || self
+    fn handle_discontinuity(&mut self, at: TrackAt, expected: TrackAt, out: &mut Vec<Activity>) {
+        self.reset_audio();
+        if let Some(end) = self.utterance_last_speech {
+            let hold = self.config.primary.min_silence;
+            let hold = self
+                .config
                 .secondary
-                .as_ref()
-                .is_some_and(TierTracker::is_speaking);
-
-        if !self.speaking && now_speaking {
-            self.speaking = true;
-            self.utterance_last_speech = Some(window_end);
-            out.push(Activity::Started);
-        } else if self.speaking && now_speaking {
-            if primary_voiced || secondary_voiced {
-                self.utterance_last_speech = Some(window_end);
+                .map_or(hold, |tier| hold.max(tier.min_silence));
+            if at >= expected && at.0.saturating_sub(expected.0) < hold {
+                return;
             }
-        } else if self.speaking && !now_speaking {
-            self.speaking = false;
-            let ended_at = self.utterance_last_speech.take().unwrap_or(window_end);
-            out.push(Activity::EndedAt(ended_at));
+            out.push(Activity::EndedAt(end));
         }
-
-        true
+        self.reset_tiers();
     }
 
-    fn stop_with_error(&mut self, err: VadError, out: &mut Vec<Activity>) {
-        self.last_error = Some(err);
+    fn score_window(&mut self, start: TrackAt, out: &mut Vec<Activity>) -> Result<(), VadError> {
+        let rate = self.config.sample_rate;
+        let prob = self.scorer.score(&self.pending, rate)?;
+        if !(0.0..=1.0).contains(&prob) {
+            return Err(VadError::Inference(format!(
+                "speech probability out of [0.0, 1.0]: {prob}"
+            )));
+        }
+        let window = rate.window_duration();
+        let primary = self.primary.step(self.config.primary, prob, window);
+        let secondary = self
+            .config
+            .secondary
+            .is_some_and(|tier| self.secondary.step(tier, prob, window));
+        if primary || secondary {
+            let end = TrackAt(start.0.saturating_add(window));
+            if self.utterance_last_speech.replace(end).is_none() {
+                out.push(Activity::Started);
+            }
+        } else if !self.primary.speaking
+            && !self.secondary.speaking
+            && let Some(end) = self.utterance_last_speech.take()
+        {
+            out.push(Activity::EndedAt(end));
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, out: &mut Vec<Activity>) {
         self.lifecycle = Lifecycle::Stopped;
-        self.speaking = false;
         self.utterance_last_speech = None;
         self.pending.clear();
         self.pending_start = None;
+        self.expected_next = None;
         out.push(Activity::Stopped);
     }
 
@@ -375,7 +296,7 @@ impl<S: ProbScorer> VadDetector<S> {
         if let Some(expected) = self.expected_next
             && at.as_duration().abs_diff(expected.as_duration()) > CONTIGUITY_TOLERANCE
         {
-            self.handle_discontinuity(at, &mut out);
+            self.handle_discontinuity(at, expected, &mut out);
         }
 
         let rate = self.config.sample_rate;
@@ -388,69 +309,29 @@ impl<S: ProbScorer> VadDetector<S> {
             out.push(Activity::Lagging { behind });
         }
 
-        let window_samples = rate.window_samples();
-        let window_dur = rate.window_duration();
-        let mut cursor = 0usize;
-
-        // Complete a partial buffered window without copying the entire input.
-        if !self.pending.is_empty() {
-            let need = window_samples.saturating_sub(self.pending.len());
-            let take = need.min(pcm.len());
-            if let Some(head) = pcm.get(..take) {
-                self.pending
-                    .extend(head.iter().map(|&sample| f32::from(sample) / 32_768.0));
+        let size = rate.window_samples();
+        let mut rest = pcm;
+        while !rest.is_empty() {
+            let start = *self.pending_start.get_or_insert_with(|| {
+                let offset = rate.duration_of_samples(pcm.len() - rest.len());
+                TrackAt(at.0.saturating_add(offset))
+            });
+            let take = (size - self.pending.len()).min(rest.len());
+            let (samples, tail) = rest.split_at(take);
+            self.pending
+                .extend(samples.iter().map(|&s| f32::from(s) / 32_768.0));
+            if self.pending.len() < size {
+                break;
             }
-            cursor = take;
-            if self.pending.len() == window_samples {
-                let win_start = self.pending_start.unwrap_or(at);
-                self.window_buf.clear();
-                self.window_buf.extend_from_slice(&self.pending);
-                self.pending.clear();
-                self.pending_start = None;
-                if !self.score_window(win_start, &mut out) {
-                    return out;
-                }
-            }
-        }
-
-        // Process full windows straight out of `pcm` in O(n) time without front-draining.
-        while pcm.len().saturating_sub(cursor) >= window_samples {
-            let win_start = TrackAt(
-                at.as_duration()
-                    .saturating_add(rate.duration_of_samples(cursor)),
-            );
-            self.window_buf.clear();
-            if let Some(slice) = pcm.get(cursor..cursor.saturating_add(window_samples)) {
-                self.window_buf
-                    .extend(slice.iter().map(|&sample| f32::from(sample) / 32_768.0));
-            }
-            cursor = cursor.saturating_add(window_samples);
-            if !self.score_window(win_start, &mut out) {
+            if let Err(error) = self.score_window(start, &mut out) {
+                self.last_error = Some(error);
+                self.stop(&mut out);
                 return out;
             }
+            self.pending.clear();
+            self.pending_start = None;
+            rest = tail;
         }
-
-        // Retain strictly fewer than `window_samples` leftover samples.
-        if cursor < pcm.len() {
-            let rem_start = TrackAt(
-                at.as_duration()
-                    .saturating_add(rate.duration_of_samples(cursor)),
-            );
-            if self.pending.is_empty() {
-                self.pending_start = Some(rem_start);
-            } else if self.pending_start.is_none() {
-                self.pending_start = Some(TrackAt(at.as_duration().saturating_add(
-                    window_dur.saturating_sub(
-                        rate.duration_of_samples(window_samples.saturating_sub(self.pending.len())),
-                    ),
-                )));
-            }
-            if let Some(tail) = pcm.get(cursor..) {
-                self.pending
-                    .extend(tail.iter().map(|&sample| f32::from(sample) / 32_768.0));
-            }
-        }
-
         self.expected_next = Some(TrackAt(track_end));
         out
     }
@@ -476,16 +357,10 @@ impl<S: ProbScorer> VadDetector<S> {
         if matches!(self.lifecycle, Lifecycle::Stopped) {
             return out;
         }
-        if self.speaking {
-            self.speaking = false;
-            let ended_at = self.utterance_last_speech.take().unwrap_or(TrackAt::ZERO);
-            out.push(Activity::EndedAt(ended_at));
+        if let Some(end) = self.utterance_last_speech {
+            out.push(Activity::EndedAt(end));
         }
-        self.lifecycle = Lifecycle::Stopped;
-        self.pending.clear();
-        self.pending_start = None;
-        self.expected_next = None;
-        out.push(Activity::Stopped);
+        self.stop(&mut out);
         out
     }
 
@@ -503,18 +378,10 @@ impl<S: ProbScorer> VadDetector<S> {
     /// Reset buffered audio, tier state, lag state, errors, and scorer
     /// recurrent state, returning the detector to active operation.
     pub fn reset(&mut self) {
-        self.scorer.reset();
-        self.primary.reset();
-        if let Some(secondary) = self.secondary.as_mut() {
-            secondary.reset();
-        }
-        self.speaking = false;
-        self.utterance_last_speech = None;
-        self.pending.clear();
-        self.pending_start = None;
+        self.reset_audio();
+        self.reset_tiers();
         self.expected_next = None;
         self.pending_marks.clear();
-        self.lag.reset();
         self.origin = Instant::now();
         self.lifecycle = Lifecycle::Active;
         self.last_error = None;

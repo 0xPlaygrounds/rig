@@ -515,7 +515,8 @@ fn discard_unsaved(
     paths: Res<SessionPaths>,
     (run, scratch): (Option<Res<LauncherRun>>, Option<Res<Scratch>>),
 ) {
-    let exits: Vec<&AppExit> = exits.read().collect();
+    let failed = exits.read().any(|exit| !exit.is_success());
+    exits.clear();
     let runs_again = matches!(
         reason.as_deref(),
         Some(ExitReason::Reload | ExitReason::Switch(_))
@@ -528,7 +529,7 @@ fn discard_unsaved(
     if !discard {
         return;
     }
-    if !exits.iter().all(|exit| exit.is_success())
+    if failed
         && let Some(run) = run
         && let Some(log) = scratch.and_then(|scratch| scratch.log())
     {
@@ -667,14 +668,6 @@ pub struct DeleteSession(pub SessionId);
 #[derive(Message, Clone, Debug)]
 pub struct SessionDeleted(pub SessionId);
 
-/// A session marked deleting whose launcher lock is held, ensuring no
-/// other rig opens, rewrites or deletes it while its store and directory
-/// are removed.
-struct DeletingSession {
-    session: SessionDir,
-    lock: File,
-}
-
 fn delete_session(
     delete: On<DeleteSession>,
     (paths, stores): (Res<SessionPaths>, Res<StoreOpener>),
@@ -687,15 +680,8 @@ fn delete_session(
     let done = hold_stopped(&paths, &session).and_then(|lock| {
         session
             .mark_deleting()
-            .map_err(SessionError::from)
-            .and_then(|()| {
-                let deleting = DeletingSession {
-                    session: session.clone(),
-                    lock,
-                };
-                finish_delete(deleting, &stores)
-            })
-            .map_err(|failure| failure.to_string())
+            .map_err(|failure| failure.to_string())?;
+        finish_delete(&session, lock, &stores).map_err(|failure| failure.to_string())
     });
     match done {
         Ok(()) => {
@@ -710,21 +696,50 @@ fn delete_session(
     }
 }
 
-/// Removes the session in `deleting`, marked deleting while its launcher
+/// Removes `session`, marked deleting while its launcher
 /// lock is held: destroys everything its store holds, then removes its
 /// directory as [`SessionDir::remove_locked`] does, detached to a private
 /// trash path while still locked. Running it again after a crash
 /// finishes it. A session in the layout before `rig-session/2` has nothing
 /// outside it.
-fn finish_delete(deleting: DeletingSession, stores: &StoreOpener) -> Result<(), SessionError> {
-    let DeletingSession { session, lock } = deleting;
-    match (stores.open)(&session) {
+fn finish_delete(
+    session: &SessionDir,
+    lock: File,
+    stores: &StoreOpener,
+) -> Result<(), SessionError> {
+    match stores.open(session) {
         Ok(store) => store.destroy()?,
         Err(SessionError::OldLayout) => {}
         Err(failure) => return Err(failure),
     }
     session.remove_locked(lock)?;
     Ok(())
+}
+
+/// Returns the id to announce only after removal. A locked or vanished
+/// directory needs no action from this run.
+fn recover_delete(
+    session: &SessionDir,
+    stores: &StoreOpener,
+) -> Result<Option<SessionId>, SessionError> {
+    use rig_harness_protocol::fs::optional;
+    if session.is_deleting_trash() {
+        if session.runs_elsewhere() {
+            return Ok(None);
+        }
+        let id = session.deleting_trash_id();
+        optional(fs::remove_dir_all(session.path()))?;
+        return Ok(id);
+    }
+    if session.is_deleting()
+        && let Some(lock) = optional(session.hold_existing())?.flatten()
+        // Another rig may have finished the delete before we acquired the lock.
+        && session.is_deleting()
+    {
+        finish_delete(session, lock, stores)?;
+        return Ok(session.id());
+    }
+    Ok(None)
 }
 
 /// Finishes the deletes a crash cut short: every session of the app's
@@ -748,63 +763,12 @@ fn finish_deletes(
         if session.path() == paths.path() {
             continue;
         }
-        if session.is_deleting_trash() {
-            if session.runs_elsewhere() {
-                continue;
-            }
-            let id = session.deleting_trash_id();
-            match rig_harness_protocol::fs::optional(fs::remove_dir_all(session.path())) {
-                Ok(_) => {
-                    if let Some(id) = id {
-                        deleted.write(SessionDeleted(id));
-                    }
-                }
-                Err(failure) => {
-                    notices.write(Notice::warn(
-                        None,
-                        format!(
-                            "Could not finish deleting the session in {}: {failure}.",
-                            session.path().display()
-                        ),
-                    ));
-                }
-            }
-            continue;
-        }
-        if !session.is_deleting() {
-            continue;
-        }
-        let lock = match session.hold_existing() {
-            Ok(Some(lock)) => lock,
-            Ok(None) => continue,
-            Err(failure) if failure.kind() == io::ErrorKind::NotFound => continue,
-            Err(failure) => {
-                notices.write(Notice::warn(
-                    None,
-                    format!(
-                        "Could not finish deleting the session in {}: {failure}.",
-                        session.path().display()
-                    ),
-                ));
-                continue;
-            }
-        };
-        // Recheck under the held lock in case another rig finished deleting
-        // it before we acquired the lock.
-        if !session.is_deleting() {
-            continue;
-        }
-        let id = session.id();
-        let deleting = DeletingSession {
-            session: session.clone(),
-            lock,
-        };
-        match (finish_delete(deleting, &stores), id) {
-            (Ok(()), Some(id)) => {
+        match recover_delete(&session, &stores) {
+            Ok(Some(id)) => {
                 deleted.write(SessionDeleted(id));
             }
-            (Ok(()), None) => {}
-            (Err(failure), _) => {
+            Ok(None) => {}
+            Err(failure) => {
                 notices.write(Notice::warn(
                     None,
                     format!(

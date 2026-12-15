@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use rig_harness::rig_core::error::ErrorReport;
 
-use crate::harness::{Event, LossyLines, Prompt, Steer, failure};
+use crate::harness::{Event, LossyLines, Part, Prompt, Steer, failure};
 
 /// Why a request failed.
 #[derive(Debug, PartialEq, Eq)]
@@ -164,6 +164,19 @@ pub(crate) trait RpcCodec {
     /// Whether each message carries `jsonrpc: "2.0"`.
     const VERSIONED: bool;
 
+    /// The id in the response to turn/start and whether interrupt requires it.
+    const TURN_ID: &'static str;
+    const NEEDS_TURN_ID: bool;
+
+    /// Session fields for each turn command and, for a start, its options.
+    fn command(session: &str, start: Option<&Prompt>) -> serde_json::Map<String, Value>;
+
+    /// How a rejection of turn/start is reported.
+    fn refused(why: RpcError) -> ErrorReport;
+
+    /// Take the completion, including one received during a request.
+    fn take_end(&mut self) -> Option<Event>;
+
     /// Returns `Some(payload)` to reply immediately to a request of the
     /// program's, or `None` when the codec deferred the reply over `Wire`.
     fn decide(&mut self, id: &Value, method: &str, params: &Value) -> Option<Value>;
@@ -173,7 +186,7 @@ pub(crate) trait RpcCodec {
 }
 
 /// The next cancel-safe item ready on a [`Wire`].
-pub(crate) enum WireEvent {
+enum WireEvent {
     /// An incoming JSON-RPC message from the program.
     Message(Value),
     /// A deferred JSON-RPC reply ready to be written back to the program.
@@ -185,8 +198,8 @@ pub(crate) enum WireEvent {
 /// their own numbering, and `codec` reads what it says.
 pub(crate) struct Wire<R, W, C> {
     transport: Transport<R, W>,
-    pub(crate) events: mpsc::UnboundedSender<Event>,
-    pub(crate) codec: C,
+    events: mpsc::UnboundedSender<Event>,
+    codec: C,
     replies: Option<mpsc::UnboundedReceiver<(Value, Value)>>,
 }
 
@@ -219,7 +232,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, C: RpcCodec> Wire<R, W, C> {
 
     /// Waits for the next incoming message or deferred reply without performing
     /// any write. Cancel-safe for use in `tokio::select!`.
-    pub(crate) async fn next(&mut self) -> Result<WireEvent, RpcError> {
+    async fn next(&mut self) -> Result<WireEvent, RpcError> {
         tokio::select! {
             message = self.transport.next_object() => message.map(WireEvent::Message),
             Some((id, answer)) = async {
@@ -234,7 +247,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, C: RpcCodec> Wire<R, W, C> {
     /// Handles one [`WireEvent`]: sends a deferred reply, answers (or defers)
     /// a request of the program's, or emits notification events. Returns the
     /// response message if it answers `awaiting`.
-    pub(crate) async fn process(
+    async fn process(
         &mut self,
         event: WireEvent,
         awaiting: Option<u64>,
@@ -280,24 +293,91 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, C: RpcCodec> Wire<R, W, C> {
         }
     }
 
-    /// Waits between turns for the next prompt while servicing incoming wire
-    /// events, declining idle steers, and recording any preemptive stops.
-    pub(crate) async fn next_prompt(
+    /// Service idle requests and run one turn per prompt. A turn can end
+    /// while waiting for any of the three turn requests to be acknowledged.
+    pub(crate) async fn turns(
         &mut self,
-        prompts: &mut mpsc::UnboundedReceiver<Prompt>,
-        steers: &mut mpsc::UnboundedReceiver<Steer>,
-        stops: &mut mpsc::UnboundedReceiver<u64>,
-        stopped: &mut u64,
-    ) -> Result<Option<Prompt>, RpcError> {
+        session: String,
+        mut prompts: mpsc::UnboundedReceiver<Prompt>,
+        mut steers: mpsc::UnboundedReceiver<Steer>,
+        mut stops: mpsc::UnboundedReceiver<u64>,
+        mut input: impl FnMut(&[Part]) -> Result<Vec<Value>, String>,
+    ) -> Result<(), ErrorReport> {
+        let _ = self.events.send(Event::Saved(session.clone()));
+        let (mut number, mut stopped) = (0u64, 0u64);
         loop {
-            tokio::select! {
+            let prompt = tokio::select! {
                 biased;
-                prompt = prompts.recv() => return Ok(prompt),
+                prompt = prompts.recv() => match prompt {
+                    Some(prompt) => prompt,
+                    None => return Ok(()),
+                },
                 Some(steer) = steers.recv() => {
                     let _ = steer.taken.send(Err("no turn is running".to_owned()));
+                    continue;
                 }
-                Some(stop) = stops.recv() => *stopped = (*stopped).max(stop),
-                event = self.next() => { self.process(event?, None).await?; }
+                Some(stop) = stops.recv() => { stopped = stopped.max(stop); continue; }
+                event = self.next() => { self.process(event?, None).await?; continue; }
+            };
+            number += 1;
+            let mut interrupt = number <= stopped;
+            let mut start = C::command(&session, Some(&prompt));
+            start.insert(
+                "input".into(),
+                input(&prompt.parts).map_err(failure)?.into(),
+            );
+            let _ = self.codec.take_end();
+            let started = match self.request("turn/start", start.into()).await {
+                Ok(result) => result,
+                Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
+                Err(why) => {
+                    if self.events.send(Event::Refused(C::refused(why))).is_err() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
+            let id = started.pointer(C::TURN_ID);
+            let done = loop {
+                if let Some(done) = self.codec.take_end() {
+                    break done;
+                }
+                if std::mem::take(&mut interrupt) && (id.is_some() || !C::NEEDS_TURN_ID) {
+                    let mut asked = C::command(&session, None);
+                    if let Some(id) = id {
+                        asked.insert("turnId".into(), id.clone());
+                    }
+                    if let Err(RpcError::Closed) =
+                        self.request("turn/interrupt", asked.into()).await
+                    {
+                        return Err(RpcError::Closed.into());
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    Some(stop) = stops.recv() => {
+                        stopped = stopped.max(stop);
+                        interrupt = stop == number;
+                    }
+                    event = self.next() => { self.process(event?, None).await?; }
+                    Some(steer) = steers.recv() => {
+                        let taken = match (id.and_then(Value::as_str), input(&steer.parts)) {
+                            (Some(id), Ok(parts)) => {
+                                let mut params = C::command(&session, None);
+                                params.insert("expectedTurnId".into(), id.into());
+                                params.insert("input".into(), parts.into());
+                                self.request("turn/steer", params.into()).await.map(drop).map_err(String::from)
+                            }
+                            (None, _) => Err("the turn has no id".to_owned()),
+                            (_, Err(why)) => Err(why),
+                        };
+                        let _ = steer.taken.send(taken);
+                    }
+                }
+            };
+            if self.events.send(done).is_err() {
+                return Ok(());
             }
         }
     }

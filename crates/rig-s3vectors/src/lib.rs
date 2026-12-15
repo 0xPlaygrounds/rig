@@ -11,16 +11,15 @@ use aws_sdk_s3vectors::{
     Client,
     types::{PutInputVector, VectorData},
 };
-use aws_smithy_types::Document;
+use aws_smithy_types::{Document, Number};
 use rig_core::{
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
         request::{DynamicSearchFilter, Filter, FilterError, SearchFilter, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -41,53 +40,33 @@ impl SearchFilter for S3SearchFilter {
     type Value = aws_smithy_types::Document;
 
     fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(document_comparison(key, "$eq", value))
+        Self(field(key.as_ref(), field("$eq", value)))
     }
 
     fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(document_comparison(key, "$gt", value))
+        Self(field(key.as_ref(), field("$gt", value)))
     }
 
     fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(document_comparison(key, "$lt", value))
+        Self(field(key.as_ref(), field("$lt", value)))
     }
 
     fn and(self, rhs: Self) -> Self {
-        Self(document_object([(
-            "$and",
-            Document::Array(vec![self.0, rhs.0]),
-        )]))
+        Self(field("$and", Document::Array(vec![self.0, rhs.0])))
     }
 
     fn or(self, rhs: Self) -> Self {
-        Self(document_object([(
-            "$or",
-            Document::Array(vec![self.0, rhs.0]),
-        )]))
+        Self(field("$or", Document::Array(vec![self.0, rhs.0])))
     }
 }
 
-/// Builds an object document from the given entries.
-fn document_object<K>(entries: impl IntoIterator<Item = (K, Document)>) -> Document
-where
-    K: Into<String>,
-{
-    Document::Object(
-        entries
-            .into_iter()
-            .map(|(key, value)| (key.into(), value))
-            .collect(),
-    )
-}
-
-/// Builds the `{ key: { op: value } }` comparison shape.
-fn document_comparison(key: impl AsRef<str>, op: &str, value: Document) -> Document {
-    document_object([(key.as_ref(), document_object([(op, value)]))])
+fn field(key: impl Into<String>, value: Document) -> Document {
+    Document::Object(HashMap::from([(key.into(), value)]))
 }
 
 impl DynamicSearchFilter for S3SearchFilter {
     fn from_dynamic_filter(filter: Filter<serde_json::Value>) -> Result<Self, FilterError> {
-        Ok(filter.interpret_with(|value| json_value_to_document(&value)))
+        Ok(filter.interpret_with(json_value_to_document))
     }
 }
 
@@ -101,26 +80,20 @@ impl S3SearchFilter {
     }
 
     pub fn gte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(document_comparison(key, "$gte", value))
+        Self(field(key, field("$gte", value)))
     }
 
     pub fn lte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(document_comparison(key, "$lte", value))
+        Self(field(key, field("$lte", value)))
     }
 
     /// Matches records carrying `key`, rendered as `{"$exists": {key: true}}`.
     pub fn exists(key: impl Into<String>) -> Self {
-        let key = key.into();
-        Self(document_object([(
-            "$exists",
-            document_object([(key, Document::Bool(true))]),
-        )]))
+        Self(field("$exists", field(key, Document::Bool(true))))
     }
 
     pub fn not(self) -> Self {
-        Self(document_object([("$not", self.0)]))
+        Self(field("$not", self.0))
     }
 }
 
@@ -161,71 +134,6 @@ impl S3VectorsVectorStore {
     pub fn client(&self) -> &Client {
         &self.client
     }
-
-    /// Embeds the query and runs the S3Vectors query, discarding hits whose
-    /// reported distance is below any request threshold. Errors when the sample
-    /// count exceeds `i32::MAX` or a hit carries no distance.
-    async fn run_query(
-        &self,
-        req: &VectorSearchRequest<S3SearchFilter>,
-        return_metadata: bool,
-    ) -> Result<Vec<(f64, aws_sdk_s3vectors::types::QueryOutputVector)>, VectorStoreError> {
-        if req.samples() > i32::MAX as u64 {
-            return Err(VectorStoreError::SamplesOutOfRange {
-                requested: req.samples(),
-                max: i32::MAX as u64,
-            });
-        }
-
-        let embedding = self
-            .embedding_model
-            .embed_text(req.query())
-            .await?
-            .vec
-            .into_iter()
-            .map(|x| x as f32)
-            .collect();
-
-        let mut query_builder = self
-            .client
-            .query_vectors()
-            .query_vector(VectorData::Float32(embedding))
-            .top_k(req.samples() as i32)
-            .return_distance(true)
-            .vector_bucket_name(self.bucket_name())
-            .index_name(self.index_name());
-
-        if return_metadata {
-            query_builder = query_builder.return_metadata(true);
-        }
-
-        if let Some(filter) = req.filter() {
-            query_builder = query_builder.filter(filter.inner().clone());
-        }
-
-        let query = query_builder
-            .send()
-            .await
-            .map_err(VectorStoreError::datastore)?;
-
-        Ok(query
-            .vectors
-            .into_iter()
-            .map(|x| {
-                let distance = x.distance.ok_or_else(|| {
-                    VectorStoreError::DatastoreError("S3Vectors response missing distance".into())
-                })? as f64;
-
-                Ok((distance, x))
-            })
-            .collect::<Result<Vec<_>, VectorStoreError>>()?
-            .into_iter()
-            .filter(|(distance, _)| {
-                !req.threshold()
-                    .is_some_and(|threshold| *distance < threshold)
-            })
-            .collect())
-    }
 }
 
 impl InsertDocuments for S3VectorsVectorStore {
@@ -241,7 +149,7 @@ impl InsertDocuments for S3VectorsVectorStore {
                 };
                 let document =
                     serde_json::to_value(&document).map_err(VectorStoreError::JsonError)?;
-                let document = json_value_to_document(&document);
+                let document = json_value_to_document(document);
                 let vec = y.vec.into_iter().map(|item| item as f32).collect();
                 PutInputVector::builder()
                     .metadata(document)
@@ -266,27 +174,27 @@ impl InsertDocuments for S3VectorsVectorStore {
 
 /// Converts a JSON value into an SDK document. Numbers outside every supported
 /// representation become null.
-fn json_value_to_document(value: &Value) -> Document {
+fn json_value_to_document(value: Value) -> Document {
     match value {
         Value::Null => Document::Null,
-        Value::Bool(b) => Document::Bool(*b),
+        Value::Bool(b) => Document::Bool(b),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Document::Number(aws_smithy_types::Number::NegInt(i))
+                Document::Number(Number::NegInt(i))
             } else if let Some(u) = n.as_u64() {
-                Document::Number(aws_smithy_types::Number::PosInt(u))
+                Document::Number(Number::PosInt(u))
             } else if let Some(f) = n.as_f64() {
-                Document::Number(aws_smithy_types::Number::Float(f))
+                Document::Number(Number::Float(f))
             } else {
                 Document::Null
             }
         }
-        Value::String(s) => Document::String(s.clone()),
-        Value::Array(arr) => Document::Array(arr.iter().map(json_value_to_document).collect()),
+        Value::String(s) => Document::String(s),
+        Value::Array(arr) => Document::Array(arr.into_iter().map(json_value_to_document).collect()),
         Value::Object(obj) => Document::Object(
-            obj.iter()
-                .map(|(k, v)| (k.clone(), json_value_to_document(v)))
-                .collect::<HashMap<_, _>>(),
+            obj.into_iter()
+                .map(|(k, v)| (k, json_value_to_document(v)))
+                .collect(),
         ),
     }
 }
@@ -297,72 +205,89 @@ fn document_to_json_value(value: &Document) -> Value {
         Document::Null => Value::Null,
         Document::Bool(b) => Value::Bool(*b),
         Document::Number(n) => match n {
-            aws_smithy_types::Number::Float(f) => serde_json::Number::from_f64(*f)
+            Number::Float(f) => serde_json::Number::from_f64(*f)
                 .map_or_else(|| Value::String(f.to_string()), Value::Number),
-            aws_smithy_types::Number::NegInt(i) => {
-                serde_json::Value::Number(serde_json::Number::from(*i))
-            }
-            aws_smithy_types::Number::PosInt(u) => {
-                serde_json::Value::Number(serde_json::Number::from(*u))
-            }
+            Number::NegInt(i) => Value::from(*i),
+            Number::PosInt(u) => Value::from(*u),
         },
         Document::String(s) => Value::String(s.clone()),
         Document::Array(arr) => Value::Array(arr.iter().map(document_to_json_value).collect()),
-        Document::Object(obj) => {
-            let res = obj
-                .iter()
+        Document::Object(obj) => Value::Object(
+            obj.iter()
                 .map(|(k, v)| (k.clone(), document_to_json_value(v)))
-                .collect::<serde_json::Map<String, serde_json::Value>>();
-
-            serde_json::Value::Object(res)
-        }
+                .collect(),
+        ),
     }
 }
 
-impl VectorStoreIndex for S3VectorsVectorStore {
+impl ProjectedIndex for S3VectorsVectorStore {
     type Filter = S3SearchFilter;
 
     /// Returns matches scored by distance and keyed by vector key. The document
     /// is the stored [`CreateRecord`] metadata wrapper. Errors when a hit carries no
-    /// metadata or it does not deserialize into `T`.
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    /// metadata or it does not deserialize into the requested type.
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<S3SearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        self.run_query(&req, true)
-            .await?
-            .into_iter()
-            .map(|(distance, x)| {
-                let metadata_document = x.metadata.ok_or_else(|| {
-                    VectorStoreError::DatastoreError("S3Vectors response missing metadata".into())
-                })?;
-                let val = document_to_json_value(&metadata_document);
-                let metadata: T = rig_core::json_utils::from_value(&val)?;
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        if req.samples() > i32::MAX as u64 {
+            return Err(VectorStoreError::SamplesOutOfRange {
+                requested: req.samples(),
+                max: i32::MAX as u64,
+            });
+        }
 
-                Ok(VectorSearchResult {
-                    score: distance,
-                    id: x.key,
-                    document: metadata,
+        let embedding = req.embed_f32(&self.embedding_model).await?;
+        let mut query_builder = self
+            .client
+            .query_vectors()
+            .query_vector(VectorData::Float32(embedding))
+            .top_k(req.samples() as i32)
+            .return_distance(true)
+            .vector_bucket_name(self.bucket_name())
+            .index_name(self.index_name());
+
+        if P::WITH_DOCUMENT {
+            query_builder = query_builder.return_metadata(true);
+        }
+
+        if let Some(filter) = req.filter() {
+            query_builder = query_builder.filter(filter.inner().clone());
+        }
+
+        let query = query_builder
+            .send()
+            .await
+            .map_err(VectorStoreError::datastore)?;
+
+        // Validate the response before decoding any metadata.
+        let mut hits = Vec::new();
+        for vector in query.vectors {
+            let distance = vector.distance.ok_or_else(|| {
+                VectorStoreError::DatastoreError("S3Vectors response missing distance".into())
+            })? as f64;
+            if req
+                .threshold()
+                .is_some_and(|threshold| distance < threshold)
+            {
+                continue;
+            }
+            hits.push((distance, vector));
+        }
+        hits.into_iter()
+            .map(|(distance, vector)| {
+                P::project(distance, vector.key, || {
+                    let metadata = vector.metadata.ok_or_else(|| {
+                        VectorStoreError::DatastoreError(
+                            "S3Vectors response missing metadata".into(),
+                        )
+                    })?;
+                    Ok(rig_core::json_utils::from_value(&document_to_json_value(
+                        &metadata,
+                    ))?)
                 })
             })
             .collect()
-    }
-
-    /// Like `top_n` but returns distances and vector keys without requesting
-    /// metadata.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<S3SearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        Ok(self
-            .run_query(&req, false)
-            .await?
-            .into_iter()
-            .map(|(distance, x)| VectorSearchIdResult {
-                score: distance,
-                id: x.key,
-            })
-            .collect())
     }
 }
 

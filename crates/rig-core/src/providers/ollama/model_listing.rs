@@ -38,15 +38,6 @@ impl From<ListModelEntry> for ModelInfo {
     }
 }
 
-impl OllamaConfig {
-    /// The model-listing wire.
-    pub(crate) fn models(&self) -> Models {
-        Models {
-            provider: self.clone(),
-        }
-    }
-}
-
 /// The model-listing wire: `GET /api/tags`, unpaged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Models {

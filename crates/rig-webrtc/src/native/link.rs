@@ -57,7 +57,7 @@ impl Channel {
             let opened = |cx: &mut Context<'_>| {
                 self.shared.poll(cx, |peer| match &peer.stack.state {
                     state if state.open && !state.messages.is_empty() => Poll::Ready(Ok(())),
-                    state if state.ended || state.shut => Poll::Ready(Err(Error::Closed)),
+                    state if state.channel_closed() => Poll::Ready(Err(Error::Closed)),
                     state if state.open => Poll::Ready(Ok(())),
                     _ => Poll::Pending,
                 })
@@ -92,7 +92,7 @@ impl<L: Lane> Link<String, String, L> for ChannelLink<L> {
             let state = &mut peer.stack.state;
             match state.message() {
                 Some(text) => Poll::Ready(Ok(Recv::Frame(L::MAIN, text))),
-                None if state.ended || state.shut => Poll::Ready(Ok(Recv::Closed(None))),
+                None if state.channel_closed() => Poll::Ready(Ok(Recv::Closed(None))),
                 None => Poll::Pending,
             }
         })
@@ -104,15 +104,14 @@ impl<L: Lane> Link<String, String, L> for ChannelLink<L> {
         _lane: L,
     ) -> Poll<Result<(), ProviderError>> {
         self.0.shared.poll(cx, |peer| {
-            if peer.stack.state.ended || peer.stack.state.shut {
+            if peer.stack.state.channel_closed() {
                 return Poll::Ready(Err(Error::Closed));
             }
-            match peer.roomy() {
-                Ok(true) => Poll::Ready(Ok(())),
-                // Woken when the stack reports the buffer low again.
-                Ok(false) => Poll::Pending,
-                Err(error) => Poll::Ready(Err(error)),
+            // Woken when the stack reports the buffer low again.
+            if !peer.roomy()? {
+                return Poll::Pending;
             }
+            Poll::Ready(Ok(()))
         })
     }
 

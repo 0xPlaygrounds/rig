@@ -86,11 +86,11 @@ impl Wire for GenerateContent {
         request: CompletionRequest,
         _mode: Mode,
     ) -> Result<GenerateContentRequest, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-        let body = rest::request_body(&request, self, &model, None, |body| {
+        let model = request.model.as_deref().unwrap_or(&self.model);
+        let body = rest::request_body(&request, self, model, None, |body| {
             body.insert("model".to_owned(), format!("models/{model}").into());
         })?;
-        Ok(crate::rest::from_rest(serde_json::to_value(&body)?)?)
+        Ok(crate::rest::from_rest(body.into_deserializer())?)
     }
 
     fn decoder(&self) -> Self::Decoder {
@@ -196,7 +196,7 @@ pub(crate) fn unary(
 ) -> Result<Opened<GenerateContentChunk>, ProviderError> {
     let chunk = rest_chunk(response)?;
     let document = Value::Object(chunk.0.clone());
-    Ok(Opened::new(futures::stream::iter([Ok(chunk)])).with_document(document))
+    Ok(Opened::once(Ok(chunk)).with_document(document))
 }
 
 /// Preserves tonic status display text with the RPC code, which decides

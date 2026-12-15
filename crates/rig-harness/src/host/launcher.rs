@@ -382,9 +382,8 @@ fn say_refusal(why: &str) -> String {
     said
 }
 
-/// Exits a refused run as its exit effect would, without the agent loop,
-/// which stays held until the app is gone.
-fn exit_held(
+/// Exits a refused or unstarted run while the agent loop is held.
+pub(crate) fn exit_held(
     reason: Option<Res<ExitReason>>,
     mut exits: MessageWriter<AppExit>,
     mut exited: Local<bool>,

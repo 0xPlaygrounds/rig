@@ -10,6 +10,7 @@
 //! leaves a broken file. Plugin crates live outside every workspace, so
 //! making one never touches the rig repository or a project.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::Path;
 use std::process::ExitCode;
@@ -152,13 +153,12 @@ fn new(home: &Home, name: &str, source: Option<&Path>) -> Result<(), Box<dyn Err
             quoted_path(&home.target())
         ),
     )?;
-    let keys = [
-        ("crate", name.to_owned()),
-        ("path", format!("plugins/{name}")),
-        ("plugin", format!("{library}::{type_name}")),
-    ];
+    let mut extra = Table::new();
+    extra.insert("crate", value(name));
+    extra.insert("path", value(format!("plugins/{name}")));
+    extra.insert("plugin", value(format!("{library}::{type_name}")));
     let comment = format!("Made by `rig plugin new {name}`.");
-    if let Err(failure) = add_extra(home, &keys, &comment, &source) {
+    if let Err(failure) = add_extra(home, extra, &comment, &source) {
         fs::remove_dir_all(&directory).ok();
         return Err(failure);
     }
@@ -193,51 +193,34 @@ fn add(
     flags: &[&str],
     source: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut given: Vec<(&str, &str)> = Vec::new();
+    const SOURCE_KEYS: [&str; 5] = ["path", "git", "version", "branch", "rev"];
+    let mut given = BTreeMap::new();
     let mut words = flags.iter();
     while let Some(&flag) = words.next() {
-        let key = match flag {
-            "--path" | "--git" | "--branch" | "--rev" | "--version" | "--crate" => {
-                flag.trim_start_matches('-')
-            }
-            other => {
+        let key = match flag.strip_prefix("--") {
+            Some(key) if key == "crate" || SOURCE_KEYS.contains(&key) => key,
+            _ => {
                 return Err(format!(
-                    "`rig plugin add` takes no `{other}`; `rig plugin --help` lists its flags"
+                    "`rig plugin add` takes no `{flag}`; `rig plugin --help` lists its flags"
                 )
                 .into());
             }
         };
         let text = words.next().copied().unwrap_or_default();
-        if text.is_empty() || text.starts_with("--") {
-            let not = if text.is_empty() {
-                String::new()
-            } else {
-                format!(", not `{text}`")
-            };
-            return Err(format!("{flag} needs a value{not}").into());
+        if text.is_empty() {
+            return Err(format!("{flag} needs a value").into());
         }
-        if given.iter().any(|(other, _)| *other == key) {
+        if text.starts_with("--") {
+            return Err(format!("{flag} needs a value, not `{text}`").into());
+        }
+        if given.insert(key, text).is_some() {
             return Err(format!("{flag} is given more than once").into());
         }
-        given.push((key, text));
     }
-    let get = |key: &str| {
-        given
-            .iter()
-            .find(|(other, _)| *other == key)
-            .map(|(_, text)| *text)
-    };
-    let mut keys: Vec<(&str, String)> = Vec::new();
-    match (get("path"), get("git"), get("version")) {
-        (Some(path), None, None) => {
-            let directory = fs::canonicalize(path)?;
-            let text = directory
-                .to_str()
-                .ok_or_else(|| format!("{} is not UTF-8", directory.display()))?;
-            keys.push(("path", text.to_owned()));
-        }
-        (None, Some(url), None) => keys.push(("git", url.to_owned())),
-        (None, None, Some(version)) => keys.push(("version", version.to_owned())),
+    let get = |key: &str| given.get(key).copied();
+    let path = match (get("path"), get("git"), get("version")) {
+        (Some(path), None, None) => Some(fs::canonicalize(path)?),
+        (None, Some(_), None) | (None, None, Some(_)) => None,
         (None, None, None) => {
             return Err(
                 "give the crate's source: one of --path <dir>, --git <url> or --version <req>"
@@ -245,28 +228,37 @@ fn add(
             );
         }
         _ => return Err("give only one of --path, --git and --version".into()),
+    };
+    if let Some(directory) = &path {
+        let text = directory
+            .to_str()
+            .ok_or_else(|| format!("{} is not UTF-8", directory.display()))?;
+        given.insert("path", text);
     }
-    match (get("branch"), get("rev")) {
-        (Some(_), Some(_)) => return Err("give --branch or --rev, not both".into()),
-        (None, None) => {}
-        _ if get("git").is_none() => return Err("--branch and --rev only go with --git".into()),
-        (branch, rev) => {
-            keys.extend(branch.map(|branch| ("branch", branch.to_owned())));
-            keys.extend(rev.map(|rev| ("rev", rev.to_owned())));
+    if given.contains_key("branch") && given.contains_key("rev") {
+        return Err("give --branch or --rev, not both".into());
+    }
+    if !given.contains_key("git") && (given.contains_key("branch") || given.contains_key("rev")) {
+        return Err("--branch and --rev only go with --git".into());
+    }
+    let krate = given
+        .remove("crate")
+        .map(str::to_owned)
+        .or_else(|| {
+            let manifest = Manifest::read(path.as_deref()?).ok()?;
+            manifest.string(&["package", "name"])
+        })
+        .unwrap_or_else(|| type_path.split("::").next().unwrap_or_default().to_owned());
+    let mut extra = Table::new();
+    extra.insert("crate", value(krate));
+    extra.insert("plugin", value(type_path));
+    for key in SOURCE_KEYS {
+        if let Some(&text) = given.get(key) {
+            extra.insert(key, value(text));
         }
     }
-    let root = type_path.split("::").next().unwrap_or_default();
-    let krate = match (get("crate"), keys.first()) {
-        (Some(krate), _) => krate.to_owned(),
-        (None, Some(("path", directory))) => Manifest::read(Path::new(directory))
-            .ok()
-            .and_then(|manifest| manifest_string(&manifest, &["package", "name"]))
-            .unwrap_or_else(|| root.to_owned()),
-        (None, _) => root.to_owned(),
-    };
-    keys.splice(0..0, [("crate", krate), ("plugin", type_path.to_owned())]);
     let comment = format!("Added by `rig plugin add {type_path}`.");
-    let added = add_extra(home, &keys, &comment, &RigSource::detect(source)?)?;
+    let added = add_extra(home, extra, &comment, &RigSource::detect(source)?)?;
     println!(
         "Added `{type_path}` ({}) to {}.\n\
          `rig plugin check --build` builds the agent with it; /reload in the agent,\n\
@@ -291,28 +283,24 @@ fn add(
 fn remove(home: &Home, type_path: &str) -> Result<(), Box<dyn Error>> {
     let path = home.settings();
     let (_, directory) = config::edit(&path, |file| -> Result<_, Box<dyn Error>> {
-        let mut plugins = file
+        let plugins = file
             .document
             .get_mut("plugins")
             .and_then(Item::as_table_like_mut);
-        let tables = plugins
-            .as_deref_mut()
-            .and_then(|plugins| plugins.get_mut("extra"))
-            .and_then(Item::as_array_of_tables_mut);
-        let found = tables.and_then(|tables| {
-            let at = tables
-                .iter()
-                .position(|table| table.get("plugin").and_then(Item::as_str) == Some(type_path))?;
-            let table = tables.get(at)?;
-            let directory = (table.get("path").and_then(Item::as_str)).map(str::to_owned);
-            let krate = (table.get("crate").and_then(Item::as_str)).map(str::to_owned);
-            let prefix = table.decor().prefix().and_then(|it| it.as_str());
-            let kept = kept_comments(prefix.unwrap_or_default());
-            let position = table.position();
+        let removed = plugins.and_then(|plugins| {
+            let tables = plugins.get_mut("extra")?.as_array_of_tables_mut()?;
+            let (at, table) = tables
+                .iter_mut()
+                .enumerate()
+                .find(|(_, table)| table.get("plugin").and_then(Item::as_str) == Some(type_path))?;
+            let table = std::mem::take(table);
             tables.remove(at);
-            Some((directory, krate, tables.is_empty(), kept, position))
+            if tables.is_empty() {
+                plugins.remove("extra");
+            }
+            Some(table)
         });
-        let Some((directory, krate, empty, kept, position)) = found else {
+        let Some(removed) = removed else {
             return Err(format!(
                 "{} has no [[plugins.extra]] table for `{type_path}`; `rig plugin list` shows \
                  the plugins",
@@ -320,41 +308,45 @@ fn remove(home: &Home, type_path: &str) -> Result<(), Box<dyn Error>> {
             )
             .into());
         };
-        if empty && let Some(plugins) = plugins {
-            plugins.remove("extra");
-        }
-        let stale: Vec<String> = (file.document.get("plugins"))
+        let krate = removed.get("crate").and_then(Item::as_str);
+        let directory = removed
+            .get("path")
+            .and_then(Item::as_str)
+            .map(str::to_owned);
+        let stale: Vec<String> = file
+            .document
+            .get("plugins")
             .and_then(|plugins| plugins.get("off"))
             .and_then(Item::as_array)
-            .map(|off| {
-                (off.iter().filter_map(|name| name.as_str()))
-                    .filter(|name| {
-                        krate.as_deref().is_some_and(|krate| {
-                            name.split('/').next() == Some(krate) && !holds_any(file, name)
-                        })
-                    })
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .into_iter()
+            .flat_map(|off| off.iter())
+            .filter_map(|name| name.as_str())
+            .filter(|name| name.split('/').next() == krate && !holds_any(file, name))
+            .map(str::to_owned)
+            .collect();
         let document = &mut file.document;
         for branch in &stale {
             config::forget(document, branch, ["off"]);
         }
+        let prefix = removed.decor().prefix().and_then(|it| it.as_str());
+        let kept = kept_comments(prefix.unwrap_or_default());
         if !kept.is_empty() {
-            put_before_next(document, position, &kept);
+            put_before_next(document, removed.position(), &kept);
         }
         // Only a list that names it changes; an empty one of the user's stays.
-        let named = |document: &DocumentMut, key: &str| {
-            (document.get("plugins").and_then(|plugins| plugins.get(key)))
-                .and_then(Item::as_array)
-                .is_some_and(|list| list.iter().any(|name| name.as_str() == Some(type_path)))
-        };
-        if named(document, "enable") {
-            set_on(document, type_path, false, false);
-        }
-        if named(document, "disable") {
-            set_on(document, type_path, true, true);
+        if let Some(plugins) = document
+            .get_mut("plugins")
+            .and_then(Item::as_table_like_mut)
+        {
+            for key in ["enable", "disable"] {
+                if plugins
+                    .get(key)
+                    .and_then(Item::as_array)
+                    .is_some_and(|list| list.iter().any(|name| name.as_str() == Some(type_path)))
+                {
+                    config::drop_name(plugins, key, type_path);
+                }
+            }
         }
         config::plugins(file)?;
         Ok((true, directory))
@@ -389,7 +381,14 @@ fn kept_comments(prefix: &str) -> String {
 /// `document`: the next table's header, else the end of the file. One
 /// blank line stays between them.
 fn put_before_next(document: &mut DocumentMut, after: Option<isize>, text: &str) {
-    let next = after.and_then(|after| next_position(document.as_table(), after));
+    let mut next = None;
+    if let Some(after) = after {
+        headers(document.as_table_mut(), &mut |position, _| {
+            if position > after && next.is_none_or(|best| position < best) {
+                next = Some(position);
+            }
+        });
+    }
     let join = |next: &str| {
         let blank = (next.split_inclusive('\n').next())
             .is_some_and(|line| line.ends_with('\n') && line.trim().is_empty());
@@ -399,84 +398,66 @@ fn put_before_next(document: &mut DocumentMut, after: Option<isize>, text: &str)
             format!("{text}{next}")
         }
     };
-    if let Some(next) = next
-        && prefix_table_at(document.as_table_mut(), next, &join)
+    if let Some(next) = next {
+        headers(document.as_table_mut(), &mut |position, table| {
+            if position == next {
+                let was = table
+                    .decor()
+                    .prefix()
+                    .and_then(|it| it.as_str())
+                    .unwrap_or_default();
+                let prefix = join(was);
+                table.decor_mut().set_prefix(prefix);
+            }
+        });
+    } else {
+        document.set_trailing(join(document.trailing().as_str().unwrap_or_default()));
+    }
+}
+
+/// Table iteration follows keys, not necessarily the order of headers in the file.
+fn headers(table: &mut Table, visit: &mut dyn FnMut(isize, &mut Table)) {
+    if !table.is_implicit()
+        && let Some(position) = table.position()
     {
-        return;
+        visit(position, table);
     }
-    let trailing = document.trailing().as_str().unwrap_or_default().to_owned();
-    document.set_trailing(join(&trailing));
-}
-
-/// The first position after `after` of a table header under `table`.
-fn next_position(table: &Table, after: isize) -> Option<isize> {
-    let mut next: Option<isize> = None;
-    for (_, item) in table.iter() {
-        let children: Vec<&Table> = match item {
-            Item::Table(child) => vec![child],
-            Item::ArrayOfTables(array) => array.iter().collect(),
-            _ => Vec::new(),
-        };
-        for child in children {
-            let here = (child.position()).filter(|at| *at > after && !child.is_implicit());
-            let below = next_position(child, after);
-            next = [next, here, below].into_iter().flatten().min();
-        }
-    }
-    next
-}
-
-/// Sets the prefix of the table header at `position` under `table` to
-/// `join` of it. Returns whether it found the table.
-fn prefix_table_at(table: &mut Table, position: isize, join: &dyn Fn(&str) -> String) -> bool {
     for (_, item) in table.iter_mut() {
-        let children: Vec<&mut Table> = match item {
-            Item::Table(child) => vec![child],
-            Item::ArrayOfTables(array) => array.iter_mut().collect(),
-            _ => Vec::new(),
-        };
-        for child in children {
-            if child.position() == Some(position) && !child.is_implicit() {
-                let was = (child.decor().prefix().and_then(|it| it.as_str()))
-                    .unwrap_or_default()
-                    .to_owned();
-                child.decor_mut().set_prefix(join(&was));
-                return true;
+        match item {
+            Item::Table(child) => headers(child, visit),
+            Item::ArrayOfTables(array) => {
+                for child in array.iter_mut() {
+                    headers(child, visit);
+                }
             }
-            if prefix_table_at(child, position, join) {
-                return true;
-            }
+            _ => {}
         }
     }
-    false
 }
 
-/// Adds the `[[plugins.extra]]` table of `keys`, with `comment` above it,
+/// Adds the `[[plugins.extra]]` table `extra`, with `comment` above it,
 /// to the home's settings, once the result reads and the new plugin passes
 /// [`check_plugin`]. A plugin type the file has already is refused. An
 /// inline `plugins = { .. }` becomes a `[plugins]` table, which can hold the
 /// new one. Returns the plugin as the written file reads.
 fn add_extra(
     home: &Home,
-    keys: &[(&str, String)],
+    mut extra: Table,
     comment: &str,
     source: &RigSource,
 ) -> Result<Extra, Box<dyn Error>> {
-    let plugin = (keys.iter())
-        .find(|(key, _)| *key == "plugin")
-        .map(|(_, plugin)| plugin.as_str())
-        .unwrap_or_default();
+    let plugin = extra
+        .get("plugin")
+        .and_then(Item::as_str)
+        .ok_or("missing plugin type")?
+        .to_owned();
     let (_, added) = config::edit(&home.settings(), |file| -> Result<_, Box<dyn Error>> {
-        if self::extra(file, plugin) {
+        if self::extra(file, &plugin) {
             return Err(format!(
                 "{} has `{plugin}` already; `rig plugin remove {plugin}` takes it out",
                 file.path.display()
             )
             .into());
-        }
-        let mut extra = Table::new();
-        for (key, text) in keys {
-            extra.insert(key, value(text.as_str()));
         }
         extra.decor_mut().set_prefix(format!("\n# {comment}\n"));
         uninline(file, "plugins")?;
@@ -646,26 +627,27 @@ fn tree(chosen: &Plugins, plugins: Vec<(&str, &str, String)>) -> Vec<(String, Op
     };
     let plugins = config::tree_order(plugins, |(krate, plugin, _)| (*krate, *plugin));
     let mut lines = Vec::new();
-    let mut last: Option<(&str, Option<&str>)> = None;
-    for (krate, plugin, about) in &plugins {
-        let headed = area(plugin).filter(|of| {
-            let branch = format!("{krate}/{of}");
-            let together = (plugins.iter())
-                .filter(|(it, other, _)| it == krate && area(other) == Some(of))
-                .count();
-            together > 1 || chosen.off.contains(&branch)
-        });
-        if last.map(|(it, _)| it) != Some(krate) {
-            lines.push(heading(0, krate));
+    for group in plugins.chunk_by(|a, b| a.0 == b.0) {
+        let Some(&(krate, _, _)) = group.first() else {
+            continue;
+        };
+        lines.push(heading(0, krate));
+        for section in group.chunk_by(|a, b| area(a.1) == area(b.1)) {
+            let branch = section
+                .first()
+                .and_then(|entry| area(entry.1))
+                .map(|of| format!("{krate}/{of}"))
+                .filter(|branch| section.len() > 1 || chosen.off.contains(branch));
+            if let Some(branch) = &branch {
+                lines.push(heading(1, branch));
+            }
+            let depth = if branch.is_some() { 2 } else { 1 };
+            lines.extend(
+                section
+                    .iter()
+                    .map(|(_, plugin, about)| row(chosen, depth, plugin, about)),
+            );
         }
-        if let Some(of) = headed
-            && last != Some((krate, headed))
-        {
-            lines.push(heading(1, &format!("{krate}/{of}")));
-        }
-        last = Some((krate, headed));
-        let depth = if headed.is_some() { 2 } else { 1 };
-        lines.push(row(chosen, depth, plugin, about));
     }
     lines
 }
@@ -790,46 +772,26 @@ fn enable(home: &Home, name: &str, on: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Whether a `[[plugins.extra]]` table of `file` names `plugin`, read
-/// without the checks the rest of the file may fail.
+/// Raw tables are available even when another setting prevents validation.
+fn extras(file: &config::SettingsFile) -> impl Iterator<Item = &Table> {
+    file.document
+        .get("plugins")
+        .and_then(|plugins| plugins.get("extra"))
+        .and_then(Item::as_array_of_tables)
+        .into_iter()
+        .flat_map(|tables| tables.iter())
+}
+
 fn extra(file: &config::SettingsFile, plugin: &str) -> bool {
-    (file.document.get("plugins"))
-        .and_then(|plugins| plugins.get("extra"))
-        .and_then(Item::as_array_of_tables)
-        .is_some_and(|tables| {
-            (tables.iter()).any(|table| table.get("plugin").and_then(Item::as_str) == Some(plugin))
-        })
+    extras(file).any(|table| table.get("plugin").and_then(Item::as_str) == Some(plugin))
 }
 
-/// Whether `name` is a branch holding one of rig's plugins or a plugin of
-/// a `[[plugins.extra]]` table of `file`, read without the checks the rest
-/// of the file may fail.
 fn holds_any(file: &config::SettingsFile, name: &str) -> bool {
-    let extras: Vec<(&str, &str)> = (file.document.get("plugins"))
-        .and_then(|plugins| plugins.get("extra"))
-        .and_then(Item::as_array_of_tables)
-        .map(|tables| {
-            (tables.iter())
-                .map(|table| {
-                    let text = |key| table.get(key).and_then(Item::as_str).unwrap_or_default();
-                    (text("crate"), text("plugin"))
-                })
-                .collect()
+    BUILT_IN.iter().any(|it| holds(name, it.krate, it.plugin))
+        || extras(file).any(|table| {
+            let text = |key: &str| table.get(key).and_then(Item::as_str).unwrap_or_default();
+            holds(name, text("crate"), text("plugin"))
         })
-        .unwrap_or_default();
-    (BUILT_IN.iter())
-        .map(|built_in| (built_in.krate, built_in.plugin))
-        .chain(extras)
-        .any(|(krate, plugin)| holds(name, krate, plugin))
-}
-
-/// The string at `keys` in `manifest`, such as its `package.name`.
-fn manifest_string(manifest: &Manifest, keys: &[&str]) -> Option<String> {
-    let mut item = manifest.document.as_item();
-    for key in keys {
-        item = item.get(key)?;
-    }
-    item.as_str().map(str::to_owned)
 }
 
 /// A name `rig plugin new` takes: a crate name in lowercase that is not
@@ -992,7 +954,7 @@ fn check_plugin(extra: &Extra, source: &RigSource) -> Option<String> {
         Ok(manifest) => manifest,
         Err(why) => return Some(format!("{what}: {why}")),
     };
-    let Some(name) = manifest_string(&manifest, &["package", "name"]) else {
+    let Some(name) = manifest.string(&["package", "name"]) else {
         return Some(format!(
             "{what}: {} has no [package] name",
             directory.join("Cargo.toml").display()
@@ -1004,16 +966,18 @@ fn check_plugin(extra: &Extra, source: &RigSource) -> Option<String> {
             extra.krate
         ));
     }
-    let library =
-        manifest_string(&manifest, &["lib", "name"]).unwrap_or_else(|| name.replace('-', "_"));
+    let library = manifest
+        .string(&["lib", "name"])
+        .unwrap_or_else(|| name.replace('-', "_"));
     let root = extra.plugin.split("::").next().unwrap_or_default();
     if root != library {
         return Some(format!(
             "{what}: the plugin type starts with `{root}`, but the crate's library is `{library}`"
         ));
     }
-    let lib =
-        manifest_string(&manifest, &["lib", "path"]).unwrap_or_else(|| "src/lib.rs".to_owned());
+    let lib = manifest
+        .string(&["lib", "path"])
+        .unwrap_or_else(|| "src/lib.rs".to_owned());
     if !directory.join(lib).is_file() {
         return Some(format!("{what}: the crate has no library (src/lib.rs)"));
     }

@@ -16,9 +16,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use rig_harness::rig_core::completion::ToolDefinition;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 
-use crate::harness::{Call, Outcome, Part, lock};
+use crate::harness::{Call, Outcome, lock, mcp_blocks};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -272,31 +272,14 @@ async fn call(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let (answer, answered) = oneshot::channel();
-        let sent = calls.send(Call {
-            name: name.to_owned(),
-            arguments,
-            answer,
-        });
-        match sent {
-            Ok(()) => answered.await.ok(),
-            Err(_) => None,
+        match Call::send(calls, name, arguments) {
+            Ok(answer) => answer.await,
+            Err(cancelled) => cancelled,
         }
-        .unwrap_or_else(|| Outcome::error("The call was cancelled."))
     } else {
         Outcome::error(format!("No tool named `{name}`."))
     };
-    let content: Vec<Value> = outcome
-        .content
-        .iter()
-        .map(|part| match part {
-            Part::Text(text) => json!({ "type": "text", "text": text }),
-            Part::Image { media_type, data } => {
-                json!({ "type": "image", "data": data, "mimeType": media_type })
-            }
-        })
-        .collect();
-    json!({ "content": content, "isError": outcome.is_error })
+    json!({ "content": mcp_blocks(&outcome.content), "isError": outcome.is_error })
 }
 
 /// A JSON-RPC error response.

@@ -401,14 +401,15 @@ impl PoseModelSize {
 
     /// The size whose stem has `channels` output channels.
     fn from_stem(channels: usize) -> Option<Self> {
-        Some(match channels {
-            16 => Self::Nano,
-            32 => Self::Small,
-            48 => Self::Medium,
-            64 => Self::Large,
-            80 => Self::ExtraLarge,
-            _ => return None,
-        })
+        [
+            Self::Nano,
+            Self::Small,
+            Self::Medium,
+            Self::Large,
+            Self::ExtraLarge,
+        ]
+        .into_iter()
+        .find(|size| size.multiples().stem == channels)
     }
 }
 
@@ -782,92 +783,55 @@ fn rgb_to_chw_f32(
     let (r_plane, rest) = chw.split_at_mut(plane);
     let (g_plane, b_plane) = rest.split_at_mut(plane);
 
+    let (pixels, _) = pixels.as_chunks::<3>();
+    let mut output = r_plane.iter_mut().zip(g_plane).zip(b_plane);
     if in_w == out_w && in_h == out_h {
-        for (dst, rgb) in r_plane
-            .iter_mut()
-            .zip(g_plane.iter_mut())
-            .zip(b_plane.iter_mut())
-            .zip(pixels.chunks_exact(3))
-        {
-            if let [r, g, b] = rgb {
-                *(dst.0).0 = f32::from(*r) * INV_255;
-                *(dst.0).1 = f32::from(*g) * INV_255;
-                *dst.1 = f32::from(*b) * INV_255;
-            }
+        for (&[r, g, b], ((dr, dg), db)) in pixels.iter().zip(output) {
+            *dr = f32::from(r) * INV_255;
+            *dg = f32::from(g) * INV_255;
+            *db = f32::from(b) * INV_255;
         }
     } else {
-        let scale_x = in_w as f32 / out_w as f32;
-        let scale_y = in_h as f32 / out_h as f32;
-        let max_x = in_w.saturating_sub(1);
-        let max_y = in_h.saturating_sub(1);
-        let row_stride = in_w.saturating_mul(3);
-
-        // Precompute horizontal sampling indices and interpolation weights once
-        // per frame instead of recomputing per row.
-        let x_table: Vec<(usize, usize, f32)> = (0..out_w)
-            .map(|ox| {
-                let src = ((ox as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_x as f32);
-                let x0 = src.floor() as usize;
-                let x1 = (x0 + 1).min(max_x);
-                (x0 * 3, x1 * 3, src - x0 as f32)
-            })
-            .collect();
-
-        for oy in 0..out_h {
-            let src_y = ((oy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_y as f32);
-            let y0 = src_y.floor() as usize;
-            let y1 = (y0 + 1).min(max_y);
-            let wy = src_y - y0 as f32;
+        let columns: Vec<_> = samples(in_w, out_w).collect();
+        let row = |y: usize| pixels.get(y * in_w..(y + 1) * in_w).unwrap_or_default();
+        for (y0, y1, wy) in samples(in_h, out_h) {
+            let (top, bottom) = (row(y0), row(y1));
             let wy0 = (1.0 - wy) * INV_255;
             let wy1 = wy * INV_255;
-            let row0 = pixels
-                .get(y0 * row_stride..(y0 + 1) * row_stride)
-                .unwrap_or_default();
-            let row1 = pixels
-                .get(y1 * row_stride..(y1 + 1) * row_stride)
-                .unwrap_or_default();
-            let dst_off = oy * out_w;
-            let (Some(dst_r), Some(dst_g), Some(dst_b)) = (
-                r_plane.get_mut(dst_off..dst_off + out_w),
-                g_plane.get_mut(dst_off..dst_off + out_w),
-                b_plane.get_mut(dst_off..dst_off + out_w),
-            ) else {
-                continue;
-            };
-            for (((dr, dg), db), &(x0, x1, wx)) in dst_r
-                .iter_mut()
-                .zip(dst_g.iter_mut())
-                .zip(dst_b.iter_mut())
-                .zip(&x_table)
-            {
-                let wx0 = 1.0 - wx;
-                let (Some(p00), Some(p01), Some(p10), Some(p11)) = (
-                    row0.get(x0..x0 + 3),
-                    row0.get(x1..x1 + 3),
-                    row1.get(x0..x0 + 3),
-                    row1.get(x1..x1 + 3),
-                ) else {
+            for (&(x0, x1, wx), ((dr, dg), db)) in columns.iter().zip(output.by_ref()) {
+                let (
+                    Some(&[ra, ga, ba]),
+                    Some(&[rb, gb, bb]),
+                    Some(&[rc, gc, bc]),
+                    Some(&[rd, gd, bd]),
+                ) = (top.get(x0), top.get(x1), bottom.get(x0), bottom.get(x1))
+                else {
                     continue;
                 };
-                if let ([r00, g00, b00], [r01, g01, b01], [r10, g10, b10], [r11, g11, b11]) =
-                    (p00, p01, p10, p11)
-                {
-                    let top_r = f32::from(*r00) * wx0 + f32::from(*r01) * wx;
-                    let bot_r = f32::from(*r10) * wx0 + f32::from(*r11) * wx;
-                    *dr = top_r * wy0 + bot_r * wy1;
-
-                    let top_g = f32::from(*g00) * wx0 + f32::from(*g01) * wx;
-                    let bot_g = f32::from(*g10) * wx0 + f32::from(*g11) * wx;
-                    *dg = top_g * wy0 + bot_g * wy1;
-
-                    let top_b = f32::from(*b00) * wx0 + f32::from(*b01) * wx;
-                    let bot_b = f32::from(*b10) * wx0 + f32::from(*b11) * wx;
-                    *db = top_b * wy0 + bot_b * wy1;
-                }
+                let wx0 = 1.0 - wx;
+                let blend = |a: u8, b: u8, c: u8, d: u8| {
+                    let upper = f32::from(a) * wx0 + f32::from(b) * wx;
+                    let lower = f32::from(c) * wx0 + f32::from(d) * wx;
+                    upper * wy0 + lower * wy1
+                };
+                *dr = blend(ra, rb, rc, rd);
+                *dg = blend(ga, gb, gc, gd);
+                *db = blend(ba, bb, bc, bd);
             }
         }
     }
     Tensor::from_vec(chw, (1, 3, out_h, out_w), device)
+}
+
+/// Adjacent source pixels and the second pixel's weight at each output centre.
+fn samples(input: usize, output: usize) -> impl Iterator<Item = (usize, usize, f32)> {
+    let scale = input as f32 / output as f32;
+    let max = input.saturating_sub(1);
+    (0..output).map(move |index| {
+        let src = ((index as f32 + 0.5) * scale - 0.5).clamp(0.0, max as f32);
+        let first = src.floor() as usize;
+        (first, (first + 1).min(max), src - first as f32)
+    })
 }
 
 /// The network input for a `width` by `height` frame: the longest side is
@@ -902,51 +866,21 @@ fn decode_people(
     // row first, avoiding transposing and allocating one Vec per anchor.
     let flat = predictions.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
     let row = |r: usize| flat.get(r * anchors..(r + 1) * anchors).unwrap_or_default();
-    let conf_row = row(4);
-    let cx_row = row(0);
-    let cy_row = row(1);
-    let w_row = row(2);
-    let h_row = row(3);
+    let value = |r: usize, anchor: usize| row(r).get(anchor).copied().unwrap_or_default();
     let mut candidates = Vec::new();
-    for (anchor, &confidence) in conf_row.iter().enumerate() {
+    for (anchor, &confidence) in row(4).iter().enumerate() {
         if !confidence.is_finite() || confidence <= settings.confidence_threshold {
             continue;
         }
-        let (Some(&cx), Some(&cy), Some(&w), Some(&h)) = (
-            cx_row.get(anchor),
-            cy_row.get(anchor),
-            w_row.get(anchor),
-            h_row.get(anchor),
-        ) else {
-            continue;
-        };
-        let keypoints = std::array::from_fn(|idx| {
-            let base = 5 + idx * 3;
-            let x = flat
-                .get(base * anchors + anchor)
-                .copied()
-                .unwrap_or_default();
-            let y = flat
-                .get((base + 1) * anchors + anchor)
-                .copied()
-                .unwrap_or_default();
-            let kp_conf = flat
-                .get((base + 2) * anchors + anchor)
-                .copied()
-                .unwrap_or_default();
-            Keypoint {
-                x: x * scale_x,
-                y: y * scale_y,
-                confidence: kp_conf,
-            }
-        });
+        let [cx, cy, w, h] = std::array::from_fn(|r| value(r, anchor));
         candidates.push(Bbox {
             xmin: cx - w / 2.,
             ymin: cy - h / 2.,
             xmax: cx + w / 2.,
             ymax: cy + h / 2.,
             confidence,
-            data: keypoints,
+            // Gather keypoints only for boxes that survive suppression.
+            data: anchor,
         });
     }
     let mut candidates = [candidates];
@@ -962,7 +896,14 @@ fn decode_people(
                 y_max: (candidate.ymax * scale_y).clamp(0., height),
             },
             confidence: candidate.confidence,
-            keypoints: candidate.data,
+            keypoints: std::array::from_fn(|idx| {
+                let base = 5 + idx * 3;
+                Keypoint {
+                    x: value(base, candidate.data) * scale_x,
+                    y: value(base + 1, candidate.data) * scale_y,
+                    confidence: value(base + 2, candidate.data),
+                }
+            }),
         })
         .collect())
 }

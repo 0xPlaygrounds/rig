@@ -3,6 +3,7 @@
 use std::convert::Infallible;
 
 use rig_core::link::{Dir, Lane, Ordered, Protocol};
+use rig_core::live::AudioFormat;
 
 /// An audio codec of a track.
 #[non_exhaustive]
@@ -30,7 +31,8 @@ impl Codec {
     /// The ticks a second of [`Audio::time`] for this codec.
     pub fn clock_rate(self) -> u32 {
         match self {
-            Self::Pcmu | Self::Pcma => 8_000,
+            Self::Pcmu => AudioFormat::G711Mu.rate(),
+            Self::Pcma => AudioFormat::G711A.rate(),
             Self::Opus => 48_000,
         }
     }

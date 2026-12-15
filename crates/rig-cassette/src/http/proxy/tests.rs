@@ -28,10 +28,10 @@ fn recorder(
     (recorder, interactions)
 }
 
-/// A proxy forwarding to `origin` through a recorded [`Raw`] transport.
+/// A proxy forwarding to `origin` through a recorded [`raw`] transport.
 async fn start(origin: String, recorder: DirectRecorder) -> std::io::Result<Proxy> {
     let http = traffic::recorded(
-        DynHttpClient::new(Raw::new()?),
+        DynHttpClient::new(raw()?),
         traffic::Sink::Cassette(recorder),
     );
     Proxy::start(origin, http).await

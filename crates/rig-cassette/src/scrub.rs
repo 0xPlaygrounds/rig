@@ -336,7 +336,7 @@ enum BodyFormat {
     Legacy,
     Json(Value),
     JsonLines,
-    Multipart(MultipartLayout<(MultipartSlice, PreparedBody)>),
+    Multipart(MultipartLayout),
     TypedMultipart(Vec<PreparedBody>),
     Form,
     Sse,
@@ -639,38 +639,24 @@ fn framed_format(raw: &[u8], headers: &[(&str, &str)], is_part: bool) -> BodyFor
     if media == "multipart/form-data" {
         return content_type
             .and_then(multipart_boundary)
-            .and_then(|boundary| multipart_slices(raw, &boundary))
-            .and_then(|layout| {
-                let parts = layout
-                    .parts
-                    .into_iter()
-                    .map(|slice| {
-                        let headers: Vec<_> = slice
-                            .part
-                            .headers
-                            .iter()
-                            .map(|(name, value)| (name.as_str(), value.as_str()))
-                            .collect();
-                        let nested = header_value(&headers, "content-type").is_some_and(|value| {
-                            value
-                                .trim_start()
-                                .to_ascii_lowercase()
-                                .starts_with("multipart/")
-                        });
-                        if nested {
-                            return None;
-                        }
-                        let prepared = PreparedBody::new(&slice.part.body, &headers, true);
-                        (!matches!(prepared.format, BodyFormat::Opaque))
-                            .then_some((slice, prepared))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                Some(BodyFormat::Multipart(MultipartLayout {
-                    boundary: layout.boundary,
-                    parts,
-                    preamble: layout.preamble,
-                    epilogue: layout.epilogue,
-                }))
+            .and_then(|boundary| {
+                let parts = multipart_slices(raw, &boundary, |headers, bytes| {
+                    let headers: Vec<_> = headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str()))
+                        .collect();
+                    if header_value(&headers, "content-type").is_some_and(|value| {
+                        value
+                            .trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("multipart/")
+                    }) {
+                        return None;
+                    }
+                    let prepared = PreparedBody::new(bytes, &headers, true);
+                    prepared.opaque().is_none().then_some(prepared)
+                })?;
+                Some(BodyFormat::Multipart(MultipartLayout { boundary, parts }))
             })
             .unwrap_or(BodyFormat::Opaque);
     }
@@ -915,7 +901,7 @@ impl Scrubber {
             BodyFormat::Multipart(layout) => {
                 self.learned.iter().any(|secret| {
                     secret_occurs(layout.boundary.as_bytes(), &secret.value)
-                        || layout.parts.iter().any(|(slice, _)| {
+                        || layout.parts.iter().any(|slice| {
                             body.bytes
                                 .get(slice.header.clone())
                                 .is_none_or(|header| secret_occurs(header, &secret.value))
@@ -923,7 +909,7 @@ impl Scrubber {
                 }) || layout
                     .parts
                     .iter()
-                    .any(|(_, prepared)| self.body_requires_withholding(prepared))
+                    .any(|slice| self.body_requires_withholding(&slice.part.body))
             }
             _ => false,
         }
@@ -943,16 +929,16 @@ impl Scrubber {
                 }
             }
             (BodyFormat::Multipart(layout), _) => {
-                for (slice, prepared) in &layout.parts {
+                for slice in &layout.parts {
                     self.learn_part_metadata(&slice.part.headers);
-                    if let Ok(text) = std::str::from_utf8(&slice.part.body) {
+                    if let Ok(text) = std::str::from_utf8(&slice.part.body.bytes) {
                         self.learn_param_from(
                             slice.part.name().unwrap_or_default(),
                             text,
                             SecretSource::Wire,
                         );
                     }
-                    self.learn_body_parts(prepared);
+                    self.learn_body_parts(&slice.part.body);
                 }
             }
             (BodyFormat::Json(json), _) => self.learn_json(json),
@@ -1036,15 +1022,10 @@ impl Scrubber {
         }
     }
 
-    fn scrub_multipart_body(
-        &mut self,
-        bytes: Bytes,
-        layout: MultipartLayout<(MultipartSlice, PreparedBody)>,
-    ) -> Bytes {
+    fn scrub_multipart_body(&mut self, bytes: Bytes, layout: MultipartLayout) -> Bytes {
         let mut out = Vec::new();
-        out.extend_from_slice(bytes.get(layout.preamble.clone()).unwrap_or_default());
-        let mut kept = layout.preamble.end;
-        for (slice, prepared) in layout.parts {
+        let mut kept = 0;
+        for slice in layout.parts {
             out.extend_from_slice(bytes.get(kept..slice.header.start).unwrap_or_default());
             let headers = self.scrub_part_metadata(&slice.part.headers);
             if headers == slice.part.headers {
@@ -1068,12 +1049,11 @@ impl Scrubber {
             if is_secret_param(&decode_form_component(name)) {
                 out.extend_from_slice(REDACTED.as_bytes());
             } else {
-                out.extend_from_slice(&self.scrub_prepared(prepared));
+                out.extend_from_slice(&self.scrub_prepared(slice.part.body));
             }
             kept = slice.body.end;
         }
-        out.extend_from_slice(bytes.get(kept..layout.epilogue.start).unwrap_or_default());
-        out.extend_from_slice(bytes.get(layout.epilogue).unwrap_or_default());
+        out.extend_from_slice(bytes.get(kept..).unwrap_or_default());
         out.into()
     }
 
@@ -1457,33 +1437,31 @@ impl Scrubber {
         }
     }
 
-    fn scrub_sse_events<'a>(&mut self, events: Vec<SseEvent<'a>>) -> Vec<ScrubbedSseEvent<'a>> {
-        events
-            .into_iter()
-            .map(|source| {
-                let event = source.event.as_deref().map(|text| self.scrub_text(text));
-                let id = source.id.as_deref().map(|text| self.scrub_text(text));
-                let data = source.data.as_deref().map(|text| self.scrub_data(text));
-                let lines = source
-                    .lines
-                    .iter()
-                    .map(|line| {
-                        if line.field == SseField::Data {
-                            String::new()
-                        } else {
-                            self.scrub_text(line.text)
-                        }
-                    })
-                    .collect();
-                ScrubbedSseEvent {
-                    source,
-                    event,
-                    id,
-                    data,
-                    lines,
+    /// Visit metadata, joined data, then the source lines in that order for
+    /// stable placeholder numbering, even when only one view is requested.
+    fn scrub_sse_event(
+        &mut self,
+        source: &SseEvent<'_>,
+        output: Option<&mut String>,
+    ) -> Option<ScrubbedEvent> {
+        let event = source.event.as_deref().map(|text| self.scrub_text(text));
+        let id = source.id.as_deref().map(|text| self.scrub_text(text));
+        let data = source.data.as_deref().map(|text| self.scrub_data(text));
+        if let Some(output) = output {
+            self.write_sse_lines(source, data.as_ref(), output);
+        } else {
+            for line in &source.lines {
+                if line.field != SseField::Data {
+                    self.scrub_text(line.text);
                 }
-            })
-            .collect()
+            }
+        }
+        Some(ScrubbedEvent {
+            end: source.end,
+            event,
+            id,
+            data: data?,
+        })
     }
 
     fn scrub_data(&mut self, text: &str) -> Value {
@@ -1495,63 +1473,60 @@ impl Scrubber {
 
     fn scrub_sse_body(&mut self, events: Vec<SseEvent<'_>>) -> String {
         let mut output = String::new();
-        for event in self.scrub_sse_events(events) {
-            let data_lines = event
-                .source
-                .lines
-                .iter()
-                .filter(|line| line.field == SseField::Data)
-                .count();
-            let original = event.source.data.as_deref().and_then(canonical_json);
-            let changed = match original.as_ref() {
-                Some(original) => event.data.as_ref() != Some(original),
-                None => event.data.as_ref().and_then(Value::as_str) != event.source.data.as_deref(),
-            };
-            let mut wrote_data = false;
-            for (index, line) in event.source.lines.iter().enumerate() {
-                output.push_str(line.prefix);
-                match line.field {
-                    SseField::Data if event.data.is_some() => {
-                        if !changed && (data_lines > 1 || original.is_none()) {
-                            output.push_str(line.text);
-                        } else if !wrote_data {
-                            let text = event
-                                .data
-                                .as_ref()
-                                .map(|data| {
-                                    data.as_str()
-                                        .filter(|_| original.is_none())
-                                        .map_or_else(|| data.to_string(), str::to_owned)
-                                })
-                                .unwrap_or_default();
-                            for (index, data) in text.split('\n').enumerate() {
-                                if index > 0 {
-                                    output.push_str(if line.ending.is_empty() {
-                                        "\n"
-                                    } else {
-                                        line.ending
-                                    });
-                                }
-                                output.push_str("data: ");
-                                output.push_str(data);
-                            }
-                            wrote_data = true;
-                        } else {
-                            continue;
-                        }
-                    }
-                    _ => output.push_str(
-                        event
-                            .lines
-                            .get(index)
-                            .map(String::as_str)
-                            .unwrap_or(line.text),
-                    ),
-                }
-                output.push_str(line.ending);
-            }
+        for source in events {
+            let _ = self.scrub_sse_event(&source, Some(&mut output));
         }
         output
+    }
+
+    fn write_sse_lines(
+        &mut self,
+        source: &SseEvent<'_>,
+        data: Option<&Value>,
+        output: &mut String,
+    ) {
+        let raw = source.data.as_deref();
+        let original = raw.and_then(canonical_json);
+        let mut lines = source
+            .lines
+            .iter()
+            .filter(|line| line.field == SseField::Data);
+        let preserve = match &original {
+            Some(json) => data == Some(json) && lines.nth(1).is_some(),
+            None => data.and_then(Value::as_str) == raw,
+        };
+        let mut wrote_data = false;
+        for line in &source.lines {
+            output.push_str(line.prefix);
+            if line.field != SseField::Data {
+                output.push_str(&self.scrub_text(line.text));
+            } else if let Some(data) = data {
+                if preserve {
+                    output.push_str(line.text);
+                } else if wrote_data {
+                    continue;
+                } else {
+                    let text = data
+                        .as_str()
+                        .filter(|_| original.is_none())
+                        .map_or_else(|| data.to_string(), str::to_owned);
+                    let ending = if line.ending.is_empty() {
+                        "\n"
+                    } else {
+                        line.ending
+                    };
+                    for part in text.split('\n') {
+                        if wrote_data {
+                            output.push_str(ending);
+                        }
+                        output.push_str("data: ");
+                        output.push_str(part);
+                        wrote_data = true;
+                    }
+                }
+            }
+            output.push_str(line.ending);
+        }
     }
 
     fn scrub_json_body(&mut self, mut json: Value) -> Value {
@@ -1601,16 +1576,9 @@ impl Scrubber {
         };
         let mut out = if sse {
             let events = parse_sse_chunks(text, true, chunk_ends).unwrap_or_default();
-            self.scrub_sse_events(events)
-                .into_iter()
-                .filter_map(|event| {
-                    Some(ScrubbedEvent {
-                        end: event.source.end,
-                        event: event.event,
-                        id: event.id,
-                        data: event.data?,
-                    })
-                })
+            events
+                .iter()
+                .filter_map(|event| self.scrub_sse_event(event, None))
                 .collect::<Vec<_>>()
         } else {
             let mut end = 0;
@@ -1829,30 +1797,18 @@ impl Scrubber {
     /// Replace OpenAI account user ids (`user-` and 24 letters or digits),
     /// which the ChatGPT backend echoes as `safety_identifier`.
     fn scrub_openai_user_ids(&mut self, text: &str) -> String {
-        const PREFIX: &str = "user-";
-        const ID_LEN: usize = 24;
-
-        let mut output = String::with_capacity(text.len());
-        let mut rest = text;
-        while let Some(start) = rest.find(PREFIX) {
-            let (before, found) = rest.split_at(start);
-            output.push_str(before);
-            let id_len = found
-                .get(PREFIX.len()..)
-                .unwrap_or_default()
-                .find(|ch: char| !ch.is_ascii_alphanumeric())
-                .unwrap_or(found.len() - PREFIX.len());
-            let alone = !before.ends_with(|ch: char| ch.is_ascii_alphanumeric());
-            let (id, tail) = found.split_at(PREFIX.len() + id_len);
-            if alone && id_len == ID_LEN {
-                output.push_str(&self.placeholder(id, "user-"));
-            } else {
-                output.push_str(id);
-            }
-            rest = tail;
-        }
-        output.push_str(rest);
-        output
+        let mut end = 0;
+        let ids = text.match_indices("user-").filter_map(|(start, prefix)| {
+            let before = text.get(end..start)?;
+            let tail = text.get(start + prefix.len()..)?;
+            let len = tail.bytes().take_while(u8::is_ascii_alphanumeric).count();
+            end = start + prefix.len() + len;
+            (len == 24 && !before.ends_with(|ch: char| ch.is_ascii_alphanumeric()))
+                .then_some(start..end)
+        });
+        rewrite_spans(text, ids, |id, out| {
+            out.push_str(&self.placeholder(id, "user-"))
+        })
     }
 
     /// Replace each UUID that `text` names as an account's team (see
@@ -1907,43 +1863,25 @@ impl Scrubber {
     /// Replace 12-digit account-ID segments in ARNs, preserving partition,
     /// service, region, and resource fields.
     fn scrub_aws_account_ids(&mut self, text: &str) -> String {
-        const PREFIX: &str = "arn:";
-        const ACCOUNT_FIELD: usize = 4;
-        const ACCOUNT_LEN: usize = 12;
-
-        let mut output = String::with_capacity(text.len());
-        let mut rest = text;
-
-        while let Some(start) = rest.find(PREFIX) {
-            let (before, arn) = rest.split_at(start);
-            output.push_str(before);
-            // An ARN ends at the first character that cannot appear in one;
-            // the surrounding JSON quote or comma is the usual terminator.
-            let end = arn
-                .find(['"', ',', ' ', '\n', '}', ']'])
-                .unwrap_or(arn.len());
-            let (arn, tail) = arn.split_at(end);
-
-            let mut fields = arn.split(':').map(str::to_string).collect::<Vec<_>>();
-            match fields.get(ACCOUNT_FIELD).cloned() {
-                Some(account)
-                    if account.len() == ACCOUNT_LEN
-                        && account.chars().all(|ch| ch.is_ascii_digit()) =>
-                {
-                    let placeholder = self.placeholder(&account, "account_");
-                    if let Some(field) = fields.get_mut(ACCOUNT_FIELD) {
-                        *field = placeholder;
-                    }
-                    output.push_str(&fields.join(":"));
-                }
-                _ => output.push_str(arn),
+        let mut end = 0;
+        let accounts = text.match_indices("arn:").filter_map(|(start, _)| {
+            if start < end {
+                return None;
             }
-
-            rest = tail;
-        }
-
-        output.push_str(rest);
-        output
+            let arn = text
+                .get(start..)?
+                .split(['"', ',', ' ', '\n', '}', ']'])
+                .next()?;
+            end = start + arn.len();
+            let (colon, _) = arn.match_indices(':').nth(3)?;
+            let account = arn.get(colon + 1..)?.split(':').next()?;
+            let at = start + colon + 1;
+            (account.len() == 12 && account.bytes().all(|byte| byte.is_ascii_digit()))
+                .then_some(at..at + account.len())
+        });
+        rewrite_spans(text, accounts, |id, out| {
+            out.push_str(&self.placeholder(id, "account_"))
+        })
     }
 
     pub(crate) fn placeholder(&mut self, original: &str, kind: &'static str) -> String {
@@ -2608,14 +2546,6 @@ pub(crate) struct ScrubbedEvent {
     pub(crate) data: Value,
 }
 
-struct ScrubbedSseEvent<'a> {
-    source: SseEvent<'a>,
-    event: Option<String>,
-    id: Option<String>,
-    data: Option<Value>,
-    lines: Vec<String>,
-}
-
 #[cfg(feature = "bedrock")]
 fn event_stream_messages(bytes: &[u8]) -> Option<Vec<EventStreamMessage>> {
     let mut input = Bytes::copy_from_slice(bytes);
@@ -2736,67 +2666,63 @@ pub(crate) fn parse_sse_chunks<'a>(
     chunk_ends: impl IntoIterator<Item = usize>,
 ) -> Option<Vec<SseEvent<'a>>> {
     let mut framer = SseFramer::new();
-    let mut lines = Vec::new();
-    let mut parsed = BTreeMap::new();
-    let mut absorb = |batch: SseBatch| {
-        lines.extend(batch.lines);
-        parsed.extend(batch.events.into_iter().map(|(event, end)| (end, event)));
+    let mut events = Vec::new();
+    let mut event = SseEvent::default();
+    let mut kept = 0;
+    let mut recognized = content_type_hint;
+    let mut absorb = |batch: SseBatch, eof: bool| {
+        // Dispatched events and source lines arrive in the same order. At EOF
+        // the last event can complete without another source line.
+        let mut parsed = batch.events.into_iter().peekable();
+        let mut push_event = |mut event: SseEvent<'a>| {
+            if let Some((parsed, _)) = parsed.next_if(|(_, end)| *end == event.end) {
+                event.parsed(parsed);
+            }
+            events.push(event);
+        };
+        for line in batch.lines {
+            recognized |= line.field == SseField::Data && line.value.is_some();
+            let value = line
+                .value
+                .as_ref()
+                .and_then(|range| text.get(range.clone()))
+                .unwrap_or_default();
+            match line.field {
+                SseField::Event => event.event = Some(value.to_owned()),
+                SseField::Id => event.id = Some(value.to_owned()),
+                _ => {}
+            }
+            event.lines.push(SseLine {
+                prefix: text.get(kept..line.content.start).unwrap_or_default(),
+                text: text.get(line.content.clone()).unwrap_or_default(),
+                ending: text
+                    .get(line.content.end..line.span.end)
+                    .unwrap_or_default(),
+                field: line.field,
+            });
+            kept = line.span.end;
+            event.end = kept;
+            if line.field == SseField::Blank {
+                push_event(std::mem::take(&mut event));
+            }
+        }
+        if eof && !event.lines.is_empty() {
+            push_event(std::mem::take(&mut event));
+        }
     };
     let mut start = 0;
     for end in chunk_ends.into_iter().chain(std::iter::once(text.len())) {
         let end = end.min(text.len());
-        if end <= start {
-            continue;
-        }
-        absorb(framer.push_recording(text.as_bytes().get(start..end).unwrap_or_default()));
-        start = end;
-    }
-    absorb(framer.finish_recording());
-    if !content_type_hint
-        && !lines
-            .iter()
-            .any(|line| line.field == SseField::Data && line.value.is_some())
-    {
-        return None;
-    }
-    let mut events = Vec::new();
-    let mut event = SseEvent::default();
-    let mut kept = 0;
-    let mut push_event = |mut event: SseEvent<'a>| {
-        if let Some(parsed) = parsed.remove(&event.end) {
-            event.parsed(parsed);
-        }
-        events.push(event);
-    };
-    for line in lines {
-        let value = line
-            .value
-            .as_ref()
-            .and_then(|range| text.get(range.clone()))
-            .unwrap_or_default();
-        match line.field {
-            SseField::Event => event.event = Some(value.to_owned()),
-            SseField::Id => event.id = Some(value.to_owned()),
-            _ => {}
-        }
-        event.lines.push(SseLine {
-            prefix: text.get(kept..line.content.start).unwrap_or_default(),
-            text: text.get(line.content.clone()).unwrap_or_default(),
-            ending: text
-                .get(line.content.end..line.span.end)
-                .unwrap_or_default(),
-            field: line.field,
-        });
-        kept = line.span.end;
-        event.end = kept;
-        if line.field == SseField::Blank {
-            push_event(std::mem::take(&mut event));
+        if end > start {
+            absorb(
+                framer.push_recording(text.as_bytes().get(start..end).unwrap_or_default()),
+                false,
+            );
+            start = end;
         }
     }
-    if !event.lines.is_empty() {
-        push_event(event);
-    }
-    Some(events)
+    absorb(framer.finish_recording(), true);
+    recognized.then_some(events)
 }
 
 /// Valid text and the number of bytes of an incomplete UTF-8 character at EOF.
@@ -2820,12 +2746,12 @@ fn header_value<'a>(headers: &[(&'a str, &'a str)], name: &str) -> Option<&'a st
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct MultipartPart {
+pub(crate) struct MultipartPart<B = Vec<u8>> {
     pub(crate) headers: Vec<(String, String)>,
-    pub(crate) body: Vec<u8>,
+    pub(crate) body: B,
 }
 
-impl MultipartPart {
+impl<B> MultipartPart<B> {
     fn name(&self) -> Option<&str> {
         let value = &self
             .headers
@@ -2891,23 +2817,21 @@ pub(crate) fn part_metadata(part: &Part) -> Vec<(String, String)> {
     metadata
 }
 
-struct MultipartLayout<P = MultipartSlice> {
+struct MultipartLayout {
     boundary: String,
-    parts: Vec<P>,
-    preamble: Range<usize>,
-    epilogue: Range<usize>,
+    parts: Vec<MultipartSlice<PreparedBody>>,
 }
 
-struct MultipartSlice {
-    part: MultipartPart,
+struct MultipartSlice<B> {
+    part: MultipartPart<B>,
     header: Range<usize>,
     body: Range<usize>,
 }
 
 #[cfg(feature = "http")]
 pub(crate) fn parse_multipart_parts(body: &[u8], boundary: &str) -> Option<Vec<MultipartPart>> {
-    multipart_slices(body, boundary)
-        .map(|layout| layout.parts.into_iter().map(|slice| slice.part).collect())
+    let parts = multipart_slices(body, boundary, |_, bytes| Some(bytes.to_vec()))?;
+    Some(parts.into_iter().map(|slice| slice.part).collect())
 }
 
 pub(crate) fn multipart_boundary(content_type: &str) -> Option<String> {
@@ -2918,7 +2842,11 @@ pub(crate) fn multipart_boundary(content_type: &str) -> Option<String> {
     params.get("boundary").map(|value| (*value).to_owned())
 }
 
-fn multipart_slices(body: &[u8], boundary: &str) -> Option<MultipartLayout> {
+fn multipart_slices<B>(
+    body: &[u8],
+    boundary: &str,
+    read: impl Fn(&[(String, String)], &[u8]) -> Option<B>,
+) -> Option<Vec<MultipartSlice<B>>> {
     if boundary.is_empty()
         || boundary.len() > 70
         || boundary.ends_with(' ')
@@ -2931,14 +2859,7 @@ fn multipart_slices(body: &[u8], boundary: &str) -> Option<MultipartLayout> {
     let marker = format!("--{boundary}").into_bytes();
     let mut parts = Vec::new();
     let slices = split_bytes(body, &marker);
-    let mut closed = false;
-    let preamble = 0..slices.first().map_or(0, |(_, bytes)| bytes.len());
-    let mut epilogue = body.len()..body.len();
-    if !body
-        .get(preamble.clone())?
-        .iter()
-        .all(u8::is_ascii_whitespace)
-    {
+    if !slices.first()?.1.iter().all(u8::is_ascii_whitespace) {
         return None;
     }
     for (mut offset, raw_part) in slices.into_iter().skip(1) {
@@ -2956,9 +2877,11 @@ fn multipart_slices(body: &[u8], boundary: &str) -> Option<MultipartLayout> {
                 return None;
             }
             let ending = if after.starts_with(b"\r\n") { 2 } else { 0 };
-            closed = true;
-            epilogue = offset + 2 + ending..body.len();
-            break;
+            return body
+                .get(offset + 2 + ending..)?
+                .iter()
+                .all(u8::is_ascii_whitespace)
+                .then_some(parts);
         }
 
         let raw_part = raw_part.strip_suffix(b"\r\n")?;
@@ -3003,8 +2926,8 @@ fn multipart_slices(body: &[u8], boundary: &str) -> Option<MultipartLayout> {
         }
 
         let part = MultipartPart {
+            body: read(&headers, raw_body)?,
             headers,
-            body: raw_body.to_vec(),
         };
         part.name()?;
         parts.push(MultipartSlice {
@@ -3014,20 +2937,7 @@ fn multipart_slices(body: &[u8], boundary: &str) -> Option<MultipartLayout> {
         });
     }
 
-    if !closed
-        || !body
-            .get(epilogue.clone())?
-            .iter()
-            .all(u8::is_ascii_whitespace)
-    {
-        return None;
-    }
-    Some(MultipartLayout {
-        boundary: boundary.to_owned(),
-        parts,
-        preamble,
-        epilogue,
-    })
+    None
 }
 
 fn split_bytes<'a>(body: &'a [u8], marker: &[u8]) -> Vec<(usize, &'a [u8])> {

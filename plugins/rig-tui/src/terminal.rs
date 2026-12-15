@@ -108,13 +108,6 @@ pub struct TerminalWrite(pub Vec<u8>);
 #[derive(Message, Clone, Debug, PartialEq, Eq)]
 pub struct CopyToClipboard(pub String);
 
-impl CopyToClipboard {
-    /// The escape code that copies it.
-    fn escape(&self) -> Vec<u8> {
-        format!("\x1b]52;c;{}\x07", STANDARD.encode(&self.0)).into_bytes()
-    }
-}
-
 /// Bytes buffered before a write to the terminal: a full frame of a large
 /// screen.
 const FRAME_BUFFER: usize = 1 << 16;
@@ -397,11 +390,13 @@ pub(crate) fn write_to_terminal(
     mut writes: MessageReader<TerminalWrite>,
     mut copies: MessageReader<CopyToClipboard>,
 ) {
-    let bytes: Vec<u8> = writes
-        .read()
-        .flat_map(|write| write.0.iter().copied())
-        .chain(copies.read().flat_map(CopyToClipboard::escape))
-        .collect();
+    let mut bytes = Vec::new();
+    for TerminalWrite(write) in writes.read() {
+        bytes.extend_from_slice(write);
+    }
+    for CopyToClipboard(text) in copies.read() {
+        write!(bytes, "\x1b]52;c;{}\x07", STANDARD.encode(text)).ok();
+    }
     if bytes.is_empty() {
         return;
     }

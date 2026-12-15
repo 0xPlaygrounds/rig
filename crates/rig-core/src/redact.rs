@@ -19,8 +19,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess};
 use serde_json::{Map, Value};
+
+use crate::json_utils::{Field, JsonText};
 
 #[cfg(test)]
 mod tests;
@@ -403,7 +405,7 @@ pub trait Redactor {
 /// whole is never searched, in a string that holds JSON too, at any depth.
 /// Whether any was.
 pub fn json_with(value: &mut Value, redactor: &mut impl Redactor) -> bool {
-    value_with(value, redactor, false, None)
+    value_with(value, redactor, None)
 }
 
 /// What one JSON value left whole, by where in it, so an enclosing JSON
@@ -466,14 +468,11 @@ impl Redactor for Plain {
     }
 }
 
-/// [`json_with`], and the object keys redacted too when `keys` says so: the
-/// keys of an object a string holds are text of that string. What is left
-/// whole goes in `written`, by where it is from `written.at`, the place of
-/// `value`.
+/// When writing embedded JSON, redact its keys too and record exemptions
+/// so the enclosing text scan can skip them.
 fn value_with(
     value: &mut Value,
     redactor: &mut impl Redactor,
-    keys: bool,
     mut written: Option<&mut Written>,
 ) -> bool {
     match value {
@@ -488,7 +487,7 @@ fn value_with(
                 && let Ok(mut inner) = serde_json::from_str::<Value>(string)
             {
                 let mut left = Written::default();
-                let changed = value_with(&mut inner, redactor, true, Some(&mut left));
+                let changed = value_with(&mut inner, redactor, Some(&mut left));
                 let mut cleaned = String::with_capacity(string.len());
                 let mut kept = Vec::new();
                 encode(&inner, &left, &mut Vec::new(), &mut cleaned, &mut kept);
@@ -525,77 +524,59 @@ fn value_with(
             }
         }
         Value::Array(items) => items.iter_mut().enumerate().fold(false, |any, (at, item)| {
-            let changed = if let Some(written) = written.as_deref_mut() {
+            if let Some(written) = written.as_deref_mut() {
                 written.at.push(Step::Index(at));
-                let changed = value_with(item, redactor, keys, Some(written));
+            }
+            let changed = value_with(item, redactor, written.as_deref_mut());
+            if let Some(written) = written.as_deref_mut() {
                 written.at.pop();
-                changed
-            } else {
-                value_with(item, redactor, keys, None)
-            };
+            }
             changed | any
         }),
         Value::Object(fields) => {
-            let exempt: Option<HashSet<String>> =
-                if fields.keys().any(|key| redactor.keeps(fields, key)) {
-                    Some(
-                        fields
-                            .keys()
-                            .filter(|key| redactor.keeps(fields, key))
-                            .cloned()
-                            .collect(),
-                    )
-                } else {
-                    None
-                };
+            let exempt = fields
+                .keys()
+                .any(|key| redactor.keeps(fields, key))
+                .then(|| {
+                    fields
+                        .keys()
+                        .filter(|key| redactor.keeps(fields, key))
+                        .cloned()
+                        .collect::<HashSet<_>>()
+                });
             let mut any = false;
             for (key, field) in fields.iter_mut() {
-                let is_exempt = exempt
-                    .as_ref()
-                    .is_some_and(|exempt| exempt.contains(key.as_str()));
                 if let Some(written) = written.as_deref_mut() {
                     written.at.push(Step::Key(key.clone()));
-                    any |= match field {
-                        _ if is_exempt => {
-                            written.fields.insert(written.at.clone());
-                            false
-                        }
-                        Value::String(value)
-                            if secret_named(key)
-                                && plausible(value)
-                                && redactor.kept(value).is_none() =>
-                        {
-                            let replaced = redactor.replace(value);
-                            write(value, replaced, Vec::new(), Some(written))
-                        }
-                        field => value_with(field, redactor, keys, Some(written)),
-                    };
-                    written.at.pop();
+                }
+                if exempt.as_ref().is_some_and(|set| set.contains(key)) {
+                    if let Some(written) = written.as_deref_mut() {
+                        written.fields.insert(written.at.clone());
+                    }
+                } else if let Value::String(value) = field
+                    && secret_named(key)
+                    && plausible(value)
+                    && redactor.kept(value).is_none()
+                {
+                    let replaced = redactor.replace(value);
+                    any |= write(value, replaced, Vec::new(), written.as_deref_mut());
                 } else {
-                    any |= match field {
-                        _ if is_exempt => false,
-                        Value::String(value)
-                            if secret_named(key)
-                                && plausible(value)
-                                && redactor.kept(value).is_none() =>
-                        {
-                            let replaced = redactor.replace(value);
-                            write(value, replaced, Vec::new(), None)
-                        }
-                        field => value_with(field, redactor, keys, None),
-                    };
+                    any |= value_with(field, redactor, written.as_deref_mut());
+                }
+                if let Some(written) = written.as_deref_mut() {
+                    written.at.pop();
                 }
             }
-            let renames: Vec<Option<String>> = match keys {
-                true => fields
-                    .keys()
-                    .map(|key| match redactor.text(key) {
-                        Cow::Owned(redacted) => Some(redacted),
-                        Cow::Borrowed(_) => None,
-                    })
-                    .collect(),
-                false => Vec::new(),
+            let Some(written) = written else {
+                return any;
             };
+            let renames: Vec<_> = fields
+                .keys()
+                .map(|key| match redactor.text(key) {
+                    Cow::Owned(redacted) => Some(redacted),
+                    Cow::Borrowed(_) => None,
+                })
+                .collect();
             if renames.iter().any(Option::is_some) {
                 // A key is redacted as the string it is, so a secret cut
                 // off in it ends with the key. A key with no secret keeps
@@ -626,9 +607,7 @@ fn value_with(
                     })
                     .collect();
                 *fields = renamed;
-                if let Some(written) = written {
-                    written.rename(&moved);
-                }
+                written.rename(&moved);
                 any = true;
             }
             any
@@ -672,25 +651,28 @@ fn encode(
     out: &mut String,
     kept: &mut Vec<Range<usize>>,
 ) {
+    use fmt::Write as _;
+    if written.fields.contains(at.as_slice()) {
+        let start = out.len();
+        let _ = write!(out, "{value}");
+        kept.push(start..out.len());
+        return;
+    }
     let track = !written.spans.is_empty() || !written.fields.is_empty();
     match value {
-        Value::Array(items) => {
+        Value::Array(items) if track => {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
                     out.push(',');
                 }
-                if track {
-                    at.push(Step::Index(index));
-                    encode(item, written, at, out, kept);
-                    at.pop();
-                } else {
-                    encode(item, written, at, out, kept);
-                }
+                at.push(Step::Index(index));
+                encode(item, written, at, out, kept);
+                at.pop();
             }
             out.push(']');
         }
-        Value::Object(fields) => {
+        Value::Object(fields) if track => {
             out.push('{');
             for (index, (key, field)) in fields.iter().enumerate() {
                 if index > 0 {
@@ -699,50 +681,31 @@ fn encode(
                 out.push('"');
                 push_json_escaped(key, out);
                 out.push_str("\":");
-                if track {
-                    let start = out.len();
-                    at.push(Step::Key(key.clone()));
-                    match written.fields.contains(at.as_slice()) {
-                        true => {
-                            out.push_str(&field.to_string());
-                            kept.push(start..out.len());
-                        }
-                        false => encode(field, written, at, out, kept),
-                    }
-                    at.pop();
-                } else {
-                    encode(field, written, at, out, kept);
-                }
+                at.push(Step::Key(key.clone()));
+                encode(field, written, at, out, kept);
+                at.pop();
             }
             out.push('}');
         }
         Value::String(string) => {
-            let spans = if track {
-                written.spans.get(at.as_slice())
-            } else {
-                None
+            let Some(spans) = written.spans.get(at.as_slice()) else {
+                let _ = write!(out, "{value}");
+                return;
             };
             out.push('"');
-            if let Some(spans) = spans {
-                let mut from = 0;
-                for span in valid(string, spans.as_slice()) {
-                    push_json_escaped(string.get(from..span.start).unwrap_or_default(), out);
-                    let start = out.len();
-                    push_json_escaped(string.get(span.clone()).unwrap_or_default(), out);
-                    kept.push(start..out.len());
-                    from = span.end;
-                }
-                push_json_escaped(string.get(from..).unwrap_or_default(), out);
-            } else {
-                push_json_escaped(string, out);
+            let mut from = 0;
+            for span in valid(string, spans) {
+                push_json_escaped(string.get(from..span.start).unwrap_or_default(), out);
+                let start = out.len();
+                push_json_escaped(string.get(span.clone()).unwrap_or_default(), out);
+                kept.push(start..out.len());
+                from = span.end;
             }
+            push_json_escaped(string.get(from..).unwrap_or_default(), out);
             out.push('"');
         }
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => {
-            use fmt::Write as _;
-            let _ = write!(out, "{n}");
+        _ => {
+            let _ = write!(out, "{value}");
         }
     }
 }
@@ -772,13 +735,7 @@ fn text_around(
     kept: &[Range<usize>],
     redactor: &mut impl Redactor,
 ) -> Option<(String, Vec<Range<usize>>)> {
-    if kept.is_empty() {
-        return match redactor.text(text) {
-            Cow::Owned(redacted) => Some((redacted, Vec::new())),
-            Cow::Borrowed(_) => None,
-        };
-    }
-    let valid_spans = valid(text, kept);
+    let mut valid_spans = valid(text, kept);
     if valid_spans.is_empty() {
         return match redactor.text(text) {
             Cow::Owned(redacted) => Some((redacted, Vec::new())),
@@ -786,48 +743,33 @@ fn text_around(
         };
     }
     let mut out: Option<String> = None;
-    let mut spans = Vec::with_capacity(valid_spans.len());
     let mut from = 0;
-    for span in valid_spans {
-        let stretch = text.get(from..span.start).unwrap_or_default();
-        let redacted = redactor.text(stretch);
-        if let Cow::Owned(redacted) = redacted {
-            let buf = out.get_or_insert_with(|| {
-                let mut buf = String::with_capacity(text.len());
-                buf.push_str(text.get(..from).unwrap_or_default());
-                buf
-            });
-            buf.push_str(&redacted);
-            let start = buf.len();
-            buf.push_str(text.get(span.clone()).unwrap_or_default());
-            spans.push(start..buf.len());
-        } else if let Some(buf) = &mut out {
-            buf.push_str(stretch);
-            let start = buf.len();
-            buf.push_str(text.get(span.clone()).unwrap_or_default());
-            spans.push(start..buf.len());
-        } else {
-            spans.push(span.clone());
-        }
-        from = span.end;
-    }
-    let tail = text.get(from..).unwrap_or_default();
-    match redactor.text(tail) {
-        Cow::Owned(redacted) => {
-            let buf = out.get_or_insert_with(|| {
-                let mut buf = String::with_capacity(text.len());
-                buf.push_str(text.get(..from).unwrap_or_default());
-                buf
-            });
-            buf.push_str(&redacted);
-        }
-        Cow::Borrowed(_) => {
-            if let Some(buf) = &mut out {
-                buf.push_str(tail);
+    // An empty final span treats the suffix like every other gap.
+    let mut end = text.len()..text.len();
+    for span in valid_spans.iter_mut().chain([&mut end]) {
+        let gap = text.get(from..span.start).unwrap_or_default();
+        match redactor.text(gap) {
+            Cow::Owned(redacted) => out
+                .get_or_insert_with(|| {
+                    let mut buf = String::with_capacity(text.len());
+                    buf.push_str(text.get(..from).unwrap_or_default());
+                    buf
+                })
+                .push_str(&redacted),
+            Cow::Borrowed(_) => {
+                if let Some(buf) = &mut out {
+                    buf.push_str(gap);
+                }
             }
         }
+        from = span.end;
+        if let Some(buf) = &mut out {
+            let start = buf.len();
+            buf.push_str(text.get(span.clone()).unwrap_or_default());
+            *span = start..buf.len();
+        }
     }
-    out.map(|buf| (buf, spans))
+    out.map(|buf| (buf, valid_spans))
 }
 
 /// Whether the JSON text `raw` gives a key twice in one object: the value
@@ -837,61 +779,24 @@ fn duplicated(raw: &str) -> bool {
 }
 
 /// JSON that gives no key twice in one object.
+#[derive(Default)]
 struct Unique;
 
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(Unique)
+        Self::read(deserializer)
     }
 }
 
-impl<'de> Visitor<'de> for Unique {
-    type Value = Unique;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("JSON with no key given twice in one object")
-    }
-
-    fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
-        Ok(Unique)
-    }
-
-    fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
-        Ok(Unique)
-    }
-
-    fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
-        Ok(Unique)
-    }
-
-    fn visit_i128<E>(self, _: i128) -> Result<Unique, E> {
-        Ok(Unique)
-    }
-
-    fn visit_u128<E>(self, _: u128) -> Result<Unique, E> {
-        Ok(Unique)
-    }
-
-    fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
-        Ok(Unique)
-    }
-
-    fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
-        Ok(Unique)
-    }
-
-    fn visit_unit<E>(self) -> Result<Unique, E> {
-        Ok(Unique)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Unique, A::Error> {
+impl<'de> Field<'de> for Unique {
+    fn from_seq<A: SeqAccess<'de>>(mut items: A) -> Result<Unique, A::Error> {
         while items.next_element::<Unique>()?.is_some() {}
         Ok(Unique)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Unique, A::Error> {
-        let mut seen: HashSet<Cow<'de, str>> = HashSet::new();
-        while let Some(key) = fields.next_key::<Cow<'de, str>>()? {
+    fn from_map<A: MapAccess<'de>>(mut fields: A) -> Result<Unique, A::Error> {
+        let mut seen = HashSet::new();
+        while let Some(JsonText(key)) = fields.next_key()? {
             if !seen.insert(key) {
                 return Err(de::Error::custom("a key given twice"));
             }

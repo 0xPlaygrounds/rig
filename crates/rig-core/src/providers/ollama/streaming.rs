@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::completion::{FinishReason, Usage, token_sum};
 use crate::error::ProviderError;
-use crate::json_utils::Lenient;
+use crate::json_utils::{Lenient, value_to_json_cow};
 use crate::message::ToolName;
 use crate::operation::{Block, Completion, Finish};
 use crate::providers::internal::wire;
@@ -188,12 +188,11 @@ impl ChatDecoder {
                 held.push_str(content);
                 let trimmed = held.trim_start();
                 if let Some(rest) = trimmed.strip_prefix(THINK_OPEN) {
-                    let rest = rest.to_owned();
                     self.split = Split::Inside {
                         held: String::new(),
                         started: false,
                     };
-                    self.content(&rest, out)
+                    self.content(rest, out)
                 } else if THINK_OPEN.starts_with(trimmed) {
                     self.split = Split::Opening(held);
                     Ok(())
@@ -252,19 +251,16 @@ impl ChatDecoder {
             ));
             return Ok(());
         };
-        let arguments = match call.at("/function/arguments") {
-            None | Some(Value::Null) => "{}".to_owned(),
-            Some(Value::String(arguments)) => arguments.clone(),
-            Some(arguments) => arguments.to_string(),
-        };
+        let arguments = call
+            .at("/function/arguments")
+            .map(value_to_json_cow)
+            .unwrap_or_else(|| "{}".into());
         self.release(out)?;
         out.end_run()?;
         self.called = true;
         let id = out.call_id(call.str("id").unwrap_or_default());
         let index = out.fresh_index();
-        out.open(index, Block::Call { id, name }, call.clone())?;
-        out.push(index, &arguments)?;
-        out.finish(index)
+        out.whole(index, Block::Call { id, name }, call.clone(), &arguments)
     }
 }
 

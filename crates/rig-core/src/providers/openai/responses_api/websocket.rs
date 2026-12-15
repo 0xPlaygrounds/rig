@@ -308,10 +308,9 @@ impl ResponsesWebSocketSessionBuilder {
         if session.turn(&clock).await.map_err(identified)?.is_break() {
             return Err(closed());
         }
-        let (session, awaited) = (Some(session), false);
         Ok(ResponsesWebSocketSession {
-            session,
-            awaited,
+            session: Some(session),
+            awaited: false,
             clock,
         })
     }
@@ -519,21 +518,20 @@ impl ResponsesTurns {
         // A request that names no `previous_response_id` continues the
         // session's chain, so the history is shaped as a stored
         // continuation's.
-        let named = params
-            .as_ref()
-            .and_then(|params| params.get("previous_response_id"));
-        let chain = self.previous_response_id.clone();
-        let chain = chain.filter(|_| named.is_none_or(Value::is_null));
-        let fields = [
-            ("generate", options.generate.map(Value::Bool)),
-            ("previous_response_id", chain.map(Value::String)),
-        ];
-        for (name, value) in fields {
-            let object = || Value::Object(Map::new());
-            if let Some(value) = value
-                && let Some(params) = params.get_or_insert_with(object).as_object_mut()
+        if (options.generate.is_some() || self.previous_response_id.is_some())
+            && let Some(fields) = params
+                .get_or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+        {
+            if let Some(generate) = options.generate {
+                fields.insert("generate".into(), Value::Bool(generate));
+            }
+            if let Some(id) = &self.previous_response_id
+                && fields
+                    .get("previous_response_id")
+                    .is_none_or(Value::is_null)
             {
-                params.insert(name.to_owned(), value);
+                fields.insert("previous_response_id".into(), Value::String(id.clone()));
             }
         }
         // The session sends without the driver, so it shapes the history
@@ -545,16 +543,13 @@ impl ResponsesTurns {
         let fold = Completion::fold(&completion_request, &mut call);
         // The HTTP body, without the `stream` and `background` flags an
         // event-driven session ignores.
-        let payload = ClientEvent::Create(
-            self.wire
-                .responses_request(&completion_request, super::Delivery::WebSocket)?,
-        );
-        let payload = serde_json::to_string(&payload)?;
-        let span = call.span;
+        let body = self
+            .wire
+            .responses_request(&completion_request, super::Delivery::WebSocket)?;
         Ok(ResponsesCreate {
-            payload,
+            payload: serde_json::to_string(&ClientEvent::Create(body))?,
             fold,
-            span,
+            span: call.span,
         })
     }
 
@@ -629,9 +624,11 @@ impl Machine for ResponsesTurns {
                     return Err(in_flight());
                 }
                 out.send(Sole, create.payload)?;
-                let decoder = SocketDecoder(self.wire.decoder());
-                let document = self.wire.reassembler();
-                let reply = crate::driver::Reply::new(create.fold, decoder, Some(document));
+                let reply = Reply::new(
+                    create.fold,
+                    SocketDecoder(self.wire.decoder()),
+                    Some(self.wire.reassembler()),
+                );
                 let mut flight = ResponsesReply {
                     folding: Ok(Folding {
                         reply: Box::new(reply),
@@ -716,10 +713,9 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
         clock: C,
     ) -> Self {
         let machine = ResponsesTurns::new(wire, event_timeout);
-        let (session, awaited) = (Some(LinkSession::from_opened(machine, opened)), false);
         Self {
-            session,
-            awaited,
+            session: Some(LinkSession::from_opened(machine, opened)),
+            awaited: false,
             clock,
         }
     }
@@ -809,9 +805,7 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
         let create = session.machine().create(completion_request, options)?;
         self.command(ResponsesAsk::Create(create))?;
         self.awaited = true;
-        let Some(session) = self.session.as_mut() else {
-            return Err(closed());
-        };
+        let session = self.session.as_mut().ok_or_else(closed)?;
         // One poll of a turn hands over what the socket is ready for.
         let polled =
             std::future::poll_fn(|cx| Poll::Ready(session.poll_turn(cx, &self.clock))).await;
@@ -1020,12 +1014,9 @@ fn websocket_request(
     let url = crate::ws_client::websocket_url(&wire.provider.base_url, WEBSOCKET_PATH)
         .map_err(EncodeError::request)?;
 
-    let request = wire.provider.headers_in_session(
-        http_client::Request::builder()
-            .method(http::Method::GET)
-            .uri(url),
-        cache_key,
-    );
+    let request = wire
+        .provider
+        .headers_in_session(http_client::Request::get(url), cache_key);
 
     request.body(NoBody).map_err(|error| {
         EncodeError::request(format!("Failed to build OpenAI websocket request: {error}"))

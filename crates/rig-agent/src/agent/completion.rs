@@ -29,20 +29,6 @@ use std::sync::{
 
 use super::UNKNOWN_AGENT_NAME;
 
-/// What a completion request was prepared with, including the executable Rig
-/// tool names advertised to the provider for this turn.
-pub(crate) struct PreparedCompletionRequest {
-    /// The typed view the request is dispatched to.
-    pub(crate) model: Handle<CompletionRequest>,
-    /// Exact implementations behind this turn's provider definitions.
-    pub(crate) tool_snapshot: Arc<ToolCatalog>,
-    /// The turn's tool policy, fed back to the run with the response.
-    pub(crate) policy: crate::run::TurnPolicy,
-    /// Effective structured output-token cap after runner overrides and request
-    /// patches. Does not interpret caps passed through additional parameters.
-    pub(crate) max_tokens: Option<u64>,
-}
-
 /// The text a retrieval searches with: the prompt's, else the latest history
 /// message's.
 pub(crate) fn retrieval_query(prompt: &Message, history: &[Arc<Message>]) -> Option<String> {
@@ -62,7 +48,7 @@ pub(crate) async fn build_prepared_completion_request(
     chat_history: &[Arc<Message>],
     committed_output_tool: Option<&str>,
     request_patch: Option<&RequestPatch>,
-) -> Result<(CompletionRequest, PreparedCompletionRequest), ProviderError> {
+) -> Result<(crate::run::PreparedRequest, Arc<ToolCatalog>), ProviderError> {
     let tool_server_handle = &runner.tool_server_handle;
 
     let retrieval_query = retrieval_query(&prompt, chat_history);
@@ -81,9 +67,7 @@ pub(crate) async fn build_prepared_completion_request(
     }
     let mut tool_snapshot = tool_server_handle.snapshot_with_dynamic(&dynamic_tool_ids);
 
-    let crate::run::PreparedRequest {
-        request, policy, ..
-    } = crate::run::prepare::prepare_agent_request(
+    let prepared = crate::run::prepare::prepare_agent_request(
         &runner.config.spec,
         model.capabilities(),
         prompt,
@@ -96,15 +80,8 @@ pub(crate) async fn build_prepared_completion_request(
     // Narrow dispatch to the tools actually advertised this turn (a per-turn
     // `active_tools` allow-list), so the implementation behind every definition
     // the provider received is the one that runs.
-    tool_snapshot.retain_names(policy.executable());
-
-    let prepared = PreparedCompletionRequest {
-        model: model.clone(),
-        tool_snapshot: Arc::new(tool_snapshot),
-        policy,
-        max_tokens: request.max_tokens,
-    };
-    Ok((request, prepared))
+    tool_snapshot.retain_names(prepared.policy.executable());
+    Ok((prepared, Arc::new(tool_snapshot)))
 }
 
 /// Configured model, request settings, hooks, and tool registry for runs.

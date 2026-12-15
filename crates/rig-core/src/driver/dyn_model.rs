@@ -148,38 +148,22 @@ impl<Op: Operation> DynModel<Op> {
         &self,
         request: impl Into<Op::Request>,
     ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
-        self.finished(request.into(), http::Extensions::new())
-    }
-
-    /// The call opens when first polled, as [`Model::call`] does.
-    pub(crate) fn finished(
-        &self,
-        request: Op::Request,
-        extensions: http::Extensions,
-    ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
-        let inner = self.inner.clone();
-        let exchange = Exchange {
-            extensions,
-            ..Exchange::new(Mode::Unary)
-        };
-        async move { inner.open(request, exchange)?.finish().await }
+        let request = request.into();
+        let model = self.clone();
+        let exchange = Exchange::new(Mode::Unary);
+        async move { model.open(request, exchange)?.finish().await }
     }
 
     /// Open a streamed reply; [`Model::stream`] with the model erased.
     pub fn stream(&self, request: impl Into<Op::Request>) -> Result<Streamed<Op>, ProviderError> {
-        self.opened(request.into(), http::Extensions::new())
+        self.open(request.into(), Exchange::new(Mode::Streaming))
     }
 
-    /// Open a streamed reply, with the given HTTP extensions.
-    pub(crate) fn opened(
+    pub(crate) fn open(
         &self,
         request: Op::Request,
-        extensions: http::Extensions,
+        exchange: Exchange,
     ) -> Result<Streamed<Op>, ProviderError> {
-        let exchange = Exchange {
-            extensions,
-            ..Exchange::new(Mode::Streaming)
-        };
         self.inner.open(request, exchange)
     }
 }

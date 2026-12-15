@@ -303,16 +303,18 @@ impl LongContext {
     /// The replacement rates that apply to a request of `input_tokens`, or
     /// `None` when `input_tokens` stays at or below every threshold.
     pub fn rates_for(&self, input_tokens: u64) -> Option<Rates> {
-        let mut best: Option<(u64, Rates)> =
-            (input_tokens > self.threshold).then_some((self.threshold, self.rates));
-        for bracket in &self.additional {
-            if input_tokens > bracket.threshold
-                && best.is_none_or(|(size, _)| bracket.threshold >= size)
-            {
-                best = Some((bracket.threshold, bracket.rates));
-            }
-        }
-        best.map(|(_, rates)| rates)
+        self.brackets()
+            .filter(|bracket| input_tokens > bracket.threshold)
+            .max_by_key(|bracket| bracket.threshold)
+            .map(|bracket| bracket.rates)
+    }
+
+    pub(super) fn brackets(&self) -> impl Iterator<Item = ContextBracket> {
+        std::iter::once(ContextBracket {
+            threshold: self.threshold,
+            rates: self.rates,
+        })
+        .chain(self.additional.iter().copied())
     }
 }
 
@@ -365,6 +367,18 @@ impl TierPricing {
     pub fn with_long_context(mut self, long_context: LongContext) -> Self {
         self.long_context = Some(long_context);
         self
+    }
+
+    fn rate_for(&self, input: u64, long_base: bool) -> TierRate {
+        let TierRate::Rates(rates) = self.rate else {
+            return self.rate;
+        };
+        TierRate::Rates(match &self.long_context {
+            Some(schedule) => schedule.rates_for(input).unwrap_or(rates),
+            // An unpriced tier still shadows standard fallback and later duplicates.
+            None if long_base => Rates::default(),
+            None => rates,
+        })
     }
 }
 
@@ -502,17 +516,9 @@ impl Pricing {
     /// duration-only catalog rows.
     pub(super) fn without_token_rates() -> Self {
         Self {
-            input: 0.0,
-            output: 0.0,
-            cache_read: None,
-            cache_write: None,
-            audio: None,
-            tiers: Vec::new(),
-            long_context: None,
-            session_per_minute: None,
-            bills_output: true,
             token_rates_listed: false,
             output_rate_listed: false,
+            ..Self::new(0.0, 0.0)
         }
     }
 
@@ -596,41 +602,13 @@ impl Pricing {
     /// [`Self::cost_for`] on the returned value agrees with calling
     /// [`Self::cost_for`] directly on `self`.
     pub fn for_input_tokens(&self, input_tokens: u64) -> Self {
-        let base_lc = self
-            .long_context
-            .as_ref()
-            .and_then(|schedule| schedule.rates_for(input_tokens));
-        let mut flat = match base_lc {
-            Some(rates) => self.at(rates),
-            None => {
-                let mut flat = self.clone();
-                flat.long_context = None;
-                flat
-            }
-        };
-        flat.tiers = self
-            .tiers
-            .iter()
-            .map(|entry| match entry.rate {
-                TierRate::Factor(_) => TierPricing {
-                    tier: entry.tier.clone(),
-                    rate: entry.rate,
-                    long_context: None,
-                },
-                TierRate::Rates(rates) => {
-                    if let Some(schedule) = &entry.long_context {
-                        let resolved = schedule.rates_for(input_tokens).unwrap_or(rates);
-                        TierPricing::rates(entry.tier.clone(), resolved)
-                    } else if base_lc.is_some() {
-                        // Preserve explicit tier as unpriced so it continues to
-                        // shadow standard-tier fallback and later duplicates.
-                        TierPricing::rates(entry.tier.clone(), Rates::default())
-                    } else {
-                        TierPricing::rates(entry.tier.clone(), rates)
-                    }
-                }
-            })
-            .collect();
+        let bracket = self.bracket(input_tokens);
+        let mut flat = bracket.map_or_else(|| self.clone(), |rates| self.at(rates));
+        flat.long_context = None;
+        for entry in &mut flat.tiers {
+            entry.rate = entry.rate_for(input_tokens, bracket.is_some());
+            entry.long_context = None;
+        }
         flat
     }
 
@@ -675,22 +653,10 @@ impl Pricing {
         operation: BilledOperation,
         served_tier: Option<&str>,
     ) -> Option<Cost> {
-        let input = usage.input_tokens?;
         let bills_output = self.bills_output && matches!(operation, BilledOperation::Completion);
-        let output = if bills_output {
-            usage.output_tokens?
-        } else {
-            0
-        };
-        let resolved = self.resolve_token_rates(input, served_tier, bills_output)?;
-        let written = usage.cache_creation_input_tokens.unwrap_or(0);
-        let write_cost = match written {
-            0 => Some(0.0),
-            tokens => resolved
-                .cache_write
-                .and_then(|rate| price_tokens_usd(tokens, rate)),
-        };
-        resolved.price_tokens(input, output, usage, write_cost)
+        self.price_tokens(usage, served_tier, bills_output, |_, rate| {
+            component(usage.cache_creation_input_tokens.unwrap_or(0), rate)
+        })
     }
 
     /// What audio token `usage` costs at standard-tier audio rates (applying
@@ -716,31 +682,12 @@ impl Pricing {
     /// [`Self::for_input_tokens`] using the request's total input tokens.
     pub fn audio_cost_for(&self, usage: &AudioUsage, served_tier: Option<&str>) -> Option<Cost> {
         let total_input = usage.input_tokens.saturating_add(usage.cached_input_tokens);
-        let (audio, factor) = match self.resolve_tier_schedule(total_input, served_tier)? {
-            ResolvedSchedule::Base {
-                long_context: Some(rates),
-                factor,
-            } => (AudioPricing::from_rates(rates), factor),
-            ResolvedSchedule::Base {
-                long_context: None,
-                factor,
-            } => (self.audio?, factor),
-            ResolvedSchedule::Override(rates) => (AudioPricing::from_rates(rates), 1.0),
-        };
-        if audio.is_empty() || !valid_rate(factor) {
+        let (rates, factor) = self.resolve_rates(total_input, served_tier)?;
+        let audio = AudioPricing::from_rates(rates);
+        if audio.is_empty() {
             return None;
         }
-        let part = |tokens: u64, rate: Option<f64>| -> Option<f64> {
-            if tokens == 0 {
-                return Some(0.0);
-            }
-            let rate = rate?;
-            if !valid_rate(rate) {
-                return None;
-            }
-            let effective = if factor == 1.0 { rate } else { rate * factor };
-            price_tokens_usd(tokens, effective)
-        };
+        let part = |tokens, rate| component(tokens, scaled(rate, factor));
         let input_usd = part(usage.input_tokens, audio.input)?;
         let cache_read_usd = part(usage.cached_input_tokens, audio.cache_read)?;
         let output_usd = part(usage.output_tokens, audio.output)?;
@@ -777,181 +724,95 @@ impl Pricing {
         usage: &Usage,
         compute_write: impl FnOnce(f64, Option<f64>) -> Option<f64>,
     ) -> Option<Cost> {
+        self.price_tokens(usage, None, self.bills_output, compute_write)
+    }
+
+    fn bracket(&self, input: u64) -> Option<Rates> {
+        self.long_context.as_ref()?.rates_for(input)
+    }
+
+    fn base_rates(&self) -> Rates {
+        let audio = self.audio.unwrap_or_default();
+        Rates {
+            input: self.token_rates_listed.then_some(self.input),
+            output: self.output_rate_listed.then_some(self.output),
+            cache_read: self.cache_read,
+            cache_write: self.cache_write,
+            input_audio: audio.input,
+            cache_read_audio: audio.cache_read,
+            output_audio: audio.output,
+            reasoning: None,
+        }
+    }
+
+    /// The applicable schedule and its multiplier, before selecting the billed components.
+    fn resolve_rates(&self, input: u64, served_tier: Option<&str>) -> Option<(Rates, f64)> {
+        let bracket = self.bracket(input);
+        let base = || bracket.unwrap_or_else(|| self.base_rates());
+        let Some(name) = served_tier else {
+            return Some((base(), 1.0));
+        };
+        let Some(tier) = self
+            .tiers
+            .iter()
+            .find(|tier| tier.tier.eq_ignore_ascii_case(name))
+        else {
+            return is_standard_tier(name).then(|| (base(), 1.0));
+        };
+        match tier.rate_for(input, bracket.is_some()) {
+            TierRate::Rates(rates) => Some((rates, 1.0)),
+            TierRate::Factor(factor) => valid_rate(factor).then(|| (base(), factor)),
+        }
+    }
+
+    fn price_tokens(
+        &self,
+        usage: &Usage,
+        served_tier: Option<&str>,
+        bills_output: bool,
+        compute_write: impl FnOnce(f64, Option<f64>) -> Option<f64>,
+    ) -> Option<Cost> {
         let input = usage.input_tokens?;
-        let output = if self.bills_output {
+        let output = if bills_output {
             usage.output_tokens?
         } else {
             0
         };
-        let resolved = self.resolve_token_rates(input, None, self.bills_output)?;
-        let write_cost =
-            compute_write(resolved.input, resolved.cache_write).filter(|cost| valid_rate(*cost));
-        resolved.price_tokens(input, output, usage, write_cost)
-    }
-
-    fn resolve_tier_schedule(
-        &self,
-        input_tokens: u64,
-        served_tier: Option<&str>,
-    ) -> Option<ResolvedSchedule> {
-        let base_lc = self
-            .long_context
-            .as_ref()
-            .and_then(|schedule| schedule.rates_for(input_tokens));
-        let Some(tier) = served_tier else {
-            return Some(ResolvedSchedule::Base {
-                long_context: base_lc,
-                factor: 1.0,
-            });
-        };
-        let Some(entry) = self
-            .tiers
-            .iter()
-            .find(|entry| entry.tier.eq_ignore_ascii_case(tier))
-        else {
-            return is_standard_tier(tier).then_some(ResolvedSchedule::Base {
-                long_context: base_lc,
-                factor: 1.0,
-            });
-        };
-        match entry.rate {
-            TierRate::Factor(factor) if valid_rate(factor) => Some(ResolvedSchedule::Base {
-                long_context: base_lc,
-                factor,
-            }),
-            TierRate::Factor(_) => None,
-            TierRate::Rates(rates) => {
-                if let Some(schedule) = &entry.long_context {
-                    Some(ResolvedSchedule::Override(
-                        schedule.rates_for(input_tokens).unwrap_or(rates),
-                    ))
-                } else if base_lc.is_some() {
-                    None
-                } else {
-                    Some(ResolvedSchedule::Override(rates))
-                }
-            }
-        }
-    }
-
-    fn resolve_token_rates(
-        &self,
-        input_tokens: u64,
-        served_tier: Option<&str>,
-        bills_output: bool,
-    ) -> Option<ResolvedRates> {
-        match self.resolve_tier_schedule(input_tokens, served_tier)? {
-            ResolvedSchedule::Base {
-                long_context,
-                factor,
-            } => {
-                let base = match long_context {
-                    Some(rates) => ResolvedRates::from_override(rates, bills_output)?,
-                    None => ResolvedRates::from_base(self, bills_output)?,
-                };
-                if factor == 1.0 {
-                    Some(base)
-                } else {
-                    base.scale(factor)
-                }
-            }
-            ResolvedSchedule::Override(rates) => ResolvedRates::from_override(rates, bills_output),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ResolvedSchedule {
-    Base {
-        long_context: Option<Rates>,
-        factor: f64,
-    },
-    Override(Rates),
-}
-
-#[derive(Clone, Copy)]
-struct ResolvedRates {
-    input: f64,
-    output: f64,
-    cache_read: Option<f64>,
-    cache_write: Option<f64>,
-}
-
-impl ResolvedRates {
-    fn from_base(pricing: &Pricing, bills_output: bool) -> Option<Self> {
-        if !pricing.token_rates_listed || !valid_rate(pricing.input) {
-            return None;
-        }
-        let output = if bills_output {
-            if !pricing.output_rate_listed || !valid_rate(pricing.output) {
-                return None;
-            }
-            pricing.output
+        let (rates, factor) = self.resolve_rates(input, served_tier)?;
+        let required = |rate| scaled(rate, factor).filter(|rate| valid_rate(*rate));
+        let input_rate = required(rates.input)?;
+        let output_rate = if bills_output {
+            required(rates.output)?
         } else {
             0.0
         };
-        Some(Self {
-            input: pricing.input,
-            output,
-            cache_read: pricing.cache_read,
-            cache_write: pricing.cache_write,
-        })
-    }
-
-    fn from_override(rates: Rates, bills_output: bool) -> Option<Self> {
-        let input = rates.input.filter(|rate| valid_rate(*rate))?;
-        let output = if bills_output {
-            rates.output.filter(|rate| valid_rate(*rate))?
-        } else {
-            0.0
-        };
-        Some(Self {
-            input,
-            output,
-            cache_read: rates.cache_read,
-            cache_write: rates.cache_write,
-        })
-    }
-
-    fn scale(self, factor: f64) -> Option<Self> {
-        let input = self.input * factor;
-        let output = self.output * factor;
-        if !valid_rate(input) || !valid_rate(output) {
-            return None;
-        }
-        let scale_opt = |rate: Option<f64>| {
-            rate.filter(|rate| valid_rate(*rate))
-                .map(|rate| rate * factor)
-                .filter(|scaled| valid_rate(*scaled))
-        };
-        Some(Self {
-            input,
-            output,
-            cache_read: scale_opt(self.cache_read),
-            cache_write: scale_opt(self.cache_write),
-        })
-    }
-
-    fn price_tokens(
-        self,
-        input: u64,
-        output: u64,
-        usage: &Usage,
-        write_cost: Option<f64>,
-    ) -> Option<Cost> {
+        let write_cost = compute_write(input_rate, scaled(rates.cache_write, factor))
+            .filter(|cost| valid_rate(*cost));
         let read = usage.cached_input_tokens.unwrap_or(0);
         let written = usage.cache_creation_input_tokens.unwrap_or(0);
         let uncached = input.checked_sub(read)?.checked_sub(written)?;
-        let input_usd = price_tokens_usd(uncached, self.input)?;
-        let output_usd = price_tokens_usd(output, self.output)?;
-        // No tokens cost nothing, whether or not the rate is listed.
-        let cache_read_usd = match (read, self.cache_read) {
-            (0, _) => Some(0.0),
-            (tokens, Some(rate)) => price_tokens_usd(tokens, rate),
-            _ => None,
-        };
+        let input_usd = price_tokens_usd(uncached, input_rate)?;
+        let output_usd = price_tokens_usd(output, output_rate)?;
+        let cache_read_usd = component(read, scaled(rates.cache_read, factor));
         let cost = Cost::priced(input_usd, output_usd, cache_read_usd, write_cost);
         valid_rate(cost.total).then_some(cost)
+    }
+}
+
+fn scaled(rate: Option<f64>, factor: f64) -> Option<f64> {
+    // A provider-specific cache-write calculation receives the original listed rate.
+    if factor == 1.0 {
+        return rate;
+    }
+    rate.filter(|rate| valid_rate(*rate))
+        .map(|rate| rate * factor)
+}
+
+/// No tokens cost nothing, whether or not the rate is listed.
+fn component(tokens: u64, rate: Option<f64>) -> Option<f64> {
+    match tokens {
+        0 => Some(0.0),
+        _ => price_tokens_usd(tokens, rate?),
     }
 }
 

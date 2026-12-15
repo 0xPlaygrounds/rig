@@ -16,6 +16,7 @@
 
 use std::path::Path;
 
+use bevy_ecs::system::{In, IntoSystem};
 use bevy_tasks::{IoTaskPool, TaskPool};
 use rig_harness::prelude::{
     Added, Admitted, AgentPass, App, AppPerCallExt, Attachment, Author, AuthorKind, Commands,
@@ -150,8 +151,8 @@ impl Plugin for AttachPlugin {
             .init_resource::<ProjectWorkspace>()
             .configure_sets(AgentPass, AttachSystems.in_set(PrepareSystems::Compose))
             .add_systems(AgentPass, attach.in_set(AttachSystems))
-            .add_observer(release_read)
-            .add_observer(release_removed)
+            .add_observer((|_: On<Insert<ReadFiles>>| None).pipe(release))
+            .add_observer((|removed: On<Remove<Reading>>| Some(removed.entity)).pipe(release))
             .add_observer(stop_reading);
     }
 }
@@ -243,10 +244,12 @@ fn attach(
     }
 }
 
-/// Attaches the files read off the main thread, as [`release`] does, each
-/// time a read ends.
-fn release_read(
-    _: On<Insert<ReadFiles>>,
+/// Attaches what was read to each held message, with a notice about each
+/// file that could not be and a warning about each that is not there, and
+/// releases it, in the order the messages to an agent were sent: one waits
+/// until those before it are read. Skip the hold being removed, if any.
+fn release(
+    In(gone): In<Option<Entity>>,
     mut holds: Query<(
         Entity,
         &Reading,
@@ -258,28 +261,8 @@ fn release_read(
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
-    release(&mut holds, &mut messages, &[], &mut notices, &mut commands);
-}
-
-/// Attaches what was read to each held message, with a notice about each
-/// file that could not be and a warning about each that is not there, and
-/// releases it, in the order the messages to an agent were sent: one waits
-/// until those before it are read. The holds in `gone` are being removed.
-fn release(
-    holds: &mut Query<(
-        Entity,
-        &Reading,
-        &HoldOf,
-        Option<&mut ReadFiles>,
-        Option<&Order>,
-    )>,
-    messages: &mut Query<(&Effect, &mut Incoming, &mut Decision)>,
-    gone: &[Entity],
-    notices: &mut MessageWriter<Notice>,
-    commands: &mut Commands,
-) {
     let mut holds: Vec<_> = (holds.iter_mut())
-        .filter(|(hold, ..)| !gone.contains(hold))
+        .filter(|(hold, ..)| Some(*hold) != gone)
         .map(|(hold, &Reading(agent), &HoldOf(message), read, order)| {
             let sent = messages.get(message).ok().map(|(effect, ..)| effect.id());
             (agent, sent, hold, message, read, order)
@@ -304,7 +287,7 @@ fn release(
             && !decision.is_decided()
         {
             match read {
-                Ok(attached) => add_attached(&mut typed, agent, attached, notices),
+                Ok(attached) => add_attached(&mut typed, agent, attached, &mut notices),
                 Err(failure) => {
                     notices.write(Notice::warn(agent, format!("No files attached: {failure}")));
                 }
@@ -317,35 +300,10 @@ fn release(
     }
 }
 
-/// Releases what waited behind a hold that is removed, whoever removes
-/// it, such as a stop or the kernel dropping its message ([`release`]).
-fn release_removed(
-    removed: On<Remove<Reading>>,
-    mut holds: Query<(
-        Entity,
-        &Reading,
-        &HoldOf,
-        Option<&mut ReadFiles>,
-        Option<&Order>,
-    )>,
-    mut messages: Query<(&Effect, &mut Incoming, &mut Decision)>,
-    mut notices: MessageWriter<Notice>,
-    mut commands: Commands,
-) {
-    let gone = [removed.entity];
-    release(
-        &mut holds,
-        &mut messages,
-        &gone,
-        &mut notices,
-        &mut commands,
-    );
-}
-
 /// Stops reading the files of the user's messages to an agent a stop
 /// reached, which go back to the input instead of to the model, in the
 /// order they were sent, as a stopped turn's do; what waited behind them
-/// goes on ([`release_removed`]).
+/// goes on ([`release`]).
 fn stop_reading(
     stop: On<StopReached>,
     holds: Query<(Entity, &Reading, &HoldOf)>,

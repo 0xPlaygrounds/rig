@@ -126,20 +126,18 @@ impl OutputLimit {
     /// before it were left out. When even the last line is longer than
     /// [`bytes`](Self::bytes), nothing is kept.
     pub fn tail<'t>(&self, text: &'t str) -> (&'t str, usize) {
-        let starts: Vec<usize> = std::iter::once(0)
-            .chain(text.match_indices('\n').map(|(at, _)| at + 1))
-            .filter(|start| *start < text.len())
-            .collect();
-        let first = starts.len().saturating_sub(self.lines);
-        let kept = starts
-            .iter()
-            .enumerate()
-            .skip(first)
-            .find(|(_, start)| text.len() - **start <= self.bytes);
-        match kept {
-            Some((dropped, start)) => (text.get(*start..).unwrap_or_default(), dropped),
-            None => ("", starts.len()),
+        let mut lines = text.split_inclusive('\n').rev().peekable();
+        let mut kept = 0;
+        for _ in 0..self.lines {
+            let Some(line) = lines.next_if(|line| kept + line.len() <= self.bytes) else {
+                break;
+            };
+            kept += line.len();
         }
+        (
+            text.get(text.len() - kept..).unwrap_or_default(),
+            lines.count(),
+        )
     }
 }
 

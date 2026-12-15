@@ -16,7 +16,9 @@
 use crate::completion::{
     MapOptionKey, OptionKey, OptionSchema, ProviderExtension, Schema, Supports,
 };
-use crate::providers::openai::extension::{AccessPrograms, OpenAiReply, OpenAiResponsesReply};
+use crate::providers::openai::extension::{
+    AccessPrograms, OpenAiReply, OpenAiResponsesReply, RESPONSES_API,
+};
 
 /// ChatGPT's provider extension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,7 +34,7 @@ impl ProviderExtension for ChatGptExt {
 pub struct ChatGptResponses(());
 
 impl Supports<ChatGptResponses> for ChatGptExt {
-    const SECTION: &'static str = "openai.responses";
+    const SECTION: &'static str = RESPONSES_API;
 }
 
 impl OptionSchema for ChatGptResponses {
@@ -51,11 +53,11 @@ pub const ACCESS_PROGRAMS: OptionKey<Schema<ChatGptResponses>, AccessPrograms> =
     OptionKey::new(ChatGptResponses(()), &["access_programs"]);
 
 impl Supports<OpenAiReply> for ChatGptExt {
-    const SECTION: &'static str = "openai.responses";
+    const SECTION: &'static str = RESPONSES_API;
 }
 
 impl Supports<OpenAiResponsesReply> for ChatGptExt {
-    const SECTION: &'static str = "openai.responses";
+    const SECTION: &'static str = RESPONSES_API;
 }
 
 /// ChatGPT's reply keys: OpenAI's Responses ones bound to [`ChatGptExt`],

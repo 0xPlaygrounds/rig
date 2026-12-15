@@ -160,25 +160,19 @@ impl Wire for Responses {
         // caller wanted: the reply is framed the same way either way, and
         // the driver folds it.
         let codex = quirks.contract == ResponsesContract::Codex;
-        let streaming = matches!(mode, Mode::Streaming) || codex;
+        let mode = if codex { Mode::Streaming } else { mode };
         let builder = self.provider.completion_headers(
             &request,
             http::Request::post(self.provider.uri(quirks.path, None)),
         );
-        let mode = if streaming {
-            Mode::Streaming
-        } else {
-            Mode::Unary
-        };
         let body = self.responses_request(&request, super::Delivery::Http(mode))?;
         let request = builder
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(body.into_body())?;
 
-        let framing = if streaming {
-            Framing::Sse
-        } else {
-            Framing::Whole
+        let framing = match mode {
+            Mode::Streaming => Framing::Sse,
+            Mode::Unary => Framing::Whole,
         };
         let encoded = Encoded::new(request, framing)
             .with_request_id_header(self.provider.dialect.request_id_header);
@@ -291,20 +285,21 @@ impl crate::completion::ReplayTarget for Responses {
     /// xAI's `input_image` takes none.
     fn encodes(&self, _model: &str, media: crate::completion::Media<'_>) -> bool {
         use crate::completion::{Media, Place};
-        use crate::message::{DocumentData, DocumentSourceKind as Source};
+        use crate::message::{Attachment, DocumentSourceKind as Source};
         let quirks = &self.provider.dialect.quirks;
-        let file_ids = quirks.accepts_file_ids;
         match media {
             Media::Image(_, Place::Assistant) | Media::Audio(_) | Media::Video(_) => false,
-            Media::Image(image, _) => {
-                super::image_part(image).is_some()
-                    && (!matches!(image.data, Source::FileId(_))
-                        || file_ids && quirks.responses.contract != ResponsesContract::Xai)
-            }
-            Media::Document(document) => {
-                super::document_part(document).is_some()
-                    && (file_ids || !matches!(document.data, DocumentData::File(Source::FileId(_))))
-            }
+            Media::Image(image, _) => match image.data {
+                Source::FileId(_) => {
+                    quirks.accepts_file_ids && quirks.responses.contract != ResponsesContract::Xai
+                }
+                _ => image.link().is_some(),
+            },
+            Media::Document(document) => match document.attachment(true) {
+                Some(Attachment::Id(_)) => quirks.accepts_file_ids,
+                Some(_) => true,
+                None => false,
+            },
         }
     }
 

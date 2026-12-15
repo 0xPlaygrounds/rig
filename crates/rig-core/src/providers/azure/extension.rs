@@ -31,7 +31,7 @@ impl ProviderExtension for AzureExt {
 }
 
 impl Supports<OpenAiChat> for AzureExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = openai::CHAT_API;
 }
 
 /// The Chat Completions keys only Azure takes.
@@ -39,7 +39,7 @@ impl Supports<OpenAiChat> for AzureExt {
 pub struct AzureChat(());
 
 impl Supports<AzureChat> for AzureExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = openai::CHAT_API;
 }
 
 impl OptionSchema for AzureChat {

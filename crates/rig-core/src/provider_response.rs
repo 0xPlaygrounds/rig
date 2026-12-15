@@ -240,31 +240,27 @@ impl ProviderResponseError {
         if self.refusal_with(|| env.is_refusal()) {
             return FailureClass::Refusal;
         }
-        let (named, number) = match self.code.as_deref() {
-            // A transport's own label, such as Codex's `server_error` beside
-            // a spent quota, yields to a final code the body names.
-            Some(code) => {
-                let class = classify_code(code);
-                let decisive = [class, env.class()]
-                    .into_iter()
-                    .flatten()
-                    .find(|c| outranks_status(*c));
-                (decisive.or(class), None)
-            }
-            None => (env.class(), env.http_status()),
-        };
-        let class = match (named, self.status.filter(|status| !status.is_success())) {
-            (Some(class), _) if outranks_status(class) => class,
-            (named, Some(status)) => {
-                let by_status = classify_status(status.as_u16()).unwrap_or(FailureClass::Final);
-                named
-                    .filter(|class| class.is_transient() == by_status.is_transient())
-                    .unwrap_or(by_status)
-            }
-            (named, None) => named
+        // Even an unknown transport label hides the envelope code, except
+        // that a spent quota or overflow wins over a transient label.
+        let body = env.name.and_then(classify_code);
+        let named = self.code.as_deref().map_or(body, classify_code);
+        let decisive = [named, body]
+            .into_iter()
+            .flatten()
+            .find(|class| matches!(class, FailureClass::Final | FailureClass::ContextOverflow));
+        let class = if let Some(class) = decisive {
+            class
+        } else if let Some(status) = self.status.filter(|status| !status.is_success()) {
+            let by_status = classify_status(status.as_u16()).unwrap_or(FailureClass::Final);
+            named
+                .filter(|class| class.is_transient() == by_status.is_transient())
+                .unwrap_or(by_status)
+        } else {
+            let number = env.http_status().filter(|_| self.code.is_none());
+            named
                 .or_else(|| number.and_then(classify_status))
                 .or_else(|| (self.transient == Some(true)).then_some(FailureClass::Transport))
-                .unwrap_or(FailureClass::Final),
+                .unwrap_or(FailureClass::Final)
         };
         let overflow = || {
             self.status == Some(StatusCode::PAYLOAD_TOO_LARGE)
@@ -290,10 +286,10 @@ impl ProviderResponseError {
     pub fn envelope_json(&self) -> Option<serde_json::Value> {
         let doc: serde_json::Value = serde_json::from_str(&self.body).ok()?;
         let envelope = envelope(&doc)?;
-        let error = envelope.error?.clone();
+        let error = envelope.error?;
         Some(match envelope.nested {
             true => serde_json::json!({ "error": error }),
-            false => error,
+            false => doc,
         })
     }
 
@@ -415,12 +411,6 @@ const CODES: &[(&str, FailureClass)] = &[
 /// The code a report of an expired context cache carries.
 pub(crate) const CACHE_EXPIRED: &str = "cached_content_expired";
 
-/// Whether a code of `class` decides whatever the HTTP status says: a
-/// final failure or an overflow, which no retry or new credentials cure.
-const fn outranks_status(class: FailureClass) -> bool {
-    matches!(class, FailureClass::Final | FailureClass::ContextOverflow)
-}
-
 /// Provider error codes denoting a content-safety refusal (OpenAI, Azure
 /// OpenAI, Moonshot, Alibaba Model Studio, OpenRouter).
 const REFUSAL_CODES: &[&str] = &[
@@ -534,11 +524,6 @@ impl<'a> Envelope<'a> {
     fn code(&self) -> Option<String> {
         let number = || self.number.map(|number| number.to_string());
         self.name.map(str::to_owned).or_else(number)
-    }
-
-    /// The class [`CODES`] gives the name.
-    fn class(&self) -> Option<FailureClass> {
-        self.name.and_then(classify_code)
     }
 
     /// Whether the envelope's code, OpenRouter `error_type`, or message text

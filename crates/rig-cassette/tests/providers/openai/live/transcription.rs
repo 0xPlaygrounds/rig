@@ -1,7 +1,7 @@
 //! Migrated from `examples/transcription.rs`.
 
 use rig::providers::openai::{self};
-use rig::transcription::TranscriptionRequestBuilder;
+use rig::transcription::TranscriptionRequest;
 use rig_test_support::cassette_models::OpenAiModels;
 
 use crate::support::{AUDIO_FIXTURE_PATH, assert_nonempty_response};
@@ -13,9 +13,8 @@ async fn transcription_smoke() {
     let model = client.transcription(openai::WHISPER_1);
     let response = model
         .call(
-            TranscriptionRequestBuilder::from_file(AUDIO_FIXTURE_PATH)
-                .expect("should be able to load audio fixture")
-                .build(),
+            TranscriptionRequest::from_file(AUDIO_FIXTURE_PATH)
+                .expect("should be able to load audio fixture"),
         )
         .await
         .expect("transcription should succeed");

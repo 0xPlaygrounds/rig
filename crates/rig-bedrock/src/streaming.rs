@@ -29,6 +29,7 @@ use crate::completion::ConverseFrame;
 use crate::types::errors;
 
 /// What an open block is and its accumulated wire fields.
+#[derive(Debug)]
 enum Open {
     Text {
         text: String,
@@ -44,8 +45,187 @@ enum Open {
         fields: Map<String, Value>,
         input: String,
     },
+    // The live decoder writes images and opaque items directly to Out.
     Image,
     Opaque,
+    // The raw document also needs partial blocks, including unknown unions.
+    RawImage {
+        fields: Map<String, Value>,
+        chunks: Vec<String>,
+    },
+    RawResult {
+        fields: Map<String, Value>,
+        content: Vec<Value>,
+    },
+    Other {
+        kind: String,
+        fields: Map<String, Value>,
+    },
+}
+
+/// Raw evidence keeps malformed payloads. Replay keeps only items the model accepts.
+#[derive(Clone, Copy, PartialEq)]
+enum Projection<'a> {
+    Document,
+    Replay(Option<&'a Value>),
+}
+
+/// Base64 chunks must be joined as bytes. Preserve undecodable evidence in
+/// the document, but only send back the chunks that decoded.
+fn joined(chunks: &[String], projection: Projection<'_>) -> String {
+    let total: usize = chunks.iter().map(String::len).sum();
+    let mut bytes = Vec::with_capacity((total / 4) * 3 + 3);
+    for chunk in chunks {
+        let before = bytes.len();
+        if BASE64_STANDARD.decode_vec(chunk, &mut bytes).is_err() {
+            if projection == Projection::Document {
+                return chunks.concat();
+            }
+            bytes.truncate(before);
+        }
+    }
+    BASE64_STANDARD.encode(bytes)
+}
+
+impl Open {
+    fn call(body: &Value) -> Self {
+        Self::Call {
+            hosted: body.str("type").is_some_and(|kind| kind != "tool_use"),
+            fields: body.as_object().cloned().unwrap_or_default(),
+            input: String::new(),
+        }
+    }
+
+    fn implicit(kind: &str) -> Option<Self> {
+        match kind {
+            "text" | "citation" => Some(Self::Text {
+                text: String::new(),
+                citations: Vec::new(),
+            }),
+            "reasoningContent" => Some(Self::Reasoning {
+                text: String::new(),
+                signature: None,
+                redacted: None,
+            }),
+            _ => None,
+        }
+    }
+
+    fn absorb(&mut self, kind: &str, body: &Value) {
+        match (self, kind) {
+            (Self::Text { text, .. }, "text") => text.push_str(body.as_str().unwrap_or_default()),
+            (Self::Text { citations, .. }, "citation") => citations.push(body.clone()),
+            (
+                Self::Reasoning {
+                    text,
+                    signature,
+                    redacted,
+                },
+                "reasoningContent",
+            ) => {
+                text.push_str(body.str("text").unwrap_or_default());
+                if let Some(more) = body.str("signature") {
+                    signature.get_or_insert_default().push_str(more);
+                }
+                if let Some(chunk) = body.get("redactedContent") {
+                    redacted
+                        .get_or_insert_default()
+                        .extend(chunk.as_str().map(str::to_owned));
+                }
+            }
+            (Self::Call { input, .. }, "toolUse") => {
+                input.push_str(body.str("input").unwrap_or_default())
+            }
+            (Self::RawResult { content, .. }, "toolResult") => match body {
+                Value::Array(parts) => content.extend(parts.iter().cloned()),
+                Value::Null => {}
+                part => content.push(part.clone()),
+            },
+            (Self::RawImage { chunks, .. }, "image") => {
+                chunks.extend(image_bytes(body).map(str::to_owned));
+            }
+            (Self::Other { kind: own, fields }, kind) if own == kind => {
+                document::merge(fields, body, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self, projection: Projection<'_>) -> Option<Value> {
+        let raw = projection == Projection::Document;
+        let whole = match projection {
+            Projection::Replay(whole) => whole,
+            Projection::Document => None,
+        };
+        Some(match self {
+            Self::Text { text, citations } if citations.is_empty() => {
+                return raw.then(|| json!({ "text": text }));
+            }
+            Self::Text { text, citations } => whole.cloned().unwrap_or_else(|| {
+                json!({ "citationsContent": {
+                    "content": [{ "text": text }], "citations": citations,
+                } })
+            }),
+            Self::Reasoning {
+                redacted: Some(chunks),
+                ..
+            } if !raw || !chunks.is_empty() => whole.cloned().unwrap_or_else(|| {
+                let redacted = joined(&chunks, projection);
+                json!({ "reasoningContent": { "redactedContent": redacted } })
+            }),
+            Self::Reasoning {
+                text, signature, ..
+            } => {
+                if !raw && signature.is_none() {
+                    return None;
+                }
+                if let Some(block) = whole {
+                    return Some(block.clone());
+                }
+                let mut reasoning = Map::new();
+                reasoning.insert("text".to_owned(), Value::String(text));
+                if let Some(signature) = signature {
+                    reasoning.insert("signature".to_owned(), Value::String(signature));
+                }
+                json!({ "reasoningContent": { "reasoningText": reasoning } })
+            }
+            Self::Call {
+                hosted,
+                mut fields,
+                input,
+            } => {
+                let parsed = rig_core::json_utils::parse_tool_arguments(&input)
+                    .unwrap_or(Value::String(input));
+                let input = if raw || parsed.is_object() {
+                    parsed
+                } else if hosted {
+                    json!({})
+                } else {
+                    return None;
+                };
+                fields.insert("input".to_owned(), input);
+                json!({ "toolUse": fields })
+            }
+            Self::RawResult {
+                mut fields,
+                content,
+            } => {
+                fields.insert("content".to_owned(), Value::Array(content));
+                json!({ "toolResult": fields })
+            }
+            Self::RawImage { mut fields, chunks } => {
+                if !chunks.is_empty() {
+                    fields.insert(
+                        "source".to_owned(),
+                        json!({ "bytes": joined(&chunks, projection) }),
+                    );
+                }
+                json!({ "image": fields })
+            }
+            Self::Other { kind, fields } => json!({ kind: fields }),
+            Self::Image | Self::Opaque => return None,
+        })
+    }
 }
 
 /// One Converse reply's state: a whole reply or a stream of events.
@@ -59,6 +239,10 @@ pub struct StreamState {
 fn member(value: &Value) -> Option<(&str, &Value)> {
     let (key, value) = value.as_object()?.iter().next()?;
     Some((key.as_str(), value))
+}
+
+fn image_bytes(body: &Value) -> Option<&str> {
+    body.get("source")?.str("bytes")
 }
 
 impl StreamState {
@@ -78,17 +262,15 @@ impl StreamState {
         let part = |key| payload.get(key).unwrap_or(&Value::Null);
         match kind {
             "contentBlockStart" => self.start(out, index, part("start"))?,
-            "contentBlockDelta" => self.delta(out, index, part("delta"))?,
+            "contentBlockDelta" => {
+                if let Some((kind, body)) = member(part("delta")) {
+                    self.delta(out, index, kind, body)?;
+                }
+            }
             "contentBlockStop" => self.stop(out, index, None)?,
             "messageStop" => self.reason = payload.str("stopReason").map(str::to_owned),
             // The writer closes every block still open as incomplete.
-            "metadata" => {
-                return Ok(Some(Finish {
-                    usage: payload.get("usage").map(usage).unwrap_or_default(),
-                    reason: self.reason.as_deref().map(finish_reason),
-                    ..Finish::default()
-                }));
-            }
+            "metadata" => return Ok(Some(finish(payload.get("usage"), self.reason.as_deref()))),
             "messageStart" => {}
             kind if kind.ends_with("Exception") => return Err(errors::exception(kind, payload)),
             kind => skip(kind),
@@ -111,18 +293,21 @@ impl StreamState {
             // Converse types a client call `tool_use` or leaves it untyped;
             // any other type is a hosted tool's use. A call that never names
             // its tool is dropped at its end, since nothing can answer it.
-            "toolUse" if body.str("type").is_none_or(|kind| kind == "tool_use") => {
-                let fragment = CallFragment {
-                    id: body.str("toolUseId"),
-                    name: body.str("name"),
-                    arguments: None,
-                };
-                out.fragment(Some(index), fragment)?;
-                Open::Call {
-                    hosted: false,
-                    fields: body.as_object().cloned().unwrap_or_default(),
-                    input: String::new(),
+            "toolUse" => {
+                let call = Open::call(body);
+                if matches!(call, Open::Call { hosted: true, .. }) {
+                    out.open(index, Block::Opaque { replay: true }, start.clone())?;
+                } else {
+                    out.fragment(
+                        Some(index),
+                        CallFragment {
+                            id: body.str("toolUseId"),
+                            name: body.str("name"),
+                            arguments: None,
+                        },
+                    )?;
                 }
+                call
             }
             "image" if let Some(media_type) = media_type(body.str("format")) => {
                 let image = Image {
@@ -138,15 +323,7 @@ impl StreamState {
             kind => {
                 let replay = kind != "image";
                 out.open(index, Block::Opaque { replay }, start.clone())?;
-                if kind == "toolUse" {
-                    Open::Call {
-                        hosted: true,
-                        fields: body.as_object().cloned().unwrap_or_default(),
-                        input: String::new(),
-                    }
-                } else {
-                    Open::Opaque
-                }
+                Open::Opaque
             }
         };
         self.open.insert(index, open);
@@ -159,136 +336,86 @@ impl StreamState {
         &mut self,
         out: &mut Out<'_, Completion>,
         index: usize,
-        delta: &Value,
+        kind: &str,
+        body: &Value,
     ) -> Result<(), ProviderError> {
-        let Some((kind, body)) = member(delta) else {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.open.entry(index) {
+            if let Some(open) = Open::implicit(kind) {
+                let block = if kind == "reasoningContent" {
+                    Block::Reasoning {
+                        redacted: body.get("redactedContent").is_some(),
+                    }
+                } else {
+                    Block::Text
+                };
+                out.open(index, block, Value::Null)?;
+                entry.insert(open);
+            } else if kind == "toolUse" {
+                self.start(out, index, &json!({ "toolUse": {} }))?;
+            } else {
+                skip(kind);
+                return Ok(());
+            }
+        }
+        let Some(open) = self.open.get_mut(&index) else {
             return Ok(());
         };
-        let redacted = body.get("redactedContent");
-        if !self.open.contains_key(&index) {
-            let (block, open) = match kind {
-                "text" | "citation" => (
-                    Block::Text,
-                    Open::Text {
-                        text: String::new(),
-                        citations: Vec::new(),
-                    },
-                ),
-                "reasoningContent" => (
-                    Block::Reasoning {
-                        redacted: redacted.is_some(),
-                    },
-                    Open::Reasoning {
-                        text: String::new(),
-                        signature: None,
-                        redacted: None,
-                    },
-                ),
-                "toolUse" => {
-                    self.start(out, index, &json!({ "toolUse": {} }))?;
-                    return self.delta(out, index, delta);
-                }
-                kind => {
-                    skip(kind);
-                    return Ok(());
-                }
-            };
-            out.open(index, block, Value::Null)?;
-            self.open.insert(index, open);
-        }
-        match (kind, self.open.get_mut(&index)) {
-            ("text", Some(Open::Text { text, .. })) => {
+        match (kind, &mut *open) {
+            ("text", Open::Text { .. }) => {
                 if let Some(chunk) = body.as_str() {
                     out.push(index, chunk)?;
-                    text.push_str(chunk);
                 }
-                Ok(())
             }
-            ("citation", Some(Open::Text { citations, .. })) => {
+            ("citation", Open::Text { .. }) => {
                 if let Some(cited) = citation_of(body) {
                     out.cite(index, cited);
                 }
-                citations.push(body.clone());
-                Ok(())
             }
-            (
-                "reasoningContent",
-                Some(Open::Reasoning {
-                    text,
-                    signature,
-                    redacted: redacted_chunks,
-                }),
-            ) => {
+            ("reasoningContent", Open::Reasoning { .. }) => {
                 if let Some(chunk) = body.str("text") {
                     out.push(index, chunk)?;
-                    text.push_str(chunk);
                 }
-                if let Some(sig) = body.str("signature") {
-                    signature.get_or_insert_default().push_str(sig);
-                }
-                // Redacted bytes are kept as their chunks and encoded once whole:
-                // base64 of each chunk would not concatenate.
-                if let Some(chunk) = redacted {
-                    let chunks = redacted_chunks.get_or_insert_with(Vec::new);
-                    if let Some(s) = chunk.as_str() {
-                        chunks.push(s.to_owned());
-                    }
-                }
-                Ok(())
             }
-            (
-                "toolUse",
-                Some(Open::Call {
-                    hosted,
-                    fields,
-                    input,
-                }),
-            ) => {
-                let arguments = body.str("input");
+            ("toolUse", Open::Call { hosted, fields, .. }) => {
                 if !*hosted {
-                    let fragment = CallFragment {
-                        id: None,
-                        name: None,
-                        arguments,
-                    };
-                    out.fragment(Some(index), fragment)?;
+                    out.fragment(
+                        Some(index),
+                        CallFragment {
+                            arguments: body.str("input"),
+                            ..CallFragment::default()
+                        },
+                    )?;
                 }
-                if let Some(chunk) = arguments {
-                    input.push_str(chunk);
-                }
-                if let Some(obj) = body.as_object()
-                    && obj.len() > usize::from(arguments.is_some())
-                {
+                if let Some(obj) = body.as_object() {
                     for (key, value) in obj {
                         if key != "input" {
                             fields.insert(key.clone(), value.clone());
                         }
                     }
                 }
-                Ok(())
             }
-            ("toolResult", Some(Open::Opaque)) => out.edit(index, |item| {
-                if let Some(at) = item.get_mut("toolResult") {
-                    let mut merged = Map::with_capacity(1);
-                    merged.insert("content".to_owned(), body.clone());
-                    merge(at, &merged);
-                }
-            }),
-            ("image", Some(Open::Image)) => {
-                if let Some(data) = body
-                    .get("source")
-                    .and_then(|source| source.get("bytes"))
-                    .and_then(Value::as_str)
-                {
+            ("toolResult", Open::Opaque) => {
+                return out.edit(index, |item| {
+                    if let Some(at) = item.get_mut("toolResult") {
+                        let mut merged = Map::with_capacity(1);
+                        merged.insert("content".to_owned(), body.clone());
+                        merge(at, &merged);
+                    }
+                });
+            }
+            ("image", Open::Image) => {
+                if let Some(data) = image_bytes(body) {
                     out.push(index, data)?;
                 }
-                Ok(())
+                return Ok(());
             }
-            (kind, _) => {
+            _ => {
                 skip(kind);
-                Ok(())
+                return Ok(());
             }
         }
+        open.absorb(kind, body);
+        Ok(())
     }
 
     /// The block at `index` stopped: it becomes whole, with `whole` as its
@@ -302,85 +429,8 @@ impl StreamState {
         let Some(open) = self.open.remove(&index) else {
             return Ok(());
         };
-        match open {
-            Open::Text { text, citations } => {
-                if !citations.is_empty() {
-                    let built = match whole {
-                        Some(whole) => whole.clone(),
-                        None => json!({
-                            "citationsContent": {
-                                "content": [{ "text": text }],
-                                "citations": citations,
-                            }
-                        }),
-                    };
-                    out.edit(index, |item| *item = built)?;
-                }
-            }
-            // Unsigned reasoning keeps no item: it is rebuilt from its
-            // text, as text for a family that rejects unsigned reasoning.
-            Open::Reasoning {
-                text,
-                signature,
-                redacted,
-            } => {
-                let built = match (redacted, signature) {
-                    (Some(chunks), _) => Some(match whole {
-                        Some(whole) => whole.clone(),
-                        None => {
-                            let total_b64: usize = chunks.iter().map(String::len).sum();
-                            let mut bytes = Vec::with_capacity((total_b64 / 4) * 3 + 3);
-                            for chunk in &chunks {
-                                let before = bytes.len();
-                                if BASE64_STANDARD.decode_vec(chunk, &mut bytes).is_err() {
-                                    bytes.truncate(before);
-                                }
-                            }
-                            let redacted = BASE64_STANDARD.encode(&bytes);
-                            json!({ "reasoningContent": { "redactedContent": redacted } })
-                        }
-                    }),
-                    (None, Some(signature)) => Some(match whole {
-                        Some(whole) => whole.clone(),
-                        None => json!({
-                            "reasoningContent": {
-                                "reasoningText": { "text": text, "signature": signature }
-                            }
-                        }),
-                    }),
-                    (None, None) => None,
-                };
-                if let Some(built) = built {
-                    out.edit(index, |item| *item = built)?;
-                }
-            }
-            // Converse takes a JSON object as a tool's input; a call's
-            // input is the one its arguments were read from.
-            Open::Call {
-                hosted,
-                mut fields,
-                input,
-            } => {
-                let input = if input.trim().is_empty() {
-                    "{}"
-                } else {
-                    input.as_str()
-                };
-                let input = serde_json::from_str::<Value>(input)
-                    .ok()
-                    .filter(Value::is_object)
-                    .or_else(|| hosted.then(|| Value::Object(Map::new())));
-                if let Some(parsed) = input {
-                    fields.insert("input".to_owned(), parsed);
-                    out.edit(index, |item| *item = json!({ "toolUse": fields }))?;
-                }
-            }
-            Open::Image => {}
-            Open::Opaque => {
-                if let Some(whole) = whole {
-                    out.edit(index, |item| *item = whole.clone())?;
-                }
-            }
+        if let Some(item) = open.finish(Projection::Replay(whole)) {
+            out.edit(index, |slot| *slot = item)?;
         }
         out.finish(index)
     }
@@ -398,59 +448,54 @@ impl StreamState {
             let Some((kind, body)) = member(block) else {
                 continue;
             };
-            // A started block's streamed field arrives as its delta.
-            let (started, deltas) = match kind {
-                "text" => (None, vec![json!({ "text": body })]),
+            let mut delta = |kind: &str, body: &Value| self.delta(&mut out, index, kind, body);
+            match kind {
+                "text" => delta(kind, body)?,
                 "citationsContent" => {
-                    let text = body
-                        .arr("content")
-                        .iter()
-                        .map(|part| json!({ "text": part.get("text") }));
-                    let cited = body
-                        .arr("citations")
-                        .iter()
-                        .map(|citation| json!({ "citation": citation }));
-                    (None, text.chain(cited).collect())
+                    for part in body.arr("content") {
+                        delta("text", part.get("text").unwrap_or(&Value::Null))?;
+                    }
+                    for cited in body.arr("citations") {
+                        delta("citation", cited)?;
+                    }
                 }
-                "reasoningContent" => {
-                    let reasoning = body.get("reasoningText").unwrap_or(body);
-                    (None, vec![json!({ "reasoningContent": reasoning })])
-                }
+                "reasoningContent" => delta(kind, body.get("reasoningText").unwrap_or(body))?,
                 "toolUse" => {
-                    let input = body.get("input").map(Value::to_string);
-                    (
-                        Some("input"),
-                        vec![json!({ "toolUse": { "input": input } })],
-                    )
+                    // The parsed input goes last, just as it does on a streamed call.
+                    let mut start = body.clone();
+                    let input = start
+                        .as_object_mut()
+                        .and_then(|fields| remove_preserving_order(fields, "input"));
+                    self.start(&mut out, index, &json!({"toolUse": start}))?;
+                    self.delta(
+                        &mut out,
+                        index,
+                        kind,
+                        &json!({"input": input.as_ref().map(Value::to_string)}),
+                    )?;
                 }
-                "toolResult" => (
-                    Some("content"),
-                    vec![json!({ "toolResult": body.get("content") })],
-                ),
-                "image" => (
-                    Some("source"),
-                    vec![json!({ "image": { "source": body.get("source") } })],
-                ),
-                _ => (Some(""), Vec::new()),
-            };
-            if let Some(field) = started {
-                let mut opened = body.clone();
-                if let Value::Object(fields) = &mut opened {
-                    remove_preserving_order(fields, field);
+                _ => {
+                    // Opaque blocks already have their complete item.
+                    self.start(&mut out, index, block)?;
+                    if kind == "image" {
+                        self.delta(&mut out, index, kind, body)?;
+                    }
                 }
-                self.start(&mut out, index, &json!({ kind: opened }))?;
-            }
-            for delta in &deltas {
-                self.delta(&mut out, index, delta)?;
             }
             self.stop(&mut out, index, Some(block))?;
         }
-        self.reason = document.str("stopReason").map(str::to_owned);
-        let end = json!({ "metadata": { "usage": document.get("usage") } });
-        Ok(match self.event(&end, &mut out)? {
-            Some(end) => out.end(end),
-            None => Flow::More,
-        })
+        // Unary replies count a missing usage object as zero. A stream missing
+        // usage in metadata leaves the counters unreported.
+        let counts = document.get("usage").unwrap_or(&Value::Null);
+        Ok(out.end(finish(Some(counts), document.str("stopReason"))))
+    }
+}
+
+fn finish(counts: Option<&Value>, reason: Option<&str>) -> Finish {
+    Finish {
+        usage: counts.map(usage).unwrap_or_default(),
+        reason: reason.map(finish_reason),
+        ..Finish::default()
     }
 }
 

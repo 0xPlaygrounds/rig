@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::completion::Usage;
 use crate::decision::{
@@ -182,46 +182,47 @@ fn encode_input(input: DecisionInput) -> Result<Value, EncodeError> {
     match input {
         DecisionInput::Text(text) => Ok(Value::String(text)),
         DecisionInput::Value(value) => Ok(Value::String(serde_json::to_string(&value)?)),
-        DecisionInput::Messages(messages) => {
-            let encoded = messages
-                .into_iter()
-                .map(encode_message)
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Value::Array(encoded))
-        }
+        DecisionInput::Messages(messages) => Ok(Value::Array(
+            messages.into_iter().map(encode_message).collect(),
+        )),
     }
 }
 
-fn encode_message(message: DecisionMessage) -> Result<Value, EncodeError> {
+fn encode_message(message: DecisionMessage) -> Value {
     let content = message
         .parts
         .into_iter()
-        .map(|part| match part {
-            DecisionPart::Text(text) => Ok(json!({
-                "type": "input_text",
-                "text": text,
-            })),
-            DecisionPart::Image { url, detail } => {
-                let mut obj = Map::new();
-                obj.insert("type".into(), Value::String("input_image".into()));
-                obj.insert("image_url".into(), Value::String(url));
-                if let Some(detail) = detail {
-                    obj.insert("detail".into(), Value::String(detail.as_str().to_owned()));
+        .map(|part| {
+            let mut obj = Map::new();
+            match part {
+                DecisionPart::Text(text) => {
+                    obj.insert("type".into(), "input_text".into());
+                    obj.insert("text".into(), Value::String(text));
                 }
-                Ok(Value::Object(obj))
+                DecisionPart::Image { url, detail } => {
+                    obj.insert("type".into(), "input_image".into());
+                    obj.insert("image_url".into(), Value::String(url));
+                    if let Some(detail) = detail {
+                        obj.insert("detail".into(), detail.as_str().into());
+                    }
+                }
             }
+            Value::Object(obj)
         })
-        .collect::<Result<Vec<_>, EncodeError>>()?;
-    Ok(json!({
-        "role": "user",
-        "content": content,
-    }))
+        .collect();
+    Value::Object(Map::from_iter([
+        ("role".into(), "user".into()),
+        ("content".into(), Value::Array(content)),
+    ]))
 }
 
 fn alternative(value: Value, description: Option<Value>) -> Value {
     match description {
         None => value,
-        Some(description) => json!({ "value": value, "description": description }),
+        Some(description) => Value::Object(Map::from_iter([
+            ("value".into(), value),
+            ("description".into(), description),
+        ])),
     }
 }
 
@@ -479,7 +480,7 @@ impl Members<&RawValue> {
             decode_distribution(
                 distribution.as_ref(),
                 index,
-                &["choice", "value"],
+                ["choice", "value"],
                 |s| Some(normalize(s.into())),
                 |v| ChoiceValue::deserialize(v).ok().map(normalize),
             )
@@ -512,7 +513,7 @@ impl Members<&RawValue> {
                 distribution: decode_distribution(
                     distribution.as_ref(),
                     index,
-                    &["level", "score", "value"],
+                    ["level", "score", "value"],
                     |s| s.parse().ok(),
                     Value::as_i64,
                 )?,

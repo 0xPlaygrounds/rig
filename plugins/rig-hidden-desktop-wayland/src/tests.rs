@@ -912,18 +912,17 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
     let windows = sway_ipc::get_windows(session.swaysock());
     assert!(windows.as_ref().is_ok_and(|w| !w.is_empty()));
 
-    let shot = session.engine(&cancel, |e| e.screenshot(None));
+    let shot = session.engine(&cancel, |e, _| e.screenshot(None));
     assert!(shot.as_ref().is_ok_and(|s| s.width == 1280
         && s.height == 800
         && s.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n")));
-    let click_cancel = cancel.clone();
     assert!(
         session
-            .engine(&cancel, move |e| e.click(
+            .engine(&cancel, |e, token| e.click(
                 [640, 400],
                 MouseButton::Left,
                 1,
-                &click_cancel
+                token
             ))
             .is_ok()
     );
@@ -932,9 +931,8 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
     let expected = format!("FirstKey_123 {cyrillic} → ✓");
     let text = format!("{expected}\n");
     let deadline = Instant::now() + Duration::from_secs(30);
-    let token = cancel.clone();
-    let typed = session.engine_until(deadline, &cancel, move |e| {
-        e.type_text(&text, false, deadline, &token)
+    let typed = session.engine_until(deadline, &cancel, move |e, token| {
+        e.type_text(&text, false, deadline, token)
     });
     assert!(typed.is_ok(), "{typed:?}");
 
@@ -953,12 +951,12 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
     let clip = "clip-exact-lI10O-✓";
     assert!(
         session
-            .engine(&cancel, move |e| e.clipboard_set(clip.to_owned(), false))
+            .engine(&cancel, move |e, _| e.clipboard_set(clip.to_owned(), false))
             .is_ok()
     );
     assert_eq!(
         session
-            .engine(&cancel, |e| e.clipboard_get())
+            .engine(&cancel, |e, _| e.clipboard_get())
             .ok()
             .as_deref(),
         Some(clip)
@@ -980,11 +978,11 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
 
     assert!(
         session
-            .engine(&cancel, |e| e
+            .engine(&cancel, |e, _| e
                 .clipboard_set("top-secret-canary".to_owned(), true))
             .is_ok()
     );
-    assert!(session.engine(&cancel, |e| e.clipboard_get()).is_err());
+    assert!(session.engine(&cancel, |e, _| e.clipboard_get()).is_err());
 
     assert!(session.close().is_ok());
     assert!(!state_dir.exists());

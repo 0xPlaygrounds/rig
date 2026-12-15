@@ -108,25 +108,28 @@ pub struct Limit {
 }
 
 impl Limit {
-    /// What `spent` used of it, as `$0.04 of $0.05` and `120k of 200k
-    /// tokens`, and whether that reaches it; nothing when unlimited.
-    fn against(&self, spent: &UsageTotals) -> Option<(String, bool)> {
-        let usd = self.usd.map(|usd| {
-            let label = format!("${:.2} of ${usd:.2}", spent.cost);
-            (label, spent.cost >= usd)
-        });
+    fn reached(&self, spent: &UsageTotals) -> bool {
+        self.usd.is_some_and(|usd| spent.cost >= usd)
+            || self
+                .tokens
+                .is_some_and(|tokens| spent.total_tokens() >= tokens)
+    }
+
+    /// What `spent` used of each limit, in prose or in the compact status line.
+    fn against(&self, spent: &UsageTotals, compact: bool) -> String {
+        let (of, and, more) = match compact {
+            false => (" of ", " and ", ""),
+            true if spent.unpriced > 0 => ("/", " ", "+"),
+            true => ("/", " ", ""),
+        };
+        let usd = self
+            .usd
+            .map(|usd| format!("${:.2}{more}{of}${usd:.2}", spent.cost));
         let tokens = self.tokens.map(|tokens| {
-            let used = spent.total_tokens();
-            let label = format!("{} of {} tokens", tokens_label(used), tokens_label(tokens));
-            (label, used >= tokens)
+            let used = tokens_label(spent.total_tokens());
+            format!("{used}{of}{} tokens", tokens_label(tokens))
         });
-        let parts: Vec<(String, bool)> = usd.into_iter().chain(tokens).collect();
-        if parts.is_empty() {
-            return None;
-        }
-        let reached = parts.iter().any(|(_, reached)| *reached);
-        let labels: Vec<String> = parts.into_iter().map(|(label, _)| label).collect();
-        Some((labels.join(" and "), reached))
+        usd.into_iter().chain(tokens).collect::<Vec<_>>().join(and)
     }
 
     /// The variables that hand it down, of those it sets, as `the limit in
@@ -245,20 +248,21 @@ fn handed_down(usd: Option<String>, tokens: Option<String>) -> Limit {
 /// Why the session may spend no more: its budget's or the handed-down
 /// one's, as reached, naming how to raise it; `None` while neither is.
 fn reached(budget: &Budget, handed: &HandedDown, spent: &UsageTotals) -> Option<String> {
-    if let Some((used, true)) = budget.0.against(spent) {
+    if budget.0.reached(spent) {
         return Some(format!(
-            "Budget reached: {used} spent. Raise it with /budget and send again, or \
-             [budget] in settings.toml for new sessions."
+            "Budget reached: {} spent. Raise it with /budget and send again, or \
+             [budget] in settings.toml for new sessions.",
+            budget.0.against(spent, false)
         ));
     }
-    match handed.0.against(spent) {
-        Some((used, true)) => Some(format!(
-            "Budget reached: {used} spent, {}, set by a helper's parent rig or by hand: \
+    handed.0.reached(spent).then(|| {
+        format!(
+            "Budget reached: {} spent, {}, set by a helper's parent rig or by hand: \
              start this rig again with more.",
+            handed.0.against(spent, false),
             handed.0.variables()
-        )),
-        _ => None,
-    }
+        )
+    })
 }
 
 /// How many model calls and helpers whose spend is not known the budget
@@ -272,39 +276,22 @@ fn not_known(stopped: &StoppedUsage, helpers: &UnknownSpend) -> u64 {
     stopped.unknown.saturating_add(helpers.0)
 }
 
-/// Why the session may spend no more: [`reached`], or, under a budget,
-/// spend that is not known since it was last set.
-fn uncertain(
-    (budget, handed): (&Budget, &HandedDown),
-    spent: &UsageTotals,
-    unknown: u64,
-    accepted: &Accepted,
-) -> Option<String> {
-    reached(budget, handed, spent)
-        .or_else(|| unknown_note(budget.0.lower(handed.0), unknown, accepted))
-}
-
 /// Note for unknown spend since the budget was last set, when `limit` is set.
 fn unknown_note(limit: Limit, unknown: u64, accepted: &Accepted) -> Option<String> {
-    let bounded = limit.usd.is_some() || limit.tokens.is_some();
-    (bounded && unknown > accepted.0).then(|| unknown_since(unknown - accepted.0))
-}
-
-/// Why calls are refused after `count` calls or helpers whose spend is not
-/// known.
-fn unknown_since(count: u64) -> String {
-    let what = match count {
+    if limit == Limit::default() || unknown <= accepted.0 {
+        return None;
+    }
+    let what = match unknown - accepted.0 {
         1 => "1 model call or helper".to_owned(),
         n => format!("{n} model calls or helpers"),
     };
-    format!(
+    Some(format!(
         "Budget reached: what {what} spent since the budget was set is not known. Set \
          /budget again to go on."
-    )
+    ))
 }
 
-/// Once the budget is reached, or spend is not known since it was set
-/// ([`uncertain`]), refuses every model call about to start.
+/// Refuses new calls on a reached budget or unknown spend since it was set.
 fn refuse_when_reached(
     mut calls: Query<&mut Decision, (ReadyToStart, ModelCalls)>,
     (budget, handed): (Res<Budget>, Res<HandedDown>),
@@ -314,8 +301,10 @@ fn refuse_when_reached(
     if calls.is_empty() {
         return;
     }
-    let unknown = not_known(&stopped, &helpers);
-    let Some(why) = uncertain((&budget, &handed), &spending.0.total, unknown, &accepted) else {
+    let Some(why) = reached(&budget, &handed, &spending.0.total).or_else(|| {
+        let unknown = not_known(&stopped, &helpers);
+        unknown_note(budget.0.lower(handed.0), unknown, &accepted)
+    }) else {
         return;
     };
     for mut decision in &mut calls {
@@ -340,10 +329,11 @@ fn stop_when_reached(
         return;
     };
     for root in &roots {
-        let working: Vec<Entity> = (below.iter_descendants(root))
+        let mut working = below
+            .iter_descendants(root)
             .filter(|agent| busy.contains(*agent))
-            .collect();
-        if working.is_empty() && !busy.contains(root) {
+            .peekable();
+        if !busy.contains(root) && working.peek().is_none() {
             continue;
         }
         commands.trigger(StopTurn::plugin(root, ORIGIN, &why));
@@ -393,11 +383,13 @@ fn budget(
     if !words.is_empty() {
         accepted.set_if_neq(Accepted(unknown));
     }
-    let mut text = match limit.against(spent) {
-        Some((used, _)) => format!("Budget: {used} spent."),
-        None => format!("No budget: {} spent.", spent.cost_or_tokens()),
+    let mut text = if limit == Limit::default() {
+        format!("No budget: {} spent.", spent.cost_or_tokens())
+    } else {
+        format!("Budget: {} spent.", limit.against(spent, false))
     };
-    if let Some((used, _)) = handed.0.against(spent) {
+    if handed.0 != Limit::default() {
+        let used = handed.0.against(spent, false);
         let variables = handed.0.variables();
         text.push_str(&format!(" Against {variables}: {used} spent."));
     }
@@ -443,16 +435,10 @@ fn show(
 ) {
     let spent = &spending.0.total;
     let limit = budget.0.lower(handed.0);
-    let more = if spent.unpriced > 0 { "+" } else { "" };
-    let usd = (limit.usd).map(|usd| format!("${:.2}{more}/${usd:.2}", spent.cost));
-    let tokens = limit.tokens.map(|tokens| {
-        let used = tokens_label(spent.total_tokens());
-        format!("{used}/{} tokens", tokens_label(tokens))
-    });
-    let text: Vec<String> = usd.into_iter().chain(tokens).collect();
+    let text = limit.against(spent, true);
     let tone = match limit.near(spent) {
         true => rig_tui::Tone::Red,
         false => rig_tui::Tone::Dim,
     };
-    status.0.show(ITEM.says(text.join(" "), tone));
+    status.0.show(ITEM.says(text, tone));
 }

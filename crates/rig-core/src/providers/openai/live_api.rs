@@ -35,6 +35,7 @@ use crate::json_utils::remove_preserving_order;
 pub use crate::live::{
     LiveApiError, LiveApiErrorClass, RedactedBytes, VoiceId, send_bytes_once, send_empty_once,
 };
+use crate::providers::internal::set_fields;
 use crate::wire::Secret;
 
 /// SIP authentication credentials.
@@ -211,7 +212,8 @@ fn non_empty_str(value: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn parse_json_object(body: &[u8]) -> Result<Map<String, Value>, LiveApiError> {
+fn reply_object(status: StatusCode, body: &[u8]) -> Result<Map<String, Value>, LiveApiError> {
+    decode_ack_reply(status)?;
     let parsed: Value = serde_json::from_slice(body).map_err(|_| LiveApiError::Decode {
         category: "invalid_json",
     })?;
@@ -228,19 +230,10 @@ pub fn decode_media_session(
     status: StatusCode,
     body: &[u8],
 ) -> Result<MediaSessionReply, LiveApiError> {
-    if !status.is_success() {
-        return Err(LiveApiError::from_status(status));
-    }
-    let map = parse_json_object(body)?;
-    let session_id = non_empty_str(map.get("session").and_then(|s| s.get("id")))
-        .or_else(|| non_empty_str(map.get("id")))
-        .ok_or(LiveApiError::Decode {
-            category: "missing_session_id",
-        })?;
-    let status_str = non_empty_str(map.get("status"))
-        .or_else(|| non_empty_str(map.get("session").and_then(|s| s.get("status"))));
-    let sdp = non_empty_str(map.get("transport").and_then(|t| t.get("sdp")));
-    let extra = map.into_iter().collect();
+    let ForkReply { session_id, extra } = decode_fork_reply(status, body)?;
+    let status_str = non_empty_str(extra.get("status"))
+        .or_else(|| non_empty_str(extra.get("session").and_then(|s| s.get("status"))));
+    let sdp = non_empty_str(extra.get("transport").and_then(|t| t.get("sdp")));
     Ok(MediaSessionReply {
         session_id,
         status: status_str,
@@ -251,10 +244,7 @@ pub fn decode_media_session(
 
 /// Decode a fork reply (rejecting non-2xx with scrubbed status).
 pub fn decode_fork_reply(status: StatusCode, body: &[u8]) -> Result<ForkReply, LiveApiError> {
-    if !status.is_success() {
-        return Err(LiveApiError::from_status(status));
-    }
-    let map = parse_json_object(body)?;
+    let map = reply_object(status, body)?;
     let session_id = non_empty_str(map.get("session").and_then(|s| s.get("id")))
         .or_else(|| non_empty_str(map.get("id")))
         .ok_or(LiveApiError::Decode {
@@ -269,20 +259,11 @@ pub fn decode_recording_reply(
     status: StatusCode,
     body: &[u8],
 ) -> Result<RecordingReply, LiveApiError> {
-    if !status.is_success() {
-        return Err(LiveApiError::from_status(status));
-    }
-    let mut map = parse_json_object(body)?;
-    let session_id = remove_preserving_order(&mut map, "session_id")
-        .as_ref()
-        .and_then(|v| non_empty_str(Some(v)));
-    let url = remove_preserving_order(&mut map, "url")
-        .or_else(|| remove_preserving_order(&mut map, "recording_url"))
-        .as_ref()
-        .and_then(|v| non_empty_str(Some(v)));
-    let status_str = remove_preserving_order(&mut map, "status")
-        .as_ref()
-        .and_then(|v| non_empty_str(Some(v)));
+    let mut map = reply_object(status, body)?;
+    let mut take = |key: &str| remove_preserving_order(&mut map, key);
+    let session_id = non_empty_str(take("session_id").as_ref());
+    let url = non_empty_str(take("url").or_else(|| take("recording_url")).as_ref());
+    let status_str = non_empty_str(take("status").as_ref());
     let extra = map.into_iter().collect();
     Ok(RecordingReply {
         session_id,
@@ -302,36 +283,28 @@ pub fn decode_ack_reply(status: StatusCode) -> Result<(), LiveApiError> {
     }
 }
 
-fn json_request(
-    config: &OpenAIConfig,
-    method: http::Method,
-    path: &str,
-    body: &Value,
-) -> Result<Request<RedactedBytes>, EncodeError> {
-    let url = format!("{}/{}", config.base_url.trim_end_matches('/'), path);
-    let builder = Request::builder()
-        .method(method)
-        .uri(url)
-        .header(http::header::CONTENT_TYPE, "application/json");
-    let bytes = RedactedBytes::new(Bytes::from(serde_json::to_vec(body)?));
-    let mut req = config.headers_in_session(builder, None).body(bytes)?;
-    req.extensions_mut().insert(NoRedirects);
-    Ok(req)
-}
-
-fn empty_request(
-    config: &OpenAIConfig,
-    method: http::Method,
-    path: &str,
-) -> Result<Request<NoBody>, EncodeError> {
-    let url = format!("{}/{}", config.base_url.trim_end_matches('/'), path);
-    let builder = Request::builder().method(method).uri(url);
-    let mut req = config.headers_in_session(builder, None).body(NoBody)?;
-    req.extensions_mut().insert(NoRedirects);
-    Ok(req)
-}
-
 impl OpenAIConfig {
+    fn live_request(&self, method: http::Method, path: &str) -> http::request::Builder {
+        let url = format!("{}/live/{path}", self.base_url.trim_end_matches('/'));
+        Request::builder()
+            .method(method)
+            .uri(url)
+            .extension(NoRedirects)
+    }
+
+    fn live_post(&self, path: &str, body: Value) -> Result<Request<RedactedBytes>, EncodeError> {
+        let builder = self
+            .live_request(http::Method::POST, path)
+            .header(http::header::CONTENT_TYPE, "application/json");
+        let bytes = RedactedBytes::new(Bytes::from(serde_json::to_vec(&body)?));
+        Ok(self.headers_in_session(builder, None).body(bytes)?)
+    }
+
+    fn live_empty(&self, method: http::Method, path: &str) -> Result<Request<NoBody>, EncodeError> {
+        let builder = self.live_request(method, path);
+        Ok(self.headers_in_session(builder, None).body(NoBody)?)
+    }
+
     /// Build a single-attempt `POST /live/sessions` request creating a media
     /// session (SIP or WebRTC).
     pub fn live_media_session(
@@ -355,25 +328,20 @@ impl OpenAIConfig {
                         "SIP transport destination must not be empty",
                     ));
                 }
-                let mut obj = Map::new();
-                obj.insert("type".to_owned(), Value::String("sip".to_owned()));
-                obj.insert("destination".to_owned(), Value::String(destination.clone()));
-                if let Some(creds) = credentials {
-                    obj.insert(
-                        "credentials".to_owned(),
-                        json!({
-                            "username": creds.username(),
-                            "password": creds.password(),
+                let mut obj = set_fields([
+                    ("type", Some(json!("sip"))),
+                    ("destination", Some(json!(destination))),
+                    (
+                        "credentials",
+                        credentials.as_ref().map(|creds| {
+                            json!({
+                                "username": creds.username(),
+                                "password": creds.password(),
+                            })
                         }),
-                    );
-                }
-                if !headers.is_empty() {
-                    let hdrs: Map<String, Value> = headers
-                        .iter()
-                        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                        .collect();
-                    obj.insert("headers".to_owned(), Value::Object(hdrs));
-                }
+                    ),
+                    ("headers", (!headers.is_empty()).then(|| json!(headers))),
+                ]);
                 if let Some(extra) = extra {
                     let Value::Object(extra_map) = extra else {
                         return Err(EncodeError::request(
@@ -403,7 +371,7 @@ impl OpenAIConfig {
             "session": config.session,
             "transport": transport,
         });
-        json_request(self, http::Method::POST, "live/sessions", &body)
+        self.live_post("sessions", body)
     }
 
     /// Build a single-attempt `POST /live/calls/{call}/accept` request
@@ -420,12 +388,7 @@ impl OpenAIConfig {
             ));
         }
         let body = json!({"session": session});
-        json_request(
-            self,
-            http::Method::POST,
-            &format!("live/calls/{call}/accept"),
-            &body,
-        )
+        self.live_post(&format!("calls/{call}/accept"), body)
     }
 
     /// Build a single-attempt `POST /live/calls/{call}/reject` request
@@ -442,12 +405,7 @@ impl OpenAIConfig {
             ));
         }
         let body = json!({"status_code": status});
-        json_request(
-            self,
-            http::Method::POST,
-            &format!("live/calls/{call}/reject"),
-            &body,
-        )
+        self.live_post(&format!("calls/{call}/reject"), body)
     }
 
     /// Build a single-attempt `POST /live/sessions/{session}/refer` request
@@ -462,23 +420,14 @@ impl OpenAIConfig {
             return Err(EncodeError::request("SIP refer target must not be empty"));
         }
         let body = json!({"target_uri": target});
-        json_request(
-            self,
-            http::Method::POST,
-            &format!("live/sessions/{session}/refer"),
-            &body,
-        )
+        self.live_post(&format!("sessions/{session}/refer"), body)
     }
 
     /// Build a single-attempt `POST /live/sessions/{session}/hangup` request
     /// hanging up an active live session.
     pub fn live_hangup(&self, session: &str) -> Result<Request<NoBody>, EncodeError> {
         validate_live_segment("session", session)?;
-        empty_request(
-            self,
-            http::Method::POST,
-            &format!("live/sessions/{session}/hangup"),
-        )
+        self.live_empty(http::Method::POST, &format!("sessions/{session}/hangup"))
     }
 
     /// Build a single-attempt `POST /live/sessions/{session}/fork` request
@@ -490,22 +439,20 @@ impl OpenAIConfig {
         overrides: &ForkOverrides,
     ) -> Result<Request<RedactedBytes>, EncodeError> {
         validate_live_segment("session", session)?;
-        let mut body = Map::new();
-        let store = overrides.store.unwrap_or(false);
-        body.insert("store".to_owned(), Value::Bool(store));
-        if let Some(ref instructions) = overrides.instructions {
-            body.insert(
-                "instructions".to_owned(),
-                Value::String(instructions.clone()),
-            );
-        }
-        if let Some(ref voice) = overrides.voice {
-            let v = match voice {
-                VoiceId::Named(name) => Value::String(name.clone()),
-                VoiceId::Custom { id } => json!({"id": id}),
-            };
-            body.insert("voice".to_owned(), v);
-        }
+        let mut body = set_fields([
+            ("store", Some(Value::Bool(overrides.store.unwrap_or(false)))),
+            (
+                "instructions",
+                overrides.instructions.clone().map(Value::String),
+            ),
+            (
+                "voice",
+                overrides.voice.as_ref().map(|voice| match voice {
+                    VoiceId::Named(name) => Value::String(name.clone()),
+                    VoiceId::Custom { id } => json!({"id": id}),
+                }),
+            ),
+        ]);
         if let Some(ref extra) = overrides.extra {
             let Value::Object(extra_map) = extra else {
                 return Err(EncodeError::request(
@@ -519,23 +466,14 @@ impl OpenAIConfig {
             }
             crate::json_utils::deep_merge(&mut body, extra_map.clone());
         }
-        json_request(
-            self,
-            http::Method::POST,
-            &format!("live/sessions/{session}/fork"),
-            &Value::Object(body),
-        )
+        self.live_post(&format!("sessions/{session}/fork"), Value::Object(body))
     }
 
     /// Build a single-attempt `GET /live/sessions/{session}/recording` request
     /// reading metadata or URL for a stored session recording.
     pub fn live_recording(&self, session: &str) -> Result<Request<NoBody>, EncodeError> {
         validate_live_segment("session", session)?;
-        empty_request(
-            self,
-            http::Method::GET,
-            &format!("live/sessions/{session}/recording"),
-        )
+        self.live_empty(http::Method::GET, &format!("sessions/{session}/recording"))
     }
 }
 

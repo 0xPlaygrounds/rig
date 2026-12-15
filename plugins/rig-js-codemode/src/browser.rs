@@ -25,7 +25,7 @@ const QUEUED: usize = 128;
 
 /// How the sandbox iframe loads [`SANDBOX_HTML`].
 #[derive(Clone, Debug)]
-enum SandboxSource {
+pub(crate) enum SandboxedWorkers {
     /// Load a hosted copy of [`SANDBOX_HTML`] via `iframe.src`, isolating its
     /// CSP from the host page's CSP.
     Url(String),
@@ -33,28 +33,9 @@ enum SandboxSource {
     Srcdoc,
 }
 
-/// Starts a sandboxed iframe and worker per run.
-pub(crate) struct SandboxedWorkers {
-    source: SandboxSource,
-}
-
-impl SandboxedWorkers {
-    pub(crate) fn url(url: String) -> Self {
-        Self {
-            source: SandboxSource::Url(url),
-        }
-    }
-
-    pub(crate) fn srcdoc() -> Self {
-        Self {
-            source: SandboxSource::Srcdoc,
-        }
-    }
-}
-
 impl SpawnWorker for SandboxedWorkers {
     fn spawn(&self, limits: &Limits) -> Result<Box<dyn JsWorker>, WorkerError> {
-        SandboxedWorker::start(&self.source, limits.max_message_bytes)
+        SandboxedWorker::start(self, limits.max_message_bytes)
             .map(|worker| Box::new(worker) as Box<dyn JsWorker>)
     }
 }
@@ -73,15 +54,15 @@ impl SandboxedWorker {
     /// Starts a run's iframe and worker. A message over `max_message_bytes`,
     /// or one more than the queue holds, closes the channel, which ends the
     /// run, rather than be kept.
-    fn start(source: &SandboxSource, max_message_bytes: usize) -> Result<Self, WorkerError> {
-        if let SandboxSource::Url(url) = source {
+    fn start(source: &SandboxedWorkers, max_message_bytes: usize) -> Result<Self, WorkerError> {
+        if let SandboxedWorkers::Url(url) = source {
             validate_sandbox_url(url)?;
         }
         Self::start_dom(source, max_message_bytes)
             .map_err(|error| WorkerError::Start(describe(&error)))
     }
 
-    fn start_dom(source: &SandboxSource, max_message_bytes: usize) -> Result<Self, JsValue> {
+    fn start_dom(source: &SandboxedWorkers, max_message_bytes: usize) -> Result<Self, JsValue> {
         let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
         let document = window
             .document()
@@ -90,7 +71,7 @@ impl SandboxedWorker {
             .body()
             .ok_or_else(|| JsValue::from_str("the document has no body"))?;
         let resolved_url = match source {
-            SandboxSource::Url(url) => {
+            SandboxedWorkers::Url(url) => {
                 let base = window.location().href()?;
                 let parsed = Url::new_with_base(url, &base)?;
                 let protocol = parsed.protocol();
@@ -101,7 +82,7 @@ impl SandboxedWorker {
                 }
                 Some(parsed.href())
             }
-            SandboxSource::Srcdoc => None,
+            SandboxedWorkers::Srcdoc => None,
         };
         let iframe: HtmlIFrameElement = document.create_element("iframe")?.dyn_into()?;
         iframe.set_attribute("sandbox", "allow-scripts")?;

@@ -241,18 +241,14 @@ fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<
             ),
             ServiceTier::Flex => Mapping::unsupported("Anthropic has no flex tier"),
         }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("Anthropic has no verbosity setting")
-        }),
+        verbosity: Mapping::refuse(fields.verbosity, "Anthropic has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| {
             parallel_tool_calls(request, has_tools, parallel)
         }),
         top_p: Mapping::of(fields.top_p, |top_p| {
             claude_top_p(spec, fields.reasoning, top_p, request.temperature.is_some())
         }),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("Anthropic has no seed parameter")
-        }),
+        seed: Mapping::refuse(fields.seed, "Anthropic has no seed parameter"),
         stop: Mapping::of_stop(fields.stop, stop_sequences),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
@@ -294,17 +290,13 @@ fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
                 Mapping::unsupported("MiniMax takes only the standard and priority tiers")
             }
         }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("MiniMax has no verbosity setting")
-        }),
+        verbosity: Mapping::refuse(fields.verbosity, "MiniMax has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| match parallel {
             true => Mapping::Omit("parallel tool use is the default"),
             false => Mapping::unsupported("unverified for minimax"),
         }),
         top_p: Mapping::of(fields.top_p, |top_p| Mapping::Send(json!({"top_p": top_p}))),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("MiniMax has no seed parameter")
-        }),
+        seed: Mapping::refuse(fields.seed, "MiniMax has no seed parameter"),
         stop: Mapping::of_stop(fields.stop, |_| {
             Mapping::unsupported("MiniMax documents `stop_sequences` as ignored")
         }),
@@ -321,12 +313,8 @@ fn xiaomimimo(request: &CompletionRequest, has_tools: bool, fields: OptionFields
         }),
         cache: Mapping::of(fields.cache, implicit_cache),
         cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-        service_tier: Mapping::of(fields.service_tier, |_| {
-            Mapping::unsupported("unverified for xiaomimimo")
-        }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("unverified for xiaomimimo")
-        }),
+        service_tier: Mapping::refuse(fields.service_tier, "unverified for xiaomimimo"),
+        verbosity: Mapping::refuse(fields.verbosity, "unverified for xiaomimimo"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| {
             parallel_tool_calls(request, has_tools, parallel)
         }),
@@ -337,9 +325,7 @@ fn xiaomimimo(request: &CompletionRequest, has_tools: bool, fields: OptionFields
                 Mapping::unsupported("MiMo takes `top_p` from 0.01 to 1.0")
             }
         }),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("unverified for xiaomimimo")
-        }),
+        seed: Mapping::refuse(fields.seed, "unverified for xiaomimimo"),
         stop: Mapping::of_stop(fields.stop, stop_sequences),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
@@ -369,13 +355,11 @@ fn ollama(fields: OptionFields<'_>) -> OptionMap {
             }
         }),
         cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported(UNSUPPORTED)
-        }),
+        service_tier: Mapping::refuse(fields.service_tier, UNSUPPORTED),
+        verbosity: Mapping::refuse(fields.verbosity, UNSUPPORTED),
+        parallel_tool_calls: Mapping::refuse(fields.parallel_tool_calls, UNSUPPORTED),
         top_p: Mapping::of(fields.top_p, |top_p| Mapping::Send(json!({"top_p": top_p}))),
-        seed: Mapping::of(fields.seed, |_| Mapping::unsupported(UNSUPPORTED)),
+        seed: Mapping::refuse(fields.seed, UNSUPPORTED),
         stop: Mapping::of_stop(fields.stop, stop_sequences),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
@@ -399,17 +383,17 @@ fn implicit_cache(cache: &CacheRetention) -> Mapping {
 fn implicit_cache_gateway(fields: OptionFields<'_>) -> OptionMap {
     const UNVERIFIED: &str = "unverified for this Messages-format provider";
     OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |_| Mapping::unsupported(UNVERIFIED)),
+        reasoning: Mapping::refuse(fields.reasoning, UNVERIFIED),
         cache: Mapping::of(fields.cache, implicit_cache),
         cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNVERIFIED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNVERIFIED)),
+        service_tier: Mapping::refuse(fields.service_tier, UNVERIFIED),
+        verbosity: Mapping::refuse(fields.verbosity, UNVERIFIED),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| match parallel {
             true => Mapping::Omit("parallel tool use is the default"),
             false => Mapping::unsupported(UNVERIFIED),
         }),
-        top_p: Mapping::of(fields.top_p, |_| Mapping::unsupported(UNVERIFIED)),
-        seed: Mapping::of(fields.seed, |_| Mapping::unsupported(UNVERIFIED)),
+        top_p: Mapping::refuse(fields.top_p, UNVERIFIED),
+        seed: Mapping::refuse(fields.seed, UNVERIFIED),
         stop: Mapping::of_stop(fields.stop, |_| Mapping::unsupported(UNVERIFIED)),
         cache_key: Mapping::unrouted(fields.cache_key),
     }

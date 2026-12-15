@@ -1989,7 +1989,8 @@ pub mod fixtures {
         fn driver() -> WireDriver {
             byte_driver("gemini", |transport| {
                 crate::driver::Model::new(
-                    crate::providers::gemini::GeminiConfig::new("test-key").completion(
+                    crate::providers::gemini::completion::GenerateContent::new(
+                        crate::providers::gemini::GeminiConfig::new("test-key"),
                         crate::providers::gemini::completion::GEMINI_2_5_PRO_PREVIEW_06_05,
                     ),
                     transport,
@@ -2122,8 +2123,10 @@ pub mod fixtures {
         fn driver() -> WireDriver {
             byte_driver("gemini", |transport| {
                 crate::driver::Model::new(
-                    crate::providers::gemini::GeminiConfig::new("test-key")
-                        .interactions("gemini-2.5-pro"),
+                    crate::providers::gemini::interactions_api::Interactions::new(
+                        crate::providers::gemini::GeminiConfig::new("test-key"),
+                        "gemini-2.5-pro",
+                    ),
                     transport,
                 )
             })

@@ -7,13 +7,11 @@ const MODELS_BODY: &str = r#"{"models":[{"name":"all-minilm:latest","model":"all
 
 #[tokio::test]
 async fn the_model_listing_reads_every_installed_model() {
-    let models = crate::driver::Model::new(
-        OllamaConfig::new().models(),
-        RecordingHttpClient::new(MODELS_BODY),
-    )
-    .list()
-    .await
-    .expect("the recorded reply decodes");
+    let models = OllamaConfig::new()
+        .connect(RecordingHttpClient::new(MODELS_BODY))
+        .list_models()
+        .await
+        .expect("the recorded reply decodes");
 
     assert_eq!(
         models

@@ -18,7 +18,7 @@ use rig_core::ProviderError;
 use rig_core::session::Clock;
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::media::{Direction, MediaKind, Mid};
-use str0m::{Candidate, Rtc, RtcConfig, RtcError};
+use str0m::{Candidate, RtcConfig, RtcError};
 
 pub use audio::{Audio, Codec, Heard, Published, Sent, Subscribed};
 pub use error::Error;
@@ -134,25 +134,21 @@ impl WebRtc {
         Fut: Future<Output = Result<Answer, ProviderError>>,
     {
         let (mut peer, label) = self.peer()?;
-        let (offer, pending) = peer
+        let (mid, channel, (offer, pending)) = peer
             .stack
-            .act(|rtc: &mut Rtc| {
+            .act(|rtc| {
                 let mut changes = rtc.sdp_api();
                 let mid =
                     changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
                 let channel = changes.add_channel(label);
-                let offer = changes.apply().map(|offer| (mid, channel, offer));
-                Ok(offer)
+                Ok(changes.apply().map(|offer| (mid, channel, offer)))
             })?
-            .map(|(mid, channel, offer)| {
-                (peer.stack.state.mid, peer.stack.state.channel) = (Some(mid), Some(channel));
-                offer
-            })
             .ok_or(Error::NoTrack)?;
+        peer.stack.state.mid = Some(mid);
+        peer.stack.state.channel = Some(channel);
         let answer = exchange(offer.to_sdp_string()).await;
         let Answer { sdp, id } = answer.map_err(|error| Error::Exchange(Box::new(error)))?;
-        let agreed = section(&sdp, "m=audio").and(section(&sdp, "m=application"));
-        agreed.ok_or(Error::NoTrack)?;
+        audio_mid(&sdp)?;
         let answer = SdpAnswer::from_sdp_string(&sdp);
         let answer = answer.map_err(|error| Error::stack(RtcError::Sdp(error)))?;
         peer.stack
@@ -173,14 +169,18 @@ impl WebRtc {
     pub fn accept(self, offer: &str) -> Result<(Connection, String), Error> {
         let (mut peer, _) = self.peer()?;
         // The stack names the track only once the connection is up: read it here.
-        let mid = section(offer, "m=audio").ok_or(Error::NoTrack)?;
-        section(offer, "m=application").ok_or(Error::NoTrack)?;
-        peer.stack.state.mid = Some(Mid::from(mid));
+        peer.stack.state.mid = Some(Mid::from(audio_mid(offer)?));
         let offer = SdpOffer::from_sdp_string(offer);
         let offer = offer.map_err(|error| Error::stack(RtcError::Sdp(error)))?;
         let answer = peer.stack.act(|rtc| rtc.sdp_api().accept_offer(offer))?;
         Ok((Connection::new(peer, None)?, answer.to_sdp_string()))
     }
+}
+
+/// Both sides require an accepted data channel and a bidirectional audio track.
+fn audio_mid(sdp: &str) -> Result<&str, Error> {
+    section(sdp, "m=application").ok_or(Error::NoTrack)?;
+    section(sdp, "m=audio").ok_or(Error::NoTrack)
 }
 
 /// The `a=mid` of the first section of `sdp` whose line begins with `kind`,
@@ -189,11 +189,11 @@ impl WebRtc {
 fn section<'a>(sdp: &'a str, kind: &str) -> Option<&'a str> {
     let mut lines = sdp.lines().skip_while(|line| !line.starts_with(kind));
     let port = lines.next()?.split(' ').nth(1)?.parse::<u16>().ok()?;
-    let own: Vec<&str> = lines.take_while(|line| !line.starts_with("m=")).collect();
-    let both = kind != "m=audio" || own.iter().any(|line| line.trim() == "a=sendrecv");
-    let whole = port != 0 && both;
-    let mid = own.iter().find_map(|line| line.strip_prefix("a=mid:"));
-    mid.filter(|_| whole).map(str::trim)
+    let mut own = lines.take_while(|line| !line.starts_with("m="));
+    if port == 0 || (kind == "m=audio" && !own.clone().any(|line| line.trim() == "a=sendrecv")) {
+        return None;
+    }
+    own.find_map(|line| line.strip_prefix("a=mid:").map(str::trim))
 }
 
 /// One peer connection: its three links, and what it agreed and counted.

@@ -21,7 +21,7 @@ use crate::{
     wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync},
 };
 
-use super::{IntoToolOutput, ToolContext, ToolExecutionError, ToolOutput, ToolResult, Touches};
+use super::{IntoToolOutput, ToolContext, ToolExecutionError, ToolOutput, Touches};
 
 /// A typed LLM tool.
 ///
@@ -114,27 +114,15 @@ pub(crate) fn parse_tool_args<A>(args: &str) -> Result<A, ToolExecutionError>
 where
     A: serde::de::DeserializeOwned,
 {
-    match crate::tool::decode::decode_text(args) {
-        Ok(parsed) => Ok(parsed),
-        Err(original) if args.trim() == "null" => serde_json::from_str("{}").map_err(|_| {
-            ToolExecutionError::invalid_args(format!("failed to parse tool arguments: {original}"))
-                .with_source(original)
-        }),
-        Err(error) => Err(ToolExecutionError::invalid_args(format!(
-            "failed to parse tool arguments: {error}"
-        ))
-        .with_source(error)),
-    }
-}
-
-pub(crate) fn tool_result_from<O>(outcome: Result<O, ToolExecutionError>) -> ToolResult
-where
-    O: IntoToolOutput,
-{
-    match outcome.and_then(IntoToolOutput::into_tool_output) {
-        Ok(output) => ToolResult::success(output),
-        Err(error) => ToolResult::failed(error),
-    }
+    crate::tool::decode::decode_text(args)
+        .or_else(|original| match args.trim() {
+            "null" => serde_json::from_str("{}").map_err(|_| original),
+            _ => Err(original),
+        })
+        .map_err(|error| {
+            ToolExecutionError::invalid_args(format!("failed to parse tool arguments: {error}"))
+                .with_source(error)
+        })
 }
 
 /// Reports whether a tool's owner still serves it. Registries check lazily on
@@ -262,18 +250,17 @@ impl DynamicTool {
 
     /// Consumes the tool into its definition, its erased handler, and its
     /// liveness policy.
-    pub fn into_parts(self) -> (ToolDefinition, ErasedHandler, ToolLiveness) {
-        let Self {
-            definition,
-            callback,
-            liveness,
-        } = self;
-        let handler = ErasedHandler::new(Self {
-            definition: definition.clone(),
-            callback,
-            liveness: ToolLiveness::default(),
-        });
-        (definition, handler, liveness)
+    pub fn into_parts(mut self) -> (ToolDefinition, ErasedHandler, ToolLiveness) {
+        let liveness = std::mem::take(&mut self.liveness);
+        // Only the registry uses the host metadata. The handler still needs
+        // its own name, description and schema to serve descriptor requests.
+        let model = ToolDefinition::new(
+            self.definition.name.clone(),
+            self.definition.description.clone(),
+            self.definition.parameters.clone(),
+        );
+        let definition = std::mem::replace(&mut self.definition, model);
+        (definition, ErasedHandler::new(self), liveness)
     }
 
     /// Runs the tool on JSON `args` with an empty [`ToolContext`], as
@@ -428,8 +415,6 @@ pub fn tool_name<T: Tool>() -> ToolName {
 pub fn tool_definition<T: Tool>(tool: &T) -> ToolDefinition {
     let mut def = ToolDefinition::new(tool_name::<T>(), tool.description(), tool.parameters())
         .with_annotations(tool.annotations());
-    if let Some(provenance) = tool.provenance() {
-        def = def.with_provenance(provenance);
-    }
+    def.provenance = tool.provenance();
     def
 }

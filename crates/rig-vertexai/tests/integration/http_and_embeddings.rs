@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use futures::StreamExt;
 use google_cloud_aiplatform_v1::client::PredictionService;
-use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequestBuilder};
+use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest};
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Model, Signed};
 use rig_core::http_client::{
@@ -451,9 +451,8 @@ async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()
     let reply = client
         .google_tts(GoogleTts::regional("us")?.with_language("en-US"))
         .call(
-            AudioGenerationRequestBuilder::new("Hello.", "en-US-Chirp3-HD-Aoede")
-                .additional_params(json!({"audioConfig": {"volumeGainDb": 3.0}}))
-                .build(),
+            AudioGenerationRequest::new("Hello.", "en-US-Chirp3-HD-Aoede")
+                .additional_params(json!({"audioConfig": {"volumeGainDb": 3.0}})),
         )
         .await?;
     ensure!(reply.audio == wav);
@@ -468,10 +467,9 @@ async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()
     );
     let gemini_reply = gemini_model
         .call(
-            AudioGenerationRequestBuilder::new("Hola.", "Aoede")
+            AudioGenerationRequest::new("Hola.", "Aoede")
                 .format(AudioEncoding::Aac)
-                .instructions("Speak slowly.")
-                .build(),
+                .instructions("Speak slowly."),
         )
         .await?;
     ensure!(gemini_reply.audio == wav);
@@ -512,15 +510,13 @@ async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()
     let flac_res = client
         .google_tts(GoogleTts::global())
         .call(
-            AudioGenerationRequestBuilder::new("Hi", "en-US-Chirp3-HD-Aoede")
-                .format(AudioEncoding::Flac)
-                .build(),
+            AudioGenerationRequest::new("Hi", "en-US-Chirp3-HD-Aoede").format(AudioEncoding::Flac),
         )
         .await;
     ensure!(flac_res.is_err());
     let cleartext_res = client
         .google_tts(GoogleTts::global().with_base_url("http://remote.example/v1"))
-        .call(AudioGenerationRequestBuilder::new("Hi", "en-US-Chirp3-HD-Aoede").build())
+        .call(AudioGenerationRequest::new("Hi", "en-US-Chirp3-HD-Aoede"))
         .await;
     ensure!(cleartext_res.is_err());
     ensure!(http.calls().len() == 2);
@@ -624,7 +620,10 @@ async fn vertex_security_boundaries_resource_validation_universe_and_redacted_de
         .build()?;
     let tts_err = proxy_client
         .google_tts(GoogleTts::global())
-        .call(AudioGenerationRequestBuilder::new("Hello.", "en-US-Chirp3-HD-Aoede").build())
+        .call(AudioGenerationRequest::new(
+            "Hello.",
+            "en-US-Chirp3-HD-Aoede",
+        ))
         .await;
     ensure!(
         tts_err.is_err(),

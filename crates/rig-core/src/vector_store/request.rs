@@ -80,6 +80,15 @@ impl<F> VectorSearchRequest<F> {
         &self.query
     }
 
+    /// Embeds the query for a backend that uses single-precision vectors.
+    pub async fn embed_f32(
+        &self,
+        model: &crate::DynModel<crate::operation::Embedding>,
+    ) -> Result<Vec<f32>, super::VectorStoreError> {
+        let embedding = model.embed_text(self.query()).await?;
+        Ok(embedding.vec.into_iter().map(|x| x as f32).collect())
+    }
+
     /// Returns the maximum number of results to return.
     pub fn samples(&self) -> u64 {
         self.samples
@@ -403,28 +412,21 @@ where
         Ok(filter.interpret())
     }
 
-    fn normalize_dynamic_document(document: serde_json::Value) -> serde_json::Value {
-        prune_document(document).unwrap_or_default()
-    }
-}
-
-fn prune_document(document: serde_json::Value) -> Option<serde_json::Value> {
-    match document {
-        serde_json::Value::Object(mut map) => {
-            let new_map = map
-                .iter_mut()
-                .filter_map(|(key, value)| {
-                    prune_document(value.take()).map(|value| (key.clone(), value))
-                })
-                .collect::<serde_json::Map<_, _>>();
-
-            Some(serde_json::Value::Object(new_map))
+    fn normalize_dynamic_document(mut document: serde_json::Value) -> serde_json::Value {
+        fn keep(value: &mut serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::Object(map) => map.retain(|_, item| keep(item)),
+                serde_json::Value::Array(items) if items.len() > 400 => return false,
+                serde_json::Value::Array(items) => items.retain_mut(keep),
+                _ => {}
+            }
+            true
         }
-        serde_json::Value::Array(vec) if vec.len() > 400 => None,
-        serde_json::Value::Array(vec) => Some(serde_json::Value::Array(
-            vec.into_iter().filter_map(prune_document).collect(),
-        )),
-        value => Some(value),
+        if keep(&mut document) {
+            document
+        } else {
+            serde_json::Value::Null
+        }
     }
 }
 

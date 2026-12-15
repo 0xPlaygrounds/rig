@@ -157,7 +157,6 @@ pub(super) enum Asked {
 }
 
 /// A change the client asked for, answered once it took effect.
-#[derive(Resource)]
 pub(super) struct Changing {
     pub(super) reply: Reply<acp::SetSessionConfigOptionResponse>,
     pub(super) asked: Asked,
@@ -168,7 +167,6 @@ pub(super) struct Changing {
 /// chose; and tells the client the options changed whenever they differ
 /// from those it was last told of.
 pub(super) fn changed(
-    changing: Option<Res<Changing>>,
     moved: Query<
         (),
         Or<(
@@ -182,7 +180,6 @@ pub(super) fn changed(
     mut notices: MessageReader<Notice>,
     options: Options,
     mut session: ResMut<Session>,
-    mut commands: Commands,
 ) {
     let Some(agent) = main_agent(&options.primary) else {
         return;
@@ -196,12 +193,15 @@ pub(super) fn changed(
     // The options change with the main agent, its model and level, and
     // with what can be reached, such as after a sign-in.
     let switched = main.is_some_and(|main| main.is_changed());
-    if changing.is_none() && !moved.contains(agent) && !options.models.is_changed() && !switched {
+    if session.changing.is_none()
+        && !moved.contains(agent)
+        && !options.models.is_changed()
+        && !switched
+    {
         return;
     }
     let current = options.of(agent);
-    if let Some(changing) = changing {
-        commands.remove_resource::<Changing>();
+    if let Some(changing) = session.changing.take() {
         // The requests that waited for it go on.
         session.wake.wake();
         let now = options.agents.get(agent).ok();

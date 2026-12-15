@@ -14559,6 +14559,7 @@ name = "rig-gemini-grpc"
 version = "0.48.0-rc.2"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "divan",
  "futures",
  "prost",
@@ -14568,6 +14569,7 @@ dependencies = [
  "rig-agent",
  "rig-core",
  "rig-history-conformance",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

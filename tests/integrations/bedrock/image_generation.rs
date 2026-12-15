@@ -4,7 +4,7 @@ use super::{
     BEDROCK_IMAGE_MODEL, client,
     support::{IMAGE_PROMPT, assert_nonempty_bytes},
 };
-use rig::image_generation::ImageGenerationRequestBuilder;
+use rig::image_generation::ImageGenerationRequest;
 
 #[tokio::test]
 #[ignore = "requires AWS credentials and Bedrock image generation model access"]
@@ -12,10 +12,9 @@ async fn image_generation_smoke() {
     let model = client().image_generation(BEDROCK_IMAGE_MODEL);
     let response = model
         .call(
-            ImageGenerationRequestBuilder::new(IMAGE_PROMPT)
+            ImageGenerationRequest::new(IMAGE_PROMPT)
                 .width(512)
-                .height(512)
-                .build(),
+                .height(512),
         )
         .await
         .expect("image generation request should succeed");

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, ready};
 
-use futures::{Sink, StreamExt, future, stream};
+use futures::{Sink, StreamExt, stream};
 
 use super::{Close, Lane, Ordered, Outgoing, Protocol, Recv};
 use crate::driver::{Exchange, Opened, Opening, Transport};
@@ -116,10 +116,9 @@ impl Sink<Outgoing<String>> for Up {
 
 /// `socket` as a folded link of text frames on the main lane.
 ///
-/// A text message is a frame, and so is a binary one that is UTF-8. Pings
-/// and pongs are dropped: the backend answers them, and a read yields after
-/// 64 of them in a row. The peer's close frame
-/// is the link's `Closed`, with its status.
+/// A text message is a frame, and so is a binary one that is UTF-8. Pongs
+/// are forwarded. The backend answers pings, and a read yields after 64
+/// consecutive pings. The peer's close frame is the link's `Closed`, with its status.
 ///
 /// A close sends one close frame at most: with the status when the link was
 /// given one, and otherwise with none when its sink is closed. No frame is
@@ -130,49 +129,50 @@ impl Sink<Outgoing<String>> for Up {
 /// before this side's close began, and the link's end after it.
 pub fn opened<L: Lane>(socket: WebSocket) -> Opened<String, String, L> {
     let closes = Arc::new(Closes::default());
-    let (read, ended) = (closes.clone(), closes.clone());
+    let read = closes.clone();
+    let mut incoming = Some(socket.stream);
     let mut skipped = 0_u8;
-    let frames = socket.stream.filter_map(move |frame| {
-        let mut read = Some(match frame {
-            Ok(Frame::Text(text)) => Some(Ok(Recv::Frame(L::MAIN, text))),
-            Ok(Frame::Binary(bytes)) => Some(match String::from_utf8(bytes.into()) {
-                Ok(text) => Ok(Recv::Frame(L::MAIN, text)),
-                Err(error) => Err(ProviderError::Response(error.to_string())),
-            }),
-            Ok(Frame::Ping(_)) => None,
-            Ok(Frame::Pong(bytes)) => Some(Ok(Recv::Pong(bytes))),
-            Ok(Frame::Close(status)) => {
-                read.peer.store(true, Relaxed);
-                let status = status.map(|close| Close::new(close.code.into(), close.reason));
-                Some(Ok(Recv::Closed(status)))
-            }
-            Err(error) => Some(Err(ProviderError::from_transport_error(error))),
-        });
-        // A ping is no input, so no budget of the reader counts it: after 64
-        // in a row the read yields, and is woken to go on.
-        skipped = match read {
-            Some(None) => skipped.wrapping_add(1) % 64,
-            _ => 0,
-        };
-        let mut yields = matches!(read, Some(None)) && skipped == 0;
-        future::poll_fn(move |cx| {
-            if std::mem::take(&mut yields) {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            Poll::Ready(read.take().flatten())
-        })
+    let down = stream::poll_fn(move |cx| {
+        loop {
+            let Some(stream) = &mut incoming else {
+                return Poll::Ready(None);
+            };
+            let item = match ready!(stream.poll_next_unpin(cx)) {
+                Some(Ok(Frame::Ping(_))) => {
+                    skipped = skipped.wrapping_add(1) % 64;
+                    if skipped != 0 {
+                        continue;
+                    }
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Some(Ok(Frame::Text(text))) => Ok(Recv::Frame(L::MAIN, text)),
+                Some(Ok(Frame::Binary(bytes))) => String::from_utf8(bytes.into())
+                    .map(|text| Recv::Frame(L::MAIN, text))
+                    .map_err(|error| ProviderError::Response(error.to_string())),
+                Some(Ok(Frame::Pong(bytes))) => Ok(Recv::Pong(bytes)),
+                Some(Ok(Frame::Close(status))) => {
+                    read.peer.store(true, Relaxed);
+                    Ok(Recv::Closed(
+                        status.map(|close| Close::new(close.code.into(), close.reason)),
+                    ))
+                }
+                Some(Err(error)) => Err(ProviderError::from_transport_error(error)),
+                None => {
+                    incoming = None;
+                    let closing = read.local.load(Relaxed) || read.peer.load(Relaxed);
+                    return Poll::Ready((!closing).then_some(Err(ProviderError::Truncated)));
+                }
+            };
+            skipped = 0;
+            return Poll::Ready(Some(item));
+        }
     });
-    let cut = stream::once(future::lazy(move |_| {
-        let closing = ended.local.load(Relaxed) || ended.peer.load(Relaxed);
-        (!closing).then_some(Err(ProviderError::Truncated))
-    }));
     let up = Up {
         sink: socket.sink,
         closes,
         owed: None,
     };
-    let down = frames.chain(cut.filter_map(future::ready));
     Opened::duplex(up, down).with_http(socket.status, socket.headers)
 }
 

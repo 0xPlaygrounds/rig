@@ -5,6 +5,7 @@
 //! [`check`] reports every refused option before a wire encodes.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeMap;
@@ -13,7 +14,7 @@ use serde_json::{Map, Value};
 
 use super::mapping::{Mapping, OptionName};
 use super::{CacheRetention, OnUnsupported, UnsupportedOption};
-use crate::completion::provider_options::SHARED;
+use crate::completion::provider_options::{SHARED, expand};
 use crate::completion::{CompletionRequest, ReplayTarget};
 use crate::error::EncodeError;
 use crate::json_utils::{deep_merge, remove_preserving_order};
@@ -62,6 +63,19 @@ impl FinalBody {
         let mut keys = crate::json_utils::pointer_tokens(pointer)?;
         let first = self.get(&keys.next()?)?;
         keys.try_fold(first, |value, key| crate::json_utils::member(value, &key))
+    }
+
+    /// Feed a reflection decoder the merged fields without copying their values.
+    /// With insertion-ordered maps, apply `MoveLast` just as serialization does.
+    pub fn into_deserializer(
+        mut self,
+    ) -> impl serde::Deserializer<'static, Error = serde_json::Error> {
+        for key in self.last {
+            if let Some(value) = remove_preserving_order(&mut self.fields, key) {
+                self.fields.insert(key.to_owned(), value);
+            }
+        }
+        Value::Object(self.fields)
     }
 
     /// The request bytes of an HTTP completion wire: the body as compact
@@ -208,8 +222,10 @@ pub struct BaseInput<'a> {
     target: &'a dyn ReplayTarget,
     request: &'a CompletionRequest,
     cache: Option<CacheRetention>,
-    upper: &'a Map<String, Value>,
+    sends: &'a [Map<String, Value>],
     provider: &'a Map<String, Value>,
+    raw: &'a Map<String, Value>,
+    merged: OnceLock<Map<String, Value>>,
     claimed: Vec<&'static str>,
     raw_tools: Option<Value>,
 }
@@ -237,7 +253,16 @@ impl BaseInput<'_> {
     /// merged as the body merges them. Read only, so it cannot rank
     /// anything.
     pub fn param(&self, key: &str) -> Option<&Value> {
-        self.upper.get(key)
+        let layers = || layers(self.sends.iter(), self.provider, self.raw);
+        let mut values = layers().rev().filter_map(|layer| layer.get(key));
+        let top = values.next()?;
+        // A scalar between two objects cuts off the lower one.
+        if !top.is_object() || !values.next().is_some_and(Value::is_object) {
+            return Some(top);
+        }
+        self.merged
+            .get_or_init(|| overlay(Map::new(), layers().cloned()))
+            .get(key)
     }
 
     /// The provider options' top-level `key`, which the base places itself.
@@ -264,17 +289,6 @@ impl BaseInput<'_> {
             ))),
         }
     }
-}
-
-/// The answers of a wire for a request's options, after the policy.
-#[derive(Default)]
-struct Settled {
-    /// Each `Send` object, in option order.
-    sends: Vec<Map<String, Value>>,
-    /// The retention honoured by `Send` or `Place`.
-    cache: Option<CacheRetention>,
-    /// The options skipped under `Ignore`.
-    ignored: Vec<OptionName>,
 }
 
 /// The model the request resolves to on `target`.
@@ -320,11 +334,19 @@ fn report(
 
 /// `target`'s answer for every option of `request`, with each refusal
 /// reported under the request's policy.
-fn settle(target: &dyn ReplayTarget, request: &CompletionRequest) -> Result<Settled, EncodeError> {
+fn settle(
+    target: &dyn ReplayTarget,
+    request: &CompletionRequest,
+    mut emit: impl FnMut(Map<String, Value>),
+    mut ignore: impl FnMut(OptionName),
+) -> Result<Option<CacheRetention>, EncodeError> {
+    if let Some(error) = request.provider_options.failure() {
+        return Err(EncodeError::request(error.clone()));
+    }
     let fields = request.options.fields();
     let map = target.map_options(request, fields);
     let provider = target.provider();
-    let mut settled = Settled::default();
+    let mut cache = None;
     for (option, mapping) in map.into_slots() {
         let set = fields.is_set(option);
         let name = option.as_str();
@@ -348,9 +370,9 @@ fn settle(target: &dyn ReplayTarget, request: &CompletionRequest) -> Result<Sett
                         "sent a value that is not a JSON object for the option `{name}`"
                     ));
                 };
-                settled.sends.push(send);
+                emit(send);
                 if option == OptionName::Cache {
-                    settled.cache = request.options.cache;
+                    cache = request.options.cache;
                 }
             }
             (Mapping::Omit(reason), true) => {
@@ -361,9 +383,7 @@ fn settle(target: &dyn ReplayTarget, request: &CompletionRequest) -> Result<Sett
                     "option honoured by sending nothing"
                 );
             }
-            (Mapping::Place, true) if option == OptionName::Cache => {
-                settled.cache = request.options.cache
-            }
+            (Mapping::Place, true) if option == OptionName::Cache => cache = request.options.cache,
             (Mapping::Place, true) => {
                 return fail(format!(
                     "answered `Mapping::Place` for the option `{name}`; only `cache` places markers"
@@ -371,11 +391,11 @@ fn settle(target: &dyn ReplayTarget, request: &CompletionRequest) -> Result<Sett
             }
             (Mapping::Unsupported(reason), true) => {
                 report(target, request, name, reason, SKIPPED)?;
-                settled.ignored.push(option);
+                ignore(option);
             }
         }
     }
-    Ok(settled)
+    Ok(cache)
 }
 
 /// Report each option `target` cannot honour for `request` under its
@@ -394,16 +414,17 @@ pub fn check(
     target: &dyn ReplayTarget,
     request: &mut CompletionRequest,
 ) -> Result<(), EncodeError> {
-    unserialized(request)?;
-    let settled = settle(target, request)?;
-    for option in settled.ignored {
+    let mut ignored = Vec::new();
+    settle(target, request, drop, |option| ignored.push(option))?;
+    for option in ignored {
         option.clear(request);
     }
     model_rules(target, request)?;
-    let layer = provider_layer(target, request, &[]);
-    let ignored = report_fields(target, request, layer.refused)?;
+    let (_, refused) = provider_layer(target, request, &[]);
+    let mut fields = Vec::new();
+    report_fields(target, request, refused, |field| fields.push(field))?;
     let api = target.api();
-    for field in ignored {
+    for field in fields {
         request
             .provider_options
             .remove_field(target.provider(), &[SHARED, api.as_str()], field);
@@ -537,24 +558,16 @@ pub(crate) fn catalog_refusals(
     Ok(body)
 }
 
-/// The provider fields a wire can send, and the ones it cannot.
-#[derive(Default)]
-struct ProviderLayer {
-    fields: Map<String, Value>,
-    refused: Vec<(&'static str, String)>,
-}
-
-/// Name each refusal by the winning section. Return the keys to clear
-/// only after reporting them all against the original request.
+/// Name each refusal by the winning section before clearing either section.
 fn report_fields(
     target: &dyn ReplayTarget,
     request: &CompletionRequest,
     refused: Vec<(&'static str, String)>,
-) -> Result<Vec<&'static str>, EncodeError> {
-    let mut ignored = Vec::new();
+    mut ignore: impl FnMut(&'static str),
+) -> Result<(), EncodeError> {
+    let provider = target.provider();
+    let api = target.api();
     for (field, reason) in refused {
-        let provider = target.provider();
-        let api = target.api();
         let section = if request
             .provider_options
             .has_field(provider, api.as_str(), field)
@@ -565,9 +578,9 @@ fn report_fields(
         };
         let name = format!("{provider}.{section}.{field}");
         report(target, request, name, reason, SKIPPED)?;
-        ignored.push(field);
+        ignore(field);
     }
-    Ok(ignored)
+    Ok(())
 }
 
 /// Merge the route over [`SHARED`] and remove refused fields in wire order.
@@ -575,63 +588,39 @@ fn provider_layer(
     target: &dyn ReplayTarget,
     request: &CompletionRequest,
     rewrites: &[Rewrite],
-) -> ProviderLayer {
+) -> (Map<String, Value>, Vec<(&'static str, String)>) {
     let provider = target.provider();
     let api = target.api();
-    let Some(sections) = request.provider_options.sections(provider) else {
-        return ProviderLayer::default();
+    let Some(sections) = request.provider_options.routes(provider) else {
+        return (Map::new(), Vec::new());
     };
-    let mut layer = ProviderLayer::default();
-    let mut route = Map::new();
-    for (name, section) in sections {
-        let Value::Object(section) = section else {
-            continue;
-        };
-        if name == SHARED {
-            layer.fields = section;
-        } else if name == api.as_str() {
-            route = section;
-        } else {
-            tracing::debug!(
-                provider,
-                section = name.as_str(),
-                api = api.as_str(),
-                "provider options section skipped: the request takes another route"
-            );
-        }
+    for name in sections
+        .keys()
+        .filter(|name| *name != SHARED && *name != api.as_str())
+    {
+        tracing::debug!(
+            provider,
+            section = name.as_str(),
+            api = api.as_str(),
+            "provider options section skipped: the request takes another route"
+        );
     }
-    deep_merge(&mut layer.fields, route);
-    let mut refused = target.refused_fields(request, &layer.fields);
+    let mut fields = sections.get(SHARED).map(expand).unwrap_or_default();
+    if api.as_str() != SHARED
+        && let Some(route) = sections.get(api.as_str())
+    {
+        deep_merge(&mut fields, expand(route));
+    }
+    let mut refused = target.refused_fields(request, &fields);
     // The rewrite drops raw `background`, but a typed one must be reported.
-    if rewrites.contains(&Rewrite::NoBackground) && layer.fields.contains_key("background") {
+    if rewrites.contains(&Rewrite::NoBackground) && fields.contains_key("background") {
         refused.push((
             "background",
             "a WebSocket session takes no `background`".to_owned(),
         ));
     }
-    refused.retain(|(field, _)| remove_preserving_order(&mut layer.fields, field).is_some());
-    layer.refused = refused;
-    layer
-}
-
-/// The error of a provider option that did not serialize, as an encode
-/// error.
-fn unserialized(request: &CompletionRequest) -> Result<(), EncodeError> {
-    match request.provider_options.failure() {
-        Some(error) => Err(EncodeError::request(error.clone())),
-        None => Ok(()),
-    }
-}
-
-/// `additional_params` as an object, or empty.
-fn raw_layer(request: &CompletionRequest) -> Result<Map<String, Value>, EncodeError> {
-    match &request.additional_params {
-        None | Some(Value::Null) => Ok(Map::new()),
-        Some(Value::Object(params)) => Ok(params.clone()),
-        Some(_) => Err(EncodeError::request(
-            "`additional_params` must be a JSON object",
-        )),
-    }
+    refused.retain(|(field, _)| remove_preserving_order(&mut fields, field).is_some());
+    (fields, refused)
 }
 
 /// `raw` placed in the body as `raw_at` says.
@@ -673,19 +662,23 @@ fn placed(raw: Map<String, Value>, raw_at: RawAt) -> Map<String, Value> {
     }
 }
 
-/// Replay each layer over the base in order. Pre-merging them would lose
-/// scalar replacements between two objects at the same key.
-fn merge_layers(
+/// Keep reads and writes in the same order, whether borrowed or owned.
+fn layers<T>(
+    sends: impl DoubleEndedIterator<Item = T>,
+    provider: T,
+    raw: T,
+) -> impl DoubleEndedIterator<Item = T> {
+    sends.chain([provider, raw])
+}
+
+/// Pre-merging would lose scalar replacements between objects at the same key.
+fn overlay(
     mut base: Map<String, Value>,
-    sends: impl IntoIterator<Item = Map<String, Value>>,
-    provider: Map<String, Value>,
-    raw: Map<String, Value>,
+    layers: impl Iterator<Item = Map<String, Value>>,
 ) -> Map<String, Value> {
-    for send in sends {
-        deep_merge(&mut base, send);
+    for layer in layers {
+        deep_merge(&mut base, layer);
     }
-    deep_merge(&mut base, provider);
-    deep_merge(&mut base, raw);
     base
 }
 
@@ -705,9 +698,15 @@ pub fn param(target: &dyn ReplayTarget, request: &CompletionRequest, key: &str) 
             Mapping::Send(Value::Object(send)) => Some(send),
             _ => None,
         });
-    let provider = provider_layer(target, request, &[]).fields;
-    let raw = raw_layer(request).unwrap_or_default();
-    let mut upper = merge_layers(Map::new(), sends, provider, raw);
+    let (provider, _) = provider_layer(target, request, &[]);
+    let raw = request
+        .additional_params
+        .as_ref()
+        .and_then(|params| params.get(key))
+        .map(|value| (key.to_owned(), value.clone()))
+        .into_iter()
+        .collect();
+    let mut upper = overlay(Map::new(), layers(sends, provider, raw));
     remove_preserving_order(&mut upper, key)
 }
 
@@ -733,12 +732,19 @@ pub fn request_params(
     raw_at: RawAt,
     rewrites: &[Rewrite],
 ) -> Result<FinalBody, EncodeError> {
-    unserialized(request)?;
-    let settled = settle(target, request)?;
-    let provider = provider_layer(target, request, rewrites);
-    report_fields(target, request, provider.refused)?;
-    let mut provider = provider.fields;
-    let mut raw = raw_layer(request)?;
+    let mut sends = Vec::new();
+    let cache = settle(target, request, |send| sends.push(send), drop)?;
+    let (mut provider, refused) = provider_layer(target, request, rewrites);
+    report_fields(target, request, refused, drop)?;
+    let mut raw = match &request.additional_params {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(params)) => params.clone(),
+        Some(_) => {
+            return Err(EncodeError::request(
+                "`additional_params` must be a JSON object",
+            ));
+        }
+    };
     let raw_tools = match raw_at {
         RawAt::Top | RawAt::Split { .. } => remove_preserving_order(&mut raw, "tools"),
         RawAt::Under(_) | RawAt::Ignored(_) => None,
@@ -766,18 +772,14 @@ pub fn request_params(
         }
     }
     let raw = placed(raw, raw_at);
-    let upper = merge_layers(
-        Map::new(),
-        settled.sends.iter().cloned(),
-        provider.clone(),
-        raw.clone(),
-    );
     let mut input = BaseInput {
         target,
         request,
-        cache: settled.cache,
-        upper: &upper,
+        cache,
+        sends: &sends,
         provider: &provider,
+        raw: &raw,
+        merged: OnceLock::new(),
         claimed: Vec::new(),
         raw_tools,
     };
@@ -786,7 +788,7 @@ pub fn request_params(
         remove_preserving_order(&mut provider, key);
     }
     let mut body = FinalBody {
-        fields: merge_layers(body, settled.sends, provider, raw),
+        fields: overlay(body, layers(sends.into_iter(), provider, raw)),
         last: Vec::new(),
     };
     for rewrite in rewrites {

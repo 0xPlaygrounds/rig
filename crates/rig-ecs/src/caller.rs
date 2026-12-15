@@ -124,8 +124,7 @@ impl AgentCaller {
         spec: AgentSpec,
         parent: Option<AgentId>,
     ) -> Result<AgentId, CallerError> {
-        let call = self.call;
-        self.ask(move |world, answer| {
+        self.ask(move |world, call, answer| {
             answer.send(spawn_agent(world, spec, parent, call)).ok();
         })
         .await
@@ -142,8 +141,7 @@ impl AgentCaller {
         text: String,
         author: Author,
     ) -> Result<RequestId, CallerError> {
-        let call = self.call;
-        self.ask(move |world, answer| {
+        self.ask(move |world, call, answer| {
             answer.send(send(world, &to, text, author, call)).ok();
         })
         .await
@@ -154,10 +152,8 @@ impl AgentCaller {
     /// ends. Resolves at once when that turn already ended. The outcome is
     /// kept for one `reply`; another for the same request fails.
     pub async fn reply(&self, request: RequestId) -> Result<TurnOutcome, CallerError> {
-        self.ask(move |world, answer| {
-            await_reply(world, request, answer);
-        })
-        .await
+        self.ask(move |world, _, answer| await_reply(world, request, answer))
+            .await
     }
 
     /// Calls the tool `name` with `args` as the agent `agent`, which must be
@@ -170,9 +166,8 @@ impl AgentCaller {
         name: &str,
         args: serde_json::Value,
     ) -> Result<ToolResult, CallerError> {
-        let call = self.call;
         let name = name.to_owned();
-        self.ask(move |world, answer| {
+        self.ask(move |world, call, answer| {
             call_tool(world, &agent, name, args, call, answer);
         })
         .await
@@ -183,7 +178,9 @@ impl AgentCaller {
     /// works for ended.
     async fn ask<T: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut World, oneshot::Sender<Result<T, CallerError>>) + Send + 'static,
+        job: impl FnOnce(&mut World, Option<Entity>, oneshot::Sender<Result<T, CallerError>>)
+        + Send
+        + 'static,
     ) -> Result<T, CallerError> {
         let (answer, answered) = oneshot::channel();
         let call = self.call;
@@ -191,13 +188,11 @@ impl AgentCaller {
             Some(call) if !open(world, call) => {
                 answer.send(Err(CallerError::CallEnded)).ok();
             }
-            _ => job(world, answer),
+            _ => job(world, call, answer),
         };
-        let sent = self.jobs.try_send(Box::new(job)).is_ok();
+        // A closed queue drops the job and its answer just like shutdown.
+        self.jobs.try_send(Box::new(job)).ok();
         self.wake.wake();
-        if !sent {
-            return Err(CallerError::Closed);
-        }
         answered.await.unwrap_or(Err(CallerError::Closed))
     }
 }

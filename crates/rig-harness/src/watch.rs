@@ -26,11 +26,11 @@ use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
 use bevy_ecs::world::DeferredWorld;
 use bevy_log::warn;
-use bevy_tasks::futures_lite::{Stream, StreamExt as _, stream};
 use bevy_tasks::{IoTaskPool, TaskPool};
+use futures::{Stream, StreamExt as _, stream};
 use rig_ecs::tasks::{Done, Running, Wake};
 pub use rig_tools::workspace::WatchEvent;
-use rig_tools::workspace::{Listing, Watch, Workspace};
+use rig_tools::workspace::{Listing, Workspace};
 
 use crate::workspace::ProjectWorkspace;
 
@@ -93,7 +93,9 @@ impl Plugin for WatchPlugin {
 }
 
 /// What a watch told.
-struct Seen(WatchEvent);
+struct Seen {
+    event: Option<WatchEvent>,
+}
 
 /// Starts the watch through the project's workspace.
 fn arm(mut world: DeferredWorld, context: HookContext) {
@@ -119,60 +121,45 @@ fn disarm(mut world: DeferredWorld, context: HookContext) {
 /// Writes what a watch saw.
 fn changed(
     inserted: On<Insert<Done<Seen>>>,
-    seen: Query<&Done<Seen>, With<FileWatch>>,
+    mut seen: Query<&mut Done<Seen>, With<FileWatch>>,
     mut changes: MessageWriter<FileChanges>,
 ) {
-    if let Ok(Done(Seen(event))) = seen.get(inserted.entity) {
+    if let Ok(item) = seen.get_mut(inserted.entity)
+        && let Some(event) = item.into_inner().0.event.take()
+    {
         changes.write(FileChanges {
             watch: inserted.entity,
-            event: event.clone(),
+            event,
         });
     }
 }
 
-/// Where a watch is.
-enum WatchState {
-    /// Not armed yet.
-    Unarmed(Arc<dyn Workspace>, FileWatch),
-    /// Armed: the events to come, of the path.
-    Armed(Watch, PathBuf),
-    /// It could not be made, which was told: it ends.
-    Failed,
-}
-
-/// The events of `watch` through `workspace`; one that cannot be made tells
-/// why, then that it closed.
+/// Arm on the task pool, not in the component hook. An unavailable watch
+/// reports why and closes, just like one that ended after arming.
 fn watch_stream(workspace: Arc<dyn Workspace>, watch: FileWatch) -> impl Stream<Item = Seen> {
-    stream::unfold(
-        Some(WatchState::Unarmed(workspace, watch)),
-        |state| async move {
-            let (mut armed, path) = match state? {
-                WatchState::Unarmed(workspace, watch) => {
-                    match workspace.watch(&watch.path, watch.recursive, watch.listing) {
-                        Ok(armed) => (armed, watch.path),
-                        Err(error) => {
-                            let why = std::io::Error::new(
-                                error.kind(),
-                                format!("cannot watch {}: {error}", watch.path.display()),
-                            );
-                            warn!("{why}");
-                            return Some((
-                                Seen(WatchEvent::Unavailable(Arc::new(why))),
-                                Some(WatchState::Failed),
-                            ));
-                        }
+    stream::once(async move {
+        let path = watch.path;
+        match workspace.watch(&path, watch.recursive, watch.listing) {
+            Ok(armed) => armed
+                .inspect(move |event| {
+                    if let WatchEvent::Unavailable(error) = event {
+                        warn!("cannot list the files of {}: {error}", path.display());
                     }
-                }
-                WatchState::Armed(armed, path) => (armed, path),
-                WatchState::Failed => return Some((Seen(WatchEvent::Closed), None)),
-            };
-            let event = armed.next().await?;
-            if let WatchEvent::Unavailable(error) = &event {
-                warn!("cannot list the files of {}: {error}", path.display());
+                })
+                .left_stream(),
+            Err(error) => {
+                let why = std::io::Error::new(
+                    error.kind(),
+                    format!("cannot watch {}: {error}", path.display()),
+                );
+                warn!("{why}");
+                stream::iter([WatchEvent::Unavailable(Arc::new(why)), WatchEvent::Closed])
+                    .right_stream()
             }
-            Some((Seen(event), Some(WatchState::Armed(armed, path))))
-        },
-    )
+        }
+    })
+    .flatten()
+    .map(|event| Seen { event: Some(event) })
 }
 
 #[cfg(test)]

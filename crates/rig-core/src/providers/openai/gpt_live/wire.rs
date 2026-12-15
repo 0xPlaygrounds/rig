@@ -14,7 +14,6 @@ use super::types::{
 };
 use crate::completion::{Reasoning, ToolDefinition};
 use crate::decision::{DecisionResponse, DecisionSources, Question};
-use crate::json_utils::remove_preserving_order;
 use crate::live::{
     AudioFormat, AudioRoute, ContextFill, HistoryItem, LiveError, LiveSetup, LiveUsage, LiveWire,
     OptObj, OptStr, OptU64, SetupError, VoiceId, contains_token, extra_overrides, merged,
@@ -25,7 +24,7 @@ use crate::providers::openai::decisions::{
     Members, decode_response, encode_question, validate_questions,
 };
 use crate::providers::openai::encode_audio_format;
-use crate::providers::openai::realtime::parse_provider_error;
+use crate::providers::openai::realtime::{ResponseItem, parse_provider_error};
 use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choice};
 
 /// Internal GPT Live–specific session configuration attached to [`super::GptLive`].
@@ -153,21 +152,14 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
     for item in &setup.history {
         match item {
             HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
-            HistoryItem::ToolCall { id, name, .. } | HistoryItem::ToolResult { id, name, .. } => {
+            HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } => {
                 let invalid = |why| SetupError::new("history", "tool_history", why);
                 if !responses {
                     return Err(invalid(
                         "tool call/result history items on GPT Live require Delegation::Responses",
                     ));
                 }
-                if id.trim().is_empty() || name.trim().is_empty() {
-                    return Err(invalid("tool history items require non-empty id and name"));
-                }
-                if let HistoryItem::ToolCall { arguments, .. } = item
-                    && !arguments.is_object()
-                {
-                    return Err(invalid("tool call history arguments must be a JSON object"));
-                }
+                item.validate_tool()?;
             }
             HistoryItem::Backend(value) => {
                 let invalid = |why| SetupError::new("history", "backend", why);
@@ -450,6 +442,7 @@ pub(super) fn startup_session<W: LiveWire>(
     config: &GptConfig,
     input_format: AudioFormat,
 ) -> Result<Value, SetupError> {
+    validate_setup_for_wire::<W>(setup, config, input_format)?;
     let mut session = Map::new();
     session.insert("model".to_owned(), Value::String(setup.model.clone()));
     session.insert(
@@ -539,72 +532,49 @@ pub(super) fn start_with_history<W: LiveWire>(
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct GptLiveFrame<'a> {
-    #[serde(rename = "type", default, borrow)]
+    #[serde(rename = "type", borrow)]
     pub(super) kind: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) event_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) client_event_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) delta: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) reason: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) item_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) response_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) delegation_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) call_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) digit: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) digits: OptStr<'a>,
-    #[serde(default)]
     pub(super) duration_ms: OptU64,
-    #[serde(default, borrow)]
     pub(super) code: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) message: OptStr<'a>,
-    #[serde(default)]
     pub(super) start_ms: OptU64,
-    #[serde(default)]
     pub(super) end_ms: OptU64,
-    #[serde(default, borrow)]
     pub(super) session: Option<&'a RawValue>,
-    #[serde(default, borrow)]
     pub(super) delegation: OptObj<GptLiveDelegation<'a>>,
-    #[serde(default, borrow)]
     pub(super) item: OptObj<GptLiveId<'a>>,
-    #[serde(default, borrow)]
     pub(super) response: OptObj<GptLiveId<'a>>,
-    #[serde(default, borrow)]
     pub(super) event: Option<&'a RawValue>,
-    #[serde(default, borrow)]
     pub(super) usage: Option<&'a RawValue>,
-    #[serde(default, borrow)]
     pub(super) context_window: Option<&'a RawValue>,
-    #[serde(default, borrow)]
     pub(super) error: Option<&'a RawValue>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct GptLiveSession<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     pub(super) id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) model: OptStr<'a>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct GptLiveDelegation<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     pub(super) id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) target: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) response_id: OptStr<'a>,
 }
 
@@ -617,29 +587,9 @@ pub(super) struct GptLiveId<'a> {
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "response.item.create")]
 pub(super) struct ItemCreate<'a> {
-    pub(super) client_event_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) client_event_id: Option<&'a str>,
     pub(super) item: ResponseItem<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(super) enum ResponseItem<'a> {
-    Message {
-        role: &'static str,
-        content: [TextPart<'a>; 1],
-    },
-    FunctionCallOutput {
-        call_id: &'a str,
-        output: &'a str,
-    },
-    #[serde(untagged)]
-    Backend(&'a Value),
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename = "input_text")]
-pub(super) struct TextPart<'a> {
-    pub(super) text: &'a str,
 }
 
 #[derive(Serialize)]
@@ -953,23 +903,28 @@ fn raw_object(raw: &RawValue) -> Option<Map<String, Value>> {
 /// Decode a `session` raw JSON object into a [`SessionSnapshot`], preserving
 /// any unmapped fields in `extra`.
 pub(super) fn decode_session_snapshot(raw: &RawValue) -> Option<SessionSnapshot> {
-    let mut obj = raw_object(raw)?;
-    let take_str = |map: &mut Map<String, Value>, key: &str| match map.get(key) {
-        Some(Value::String(_)) => remove_preserving_order(map, key).and_then(|v| match v {
-            Value::String(s) => Some(s),
-            _ => None,
-        }),
-        _ => None,
+    let obj = raw_object(raw)?;
+    let mut snapshot = SessionSnapshot::default();
+    // The canonical spelling wins. Keep the shadowed or malformed value in extra.
+    let muted = if obj.get("muted").is_some_and(Value::is_boolean) {
+        "muted"
+    } else {
+        "input_audio_muted"
     };
-    let take_bool = |map: &mut Map<String, Value>, key: &str| match map.get(key) {
-        Some(Value::Bool(_)) => remove_preserving_order(map, key).and_then(|v| v.as_bool()),
-        _ => None,
-    };
-
-    let id = take_str(&mut obj, "id");
-    let model = take_str(&mut obj, "model");
-    let instructions = take_str(&mut obj, "instructions");
-    let voice = obj
+    for (key, value) in obj {
+        match (key.as_str(), value) {
+            ("id", Value::String(s)) => snapshot.id = Some(s),
+            ("model", Value::String(s)) => snapshot.model = Some(s),
+            ("instructions", Value::String(s)) => snapshot.instructions = Some(s),
+            ("status", Value::String(s)) => snapshot.status = Some(s),
+            (k, Value::Bool(b)) if k == muted => snapshot.muted = Some(b),
+            (_, other) => {
+                snapshot.extra.insert(key, other);
+            }
+        }
+    }
+    snapshot.voice = snapshot
+        .extra
         .get("audio")
         .and_then(|audio| audio.pointer("/output/voice"))
         .and_then(|voice| match voice {
@@ -981,19 +936,7 @@ pub(super) fn decode_session_snapshot(raw: &RawValue) -> Option<SessionSnapshot>
                 .map(VoiceId::custom),
             _ => None,
         });
-    let status = take_str(&mut obj, "status");
-    let muted = take_bool(&mut obj, "muted").or_else(|| take_bool(&mut obj, "input_audio_muted"));
-    let extra: BTreeMap<String, Value> = obj.into_iter().collect();
-
-    Some(SessionSnapshot {
-        id,
-        model,
-        instructions,
-        voice,
-        status,
-        muted,
-        extra,
-    })
+    Some(snapshot)
 }
 
 /// Decode `session.usage.updated` fields into [`LiveUsage`] and optional
@@ -1369,17 +1312,27 @@ pub(super) fn is_size_refusal(code: Option<&str>, message: &str) -> bool {
     if phrases.into_iter().any(mentions) {
         return true;
     }
-    let words: Vec<_> = lower.split_whitespace().collect();
-    words.windows(4).any(|words| {
-        let ["maximum" | "max" | "limit", "of" | "is", number, unit] = words else {
-            return false;
-        };
-        number.parse::<u32>().is_ok_and(|n| n > 0)
+    let mut words = lower.split_whitespace();
+    while let Some(word) = words.next() {
+        if !matches!(word, "maximum" | "max" | "limit") {
+            continue;
+        }
+        // Look ahead without consuming another possible start of a bound.
+        let mut rest = words.clone();
+        if matches!(rest.next(), Some("of" | "is"))
+            && rest
+                .next()
+                .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 0))
+            && let Some(unit) = rest.next()
             && matches!(
                 unit.trim_end_matches(['.', ',', ';', ':', ')']),
                 "token" | "tokens" | "character" | "characters" | "byte" | "bytes"
             )
-    })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn clean_alpha(word: &str) -> String {
@@ -1395,62 +1348,40 @@ fn clean_alpha(word: &str) -> String {
 /// distinct bound numbers disagree, so observed input sizes (such as `"got 620
 /// tokens, limit is 500"`) are never mistaken for the limit.
 pub(super) fn parse_size_limit(message: &str) -> Option<u32> {
-    let tokens: Vec<&str> = message.split_whitespace().collect();
-    let mut candidate: Option<u32> = None;
-
-    for (idx, word) in tokens.iter().enumerate() {
-        let cleaned = word.trim_matches(|c: char| !c.is_ascii_digit());
-        if cleaned.is_empty() {
-            continue;
-        }
-        // Require the token itself to represent a number (optional leading `<=`/`<`
-        // and optional trailing punctuation like `,`/`.`/`)`), not an identifier
-        // like `c-1` or `item_2`.
-        let stripped = word
+    let mut candidate = None;
+    let (mut before, mut previous) = ("", "");
+    for word in message.split_whitespace() {
+        let (first, last) = (before, previous);
+        (before, previous) = (previous, word);
+        let digits = word
             .trim_start_matches("<=")
             .trim_start_matches('<')
-            .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | '(' | '"' | '\''));
-        if stripped != cleaned {
+            .trim_matches([',', '.', ';', ':', ')', '(', '"', '\'']);
+        // `parse` also accepts a leading '+', which isn't a bound token.
+        if !digits.starts_with(|c: char| c.is_ascii_digit()) {
             continue;
         }
-        let Ok(value) = cleaned.parse::<u32>() else {
+        let Ok(value) = digits.parse::<u32>() else {
             continue;
         };
-        if value == 0 {
-            continue;
-        }
-
-        let has_inline_cmp = word.starts_with("<=") || word.starts_with('<');
-        let prev1 = idx.checked_sub(1).and_then(|i| tokens.get(i));
-        let prev2 = idx.checked_sub(2).and_then(|i| tokens.get(i));
-        let p1 = prev1.map(|w| clean_alpha(w));
-        let p2 = prev2.map(|w| clean_alpha(w));
-
-        let direct_bound = has_inline_cmp
-            || prev1.is_some_and(|w| matches!(*w, "<=" | "<"))
+        let bound = word.starts_with('<')
+            || matches!(last, "<=" | "<")
             || matches!(
-                p1.as_deref(),
-                Some("max" | "maximum" | "limit" | "exceeds" | "exceeded")
+                (clean_alpha(first).as_str(), clean_alpha(last).as_str()),
+                (_, "max" | "maximum" | "limit" | "exceeds" | "exceeded")
+                    | ("max" | "maximum" | "limit", "of" | "is" | "was")
+                    | ("at", "most")
+                    | ("up", "to")
+                    | ("less", "than")
+                    | ("no", "more")
             );
-        let two_word_bound = matches!(
-            (p2.as_deref(), p1.as_deref()),
-            (Some("max" | "maximum" | "limit"), Some("of" | "is" | "was"))
-                | (Some("at"), Some("most"))
-                | (Some("up"), Some("to"))
-                | (Some("less"), Some("than"))
-                | (Some("no"), Some("more"))
-        );
-        if !(direct_bound || two_word_bound) {
-            continue;
-        }
-
-        match candidate {
-            None => candidate = Some(value),
-            Some(existing) if existing == value => {}
-            Some(_) => return None,
+        if value != 0 && bound {
+            if candidate.is_some_and(|old| old != value) {
+                return None;
+            }
+            candidate = Some(value);
         }
     }
-
     candidate
 }
 

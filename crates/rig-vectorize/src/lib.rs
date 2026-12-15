@@ -32,14 +32,11 @@ pub use client::{
     VectorizeError, VectorizeFilter,
 };
 
-use client::{QueryRequest as ApiQueryRequest, VectorInput as ApiVectorInput};
 use rig_core::vector_store::request::VectorSearchRequest;
-use rig_core::vector_store::{
-    InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError, VectorStoreIndex,
-};
+use rig_core::vector_store::{InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError};
 use rig_core::wasm_compat::WasmCompatSend;
 use rig_core::{Embed, embeddings::Embedding};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use uuid::Uuid;
 
 impl From<VectorizeError> for VectorStoreError {
@@ -74,79 +71,47 @@ impl VectorizeVectorStore {
     }
 }
 
-impl VectorizeVectorStore {
-    /// Embeds the query and returns matches at or above any request threshold.
-    /// Errors before querying when the filter uses an unsupported operation.
-    async fn query_matches(
+impl ProjectedIndex for VectorizeVectorStore {
+    type Filter = VectorizeFilter;
+
+    /// Returns matches keyed by vector id, with metadata as the document. A match without
+    /// metadata deserializes from JSON null, which fails for most document types.
+    async fn search<P: SearchProjection>(
         &self,
-        req: &VectorSearchRequest<VectorizeFilter>,
-        return_metadata: ReturnMetadata,
-    ) -> Result<Vec<VectorMatch>, VectorStoreError> {
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
         if let Some(filter) = req.filter() {
             filter.validate()?;
         }
 
         let embedding = self.model.embed_text(req.query()).await?;
 
-        let query_request = ApiQueryRequest {
+        let query_request = QueryRequest {
             vector: embedding.vec,
             top_k: req.samples(),
             return_values: Some(false),
-            return_metadata: Some(return_metadata),
-            filter: req.filter().map(|f| f.clone().into_inner()),
+            return_metadata: Some(if P::WITH_DOCUMENT {
+                ReturnMetadata::All
+            } else {
+                ReturnMetadata::None
+            }),
+            filter: req.filter().map(|f| f.as_value().clone()),
         };
 
         let result = self.client.query(query_request).await?;
 
-        Ok(result
+        result
             .matches
             .into_iter()
             .filter(|m| req.threshold().is_none_or(|t| m.score >= t))
-            .collect())
-    }
-}
-
-impl VectorStoreIndex for VectorizeVectorStore {
-    type Filter = VectorizeFilter;
-
-    /// Returns matches keyed by vector id, with metadata as the document. A match without
-    /// metadata deserializes from JSON null, which fails for most `T`.
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
-        &self,
-        req: VectorSearchRequest<Self::Filter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let matches = self.query_matches(&req, ReturnMetadata::All).await?;
-
-        let results = matches
-            .into_iter()
             .map(|m| {
-                let metadata = m.metadata.unwrap_or(serde_json::Value::Null);
-                let doc: T = rig_core::json_utils::from_value(&metadata)?;
-                Ok(VectorSearchResult {
-                    score: m.score,
-                    id: m.id,
-                    document: doc,
+                P::project(m.score, m.id, || {
+                    Ok(rig_core::json_utils::from_value(
+                        &m.metadata.unwrap_or_default(),
+                    )?)
                 })
             })
-            .collect::<Result<Vec<_>, serde_json::Error>>()?;
-
-        Ok(results)
-    }
-
-    /// Like `top_n` but returns only scores and vector ids, without requesting metadata.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<Self::Filter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let matches = self.query_matches(&req, ReturnMetadata::None).await?;
-
-        Ok(matches
-            .into_iter()
-            .map(|m| VectorSearchIdResult {
-                score: m.score,
-                id: m.id,
-            })
-            .collect())
+            .collect()
     }
 }
 
@@ -159,7 +124,7 @@ impl InsertDocuments for VectorizeVectorStore {
     ) -> Result<(), VectorStoreError> {
         let vectors =
             rig_core::vector_store::flatten_embedded(documents, |metadata, embedding| {
-                Ok(ApiVectorInput {
+                Ok(VectorInput {
                     id: Uuid::new_v4().to_string(),
                     values: embedding.vec,
                     metadata: Some(metadata.clone()),
@@ -175,12 +140,10 @@ impl InsertDocuments for VectorizeVectorStore {
 
         const BATCH_SIZE: usize = 1000;
 
-        for batch in vectors.chunks(BATCH_SIZE) {
-            let request = UpsertRequest {
-                vectors: batch.to_vec(),
-            };
-
-            self.client.upsert(request).await?;
+        let mut remaining = vectors.into_iter();
+        while !remaining.as_slice().is_empty() {
+            let vectors = remaining.by_ref().take(BATCH_SIZE).collect();
+            self.client.upsert(UpsertRequest { vectors }).await?;
         }
 
         Ok(())

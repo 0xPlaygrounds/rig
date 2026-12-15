@@ -105,41 +105,6 @@ pub struct ObserverOptions {
     pub observe_audio: bool,
 }
 
-struct FrameClass {
-    is_audio: bool,
-    is_startup: bool,
-    command: Option<CommandId>,
-}
-
-/// Structurally classify a JSON wire frame using the owning machine's
-/// predicates. Unparseable or non-object frames fail closed (`is_audio = true`)
-/// so truncated audio frames never leak when `observe_audio` is `false`.
-fn classify_frame(
-    prefix: &str,
-    frame: &str,
-    is_audio_frame: fn(&serde_json::Map<String, Value>) -> bool,
-    is_startup_frame: fn(&serde_json::Map<String, Value>) -> bool,
-) -> FrameClass {
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(frame) else {
-        return FrameClass {
-            is_audio: true,
-            is_startup: false,
-            command: None,
-        };
-    };
-    let is_audio = is_audio_frame(&map);
-    let is_startup = !is_audio && is_startup_frame(&map);
-    let command = map
-        .get("client_event_id")
-        .and_then(Value::as_str)
-        .and_then(|wire| parse_prefixed_wire_id(prefix, wire));
-    FrameClass {
-        is_audio,
-        is_startup,
-        command,
-    }
-}
-
 fn scrubbed_error_detail(error: &ProviderError) -> String {
     match error {
         ProviderError::ProviderResponse(resp) => match resp.status {
@@ -152,11 +117,7 @@ fn scrubbed_error_detail(error: &ProviderError) -> String {
 
 enum PendingSend {
     Startup(String),
-    Frame {
-        lane: LiveLane,
-        frame: String,
-        command: Option<CommandId>,
-    },
+    Frame(LiveLane, String, Option<CommandId>),
 }
 
 /// Edge-side observer adapter stored inside [`LinkSession`](crate::session::LinkSession).
@@ -166,8 +127,7 @@ pub(crate) struct LiveTap {
     prefix: &'static str,
     is_audio_frame: fn(&serde_json::Map<String, Value>) -> bool,
     is_startup_frame: fn(&serde_json::Map<String, Value>) -> bool,
-    phase: StartupPhase,
-    startup_settled: bool,
+    startup: Option<StartupPhase>,
     saw_startup_frame: bool,
     pending_send: Option<PendingSend>,
 }
@@ -186,129 +146,115 @@ impl LiveTap {
             prefix,
             is_audio_frame,
             is_startup_frame,
-            phase: StartupPhase::Dialing,
-            startup_settled: false,
+            startup: Some(StartupPhase::Dialing),
             saw_startup_frame: false,
             pending_send: None,
         }
     }
 
-    fn settle(&mut self, outcome: StartupOutcome) {
-        if !self.startup_settled {
-            self.startup_settled = true;
-            self.observer
-                .observe(LinkObservation::StartupOutcome(outcome));
+    /// Treat malformed or truncated frames as audio so they cannot leak.
+    fn visible(&self, frame: &str) -> Option<(bool, Option<CommandId>)> {
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(frame) else {
+            return self.options.observe_audio.then_some((false, None));
+        };
+        let audio = (self.is_audio_frame)(&map);
+        if audio && !self.options.observe_audio {
+            return None;
         }
+        let startup = !audio && (self.is_startup_frame)(&map);
+        let command = map
+            .get("client_event_id")
+            .and_then(Value::as_str)
+            .and_then(|wire| parse_prefixed_wire_id(self.prefix, wire));
+        Some((startup, command))
+    }
+
+    fn settle(&mut self, outcome: impl FnOnce(StartupPhase) -> StartupOutcome) {
+        if let Some(phase) = self.startup.take() {
+            self.observer
+                .observe(LinkObservation::StartupOutcome(outcome(phase)));
+        }
+    }
+
+    fn ended(&mut self, error: Option<&ProviderError>) {
+        self.settle(|phase| match error {
+            Some(error) => StartupOutcome::Failed {
+                phase,
+                detail: scrubbed_error_detail(error),
+            },
+            None => StartupOutcome::Interrupted { phase },
+        });
     }
 }
 
 impl Drop for LiveTap {
     fn drop(&mut self) {
-        if !self.startup_settled {
-            self.settle(StartupOutcome::Interrupted { phase: self.phase });
-        }
+        self.ended(None);
     }
 }
 
 impl<W: LiveWire, E> SessionTap<W, LiveEvent<E>> for LiveTap {
     fn on_opened(&mut self) {
-        if self.phase == StartupPhase::Dialing {
-            self.phase = StartupPhase::Starting;
+        if self.startup.is_some() {
+            self.startup = Some(StartupPhase::Starting);
         }
     }
 
     fn on_dial_failed(&mut self, error: &ProviderError) {
-        self.settle(StartupOutcome::Failed {
-            phase: self.phase,
-            detail: scrubbed_error_detail(error),
-        });
+        self.ended(Some(error));
     }
 
     fn prepare_send(&mut self, lane: LiveLane, frame: &String) {
-        self.pending_send = None;
-        let class = classify_frame(
-            self.prefix,
-            frame,
-            self.is_audio_frame,
-            self.is_startup_frame,
-        );
-        if !self.options.observe_audio && class.is_audio {
-            return;
-        }
-        if !self.saw_startup_frame && lane == LiveLane::Control && class.is_startup {
-            self.pending_send = Some(PendingSend::Startup(frame.clone()));
-            return;
-        }
-        self.pending_send = Some(PendingSend::Frame {
-            lane,
-            frame: frame.clone(),
-            command: class.command,
+        self.pending_send = self.visible(frame).map(|(startup, command)| {
+            let frame = frame.clone();
+            if !self.saw_startup_frame && lane == LiveLane::Control && startup {
+                PendingSend::Startup(frame)
+            } else {
+                PendingSend::Frame(lane, frame, command)
+            }
         });
     }
 
     fn commit_send(&mut self, ok: bool) {
-        let Some(pending) = self.pending_send.take() else {
-            return;
-        };
-        if !ok {
-            return;
-        }
-        match pending {
-            PendingSend::Startup(frame) => {
+        match self.pending_send.take().filter(|_| ok) {
+            Some(PendingSend::Startup(frame)) => {
                 self.saw_startup_frame = true;
                 self.observer
                     .observe(LinkObservation::Startup { frame: &frame });
             }
-            PendingSend::Frame {
-                lane,
-                frame,
-                command,
-            } => {
+            Some(PendingSend::Frame(lane, frame, command)) => {
                 self.observer.observe(LinkObservation::Sent {
                     lane,
                     frame: &frame,
                     command,
                 });
             }
+            None => {}
         }
     }
 
     fn on_received(&mut self, frame: &String) {
-        let class = classify_frame(
-            self.prefix,
-            frame,
-            self.is_audio_frame,
-            self.is_startup_frame,
-        );
-        if !self.options.observe_audio && class.is_audio {
-            return;
+        if self.visible(frame).is_some() {
+            self.observer.observe(LinkObservation::Received { frame });
         }
-        self.observer.observe(LinkObservation::Received { frame });
     }
 
     fn on_event(&mut self, event: &LiveEvent<E>) {
         match event {
-            LiveEvent::Ready { .. } => {
-                self.phase = StartupPhase::Ready;
-                self.settle(StartupOutcome::Ready);
-            }
-            LiveEvent::Error(err) | LiveEvent::Refused { error: err, .. }
-                if !self.startup_settled =>
-            {
+            LiveEvent::Ready { .. } => self.settle(|_| StartupOutcome::Ready),
+            LiveEvent::Error(err) | LiveEvent::Refused { error: err, .. } => {
                 let detail = match err {
                     super::LiveError::Provider {
                         class: super::ErrorClass::EndsSession,
                         ..
-                    } => Some("provider error"),
-                    super::LiveError::Closed { .. } => Some("provider closed"),
-                    _ => None,
+                    } => "provider error",
+                    super::LiveError::Closed { .. } => "provider closed",
+                    _ => return,
                 };
-                if let Some(detail) = detail {
-                    self.settle(StartupOutcome::Failed {
-                        phase: self.phase,
-                        detail: detail.to_owned(),
-                    });
-                }
+                self.settle(|phase| StartupOutcome::Failed {
+                    phase,
+                    detail: detail.to_owned(),
+                });
             }
             _ => {}
         }
@@ -324,14 +270,6 @@ impl<W: LiveWire, E> SessionTap<W, LiveEvent<E>> for LiveTap {
     }
 
     fn on_session_ended(&mut self, error: Option<&ProviderError>) {
-        if !self.startup_settled {
-            match error {
-                Some(err) => self.settle(StartupOutcome::Failed {
-                    phase: self.phase,
-                    detail: scrubbed_error_detail(err),
-                }),
-                None => self.settle(StartupOutcome::Interrupted { phase: self.phase }),
-            }
-        }
+        self.ended(error);
     }
 }

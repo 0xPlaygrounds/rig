@@ -6,7 +6,6 @@ use crate::driver::Model;
 use crate::error::ProviderError;
 use crate::model::ModelList;
 
-use crate::providers::gemini::GeminiConfig;
 use crate::providers::gemini::audio_generation::Speech;
 use crate::providers::gemini::cached_content::CachedContents;
 use crate::providers::gemini::completion::GenerateContent;
@@ -14,6 +13,7 @@ use crate::providers::gemini::embedding::Embeddings;
 use crate::providers::gemini::image_generation::Images;
 use crate::providers::gemini::interactions_api::{InteractionResume, Interactions};
 use crate::providers::gemini::transcription::Transcriptions;
+use crate::providers::gemini::{GeminiConfig, Models, VerifyKey};
 
 http_client!(
     /// Gemini: its [`GeminiConfig`] on a transport. Every model it builds
@@ -40,45 +40,54 @@ impl Gemini {
 
     /// The `generateContent` / `streamGenerateContent` model for `model`.
     pub fn completion(&self, model: impl Into<String>) -> Model<GenerateContent> {
-        self.model(self.config.completion(model))
+        self.model(GenerateContent::new(self.config.clone(), model))
     }
 
     /// The Interactions API model for `model`.
     pub fn interactions(&self, model: impl Into<String>) -> Model<Interactions> {
-        self.model(self.config.interactions(model))
+        self.model(Interactions::new(self.config.clone(), model))
     }
 
     /// The `batchEmbedContents` embedding model for `model`. `ndims`
     /// defaults from the model identifier.
     pub fn embedding(&self, model: impl Into<String>, ndims: Option<usize>) -> Model<Embeddings> {
-        self.model(self.config.embedding(model, ndims))
+        self.model(Embeddings::new(self.config.clone(), model, ndims))
     }
 
     /// The audio transcription model for `model`.
     pub fn transcription(&self, model: impl Into<String>) -> Model<Transcriptions> {
-        self.model(self.config.transcription(model))
+        self.model(Transcriptions {
+            provider: self.config.clone(),
+            model: model.into(),
+        })
     }
 
     /// The image-generation model for `model`.
     pub fn image_generation(&self, model: impl Into<String>) -> Model<Images> {
-        self.model(self.config.image_generation(model))
+        self.model(Images {
+            provider: self.config.clone(),
+            model: model.into(),
+        })
     }
 
     /// The text-to-speech model for `model`.
     pub fn audio_generation(&self, model: impl Into<String>) -> Model<Speech> {
-        self.model(self.config.audio_generation(model))
+        self.model(Speech {
+            provider: self.config.clone(),
+            model: model.into(),
+        })
     }
 
     /// Gemini's explicit context cache (`cachedContents`).
     pub fn cached_contents(&self) -> Model<CachedContents> {
-        self.model(self.config.cached_contents())
+        self.model(CachedContents::new(self.config.clone()))
     }
 
     /// The model that retrieves the interaction `interaction_id`, or resumes
     /// its stream. A unary call fetches the current resource; the caller
     /// controls repeated polling.
     pub fn interaction(&self, interaction_id: impl Into<String>) -> Model<InteractionResume> {
-        self.model(InteractionResume::new(self.config.clone(), interaction_id))
+        self.interaction_resumed(interaction_id, None)
     }
 
     /// [`Self::interaction`], resuming a streamed read after the last event
@@ -97,12 +106,14 @@ impl Gemini {
 
     /// The models this API key can use, every page followed.
     pub async fn list_models(&self) -> Result<ModelList, ProviderError> {
-        self.model(self.config.models()).list().await
+        let provider = self.config.clone();
+        self.model(Models { provider }).list().await
     }
 
     /// Check that the provider accepts the configured key. A 401 or 403
     /// reply is [`ProviderError::InvalidAuthentication`].
     pub async fn verify(&self) -> Result<(), ProviderError> {
-        self.model(self.config.verify()).verify().await
+        let provider = self.config.clone();
+        self.model(VerifyKey { provider }).verify().await
     }
 }

@@ -12,7 +12,7 @@ use rig_core::{
 };
 
 use crate::{
-    agent::engine::{DriveItem, LiveTool, Medium, Surfaced, drive_agent},
+    agent::engine::{DriveItem, LiveTool, Medium, drive_agent},
     agent::runner::AgentRunner,
     streaming::{Item, StreamEvent},
 };
@@ -27,7 +27,7 @@ use std::io::Write;
 use std::pin::Pin;
 use tracing_futures::Instrument;
 
-use crate::completion::PromptError;
+use crate::completion::{PromptError, Usage};
 use crate::run::response::{CompletionCall, PromptResponse};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -174,19 +174,6 @@ pub enum MultiTurnStreamItem {
     FinalResponse(PromptResponse),
 }
 
-/// The one mapping from what the engine surfaces directly; tool items are
-/// built only from committed history.
-impl From<Surfaced> for MultiTurnStreamItem {
-    fn from(surfaced: Surfaced) -> Self {
-        match surfaced {
-            Surfaced::Provider(item) => Self::StreamAssistantItem(item),
-            Surfaced::CompletionCall(call) => Self::CompletionCall(call),
-            Surfaced::ModelTurnRetried { turn } => Self::ModelTurnRetried { turn },
-            Surfaced::Final(response) => Self::FinalResponse(response),
-        }
-    }
-}
-
 impl From<LiveTool> for MultiTurnStreamItem {
     fn from(live: LiveTool) -> Self {
         match live {
@@ -239,32 +226,84 @@ impl AgentRunner {
         // The span the stream is built under is the one it runs under, not
         // whichever span first polls it: a host may build the stream in a
         // request span and hand it to a task of its own.
-        self.stream_under(tracing::Span::current())
+        let events = self.stream_under(tracing::Span::current());
+        Box::pin(events.map(|item| item.map_err(|(err, _)| err)))
     }
 
-    /// Build a lazy stream under an explicitly captured ambient span.
     fn stream_under(
         self,
         ambient: tracing::Span,
-    ) -> WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>> {
-        let run_under = ambient.clone();
+    ) -> impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> {
+        self.events(Medium::Streaming, ambient.clone())
+            .instrument(ambient)
+    }
+
+    /// Keep failure usage until the consumer chooses whether to retain it.
+    fn events(
+        self,
+        medium: Medium,
+        ambient: tracing::Span,
+    ) -> impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> {
         let driver = future::lazy(move |_| {
             // Keep the large driver off the lazy adapter's stack.
-            Box::pin(drive_agent(self, Medium::Streaming, run_under))
+            Box::pin(drive_agent(self, medium, ambient))
         });
-        let items = driver.flatten_stream().flat_map(|item| {
+        driver.flatten_stream().flat_map(|item| {
             let single = match item {
-                Ok(DriveItem::Surfaced(item)) => Some(Ok(item.into())),
-                Ok(DriveItem::Live(live)) => Some(Ok(live.into())),
+                Ok(DriveItem::Provider(item)) => Ok(MultiTurnStreamItem::StreamAssistantItem(item)),
+                Ok(DriveItem::CompletionCall(call)) => {
+                    Ok(MultiTurnStreamItem::CompletionCall(call))
+                }
+                Ok(DriveItem::ModelTurnRetried { turn }) => {
+                    Ok(MultiTurnStreamItem::ModelTurnRetried { turn })
+                }
+                Ok(DriveItem::Live(live)) => Ok(live.into()),
                 Ok(DriveItem::Projected(items)) => {
                     return stream::iter(items).map(Ok).left_stream();
                 }
-                Ok(DriveItem::Done(_)) => None,
-                Err((err, _)) => Some(Err(err)),
+                Ok(DriveItem::Done(done)) => Ok(MultiTurnStreamItem::FinalResponse(done)),
+                Err(error) => Err(error),
             };
-            stream::iter(single).right_stream()
-        });
-        Box::pin(items.instrument(ambient))
+            stream::iter([single]).right_stream()
+        })
+    }
+
+    pub(super) async fn run_under(
+        self,
+        ambient: tracing::Span,
+    ) -> Result<PromptResponse, (PromptError, Usage)> {
+        Self::collect_run(Box::pin(self.events(Medium::Unary, ambient)), None).await
+    }
+
+    /// Drain through terminal yields so spans and dispatch lineage close before returning.
+    async fn collect_run(
+        mut events: WasmBoxedStream<'static, Result<MultiTurnStreamItem, (PromptError, Usage)>>,
+        mut feed: Option<mpsc::Sender<MultiTurnStreamItem>>,
+    ) -> Result<PromptResponse, (PromptError, Usage)> {
+        while let Some(event) = events.next().await {
+            let result = match event {
+                Err(error) => Err(error),
+                Ok(MultiTurnStreamItem::FinalResponse(done)) => {
+                    if let Some(sender) = &mut feed {
+                        let _ = sender
+                            .send(MultiTurnStreamItem::FinalResponse(done.clone()))
+                            .await;
+                    }
+                    Ok(done)
+                }
+                Ok(item) => {
+                    if let Some(sender) = &mut feed
+                        && sender.send(item).await.is_err()
+                    {
+                        feed = None;
+                    }
+                    continue;
+                }
+            };
+            while events.next().await.is_some() {}
+            return result;
+        }
+        Err((super::runner::no_final_response(), Usage::default()))
     }
 }
 
@@ -350,43 +389,14 @@ impl AgentRunner {
         impl Future<Output = Result<PromptResponse, PromptError>> + WasmCompatSend,
         RunEvents,
     ) {
-        let (mut sender, receiver) = mpsc::channel(RUN_EVENTS_CAPACITY);
+        let (sender, receiver) = mpsc::channel(RUN_EVENTS_CAPACITY);
         // Captured here, not when the future is first polled: the doc above
         // says to spawn the future, and the run must still belong to the span
         // that split it.
         let ambient = tracing::Span::current();
-        let future = async move {
-            let mut stream = self.stream_under(ambient);
-            let mut response = None;
-            let mut forward = true;
-            while let Some(item) = stream.next().await {
-                let item = match item {
-                    Ok(item) => item,
-                    Err(err) => {
-                        // Drain after the terminal error so span and lineage teardown
-                        // completes instead of being dropped at the yield.
-                        while stream.next().await.is_some() {}
-                        return Err(err);
-                    }
-                };
-                match item {
-                    MultiTurnStreamItem::FinalResponse(done) => {
-                        if forward {
-                            let _ = sender
-                                .send(MultiTurnStreamItem::FinalResponse(done.clone()))
-                                .await;
-                        }
-                        response = Some(done);
-                    }
-                    item => {
-                        if forward && sender.send(item).await.is_err() {
-                            forward = false;
-                        }
-                    }
-                }
-            }
-            response.ok_or_else(super::runner::no_final_response)
-        };
+        let events = Box::pin(self.stream_under(ambient));
+        let future =
+            Self::collect_run(events, Some(sender)).map(|result| result.map_err(|(err, _)| err));
         (future, RunEvents { receiver })
     }
 }

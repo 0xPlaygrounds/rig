@@ -20,7 +20,7 @@ use rig_core::catalog::ModelSpec;
 use rig_core::completion::Message;
 use rig_core::conversation::{Author, Change, Conversation, Entry, MessageId, Spliced};
 
-use crate::session::replay;
+use crate::session::Fold;
 use crate::{SessionError, Store};
 
 mod pi;
@@ -240,7 +240,7 @@ pub fn summarized_in_log(
     log: &str,
 ) -> Result<BTreeMap<MessageId, Vec<Entry>>, SessionError> {
     let mut replaced = BTreeMap::new();
-    replay(store, log, |before, recorded| {
+    Fold::Replay(&mut |before, recorded| {
         let change = &recorded.change;
         let (Some(summary), Change::Splice { removed, with, .. }) = (summary_in(change), change)
         else {
@@ -253,7 +253,8 @@ pub fn summarized_in_log(
         let taken = removed.iter().filter(|id| !kept(id));
         let taken = taken.filter_map(|id| before.entry(before.index_of(*id)?));
         replaced.entry(summary).or_insert_with(|| taken.collect());
-    })?;
+    })
+    .read(store, log)?;
     Ok(replaced)
 }
 

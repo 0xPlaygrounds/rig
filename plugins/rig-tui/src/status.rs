@@ -395,9 +395,9 @@ impl StatusSources<'_, '_> {
         let own = agent.and_then(|agent| self.items.get(agent).ok());
         let turn = turn.and_then(|turn| self.items.get(turn.turn()).ok());
         let app = self.app.as_deref().map(|app| &app.0);
-        let no_agent =
-            StatusItem::new("agent", Side::Left, 30, u8::MAX).says("no agent", Tone::Dim);
-        let no_agent = agent.is_none().then_some(&no_agent);
+        let no_agent = agent
+            .is_none()
+            .then(|| StatusItem::new("agent", Side::Left, 30, u8::MAX).says("no agent", Tone::Dim));
         let hide = self
             .settings
             .as_deref()
@@ -407,7 +407,7 @@ impl StatusSources<'_, '_> {
             .flatten()
             .flat_map(StatusItems::iter)
             .filter(|item| !hide.iter().any(|name| name == item.name));
-        self::line(items.chain(no_agent), width)
+        self::line(items.chain(no_agent.as_ref()), width)
     }
 }
 
@@ -497,22 +497,19 @@ fn fit(left: &mut Vec<Piece>, right: &mut Vec<Piece>, width: usize) {
         let Some(over) = used.checked_sub(width).filter(|over| *over > 0) else {
             return;
         };
-        let lowest = |pieces: &[Piece]| {
-            pieces
-                .iter()
-                .enumerate()
-                .filter(|(_, piece)| piece.keep < u8::MAX || piece.can_shrink())
-                .min_by_key(|(_, piece)| piece.keep)
-                .map(|(index, piece)| (piece.keep, index))
+        // Right comes first so it loses a tie.
+        let lowest = right
+            .iter()
+            .chain(left.iter())
+            .enumerate()
+            .filter(|(_, piece)| piece.keep < u8::MAX || piece.can_shrink())
+            .min_by_key(|(_, piece)| piece.keep);
+        let Some((index, _)) = lowest else {
+            return;
         };
-        let (side, index) = match (lowest(right.as_slice()), lowest(left.as_slice())) {
-            (Some((on_right, index)), on_left)
-                if on_left.is_none_or(|(on_left, _)| on_right <= on_left) =>
-            {
-                (&mut *right, index)
-            }
-            (_, Some((_, index))) => (&mut *left, index),
-            (_, None) => return,
+        let (side, index) = match index.checked_sub(right.len()) {
+            Some(index) => (&mut *left, index),
+            None => (&mut *right, index),
         };
         match side.get_mut(index) {
             Some(piece) if piece.can_shrink() => piece.shrink(over),

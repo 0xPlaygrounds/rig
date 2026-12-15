@@ -38,14 +38,6 @@ fn built(plugins: &Plugins) -> impl Iterator<Item = &str> {
     (plugins.on.iter().map(String::as_str)).filter(move |plugin| view || !part(plugin))
 }
 
-/// The crates of rig's own plugins that the agent builds.
-fn built_in_crates(plugins: &Plugins) -> BTreeSet<&'static str> {
-    built(plugins)
-        .filter_map(built_in)
-        .map(|built_in| built_in.krate)
-        .collect()
-}
-
 /// rig's own plugins that are on by default and build on this target, with
 /// no extras: what `rig --safe` builds, whatever `[plugins]` says.
 pub fn defaults() -> Plugins {
@@ -149,12 +141,13 @@ pub fn crate_dir(checkout: &Path, name: &str) -> Option<PathBuf> {
 /// on, and what each of those that is a plugin crate depends on in turn.
 /// Without a checkout, [`CORE_CRATES`] and the crates of rig's plugins on.
 /// Fails when one of those crates' `Cargo.toml` cannot be read.
-pub fn rig_crates(
+fn rig_crates(
+    built_ins: BTreeSet<&str>,
     plugins: &Plugins,
     source: &RigSource,
 ) -> Result<BTreeSet<String>, Box<dyn Error>> {
     let mut used: BTreeSet<String> = CORE_CRATES.map(str::to_owned).into();
-    let on = built_in_crates(plugins).into_iter().map(str::to_owned);
+    let on = built_ins.into_iter().map(str::to_owned);
     let RigSource::Local(checkout) = source else {
         used.extend(on);
         return Ok(used);
@@ -195,9 +188,49 @@ impl Manifest {
         Ok(Self { file, document })
     }
 
+    fn item(&self, keys: &[&str]) -> Option<&Item> {
+        keys.iter()
+            .try_fold(self.document.as_item(), |item, key| item.get(key))
+    }
+
+    /// The string at `keys`, such as `package.name`.
+    pub fn string(&self, keys: &[&str]) -> Option<String> {
+        self.item(keys)?.as_str().map(str::to_owned)
+    }
+
+    /// Visits each dependency where its source and version are written.
+    pub fn visit_dependencies(
+        &self,
+        kinds: &[&str],
+        mut visit: impl FnMut(&Self, &str, &str, &Item),
+    ) {
+        for (table, dependencies) in self.dependency_tables(kinds) {
+            for (key, item) in dependencies.iter() {
+                if item.get("workspace").and_then(Item::as_bool) != Some(true) {
+                    visit(self, &table, key, item);
+                } else if let Some(workspace) = self.workspace()
+                    && let Some(item) = workspace.item(&["workspace", "dependencies", key])
+                {
+                    visit(&workspace, "workspace.dependencies", key, item);
+                }
+            }
+        }
+    }
+
+    fn workspace(&self) -> Option<Self> {
+        let directory = self.file.parent()?;
+        if let Some(path) = self.string(&["package", "workspace"]) {
+            return Self::read(&lexical(&directory.join(path))).ok();
+        }
+        directory
+            .ancestors()
+            .filter_map(|dir| Self::read(dir).ok())
+            .find(|manifest| manifest.document.get("workspace").is_some())
+    }
+
     /// Its tables of each of `kinds`, such as `dependencies`, every
     /// target's too, each with its name as a header writes it.
-    pub fn dependency_tables(&self, kinds: &[&str]) -> Vec<(String, &dyn TableLike)> {
+    fn dependency_tables(&self, kinds: &[&str]) -> Vec<(String, &dyn TableLike)> {
         let mut tables: Vec<(String, &dyn TableLike)> = (kinds.iter())
             .filter_map(|kind| Some((kind.to_string(), self.document.get(kind)?.as_table_like()?)))
             .collect();
@@ -299,12 +332,10 @@ pub fn rig_version(source: &RigSource) -> String {
     let RigSource::Local(checkout) = source else {
         return VERSION.to_owned();
     };
-    let manifest = Manifest::read(checkout).ok();
-    let version = manifest.as_ref().and_then(|manifest| {
-        let workspace = manifest.document.get("workspace")?.get("package")?;
-        workspace.get("version")?.as_str().map(str::to_owned)
-    });
-    version.unwrap_or_else(|| VERSION.to_owned())
+    Manifest::read(checkout)
+        .ok()
+        .and_then(|manifest| manifest.string(&["workspace", "package", "version"]))
+        .unwrap_or_else(|| VERSION.to_owned())
 }
 
 /// The agent project `rig --safe` builds rig's default plugins in, apart
@@ -316,7 +347,7 @@ pub fn safe_project(home: &Home) -> PathBuf {
 
 /// Writes the agent project at `project` with the plugins on of `plugins`,
 /// calling `before_write` once inputs are validated and before creating
-/// `project`.
+/// `project`. Returns the rig crates to check for duplicate copies.
 ///
 /// # Errors
 ///
@@ -329,7 +360,7 @@ pub fn generate(
     plugins: &Plugins,
     source: &RigSource,
     before_write: impl FnOnce(),
-) -> Result<(), Box<dyn Error>> {
+) -> Result<BTreeSet<String>, Box<dyn Error>> {
     let target = home.target();
     let broken = [project, target.as_path()]
         .into_iter()
@@ -341,7 +372,7 @@ pub fn generate(
         )
         .into());
     }
-    let manifest = manifest(home, plugins, source)?;
+    let (manifest, used) = manifest(home, plugins, source)?;
     let checkout_lock = match source {
         RigSource::Local(checkout) => Some(fs::read(checkout.join("Cargo.lock"))?),
         RigSource::Registry => None,
@@ -370,10 +401,14 @@ pub fn generate(
             fs::optional(fs::remove_file(&seed))?;
         }
     }
-    Ok(())
+    Ok(used)
 }
 
-fn manifest(home: &Home, plugins: &Plugins, source: &RigSource) -> Result<String, Box<dyn Error>> {
+fn manifest(
+    home: &Home,
+    plugins: &Plugins,
+    source: &RigSource,
+) -> Result<(String, BTreeSet<String>), Box<dyn Error>> {
     // The path's `Debug` form escapes a line break, so the header, as
     // main.rs's, stays one line.
     let mut text = format!(
@@ -390,7 +425,11 @@ fn manifest(home: &Home, plugins: &Plugins, source: &RigSource) -> Result<String
          [dependencies]\n",
         home.settings()
     );
-    for name in ["rig-harness"].into_iter().chain(built_in_crates(plugins)) {
+    let built_ins: BTreeSet<_> = built(plugins)
+        .filter_map(built_in)
+        .map(|it| it.krate)
+        .collect();
+    for name in ["rig-harness"].into_iter().chain(built_ins.iter().copied()) {
         let mut from = rig_source(source, name)?;
         // rig-basics' default `tui` feature builds rig-tui, for the terminal
         // view alone.
@@ -429,51 +468,42 @@ fn manifest(home: &Home, plugins: &Plugins, source: &RigSource) -> Result<String
         };
         text.push_str(&format!("{} = {{ {from} }}\n", extra.krate));
     }
-    if let RigSource::Local(checkout) = source {
+    let used = rig_crates(built_ins, plugins, source)?;
+    let edited = if let RigSource::Local(checkout) = source {
         // A plugin naming the crates.io releases builds against the checkout.
         text.push('\n');
-        text.push_str(&rig_patch(checkout, &rig_crates(plugins, source)?));
-    }
-    text.push_str(&profile(plugins, source)?);
-    Ok(text)
+        text.push_str(&rig_patch(checkout, &used));
+        used.clone()
+    } else {
+        BTreeSet::new()
+    };
+    text.push_str(&profile(plugins, edited));
+    Ok((text, used))
 }
 
-/// The agent's build profile: dependencies at full speed with no debug info,
-/// built once, and the crates `/reload` rebuilds (rig's own from a checkout,
-/// extras by path or git, and the path dependencies of extras by path) at
-/// opt-level 1 with line tables, so a rebuild stays quick and their
-/// backtraces keep file and line.
-fn profile(plugins: &Plugins, source: &RigSource) -> Result<String, Box<dyn Error>> {
+/// Keep line tables and fast rebuilds for checkout and editable dependencies.
+fn profile(plugins: &Plugins, mut edited: BTreeSet<String>) -> String {
+    for extra in plugins.extras_on() {
+        if !matches!(extra.source, Source::Version(_)) {
+            edited.insert(extra.krate.clone());
+        }
+        if let Source::Path(directory) = &extra.source {
+            path_crates(directory, &["dependencies"], &mut |name, _| {
+                edited.insert(name.to_owned())
+            });
+        }
+    }
     let mut text = String::from(
         "\n[profile.dev]\ndebug = \"line-tables-only\"\n\
          \n[profile.dev.package.\"*\"]\nopt-level = 3\ndebug = false\n\
          debug-assertions = false\noverflow-checks = false\n",
     );
-    let mut edited: BTreeSet<String> = match source {
-        RigSource::Local(_) => rig_crates(plugins, source)?,
-        RigSource::Registry => BTreeSet::new(),
-    };
-    for extra in plugins.extras_on() {
-        match &extra.source {
-            Source::Path(directory) => {
-                // cargo rebuilds them when they change, as it does the crate.
-                edited.insert(extra.krate.clone());
-                path_crates(directory, &["dependencies"], &mut |name, _| {
-                    edited.insert(name.to_owned())
-                });
-            }
-            Source::Git { .. } => {
-                edited.insert(extra.krate.clone());
-            }
-            Source::Version(_) => {}
-        }
-    }
     for name in edited {
         text.push_str(&format!(
             "\n[profile.dev.package.{name}]\nopt-level = 1\ndebug = \"line-tables-only\"\n"
         ));
     }
-    Ok(text)
+    text
 }
 
 /// `path` with each `..` taking out the component before it, as a
@@ -489,34 +519,6 @@ pub fn lexical(path: &Path) -> PathBuf {
     clean
 }
 
-/// The `[workspace.dependencies]` entry of `key` in the workspace of
-/// `manifest`, the manifest of `directory`, with the workspace's manifest:
-/// the one its `[package] workspace` path names, else the nearest at or
-/// above `directory` with a `[workspace]`.
-pub fn workspace_dependency(
-    manifest: &Manifest,
-    directory: &Path,
-    key: &str,
-) -> Option<(Manifest, Item)> {
-    let named = (manifest.document.get("package"))
-        .and_then(|package| package.get("workspace"))
-        .and_then(Item::as_str);
-    let workspace = match named {
-        Some(path) => Manifest::read(&lexical(&directory.join(path))).ok()?,
-        None => directory
-            .ancestors()
-            .filter_map(|directory| Manifest::read(directory).ok())
-            .find(|manifest| manifest.document.get("workspace").is_some())?,
-    };
-    let item = workspace
-        .document
-        .get("workspace")?
-        .get("dependencies")?
-        .get(key)?
-        .clone();
-    Some((workspace, item))
-}
-
 /// Gives `new` the name and directory of each package the crate in
 /// `directory` depends on by path in its tables of `kinds`, written out or
 /// inherited from its workspace, and of theirs in turn where `new` answers
@@ -526,34 +528,21 @@ pub fn path_crates(directory: &Path, kinds: &[&str], new: &mut dyn FnMut(&str, &
     let Ok(manifest) = Manifest::read(directory) else {
         return;
     };
-    for (_, table) in manifest.dependency_tables(kinds) {
-        for (key, item) in table.iter() {
-            let inherited = item.get("workspace").and_then(Item::as_bool) == Some(true);
-            let written =
-                match inherited {
-                    true => workspace_dependency(&manifest, directory, key).and_then(
-                        |(workspace, item)| Some((workspace.file.parent()?.to_path_buf(), item)),
-                    ),
-                    false => Some((directory.to_path_buf(), item.clone())),
-                };
-            let Some((base, item)) = written else {
-                continue;
-            };
-            let Some(path) = item.get("path").and_then(Item::as_str) else {
-                continue;
-            };
-            let dependency = lexical(&base.join(path));
-            let name = Manifest::read(&dependency).ok().and_then(|manifest| {
-                let name = manifest.document.get("package")?.get("name")?.as_str()?;
-                Some(name.to_owned())
-            });
-            if let Some(name) = name
-                && new(&name, &dependency)
-            {
-                path_crates(&dependency, kinds, new);
-            }
+    manifest.visit_dependencies(kinds, |origin, _, _, item| {
+        let Some(path) = item.get("path").and_then(Item::as_str) else {
+            return;
+        };
+        let Some(base) = origin.file.parent() else {
+            return;
+        };
+        let dependency = lexical(&base.join(path));
+        if let Ok(manifest) = Manifest::read(&dependency)
+            && let Some(name) = manifest.string(&["package", "name"])
+            && new(&name, &dependency)
+        {
+            path_crates(&dependency, kinds, new);
         }
-    }
+    });
 }
 
 /// The dependency source of the rig crate `name`: its directory in the

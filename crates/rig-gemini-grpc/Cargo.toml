@@ -12,11 +12,13 @@ repository = "https://github.com/0xPlaygrounds/rig"
 workspace = true
 
 [dependencies]
+base64.workspace = true
 rig-core = { path = "../rig-core", version = "0.48.0-rc.2", default-features = false }
 futures = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { workspace = true }
 prost-types = { workspace = true }
+serde.workspace = true
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tonic = { workspace = true, features = ["transport", "tls-ring", "tls-webpki-roots"] }

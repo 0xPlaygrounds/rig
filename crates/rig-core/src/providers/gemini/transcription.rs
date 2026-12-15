@@ -1,15 +1,17 @@
 use std::path::Path;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 
-use super::completion::usage_of;
+use super::completion::{content, generate_content, text_part, usage_of};
 use crate::error::{EncodeError, ProviderError};
 use crate::json_utils::Lenient;
 use crate::operation::Transcription;
 use crate::providers::internal::object;
 use crate::transcription;
-use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
+use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Mode, Wire};
 
 const TRANSCRIPTION_PREAMBLE: &str =
     "Transcribe the provided audio exactly. Do not add additional information.";
@@ -38,29 +40,22 @@ fn transcription_body(
     let mime_type = mime_guess::from_path(Path::new(&request.filename))
         .first()
         .map_or_else(|| "audio/mpeg".to_string(), |mime| mime.to_string());
-    // The audio moves in: `json!` would copy it.
-    let mut parts = vec![object! {
-        "inlineData": object! {
-            "mimeType": mime_type,
-            "data": BASE64_STANDARD.encode(request.data),
-        },
-        "thought": false,
-    }];
-    parts.extend(
-        request
-            .prompt
-            .map(|prompt| json!({ "text": prompt, "thought": false })),
-    );
-    let mut instruction = vec![json!({ "text": TRANSCRIPTION_PREAMBLE, "thought": false })];
-    instruction.extend(request.language.map(|language| {
-        json!({ "text": format!("Use {language} as the output language."), "thought": false })
-    }));
+    let mut parts = vec![super::completion::inline_data(
+        Some(mime_type),
+        BASE64_STANDARD.encode(request.data),
+        true,
+    )?];
+    parts.extend(request.prompt.map(text_part));
+    let mut instruction = vec![text_part(TRANSCRIPTION_PREAMBLE)];
+    if let Some(language) = request.language {
+        instruction.push(text_part(format!("Use {language} as the output language.")));
+    }
     let body = object! {
-        "contents": vec![object! { "parts": parts, "role": "user" }],
+        "contents": vec![content(parts, "user")],
         "generationConfig": generation_config,
         "safetySettings": Value::Null,
         "toolConfig": Value::Null,
-        "systemInstruction": json!({ "parts": instruction, "role": "model" }),
+        "systemInstruction": content(instruction, "model"),
     };
     Ok(serde_json::to_vec(&body)?)
 }
@@ -94,10 +89,7 @@ impl Wire for Transcriptions {
         _mode: Mode,
     ) -> Result<Encoded, EncodeError> {
         let body = transcription_body(request)?;
-        let path = format!("/v1beta/models/{}:generateContent", self.model);
-        let request = self.provider.post_json(&path, Body::Bytes(body))?;
-        // Gemini reports no transport request-id header.
-        Ok(Encoded::new(request, Framing::Whole))
+        generate_content(&self.provider, &self.model, Mode::Unary, Body::Bytes(body))
     }
 
     /// The first candidate's visible text; missing candidates or text are
@@ -113,39 +105,23 @@ impl Wire for Transcriptions {
 /// a transcript of `reply`. Errors when there is no candidate or no visible
 /// text part.
 pub fn transcript_of(reply: &Value) -> Result<transcription::TranscriptionResponse, ProviderError> {
-    let candidate = reply
-        .arr("candidates")
-        .first()
-        .ok_or_else(|| ProviderError::Response("No response candidates in response".into()))?;
-    let parts: Vec<&str> = candidate
-        .get("content")
-        .map(|content| content.arr("parts"))
-        .unwrap_or_default()
-        .iter()
-        .filter(|part| part.bool("thought") != Some(true))
-        .filter_map(|part| part.str("text"))
-        .collect();
-    if parts.is_empty() {
+    if reply.arr("candidates").is_empty() {
         return Err(ProviderError::Response(
-            "Response content contains no text".to_string(),
+            "No response candidates in response".into(),
         ));
     }
+    let mut parts = super::completion::visible_parts(reply).filter_map(|part| part.str("text"));
+    let mut text = parts
+        .next()
+        .ok_or_else(|| ProviderError::Response("Response content contains no text".into()))?
+        .to_owned();
+    text.extend(parts);
     Ok(transcription::TranscriptionResponse {
         model: reply.str("modelVersion").map(str::to_owned),
         response_id: reply.str("responseId").map(str::to_owned),
         usage: reply.get("usageMetadata").map(usage_of).unwrap_or_default(),
-        ..transcription::TranscriptionResponse::new(parts.concat())
+        ..transcription::TranscriptionResponse::new(text)
     })
-}
-
-impl super::GeminiConfig {
-    /// The audio transcription wire.
-    pub(crate) fn transcription(&self, model: impl Into<String>) -> Transcriptions {
-        Transcriptions {
-            provider: self.clone(),
-            model: model.into(),
-        }
-    }
 }
 
 #[cfg(test)]

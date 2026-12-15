@@ -39,9 +39,7 @@ use rig_core::message::UserContent;
 use serde::{Deserialize, Serialize};
 use web_time::SystemTime;
 
-use super::agent::{
-    ActiveTurn, Agent, CallOf, Conversation, EffectParent, Notice, TurnOf, TurnOutcome,
-};
+use super::agent::{ActiveTurn, Agent, Conversation, EffectParent, Notice, TurnOf, TurnOutcome};
 use super::model::Connection;
 #[cfg(doc)]
 use super::stage::Stage;
@@ -50,7 +48,7 @@ use super::stage::{
     SupersededBy, moved,
 };
 use super::tasks::Wake;
-use super::turn::{Exiting, TurnCall, spawn_turn_call, take_outcome};
+use super::turn::{Exiting, take_outcome, turn_call};
 
 /// When a message goes to the agent's model, and whether it asks for an
 /// answer. An idle agent starts a turn with a [`Steer`](Self::Steer) or
@@ -435,21 +433,17 @@ pub(crate) fn accept(
             &mut notices,
             into,
         );
-        match (turn, joins) {
-            (None, _) => {
-                conversation.halt(Halt::Kept);
-            }
-            (Some(turn), None) => {
-                starting.insert(agent, turn);
-                // The turn's first call is the message's work.
-                commands.spawn((
-                    TurnCall,
-                    CallOf(turn),
-                    ForAgent(agent),
-                    Effect::with_parent_id(Some(effect.id())),
-                ));
-            }
-            (Some(_), Some(_)) => {}
+        let Some(turn) = turn else {
+            conversation.halt(Halt::Kept);
+            continue;
+        };
+        if joins.is_none() {
+            starting.insert(agent, turn);
+            // The turn's first call is the message's work.
+            commands.spawn((
+                turn_call(turn, agent),
+                Effect::with_parent_id(Some(effect.id())),
+            ));
         }
     }
 }
@@ -478,14 +472,14 @@ pub(crate) fn carry_on_accepted(
         let Ok((TurnOutcome::Answered(_), holds)) = turns.get(turn) else {
             continue;
         };
-        let Some(next) = carry_on(inboxes.of(agent)) else {
+        let Some(next) = inboxes.carry_on(agent) else {
             continue;
         };
         let conversation = &mut *conversation;
         let into = (Some(turn), &mut commands);
         deliver(agent, connection, next, conversation, &mut notices, into);
         take_outcome(&mut commands, turn, holds);
-        spawn_turn_call(&mut commands, turn, agent);
+        commands.spawn(turn_call(turn, agent));
     }
 }
 
@@ -561,28 +555,24 @@ impl Inboxes<'_, '_> {
                     && message.author.kind == AuthorKind::User
             })
     }
-}
 
-/// What of `waiting` carries a turn on that would end: the Inform messages
-/// with the steering messages, else with everything queued, in the order they came;
-/// none when neither waits.
-pub(crate) fn carry_on(waiting: Vec<(Entity, &Incoming)>) -> Option<Vec<(Entity, &Incoming)>> {
-    let steering = waiting
-        .iter()
-        .any(|(_, message)| message.mode == DeliveryMode::Steer);
-    let carries = match steering {
-        true => DeliveryMode::Steer,
-        false => DeliveryMode::Queue,
-    };
-    let next: Vec<_> = waiting
-        .into_iter()
-        .filter(|(_, message)| {
-            matches!(message.mode, DeliveryMode::Inform) || message.mode == carries
-        })
-        .collect();
-    next.iter()
-        .any(|(_, message)| message.mode == carries)
-        .then_some(next)
+    /// A steer carries the turn on before anything queued. Inform messages
+    /// accompany either but never carry a turn on alone.
+    pub(crate) fn carry_on(&self, agent: Entity) -> Option<Vec<(Entity, &Incoming)>> {
+        let mut waiting = self.of(agent);
+        if waiting
+            .iter()
+            .any(|(_, message)| message.mode == DeliveryMode::Steer)
+        {
+            waiting.retain(|(_, message)| message.mode != DeliveryMode::Queue);
+        } else if !waiting
+            .iter()
+            .any(|(_, message)| message.mode == DeliveryMode::Queue)
+        {
+            return None;
+        }
+        Some(waiting)
+    }
 }
 
 /// Marks what the agent of a turn that just ended accepted and did not

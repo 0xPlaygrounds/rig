@@ -62,8 +62,11 @@ impl OptionSchema for OpenAiShared {
     type Provider = OpenAiExt;
 }
 
+pub(crate) const CHAT_API: &str = "openai.chat";
+pub(crate) const RESPONSES_API: &str = "openai.responses";
+
 impl Supports<OpenAiChat> for OpenAiExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = CHAT_API;
 }
 
 impl OptionSchema for OpenAiChat {
@@ -71,7 +74,7 @@ impl OptionSchema for OpenAiChat {
 }
 
 impl Supports<OpenAiResponses> for OpenAiExt {
-    const SECTION: &'static str = "openai.responses";
+    const SECTION: &'static str = RESPONSES_API;
 }
 
 impl OptionSchema for OpenAiResponses {
@@ -111,7 +114,7 @@ impl OptionSchema for OpenAiReply {
 pub struct OpenAiResponsesReply(());
 
 impl Supports<OpenAiResponsesReply> for OpenAiExt {
-    const SECTION: &'static str = "openai.responses";
+    const SECTION: &'static str = RESPONSES_API;
 }
 
 impl OptionSchema for OpenAiResponsesReply {

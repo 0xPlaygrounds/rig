@@ -68,24 +68,19 @@ pub(crate) enum Stage {
     Over,
 }
 
-/// What a phase's link is, without its handle.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Opening,
-    Plain,
-    Full,
-    Gone,
-}
-
 impl<E: Edge> Phase<E> {
-    fn kind(&self) -> Kind {
-        match self {
-            Self::Live(_, wire) => match wire {
-                Wire::Opening(_) => Kind::Opening,
-                Wire::Plain(_) => Kind::Plain,
-                Wire::Full(_) => Kind::Full,
-            },
-            Self::Gone(_) => Kind::Gone,
+    /// Until a pending dial comes back, the phase records what letting go would leave.
+    fn dial(&mut self) -> Option<(E::Dial, Stage)> {
+        if !matches!(self, Self::Live(_, Wire::Opening(_))) {
+            return None;
+        }
+        let left = self.left();
+        match std::mem::replace(self, Self::Gone(left)) {
+            Self::Live(stage, Wire::Opening(dial)) => Some((dial, stage)),
+            other @ (Self::Live(_, Wire::Plain(_) | Wire::Full(_)) | Self::Gone(_)) => {
+                *self = other;
+                None
+            }
         }
     }
 
@@ -98,27 +93,6 @@ impl<E: Edge> Phase<E> {
                 Wire::Opening(_) | Wire::Plain(_) | Wire::Full(_) => Gone::Dropped,
             },
             Self::Gone(gone) => *gone,
-        }
-    }
-
-    /// The full link, to act on, or the phase back.
-    fn full(&mut self) -> Result<&mut E::Full, &mut Self> {
-        match self {
-            Self::Live(_, Wire::Full(link)) => Ok(link),
-            other @ (Self::Live(_, Wire::Opening(_) | Wire::Plain(_)) | Self::Gone(_)) => {
-                Err(other)
-            }
-        }
-    }
-
-    /// What a running session reads from, or the phase back.
-    fn reader(&mut self) -> Result<Reader<'_, E>, &mut Self> {
-        match self {
-            Self::Live(Stage::Running, Wire::Plain(frames)) => Ok(Reader::Plain(frames)),
-            Self::Live(Stage::Running, Wire::Full(link)) => Ok(Reader::Full(link)),
-            other @ (Self::Live(Stage::Running, Wire::Opening(_))
-            | Self::Live(Stage::Over, _)
-            | Self::Gone(_)) => Err(other),
         }
     }
 }
@@ -165,6 +139,15 @@ pub(crate) struct Hand {
     run: Run,
     why: Why,
     _within: Within,
+}
+
+/// Where to continue after checking the bound at this decision's time.
+enum Next<L> {
+    Begin,
+    Frames(Scan),
+    Ready(L, Scan),
+    Drain,
+    Flushed(Option<Flushed>),
 }
 
 /// What a dial is polled for.
@@ -288,31 +271,35 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
             Resume::Close => {
                 self.tx.close.ask(None);
                 let run = self.run();
-                self.hand_over(now, run, Why::Owner)
+                self.hand_over(now, run, Why::Owner, Next::Begin)
             }
-            Resume::Dialed(Dialing(stage, asked), dialed) => match (asked, dialed) {
-                (Asked::Turn(run, due), Dialed::Pending(dial)) => {
-                    *self.phase = Phase::Live(stage, Wire::Opening(dial));
-                    self.idle(run, due)
+            Resume::Dialed(Dialing(stage, asked), dialed) => {
+                let meta = match dialed {
+                    Dialed::Pending(dial) => {
+                        *self.phase = Phase::Live(stage, Wire::Opening(dial));
+                        None
+                    }
+                    Dialed::Opened(open, meta) => {
+                        self.opened(stage, open);
+                        Some(meta)
+                    }
+                    Dialed::Failed(error) => {
+                        return match asked {
+                            Asked::Turn(run, due) => {
+                                self.given(now, run, due, Input::Failed(error))
+                            }
+                            Asked::Close(_) => self.ended(Err(error)),
+                        };
+                    }
+                };
+                match asked {
+                    Asked::Turn(run, due) => match meta {
+                        Some(meta) => self.given(now, run, due, Input::Opened(meta)),
+                        None => self.idle(run, due),
+                    },
+                    Asked::Close(hand) => self.renew(now, hand, Next::Frames(Scan::START)),
                 }
-                (Asked::Turn(run, due), Dialed::Opened(open, meta)) => {
-                    self.opened(stage, open);
-                    self.given(now, run, due, Input::Opened(meta))
-                }
-                // A dial that failed is not held again: the link never opened.
-                (Asked::Turn(run, due), Dialed::Failed(error)) => {
-                    self.given(now, run, due, Input::Failed(error))
-                }
-                (Asked::Close(hand), Dialed::Pending(dial)) => {
-                    *self.phase = Phase::Live(stage, Wire::Opening(dial));
-                    self.renew(now, hand, |core, hand| core.frames(now, hand, Scan::START))
-                }
-                (Asked::Close(hand), Dialed::Opened(open, _)) => {
-                    self.opened(stage, open);
-                    self.renew(now, hand, |core, hand| core.frames(now, hand, Scan::START))
-                }
-                (Asked::Close(_), Dialed::Failed(error)) => self.ended(Err(error)),
-            },
+            }
             Resume::Read(Reading(run, due), read) => match read {
                 Poll::Pending => self.idle(run, due),
                 Poll::Ready(read) => {
@@ -338,22 +325,16 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
                 match ready {
                     Poll::Ready(Err(_)) if waits => self.rest(now, hand),
                     Poll::Ready(Err(error)) => self.ended(Err(error)),
-                    Poll::Pending => {
-                        self.renew(now, hand, |core, hand| core.frames(now, hand, next))
-                    }
+                    Poll::Pending => self.renew(now, hand, Next::Frames(next)),
                     // The bound is asked before the frame leaves its lane.
-                    Poll::Ready(Ok(())) => {
-                        self.renew(now, hand, |core, hand| core.admit(now, hand, lane, next))
-                    }
+                    Poll::Ready(Ok(())) => self.renew(now, hand, Next::Ready(lane, next)),
                 }
             }
-            Resume::Sent(Handing(hand, receipt), sent) => match sent {
+            Resume::Sent(Handing(mut hand, receipt), sent) => match sent {
                 Ok(()) => {
                     self.tx.lanes.sent(receipt, now);
-                    let budget = hand.run.budget.less(Count::ONE);
-                    let run = Run { budget, ..hand.run };
-                    let hand = Hand { run, ..hand };
-                    self.renew(now, hand, |core, hand| core.frames(now, hand, Scan::START))
+                    hand.run.budget = hand.run.budget.less(Count::ONE);
+                    self.renew(now, hand, Next::Frames(Scan::START))
                 }
                 // An error is not a hand-over: the frame goes with the link.
                 Err(error) => self.ended(Err(error)),
@@ -361,17 +342,17 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
             Resume::Posted(Posting(hand, size), posted) => match posted {
                 Ok(sent) => {
                     self.tx.lanes.posted(sent, size);
-                    self.renew(now, hand, |core, hand| core.datagrams(now, hand))
+                    self.renew(now, hand, Next::Drain)
                 }
                 Err(error) => self.ended(Err(error)),
             },
             Resume::Ended(Ending(hand), ended) => match ended {
-                Ok(()) => self.renew(now, hand, |core, hand| core.ends(now, hand)),
+                Ok(()) => self.renew(now, hand, Next::Drain),
                 Err(error) => self.ended(Err(error)),
             },
             // Pushed without waiting: only a close waits for a flush.
             Resume::Flushed(Flushing(hand), flushed) => match Flushed::of(flushed) {
-                Ok(flushed) => self.renew(now, hand, |core, hand| core.shut(now, hand, flushed)),
+                Ok(flushed) => self.renew(now, hand, Next::Flushed(flushed)),
                 Err(error) => self.ended(Err(error)),
             },
             Resume::Shut(Shutting(hand, flushed), shut) => match shut {
@@ -400,15 +381,15 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
                         }
                         For::Close => {
                             let run = self.run();
-                            self.hand_over(now, run, Why::Owner)
+                            self.hand_over(now, run, Why::Owner, Next::Begin)
                         }
                     }
                 }
             },
-            Resume::Now(Stepped(run, flow)) => self.hand_over(now, run, Why::After(flow)),
-            Resume::Woken(Woken(Some(hand))) => {
-                self.renew(now, hand, |core, hand| core.datagrams(now, hand))
+            Resume::Now(Stepped(run, flow)) => {
+                self.hand_over(now, run, Why::After(flow), Next::Begin)
             }
+            Resume::Woken(Woken(Some(hand))) => self.renew(now, hand, Next::Drain),
             Resume::Woken(Woken(None)) => Act::Return(Poll::Pending),
         }
     }
@@ -445,19 +426,9 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
         }
     }
 
-    /// The close's bound at the time of the event in hand: every act of a
-    /// hand-over is built by `then` with the permit this gives, and a bound
-    /// that is spent ends the session here.
-    fn renew(
-        self,
-        now: At,
-        hand: Hand,
-        then: impl FnOnce(Self, Hand) -> Act<'a, P, E>,
-    ) -> Act<'a, P, E> {
-        match self.tx.close.check(now, self.tx.lanes.limits.stuck) {
-            Ok(_within) => then(self, Hand { _within, ..hand }),
-            Err(spent) => self.ended(Err(spent.into())),
-        }
+    /// Only the budget and purpose survive an act. The next one needs a new permit.
+    fn renew(self, now: At, hand: Hand, next: Next<P::Lane>) -> Act<'a, P, E> {
+        self.hand_over(now, hand.run, hand.why, next)
     }
 
     /// Whether the session reads after a hand-over: not in a close, nor once a step ended it.
@@ -468,8 +439,8 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
     /// The top of a turn: a hand-over when anything waits, then an input.
     fn top(self, now: At, run: Run) -> Act<'a, P, E> {
         // A full link is flushed every turn: the edge may hold a frame its lane could not take.
-        match self.phase.kind() == Kind::Full || self.tx.pending() {
-            true => self.hand_over(now, run, Why::Before),
+        match matches!(self.phase, Phase::Live(_, Wire::Full(_))) || self.tx.pending() {
+            true => self.hand_over(now, run, Why::Before, Next::Begin),
             false => self.input(now, run),
         }
     }
@@ -477,7 +448,7 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
     /// One hand-over, in the ending table's order: how a link that is gone
     /// ended; the close's bound; expiry and the stuck bound; for a close's
     /// own, the dial; then frames, datagrams, lane ends, a flush and the shutdown.
-    fn hand_over(self, now: At, run: Run, why: Why) -> Act<'a, P, E> {
+    fn hand_over(self, now: At, run: Run, why: Why, next: Next<P::Lane>) -> Act<'a, P, E> {
         if let Phase::Gone(gone) = *self.phase {
             // Nothing can take what a link that is gone was owed.
             let owed = self.tx.lanes.pending(true) > 0 || self.tx.close.owes_status();
@@ -488,108 +459,71 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
             Ok(within) => within,
             Err(spent) => return self.ended(Err(spent.into())),
         };
-        if let Err(stuck) = self.tx.lanes.keep(now, self.tx.close.asked()) {
-            return self.ended(Err(stuck));
-        }
         let hand = Hand { run, why, _within };
-        match why {
-            // A close opens a link that is still opening, without stepping the machine.
-            Why::Owner => match self.dial() {
-                Ok((dial, stage)) => Act::Dial(dial, Dialing(stage, Asked::Close(hand))),
-                Err(core) => core.frames(now, hand, Scan::START),
-            },
-            Why::Before | Why::After(_) => self.frames(now, hand, Scan::START),
+        if matches!(next, Next::Begin) {
+            if let Err(stuck) = self.tx.lanes.keep(now, self.tx.close.asked()) {
+                return self.ended(Err(stuck));
+            }
+            // Only the owner's close opens without stepping the machine.
+            if matches!(why, Why::Owner)
+                && let Some((dial, stage)) = self.phase.dial()
+            {
+                return Act::Dial(dial, Dialing(stage, Asked::Close(hand)));
+            }
         }
-    }
-
-    /// The frames of a hand-over: reliable heads first, then expirable
-    /// ones, each lane offered on its own, up to the poll's budget. The lane
-    /// of a refusal that waits is asked first. Only a full link is handed anything.
-    fn frames(self, now: At, hand: Hand, scan: Scan) -> Act<'a, P, E> {
-        let spent = hand.run.budget.is_zero();
-        // A refusal that waits is asked for again first, though its frame is gone since.
-        let again = self.tx.lanes.refused.map(|lane| (lane, scan));
-        let offer = again
-            .or_else(|| self.tx.lanes.offer(scan))
-            .filter(|_| !spent);
-        let owed = self.tx.lanes.holds() || self.tx.lanes.refused.is_some();
-        match offer {
-            Some((lane, next)) => match self.full() {
-                Ok((link, _)) => Act::Ready(link, lane, Offering(hand, lane, next)),
-                Err(core) => core.shut(now, hand, None),
-            },
-            // No readiness was asked for what the spent budget left queued.
-            None if spent && owed => Act::Wake(Woken(Some(hand))),
-            None => self.datagrams(now, hand),
+        if matches!(self.phase, Phase::Live(_, Wire::Plain(_))) && self.tx.close.asked() {
+            let status = self.tx.close.owes_status();
+            let waits = self.tx.lanes.waits();
+            return self.ended(verdict(How::Plain { status, waits }));
         }
-    }
-
-    /// The edge is ready for `lane`: its head leaves the queue for the edge,
-    /// unless it is past its time at this admission.
-    fn admit(self, now: At, hand: Hand, lane: P::Lane, next: Scan) -> Act<'a, P, E> {
-        match self.tx.lanes.take(lane, now) {
-            Taken::Frame(frame, receipt) => match self.full() {
-                Ok((link, _)) => Act::Send(link, lane, frame, Handing(hand, receipt)),
-                Err(core) => {
-                    frame.abandoned();
-                    core.shut(now, hand, None)
-                }
-            },
-            Taken::Expired => self.frames(now, hand, Scan::START),
-            Taken::Nothing => self.frames(now, hand, next),
-        }
-    }
-
-    /// The datagrams of a hand-over, oldest first.
-    fn datagrams(self, now: At, hand: Hand) -> Act<'a, P, E> {
-        if self.phase.kind() != Kind::Full {
-            return self.shut(now, hand, None);
-        }
-        let Some(frame) = self.tx.datagrams.pop_front() else {
-            return self.ends(now, hand);
+        let next = match next {
+            Next::Flushed(flushed) => Next::Flushed(flushed.filter(|_| {
+                self.tx.close.asked() && !self.tx.lanes.waits() && self.tx.lanes.refused.is_none()
+            })),
+            other @ (Next::Begin | Next::Frames(_) | Next::Ready(..) | Next::Drain) => other,
         };
-        let size = Bytes::of(P::size(&frame));
-        match self.full() {
-            Ok((link, _)) => Act::Datagram(link, frame, Posting(hand, size)),
-            Err(core) => core.shut(now, hand, None),
-        }
-    }
-
-    /// The lane ends of a hand-over, then its flush.
-    fn ends(self, now: At, hand: Hand) -> Act<'a, P, E> {
-        match self.full() {
-            Ok((link, tx)) => match tx.lanes.next_end() {
-                Some((lane, how)) => Act::End(link, lane, how, Ending(hand)),
-                None => Act::Flush(link, Flushing(hand)),
-            },
-            Err(core) => core.shut(now, hand, None),
-        }
-    }
-
-    /// The end of a hand-over: with a close asked for, nothing left queued
-    /// and the flush returned, the edge's shutdown with the status. A plain
-    /// reply settles here, or refuses what it cannot carry.
-    fn shut(self, now: At, hand: Hand, flushed: Option<Flushed>) -> Act<'a, P, E> {
-        if !self.tx.close.asked() {
-            return self.rest(now, hand);
-        }
-        match self.phase.kind() {
-            Kind::Full => {
-                // The shutdown is asked for once the edge took everything and flushed it.
-                let waits = self.tx.lanes.waits() || self.tx.lanes.refused.is_some();
-                let Some(flushed) = flushed.filter(|_| !waits) else {
-                    return self.rest(now, hand);
-                };
-                match self.full() {
-                    Ok((link, tx)) => Act::Shut(link, tx.close.status(), Shutting(hand, flushed)),
-                    Err(core) => core.rest(now, hand),
+        let (link, scan) = match (self.phase, next) {
+            (phase @ (Phase::Live(_, Wire::Opening(_) | Wire::Plain(_)) | Phase::Gone(_)), _)
+            | (phase, Next::Flushed(None)) => return Self { phase, ..self }.rest(now, hand),
+            (Phase::Live(_, Wire::Full(link)), Next::Flushed(Some(flushed))) => {
+                return Act::Shut(link, self.tx.close.status(), Shutting(hand, flushed));
+            }
+            (Phase::Live(_, Wire::Full(link)), Next::Begin) => (link, Some(Scan::START)),
+            (Phase::Live(_, Wire::Full(link)), Next::Frames(scan)) => (link, Some(scan)),
+            (Phase::Live(_, Wire::Full(link)), Next::Ready(lane, scan)) => {
+                match self.tx.lanes.take(lane, now) {
+                    Taken::Frame(frame, receipt) => {
+                        return Act::Send(link, lane, frame, Handing(hand, receipt));
+                    }
+                    Taken::Expired => (link, Some(Scan::START)),
+                    Taken::Nothing => (link, Some(scan)),
                 }
             }
-            Kind::Plain => {
-                let (status, waits) = (self.tx.close.owes_status(), self.tx.lanes.waits());
-                self.ended(verdict(How::Plain { status, waits }))
+            (Phase::Live(_, Wire::Full(link)), Next::Drain) => (link, None),
+        };
+        let lanes = &mut self.tx.lanes;
+        if let Some(scan) = scan {
+            if run.budget.is_zero() {
+                // No readiness was asked for what the spent budget left queued.
+                if lanes.holds() || lanes.refused.is_some() {
+                    return Act::Wake(Woken(Some(hand)));
+                }
+            } else {
+                // Retry a deferred refusal even if its frame has since gone.
+                let again = lanes.refused.map(|lane| (lane, scan));
+                if let Some((lane, next)) = again.or_else(|| lanes.offer(scan)) {
+                    return Act::Ready(link, lane, Offering(hand, lane, next));
+                }
             }
-            Kind::Opening | Kind::Gone => self.rest(now, hand),
+        }
+        // Only a machine step can enqueue more datagrams, never an end or a flush.
+        if let Some(frame) = self.tx.datagrams.pop_front() {
+            let size = Bytes::of(P::size(&frame));
+            return Act::Datagram(link, frame, Posting(hand, size));
+        }
+        match lanes.next_end() {
+            Some((lane, how)) => Act::End(link, lane, how, Ending(hand)),
+            None => Act::Flush(link, Flushing(hand)),
         }
     }
 
@@ -638,8 +572,7 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
         let due = due.filter(|_| mark != Some(Mark::Ticked));
         let past = due.filter(|at| *at < now);
         let due = Due { due, past };
-        let kind = self.phase.kind();
-        if kind == Kind::Gone {
+        if matches!(self.phase, Phase::Gone(_)) {
             return Act::Return(Poll::Ready(BREAK));
         }
         if past.is_some() && mark == Some(Mark::Late) {
@@ -647,16 +580,22 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
         }
         // What still comes after a close was asked for is the edge's while it settles.
         let reading = !self.tx.close.asked() && self.tx.events.len() < self.tx.lanes.limits.events;
-        match kind {
-            Kind::Opening => match self.dial() {
-                Ok((dial, stage)) => Act::Dial(dial, Dialing(stage, Asked::Turn(run, due))),
-                Err(core) => core.idle(run, due),
-            },
-            Kind::Plain | Kind::Full if reading => match self.reader() {
-                Ok(reader) => Act::Read(reader, Reading(run, due)),
-                Err(core) => core.idle(run, due),
-            },
-            Kind::Plain | Kind::Full | Kind::Gone => self.idle(run, due),
+        if let Some((dial, stage)) = self.phase.dial() {
+            return Act::Dial(dial, Dialing(stage, Asked::Turn(run, due)));
+        }
+        if !reading {
+            return self.idle(run, due);
+        }
+        match self.phase {
+            Phase::Live(Stage::Running, Wire::Plain(frames)) => {
+                Act::Read(Reader::Plain(frames), Reading(run, due))
+            }
+            Phase::Live(Stage::Running, Wire::Full(link)) => {
+                Act::Read(Reader::Full(link), Reading(run, due))
+            }
+            phase @ (Phase::Live(Stage::Over, _)
+            | Phase::Live(_, Wire::Opening(_))
+            | Phase::Gone(_)) => Self { phase, ..self }.idle(run, due),
         }
     }
 
@@ -695,21 +634,15 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
         due: Due,
         input: Input<M::Command, M::Link>,
     ) -> Act<'a, P, E> {
-        let (frame, tick, last, failed, heard) = match &input {
-            Input::Frame(lane, _) => {
-                let heard = self.tx.lanes.heard(*lane, None);
-                (true, false, false, false, heard)
-            }
-            Input::Lane(lane, event) => {
-                let heard = self.tx.lanes.heard(*lane, Some(*event));
-                (false, false, false, false, heard)
-            }
-            Input::Tick => (false, true, false, false, true),
-            Input::Closed(_) => (false, false, true, false, true),
-            Input::Failed(_) => (false, false, true, true, true),
-            Input::Opened(_) | Input::Command(_) | Input::Datagram(_) => {
-                (false, false, false, false, true)
-            }
+        let heard = match &input {
+            Input::Frame(lane, _) => self.tx.lanes.heard(*lane, None),
+            Input::Lane(lane, event) => self.tx.lanes.heard(*lane, Some(*event)),
+            Input::Tick
+            | Input::Closed(_)
+            | Input::Failed(_)
+            | Input::Opened(_)
+            | Input::Command(_)
+            | Input::Datagram(_) => true,
         };
         if !heard {
             let reads = run.reads.less(Count::ONE);
@@ -718,21 +651,29 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
                 false => self.top(now, Run { reads, ..run }),
             };
         }
-        let late = due.past.filter(|_| frame).map(|at| (at, Mark::Late));
-        let kept = late.or(self.ticks.0.filter(|(_, mark)| *mark == Mark::Ticked));
-        self.ticks.0 = (due.due.filter(|_| tick).map(|at| (at, Mark::Ticked))).or(kept);
+        self.ticks.0.take_if(|(_, mark)| *mark == Mark::Late);
+        if matches!(input, Input::Frame(..))
+            && let Some(at) = due.past
+        {
+            self.ticks.0 = Some((at, Mark::Late));
+        } else if matches!(input, Input::Tick)
+            && let Some(at) = due.due
+        {
+            self.ticks.0 = Some((at, Mark::Ticked));
+        }
         // A link that failed is dropped before its machine hears of it.
-        if failed {
+        let last = matches!(input, Input::Closed(_) | Input::Failed(_));
+        if matches!(input, Input::Failed(_)) {
             self.abort();
         }
         let flow = self.stepped(now, input);
         // The step took time: the time is asked again before its frames are handed over.
-        let hands = !last && self.tx.pending();
-        let flow = match flow {
-            Ok(flow) if hands => return Act::Now(Stepped(run, flow)),
-            Ok(flow) => Ok(flow),
-            Err(error) => Err(error),
-        };
+        if let Ok(flow) = flow
+            && !last
+            && self.tx.pending()
+        {
+            return Act::Now(Stepped(run, flow));
+        }
         self.settle(&flow, last);
         Act::Return(Poll::Ready(flow))
     }
@@ -779,37 +720,6 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
             Open::Full(link) => Wire::Full(link),
         };
         *self.phase = Phase::Live(stage, wire);
-    }
-
-    /// The dial, moved out to be polled, or the core back when the link is
-    /// not opening. Until the dial is given back the link is as letting go
-    /// of it would leave it.
-    fn dial(self) -> Result<(E::Dial, Stage), Self> {
-        let left = self.phase.left();
-        match std::mem::replace(self.phase, Phase::Gone(left)) {
-            Phase::Live(stage, Wire::Opening(dial)) => Ok((dial, stage)),
-            other @ (Phase::Live(_, Wire::Plain(_) | Wire::Full(_)) | Phase::Gone(_)) => {
-                *self.phase = other;
-                Err(self)
-            }
-        }
-    }
-
-    /// The full link, to act on, and the queues, or the core back.
-    #[allow(clippy::type_complexity)]
-    fn full(self) -> Result<(&'a mut E::Full, &'a mut Tx<M::Link, M::Event>), Self> {
-        match self.phase.full() {
-            Ok(link) => Ok((link, self.tx)),
-            Err(phase) => Err(Self { phase, ..self }),
-        }
-    }
-
-    /// What a running session reads from, or the core back.
-    fn reader(self) -> Result<Reader<'a, E>, Self> {
-        match self.phase.reader() {
-            Ok(reader) => Ok(reader),
-            Err(phase) => Err(Self { phase, ..self }),
-        }
     }
 }
 

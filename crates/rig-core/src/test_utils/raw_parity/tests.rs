@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use super::{comparable, interactions, raw_pair, recorded_reply, scalar};
 use crate::json_utils::remove_preserving_order;
 use crate::providers::anthropic::wire::AnthropicConfig;
-use crate::providers::gemini::GeminiConfig;
+use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
 use crate::providers::openai::wire::{
     COHERE, DEEPSEEK, DOUBLEWORD, Dialect, GROQ, LLAMACPP, MISTRAL, OLLAMA, OPENAI, OPENROUTER,
     OpenAIConfig, PERPLEXITY, VENICE,
@@ -1041,7 +1041,7 @@ async fn decoded(pair: &Pair) -> Result<(Value, Value), crate::error::ProviderEr
             raw_pair(wire, reply, streamed).await
         }
         "gemini" => {
-            let wire = GeminiConfig::new("test-key").completion("gemini-2.5-flash-lite");
+            let wire = GenerateContent::new(GeminiConfig::new("test-key"), "gemini-2.5-flash-lite");
             raw_pair(wire, reply, streamed).await
         }
         "copilot" => {

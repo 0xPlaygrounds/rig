@@ -18,11 +18,11 @@ use serde_json::{Map, Value, json};
 use super::chat::PLAN;
 use crate::completion::{FinishReason, Usage, token_sum};
 use crate::error::ProviderError;
-use crate::json_utils::Lenient;
+use crate::json_utils::{Lenient, is_whole_object};
 use crate::message::{Source, SourceLocation, ToolName};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
-use crate::wire::document::list;
+use crate::wire::document::{list, slot};
 use crate::wire::reply::Note;
 use crate::wire::{Decoder, Flow, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
 
@@ -87,24 +87,20 @@ impl ChatEvent {
             .and_then(checked)
     }
 
-    /// The object at `pointer` under the event's `delta.message`.
-    fn message(&self, key: &str) -> Option<&Map<String, Value>> {
-        self.fields
-            .get("delta")?
-            .get("message")?
-            .get(key)?
-            .as_object()
+    fn message(&self) -> &Value {
+        self.fields.at("/delta/message").unwrap_or(&Value::Null)
     }
 }
 
-/// What an open block is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An open block, or the citation target left after it closes.
+#[derive(Debug)]
 enum Kind {
     Text,
     Thinking,
     Plan,
-    Call,
+    Call(String),
     Opaque,
+    Closed { text: bool },
 }
 
 /// Decodes native chat replies, a whole reply or a stream of events. An
@@ -112,11 +108,7 @@ enum Kind {
 /// block still open complete, but a call whose arguments are not JSON.
 #[derive(Debug, Default)]
 pub struct ChatDecoder {
-    /// Each open block's kind and, for a call, the argument text streamed.
-    open: BTreeMap<usize, (Kind, String)>,
-    /// Every index a block opened at and its kind, so a citation finds its
-    /// block.
-    started: BTreeMap<usize, Kind>,
+    blocks: BTreeMap<usize, Kind>,
     message_id: Option<String>,
 }
 
@@ -137,79 +129,76 @@ impl ChatDecoder {
                 Block::Reasoning { redacted: false },
                 "thinking",
             ),
-            // A part rig does not know goes back as it came.
             Some(_) => (Kind::Opaque, Block::Opaque { replay: true }, ""),
         };
         let text = part.str(key).unwrap_or_default().to_owned();
-        self.open.insert(index, (kind, String::new()));
-        self.started.insert(index, kind);
+        self.blocks.insert(index, kind);
         out.open(index, block, part)?;
         out.push(index, &text)
     }
 
-    /// Grow the open part at `index`, and its item, by a delta's text.
+    /// A delta extends both the live block and its replay item. A plan has
+    /// no start event. Only a call defers updating its item until it closes.
     fn grow(
         &mut self,
         index: usize,
-        delta: &Map<String, Value>,
+        delta: &Value,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        let Some((kind, _)) = self.open.get(&index) else {
-            return Err(ProviderError::Response(format!(
-                "Cohere streamed content to part {index}, which is not open"
-            )));
-        };
-        let key = match kind {
-            Kind::Thinking => "thinking",
-            Kind::Plan => PLAN,
-            Kind::Text | Kind::Call => "text",
-            // An unknown part's deltas merge into its item.
-            Kind::Opaque => {
-                return out.edit(index, |item| {
-                    crate::operation::completion::merge(item, delta)
-                });
+        let key = match self.blocks.get_mut(&index) {
+            Some(Kind::Thinking) => "thinking",
+            Some(Kind::Text) => "text",
+            Some(Kind::Opaque) => {
+                if let Some(delta) = delta.as_object() {
+                    out.edit(index, |item| {
+                        crate::operation::completion::merge(item, delta)
+                    })?;
+                }
+                return Ok(());
+            }
+            Some(Kind::Call(json)) => {
+                let fragment = delta
+                    .at("/function/arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                json.push_str(fragment);
+                return out.push(index, fragment);
+            }
+            None if index == PLAN_INDEX => {
+                if delta.str(PLAN).is_none() {
+                    return Ok(());
+                }
+                self.blocks.insert(index, Kind::Plan);
+                let item = json!({"type": PLAN, PLAN: ""});
+                out.open(index, Block::Reasoning { redacted: false }, item)?;
+                PLAN
+            }
+            // A late fragment must reach the writer, not reopen the plan.
+            _ if index == PLAN_INDEX => PLAN,
+            _ if index >= CALLS => {
+                return Err(ProviderError::Response(format!(
+                    "Cohere streamed arguments to call {}, which is not open",
+                    index - CALLS
+                )));
+            }
+            _ => {
+                return Err(ProviderError::Response(format!(
+                    "Cohere streamed content to part {index}, which is not open"
+                )));
             }
         };
-        let Some(text) = delta.get(key).and_then(Value::as_str) else {
+        let Some(text) = delta.str(key) else {
             return Ok(());
         };
-        self.append_field(index, key, text, out)
-    }
-
-    /// Push `text` to the open block at `index` and append it to `item[key]`
-    /// in place without allocating an intermediate delta map.
-    fn append_field(
-        &self,
-        index: usize,
-        key: &str,
-        text: &str,
-        out: &mut Out<'_, Completion>,
-    ) -> Result<(), ProviderError> {
         out.push(index, text)?;
         out.edit(index, |item| {
-            if !item.is_object() {
-                *item = Value::Object(Map::new());
-            }
-            if let Value::Object(fields) = item {
-                match fields.get_mut(key) {
-                    Some(Value::String(existing)) => existing.push_str(text),
-                    _ => {
-                        fields.insert(key.to_owned(), Value::from(text));
-                    }
-                }
+            if let Some(Value::String(existing)) = item
+                .as_object_mut()
+                .and_then(|fields| slot(fields, key, Value::String))
+            {
+                existing.push_str(text);
             }
         })
-    }
-
-    /// Append a fragment of the tool plan, opening it at its first.
-    fn plan(&mut self, text: &str, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-        if !self.started.contains_key(&PLAN_INDEX) {
-            self.open.insert(PLAN_INDEX, (Kind::Plan, String::new()));
-            self.started.insert(PLAN_INDEX, Kind::Plan);
-            let item = json!({"type": PLAN, PLAN: ""});
-            out.open(PLAN_INDEX, Block::Reasoning { redacted: false }, item)?;
-        }
-        self.append_field(PLAN_INDEX, PLAN, text, out)
     }
 
     /// Open the tool call at `index` from its stated id, name and the
@@ -221,122 +210,141 @@ impl ChatDecoder {
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
         // The plan is whole once the calls it plans begin.
-        if self.open.contains_key(&PLAN_INDEX) {
+        if matches!(self.blocks.get(&PLAN_INDEX), Some(Kind::Plan)) {
             self.stop(PLAN_INDEX, out)?;
         }
         let index = CALLS + checked(index)?;
         let item = Value::Object(call);
-        let id = item.str("id").unwrap_or_default().to_owned();
+        let id = item.str("id").unwrap_or_default();
         let arguments = item
             .at("/function/arguments")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        self.open.insert(index, (Kind::Call, String::new()));
-        self.started.insert(index, Kind::Call);
         match ToolName::new(
             item.at("/function/name")
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
         ) {
             Ok(name) => {
-                let id = out.call_id(&id);
+                let id = out.call_id(id);
                 out.open(index, Block::Call { id, name }, item)?;
             }
             // A nameless call: the writer drops it with a warning.
             Err(_) => out.fragment(
                 Some(index),
                 CallFragment {
-                    id: Some(&id),
+                    id: Some(id),
                     ..CallFragment::default()
                 },
             )?,
         }
-        self.arguments(index, &arguments, out)
+        out.push(index, &arguments)?;
+        self.blocks.insert(index, Kind::Call(arguments));
+        Ok(())
     }
 
-    /// Append argument text to the open call at `index`.
-    fn arguments(
-        &mut self,
-        index: usize,
-        fragment: &str,
+    /// A stream appends one citation. A whole reply can replace a block's
+    /// citations together, editing the closed item only once.
+    fn cite(
+        &self,
+        citations: &[Value],
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        let Some((Kind::Call, json)) = self.open.get_mut(&index) else {
-            return Err(ProviderError::Response(format!(
-                "Cohere streamed arguments to call {}, which is not open",
-                index.saturating_sub(CALLS)
-            )));
-        };
-        json.push_str(fragment);
-        out.push(index, fragment)
-    }
-
-    /// Attach `citation` to the item of the block it cites: the tool plan,
-    /// or the content part at its `content_index` (the first by default).
-    /// A citation of a text part is also cited on its block. A citation of
-    /// a block that never opened has nowhere to go, and one whose
-    /// `content_index` reaches [`CALLS`] fails the reply.
-    fn cite(&self, citation: Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-        let index = if citation.str("type") == Some("PLAN") {
-            PLAN_INDEX
-        } else {
-            checked(
-                citation
-                    .u64("content_index")
-                    .map_or(Ok(0), usize::try_from)
-                    .unwrap_or(usize::MAX),
-            )?
-        };
-        let Some(kind) = self.started.get(&index) else {
-            let what = "Cohere cited a block the reply never opened; dropping it";
-            out.note(Note::Item(what, index));
-            return Ok(());
-        };
-        if *kind == Kind::Text
-            && let Some(cited) = citation_of(&citation)
-        {
-            out.cite(index, cited);
-        }
-        out.edit(index, |item| {
-            if let Some(citations) = list(item, "citations") {
-                citations.push(citation);
+        let mut batched: BTreeMap<usize, (Vec<WireCitation>, Vec<Value>)> = BTreeMap::new();
+        for citation in citations {
+            let index = if citation.str("type") == Some("PLAN") {
+                PLAN_INDEX
+            } else {
+                let index = citation.u64("content_index").unwrap_or_default();
+                checked(usize::try_from(index).unwrap_or(usize::MAX))?
+            };
+            let Some(kind) = self.blocks.get(&index) else {
+                let what = "Cohere cited a block the reply never opened; dropping it";
+                out.note(Note::Item(what, index));
+                continue;
+            };
+            let cited = match kind {
+                Kind::Text | Kind::Closed { text: true } => citation_of(citation),
+                _ => None,
+            };
+            if citations.len() == 1 {
+                if let Some(cited) = cited {
+                    out.cite(index, cited);
+                }
+                return out.edit(index, |item| {
+                    if let Some(raw) = list(item, "citations") {
+                        raw.push(citation.clone());
+                    }
+                });
             }
-        })
+            let (wired, raw) = batched.entry(index).or_default();
+            wired.extend(cited);
+            raw.push(citation.clone());
+        }
+        for (index, (wired, raw)) in batched {
+            if !wired.is_empty() {
+                out.set_citations(index, wired);
+            }
+            out.edit(index, |item| {
+                if let Some(citations) = list(item, "citations") {
+                    citations.extend(raw);
+                }
+            })?;
+        }
+        Ok(())
     }
 
     /// End the block at `index` as stated complete. Its item becomes the
     /// block's native unless it would replay nothing: blank text, or a call
     /// whose arguments are not a JSON object.
     fn stop(&mut self, index: usize, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-        let Some((kind, json)) = self.open.remove(&index) else {
+        let Some(kind) = self
+            .blocks
+            .get_mut(&index)
+            .filter(|kind| !matches!(kind, Kind::Closed { .. }))
+        else {
             return Err(ProviderError::Response(format!(
                 "Cohere ended block {index}, which is not open"
             )));
         };
-        out.edit(index, |item| {
-            let kept = match kind {
-                Kind::Text => !item.str("text").unwrap_or_default().trim().is_empty(),
-                Kind::Thinking | Kind::Plan | Kind::Opaque => true,
-                Kind::Call => {
-                    let arguments = if json.trim().is_empty() {
-                        "{}"
-                    } else {
-                        json.as_str()
-                    };
-                    let object = crate::json_utils::parse_tool_arguments(arguments)
-                        .is_ok_and(|parsed| parsed.is_object());
-                    if let Some(function) = item.get_mut("function").and_then(Value::as_object_mut)
-                    {
-                        function.insert("arguments".to_owned(), Value::from(arguments));
-                    }
-                    object
+        let text = matches!(kind, Kind::Text);
+        let open = std::mem::replace(kind, Kind::Closed { text });
+        Self::finish_block(index, open, false, out)
+    }
+
+    /// A message end alone cannot complete a call with partial arguments.
+    fn finish_block(
+        index: usize,
+        kind: Kind,
+        implicit: bool,
+        out: &mut Out<'_, Completion>,
+    ) -> Result<(), ProviderError> {
+        match kind {
+            Kind::Closed { .. } => return Ok(()),
+            Kind::Call(json) if !is_whole_object(&json) => {
+                if implicit {
+                    return Ok(());
                 }
-            };
-            if !kept {
-                *item = Value::Null;
+                out.edit(index, |item| *item = Value::Null)?;
             }
-        })?;
+            Kind::Call(json) => out.edit(index, |item| {
+                if let Some(function) = item.get_mut("function").and_then(Value::as_object_mut) {
+                    let arguments = if json.trim().is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        json
+                    };
+                    function.insert("arguments".to_owned(), Value::String(arguments));
+                }
+            })?,
+            Kind::Text => out.edit(index, |item| {
+                if item.str("text").unwrap_or_default().trim().is_empty() {
+                    *item = Value::Null;
+                }
+            })?,
+            Kind::Thinking | Kind::Plan | Kind::Opaque => {}
+        }
         out.finish(index)
     }
 
@@ -346,24 +354,15 @@ impl ChatDecoder {
     /// it reports as usage include tokens Cohere does not bill.
     fn end(
         &mut self,
-        usage_value: Option<&Value>,
-        reason: Option<&str>,
+        fields: &Value,
         error: Option<&str>,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        let open: Vec<usize> = self
-            .open
-            .iter()
-            .filter(|(_, (kind, json))| {
-                *kind != Kind::Call
-                    || json.trim().is_empty()
-                    || crate::json_utils::parse_tool_arguments(json).is_ok_and(|v| v.is_object())
-            })
-            .map(|(index, _)| *index)
-            .collect();
-        for index in open {
-            self.stop(index, &mut out)?;
+        for (index, kind) in std::mem::take(&mut self.blocks) {
+            Self::finish_block(index, kind, true, &mut out)?;
         }
+        let reason = fields.str("finish_reason");
+        let usage_value = fields.get("usage");
         let error = error
             .filter(|error| !error.is_empty())
             .map(str::to_owned)
@@ -389,76 +388,42 @@ impl ChatDecoder {
     /// makes, then ended.
     fn whole(
         &mut self,
-        reply: &Value,
+        mut reply: Value,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         self.message_id = reply.str("id").map(str::to_owned);
         // Cohere's error body, sent with a success status, as `classify` kept it.
         if let Value::String(body) = reply {
-            return Err(ProviderError::from_provider_body(body.clone()));
+            return Err(ProviderError::from_provider_body(body));
         }
-        let message = reply.get("message").unwrap_or(&Value::Null);
+        let mut message = reply
+            .get_mut("message")
+            .map(Value::take)
+            .unwrap_or_default();
         // The plan leads, as it streams first.
-        if let Some(plan) = message.str(PLAN).filter(|plan| !plan.is_empty()) {
-            self.plan(plan, &mut out)?;
+        if message.str(PLAN).is_some_and(|plan| !plan.is_empty()) {
+            self.grow(PLAN_INDEX, &message, &mut out)?;
             self.stop(PLAN_INDEX, &mut out)?;
         }
         // A part or call that is not an object states nothing to keep.
-        for (index, part) in message.arr("content").iter().enumerate() {
-            if let Some(part) = part.as_object() {
-                self.content(index, part.clone(), &mut out)?;
-                self.stop(index, &mut out)?;
-            }
-        }
-        for (index, call) in message.arr("tool_calls").iter().enumerate() {
-            if let Some(call) = call.as_object() {
-                self.call(index, call.clone(), &mut out)?;
-                self.stop(CALLS + index, &mut out)?;
-            }
-        }
-        let citations = message.arr("citations");
-        if citations.len() <= 1 {
-            for citation in citations {
-                self.cite(citation.clone(), &mut out)?;
-            }
-        } else {
-            let mut batched: BTreeMap<usize, (Vec<WireCitation>, Vec<Value>)> = BTreeMap::new();
-            for citation in citations {
-                let index = if citation.str("type") == Some("PLAN") {
-                    PLAN_INDEX
-                } else {
-                    checked(
-                        citation
-                            .u64("content_index")
-                            .map_or(Ok(0), usize::try_from)
-                            .unwrap_or(usize::MAX),
-                    )?
-                };
-                let Some(kind) = self.started.get(&index) else {
-                    let what = "Cohere cited a block the reply never opened; dropping it";
-                    out.note(Note::Item(what, index));
-                    continue;
-                };
-                let entry = batched.entry(index).or_default();
-                if *kind == Kind::Text
-                    && let Some(cited) = citation_of(citation)
-                {
-                    entry.0.push(cited);
+        if let Some(Value::Array(parts)) = message.get_mut("content") {
+            for (index, part) in parts.drain(..).enumerate() {
+                if let Value::Object(part) = part {
+                    self.content(index, part, &mut out)?;
+                    self.stop(index, &mut out)?;
                 }
-                entry.1.push(citation.clone());
-            }
-            for (index, (wired, raw)) in batched {
-                if !wired.is_empty() {
-                    out.set_citations(index, wired);
-                }
-                out.edit(index, |item| {
-                    if let Some(list) = list(item, "citations") {
-                        list.extend(raw);
-                    }
-                })?;
             }
         }
-        self.end(reply.get("usage"), reply.str("finish_reason"), None, out)
+        if let Some(Value::Array(calls)) = message.get_mut("tool_calls") {
+            for (index, call) in calls.drain(..).enumerate() {
+                if let Value::Object(call) = call {
+                    self.call(index, call, &mut out)?;
+                    self.stop(CALLS + index, &mut out)?;
+                }
+            }
+        }
+        self.cite(message.arr("citations"), &mut out)?;
+        self.end(&reply, None, out)
     }
 }
 
@@ -578,54 +543,34 @@ impl Decoder<Completion> for ChatDecoder {
         event: ChatEvent,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
+        let message = event.message();
+        let field = |key: &str| message.get(key).unwrap_or(&Value::Null);
         match event.kind() {
-            "" => return self.whole(&event.fields, out),
+            "" => return self.whole(event.fields, out),
             "message-start" => self.message_id = event.fields.str("id").map(str::to_owned),
             "content-start" => {
-                let part = event.message("content").cloned().unwrap_or_default();
+                let part = field("content").as_object().cloned().unwrap_or_default();
                 self.content(event.index()?, part, &mut out)?;
             }
-            "content-delta" => {
-                let empty = Map::new();
-                let delta = event.message("content").unwrap_or(&empty);
-                self.grow(event.index()?, delta, &mut out)?;
-            }
+            "content-delta" => self.grow(event.index()?, field("content"), &mut out)?,
             "content-end" => self.stop(event.index()?, &mut out)?,
-            "tool-plan-delta" => {
-                if let Some(text) = event
-                    .fields
-                    .at("/delta/message/tool_plan")
-                    .and_then(Value::as_str)
-                {
-                    self.plan(text, &mut out)?;
-                }
-            }
+            "tool-plan-delta" => self.grow(PLAN_INDEX, message, &mut out)?,
             "tool-call-start" => {
-                let call = event.message("tool_calls").cloned().unwrap_or_default();
+                let call = field("tool_calls").as_object().cloned().unwrap_or_default();
                 self.call(event.index()?, call, &mut out)?;
             }
             "tool-call-delta" => {
-                let fragment = event
-                    .fields
-                    .at("/delta/message/tool_calls/function/arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                self.arguments(CALLS + event.index()?, fragment, &mut out)?;
+                self.grow(CALLS + event.index()?, field("tool_calls"), &mut out)?
             }
             "tool-call-end" => self.stop(CALLS + event.index()?, &mut out)?,
             "citation-start" => {
-                if let Some(citation) = event.message("citations") {
-                    self.cite(Value::Object(citation.clone()), &mut out)?;
+                if let Some(citation) = message.get("citations").filter(|value| value.is_object()) {
+                    self.cite(std::slice::from_ref(citation), &mut out)?;
                 }
             }
             "message-end" => {
-                let delta = event.fields.get("delta");
-                return self.end(
-                    delta.and_then(|delta| delta.get("usage")),
-                    delta.and_then(|delta| delta.str("finish_reason")),
-                    delta.and_then(|delta| delta.str("error")),
-                    out,
-                );
+                let delta = event.fields.get("delta").unwrap_or(&Value::Null);
+                return self.end(delta, delta.str("error"), out);
             }
             // `citation-end` and `debug`: the classifier passes only the
             // listed tags.

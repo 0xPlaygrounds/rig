@@ -475,7 +475,7 @@ fn a_queued_messages_tab_is_spacing() {
     use rig_ecs::inbox::{DeliveryMode, Incoming};
     let message = Incoming::new("a\tb\n\tc", DeliveryMode::Queue);
     let mut lines = Vec::new();
-    super::inbox_lines(&[&message], &Theme::default(), &mut lines);
+    super::inbox_message(&message, &Theme::default(), &mut lines);
     let rows: Vec<String> = lines
         .iter()
         .flat_map(|line| crate::wrap::wrap(&line.line, 80))

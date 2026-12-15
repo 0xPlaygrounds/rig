@@ -317,30 +317,14 @@ pub(crate) fn attach_in_place(
     dropped
 }
 
-/// Checkpoint stride (in chars or UTF-16 code units) used to resolve multiple
-/// citations against non-ASCII text in linear time.
+/// Each entry records the UTF-16 and byte offsets after another stride of
+/// Unicode scalar values. Both units share one pass and one sparse table.
 const CHECKPOINT_STRIDE: usize = 64;
 
 enum SpanIndex {
     Ascii,
     Single,
-    Checkpoints {
-        chars: Option<Vec<(usize, usize)>>,
-        utf16: Option<Vec<(usize, usize)>>,
-    },
-}
-
-fn build_checkpoints(text: &str, step: impl Fn(char) -> usize) -> Vec<(usize, usize)> {
-    let mut table = Vec::with_capacity(text.len() / CHECKPOINT_STRIDE + 1);
-    let (mut units, mut next) = (0usize, 0usize);
-    for (at, ch) in text.char_indices() {
-        if units >= next {
-            table.push((units, at));
-            next = units + CHECKPOINT_STRIDE;
-        }
-        units += step(ch);
-    }
-    table
+    Checkpoints(Vec<(usize, usize)>),
 }
 
 impl SpanIndex {
@@ -348,26 +332,19 @@ impl SpanIndex {
         if text.is_ascii() {
             return Self::Ascii;
         }
-        if wire.len() <= 1 {
+        let mut spans = wire.iter().filter_map(|citation| citation.span.as_ref());
+        if wire.len() <= 1 || spans.all(|span| span.unit == SpanUnit::Bytes) {
             return Self::Single;
         }
-        let (mut need_chars, mut need_utf16) = (false, false);
-        for citation in wire {
-            if let Some(span) = &citation.span {
-                match span.unit {
-                    SpanUnit::Bytes => {}
-                    SpanUnit::Chars => need_chars = true,
-                    SpanUnit::Utf16 => need_utf16 = true,
-                }
+        let mut table = Vec::with_capacity(text.len() / CHECKPOINT_STRIDE);
+        let mut utf16 = 0;
+        for (i, (byte, ch)) in text.char_indices().enumerate() {
+            utf16 += ch.len_utf16();
+            if (i + 1).is_multiple_of(CHECKPOINT_STRIDE) {
+                table.push((utf16, byte + ch.len_utf8()));
             }
         }
-        if !need_chars && !need_utf16 {
-            return Self::Single;
-        }
-        Self::Checkpoints {
-            chars: need_chars.then(|| build_checkpoints(text, |_| 1)),
-            utf16: need_utf16.then(|| build_checkpoints(text, char::len_utf16)),
-        }
+        Self::Checkpoints(table)
     }
 
     fn resolve_pair(
@@ -377,30 +354,43 @@ impl SpanIndex {
         start: usize,
         end: usize,
     ) -> Option<(usize, usize)> {
-        if start > end {
+        if start > end || end > text.len() {
             return None;
         }
-        let lookup = |table: &[(usize, usize)]| {
-            let pos = table
-                .partition_point(|&(units, _)| units <= start)
-                .saturating_sub(1);
-            table.get(pos).copied().unwrap_or((0, 0))
+        let utf16 = match (self, unit) {
+            (Self::Ascii, _) | (_, SpanUnit::Bytes) => return Some((start, end)),
+            (_, SpanUnit::Chars) => false,
+            (_, SpanUnit::Utf16) => true,
         };
-        match (self, unit) {
-            (_, SpanUnit::Bytes) | (Self::Ascii, SpanUnit::Chars | SpanUnit::Utf16) => {
-                (end <= text.len()).then_some((start, end))
+        let (mut seen, mut byte) = (0, 0);
+        let mut advance = |target| {
+            // Skip whole strides even for a long span. Without a table the
+            // second lookup continues where the first stopped.
+            if let Self::Checkpoints(table) = self {
+                let strides = if utf16 {
+                    table.partition_point(|&(offset, _)| offset <= target)
+                } else {
+                    target / CHECKPOINT_STRIDE
+                };
+                if strides > 0 {
+                    let &(offset, at) = table.get(strides - 1)?;
+                    seen = if utf16 {
+                        offset
+                    } else {
+                        strides * CHECKPOINT_STRIDE
+                    };
+                    byte = at;
+                }
             }
-            (Self::Single, SpanUnit::Chars) => offset_pair(text, 0, 0, start, end, |_| 1),
-            (Self::Single, SpanUnit::Utf16) => offset_pair(text, 0, 0, start, end, char::len_utf16),
-            (Self::Checkpoints { chars, .. }, SpanUnit::Chars) => {
-                let (unit_base, byte_base) = lookup(chars.as_deref()?);
-                offset_pair(text, byte_base, unit_base, start, end, |_| 1)
+            let mut chars = text.get(byte..)?.chars();
+            while seen < target {
+                let ch = chars.next()?;
+                byte += ch.len_utf8();
+                seen += if utf16 { ch.len_utf16() } else { 1 };
             }
-            (Self::Checkpoints { utf16, .. }, SpanUnit::Utf16) => {
-                let (unit_base, byte_base) = lookup(utf16.as_deref()?);
-                offset_pair(text, byte_base, unit_base, start, end, char::len_utf16)
-            }
-        }
+            (seen == target).then_some(byte)
+        };
+        Some((advance(start)?, advance(end)?))
     }
 }
 
@@ -451,51 +441,6 @@ fn resolve_with(text: &str, span: &WireSpan, index: &SpanIndex) -> Result<Span, 
         return Err("the span covers other text than the provider quoted");
     }
     Ok(Span { start, end })
-}
-
-/// Byte offsets of `(start, end)` units (`start <= end`), scanning from
-/// `(byte_base, unit_base)` in a single pass where each character advances by
-/// `step(ch)`.
-fn offset_pair(
-    text: &str,
-    byte_base: usize,
-    unit_base: usize,
-    start: usize,
-    end: usize,
-    step: impl Fn(char) -> usize,
-) -> Option<(usize, usize)> {
-    let tail = text.get(byte_base..)?;
-    let mut start_byte = (unit_base == start).then_some(byte_base);
-    let mut end_byte = (unit_base == end).then_some(byte_base);
-    if let (Some(s), Some(e)) = (start_byte, end_byte) {
-        return Some((s, e));
-    }
-    let mut seen = unit_base;
-    for (rel, ch) in tail.char_indices() {
-        let abs = byte_base + rel;
-        if start_byte.is_none() {
-            if seen == start {
-                start_byte = Some(abs);
-            } else if seen > start {
-                return None;
-            }
-        }
-        if seen == end {
-            end_byte = Some(abs);
-            break;
-        }
-        if seen > end {
-            return None;
-        }
-        seen += step(ch);
-    }
-    if start_byte.is_none() && seen == start {
-        start_byte = Some(text.len());
-    }
-    if end_byte.is_none() && seen == end {
-        end_byte = Some(text.len());
-    }
-    Some((start_byte?, end_byte?))
 }
 
 #[cfg(test)]
