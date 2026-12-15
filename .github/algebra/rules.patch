@@ -1787,7 +1787,7 @@ index e9b80e6dc..309dd0e70 100644
      }
 
 diff --git a/crates/rig-core/src/providers/openai/options.rs b/crates/rig-core/src/providers/openai/options.rs
-index d920324cd..f268cd172 100644
+index d920324cd..9dfb0467d 100644
 --- a/crates/rig-core/src/providers/openai/options.rs
 +++ b/crates/rig-core/src/providers/openai/options.rs
 @@ -9,6 +9,6 @@ use serde_json::{Map, Value, json};
@@ -2071,15 +2071,21 @@ index d920324cd..f268cd172 100644
 +            parallel_tool_calls: &|parallel, _| match self {
                  OpenRouter(_) | Mistral | Groq(_) | Xai(..) | Venice | LlamaCpp | Codex
                  | Copilot => send_parallel(parallel),
-@@ -912,6 +894,6 @@ impl Compatible<'_> {
+@@ -912,11 +894,11 @@ impl Compatible<'_> {
                  MiMo => Mapping::unsupported("MiMo has no `parallel_tool_calls` parameter"),
                  Doubleword => Mapping::unsupported(NO_DOUBLEWORD),
 -            }),
 -            top_p: Mapping::of(top_p, |p| match self {
 +            },
-+            top_p: &|p, _| match self {
++            top_p: &|p, fields| match self {
                  Moonshot(endpoint) => Mapping::unsupported(endpoint.moonshot_refusal()),
                  Zai if !(0.01..=1.0).contains(&p) => {
+                     Mapping::unsupported("Z.AI takes `top_p` from 0.01 to 1.0")
+                 }
+-                MiMo if !matches!(reasoning, Some(Reasoning::Off)) => {
++                MiMo if !matches!(fields.reasoning.as_ref(), Some(Reasoning::Off)) => {
+                     Mapping::unsupported("MiMo fixes `top_p` at 0.95 while thinking")
+                 }
 @@ -941,6 +923,6 @@ impl Compatible<'_> {
                  | Doubleword
                  | Copilot => send("top_p", p),
