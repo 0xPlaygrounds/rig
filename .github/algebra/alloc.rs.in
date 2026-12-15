@@ -114,3 +114,75 @@ fn stored_continuation_projection() {
         }
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn streaming_projection() -> Result<()> {
+    use rig_agent::{
+        agent::{AgentHook, HookAction, HookContext, ModelTurnFinished, RetryRequest},
+        test_utils::MockStreamEvent as Event,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Inspect(Arc<AtomicUsize>);
+    impl AgentHook for Inspect {
+        async fn on_model_turn_finished(
+            &self,
+            _: &HookContext,
+            event: ModelTurnFinished<'_>,
+        ) -> HookAction<RetryRequest> {
+            self.0.fetch_add(event.content.len(), Ordering::Relaxed);
+            HookAction::Continue
+        }
+    }
+    for (bytes, count) in [(32, 0usize), (65536, 0), (32, 1), (32, 64)] {
+        for observed in [false, true] {
+            for trial in 0..4 {
+                let text = "x".repeat(bytes);
+                let mut script = vec![];
+                if count != 0 {
+                    let mut calls: Vec<_> = (0..count)
+                        .map(|x| Event::tool_call(format!("c-{x}"), "add", json!({"x":x,"y":1})))
+                        .collect();
+                    calls.push(Event::final_response_with_total_tokens(7));
+                    script.push(calls);
+                }
+                script.push(vec![
+                    Event::text(text.clone()),
+                    Event::final_response_with_total_tokens(11),
+                ]);
+                let model = Model::from_stream_turns(script);
+                let agent = AgentBuilder::new(model.clone())
+                    .tool(MockAddTool)
+                    .max_turns(2)
+                    .build();
+                let seen = Arc::new(AtomicUsize::new(0));
+                let mut run = agent.prompt("go");
+                if observed {
+                    run = run.add_hook(Inspect(seen.clone()));
+                }
+                let mut shown = 0;
+                let before = ALLOCATED.get();
+                let reply = run.stream_text(|s| shown += s.len()).await?;
+                let allocated = ALLOCATED.get() - before;
+                ensure!(shown == bytes && reply.output() == text);
+                ensure!(seen.load(Ordering::Relaxed) == if observed { count + 1 } else { 0 });
+                ensure!(model.request_count() == if count == 0 { 1 } else { 2 });
+                ensure!(
+                    reply
+                        .messages
+                        .iter()
+                        .map(|m| m.results().count())
+                        .sum::<usize>()
+                        == count
+                );
+                if trial != 0 {
+                    println!("stream {bytes} {count} {observed} {trial} {allocated}");
+                }
+            }
+        }
+    }
+    Ok(())
+}

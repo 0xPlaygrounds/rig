@@ -111,6 +111,21 @@ jobs:
           for suite in pairing model-chat caller; do
             grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/out/$suite.log" || fail=1
           done
+          if [[ '${{ matrix.revision }}' == head ]]; then
+            out="$RUNNER_TEMP/out"
+            for arm in original ledger move; do
+              if [[ $arm != original ]]; then git apply --index "$src/parts/$arm.patch"; fi
+              printf '%s\0' crates/rig-agent/src/agent/engine.rs crates/rig-agent/src/run/streamed.rs | "$RUNNER_TEMP/meter/target/debug/rig-meter" --top=0 > "$out/$arm-parts.tsv"
+              cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --lib -- run::streamed:: agent::streaming:: 2>&1 | tee "$out/$arm-parts.log" || fail=1
+              for probe in a_second_rejection_still an_invalid_end_in_read_ahead a_partial_literal_can_rename; do
+                grep -E "^test .*${probe}.* \.\.\. ok$" "$out/$arm-parts.log" || fail=1
+              done
+              cargo test --locked -p rig-agent --features derive,test-utils --test alloc streaming_projection -- --nocapture 2>&1 | tee "$out/$arm-alloc.log" || fail=1
+              grep -Eq '^test result: ok\. 1 passed' "$out/$arm-alloc.log" || fail=1
+              if [[ $arm != original ]]; then git apply --index -R "$src/parts/$arm.patch"; fi
+              git diff --exit-code HEAD --
+            done
+          fi
           exit "$fail"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

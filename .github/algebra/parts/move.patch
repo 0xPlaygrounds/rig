@@ -1,0 +1,361 @@
+diff --git a/crates/rig-agent/src/agent/engine.rs b/crates/rig-agent/src/agent/engine.rs
+index 07bb23e05..bddc1950c 100644
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -1,6 +1,7 @@
+ //! Shared agent drive loop, tool dispatch, and turn settlement. The engine
+ //! advances the sans-I/O [`AgentRun`] with unary or streamed model replies.
+
++use std::borrow::Cow;
+ use std::collections::{BTreeMap, VecDeque};
+ use std::ops::ControlFlow;
+ use std::sync::{
+@@ -351,11 +352,10 @@ pub(super) fn drive_agent(
+                                         Ok(ControlFlow::Break(invalid)) => {
+                                             // A rejected end can still be a cut-off proposal. Look only
+                                             // through immediately available items, retaining their order.
+-                                            while !matches!(ahead.back(), Some(None)) {
+-                                                match futures::FutureExt::now_or_never(stream.next()) {
+-                                                    Some(item) => ahead.push_back(item),
+-                                                    None => break,
+-                                                }
++                                            while !matches!(ahead.back(), Some(None))
++                                                && let Some(item) = futures::FutureExt::now_or_never(stream.next())
++                                            {
++                                                ahead.push_back(item);
+                                             }
+                                             let partial = stream.partial();
+                                             let cut = matches!(ahead.back(), Some(None))
+@@ -364,8 +364,7 @@ pub(super) fn drive_agent(
+                                                 assembler.keep_pending_cut_off()
+                                             } else {
+                                                 let partial = assembler.partial_with_buffered(
+-                                                    &partial,
+-                                                    ahead.iter().flatten().filter_map(|item| item.as_ref().ok()),
++                                                    Cow::Owned(partial), ahead.iter().flatten().flatten(),
+                                                 );
+                                                 let action = if has_hooks {
+                                                     let context = run.streamed_invalid_tool_call_context(&partial, &invalid);
+@@ -403,7 +402,11 @@ pub(super) fn drive_agent(
+                                 let Some(assembler) = assembler else { break 'attempt None };
+                                 let turn = assembler.finish(response);
+                                 last_response_id = response.response_id().map(str::to_owned);
+-                                last_final_choice = std::mem::replace(&mut response.choice, turn.choice.clone());
++                                last_final_choice = std::mem::take(&mut response.choice);
++                                // Only hooks and content telemetry read the scope's resolved choice.
++                                if has_hooks || runner.config.record_telemetry_content {
++                                    response.choice = turn.choice.clone();
++                                }
+                                 if let Err(err) = run.streamed_turn(turn) {
+                                     break 'attempt Some(err);
+                                 }
+diff --git a/crates/rig-agent/src/run/streamed.rs b/crates/rig-agent/src/run/streamed.rs
+index a719d160c..8dd38b4bf 100644
+--- a/crates/rig-agent/src/run/streamed.rs
++++ b/crates/rig-agent/src/run/streamed.rs
+@@ -12,13 +12,15 @@
+ //! ```
+
+ use std::{
++    borrow::Cow,
++    cell::LazyCell,
+     collections::{BTreeMap, VecDeque},
+     ops::ControlFlow,
+ };
+
+ use serde::{Deserialize, Serialize};
+
+-use rig_core::completion::Message;
++use rig_core::completion::{CompletionResponse, Message};
+ use rig_core::error::ProviderError;
+ use rig_core::message::{AssistantContent, AssistantMessage, ToolCall, ToolName};
+ use rig_core::streaming::{Item, Part, PartKind, StreamEvent};
+@@ -90,66 +92,50 @@ impl PartialStreamedTurn {
+         &self,
+         current_tool_call: Option<ToolCall>,
+     ) -> (Vec<AssistantContent>, Option<usize>) {
+-        let current_slot = self.pending_tool_calls.len();
++        // Only the response can supply a replayable provider item.
+         let mut calls: VecDeque<_> = self
+             .pending_tool_calls
+             .iter()
+-            .cloned()
++            .map(|c| ToolCall::new(c.id.clone(), c.function.clone()))
+             .chain(current_tool_call)
+             .enumerate()
+             .collect();
+         let mut content = Vec::new();
+         let mut current = None;
+-        let mut push_call = |content: &mut Vec<AssistantContent>,
+-                             (slot, call): (usize, ToolCall)| {
+-            if slot == current_slot {
+-                current = Some(content.len());
+-            }
+-            content.push(AssistantContent::ToolCall(call));
+-        };
++        let mut push =
++            |content: &mut Vec<AssistantContent>, (slot, mut call): (usize, ToolCall), native| {
++                if slot == self.pending_tool_calls.len() {
++                    current = Some(content.len());
++                }
++                call.native = native;
++                content.push(AssistantContent::ToolCall(call));
++            };
+         for part in &self.content {
+-            match part {
+-                AssistantContent::ToolCall(call) => {
+-                    let same_id = |(_, peer): &(usize, ToolCall)| peer.id == call.id;
+-                    let Some(at) = calls.iter().position(same_id) else {
+-                        continue;
+-                    };
+-                    // Reordered duplicate ids need the resolved function to keep
+-                    // an invalid call from taking a validated peer's position.
+-                    let first = calls
+-                        .get(at)
+-                        .is_some_and(|(_, c)| c.function == call.function);
+-                    let at = if first
+-                        || self
+-                            .content
+-                            .iter()
+-                            .filter_map(AssistantContent::as_tool_call)
+-                            .filter(|peer| peer.id == call.id)
+-                            .nth(1)
+-                            .is_none()
+-                    {
+-                        at
+-                    } else if let Some(exact) = calls
+-                        .iter()
+-                        .position(|peer| same_id(peer) && peer.1.function == call.function)
+-                    {
+-                        exact
+-                    } else {
+-                        continue;
+-                    };
+-                    let Some((slot, mut kept)) = calls.remove(at) else {
+-                        continue;
+-                    };
+-                    kept.native.clone_from(&call.native);
+-                    push_call(&mut content, (slot, kept));
++            let AssistantContent::ToolCall(call) = part else {
++                if !part.is_blank() {
++                    content.push(part.clone());
+                 }
+-                part if !part.is_blank() => content.push(part.clone()),
+-                _ => {}
++                continue;
++            };
++            // A unique id can match across a repair. With repeated ids,
++            // only the resolved function can distinguish reordered peers.
++            let unique = LazyCell::new(|| {
++                self.content
++                    .iter()
++                    .filter_map(AssistantContent::as_tool_call)
++                    .filter(|c| c.id == call.id)
++                    .nth(1)
++                    .is_none()
++            });
++            let at = calls.iter().position(|(_, peer)| {
++                peer.id == call.id && (peer.function == call.function || *unique)
++            });
++            if let Some(kept) = at.and_then(|i| calls.remove(i)) {
++                push(&mut content, kept, call.native.clone());
+             }
+         }
+-        for (slot, mut call) in calls {
+-            call.native = None;
+-            push_call(&mut content, (slot, call));
++        for kept in calls {
++            push(&mut content, kept, None);
+         }
+         (content, current)
+     }
+@@ -361,20 +347,18 @@ impl StreamedTurnAssembler {
+                 }
+                 | StreamEvent::Arguments { .. }),
+             ) => {
+-                let index = event.part().index();
++                let call = self
++                    .open_calls
++                    .entry(event.part().index())
++                    .or_insert_with(|| OpenCall::Held(Vec::new()));
+                 if let StreamEvent::Start { name, .. } = &event {
+-                    let call = match name {
++                    *call = match name {
+                         Some(name) if self.policy.allows(name.as_str()) => {
+                             OpenCall::Live(name.clone())
+                         }
+                         _ => OpenCall::Held(Vec::new()),
+                     };
+-                    self.open_calls.insert(index, call);
+                 }
+-                let call = self
+-                    .open_calls
+-                    .entry(index)
+-                    .or_insert_with(|| OpenCall::Held(Vec::new()));
+                 return Ok(ControlFlow::Continue(match call {
+                     OpenCall::Live(name) => {
+                         forward(Vec::new(), Some(Item::Event(event)), Some(name))
+@@ -442,7 +426,7 @@ impl StreamedTurnAssembler {
+             part,
+             content: AssistantContent::ToolCall(call.clone()),
+         };
+-        self.ended_calls.push(EndedCall {
++        let ended = self.ended_calls.push_mut(EndedCall {
+             part,
+             call,
+             ignored: false,
+@@ -450,9 +434,7 @@ impl StreamedTurnAssembler {
+         forward(
+             prefix,
+             Some(Item::Event(end)),
+-            self.ended_calls
+-                .last()
+-                .map(|ended| &ended.call.function.name),
++            Some(&ended.call.function.name),
+         )
+     }
+
+@@ -461,30 +443,21 @@ impl StreamedTurnAssembler {
+     /// ([`Streamed::partial`](rig_core::streaming::Streamed::partial)).
+     /// For a replay with repeated ids, include exactly the calls ingested
+     /// through this end, in part order within each id.
+-    pub fn partial_turn(
+-        &self,
+-        partial: &rig_core::completion::CompletionResponse,
+-    ) -> PartialStreamedTurn {
+-        self.partial_with_buffered(partial, std::iter::empty())
++    pub fn partial_turn(&self, partial: &CompletionResponse) -> PartialStreamedTurn {
++        self.partial_with_buffered(Cow::Borrowed(partial), std::iter::empty())
+     }
+
+     pub(crate) fn partial_with_buffered<'a>(
+         &'a self,
+-        partial: &rig_core::completion::CompletionResponse,
++        partial: Cow<'_, CompletionResponse>,
+         buffered: impl Iterator<Item = &'a Item<StreamEvent>>,
+     ) -> PartialStreamedTurn {
+-        // Lookahead has already folded these calls into the response. Reserve
+-        // their occurrences without publishing them in the rejected turn.
+-        let unseen = buffered.filter_map(|item| match item {
+-            Item::Event(StreamEvent::End {
+-                part,
+-                content: AssistantContent::ToolCall(call),
+-            }) => Some((*part, call)),
+-            _ => None,
+-        });
+         PartialStreamedTurn {
+             head: partial.continued(Vec::new()),
+-            content: self.resolved(&partial.choice, unseen),
++            content: match partial {
++                Cow::Borrowed(p) => self.resolved(p.choice.iter().map(Cow::Borrowed), buffered),
++                Cow::Owned(p) => self.resolved(p.choice.into_iter().map(Cow::Owned), buffered),
++            },
+             pending_tool_calls: self
+                 .ended_calls
+                 .iter()
+@@ -498,8 +471,11 @@ impl StreamedTurnAssembler {
+     /// into: its choice in response order, with the calls this turn ignored
+     /// left out and the ones it repaired renamed. Calls sharing an id must
+     /// occur in part order within that id.
+-    pub fn finish(self, response: &rig_core::completion::CompletionResponse) -> StreamedTurn {
+-        let choice = self.resolved(&response.choice, std::iter::empty());
++    pub fn finish(self, response: &CompletionResponse) -> StreamedTurn {
++        let choice = self.resolved(
++            response.choice.iter().map(Cow::Borrowed),
++            std::iter::empty(),
++        );
+         // An ignored call shifts positions, so mark them in the resolved choice.
+         let cuts: Vec<_> = response.cut_off_calls().collect();
+         let cut_off = choice
+@@ -520,11 +496,20 @@ impl StreamedTurnAssembler {
+
+     /// A wire can reorder the choice, but issues distinct ids. A replay
+     /// may repeat an id, in which case its occurrences follow part order.
+-    fn resolved<'a>(
++    fn resolved<'a, 'b>(
+         &'a self,
+-        choice: &[AssistantContent],
+-        unseen: impl Iterator<Item = (Part, &'a ToolCall)>,
++        choice: impl Iterator<Item = Cow<'b, AssistantContent>>,
++        buffered: impl Iterator<Item = &'a Item<StreamEvent>>,
+     ) -> Vec<AssistantContent> {
++        // Read-ahead has already folded these ends. Reserve their places
++        // like ignored calls without publishing them in the rejected turn.
++        let unseen = buffered.filter_map(|item| match item {
++            Item::Event(StreamEvent::End {
++                part,
++                content: AssistantContent::ToolCall(call),
++            }) => Some((*part, call, true)),
++            _ => None,
++        });
+         let pending = self
+             .pending_invalid
+             .as_ref()
+@@ -534,29 +519,27 @@ impl StreamedTurnAssembler {
+             .iter()
+             .map(|ended| (ended.part, &ended.call, ended.ignored))
+             .chain(pending)
+-            .chain(unseen.map(|(part, call)| (part, call, true)))
++            .chain(unseen)
+             .collect();
+         ended
+             .make_contiguous()
+             .sort_unstable_by_key(|(part, ..)| *part);
+         choice
+-            .iter()
+-            .filter_map(|content| {
+-                let AssistantContent::ToolCall(call) = content else {
+-                    return Some(content.clone());
+-                };
+-                let Some((_, ended, ignored)) = ended
+-                    .iter()
+-                    .position(|(_, c, _)| c.id == call.id)
+-                    .and_then(|at| ended.remove(at))
+-                else {
+-                    return Some(content.clone());
+-                };
+-                (!ignored).then(|| {
+-                    let mut call = call.clone();
+-                    call.function.name.clone_from(&ended.function.name);
+-                    AssistantContent::ToolCall(call)
+-                })
++            .filter_map(|mut content| {
++                if let Some(call) = content.as_tool_call()
++                    && let Some(at) = ended.iter().position(|(_, c, _)| c.id == call.id)
++                    && let Some((_, end, ignored)) = ended.remove(at)
++                {
++                    if ignored {
++                        return None;
++                    }
++                    if call.function.name != end.function.name
++                        && let AssistantContent::ToolCall(call) = content.to_mut()
++                    {
++                        call.function.name.clone_from(&end.function.name);
++                    }
++                }
++                Some(content.into_owned())
+             })
+             .collect()
+     }
+diff --git a/crates/rig-agent/src/run/streamed/tests.rs b/crates/rig-agent/src/run/streamed/tests.rs
+index 14894865c..8b86e24cb 100644
+--- a/crates/rig-agent/src/run/streamed/tests.rs
++++ b/crates/rig-agent/src/run/streamed/tests.rs
+@@ -356,7 +356,7 @@ fn an_invalid_end_in_read_ahead_still_reserves_its_earlier_peer() {
+     let mut asm = assembler();
+     let mut ahead = VecDeque::from([end(5), end(1)]);
+     assert!(asm.ingest(end(u32::MAX)).expect("last end").is_break());
+-    let first = asm.partial_with_buffered(&reply, ahead.iter());
++    let first = asm.partial_with_buffered(Cow::Owned(reply.clone()), ahead.iter());
+     assert_eq!(first.content, [middle.clone(), later.clone(), typo.clone()]);
+     ignore_pending(&mut asm);
+     assert!(
+@@ -364,7 +364,7 @@ fn an_invalid_end_in_read_ahead_still_reserves_its_earlier_peer() {
+             .expect("second end")
+             .is_break()
+     );
+-    let second = asm.partial_with_buffered(&reply, ahead.iter());
++    let second = asm.partial_with_buffered(Cow::Owned(reply.clone()), ahead.iter());
+     assert_eq!(second.head, reply.continued(Vec::new()));
+     assert_eq!(second.content, [middle, typo, later]);
+     assert!(second.pending_tool_calls.is_empty());
