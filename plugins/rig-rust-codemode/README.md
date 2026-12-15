@@ -109,6 +109,9 @@ its generated lockfile across source edits. Changing its generated manifest
 starts a fresh resolution without clearing compiled artifacts. For pinned
 versions across calls use your own project with `cargo` and `--locked`.
 
+Inline execution requires one distinct executable for the generated package's
+binary. If `build.target` selects multiple platforms, use a single target or
+pass `--target` to a direct Cargo command. Rig never chooses by event order.
 Each program runs from a private copy after releasing its build slot.
 The first build fetches
 `serde` and `serde_json` for `rig_host`, and needs crates.io. A launcher

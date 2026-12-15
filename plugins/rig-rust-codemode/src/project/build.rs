@@ -1,7 +1,7 @@
 //! Cargo's build event stream for an inline program. Direct Cargo calls
 //! return the command's own output without interpreting it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,7 +31,11 @@ impl Project {
         rig_tools::blocking(move || {
             let cwd = shell.launcher.cwd.as_deref().unwrap_or(Path::new("."));
             slot.write(&code, &dependencies, cwd)?;
-            let manifest = slot.dir.join("Cargo.toml");
+            let manifest = slot
+                .dir
+                .join("Cargo.toml")
+                .canonicalize()
+                .map_err(prepare_error)?;
             let args = [
                 OsStr::new("build"),
                 OsStr::new("--quiet"),
@@ -48,25 +52,13 @@ impl Project {
                 .map_err(|error| {
                     ToolExecutionError::other(format!("Could not run cargo: {error}"))
                 })?;
-            let mut binary = None;
+            let mut artifacts = Artifacts::new(&manifest, &slot.name);
             let (ended, diagnostics) = shell.capture(|emit| {
-                let mut record = Vec::new();
                 let end = cargo.run(None, |line| {
-                    match line {
-                        OutputLine::Out(bytes) => {
-                            record.extend_from_slice(&bytes);
-                            if record.ends_with(b"\n") {
-                                artifact(&record, &slot.name, &mut binary, emit);
-                                record.clear();
-                            }
-                        }
-                        err => emit(err),
-                    }
+                    artifacts.push(line, emit);
                     true
                 });
-                if !record.is_empty() {
-                    artifact(&record, &slot.name, &mut binary, emit);
-                }
+                artifacts.flush(emit);
                 end
             });
             let ended = ended.map_err(|error| {
@@ -80,10 +72,10 @@ impl Project {
                     "The program did not build:\n{diagnostics}"
                 )));
             }
-            let binary = binary.ok_or_else(|| {
-                ToolExecutionError::other(format!("cargo reported no program\n{diagnostics}"))
-            })?;
-            let launched = self.launch(&binary).map_err(|error| {
+            let binary = artifacts
+                .executable()
+                .map_err(|why| ToolExecutionError::other(format!("{why}\n{diagnostics}")))?;
+            let launched = self.launch(binary).map_err(|error| {
                 ToolExecutionError::other(format!(
                     "Could not copy the program to run: {error}\n{diagnostics}"
                 ))
@@ -98,6 +90,7 @@ impl Project {
 #[serde(tag = "reason", rename_all = "kebab-case")]
 enum Event {
     CompilerArtifact {
+        manifest_path: PathBuf,
         target: Target,
         executable: Option<PathBuf>,
     },
@@ -111,18 +104,72 @@ struct Target {
     kind: Vec<String>,
 }
 
-fn artifact(
-    bytes: &[u8],
-    name: &str,
-    binary: &mut Option<PathBuf>,
-    emit: &mut dyn FnMut(OutputLine),
-) {
-    match serde_json::from_slice(bytes) {
-        Ok(Event::CompilerArtifact {
-            target,
-            executable: Some(path),
-        }) if target.name == name && target.kind.iter().any(|k| k == "bin") => *binary = Some(path),
-        Ok(_) => {}
-        Err(_) => emit(OutputLine::Out(bytes.to_vec())),
+/// Cargo records can span several process output pieces. Only stdout carries
+/// the protocol. An interleaved compiler diagnostic never joins a JSON record.
+struct Artifacts<'a> {
+    manifest: &'a Path,
+    name: &'a str,
+    partial: Vec<u8>,
+    programs: BTreeSet<PathBuf>,
+}
+
+impl<'a> Artifacts<'a> {
+    fn new(manifest: &'a Path, name: &'a str) -> Self {
+        Self {
+            manifest,
+            name,
+            partial: Vec::new(),
+            programs: BTreeSet::new(),
+        }
+    }
+
+    fn push(&mut self, line: OutputLine, emit: &mut dyn FnMut(OutputLine)) {
+        let OutputLine::Out(bytes) = line else {
+            return emit(line);
+        };
+        if self.partial.is_empty() {
+            self.partial = bytes;
+        } else {
+            self.partial.extend_from_slice(&bytes);
+        }
+        if self.partial.ends_with(b"\n") {
+            self.flush(emit);
+        }
+    }
+
+    fn flush(&mut self, emit: &mut dyn FnMut(OutputLine)) {
+        if self.partial.is_empty() {
+            return;
+        }
+        let bytes = std::mem::take(&mut self.partial);
+        match serde_json::from_slice(&bytes) {
+            Ok(Event::CompilerArtifact {
+                manifest_path,
+                target,
+                executable: Some(path),
+            }) if manifest_path == self.manifest
+                && target.name == self.name
+                && target.kind.iter().any(|k| k == "bin") =>
+            {
+                self.programs.insert(path);
+            }
+            Ok(_) => {}
+            Err(_) => emit(OutputLine::Out(bytes)),
+        }
+    }
+
+    fn executable(&self) -> Result<&Path, &'static str> {
+        if self.programs.len() > 1 {
+            return Err(
+                "cargo reported multiple executables for the inline program; select a single build target or use `cargo` with `--target`",
+            );
+        }
+        self.programs
+            .first()
+            .map(PathBuf::as_path)
+            .ok_or("cargo reported no program")
     }
 }
+
+#[cfg(test)]
+mod tests;
