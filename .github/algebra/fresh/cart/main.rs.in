@@ -162,7 +162,8 @@ mod fixture {
         assert_eq!(
             actual.len(),
             turns.len(),
-            "unexpected call history: {actual:?}"
+            "unexpected call history: {actual:?}; required {turns:?}; sent {:?}",
+            request.chat_history
         );
         for (seen, expected) in actual.iter().zip(turns) {
             assert_eq!(
