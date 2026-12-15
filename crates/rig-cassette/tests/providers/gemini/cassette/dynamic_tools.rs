@@ -26,7 +26,7 @@ async fn build_tool_index(
     // ToolSet::schemas() returns registration order, so the recorded
     // embedding batch replays deterministically.
     let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(toolset.schemas().expect("tool schemas should build"))
+        .documents(toolset.schemas())
         .expect("documents should be added")
         .build()
         .await

@@ -128,7 +128,7 @@ async fn main() -> Result<(), anyhow::Error> {
     toolset.add_retrieved_tool(Add)?;
     toolset.add_retrieved_tool(Subtract)?;
     let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(toolset.schemas()?)?
+        .documents(toolset.schemas())?
         .build()
         .await?;
 

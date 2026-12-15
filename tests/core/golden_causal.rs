@@ -102,7 +102,7 @@ async fn over_host(host: Host) -> EffectLog {
     handlers.record_to(recorder.clone());
     let server = ToolServer::new()
         .owner("golden")
-        .registered_tool(
+        .tool(
             RegisteredTool::from_handler(Lookup {
                 nesting: host.nesting,
                 model_key: model_key.clone(),

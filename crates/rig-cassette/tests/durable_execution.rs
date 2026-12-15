@@ -296,7 +296,7 @@ async fn resumes_identically(scenario: Scenario, tools_before_stop: usize) {
     let resumed_agent = AgentBuilder::over_handlers(handlers.clone(), OWNER, model_key)
         .tool_server_handle({
             let server = rig_agent::tool::server::ToolServer::new().run();
-            server.add_registered_tool(
+            server.add_tool(
                 rig_agent::tool::RegisteredTool::from_handler(tool_replayer)
                     .expect("a tool-family replayer"),
             );
@@ -445,7 +445,7 @@ async fn a_hooks_decision_is_program_not_record() {
             let mut builder = AgentBuilder::over_handlers(handlers.clone(), OWNER, model_key)
                 .tool_server_handle({
                     let server = rig_agent::tool::server::ToolServer::new().run();
-                    server.add_registered_tool(
+                    server.add_tool(
                         rig_agent::tool::RegisteredTool::from_handler(tool_replayer).expect("tool"),
                     );
                     server

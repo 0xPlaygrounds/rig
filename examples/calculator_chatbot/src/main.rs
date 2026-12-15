@@ -230,7 +230,7 @@ async fn main() -> Result<(), anyhow::Error> {
         .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
         .erase();
     let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(toolset.schemas()?)?
+        .documents(toolset.schemas())?
         .build()
         .await?;
 

@@ -149,11 +149,11 @@ pub mod tool {
 
     #[cfg(feature = "agent")]
     #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-    pub use rig_agent::tool::{RegisteredTool, ToolCatalog, ToolSet};
+    pub use rig_agent::tool::{ToolCatalog, ToolSet};
     pub use rig_core::tool::builtin;
     pub use rig_core::tool::{
-        CancelReason, CancelScope, CancelToken, ContextValue, DynamicTool, Review, ReviewEnd, Tool,
-        ToolContext, ToolContextError, ToolEmbedding, tool_definition, tool_name,
+        CancelReason, CancelScope, CancelToken, ContextValue, DynamicTool, RegisteredTool, Review,
+        ReviewEnd, Tool, ToolContext, ToolContextError, ToolEmbedding, tool_definition, tool_name,
     };
     pub use rig_core::tool::{
         IntoToolOutput, ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult,

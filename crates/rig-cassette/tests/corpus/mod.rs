@@ -1029,9 +1029,9 @@ impl Replay {
                 }
             };
             if program.retrievable.contains(&name) {
-                retrievable.add_registered_tool(tool);
+                retrievable.add_tool(tool);
             } else {
-                server = server.registered_tool(tool);
+                server = server.tool(tool);
             }
         }
         if let Some(sample) = program.retrieved_tools {

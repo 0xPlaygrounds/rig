@@ -494,7 +494,7 @@ async fn refresh_does_not_replace_a_newer_local_registration() {
     let handle = ToolServer::new().run();
     let (client, server_task) = connect(server, handler(&handle)).await;
 
-    handle.add_dynamic_tool(make_dynamic_tool("alpha", "Local alpha"));
+    handle.add_tool(make_dynamic_tool("alpha", "Local alpha"));
     server_control
         .set_tools(vec![make_tool("refresh_complete", "Refresh sentinel")])
         .await;
@@ -645,7 +645,7 @@ async fn mcp_tool_preserves_provider_definition() {
     });
     let client = McpConnection::new(ClientConfig::default().serve((cfs, c2s)).await.unwrap());
     let handle = ToolServer::new()
-        .dynamic_tool(McpTool::new(tool, &client).try_into().expect("tool name"))
+        .tool(DynamicTool::try_from(McpTool::new(tool, &client)).expect("tool name"))
         .run();
     let defs = handle.tool_defs(None).await.unwrap();
     assert_eq!(defs.len(), 1);
@@ -673,7 +673,7 @@ async fn disconnected_directly_registered_mcp_tool_is_retired_on_dispatch() {
     });
     let client = McpConnection::new(ClientConfig::default().serve((cfs, c2s)).await.unwrap());
     let handle = ToolServer::new()
-        .dynamic_tool(McpTool::new(tool, &client).try_into().expect("tool name"))
+        .tool(DynamicTool::try_from(McpTool::new(tool, &client)).expect("tool name"))
         .run();
 
     client.close().await;
@@ -754,11 +754,10 @@ async fn builder_rmcp_tools_thread_timeout_into_registered_tools() {
 
     // Every requested tool is registered against the shared client...
     let agent = AgentBuilder::new(Model::text("ok"))
-        .dynamic_tools(
+        .tools(
             [tool("a"), tool("b")]
                 .into_iter()
-                .map(|tool| DynamicTool::try_from(McpTool::new(tool, &client)).expect("tool name"))
-                .collect(),
+                .map(|tool| DynamicTool::try_from(McpTool::new(tool, &client)).expect("tool name")),
         )
         .build();
     let definitions = agent.tool_server_handle().tool_defs(None).await.unwrap();
@@ -772,7 +771,7 @@ async fn builder_rmcp_tools_thread_timeout_into_registered_tools() {
 
     // ...and the configured timeout actually bounds a hanging call.
     let agent = AgentBuilder::new(Model::text("ok"))
-        .dynamic_tools(vec![
+        .tools(vec![
             DynamicTool::try_from(
                 McpTool::new(tool("hang_forever"), &client)
                     .with_timeout(Duration::from_millis(200)),
@@ -848,7 +847,7 @@ fn a_timeout_off_the_tokio_runtime_answers_without_panicking() {
     });
     let tool = Tool::new("hang", String::new(), Arc::new(serde_json::Map::new()));
     let mut tools = ToolSet::default();
-    tools.add_dynamic_tool(
+    tools.add_tool(
         DynamicTool::try_from(
             McpTool::new(tool, &client).with_timeout(Some(Duration::from_millis(10))),
         )

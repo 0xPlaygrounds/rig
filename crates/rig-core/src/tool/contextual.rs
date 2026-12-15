@@ -119,10 +119,12 @@ where
             "null" => serde_json::from_str("{}").map_err(|_| original),
             _ => Err(original),
         })
-        .map_err(|error| {
-            ToolExecutionError::invalid_args(format!("failed to parse tool arguments: {error}"))
-                .with_source(error)
-        })
+        .map_err(invalid_arguments)
+}
+
+fn invalid_arguments(error: serde_json::Error) -> ToolExecutionError {
+    ToolExecutionError::invalid_args(format!("failed to parse tool arguments: {error}"))
+        .with_source(error)
 }
 
 /// Reports whether a tool's owner still serves it. Registries check lazily on
@@ -170,6 +172,43 @@ pub struct DynamicTool {
 }
 
 impl DynamicTool {
+    /// Define a runtime tool whose callback determines both the argument schema
+    /// and the decoder. Returns an error for an empty name.
+    ///
+    /// ```
+    /// use rig_core::tool::DynamicTool;
+    /// #[derive(serde::Deserialize, schemars::JsonSchema)]
+    /// struct Add { x: i32, y: i32 }
+    /// let add = DynamicTool::typed("add", "Add x and y", |a: Add| async move { Ok(a.x + a.y) })?;
+    /// let run = |x| futures::executor::block_on(add.run(serde_json::json!({"x": x, "y": 4})));
+    /// assert_eq!(run(3.0)?.as_json(), Some(&serde_json::json!(7)));
+    /// assert!(run(3.5).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn typed<A, O, F>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        callback: impl Fn(A) -> F + WasmCompatSend + WasmCompatSync + 'static,
+    ) -> Result<Self, crate::message::EmptyToolName>
+    where
+        A: schemars::JsonSchema + serde::de::DeserializeOwned,
+        F: Future<Output = Result<O, ToolExecutionError>> + WasmCompatSend + 'static,
+        O: IntoToolOutput,
+    {
+        Ok(Self::new(
+            ToolName::new(name)?,
+            description,
+            super::args_schema::<A>(),
+            move |args| {
+                let call = super::decode_args(&args).map(&callback);
+                Box::pin(async move {
+                    let future = call.map_err(invalid_arguments)?;
+                    future.await?.into_tool_output()
+                })
+            },
+        ))
+    }
+
     /// Define a tool from a context-free callback over owned arguments.
     pub fn new<F>(
         name: ToolName,

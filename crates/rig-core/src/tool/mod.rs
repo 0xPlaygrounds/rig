@@ -18,6 +18,7 @@ pub mod feedback;
 mod footprint;
 pub mod managed;
 mod output;
+mod registration;
 mod result;
 mod review;
 pub mod schema;
@@ -36,6 +37,7 @@ pub use facts::{
 pub use footprint::{Scope, Touches};
 pub use managed::{ManagedToolSink, ManagedToolToken};
 pub use output::{IntoToolOutput, ToolOutput};
+pub use registration::RegisteredTool;
 pub use result::{ToolErrorKind, ToolExecutionError, ToolResult};
 pub use review::{Review, ReviewEnd};
 pub use schema::{OptionalArguments, apply_optional_arguments, args_schema, args_schema_with};

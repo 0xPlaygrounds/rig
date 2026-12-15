@@ -140,7 +140,7 @@ async fn fixture(scenario: Scenario, timeout: Option<Duration>) -> Fixture {
     );
     let tool = McpTool::new(definition, &connection).with_timeout(timeout);
     let handle = ToolServer::new()
-        .dynamic_tool(tool.try_into().expect("tool name"))
+        .tool(rig_core::tool::DynamicTool::try_from(tool).expect("tool name"))
         .run();
     Fixture {
         handle,
@@ -512,7 +512,7 @@ async fn a_declared_output_schema_answers_with_structured_content_alone() {
     let tool = rig_core::tool::DynamicTool::try_from(McpTool::new(definition, &fixture.connection))
         .expect("tool name");
 
-    let output = rig_agent::tool::RegisteredTool::from_dynamic(tool)
+    let output = rig_agent::tool::RegisteredTool::from(tool)
         .execute("{}".to_owned(), &mut ToolContext::new())
         .await
         .into_result()

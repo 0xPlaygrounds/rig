@@ -18,11 +18,11 @@ fn dynamic(name: &str) -> DynamicTool {
 #[tokio::test]
 async fn catalog_matches_definitions_and_dispatches_by_name() {
     let mut set = ToolSet::default();
-    set.add_dynamic_tool(dynamic("alpha"));
-    set.add_dynamic_tool(dynamic("beta"));
+    set.add_tool(dynamic("alpha"));
+    set.add_tool(dynamic("beta"));
     let always_exposed = set.tool_definitions();
     let mut retrieval_only = ToolSet::default();
-    retrieval_only.add_dynamic_tool(dynamic("gamma"));
+    retrieval_only.add_tool(dynamic("gamma"));
     set.add_retrievable_tools(retrieval_only);
 
     let catalog = set.catalog();
@@ -45,8 +45,8 @@ async fn snapshot_pins_definitions_and_handlers_across_replacement_and_removal()
     use std::sync::Arc;
 
     let handle = ToolServer::new()
-        .dynamic_tool(dynamic("add"))
-        .dynamic_tool(dynamic("beta"))
+        .tool(dynamic("add"))
+        .tool(dynamic("beta"))
         .run();
     let ids = ["beta".into(), "missing".into(), "beta".into()];
     let mut catalog = handle.snapshot_with_dynamic(&ids);
@@ -88,7 +88,7 @@ async fn an_owned_execution_matches_the_borrowed_one_and_is_static() {
     }
 
     let mut set = ToolSet::default();
-    set.add_dynamic_tool(dynamic("alpha"));
+    set.add_tool(dynamic("alpha"));
     let catalog = set.catalog();
 
     let alpha = catalog.get("alpha").expect("advertised");

@@ -114,7 +114,7 @@ async fn tools_keep_their_connection_open_until_they_are_dropped() {
     drop(connection);
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let output = rig_agent::tool::RegisteredTool::from_dynamic(fetch.clone())
+    let output = rig_agent::tool::RegisteredTool::from(fetch.clone())
         .execute("{}".to_owned(), &mut ToolContext::new())
         .await
         .into_result()
@@ -141,11 +141,11 @@ async fn model_names_differ_from_the_mcp_names_sent_to_each_server() {
         DynamicTool::try_from(tool).expect("tool name")
     };
     let handle = ToolServer::new()
-        .dynamic_tool(alias(
+        .tool(alias(
             first.tools().await.expect("tools").remove(0),
             "first_fetch",
         ))
-        .dynamic_tool(alias(
+        .tool(alias(
             second.tools().await.expect("tools").remove(0),
             "second_fetch",
         ))
@@ -199,7 +199,7 @@ async fn call_meta_is_derived_from_the_arguments_sent() {
             Some(meta)
         });
     let handle = ToolServer::new()
-        .dynamic_tool(DynamicTool::try_from(tool).expect("tool name"))
+        .tool(DynamicTool::try_from(tool).expect("tool name"))
         .run();
 
     let mut run_meta = RequestMetaObject::new();

@@ -26,7 +26,7 @@ async fn context_propagates_into_sub_agent() {
         MockTurn::text("outer done"),
     ]);
     let outer = AgentBuilder::new(outer_model)
-        .dynamic_tool(inner.into_tool().expect("tool name"))
+        .tool(inner.into_tool().expect("tool name"))
         .build();
 
     let mut context = ToolContext::new();

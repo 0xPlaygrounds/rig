@@ -30,7 +30,7 @@ use crate::{
     agent::{AgentHook, CompletionCallEvent, HookAction, HookContext, RequestPatch},
     completion::message::ToolChoice,
     tool::{
-        DynamicTool, Tool, ToolSet,
+        RegisteredTool, ToolSet,
         server::{ToolServer, ToolServerHandle},
     },
 };
@@ -565,22 +565,14 @@ impl AgentBuilder {
         self
     }
 
-    /// Add a typed tool.
-    pub fn tool<T>(self, tool: T) -> Self
-    where
-        T: Tool + 'static,
-    {
+    /// Add a typed tool, dynamic tool or existing registration.
+    pub fn tool(self, tool: impl Into<RegisteredTool>) -> Self {
         self.map_tools(|tools| tools.tool(tool))
     }
 
-    /// Add a runtime-defined tool.
-    pub fn dynamic_tool(self, tool: DynamicTool) -> Self {
-        self.map_tools(|tools| tools.dynamic_tool(tool))
-    }
-
-    /// Add runtime-defined tools.
-    pub fn dynamic_tools(self, tools: Vec<DynamicTool>) -> Self {
-        self.map_tools(|server| server.dynamic_tools(tools))
+    /// Add tools in iteration order.
+    pub fn tools<T: Into<RegisteredTool>>(self, tools: impl IntoIterator<Item = T>) -> Self {
+        self.map_tools(|server| server.tools(tools))
     }
 
     /// Add retrievable tools chosen per request by `index`.

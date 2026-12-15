@@ -1,4 +1,4 @@
-use rig::extractor::ExtractorBuilder;
+use rig::AgentBuilder;
 use rig::providers::gemini::{self, Gemini};
 use rig::{
     Embed, embeddings::EmbeddingsBuilder, vector_store::in_memory_store::InMemoryVectorStore,
@@ -93,14 +93,14 @@ async fn main() -> Result<(), anyhow::Error> {
     let vector_store = InMemoryVectorStore::from_documents(embeddings);
     // Create vector store index
     let index = vector_store.index(embedding_model);
-    let rag_extractor = ExtractorBuilder::<QuestionnaireResponses>::new(gemini_client.completion("gemini-2.5-flash"))
+    let rag_extractor = AgentBuilder::new(gemini_client.completion("gemini-2.5-flash"))
+        .dynamic_context(3, index) // Samples should match the number of questions
+        .extractor::<QuestionnaireResponses>()
         .append_preamble("
             You are a questionnaire assistant provided by the procurement department to assist the user in answering the questions.
             You are provided with the questions and based on the information available, you must answer the questions with the right format.
             Use the answer ID field to map the answer to the right question ID. Answer as much as possible without inventing information.
-            ")
-        .dynamic_context(3, index) // Samples should match the number of questions
-        .build();
+            ");
 
     // Prompt the agent and print the response
     let response = rag_extractor.extract(APPLICANT_INFO).await?.output;

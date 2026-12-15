@@ -14,7 +14,7 @@ use indexmap::IndexMap;
 
 use rig_core::completion::ToolDefinition;
 
-use super::registry::RegisteredTool;
+use super::RegisteredTool;
 
 /// The tools one request advertises, with the exact registrations that
 /// serve them: a call runs the registration the catalog pinned, even after

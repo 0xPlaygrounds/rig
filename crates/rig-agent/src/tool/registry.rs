@@ -8,205 +8,13 @@
 
 use std::sync::Arc;
 
+use super::catalog::ToolCatalog;
 use indexmap::IndexMap;
-use rig_core::serve::adapters::ToolAdapter;
-use rig_core::serve::{ErasedHandler, Serve};
 use rig_core::{
     completion::ToolDefinition,
-    effect::{
-        EffectKind, Family, FamilyDescriptor, Key, ToolCallRequest, ToolEmbeddingDescriptor,
-        tool_key,
-    },
-    embeddings::{embed::EmbedError, tool::ToolSchema},
-    error::{ErrorKind, ErrorReport},
-    message::ToolName,
-    tool::{
-        DynamicTool, Tool, ToolContext, ToolEmbedding, ToolExecutionError, ToolLiveness,
-        ToolResult, tool_definition,
-    },
+    embeddings::tool::ToolSchema,
+    tool::{RegisteredTool, ToolContext, ToolEmbedding, ToolExecutionError, ToolResult},
 };
-
-use super::catalog::ToolCatalog;
-
-/// One registration: the tool's serde description, the key it is (or will
-/// be) served under, and the erased handler a table takes. Cloning shares the
-/// handler.
-#[derive(Clone)]
-pub struct RegisteredTool {
-    definition: Arc<ToolDefinition>,
-    embedding: Option<ToolEmbeddingDescriptor>,
-    key: Key<ToolCallRequest>,
-    handler: ErasedHandler,
-    liveness: ToolLiveness,
-}
-
-impl std::fmt::Debug for RegisteredTool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RegisteredTool")
-            .field("name", &self.definition.name)
-            .field("key", &self.key)
-            .field("retrievable", &self.embedding.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-impl RegisteredTool {
-    /// Register a typed tool.
-    pub fn from_tool<T>(tool: T) -> Self
-    where
-        T: Tool + 'static,
-    {
-        Self::from_adapter(ToolAdapter::new(tool))
-    }
-
-    /// Register a retrievable tool with embedding context in its descriptor.
-    /// Returns an error if the context cannot be serialized.
-    pub fn from_retrievable<T>(tool: T) -> Result<Self, serde_json::Error>
-    where
-        T: ToolEmbedding + 'static,
-    {
-        Ok(Self::from_adapter(ToolAdapter::retrievable(tool)?))
-    }
-
-    fn from_adapter<T: Tool + 'static>(adapter: ToolAdapter<T>) -> Self {
-        Self::from_parts(
-            tool_definition(adapter.tool()),
-            adapter.embedding().cloned(),
-            ErasedHandler::new(adapter),
-            ToolLiveness::default(),
-        )
-    }
-
-    /// Register a runtime-defined tool.
-    pub fn from_dynamic(tool: DynamicTool) -> Self {
-        let (definition, handler, liveness) = tool.into_parts();
-        Self::from_parts(definition, None, handler, liveness)
-    }
-
-    /// Register a handler under its descriptor's key.
-    /// Returns `HandlerUnavailable` if the descriptor is not tool-family.
-    pub fn from_handler(handler: impl Serve + 'static) -> Result<Self, ErrorReport> {
-        let descriptor = handler.descriptor();
-        let FamilyDescriptor::Tool {
-            name,
-            description,
-            parameters,
-            embedding,
-        } = descriptor.family
-        else {
-            return Err(ErrorReport::new(
-                ErrorKind::HandlerUnavailable,
-                format!(
-                    "handler `{}` serves the {} family, not tool_call",
-                    descriptor.key,
-                    descriptor.family.family()
-                ),
-            ));
-        };
-        let name = ToolName::new(name).map_err(|_| {
-            ErrorReport::new(
-                ErrorKind::HandlerUnavailable,
-                format!(
-                    "handler `{}` serves a tool with an empty name",
-                    descriptor.key
-                ),
-            )
-        })?;
-        Ok(Self {
-            definition: Arc::new(ToolDefinition::new(name, description, parameters)),
-            embedding,
-            key: Key::new_unchecked(descriptor.key),
-            handler: ErasedHandler::new(handler),
-            liveness: ToolLiveness::default(),
-        })
-    }
-
-    /// Whether this registration is served under the default `tool:<name>`
-    /// key (a registry that pins generations re-keys only those).
-    pub(crate) fn has_default_key(&self) -> bool {
-        *self.key.raw() == tool_key(&self.definition.name)
-    }
-
-    fn from_parts(
-        definition: ToolDefinition,
-        embedding: Option<ToolEmbeddingDescriptor>,
-        handler: ErasedHandler,
-        liveness: ToolLiveness,
-    ) -> Self {
-        let key = Key::new_unchecked(tool_key(&definition.name));
-        Self {
-            definition: Arc::new(definition),
-            embedding,
-            key,
-            handler,
-            liveness,
-        }
-    }
-
-    /// Serve this registration under `key` instead of the default
-    /// `tool:<name>` (a registry that pins generations does this).
-    pub fn with_key(mut self, key: Key<ToolCallRequest>) -> Self {
-        self.key = key;
-        self
-    }
-
-    /// The tool's name.
-    pub fn name(&self) -> String {
-        self.definition.name.to_string()
-    }
-
-    /// The key the handler is served under: a tool key, proven at
-    /// construction (the descriptor was checked to be tool-family).
-    pub fn key(&self) -> &Key<ToolCallRequest> {
-        &self.key
-    }
-
-    /// The erased handler.
-    pub fn handler(&self) -> &ErasedHandler {
-        &self.handler
-    }
-
-    /// Borrow the shared definition advertised to the model.
-    pub fn definition(&self) -> &Arc<ToolDefinition> {
-        &self.definition
-    }
-
-    /// The embedding context, for retrievable tools.
-    pub fn embedding(&self) -> Option<&ToolEmbeddingDescriptor> {
-        self.embedding.as_ref()
-    }
-
-    /// Whether the tool's owner still serves it (`true` without a probe).
-    pub fn is_live(&self) -> bool {
-        self.liveness.is_live()
-    }
-
-    /// Execute inline on a dispatch snapshot of inbound context. On completion,
-    /// replace result metadata with what the tool published, or an empty result
-    /// map if nothing was published. Inbound values remain unchanged; dropping
-    /// the future mid-call leaves the caller's entire context unchanged.
-    /// Handler errors and wrong-family outcomes become failed tool results.
-    pub async fn execute(&self, args: String, context: &mut ToolContext) -> ToolResult {
-        let name = self.definition.name.to_string();
-        // Context travels outside the serializable effect payload.
-        let published = rig_core::tool::PublishedContext::new();
-        let outcome = rig_core::serve::serve_inline_with(
-            &self.handler,
-            EffectKind::ToolCall { name, args },
-            vec![
-                std::sync::Arc::new(context.for_dispatch()),
-                published.clone() as std::sync::Arc<dyn std::any::Any + Send + Sync>,
-            ],
-        )
-        .await;
-        // What the tool published is this call's result metadata; a handler
-        // that published nothing (or never ran) leaves an empty result map.
-        context.accept_dispatch_result(published.take().unwrap_or_default());
-        outcome
-            .and_then(ToolCallRequest::unwrap)
-            .unwrap_or_else(|report| ToolResult::failed(report.into()))
-    }
-}
 
 /// One entry of a [`ToolSet`]: the registration plus whether it is
 /// advertised on every request or only when retrieved.
@@ -225,35 +33,20 @@ pub struct ToolSet {
     pub(crate) tools: IndexMap<String, ToolRegistration>,
 }
 
-impl ToolSet {
-    /// A set from typed tools.
-    pub fn from_tools<T>(tools: Vec<T>) -> Self
-    where
-        T: Tool + 'static,
-    {
+impl<T: Into<RegisteredTool>> FromIterator<T> for ToolSet {
+    fn from_iter<I: IntoIterator<Item = T>>(tools: I) -> Self {
         let mut set = Self::default();
         for tool in tools {
             set.add_tool(tool);
         }
         set
     }
+}
 
+impl ToolSet {
     /// Whether a tool named `name` is registered.
     pub fn contains(&self, name: &str) -> bool {
         self.tools.contains_key(name)
-    }
-
-    /// Register a typed tool; returns its name.
-    pub fn add_tool<T>(&mut self, tool: T) -> String
-    where
-        T: Tool + 'static,
-    {
-        self.add_registered_tool(RegisteredTool::from_tool(tool))
-    }
-
-    /// Register a runtime-defined tool; returns its name.
-    pub fn add_dynamic_tool(&mut self, tool: DynamicTool) -> String {
-        self.add_registered_tool(RegisteredTool::from_dynamic(tool))
     }
 
     /// Register a retrievable tool; returns its name. A context that does
@@ -262,12 +55,12 @@ impl ToolSet {
     where
         T: ToolEmbedding + 'static,
     {
-        RegisteredTool::from_retrievable(tool)
-            .map(|registered| self.add_registered_tool(registered))
+        RegisteredTool::from_retrievable(tool).map(|registered| self.add_tool(registered))
     }
 
-    /// Register an already-built registration; returns its name.
-    pub fn add_registered_tool(&mut self, tool: RegisteredTool) -> String {
+    /// Register a typed tool, dynamic tool or existing registration; returns its name.
+    pub fn add_tool(&mut self, tool: impl Into<RegisteredTool>) -> String {
+        let tool = tool.into();
         let name = tool.name();
         let registration = ToolRegistration {
             tool,
@@ -415,9 +208,8 @@ impl ToolSet {
     }
 
     /// The embedding schemas of the retrievable registrations.
-    pub fn schemas(&self) -> Result<Vec<ToolSchema>, EmbedError> {
-        Ok(self
-            .tools
+    pub fn schemas(&self) -> Vec<ToolSchema> {
+        self.tools
             .iter()
             .filter_map(|(name, registration)| {
                 registration.tool.embedding().map(|embedding| ToolSchema {
@@ -426,7 +218,7 @@ impl ToolSet {
                     embedding_docs: embedding.embedding_docs.clone(),
                 })
             })
-            .collect())
+            .collect()
     }
 }
 

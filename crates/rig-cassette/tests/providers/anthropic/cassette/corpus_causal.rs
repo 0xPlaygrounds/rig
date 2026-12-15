@@ -62,7 +62,7 @@ async fn over_host(client: AnthropicModels, host: Host) -> rig::cassette::effect
     handlers.record_to(recorder.clone());
     let server = ToolServer::new()
         .owner("golden")
-        .registered_tool(
+        .tool(
             RegisteredTool::from_handler(Lookup {
                 nesting: Nesting {
                     child: NestedChild::Completion,

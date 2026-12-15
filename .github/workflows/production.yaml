@@ -1,0 +1,71 @@
+name: Production simplification controls
+on: pull_request
+permissions:
+  contents: read
+concurrency:
+  group: production-controls-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  measure:
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'refactor/essential-rig'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [base, head]
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      RIG_PROVIDER_TEST_MODE: replay
+      BASE: 7c944f3af54777739444b2984080e2d21725b399
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Measure production and consumer code
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          cp -R .github/production/meter "$RUNNER_TEMP/meter"
+          cp Cargo.lock "$RUNNER_TEMP/meter/"
+          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
+          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
+          "$meter" --check
+          rev=HEAD
+          if [[ '${{ matrix.revision }}' == base ]]; then rev="$BASE"; fi
+          git worktree add --detach "$RUNNER_TEMP/target-tree" "$rev"
+          cd "$RUNNER_TEMP/target-tree"
+          for scope in shipping consumers; do
+            flags=()
+            if [[ $scope == consumers ]]; then flags+=(--consumers); fi
+            git ls-files -z '*.rs' ':!.github/**' | "$meter" --top=0 "${flags[@]}" > "$RUNNER_TEMP/out/$scope.tsv"
+          done
+      - name: Repeat archived external tasks on real implementations
+        shell: bash
+        run: |
+          src="$GITHUB_WORKSPACE/.github/production"
+          cd "$RUNNER_TEMP/target-tree"
+          for probe in voice duplex relay_probe observe temporal vector-head; do cp "$src/$probe.rs.in" "crates/rig-core/tests/$probe.rs"; done
+          for probe in application veto; do cp "$src/$probe.rs.in" "crates/rig-agent/tests/$probe.rs"; done
+          cp "$src/plugin.rs.in" test-support/rig-harness-test-support/tests/plugin.rs
+          if [[ '${{ matrix.revision }}' == head ]]; then git apply "$src/app.patch"; fi
+          printf '%s\0' crates/rig-agent/tests/application.rs | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/application.tsv"
+          fail=0
+          cargo test --locked -p rig-core --features kit,test-utils --test voice --test duplex --test relay_probe --test observe --test temporal --test vector-head 2>&1 | tee "$RUNNER_TEMP/out/core.log" || fail=1
+          cargo test --locked -p rig-agent --features derive,test-utils --test application --test veto 2>&1 | tee "$RUNNER_TEMP/out/agent.log" || fail=1
+          cargo test --locked -p rig-harness-test-support --no-default-features --test plugin 2>&1 | tee "$RUNNER_TEMP/out/plugin.log" || fail=1
+          exit "$fail"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: controls-${{ matrix.revision }}
+          path: ${{ runner.temp }}/out
+          retention-days: 3
+          if-no-files-found: error

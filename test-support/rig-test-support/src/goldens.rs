@@ -539,7 +539,7 @@ pub async fn tool_index(
 {
     let model: rig_core::DynModel<rig_core::operation::Embedding> = model.into();
     let embeddings = rig_core::embeddings::EmbeddingsBuilder::new(model.clone())
-        .documents(toolset.schemas().expect("tool schemas should build"))
+        .documents(toolset.schemas())
         .expect("documents should be added")
         .build()
         .await
@@ -2077,7 +2077,7 @@ pub fn add_tool_under(
         rig_core::serve::ErasedHandler::new(rig_core::serve::adapters::ToolAdapter::new(Adder));
     rig_agent::tool::server::ToolServer::new()
         .owner("golden")
-        .registered_tool(
+        .tool(
             rig_agent::tool::RegisteredTool::from_handler(layers(adder))
                 .expect("a tool-family handler"),
         )

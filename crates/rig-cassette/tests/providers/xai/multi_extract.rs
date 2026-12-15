@@ -77,24 +77,24 @@ async fn batch_multi_extract_chain() -> Result<()> {
     with_xai_cassette_result(
         CassetteSpec::new("multi_extract/batch_multi_extract_chain").unordered(),
         |client| async move {
-            let names_extractor = rig::extractor::ExtractorBuilder::<Names>::new(client.completion(xai::GROK_3_MINI))
+            let names_extractor = rig::AgentBuilder::new(client.completion(xai::GROK_3_MINI))
+                .additional_params(serde_json::json!({ "store": false }))
+                .extractor::<Names>()
                 .append_preamble("Extract names from the given text.")
-                .retries(2)
+                .retries(2);
+            let topics_extractor = rig::AgentBuilder::new(client.completion(xai::GROK_3_MINI))
                 .additional_params(serde_json::json!({ "store": false }))
-                .build();
-            let topics_extractor = rig::extractor::ExtractorBuilder::<Topics>::new(client.completion(xai::GROK_3_MINI))
+                .extractor::<Topics>()
                 .append_preamble("Extract topics from the given text.")
-                .retries(2)
+                .retries(2);
+            let sentiment_extractor = rig::AgentBuilder::new(client.completion(xai::GROK_3_MINI))
                 .additional_params(serde_json::json!({ "store": false }))
-                .build();
-            let sentiment_extractor = rig::extractor::ExtractorBuilder::<Sentiment>::new(client.completion(xai::GROK_3_MINI))
+                .extractor::<Sentiment>()
                 .append_preamble(
                     "Extract sentiment and confidence from the given text. \
                      Return sentiment normalized to the range [-1.0, 1.0] and confidence normalized to [0.0, 1.0].",
                 )
-                .retries(2)
-                .additional_params(serde_json::json!({ "store": false }))
-                .build();
+                .retries(2);
 
             let inputs = vec![
                 "Ada Lovelace discussed analytical engines and early programming with Charles Babbage.",
