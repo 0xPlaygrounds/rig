@@ -14960,7 +14960,6 @@ dependencies = [
  "bevy_tasks",
  "futures",
  "futures-timer",
- "proc-macro2",
  "rig-basics",
  "rig-core",
  "rig-ecs",
@@ -14970,7 +14969,6 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "toml",
 ]
 

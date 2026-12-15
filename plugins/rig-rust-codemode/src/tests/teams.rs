@@ -118,12 +118,10 @@ fn review(root: &Path, plan: &str, dependencies: Value, blind: bool) {
 #[test]
 fn a_program_collects_native_reports_by_role() {
     let root = scratch_dir("rust-codemode-team");
-    review(
-        &root,
-        include_str!("../../examples/teams/typed.rs"),
-        json!({}),
-        false,
-    );
+    let plan = include_str!("../../examples/teams/typed.rs");
+    review(&root, plan, json!({}), false);
+    let blind = plan.replace("\"right\", Input::Shared", "\"right\", Input::Blind");
+    review(&root, &blind, json!({}), true);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -141,16 +139,33 @@ fn scene_references_control_which_workers_see_the_baseline() {
 
 #[test]
 fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches() {
+    let root = scratch_dir("rust-codemode-routes");
+    check_routes(&root, None, &["echo"]);
+    check_routes(&root, Some(RunTools::new([RUN_RUST, "task"])), &[]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn check_routes(root: &Path, run: Option<RunTools>, sibling_tools: &[&str]) {
     use rig_core::test_utils::{MockError, MockStreamEvent};
     use rig_harness::prelude::Settings;
     use rig_harness_test_support::scripted_models;
 
-    let root = scratch_dir("rust-codemode-routes");
-    let code = r#"
-        let left = std::thread::spawn(|| rig_host::delegate_on("claude-code/primary", "left", "Compare."));
-        let right = rig_host::delegate_on("muse/other", "right", "Review.")?;
-        println!("{} / {right}", left.join().map_err(|_| "lost left")??);
-    "#;
+    let code = r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
+        use rig_host::Worker;
+        let blind = Worker { model: Some("claude-code/primary"), tools: Some(&[]), ..Worker::default() };
+        let normal = Worker { model: Some("muse/other"), ..Worker::default() };
+        for denied in ["not_a_registered_tool", "withheld"] {
+            let tools = [denied];
+            let invalid = Worker { tools: Some(&tools), ..normal };
+            assert!(matches!(invalid.delegate("Invalid grant", "Do not run."), Err(rig_host::ToolError::Failed(_))));
+        }
+        let [left, right] = rig_host::parallel([
+            (blind, "left", "Compare."),
+            (normal, "right", "Review."),
+        ], |(worker, role, prompt)| worker.report(role, prompt, &[]));
+        println!("{} / {}", left?.text, right?.text);
+        Ok(())
+    }"#;
     let parent = Model::from_stream_turns([
         calls("rust", RUN_RUST, json!({"code":code})),
         reply("Done."),
@@ -163,7 +178,10 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
     let fallback = Model::from_stream_turns([reply("replacement")]);
     let other = Model::from_stream_turns([reply("original")]);
     let (mut app, wake) = app_on(&MemoryStore::default());
-    app.insert_resource(RigHome(Home::at(&root)))
+    if let Some(run) = run {
+        app.insert_resource(run);
+    }
+    app.insert_resource(RigHome(Home::at(root)))
         .insert_resource(scripted_models([
             ("codex/parent", &parent),
             ("claude-code/primary", &primary),
@@ -171,13 +189,20 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
             ("muse/other", &other),
         ]))
         .insert_resource(Settings::from_toml(
-            "[subagent_fallback]\n\"claude-code/primary\" = [\"grok-build/next\"]",
+            "[subagents]\ntools = [\"echo\", \"run_rust\"]\n[subagent_fallback]\n\"claude-code/primary\" = [\"grok-build/next\"]",
         ))
         .add_plugins((AgentPlugin, SessionLogPlugin, RustCodeModePlugin))
+        .add_open_tool("echo", "Echo text.", ToolOptions::default(), echo)
+        .add_open_tool("withheld", "Unavailable to this parent.", ToolOptions::default(), echo)
         .init_resource::<ToolOutputs>()
         .add_observer(log_tool_outputs);
     rig_harness::load::<SubagentsPlugin>(&mut app, "rig-basics", "path plugins/rig-basics");
-    let agent = spawn_root(app.world_mut(), ModelChoice("codex/parent".into())).id();
+    let access = ToolAccess::only([RUN_RUST, "task", "echo"]);
+    let agent = spawn_root(
+        app.world_mut(),
+        (ModelChoice("codex/parent".into()), access),
+    )
+    .id();
     app.finish();
     app.update();
     app.world_mut()
@@ -190,8 +215,28 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
         text.is_some_and(|t| t.contains("replacement / original") && t.contains("exit code 0")),
         "{text:?}"
     );
+    let mut parent_tools = vec![RUN_RUST, "task"];
+    parent_tools.extend_from_slice(sibling_tools);
+    parent_tools.sort_unstable();
+    assert_eq!(first_tools(&parent), parent_tools);
+    // No worker can inherit run_rust from the program. Explicit empty tools
+    // survive fallback. The sibling's default echo is subject to the run grant.
     for worker in [&primary, &fallback, &other] {
         assert_eq!(worker.request_count(), 1);
     }
-    let _ = std::fs::remove_dir_all(root);
+    assert!(first_tools(&primary).is_empty());
+    assert!(first_tools(&fallback).is_empty());
+    assert_eq!(first_tools(&other), sibling_tools);
+}
+
+fn first_tools(model: &Model<MockScript, MockRuntime>) -> Vec<String> {
+    let mut tools: Vec<_> = model
+        .requests()
+        .first()
+        .into_iter()
+        .flat_map(|request| &request.tools)
+        .map(|tool| tool.name.to_string())
+        .collect();
+    tools.sort_unstable();
+    tools
 }
