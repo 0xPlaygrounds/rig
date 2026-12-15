@@ -398,11 +398,7 @@ impl Transcript<'_> {
             return None;
         }
         let row = self.pane.on_screen.start + usize::from(at.y - self.pane.area.y);
-        let (raw, joint) = self
-            .pane
-            .transcript
-            .rows_in(&self.pane.parts, row..row + 1)
-            .next()?;
+        let (raw, joint) = self.pane.transcript.rows_in(row..row + 1).next()?;
         let raw = raw.to_string();
         if !self.matches_row(&raw, at.y) {
             return None;
@@ -418,7 +414,7 @@ impl Transcript<'_> {
     }
 
     fn line(&self, rows: Range<usize>) -> DrawnLine {
-        let source = self.pane.transcript.rows_in(&self.pane.parts, rows.clone());
+        let source = self.pane.transcript.rows_in(rows.clone());
         join_rows(rows, source.map(|(row, joint)| (row.to_string(), joint)))
     }
 
@@ -429,10 +425,10 @@ impl Transcript<'_> {
     ) -> Option<Range<(usize, usize)>> {
         let state = self.pane;
         if unit == SelectUnit::Block {
-            let block = state.transcript.block_rows(&state.parts, row)?;
+            let block = state.transcript.block_rows(row)?;
             return Some((block.start, 0)..(block.end, 0));
         }
-        let line = self.line(state.transcript.logical_rows(&state.parts, row)?);
+        let line = self.line(state.transcript.logical_rows(row)?);
         let start = *line.starts.get(row - line.rows.start)?;
         if unit == SelectUnit::WordOrLink && local.is_empty() {
             return None;
@@ -445,13 +441,13 @@ impl Transcript<'_> {
         let state = self.pane;
         let end_row = if span.end.1 == 0 {
             span.end.0
-        } else if let Some(rows) = state.transcript.logical_rows(&state.parts, span.end.0) {
+        } else if let Some(rows) = state.transcript.logical_rows(span.end.0) {
             rows.end
         } else {
             return;
         };
         let rows = span.start.0..end_row;
-        let source = state.transcript.rows_in(&state.parts, rows.clone());
+        let source = state.transcript.rows_in(rows.clone());
         let (mut line, mut byte, mut line_start) = (span.start.0, 0, out.text.len());
         for (row, (raw, joint)) in rows.zip(source) {
             let raw = raw.to_string();

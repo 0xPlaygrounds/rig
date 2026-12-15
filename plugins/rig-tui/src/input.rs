@@ -985,10 +985,7 @@ fn close(
 /// up from none selects the newest, down past the newest selects none. The
 /// item selected is brought on screen.
 fn select(up: bool, transcript: &mut Mut<TranscriptView>, state: &mut Mut<PaneState>) {
-    let items = state
-        .transcript
-        .marks_in(&state.parts)
-        .map(|(item, _)| item);
+    let items = state.transcript.marks_in().map(|(item, _)| item);
     let items: Vec<&TranscriptItem> = items.filter(|item| selectable(item)).collect();
     let at = (transcript.selected.as_ref())
         .and_then(|selected| items.iter().position(|item| *item == selected));

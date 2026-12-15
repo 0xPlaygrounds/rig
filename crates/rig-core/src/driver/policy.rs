@@ -1131,11 +1131,12 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
             Some(Err(error)) => (false, Err(error.clone())),
             None => (false, turn),
         };
+        let racing = sibling.is_some();
         let winner = match turn {
             Err(error) if !visible => {
                 attempt.finish(now, Err(&error));
                 let state = attempt.session.into_machine().state;
-                if sibling.is_some() {
+                if racing {
                     if error
                         .provider_response_status()
                         .is_some_and(|s| !s.is_success())
@@ -1148,41 +1149,31 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
                     (ProviderError::Stalled(_), Some(saved)) => *saved,
                     (error, _) => (error, state),
                 };
-                if let Some(replay) = self.replay(&error) {
-                    return Poll::Ready(replay);
-                }
-                *output = state;
-                return Poll::Ready(Decision::Publish(None, Err(error)));
+                return self.reject(error, false, || *output = state);
             }
             Ok(_) if self.exchange.mode == Mode::Unary => {
-                // Only routing metadata and the concluded response can escape the fold.
                 let ActiveAttempt { session, mut guard } = attempt;
                 let mut state = session.into_machine().state;
                 let response = <W::Op as Operation>::response_telemetry(&state);
                 let status = state.status;
                 let route = std::mem::take(&mut state.route);
                 let request_id = state.request_id.clone();
-                let result = state.conclude(&self.provider);
+                let publish = |response| {
+                    output.status = status;
+                    output.route = route;
+                    output.request_id = request_id;
+                    output.response = response;
+                };
+                let result = state.conclude(&self.provider, Ok(()));
                 guard.finish(
                     self.model.clock.now(),
                     status,
                     &response,
                     result.as_ref().map(|_| "ok"),
                 );
-                if let Err(error) = &result {
-                    if sibling.is_some() {
-                        return Poll::Pending;
-                    }
-                    if let Some(replay) = self.replay(error) {
-                        return Poll::Ready(replay);
-                    }
-                }
-                output.status = status;
-                output.route = route;
-                output.request_id = request_id;
                 match result {
-                    Ok(response) => output.response = Some(response),
-                    Err(error) => return Poll::Ready(Decision::Publish(None, Err(error))),
+                    Ok(response) => publish(Some(response)),
+                    Err(error) => return self.reject(error, racing, || publish(None)),
                 }
                 None
             }
@@ -1214,6 +1205,22 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
             launch,
             refusal: None,
         })
+    }
+
+    // Publish the failure's evidence only once its sibling and replay are ruled out.
+    fn reject(
+        &mut self,
+        error: ProviderError,
+        racing: bool,
+        publish: impl FnOnce(),
+    ) -> Poll<Decision<W>> {
+        if racing {
+            return Poll::Pending;
+        }
+        Poll::Ready(self.replay(&error).unwrap_or_else(|| {
+            publish();
+            Decision::Publish(None, Err(error))
+        }))
     }
 
     /// Select a replay and its delay, or return `None` to surface the original failure.
@@ -1354,11 +1361,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
 }
 
 impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
-    fn poll_turn(
-        &mut self,
-        cx: &mut Context<'_>,
-        _clock: &Instant,
-    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+    fn poll_turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         let turn = ready!(self.advance(cx));
         if let Stage::Committed(attempt) = &mut self.stage {
             if !attempt.finish_stream_turn(&turn) {
@@ -1375,7 +1378,13 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
 
     fn take(&mut self, usage: bool) -> Option<Taken<<W::Op as Operation>::Event>> {
         match &mut self.stage {
-            Stage::Committed(attempt) => Reading::take(&mut attempt.session, usage),
+            Stage::Committed(attempt) => {
+                let session = &mut attempt.session;
+                session
+                    .machine
+                    .state
+                    .take_next(usage, || session.tx.events.pop_front())
+            }
             _ => self.output.take_next(usage, || None),
         }
     }
@@ -1387,18 +1396,14 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
         }
     }
 
-    fn omitted_retry_delay(&self) -> Option<Duration> {
-        self.dispatch.omitted_retry_delay
-    }
-
     fn abort(&mut self) {
         if !matches!(self.stage, Stage::Done) {
             self.stop(Ok(FailureClass::Cancelled.as_str()));
         }
     }
 
-    fn into_state(self: Box<Self>) -> State<W::Op> {
+    fn into_state(self: Box<Self>) -> (State<W::Op>, Option<Duration>) {
         // The drain has already detached any committed session in `abort`.
-        self.output
+        (self.output, self.dispatch.omitted_retry_delay)
     }
 }

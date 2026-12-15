@@ -11,10 +11,8 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::ScheduleLabel;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use rig_core::completion::AssistantContent;
 use rig_core::message::{
-    Audio, DocumentContent, Image, ToolCall, ToolFunction, ToolResult, ToolResultContent,
-    UserContent, Video,
+    Audio, DocumentContent, Image, ToolCall, ToolFunction, ToolResult, ToolResultContent, Video,
 };
 use rig_core::tool::{ExitStatus, ToolResultContext};
 use rig_ecs::prelude::{Aside, AsideId, Author, AuthorKind, MessageId};
@@ -342,25 +340,6 @@ pub enum RenderContent {
 }
 
 impl RenderContent {
-    /// A user's block, if it is one.
-    pub(crate) fn of_user(content: &UserContent) -> Option<Self> {
-        match content {
-            UserContent::Image(image) => Some(Self::Image(image.clone())),
-            UserContent::Audio(audio) => Some(Self::Audio(audio.clone())),
-            UserContent::Video(video) => Some(Self::Video(video.clone())),
-            UserContent::Document(document) => Some(Self::Document(document.clone())),
-            UserContent::Text(_) | UserContent::ToolResult(_) => None,
-        }
-    }
-
-    /// A reply's block, if it is one.
-    pub(crate) fn of_assistant(content: &AssistantContent) -> Option<Self> {
-        match content {
-            AssistantContent::Image(image) => Some(Self::Image(image.clone())),
-            _ => None,
-        }
-    }
-
     /// Its kind.
     pub fn kind(&self) -> ContentKind {
         match self {
@@ -506,16 +485,16 @@ impl LookLine {
         if laid.get(*at..*at + text.len()) != Some(text.as_str()) {
             return self.line.clone();
         }
-        let mut runs = Vec::with_capacity(colors.len());
-        let mut end = *at;
-        for span in colors {
-            let start = end;
-            end += span.content.len();
-            runs.push((start..end, span.style));
-        }
-        // The laid-out spans and the colors' runs both run end to end over
-        // the line, so one pass cuts each span where a run starts or ends.
-        let mut runs = runs.into_iter().peekable();
+        // Both sequences cover consecutive byte ranges. Cut a span only at
+        // a color boundary, without retaining another copy of the runs.
+        let mut runs = colors
+            .into_iter()
+            .scan(*at, |end, span| {
+                let start = *end;
+                *end += span.content.len();
+                Some((start..*end, span.style))
+            })
+            .peekable();
         let mut spans = Vec::new();
         let mut start = 0;
         for span in &self.line.spans {
@@ -576,17 +555,6 @@ pub(crate) fn user_lines(text: &str) -> Vec<LookLine> {
         Line::from(vec![Span::from(prefix).dim(), Span::from(text).bold()]).into()
     });
     rows.collect()
-}
-
-/// A reply's text as markdown wrapped to `width`, with the labels drawn
-/// inside it ([`TextMark`](crate::TextMark)), each before its byte.
-pub(crate) fn reply_lines(
-    text: &str,
-    marks: &[(usize, Span<'static>)],
-    width: usize,
-    theme: &Theme,
-) -> Vec<LookLine> {
-    markdown::render_marked(text, marks, theme, Some(width))
 }
 
 /// A reply's reasoning as dimmed, italic markdown wrapped to `width`.
@@ -871,17 +839,15 @@ impl Renderers {
         let previous = world.remove_resource::<RenderBatch>();
         world.insert_resource(batch);
         world.try_run_schedule(TranscriptRender).ok();
-        let batch = world.remove_resource::<RenderBatch>().unwrap_or_default();
+        let mut batch = world.remove_resource::<RenderBatch>().unwrap_or_default();
         if let Some(previous) = previous {
             world.insert_resource(previous);
         }
         let mut changed = false;
-        for (key, request) in &batch.requests {
+        // Move transient requests into the cache. Finish reads both stores.
+        let transient = batch.requests.extract_if(|key, request| {
             let item = collected.get(key);
             let message = item.and_then(|item| item.message);
-            if message.is_none() {
-                self.cached.insert(key.clone(), request.clone());
-            }
             let defaults = item.and_then(|item| item.defaults.as_ref());
             if defaults != Some(&request.output.lines) || !request.output.decorations.is_empty() {
                 changed = true;
@@ -889,6 +855,10 @@ impl Renderers {
                     self.messages.insert(index);
                 }
             }
+            message.is_none()
+        });
+        for (key, request) in transient {
+            self.cached.insert(key, request);
         }
         *self.batch.get_mut() = batch;
         changed

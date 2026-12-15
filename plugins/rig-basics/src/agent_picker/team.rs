@@ -100,6 +100,7 @@ struct Participant {
     access: &'static ToolAccess,
     usage: &'static LastUsage,
     choice: Option<&'static ModelChoice>,
+    conversation: Option<&'static Conversation>,
 }
 
 #[derive(QueryData)]
@@ -136,7 +137,6 @@ struct Sources<'w, 's> {
     work: Query<'w, 's, Work, Without<Settled>>,
     facts: Query<'w, 's, (Entity, &'static TeamFact)>,
     entities: Query<'w, 's, Option<&'static TeamLabel>>,
-    conversations: Query<'w, 's, (&'static AgentId, &'static Conversation), With<Agent>>,
 }
 
 #[derive(Default)]
@@ -152,6 +152,7 @@ struct Node {
     degree: usize,
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Edge {
     from: Entity,
     to: Entity,
@@ -174,23 +175,19 @@ impl Graph {
             source: source.into(),
         });
     }
-
-    fn label(&self, entity: Entity) -> String {
-        self.nodes.get(&entity).map_or_else(
-            || format!("unavailable {entity}"),
-            |node| node.label.clone(),
-        )
-    }
 }
 
 impl Sources<'_, '_> {
-    fn graph(&self) -> Graph {
-        let mut graph = Graph::default();
-        let ids: HashMap<_, _> = self
-            .agents
+    fn ids(&self) -> HashMap<&str, Entity> {
+        self.agents
             .iter()
             .map(|a| (a.id.0.as_str(), a.entity))
-            .collect();
+            .collect()
+    }
+
+    fn graph(&self) -> Graph {
+        let mut graph = Graph::default();
+        let ids = self.ids();
         for agent in &self.agents {
             let me = agent.entity;
             let mut state = match agent.lifecycle {
@@ -368,7 +365,7 @@ enum Page {
 enum Row {
     Back,
     Links,
-    Edge(Entity, Entity, String, String),
+    Edge(Edge),
     Open(Entity, String),
     History(Option<Entity>),
     Node(Entity),
@@ -388,7 +385,8 @@ impl Sources<'_, '_> {
                 if target.is_some_and(|id| id != me) {
                     continue;
                 }
-                let Ok((id, conversation)) = self.conversations.get(me) else {
+                let id = agent.id;
+                let Some(conversation) = agent.conversation else {
                     continue;
                 };
                 for entry in conversation.entries() {
@@ -429,24 +427,23 @@ impl Sources<'_, '_> {
                 rows,
             );
         }
-        let graph = self.graph();
+        let Graph { nodes, edges } = self.graph();
+        let label = |id: Entity| {
+            nodes.get(&id).map_or_else(
+                || std::borrow::Cow::Owned(format!("unavailable {id}")),
+                |node| std::borrow::Cow::Borrowed(node.label.as_str()),
+            )
+        };
         if page == Page::Links {
-            for edge in &graph.edges {
-                rows.insert(
-                    Row::Edge(
-                        edge.from,
-                        edge.to,
-                        edge.relation.clone(),
-                        edge.source.clone(),
-                    ),
-                    format!(
-                        "{} → {} → {} · {}",
-                        graph.label(edge.from),
-                        edge.relation,
-                        graph.label(edge.to),
-                        edge.source
-                    ),
+            for edge in edges {
+                let text = format!(
+                    "{} → {} → {} · {}",
+                    label(edge.from),
+                    edge.relation,
+                    label(edge.to),
+                    edge.source
                 );
+                rows.insert(Row::Edge(edge), text);
             }
             return (
                 "Live links · filter by endpoint or relation · Enter follows the arrow".into(),
@@ -454,7 +451,7 @@ impl Sources<'_, '_> {
             );
         }
         if let Page::Node(me) = page {
-            if let Some(node) = graph.nodes.get(&me) {
+            if let Some(node) = nodes.get(&me) {
                 if let Some(id) = &node.agent {
                     rows.insert(
                         Row::Open(me, id.clone()),
@@ -462,7 +459,7 @@ impl Sources<'_, '_> {
                     );
                     rows.insert(Row::History(Some(me)), "History · read only".into());
                 }
-                for edge in &graph.edges {
+                for edge in edges {
                     let (arrow, other) = if edge.from == me {
                         ("→", edge.to)
                     } else if edge.to == me {
@@ -470,20 +467,9 @@ impl Sources<'_, '_> {
                     } else {
                         continue;
                     };
-                    let key = Row::Follow(
-                        other,
-                        format!("{arrow} {}", edge.relation),
-                        edge.source.clone(),
-                    );
-                    rows.insert(
-                        key,
-                        format!(
-                            "{arrow} {} · {} · {}",
-                            edge.relation,
-                            graph.label(other),
-                            edge.source
-                        ),
-                    );
+                    let relation = format!("{arrow} {}", edge.relation);
+                    let text = format!("{relation} · {} · {}", label(other), edge.source);
+                    rows.insert(Row::Follow(other, relation, edge.source), text);
                 }
                 return (format!("Live · {} · {}", node.label, node.evidence), rows);
             }
@@ -494,7 +480,7 @@ impl Sources<'_, '_> {
             Row::History(None),
             "History · all retained messages · read only".into(),
         );
-        for (&id, node) in &graph.nodes {
+        for (&id, node) in &nodes {
             rows.insert(
                 Row::Node(id),
                 format!("{} · {} links · {}", node.label, node.degree, node.evidence),
@@ -503,8 +489,8 @@ impl Sources<'_, '_> {
         (
             format!(
                 "Live · {} nodes · {} links · type to filter · Right for evidence",
-                graph.nodes.len(),
-                graph.edges.len()
+                nodes.len(),
+                edges.len()
             ),
             rows,
         )
@@ -513,7 +499,7 @@ impl Sources<'_, '_> {
 
 /// Slots never change targets. Even a delayed pick on a disappeared row
 /// cannot select its replacement. A fresh inspector drops retired slots.
-#[derive(Component, Clone)]
+#[derive(Component)]
 struct View {
     page: Page,
     back: Vec<(Page, Row)>,
@@ -522,8 +508,9 @@ struct View {
 
 impl View {
     fn render(&mut self, sources: &Sources, picker: &mut Picker) {
-        let (body, mut rows) = sources.rows(self.page);
-        picker.body = body.chars().filter(|c| !c.is_control()).collect();
+        let (mut body, mut rows) = sources.rows(self.page);
+        body.retain(|c| !c.is_control());
+        picker.body = body;
         let mut items = Vec::new();
         for slot in &self.slots {
             items.push(
@@ -546,7 +533,6 @@ impl View {
         commands: &mut Commands,
     ) {
         let mut picker = Picker::new("Team").for_agent(agent);
-        self.slots.clear();
         self.render(sources, &mut picker);
         if let Some(index) = self
             .slots
@@ -631,7 +617,11 @@ fn navigate(
         ));
         return;
     }
-    let mut next = view.clone();
+    let mut next = View {
+        page: view.page,
+        back: view.back.clone(),
+        slots: Vec::with_capacity(view.slots.len()),
+    };
     let mut selected = None;
     match row {
         Row::Open(entity, _) => {
@@ -651,7 +641,7 @@ fn navigate(
             next.page = match row {
                 Row::History(target) => Page::History(*target),
                 Row::Links => Page::Links,
-                Row::Edge(_, to, ..) => Page::Node(*to),
+                Row::Edge(edge) => Page::Node(edge.to),
                 Row::Node(target) | Row::Follow(target, ..) => Page::Node(*target),
                 _ => return,
             };

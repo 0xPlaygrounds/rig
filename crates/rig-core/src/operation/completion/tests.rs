@@ -1213,7 +1213,7 @@ fn late_citations_land_on_the_closed_text() {
         vec![whole("https://b.example")],
         false,
     );
-    let response = turn.partial(Some(&Finish::default()), &reply(), None);
+    let response = turn.partial(Some(&Finish::default()), reply(), None);
     assert_eq!(cited(&response).len(), 2);
     turn.cite_item(
         &mut items,
@@ -1222,7 +1222,7 @@ fn late_citations_land_on_the_closed_text() {
         vec![whole("https://c.example")],
         true,
     );
-    let response = turn.partial(Some(&Finish::default()), &reply(), None);
+    let response = turn.partial(Some(&Finish::default()), reply(), None);
     assert_eq!(
         cited(&response),
         [(
@@ -1544,7 +1544,7 @@ fn wire_fold() -> ReplyFold {
 #[test]
 fn a_wire_reply_its_transport_failed_keeps_the_transports_error() {
     let failure = ProviderError::Provider("connection reset by peer".to_owned());
-    let response = wire_fold().partial(None, &reply(), Some(&failure));
+    let response = wire_fold().partial(None, reply(), Some(&failure));
     assert_eq!(response.error, Some(failure.to_string()));
     assert_eq!(response.aborted, None);
     assert_eq!(
@@ -1557,7 +1557,7 @@ fn a_wire_reply_its_transport_failed_keeps_the_transports_error() {
 /// that states a finish reason too: history then replays what it had sent.
 #[test]
 fn a_wire_reply_the_caller_stopped_is_aborted() {
-    let response = wire_fold().partial(None, &reply(), None);
+    let response = wire_fold().partial(None, reply(), None);
     assert_eq!(response.error, None);
     assert!(
         matches!(response.stop(), crate::message::StopReason::Aborted(_)),

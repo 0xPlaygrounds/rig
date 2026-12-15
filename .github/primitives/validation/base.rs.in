@@ -1,0 +1,95 @@
+use crate::{Orchard, Receipt, Tick};
+use futures::{Stream, StreamExt, future};
+use rig_agent::{
+    agent::{AgentBuilder, MultiTurnStreamItem as Event},
+    test_utils::MockAddTool,
+};
+use rig_core::{
+    Model,
+    completion::{
+        CompletionRequest, CompletionResponse, ExtraKey, OptionKey, OptionSchema,
+        ProviderExtension, ProviderOptions, Schema, Supports,
+    },
+    providers::openai::{OpenAIConfig, wire::Dialect},
+    streaming::{Item, StreamEvent},
+    test_utils::RecordingHttpClient,
+};
+
+pub fn assist(
+    model: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    prompt: String,
+) -> impl Stream<Item = anyhow::Result<Tick>> {
+    let agent = AgentBuilder::new(model).tool(MockAddTool).build();
+    agent
+        .prompt(prompt)
+        .max_turns(2)
+        .stream()
+        .filter_map(|event| {
+            future::ready(match event {
+                Ok(Event::StreamAssistantItem(Item::Event(StreamEvent::Text { text, .. }))) => {
+                    Some(Ok(Tick::Text(text)))
+                }
+                Ok(Event::ToolExecutionStarted { tool_call }) => {
+                    Some(Ok(Tick::Started(tool_call.id.wire().into_owned())))
+                }
+                Ok(Event::ToolResult { tool_result }) => {
+                    Some(Ok(Tick::Answered(tool_result.call.wire().into_owned())))
+                }
+                Ok(Event::FinalResponse(reply)) => Some(Ok(Tick::Done {
+                    answer: reply.output(),
+                    totals: reply
+                        .completion_calls
+                        .iter()
+                        .map(|call| call.usage.total_tokens)
+                        .collect(),
+                })),
+                Ok(_) => None,
+                Err(error) => Some(Err(error.into())),
+            })
+        })
+}
+
+#[derive(Clone, Copy)]
+struct OrchardChat;
+
+impl OptionSchema for OrchardChat {
+    type Provider = Orchard;
+}
+
+impl Supports<OrchardChat> for Orchard {
+    const SECTION: &'static str = "openai.chat";
+}
+
+const DIALECT: Dialect = Dialect::gateway(
+    Orchard::PROVIDER,
+    "https://orchard.invalid/v1",
+    "ORCHARD_API_KEY",
+);
+const POOL: OptionKey<Schema<OrchardChat>, String> =
+    OptionKey::new(OrchardChat, &["routing", "pool"]);
+const PRIORITY: OptionKey<Schema<OrchardChat>, u8> =
+    OptionKey::new(OrchardChat, &["routing", "priority"]);
+const RECEIPT: ExtraKey<Schema<OrchardChat>, Receipt> =
+    ExtraKey::new(OrchardChat, &["billing", "receipt"]);
+
+pub fn options(pool: &str, priority: Option<u8>) -> ProviderOptions {
+    let options = ProviderOptions::new().set(POOL, pool);
+    match priority {
+        Some(priority) => options.set(PRIORITY, priority),
+        None => options,
+    }
+}
+
+pub async fn dispatch(
+    http: RecordingHttpClient,
+    options: ProviderOptions,
+    prompt: &str,
+) -> anyhow::Result<CompletionResponse> {
+    let wire = OpenAIConfig::with_key(&DIALECT, "dummy").chat("pear");
+    let request = CompletionRequest::new(prompt).provider_options(options);
+    Ok(Model::new(wire, http).call(request).await?)
+}
+
+pub fn receipt(reply: &CompletionResponse) -> anyhow::Result<Option<Receipt>> {
+    Ok(reply.extra(RECEIPT)?)
+}

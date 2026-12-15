@@ -63,6 +63,12 @@ jobs:
           cargo test --locked -p rig-core --features kit,test-utils --test voice --test duplex --test relay_probe --test observe --test temporal --test vector-head 2>&1 | tee "$RUNNER_TEMP/out/core.log" || fail=1
           cargo test --locked -p rig-agent --features derive,test-utils --test application --test veto 2>&1 | tee "$RUNNER_TEMP/out/agent.log" || fail=1
           cargo test --locked -p rig-harness-test-support --no-default-features --test plugin 2>&1 | tee "$RUNNER_TEMP/out/plugin.log" || fail=1
+          dest=crates/rig-agent/tests/validation
+          mkdir "$dest"
+          cp "$src/validation/main.rs.in" "$dest/main.rs"
+          cp "$src/validation/${{ matrix.revision }}.rs.in" "$dest/client.rs"
+          printf '%s\0' "$dest/client.rs" | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/validation.tsv"
+          cargo test --locked -p rig-agent --features derive,test-utils --test validation 2>&1 | tee "$RUNNER_TEMP/out/validation.log" || fail=1
           if [[ '${{ matrix.revision }}' == head ]]; then
             for arm in bench conversation model request combined; do
               dest="crates/rig-agent/tests/screen_$arm"

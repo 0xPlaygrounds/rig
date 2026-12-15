@@ -234,26 +234,14 @@ pub(crate) fn save(mut history: ResMut<PromptHistory>) {
         return;
     }
     if let Some(file) = history.file.clone() {
-        let kept: Vec<&String> = history
-            .unsaved
-            .iter()
-            .filter(|text| history.entries.contains(text))
-            .collect();
-        let target = Kept(file, HISTORY_FILE);
-        let mut failed = history.failed.clone();
-        let result = match &mut failed {
-            Some(failed) => jsonl::append_rest(&target, kept, failed),
-            None if kept.is_empty() => Ok(()),
-            None => match jsonl::append_tracked(&target, kept) {
-                Ok(()) => Ok(()),
-                Err((failure, recorded)) => {
-                    failed = recorded;
-                    Err(failure)
-                }
-            },
-        };
-        if let Err(failure) = result {
-            history.bypass_change_detection().failed = failed;
+        let PromptHistory {
+            unsaved,
+            entries,
+            failed,
+            ..
+        } = history.bypass_change_detection();
+        let kept = unsaved.iter().filter(|text| entries.contains(text));
+        if let Err(failure) = jsonl::append(&Kept(file, HISTORY_FILE), kept, failed) {
             warn!("could not save the prompt history: {failure}");
             return;
         }

@@ -118,7 +118,7 @@ fn sticky_prompt(conversation: &Conversation, state: &PaneState) -> Option<Strin
     }
     let (entry, rows) = state
         .transcript
-        .marks_in(&state.parts)
+        .marks_in()
         .take_while(|(_, rows)| rows.start <= top)
         .filter_map(|(item, rows)| {
             let TranscriptItem::Message(id) = item else {

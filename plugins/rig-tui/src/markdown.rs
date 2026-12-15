@@ -100,46 +100,39 @@ pub fn render_marked(
         .into_iter()
         .map(|(_, stand_in, mark)| (stand_in, mark))
         .collect();
-    let mark_of = |ch: char| stood_for.get(&ch).copied();
-    let swap = |span: Span<'static>| -> Vec<Span<'static>> {
-        if !span.content.chars().any(|ch| mark_of(ch).is_some()) {
-            return vec![span];
+    let marked_span = |span: &Span<'_>| span.content.chars().any(|ch| stood_for.contains_key(&ch));
+    let mut lines = render(&marked, theme, width);
+    for look in &mut lines {
+        if !look.line.spans.iter().any(marked_span) {
+            continue;
         }
-        let mut spans = Vec::new();
-        let mut run = String::new();
-        for ch in span.content.chars() {
-            match mark_of(ch) {
-                Some(mark) => {
-                    if !run.is_empty() {
-                        spans.push(Span::styled(std::mem::take(&mut run), span.style));
+        // Swap marks into the colored spans, leaving unmarked code lazy.
+        if look.code.is_some() {
+            look.line = look.colored();
+            look.code = None;
+        }
+        let spans = &mut look.line.spans;
+        for span in std::mem::take(spans) {
+            if !marked_span(&span) {
+                spans.push(span);
+                continue;
+            }
+            let mut from = 0;
+            for (at, ch) in span.content.char_indices() {
+                if let Some(&mark) = stood_for.get(&ch) {
+                    if let Some(text) = span.content.get(from..at).filter(|s| !s.is_empty()) {
+                        spans.push(Span::styled(text.to_owned(), span.style));
                     }
                     spans.push(mark.clone());
+                    from = at + ch.len_utf8();
                 }
-                None => run.push(ch),
+            }
+            if let Some(text) = span.content.get(from..).filter(|s| !s.is_empty()) {
+                spans.push(Span::styled(text.to_owned(), span.style));
             }
         }
-        if !run.is_empty() {
-            spans.push(Span::styled(run, span.style));
-        }
-        spans
-    };
-    let marked_in = |line: &Line<'_>| {
-        let mut chars = line.spans.iter().flat_map(|span| span.content.chars());
-        chars.any(|ch| mark_of(ch).is_some())
-    };
-    render(&marked, theme, width)
-        .into_iter()
-        .map(|look| {
-            // A mark in a line of code is swapped into its colored spans.
-            let (line, code) = match look.code {
-                Some(_) if marked_in(&look.line) => (look.colored(), None),
-                code => (look.line, code),
-            };
-            let spans = line.spans.into_iter().flat_map(swap).collect::<Vec<_>>();
-            let line = Line { spans, ..line };
-            LookLine { line, code }
-        })
-        .collect()
+    }
+    lines
 }
 
 /// Every character a numeric character reference in `text` names, such as

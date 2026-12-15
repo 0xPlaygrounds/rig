@@ -157,18 +157,16 @@ fn grid(
                 if column > 0 {
                     spans.push(Span::from(GAP));
                 }
-                let line = cell.get_mut(at);
-                let used = line.as_deref().map_or(0, Line::width);
-                if let Some(line) = line {
-                    if header {
-                        for span in &mut line.spans {
-                            span.style = span
-                                .style
-                                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-                        }
+                let mut line = cell.get_mut(at).map(std::mem::take).unwrap_or_default();
+                let used = line.width();
+                if header {
+                    for span in &mut line.spans {
+                        span.style = span
+                            .style
+                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
                     }
-                    spans.append(&mut line.spans);
                 }
+                spans.append(&mut line.spans);
                 if column + 1 < widths.len() {
                     spans.push(Span::from(crate::wrap::spaces(width.saturating_sub(used))));
                 }

@@ -168,7 +168,8 @@ fn a_notice_says_which_transcript_draws_it_and_where() {
     let conversation = world.get::<Conversation>(agent);
     let written = notice.and_then(|notice| notice.at.as_ref());
     assert_eq!(written.map(|at| &at.agent), Some(&id));
-    let slot = |id: &AgentId| notice?.slot(id, conversation?);
+    let shown = conversation.map(|conversation| ShownEntries::new(conversation, None));
+    let slot = |id: &AgentId| notice?.slot(id, conversation?, shown.as_ref()?);
     assert_eq!(slot(&id), Some(TranscriptSlot::After(1)));
     assert_eq!(slot(&AgentId("a2".to_owned())), None);
 }

@@ -293,9 +293,7 @@ impl Declared {
 
 /// Every declaration of a `T` not turned off, in the order made, with its
 /// entity.
-pub(crate) fn declared<T: Component + Clone>(
-    world: &mut World,
-) -> impl Iterator<Item = (Entity, T)> + use<T> {
+pub(crate) fn declared<T: Component + Clone>(world: &mut World) -> Vec<(Declared, Entity, T)> {
     let mut declared: Vec<_> = world
         .query::<(&Declared, Entity, &T)>()
         .iter(world)
@@ -303,18 +301,18 @@ pub(crate) fn declared<T: Component + Clone>(
         .collect();
     // Spawned ahead, the entity orders declarations of the same place.
     declared.sort_unstable_by_key(|&(order, entity, _)| (order, entity));
-    declared.into_iter().map(|(_, entity, it)| (entity, it))
+    declared
 }
 
 /// The declared options, the fronts' included, in order.
 pub(crate) fn flags(
     world: &mut World,
-    fronts: impl IntoIterator<Item = (Entity, Front)>,
-) -> Vec<Flag> {
+    fronts: Vec<(Declared, Entity, Front)>,
+) -> impl Iterator<Item = Flag> + use<> {
     declared::<Flag>(world)
-        .map(|(_, flag)| flag)
-        .chain(fronts.into_iter().filter_map(|(_, front)| front.flag))
-        .collect()
+        .into_iter()
+        .map(|(_, _, flag)| flag)
+        .chain(fronts.into_iter().filter_map(|(_, _, front)| front.flag))
 }
 
 /// Checks plugin flags against the declarations still enabled at startup.
@@ -323,7 +321,7 @@ fn flag_refusal(world: &mut World) -> Option<String> {
         return None;
     }
     let fronts = declared::<Front>(world);
-    let flags = flags(world, fronts);
+    let flags: Vec<_> = flags(world, fronts).collect();
     let invoked = world.resource::<Invoked>();
     for (name, value) in &invoked.args.flags {
         let Some(flag) = flags.iter().find(|flag| flag.name == name) else {
@@ -355,7 +353,9 @@ pub(crate) fn choose(world: &mut World) -> Option<&'static str> {
         let chosen = if world.contains_resource::<Describing>() {
             Ok(None)
         } else {
-            let fronts = declared::<Front>(world).map(|(_, front)| front);
+            let fronts = declared::<Front>(world)
+                .into_iter()
+                .map(|(_, _, front)| front);
             front_of(
                 fronts,
                 world

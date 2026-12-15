@@ -1,7 +1,46 @@
 use super::*;
 use crate::Model;
+use crate::driver::Reply;
+use crate::session::LinkSession;
 use crate::test_utils::MockStreamEvent;
+use crate::wire::{Decoder, document::Reassemble};
 use futures::{FutureExt, StreamExt};
+use web_time::Instant;
+
+// These tests drive a session directly. Production attempts own their policy clock.
+impl<Op, F, D, R> Reading<Op> for (LinkSession<Reply<Op, F, D, R>>, Option<Instant>)
+where
+    Op: Operation,
+    F: WasmCompatSend + 'static,
+    D: Decoder<Op, F> + WasmCompatSend,
+    R: Reassemble<D::Event>,
+{
+    fn poll_turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+        self.0
+            .poll_turn(cx, self.1.get_or_insert_with(Instant::now))
+    }
+
+    fn take(&mut self, usage: bool) -> Option<Taken<Op::Event>> {
+        self.0
+            .machine
+            .state
+            .take_next(usage, || self.0.tx.events.pop_front())
+    }
+
+    fn state(&self) -> &State<Op> {
+        &self.0.machine.state
+    }
+
+    fn abort(&mut self) {
+        self.0.abort();
+        self.0.tx.events.clear();
+        (self.0.machine.decoder, self.0.machine.reassembler) = (None, None);
+    }
+
+    fn into_state(self: Box<Self>) -> (State<Op>, Option<Duration>) {
+        (self.0.into_machine().state, None)
+    }
+}
 
 /// The stream a scripted reply opens.
 fn stream_of(events: Vec<MockStreamEvent>) -> Streamed<Completion> {
@@ -41,7 +80,7 @@ async fn an_error_is_the_last_item_and_finish_returns_it() {
 
 #[test]
 fn items_behind_an_error_are_dropped_with_it() {
-    use crate::driver::{Opened, Opening, Reply};
+    use crate::driver::{Opened, Opening};
     use crate::providers::anthropic::streaming::MessagesDecoder;
     use crate::providers::anthropic::wire::Quirks;
     use crate::wire::document::Unreassembled;
@@ -55,7 +94,8 @@ fn items_behind_an_error_are_dropped_with_it() {
         .tx
         .events
         .extend((0..2).map(|_| Err(ProviderError::Truncated)));
-    let mut stream = Streamed::<Completion>::new(Box::new(reading), tracing::Span::none(), "test");
+    let mut stream =
+        Streamed::<Completion>::new(Box::new((reading, None)), tracing::Span::none(), "test");
     assert!(matches!(stream.next().now_or_never(), Some(Some(Err(_)))));
     assert!(stream.reading.take(false).is_none());
 }
@@ -69,11 +109,7 @@ struct LastTurn {
 }
 
 impl Reading<Completion> for LastTurn {
-    fn poll_turn(
-        &mut self,
-        _: &mut Context<'_>,
-        _: &Instant,
-    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+    fn poll_turn(&mut self, _: &mut Context<'_>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         assert!(self.state.request_id.is_none(), "polled past the last turn");
         self.state.request_id = Some("opening".into());
         self.state.usage = Some(crate::completion::Usage::new().input_tokens(7));
@@ -102,8 +138,8 @@ impl Reading<Completion> for LastTurn {
         self.items.clear();
     }
 
-    fn into_state(self: Box<Self>) -> State<Completion> {
-        self.state
+    fn into_state(self: Box<Self>) -> (State<Completion>, Option<Duration>) {
+        (self.state, None)
     }
 }
 
@@ -187,7 +223,7 @@ async fn a_partial_turn_after_an_error_is_marked_failed() {
 /// more.
 #[tokio::test]
 async fn anthropic_partial_usage_reaches_the_relay_before_content() {
-    use crate::driver::{Opened, Opening, Reply};
+    use crate::driver::{Opened, Opening};
     use crate::providers::anthropic::streaming::MessagesDecoder;
     use crate::providers::anthropic::wire::Quirks;
     use crate::wire::{WireFrame, document::Unreassembled};
@@ -206,7 +242,11 @@ async fn anthropic_partial_usage_reaches_the_relay_before_content() {
     let fold = ReplyFold::relayed("anthropic");
     let reply = Reply::new(fold, decoder, None::<Unreassembled>);
     let reading = crate::session::LinkSession::new(reply, Opening::ready(Opened::new(frames)));
-    let stream = Streamed::<Completion>::new(Box::new(reading), tracing::Span::none(), "anthropic");
+    let stream = Streamed::<Completion>::new(
+        Box::new((reading, None)),
+        tracing::Span::none(),
+        "anthropic",
+    );
     let mut relay = stream.into_relay();
     assert!(matches!(relay.next().await, Some(Ok(Relayed::Origin(_)))));
     for output in [0, 3] {
@@ -230,6 +270,33 @@ async fn partial_usage_survives_a_relay_round_trip() {
     let mut relay = Streamed::<Completion>::relay("test", Box::pin(events)).into_relay();
     assert!(matches!(relay.next().await, Some(Ok(Relayed::Origin(_)))));
     assert_eq!(relay.next().await, Some(Ok(Relayed::Usage(usage))));
+}
+
+#[test]
+fn forwarding_after_drain_still_has_the_unforwarded_usage_and_origin_response() {
+    let usage = crate::completion::Usage::new().input_tokens(9);
+    let origin = crate::message::Origin::new("api", "source", "model");
+    let response = Arc::new(CompletionResponse::new(
+        Vec::new(),
+        usage.output_tokens(4),
+        origin.clone(),
+        serde_json::json!({"final": true}),
+    ));
+    let events = futures::stream::iter([
+        Ok(Relayed::Usage(usage)),
+        Ok(Relayed::Done(response.clone())),
+    ]);
+    let mut stream = Streamed::relay("local", Box::pin(events));
+    assert!(matches!(stream.next().now_or_never(), Some(None)));
+    let mut relay = stream.into_relay();
+    for frame in [
+        Relayed::Origin(origin),
+        Relayed::Usage(usage),
+        Relayed::Done(response),
+    ] {
+        assert_eq!(relay.next().now_or_never(), Some(Some(Ok(frame))));
+    }
+    assert_eq!(relay.next().now_or_never(), Some(None));
 }
 
 #[test]

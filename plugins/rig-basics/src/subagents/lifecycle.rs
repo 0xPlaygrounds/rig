@@ -530,9 +530,10 @@ pub(super) fn final_answer(log: &Conversation) -> Option<String> {
 /// answer, or why there is none and what it said last, and whether a stop
 /// ended the turn, worded as rig-core's [`not_finished`].
 fn finished(conversation: &Conversation) -> (String, bool) {
-    let said = last_words(conversation).map(|said| format!("\n\nIt had said: {said}\n\n"));
-    let said = said.unwrap_or_else(|| " ".to_owned());
-    let failed = |why: &str| format!("{why}{said}{NO_ANSWER}");
+    let failed = |why: &str| match last_words(conversation) {
+        Some(said) => format!("{why}\n\nIt had said: {said}\n\n{NO_ANSWER}"),
+        None => format!("{why} {NO_ANSWER}"),
+    };
     let end = conversation
         .turns()
         .next_back()
@@ -575,12 +576,8 @@ fn last_words(conversation: &Conversation) -> Option<String> {
                     return Some(text.join("\n\n"));
                 }
             }
-            Message::User { content } => {
-                let results = |part: &UserContent| matches!(part, UserContent::ToolResult(_));
-                if !content.iter().all(results) {
-                    return None;
-                }
-            }
+            Message::User { content }
+                if content.iter().all(|part| part.as_tool_result().is_some()) => {}
             _ => return None,
         }
     }

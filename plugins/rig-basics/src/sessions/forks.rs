@@ -178,9 +178,7 @@ fn preview(
 }
 
 fn label(world: &mut World, agent: Entity, tree: &Tree, input: &str) {
-    let (first, rest) = input
-        .split_once(char::is_whitespace)
-        .map_or((input, ""), |pair| pair);
+    let (first, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     let (id, text) = first.parse::<MessageId>().map_or_else(
         |_| {
             (
@@ -362,19 +360,18 @@ fn execute(world: &mut World, plan: Plan) {
     if !allowed(world, &plan) {
         return;
     }
-    let (cut, draft) = match &plan.action {
+    let cut = match &plan.action {
         Selection::SwitchToExistingTip(agent) => {
-            switched(world, *agent, plan, None);
+            switched(world, *agent, plan);
             return;
         }
-        Selection::BranchAfter { cut } => (*cut, None),
-        Selection::RewindUser { cut, draft } => (*cut, Some(draft.clone())),
+        Selection::Branch { cut, .. } => *cut,
         Selection::NotAtBoundary {
             fallback_target,
             notice,
         } => {
             world.write_message(Notice::info(plan.old, *notice));
-            (*fallback_target, None)
+            *fallback_target
         }
     };
     world
@@ -392,10 +389,10 @@ fn execute(world: &mut World, plan: Plan) {
                 match result {
                     Ok(target) => {
                         let target = *target;
-                        let (plan, draft) = (plan.clone(), draft.clone());
+                        let plan = plan.clone();
                         commands.queue(move |world: &mut World| {
                             if allowed(world, &plan) {
-                                switched(world, target, plan, draft);
+                                switched(world, target, plan);
                             } else {
                                 world.trigger(Retire { entity: target });
                             }
@@ -410,13 +407,16 @@ fn execute(world: &mut World, plan: Plan) {
         );
 }
 
-fn switched(world: &mut World, target: Entity, plan: Plan, draft: Option<String>) {
+fn switched(world: &mut World, target: Entity, plan: Plan) {
     let old = plan.old;
     if target == old {
         return;
     }
     show(target, &mut world.commands());
-    if let Some(text) = draft {
+    if let Selection::Branch {
+        draft: Some(text), ..
+    } = plan.action
+    {
         world.write_message(Recalled {
             agent: target,
             text,

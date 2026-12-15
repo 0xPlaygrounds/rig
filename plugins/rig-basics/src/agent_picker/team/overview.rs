@@ -62,7 +62,7 @@ struct Wait {
 struct Member {
     parent: Option<Entity>,
     short: String,
-    label: String,
+    title: String,
     status: String,
     model: String,
     pending: usize,
@@ -150,13 +150,11 @@ fn refresh(
                 format!("@{id}")
             };
         }
-        let label = match title {
-            Some(title) => format!("{short} · {}", clean(&title.0)),
-            None => short.clone(),
-        };
-        let mut active = agent.busy || matches!(agent.lifecycle, Some(Lifecycle::Working));
-        let mut waiting = matches!(agent.lifecycle, Some(Lifecycle::WaitingOn(_)));
+        let title = title.map_or_else(String::new, |title| format!(" · {}", clean(&title.0)));
         let asking = activity.is_some_and(|a| matches!(a.status, ActivityStatus::Asking(_)));
+        let waiting = asking || matches!(agent.lifecycle, Some(Lifecycle::WaitingOn(_)));
+        let active =
+            !waiting && (agent.busy || matches!(agent.lifecycle, Some(Lifecycle::Working)));
         let mut attention = asking;
         let status = if asking {
             "question".to_owned()
@@ -178,11 +176,9 @@ fn refresh(
                     .map_or_else(|| "working".to_owned(), |a| clean(&a.status.to_string()))
             }
         } else {
-            let end = sources
-                .conversations
-                .get(id)
-                .ok()
-                .and_then(|(_, c)| c.turns().next_back()?.1.end);
+            let end = agent
+                .conversation
+                .and_then(|c| c.turns().next_back()?.1.end);
             match end {
                 Some(TurnEnd::Failed { .. }) => {
                     attention = true;
@@ -194,16 +190,12 @@ fn refresh(
             }
             .to_owned()
         };
-        if asking {
-            waiting = true;
-        }
-        active &= !waiting;
         next.members.insert(
             id,
             Member {
                 parent: agent.parent.map(SpawnedBy::parent),
                 short,
-                label,
+                title,
                 status,
                 model: agent.choice.map_or_else(String::new, |m| clean(&m.0)),
                 pending: agent.ledger.map_or(0, |l| l.0.len()),
@@ -214,11 +206,7 @@ fn refresh(
         );
     }
     next.follow(open.origin, &sources);
-    let agents: BTreeMap<_, _> = sources
-        .agents
-        .iter()
-        .map(|a| (a.id.0.as_str(), a.entity))
-        .collect();
+    let agents = sources.ids();
     let mut pending = BTreeSet::new();
     for agent in &sources.agents {
         let from = agent.entity;
@@ -228,21 +216,13 @@ fn refresh(
                 next.short(from),
                 next.short(*other)
             );
-            if next.path.contains(&from) {
-                next.waits.push(Wait {
-                    owner: from,
-                    target: *other,
-                    text,
-                });
-            } else {
-                next.relations.push(text);
-            }
+            next.link(next.path.contains(&from).then_some(from), *other, text);
         }
         if let Some(open) = agent.ledger {
             for request in &open.0 {
                 let target = agents
                     .get(request.to.0.as_str())
-                    .map_or_else(|| "unavailable".to_owned(), |to| next.short(*to));
+                    .map_or("unavailable", |to| next.short(*to));
                 pending.insert(format!("{} request pending to {target}", next.short(from)));
             }
         }
@@ -280,11 +260,9 @@ fn refresh(
         .collect();
     facts.sort_unstable();
     let related = facts.partition_point(|(outside, away, _)| !outside || !away);
-    let other = facts.split_off(related);
-    next.relations
-        .splice(0..0, facts.into_iter().map(|(_, _, text)| text));
-    next.relations
-        .extend(other.into_iter().map(|(_, _, text)| text));
+    let mut facts = facts.into_iter().map(|(_, _, text)| text);
+    next.relations.splice(0..0, facts.by_ref().take(related));
+    next.relations.extend(facts);
     next.relations.extend(pending);
     if open.snapshot != next {
         open.change = next.change_since(&open.snapshot);
@@ -324,37 +302,41 @@ impl Snapshot {
                 continue;
             }
             for (to, joined, call) in edges.remove(&from).unwrap_or_default() {
-                self.link(from, to, joined, Some(call));
+                self.wait(from, to, joined, Some(call));
                 queue.push_back(to);
             }
         }
         for (from, targets) in edges {
             for (to, joined, _) in targets {
-                self.link(from, to, joined, None);
+                self.wait(from, to, joined, None);
             }
         }
     }
 
-    fn link(&mut self, from: Entity, to: Entity, joined: bool, primary: Option<Entity>) {
-        let target = self.short(to);
-        let detail = self.members.get(&to).map_or_else(String::new, |m| {
-            let title = m.label.strip_prefix(&m.short).unwrap_or_default();
-            format!(" · {}{title}", m.status)
-        });
+    fn wait(&mut self, from: Entity, to: Entity, joined: bool, primary: Option<Entity>) {
         let Some(member) = self.members.get_mut(&from) else {
             return;
         };
         // A program can join one worker while other calls continue.
         member.waiting = true;
         let kind = if joined { "final report" } else { "message" };
+        let detail = self
+            .members
+            .get(&to)
+            .map_or_else(String::new, |m| format!(" · {}{}", m.status, m.title));
         let text = format!(
-            "Call · {} waits for {target} · {kind}{detail}",
-            member.short
+            "Call · {} waits for {} · {kind}{detail}",
+            self.short(from),
+            self.short(to)
         );
-        if let Some(owner) = primary {
+        self.link(primary, to, text);
+    }
+
+    fn link(&mut self, owner: Option<Entity>, target: Entity, text: String) {
+        if let Some(owner) = owner {
             self.waits.push(Wait {
                 owner,
-                target: to,
+                target,
                 text,
             });
         } else {
@@ -397,10 +379,10 @@ impl Snapshot {
         }
     }
 
-    fn short(&self, id: Entity) -> String {
+    fn short(&self, id: Entity) -> &str {
         self.members
             .get(&id)
-            .map_or_else(|| "unobserved participant".to_owned(), |m| m.short.clone())
+            .map_or("unobserved participant", |m| m.short.as_str())
     }
 
     fn tree(
@@ -460,11 +442,10 @@ impl Snapshot {
             };
             let marker = if self.path.contains(&id) { "▸" } else { " " };
             let name = format!("{marker}{indent}{branch}{}", m.short);
-            let title = m.label.strip_prefix(&m.short).unwrap_or_default();
             let mut row = Line::from(vec![
                 name.bold(),
                 m.state().into(),
-                format!("{title}  {}", m.model).into(),
+                format!("{}  {}", m.title, m.model).into(),
             ]);
             if m.attention {
                 row = row.reversed();
@@ -563,7 +544,7 @@ fn map(
         };
         buf.set_style(Rect::new(x, y, width, 3), Style::new().bg(color));
         for (row, line) in [
-            (y, Line::from(format!(" {}", m.label)).bold()),
+            (y, Line::from(format!(" {}{}", m.short, m.title)).bold()),
             (y + 1, Line::from(m.state())),
             (y + 2, Line::from(format!(" {}", m.model))),
         ] {
