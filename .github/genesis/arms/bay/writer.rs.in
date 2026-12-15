@@ -1,0 +1,73 @@
+use futures::StreamExt;
+use kernel::{Conversation, Event, Failure, Message, Outcome};
+use venue::{Frame, Line, Page, Route, State};
+
+pub struct Desk {
+    route: Route,
+    conversation: Conversation<u64, String>,
+}
+
+fn cause(error: &Failure<String>) -> String {
+    match error {
+        Failure::Provider(reason) => reason.clone(),
+        Failure::Truncated => "truncated".into(),
+        Failure::Blank => "blank".into(),
+    }
+}
+
+impl Desk {
+    pub fn new(route: Route, instruction: String) -> Self {
+        Self {
+            route,
+            conversation: Conversation::new(instruction),
+        }
+    }
+
+    pub fn start(&mut self, input: String) {
+        let opened = self.conversation.start(input, |request| {
+            let lines = request
+                .into_iter()
+                .map(|message| match message {
+                    Message::Instruction(text) => Line::System(text.into()),
+                    Message::User(text) => Line::User(text.into()),
+                    Message::Assistant(text) => Line::Assistant(text.into()),
+                })
+                .collect();
+            self.route.open(lines).map(|frame| match frame {
+                Frame::Text(part) => Event::Append(part),
+                Frame::Done(units) => Event::End(Ok(units)),
+                Frame::Failed(reason) => Event::End(Err(reason)),
+            })
+        });
+        assert!(opened, "prior reply is not complete");
+    }
+
+    pub async fn next(&mut self) -> Option<Frame> {
+        Some(match self.conversation.next().await? {
+            Event::Append(part) => Frame::Text(part),
+            Event::End(Ok(units)) => Frame::Done(units),
+            Event::End(Err(error)) => Frame::Failed(cause(&error)),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.conversation.stop();
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.conversation
+            .turns()
+            .iter()
+            .map(|turn| Page {
+                input: turn.input.clone(),
+                text: turn.text.clone(),
+                state: match &turn.outcome {
+                    None => State::Writing,
+                    Some(Outcome::Cancelled) => State::Interrupted,
+                    Some(Outcome::Finished(Ok(units))) => State::Complete(*units),
+                    Some(Outcome::Finished(Err(error))) => State::Failed(cause(error)),
+                },
+            })
+            .collect()
+    }
+}

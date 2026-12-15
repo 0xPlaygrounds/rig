@@ -1,0 +1,67 @@
+use futures::StreamExt;
+use kernel::{Chat, Event, Message, Status};
+use venue::{Frame, Line, Page, Route, State};
+
+pub struct Desk {
+    route: Route,
+    chat: Chat<u64, String>,
+}
+
+impl Desk {
+    pub fn new(route: Route, instruction: String) -> Self {
+        Self {
+            route,
+            chat: Chat::new(instruction, "truncated".into()),
+        }
+    }
+
+    pub fn start(&mut self, input: String) {
+        self.chat.start(input, |messages| {
+            let lines = messages
+                .into_iter()
+                .map(|message| match message {
+                    Message::System(s) => Line::System(s),
+                    Message::User(s) => Line::User(s),
+                    Message::Assistant(s) => Line::Assistant(s),
+                })
+                .collect();
+            self.route
+                .open(lines)
+                .map(|frame| match frame {
+                    Frame::Text(s) => Event::Append(s),
+                    Frame::Done(units) => Event::Success(units),
+                    Frame::Failed(cause) => Event::Failure(cause),
+                })
+                .boxed()
+        });
+    }
+
+    pub async fn next(&mut self) -> Option<Frame> {
+        self.chat.next().await.map(|event| match event {
+            Event::Append(s) => Frame::Text(s),
+            Event::Success(units) => Frame::Done(units),
+            Event::Failure(cause) => Frame::Failed(cause),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.chat.stop();
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.chat
+            .turns()
+            .iter()
+            .map(|turn| Page {
+                input: turn.input.clone(),
+                text: turn.text.clone(),
+                state: match &turn.status {
+                    Status::Active => State::Writing,
+                    Status::Success(units) => State::Complete(*units),
+                    Status::Failure(cause) => State::Failed(cause.clone()),
+                    Status::Stopped => State::Interrupted,
+                },
+            })
+            .collect()
+    }
+}

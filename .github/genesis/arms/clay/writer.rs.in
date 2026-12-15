@@ -1,0 +1,66 @@
+use futures::StreamExt;
+use kernel::{Conversation, Event, Message, Outcome};
+use venue::{Frame, Line, Page, Route, State};
+
+pub struct Desk {
+    route: Route,
+    chat: Conversation<u64>,
+}
+
+impl Desk {
+    pub fn new(route: Route, instruction: String) -> Self {
+        Self {
+            route,
+            chat: Conversation::new(instruction),
+        }
+    }
+
+    pub fn start(&mut self, input: String) {
+        self.chat.start(
+            input,
+            |message| match message {
+                Message::System(s) => Line::System(s.into()),
+                Message::User(s) => Line::User(s.into()),
+                Message::Assistant(s) => Line::Assistant(s.into()),
+            },
+            |request| {
+                self.route.open(request).map(|frame| match frame {
+                    Frame::Text(s) => Event::Text(s),
+                    Frame::Done(units) => Event::End(Outcome::Complete(units)),
+                    Frame::Failed(cause) => Event::End(Outcome::Failed(cause)),
+                })
+            },
+        );
+    }
+
+    pub async fn next(&mut self) -> Option<Frame> {
+        match self.chat.next().await? {
+            Event::Text(s) => Some(Frame::Text(s)),
+            Event::End(Outcome::Complete(units)) => Some(Frame::Done(units)),
+            Event::End(Outcome::Failed(cause)) => Some(Frame::Failed(cause)),
+            Event::End(Outcome::Truncated) => Some(Frame::Failed("truncated".into())),
+            Event::End(Outcome::Interrupted) => None,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.chat.stop();
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.chat
+            .turns()
+            .map(|turn| Page {
+                input: turn.input.into(),
+                text: turn.text.into(),
+                state: match turn.outcome {
+                    None => State::Writing,
+                    Some(Outcome::Complete(units)) => State::Complete(*units),
+                    Some(Outcome::Failed(cause)) => State::Failed(cause.clone()),
+                    Some(Outcome::Truncated) => State::Failed("truncated".into()),
+                    Some(Outcome::Interrupted) => State::Interrupted,
+                },
+            })
+            .collect()
+    }
+}

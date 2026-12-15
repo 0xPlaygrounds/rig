@@ -1,0 +1,76 @@
+name: Genesis comparison
+on: pull_request
+permissions:
+  contents: read
+concurrency:
+  group: genesis-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  pilot:
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'research/genesis'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      RIG_PROVIDER_TEST_MODE: replay
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Compare independent kernels and complete consumers
+        shell: bash
+        run: |
+          src="$GITHUB_WORKSPACE/.github/genesis"
+          out="$RUNNER_TEMP/out"
+          mkdir "$out"
+          rustc -Vv > "$out/compiler.txt"
+          rustup target add wasm32-unknown-unknown
+          cp -R "$src/meter" "$RUNNER_TEMP/meter"
+          cp Cargo.lock "$RUNNER_TEMP/meter/"
+          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
+          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
+          "$meter" --check
+          python3 -I "$src/prepare.py" "$RUNNER_TEMP/study"
+          cp rust-toolchain.toml "$RUNNER_TEMP/study/"
+          cd "$RUNNER_TEMP/study"
+          cargo metadata --format-version 1 > /dev/null
+          cp Cargo.lock "$out/study.lock"
+          fail=0
+          for arm in $(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1])))' "$src/arms.json"); do
+            pkg="writer-$arm"
+            sources=("$pkg/src/lib.rs")
+            if [[ -f kernel-$arm/src/lib.rs ]]; then sources+=("kernel-$arm/src/lib.rs"); fi
+            printf '%s\0' "${sources[@]}" | "$meter" --top=0 > "$out/$arm.tsv"
+            cargo tree --locked --edges normal -p "$pkg" > "$out/$arm.tree"
+            timeout 180s cargo test --locked --no-fail-fast -p "$pkg" --test pilot -- --nocapture 2>&1 | tee "$out/$arm-pilot.log" || fail=1
+            grep -Fq 'test result: ok. 9 passed; 0 failed; 0 ignored' "$out/$arm-pilot.log" || fail=1
+            timeout 180s cargo test --locked -p "$pkg" --test cost -- --nocapture 2>&1 | tee "$out/$arm-cost.log" || fail=1
+            test "$(grep -c '^measure ' "$out/$arm-cost.log")" -eq 15 || fail=1
+            cargo check --locked --target wasm32-unknown-unknown -p "$pkg" --lib 2>&1 | tee "$out/$arm-wasm.log" || fail=1
+            if [[ -f $pkg/tests/minimize.rs ]]; then
+              timeout 180s cargo test --locked -p "$pkg" --test minimize -- --nocapture 2>&1 | tee "$out/$arm-minimize.log" || fail=1
+              grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$out/$arm-minimize.log" || fail=1
+            fi
+          done
+          # The same observer must reject loss of a fragment's leading space.
+          target=writer-bare/src/lib.rs
+          sed -i 's/page.text.push_str(part);/page.text.push_str(part.trim());/' "$target"
+          grep -Fq 'push_str(part.trim())' "$target"
+          if timeout 90s cargo test --locked -p writer-bare --test pilot live_revision 2>&1 | tee "$out/mutant.log"; then fail=1; fi
+          grep -Fq 'test live_revision ... FAILED' "$out/mutant.log" || fail=1
+          grep -Fq 'Rain taps' "$out/mutant.log" || fail=1
+          exit "$fail"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: pilot
+          path: ${{ runner.temp }}/out
+          retention-days: 3
+          if-no-files-found: error

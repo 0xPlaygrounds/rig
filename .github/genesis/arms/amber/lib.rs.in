@@ -1,0 +1,224 @@
+//! Pull-driven text conversations. [`Conversation`] describes effects without doing I/O.
+//! Implement [`Provider`] and use [`Session`] to interpret them on a local stream.
+//!
+//! ```no_run
+//! async fn answer<P: kernel::Provider>(session: &mut kernel::Session<P>, question: String) {
+//!     session.start(question);
+//!     while let Some(event) = session.next().await {
+//!         if let kernel::Event::Delta(text) = event { print!("{text}"); }
+//!     }
+//! }
+//! ```
+use futures::{StreamExt, stream::BoxStream};
+
+/// An ordered request borrowed from the conversation.
+pub enum Message<'a> {
+    Instruction(&'a str),
+    Question(&'a str),
+    Answer(&'a str),
+}
+
+/// One response fragment or a terminal result with provider-specific metadata.
+pub enum Event<T> {
+    Delta(String),
+    Success(T),
+    Error(String),
+}
+
+/// Only successful turns enter subsequent requests.
+pub enum Status<T> {
+    Queued,
+    Streaming,
+    Succeeded(T),
+    Failed(String),
+    Cancelled,
+}
+
+/// A question with the exact answer prefix delivered to the consumer.
+pub struct Turn<T> {
+    pub question: String,
+    pub answer: String,
+    pub status: Status<T>,
+}
+
+/// A single outstanding effect. Release the source before delivering `Finish`.
+pub enum Demand<'a, T> {
+    Idle,
+    Open(Vec<Message<'a>>, Opened<'a, T>),
+    Read(Receive<'a, T>),
+    Yield(Event<T>),
+    Finish(Event<T>),
+}
+
+/// Continuation for a source that has not yet been acquired.
+pub struct Opened<'a, T>(Receive<'a, T>);
+
+impl<'a, T> Opened<'a, T> {
+    /// Acknowledge acquisition. Dropping without resuming leaves the turn queued.
+    pub fn resume(self) -> Demand<'a, T> {
+        let receiver = self.0;
+        *receiver.status = Status::Streaming;
+        Demand::Read(receiver)
+    }
+}
+
+/// Continuation for exactly one source item. Dropping it leaves the read outstanding.
+pub struct Receive<'a, T> {
+    answer: &'a mut String,
+    status: &'a mut Status<T>,
+}
+
+impl<'a, T: Clone> Receive<'a, T> {
+    /// Supply a fragment, explicit result, or `None` for premature EOF.
+    pub fn resume(self, item: Option<Event<T>>) -> Demand<'a, T> {
+        let event = item.unwrap_or_else(|| Event::Error("truncated".into()));
+        *self.status = match &event {
+            Event::Delta(text) if text.is_empty() => return Demand::Read(self),
+            Event::Delta(text) => {
+                self.answer.push_str(text);
+                return Demand::Yield(event);
+            }
+            Event::Success(receipt) => Status::Succeeded(receipt.clone()),
+            Event::Error(reason) => Status::Failed(reason.clone()),
+        };
+        Demand::Finish(event)
+    }
+}
+
+/// State of one serialized dialogue. No provider handles live here.
+pub struct Conversation<T> {
+    instruction: String,
+    turns: Vec<Turn<T>>,
+}
+
+impl<T> Conversation<T> {
+    /// An empty instruction contributes no message.
+    pub fn new(instruction: String) -> Self {
+        Self {
+            instruction,
+            turns: Vec::new(),
+        }
+    }
+
+    /// Inspect all attempts without advancing the protocol.
+    pub fn turns(&self) -> &[Turn<T>] {
+        &self.turns
+    }
+
+    /// Queue one question. Panics if another turn is still active.
+    pub fn start(&mut self, question: String) {
+        assert!(!matches!(
+            self.turns.last().map(|t| &t.status),
+            Some(Status::Queued | Status::Streaming)
+        ));
+        self.turns.push(Turn {
+            question,
+            answer: String::new(),
+            status: Status::Queued,
+        });
+    }
+
+    /// Cancel a queued or streaming turn. The interpreter must drop any open source.
+    pub fn stop(&mut self) {
+        if let Some(turn) = self.turns.last_mut()
+            && matches!(turn.status, Status::Queued | Status::Streaming)
+        {
+            turn.status = Status::Cancelled;
+        }
+    }
+
+    /// Request the next visible event. Resume each effect until delivery or idle.
+    pub fn demand(&mut self) -> Demand<'_, T> {
+        let Some((turn, history)) = self.turns.split_last_mut() else {
+            return Demand::Idle;
+        };
+        let receiver = Receive {
+            answer: &mut turn.answer,
+            status: &mut turn.status,
+        };
+        match receiver.status {
+            Status::Streaming => Demand::Read(receiver),
+            Status::Queued => {
+                let mut request = Vec::new();
+                if !self.instruction.is_empty() {
+                    request.push(Message::Instruction(&self.instruction));
+                }
+                for prior in history {
+                    if matches!(prior.status, Status::Succeeded(_)) {
+                        request.push(Message::Question(&prior.question));
+                        request.push(Message::Answer(&prior.answer));
+                    }
+                }
+                request.push(Message::Question(&turn.question));
+                Demand::Open(request, Opened(receiver))
+            }
+            _ => Demand::Idle,
+        }
+    }
+}
+
+/// Translate messages and stream events. Dropping the stream must release local work.
+pub trait Provider {
+    type Receipt: Clone;
+    fn open(&mut self, request: Vec<Message<'_>>) -> BoxStream<'static, Event<Self::Receipt>>;
+}
+
+/// Stream interpreter. The session owns the pending read across consumer polls.
+pub struct Session<P: Provider> {
+    conversation: Conversation<P::Receipt>,
+    provider: P,
+    source: Option<BoxStream<'static, Event<P::Receipt>>>,
+}
+
+impl<P: Provider> Session<P> {
+    /// Bind a provider to an empty conversation.
+    pub fn new(provider: P, instruction: String) -> Self {
+        Self {
+            conversation: Conversation::new(instruction),
+            provider,
+            source: None,
+        }
+    }
+
+    /// Queue a question for the next pull. Panics if a turn is active.
+    pub fn start(&mut self, question: String) {
+        self.conversation.start(question);
+    }
+
+    /// Inspect the transcript, including partial output.
+    pub fn turns(&self) -> &[Turn<P::Receipt>] {
+        self.conversation.turns()
+    }
+
+    /// Release active work immediately. Settled results never change.
+    pub fn stop(&mut self) {
+        self.conversation.stop();
+        self.source = None;
+    }
+
+    /// Deliver one event without prefetch. Dropping a pending pull permits resume or stop.
+    pub async fn next(&mut self) -> Option<Event<P::Receipt>> {
+        let mut effect = self.conversation.demand();
+        loop {
+            effect = match effect {
+                Demand::Idle => return None,
+                Demand::Open(request, opened) => {
+                    self.source = Some(self.provider.open(request));
+                    opened.resume()
+                }
+                Demand::Read(receiver) => {
+                    let item = match &mut self.source {
+                        Some(source) => source.next().await,
+                        None => None,
+                    };
+                    receiver.resume(item)
+                }
+                Demand::Yield(event) => return Some(event),
+                Demand::Finish(event) => {
+                    self.source = None;
+                    return Some(event);
+                }
+            };
+        }
+    }
+}

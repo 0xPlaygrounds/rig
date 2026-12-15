@@ -1,0 +1,11 @@
+{
+    "bare": {"writer": ["futures"]},
+    "amber": {"writer": ["futures"], "kernel": ["futures"]},
+    "bay": {"writer": ["futures"], "kernel": ["futures"]},
+    "clay": {"writer": ["futures"], "kernel": ["futures"]},
+    "dune": {"writer": ["futures"], "kernel": ["futures"]},
+    "elm": {"writer": ["futures"], "kernel": ["futures"]},
+    "fog": {"writer": ["futures"], "kernel": ["futures"]},
+    "oak": {"writer": ["futures"], "rig": ["rig-core"]},
+    "ash": {"writer": ["futures"], "rig": ["rig-core"]}
+}

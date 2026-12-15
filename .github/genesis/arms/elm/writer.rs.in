@@ -1,0 +1,64 @@
+use futures::StreamExt;
+use kernel::{Conversation, Event, Message, Status};
+use venue::{Frame, Line, Page, Route, State};
+
+pub struct Desk {
+    route: Route,
+    chat: Conversation,
+}
+
+impl Desk {
+    pub fn new(route: Route, instruction: String) -> Self {
+        Self {
+            route,
+            chat: Conversation::new(instruction),
+        }
+    }
+
+    pub fn start(&mut self, input: String) {
+        self.chat.start(input, |request| {
+            let lines = request
+                .into_iter()
+                .map(|message| match message {
+                    Message::System(s) => Line::System(s),
+                    Message::User(s) => Line::User(s),
+                    Message::Assistant(s) => Line::Assistant(s),
+                })
+                .collect();
+            self.route.open(lines).map(|frame| match frame {
+                Frame::Text(s) => Event::Text(s),
+                Frame::Done(n) => Event::Done(n),
+                Frame::Failed(s) => Event::Failed(s),
+            })
+        });
+    }
+
+    pub async fn next(&mut self) -> Option<Frame> {
+        self.chat.next().await.map(|event| match event {
+            Event::Text(s) => Frame::Text(s),
+            Event::Done(n) => Frame::Done(n),
+            Event::Failed(s) => Frame::Failed(s),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.chat.stop();
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.chat
+            .turns()
+            .iter()
+            .map(|turn| Page {
+                input: turn.input.clone(),
+                text: turn.text.clone(),
+                state: match &turn.status {
+                    Status::Writing(_) => State::Writing,
+                    Status::Complete(n) => State::Complete(*n),
+                    Status::Failed(s) => State::Failed(s.clone()),
+                    Status::Interrupted => State::Interrupted,
+                },
+            })
+            .collect()
+    }
+}

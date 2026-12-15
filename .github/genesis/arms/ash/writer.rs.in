@@ -1,0 +1,142 @@
+//! An interruptible writing desk backed by Rig's co-polled completion relay.
+
+use std::task::Poll;
+
+use futures::StreamExt;
+use rig_core::{
+    ErrorKind, ErrorReport, ProviderError,
+    completion::{FinishReason, Usage},
+    conversation::Conversation,
+    message::{Message, Origin, UserContent},
+    operation::{Completion, Finish},
+    serve::Reply,
+    streaming::{Item, StreamEvent, Streamed},
+};
+use venue::{Frame, Line, Page, Route, State};
+
+/// Adapt the desk's text-only conversation and the service's frame protocol.
+fn draft(route: &Route, conversation: &Conversation) -> Streamed<Completion> {
+    let request = conversation
+        .messages()
+        .iter()
+        .map(|message| match message.as_ref() {
+            Message::System { content } => Line::System(content.clone()),
+            Message::User { content } => {
+                Line::User(content.iter().filter_map(UserContent::as_text).collect())
+            }
+            Message::Assistant(answer) => Line::Assistant(answer.text()),
+        });
+    let mut source = route.open(request.collect());
+    let origin = Origin::new("venue", "venue", "draft");
+    let reply = Reply::written(origin, move |mut writer| async move {
+        // The first co-poll drains the prequeued origin. Defer the first read
+        // until then so that draining it cannot repoll a pending source.
+        let mut header = Poll::Pending;
+        std::future::poll_fn(|_| std::mem::replace(&mut header, Poll::Ready(()))).await;
+        while let Some(frame) = source.next().await {
+            match frame {
+                Frame::Text(text) => {
+                    if writer.text(text).await.is_err() {
+                        return;
+                    }
+                }
+                Frame::Done(units) => {
+                    let _ = writer
+                        .finish(Finish {
+                            reason: Some(FinishReason::Stop),
+                            usage: Usage::new().total_tokens(units),
+                            ..Finish::default()
+                        })
+                        .await;
+                    return;
+                }
+                Frame::Failed(cause) => {
+                    let _ = writer
+                        .error(ErrorReport::new(ErrorKind::Provider, cause))
+                        .await;
+                    return;
+                }
+            }
+        }
+    });
+    Streamed::relay("venue", reply.into_stream())
+}
+
+/// One reader's conversation, with a live display separate from model history.
+pub struct Desk {
+    route: Route,
+    conversation: Conversation,
+    pages: Vec<Page>,
+    active: Option<Streamed<Completion>>,
+}
+
+impl Desk {
+    /// Begin with just the optional system instruction.
+    pub fn new(route: Route, instruction: String) -> Self {
+        let mut conversation = Conversation::new();
+        if !instruction.is_empty() {
+            conversation.push(Message::system(instruction));
+        }
+        Self {
+            route,
+            conversation,
+            pages: Vec::new(),
+            active: None,
+        }
+    }
+
+    /// Start the first draft or revise a successfully completed one.
+    pub fn start(&mut self, input: String) {
+        self.conversation.push(Message::user(input.clone()));
+        self.pages.push(Page {
+            input,
+            text: String::new(),
+            state: State::Writing,
+        });
+        self.active = Some(draft(&self.route, &self.conversation));
+    }
+
+    /// Publish one fragment or settle the page. Dropping this wait keeps the draft live.
+    pub async fn next(&mut self) -> Option<Frame> {
+        let page = self.pages.last_mut()?;
+        let stream = self.active.as_mut()?;
+        while let Some(Ok(item)) = stream.next().await {
+            if let Item::Event(StreamEvent::Text { text, .. }) = item {
+                page.text.push_str(&text);
+                return Some(Frame::Text(text));
+            }
+        }
+        // Rig retains a yielded error for finish, which now needs no more input.
+        let cause = match self.active.take()?.finish().await {
+            Ok(response) => {
+                if let (Some(answer), Some(units)) =
+                    (response.message(), response.usage.total_tokens)
+                {
+                    self.conversation.push(answer);
+                    page.state = State::Complete(units);
+                    return Some(Frame::Done(units));
+                }
+                "incomplete reply".to_owned()
+            }
+            Err(ProviderError::Relayed(report)) => report.message,
+            Err(ProviderError::Truncated) => "truncated".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        page.state = State::Failed(cause.clone());
+        Some(Frame::Failed(cause))
+    }
+
+    /// Drop the active relay synchronously, preserving the published prefix.
+    pub fn stop(&mut self) {
+        if self.active.take().is_some()
+            && let Some(page) = self.pages.last_mut()
+        {
+            page.state = State::Interrupted;
+        }
+    }
+
+    /// Snapshot the display without polling the provider.
+    pub fn pages(&self) -> Vec<Page> {
+        self.pages.clone()
+    }
+}

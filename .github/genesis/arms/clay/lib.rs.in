@@ -1,0 +1,156 @@
+//! A pull-driven text conversation. Each turn retains its prompt, published
+//! prefix and outcome, not a log of chunk boundaries. Read [`Conversation::turns`]
+//! for presentation or [`Conversation::request`] for provider context.
+//!
+//! ```
+//! use kernel::{Conversation, Event, Outcome};
+//! let mut chat = Conversation::<()>::new(String::new());
+//! chat.start("Hello".into(), |_| (), |_| futures::stream::pending());
+//! chat.stop();
+//! assert!(chat.turns().any(|turn| matches!(turn.outcome, Some(Outcome::Interrupted))));
+//! ```
+use futures::{Stream, StreamExt, stream::BoxStream};
+
+/// A borrowed role and content in the next provider request.
+pub enum Message<'a> {
+    System(&'a str),
+    User(&'a str),
+    Assistant(&'a str),
+}
+
+/// Final evidence for a turn. Only success carries provider metadata `M`
+/// and admits the pair into subsequent requests.
+#[derive(Clone)]
+pub enum Outcome<M> {
+    Complete(M),
+    Failed(String),
+    /// The source ended without an explicit outcome.
+    Truncated,
+    Interrupted,
+}
+
+/// A provider observation. Text is incremental, not cumulative.
+pub enum Event<M> {
+    Text(String),
+    End(Outcome<M>),
+}
+
+/// A turn as published so far. `None` means inference is still live.
+pub struct Evidence<'a, M> {
+    pub input: &'a str,
+    pub text: &'a str,
+    pub outcome: Option<&'a Outcome<M>>,
+}
+
+enum Phase<M> {
+    Live(BoxStream<'static, Event<M>>),
+    Closed(Outcome<M>),
+}
+
+struct Turn<M> {
+    input: String,
+    text: String,
+    phase: Phase<M>,
+}
+
+/// An ordered history with at most one live inference, always at the tail.
+/// Dropping the conversation drops any outstanding source.
+pub struct Conversation<M> {
+    instruction: String,
+    history: Vec<Turn<M>>,
+}
+
+impl<M> Conversation<M> {
+    /// An empty conversation. An empty instruction omits the system message.
+    pub fn new(instruction: String) -> Self {
+        Self {
+            instruction,
+            history: Vec::new(),
+        }
+    }
+
+    /// Inspect every turn in order, including incomplete attempts, without polling.
+    pub fn turns(&self) -> impl DoubleEndedIterator<Item = Evidence<'_, M>> {
+        self.history.iter().map(|turn| Evidence {
+            input: &turn.input,
+            text: &turn.text,
+            outcome: match &turn.phase {
+                Phase::Live(_) => None,
+                Phase::Closed(end) => Some(end),
+            },
+        })
+    }
+
+    /// Project the instruction, successful exchanges and proposed input in order.
+    pub fn request<'a>(&'a self, input: &'a str) -> impl Iterator<Item = Message<'a>> {
+        let system = (!self.instruction.is_empty()).then_some(Message::System(&self.instruction));
+        let history = self
+            .turns()
+            .filter(|turn| matches!(turn.outcome, Some(Outcome::Complete(_))))
+            .flat_map(|turn| [Message::User(turn.input), Message::Assistant(turn.text)]);
+        system
+            .into_iter()
+            .chain(history)
+            .chain([Message::User(input)])
+    }
+
+    /// Encode each request message and open one owned source synchronously.
+    /// The source must support cancellation by drop. No reads start here.
+    ///
+    /// # Panics
+    /// Panics if a turn is live. Finish or stop it first.
+    pub fn start<L, S>(
+        &mut self,
+        input: String,
+        encode: impl FnMut(Message<'_>) -> L,
+        open: impl FnOnce(Vec<L>) -> S,
+    ) where
+        S: Stream<Item = Event<M>> + Send + 'static,
+    {
+        assert!(
+            self.turns()
+                .next_back()
+                .is_none_or(|turn| turn.outcome.is_some())
+        );
+        let source = open(self.request(&input).map(encode).collect());
+        self.history.push(Turn {
+            input,
+            text: String::new(),
+            phase: Phase::Live(source.boxed()),
+        });
+    }
+
+    /// Publish one nonempty fragment or final outcome, or return `None` if idle.
+    /// Dropping a pending future leaves the source in place. No read is made
+    /// past the returned event, and an end releases the source before return.
+    pub async fn next(&mut self) -> Option<Event<M>>
+    where
+        M: Clone,
+    {
+        let turn = self.history.last_mut()?;
+        let Phase::Live(source) = &mut turn.phase else {
+            return None;
+        };
+        loop {
+            let event = source
+                .next()
+                .await
+                .unwrap_or(Event::End(Outcome::Truncated));
+            match &event {
+                Event::Text(chunk) if chunk.is_empty() => continue,
+                Event::Text(chunk) => turn.text.push_str(chunk),
+                Event::End(end) => turn.phase = Phase::Closed(end.clone()),
+            }
+            return Some(event);
+        }
+    }
+
+    /// Release a live source synchronously, preserving the prefix. Idempotent.
+    pub fn stop(&mut self) {
+        if let Some(turn) = self.history.last_mut()
+            && matches!(turn.phase, Phase::Live(_))
+        {
+            turn.phase = Phase::Closed(Outcome::Interrupted);
+        }
+    }
+}

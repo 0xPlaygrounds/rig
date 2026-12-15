@@ -1,0 +1,206 @@
+//! Exhaustively minimize the two-turn reference transducer described in design.md.
+
+use std::{collections::HashMap, hash::Hash};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Read {
+    Wait,
+    Text(&'static str),
+    Done(u64),
+    Failed(&'static str),
+    Eof,
+}
+
+use Read::*;
+
+// Include equivalent suffixes, distinct deep suffixes and an unreachable tail.
+const SCRIPTS: &[&[Read]] = &[
+    &[Text("ab"), Done(0)],
+    &[Text("a"), Text("b"), Done(0)],
+    &[Text("a"), Text("b"), Done(1)],
+    &[Text("a"), Text("b"), Eof],
+    &[Text("a"), Text("b"), Failed("x")],
+    &[Text("a"), Wait, Text("b"), Done(0)],
+    &[Text(""), Text("ab"), Done(0), Failed("late")],
+    &[Wait, Failed("y")],
+];
+
+#[derive(Clone, Copy)]
+enum Action {
+    Start(&'static str, &'static [Read]),
+    Next,
+    Stop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Record {
+    prompt: &'static str,
+    script: &'static [Read],
+    log: Vec<Read>,
+    stopped: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Status {
+    Writing,
+    Complete(u64),
+    Error(&'static str),
+    Interrupted,
+}
+
+impl Record {
+    fn status(&self) -> Status {
+        match self.log.last() {
+            Some(Done(n)) => Status::Complete(*n),
+            Some(Failed(e)) => Status::Error(e),
+            Some(Eof) => Status::Error("truncated"),
+            _ if self.stopped => Status::Interrupted,
+            _ => Status::Writing,
+        }
+    }
+
+    fn draft(&self) -> String {
+        self.log
+            .iter()
+            .filter_map(|read| match read {
+                Text(s) => Some(*s),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum Observation {
+    Open(Vec<String>),
+    Invalid,
+    Idle,
+    Release,
+    // Raw read trace determines return value and whether the source is released.
+    Poll(Vec<Read>),
+}
+
+fn apply(history: &mut Vec<Record>, action: Action) -> Observation {
+    if let Action::Start(prompt, script) = action {
+        if history.len() == 2
+            || history
+                .last()
+                .is_some_and(|r| !matches!(r.status(), Status::Complete(_)))
+        {
+            return Observation::Invalid;
+        }
+        let mut request = vec![String::from("system")];
+        for r in history.iter() {
+            request.extend([r.prompt.to_owned(), r.draft()]);
+        }
+        request.push(prompt.to_owned());
+        history.push(Record {
+            prompt,
+            script,
+            log: Vec::new(),
+            stopped: false,
+        });
+        return Observation::Open(request);
+    }
+    let Some(r) = history.last_mut().filter(|r| r.status() == Status::Writing) else {
+        return Observation::Idle;
+    };
+    if matches!(action, Action::Stop) {
+        r.stopped = true;
+        return Observation::Release;
+    }
+    let mut reads = Vec::new();
+    for &read in r.script.iter().skip(r.log.len()) {
+        r.log.push(read);
+        reads.push(read);
+        if read != Text("") {
+            return Observation::Poll(reads);
+        }
+    }
+    panic!("unterminated script");
+}
+
+fn partition<K: Eq + Hash>(keys: impl Iterator<Item = K>) -> Vec<usize> {
+    let mut ids = HashMap::new();
+    keys.map(|key| {
+        let id = ids.len();
+        *ids.entry(key).or_insert(id)
+    })
+    .collect()
+}
+
+#[test]
+fn pages_and_live_continuation_are_exactly_the_residual_classes() {
+    let mut actions = vec![Action::Next, Action::Stop];
+    for prompt in ["p", "q"] {
+        for &script in SCRIPTS {
+            actions.push(Action::Start(prompt, script));
+        }
+    }
+    let mut histories = vec![Vec::<Record>::new()];
+    let mut ids = HashMap::from([(Vec::new(), 0usize)]);
+    let mut graph = Vec::new();
+    while let Some(h) = histories.get(graph.len()).cloned() {
+        let mut edges = Vec::new();
+        for &action in &actions {
+            let mut successor = h.clone();
+            let output = apply(&mut successor, action);
+            let id = *ids.entry(successor.clone()).or_insert_with(|| {
+                histories.push(successor);
+                histories.len() - 1
+            });
+            edges.push((output, id));
+        }
+        graph.push(edges);
+    }
+
+    let pages = partition(histories.iter().map(|h| {
+        h.iter()
+            .map(|r| (r.prompt, r.draft(), r.status()))
+            .collect::<Vec<_>>()
+    }));
+    let mut classes = pages.clone();
+    let mut rounds = 0;
+    loop {
+        let refined = partition(graph.iter().zip(&classes).map(|(edges, class)| {
+            let future = edges
+                .iter()
+                .map(|(output, to)| (output, classes.get(*to)))
+                .collect::<Vec<_>>();
+            (class, future)
+        }));
+        if refined == classes {
+            break;
+        }
+        rounds += 1;
+        classes = refined;
+    }
+
+    let candidate = partition(histories.iter().zip(&pages).map(|(h, view)| {
+        let mut tail = Vec::new();
+        if let Some(r) = h.last().filter(|r| r.status() == Status::Writing) {
+            for &read in r.script.iter().skip(r.log.len()) {
+                tail.push(read);
+                if matches!(read, Done(_) | Failed(_) | Eof) {
+                    break;
+                }
+            }
+        }
+        (view, tail)
+    }));
+    println!(
+        "histories={} classes={} rounds={rounds}",
+        histories.len(),
+        classes.iter().max().map_or(0, |n| n + 1)
+    );
+    assert!(rounds >= 3);
+    assert_ne!(classes, pages);
+    assert!(
+        classes
+            .iter()
+            .copied()
+            .max()
+            .is_some_and(|id| id + 1 < histories.len())
+    );
+    assert_eq!(classes, candidate);
+}

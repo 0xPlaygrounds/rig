@@ -1,0 +1,76 @@
+//! Application-only control, with no reusable conversation implementation.
+use futures::{StreamExt, stream::BoxStream};
+use venue::{Frame, Line, Page, Route, State};
+
+pub struct Desk {
+    route: Route,
+    instruction: String,
+    pages: Vec<Page>,
+    active: Option<BoxStream<'static, Frame>>,
+}
+
+impl Desk {
+    pub fn new(route: Route, instruction: String) -> Self {
+        Self {
+            route,
+            instruction,
+            pages: Vec::new(),
+            active: None,
+        }
+    }
+
+    pub fn start(&mut self, input: String) {
+        let mut request = Vec::with_capacity(2 * self.pages.len() + 2);
+        if !self.instruction.is_empty() {
+            request.push(Line::System(self.instruction.clone()));
+        }
+        for page in &self.pages {
+            assert!(matches!(page.state, State::Complete(_)));
+            request.extend([
+                Line::User(page.input.clone()),
+                Line::Assistant(page.text.clone()),
+            ]);
+        }
+        request.push(Line::User(input.clone()));
+        self.active = Some(self.route.open(request));
+        self.pages.push(Page {
+            input,
+            text: String::new(),
+            state: State::Writing,
+        });
+    }
+
+    pub async fn next(&mut self) -> Option<Frame> {
+        let active = self.active.as_mut()?;
+        let page = self.pages.last_mut()?;
+        loop {
+            let frame = active
+                .next()
+                .await
+                .unwrap_or_else(|| Frame::Failed("truncated".into()));
+            page.state = match &frame {
+                Frame::Text(part) if part.is_empty() => continue,
+                Frame::Text(part) => {
+                    page.text.push_str(part);
+                    return Some(frame);
+                }
+                Frame::Done(units) => State::Complete(*units),
+                Frame::Failed(reason) => State::Failed(reason.clone()),
+            };
+            self.active = None;
+            return Some(frame);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if self.active.take().is_some()
+            && let Some(page) = self.pages.last_mut()
+        {
+            page.state = State::Interrupted;
+        }
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.pages.clone()
+    }
+}

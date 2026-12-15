@@ -1,0 +1,138 @@
+use futures::StreamExt;
+use rig_core::{
+    Model, ProviderError,
+    completion::{CompletionRequest, Message},
+    driver::{Exchange, Opened, Opening, Transport},
+    operation::Completion,
+    streaming::{Item, StreamEvent, Streamed},
+    test_utils::{MockFrame, MockScript, MockStreamEvent},
+};
+use venue::{Frame, Line, Page, Route, State};
+
+// Rig replay drops blank user and system blocks. Escape those and the escape itself.
+fn encode(text: &str) -> String {
+    if text.trim().is_empty() || text.starts_with('|') {
+        format!("|{text}")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn decode(text: &str) -> String {
+    text.strip_prefix('|').unwrap_or(text).to_owned()
+}
+
+#[derive(Clone)]
+struct Service(Route);
+
+impl Transport<MockScript> for Service {
+    fn send(&self, request: CompletionRequest, _: Exchange) -> Opening<MockFrame> {
+        let lines = request
+            .chat_history
+            .iter()
+            .map(|message| match message.as_ref() {
+                Message::System { content } => Line::System(decode(content)),
+                Message::User { content } => {
+                    let text: String = content.iter().filter_map(|part| part.as_text()).collect();
+                    Line::User(decode(&text))
+                }
+                Message::Assistant(turn) => Line::Assistant(turn.text()),
+            })
+            .collect();
+        let frames = self.0.open(lines).map(|frame| {
+            Ok(MockFrame::Event(match frame {
+                Frame::Text(text) => MockStreamEvent::Text(text),
+                Frame::Done(units) => MockStreamEvent::final_response_with_total_tokens(units),
+                Frame::Failed(cause) => MockStreamEvent::error(cause),
+            }))
+        });
+        Opening::ready(Opened::new(frames))
+    }
+}
+
+/// A pull-driven writing session. Pages are the only source of revision history.
+pub struct Desk {
+    model: Model<MockScript, Service>,
+    instruction: String,
+    pages: Vec<Page>,
+    active: Option<Result<Streamed<Completion>, ProviderError>>,
+}
+
+impl Desk {
+    pub fn new(route: Route, instruction: String) -> Self {
+        Self {
+            model: Model::new(MockScript::default(), Service(route)).with_idle_timeout(None),
+            instruction,
+            pages: Vec::new(),
+            active: None,
+        }
+    }
+
+    /// Start a draft while idle, replaying only completed turns.
+    pub fn start(&mut self, input: String) {
+        let history = self
+            .pages
+            .iter()
+            .filter(|page| matches!(page.state, State::Complete(_)))
+            .flat_map(|page| {
+                [
+                    Message::user(encode(&page.input)),
+                    Message::assistant(&page.text),
+                ]
+            });
+        let mut request = CompletionRequest::new(Message::user(encode(&input))).messages(history);
+        if !self.instruction.is_empty() {
+            request = request.preamble(encode(&self.instruction));
+        }
+        self.active = Some(self.model.stream(request));
+        self.pages.push(Page {
+            input,
+            text: String::new(),
+            state: State::Writing,
+        });
+    }
+
+    /// Publish one fragment or settle this draft. Dropping a pending read pauses it.
+    pub async fn next(&mut self) -> Option<Frame> {
+        let page = self.pages.last_mut()?;
+        if let Ok(stream) = self.active.as_mut()? {
+            while let Some(Ok(item)) = stream.next().await {
+                if let Item::Event(StreamEvent::Text { text, .. }) = item
+                    && !text.is_empty()
+                {
+                    page.text.push_str(&text);
+                    return Some(Frame::Text(text));
+                }
+            }
+        }
+        // finish retains a yielded error and distinguishes a provider end from EOF.
+        let result = match self.active.take()? {
+            Ok(stream) => stream.finish().await,
+            Err(error) => Err(error),
+        };
+        let cause = match result.map(|reply| reply.usage.total_tokens) {
+            Ok(Some(units)) => {
+                page.state = State::Complete(units);
+                return Some(Frame::Done(units));
+            }
+            Ok(None) | Err(ProviderError::Truncated) => "truncated".to_owned(),
+            Err(ProviderError::Provider(cause)) => cause,
+            Err(error) => error.to_string(),
+        };
+        page.state = State::Failed(cause.clone());
+        Some(Frame::Failed(cause))
+    }
+
+    /// Drop the Rig stream and keep the published prefix.
+    pub fn stop(&mut self) {
+        if self.active.take().is_some()
+            && let Some(page) = self.pages.last_mut()
+        {
+            page.state = State::Interrupted;
+        }
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.pages.clone()
+    }
+}

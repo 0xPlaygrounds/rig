@@ -1,0 +1,133 @@
+//! Pull-driven text conversations. Each request owns one stream until it
+//! settles or is stopped. A provider supplies a stream of [`Event`]s.
+//!
+//! ```
+//! use futures::{stream, StreamExt};
+//! use kernel::{Chat, Event};
+//! let mut chat = Chat::new(String::new(), "unexpected EOF");
+//! chat.start("Hello".into(), |_| stream::iter([
+//!     Event::Append("Hi".into()), Event::Success(())
+//! ]).boxed());
+//! chat.stop();
+//! ```
+use futures::{StreamExt, stream::BoxStream};
+
+/// One message in a request, in chronological order.
+pub enum Message {
+    System(String),
+    User(String),
+    Assistant(String),
+}
+
+/// A literal text delta or an explicit terminal result with provider metadata.
+pub enum Event<R, E> {
+    Append(String),
+    Success(R),
+    Failure(E),
+}
+
+/// Only successful turns contribute context to subsequent requests.
+pub enum Status<R, E> {
+    Active,
+    Success(R),
+    Failure(E),
+    Stopped,
+}
+
+/// A prompt and the published prefix of its response, retained even on failure.
+pub struct Turn<R, E> {
+    pub input: String,
+    pub text: String,
+    pub status: Status<R, E>,
+}
+
+/// A sequential transcript with at most one active provider stream.
+pub struct Chat<R, E> {
+    instruction: String,
+    truncated: E,
+    turns: Vec<Turn<R, E>>,
+    source: Option<BoxStream<'static, Event<R, E>>>,
+}
+
+impl<R, E> Chat<R, E> {
+    /// Omit an empty instruction. Use `truncated` for EOF without a result.
+    pub fn new(instruction: String, truncated: E) -> Self {
+        Self {
+            instruction,
+            truncated,
+            turns: Vec::new(),
+            source: None,
+        }
+    }
+
+    /// Borrow the full transcript including unfinished turns.
+    pub fn turns(&self) -> &[Turn<R, E>] {
+        &self.turns
+    }
+
+    /// Open a request with the instruction, successful exchanges and new input.
+    ///
+    /// # Panics
+    /// Panics if a response is still active.
+    pub fn start(
+        &mut self,
+        input: String,
+        open: impl FnOnce(Vec<Message>) -> BoxStream<'static, Event<R, E>>,
+    ) {
+        assert!(self.source.is_none(), "response already active");
+        let mut messages = Vec::new();
+        if !self.instruction.is_empty() {
+            messages.push(Message::System(self.instruction.clone()));
+        }
+        for turn in &self.turns {
+            if matches!(turn.status, Status::Success(_)) {
+                messages.push(Message::User(turn.input.clone()));
+                messages.push(Message::Assistant(turn.text.clone()));
+            }
+        }
+        messages.push(Message::User(input.clone()));
+        self.source = Some(open(messages));
+        self.turns.push(Turn {
+            input,
+            text: String::new(),
+            status: Status::Active,
+        });
+    }
+
+    /// Publish one nonempty delta or terminal result. Return `None` when idle.
+    /// Dropping a pending call leaves the stream in the chat for resume or stop.
+    pub async fn next(&mut self) -> Option<Event<R, E>>
+    where
+        R: Clone,
+        E: Clone,
+    {
+        let source = self.source.as_mut()?;
+        let turn = self.turns.last_mut()?;
+        loop {
+            let event = source
+                .next()
+                .await
+                .unwrap_or_else(|| Event::Failure(self.truncated.clone()));
+            turn.status = match &event {
+                Event::Append(delta) if delta.is_empty() => continue,
+                Event::Append(delta) => {
+                    turn.text.push_str(delta);
+                    return Some(event);
+                }
+                Event::Success(receipt) => Status::Success(receipt.clone()),
+                Event::Failure(error) => Status::Failure(error.clone()),
+            };
+            self.source = None;
+            return Some(event);
+        }
+    }
+
+    /// Drop the active stream and preserve its draft. Idle calls do nothing.
+    pub fn stop(&mut self) {
+        if let Some(turn) = self.turns.last_mut()
+            && self.source.take().is_some()
+        {
+            turn.status = Status::Stopped;
+        }
+    }
+}
