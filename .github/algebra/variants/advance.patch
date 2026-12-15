@@ -1,0 +1,85 @@
+diff --git a/crates/rig-agent/src/agent/chat.rs b/crates/rig-agent/src/agent/chat.rs
+index 0b22d89cb..1459d355d 100644
+--- a/crates/rig-agent/src/agent/chat.rs
++++ b/crates/rig-agent/src/agent/chat.rs
+@@ -1,11 +1,11 @@
+ //! Caller-owned exchanges with a completion model or a configured agent.
+
+-use std::sync::Arc;
++use std::{ops::ControlFlow, sync::Arc};
+
+ use futures::StreamExt;
+ use rig_core::{
+     DynModel,
+-    completion::{CompletionRequest, CompletionResponse, Usage},
++    completion::{CompletionRequest, CompletionResponse, ToolDefinition, Usage},
+     error::ProviderError,
+     message::{Message, StopReason, turn_failure},
+     operation::Completion,
+@@ -23,6 +23,66 @@ use super::{
+ };
+ use crate::completion::{PromptError, StructuredOutputError};
+
++use crate::run::{
++    AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall, RunSpec, prepare_request,
++};
++
++impl AgentRun {
++    /// Drive unary requests until the caller must supply answers (`Continue`)
++    /// or the run completes (`Break`). Definitions advertise tools but never execute them.
++    /// Pass the same settings used to create the run. The run owns its original budgets.
++    ///
++    /// Uses the stepper's forced choices and invalid-call policy, without agent
++    /// hooks, registration or memory. A pending batch returns without model I/O.
++    /// On interruption the next advance can reissue the pending model request.
++    ///
++    /// # Errors
++    /// Returns preparation, inference, validation or run protocol errors.
++    pub async fn advance(
++        &mut self,
++        model: impl Into<DynModel<Completion>>,
++        spec: &RunSpec,
++        tools: &[Arc<ToolDefinition>],
++    ) -> Result<ControlFlow<PromptResponse, Vec<PendingToolCall>>, PromptError> {
++        let model = model.into();
++        loop {
++            match self.next_step()? {
++                AgentRunStep::CallTools { calls } => return Ok(ControlFlow::Continue(calls)),
++                AgentRunStep::Done(reply) => return Ok(ControlFlow::Break(reply)),
++                AgentRunStep::CallModel {
++                    prompt,
++                    history,
++                    turn,
++                } => {
++                    let prepared = prepare_request(
++                        spec,
++                        &model.capabilities().completion,
++                        prompt,
++                        &history,
++                        tools.to_vec(),
++                        self.output_tool_name(),
++                        None,
++                    )?;
++                    self.advertise_tools(turn, prepared.request.tools.clone());
++                    let response = model.call(prepared.request).await?;
++                    let mut outcome = self.model_response(ModelTurn {
++                        head: response.head(),
++                        identity: response.identity(),
++                        finish_reason: response.finish_reason(),
++                        usage: response.usage,
++                        raw: response.raw,
++                        choice: response.choice,
++                        policy: prepared.policy,
++                    })?;
++                    while matches!(outcome, ModelTurnOutcome::NeedsResolution(_)) {
++                        outcome = self.resolve_unhandled_invalid_tool_call()?;
++                    }
++                }
++            }
++        }
++    }
++}
++
+ /// Direct prompts and explicit tool grants for concrete and erased completion models.
+ /// Only [`Self::with_tool`] installs an agent runtime.
+ ///

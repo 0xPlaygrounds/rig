@@ -1,0 +1,200 @@
+//! A print service with delayed and redelivered queue messages.
+
+mod client;
+
+use anyhow::{Result, bail, ensure};
+use client::{Boundary, State, Ticket, advance, deliver, job, meter, start};
+use rig_core::{
+    Model,
+    completion::{ToolDefinition, Usage},
+    message::{
+        AssistantContent, CallId, Message, ToolCall, ToolFunction, ToolName, ToolResultContent,
+        UserContent,
+    },
+    test_utils::{MockRuntime, MockScript, MockTurn},
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::json;
+use std::sync::Arc;
+
+type Script = Model<MockScript, MockRuntime>;
+type Order = (&'static str, &'static str);
+const FIRST: [Order; 3] = [("z", "cover"), ("a", "index"), ("m", "map")];
+const SECOND: [Order; 2] = [("z", "invoice"), ("a", "label")];
+const PROMPT: &str = "Print the packet";
+
+fn fixture() -> Result<(Script, Arc<ToolDefinition>)> {
+    let name = ToolName::new("print")?;
+    let batch = |orders: &[Order], tokens: u64| {
+        MockTurn::from_contents(orders.iter().map(|&(id, page)| {
+            AssistantContent::ToolCall(ToolCall::from_wire(
+                id,
+                ToolFunction::new(name.clone(), json!({"page":page})),
+            ))
+        }))
+        .with_usage(Usage::new().total_tokens(tokens))
+    };
+    let model = Model::from_turns([
+        batch(&FIRST, 7),
+        batch(&SECOND, 11),
+        MockTurn::text("printed").with_usage(Usage::new().total_tokens(13)),
+    ]);
+    let tool = ToolDefinition::new(
+        name,
+        "Print one page",
+        json!({"type":"object","properties":{"page":{"type":"string"}},"required":["page"]}),
+    );
+    Ok((model, Arc::new(tool)))
+}
+
+fn restore<T: Serialize + DeserializeOwned>(value: &T) -> Result<T> {
+    Ok(serde_json::from_slice(&serde_json::to_vec(value)?)?)
+}
+
+fn receipt(answers: &[Order]) -> Result<Message> {
+    let name = ToolName::new("print")?;
+    Ok(Message::User {
+        content: answers
+            .iter()
+            .map(|&(id, output)| {
+                UserContent::tool_result(
+                    CallId::from_wire(id),
+                    name.clone(),
+                    vec![ToolResultContent::text(output)],
+                )
+            })
+            .collect(),
+    })
+}
+
+fn check_cost(state: &State, model: &Script, calls: usize, tokens: u64) -> Result<()> {
+    ensure!(
+        model.request_count() == calls,
+        "observed {} requests, expected {calls}",
+        model.request_count()
+    );
+    ensure!(
+        meter(state) == (calls, calls, Some(tokens)),
+        "turn, completions, tokens: {:?}",
+        meter(state)
+    );
+    Ok(())
+}
+
+async fn pending<const N: usize>(
+    state: &mut State,
+    model: &Script,
+    tool: &Arc<ToolDefinition>,
+    expected: [Order; N],
+) -> Result<[Ticket; N]> {
+    let Boundary::Jobs(jobs) = advance(state, model, tool).await? else {
+        bail!("needed {expected:?}")
+    };
+    let tickets: [Ticket; N] = jobs.try_into().map_err(|jobs: Vec<Ticket>| {
+        anyhow::anyhow!("got {} jobs, needed {expected:?}", jobs.len())
+    })?;
+    for (ticket, (id, page)) in tickets.iter().zip(expected) {
+        let actual = job(ticket);
+        ensure!(
+            actual == (id.to_owned(), "print".to_owned(), json!({"page":page})),
+            "job {id}/{page} became {actual:?}"
+        );
+    }
+    Ok(tickets)
+}
+
+#[tokio::test]
+async fn queue_restarts_redelivery_and_reused_ids() -> Result<()> {
+    let (model, tool) = fixture()?;
+    let mut state = start(PROMPT, 3);
+    let [cover, index, map] = pending(&mut state, &model, &tool, FIRST).await?;
+    check_cost(&state, &model, 1, 7)?;
+    let stale = restore(&cover)?;
+    let duplicate = restore(&index)?;
+    deliver(&mut state, index, "tray 2")?;
+    state = restore(&state)?;
+    ensure!(deliver(&mut state, duplicate, "wrong tray").is_err());
+    for _ in 0..2 {
+        pending(&mut state, &model, &tool, [("z", "cover"), ("m", "map")]).await?;
+        check_cost(&state, &model, 1, 7)?;
+    }
+    deliver(&mut state, restore(&map)?, "tray 1")?;
+    state = restore(&state)?;
+    pending(&mut state, &model, &tool, [("z", "cover")]).await?;
+    check_cost(&state, &model, 1, 7)?;
+    deliver(&mut state, cover, "tray 3")?;
+    check_cost(&state, &model, 1, 7)?;
+    let [invoice, label] = pending(&mut state, &model, &tool, SECOND).await?;
+    check_cost(&state, &model, 2, 18)?;
+    deliver(&mut state, label, "bin A")?;
+    state = restore(&state)?;
+    // Same name, wire id and slot as the open invoice, but from the previous batch.
+    ensure!(deliver(&mut state, stale, "old cover").is_err());
+    pending(&mut state, &model, &tool, [("z", "invoice")]).await?;
+    check_cost(&state, &model, 2, 18)?;
+    deliver(&mut state, invoice, "bin B")?;
+    state = restore(&state)?;
+    let Boundary::Complete(text) = advance(&mut state, &model, &tool).await? else {
+        bail!("not complete")
+    };
+    ensure!(text == "printed");
+    check_cost(&state, &model, 3, 31)?;
+
+    let requests = model.requests();
+    let [first, second, third] = requests.as_slice() else {
+        bail!("expected three requests")
+    };
+    for request in &requests {
+        ensure!(request.tools.as_slice() == std::slice::from_ref(&tool));
+    }
+    ensure!(first.chat_history == [Arc::new(Message::user(PROMPT))]);
+    let first_receipt = receipt(&[("z", "tray 3"), ("a", "tray 2"), ("m", "tray 1")])?;
+    let second_receipt = receipt(&[("z", "bin B"), ("a", "bin A")])?;
+    for (before, after, orders, expected) in [
+        (first, second, FIRST.as_slice(), first_receipt),
+        (second, third, SECOND.as_slice(), second_receipt),
+    ] {
+        let Some([assistant, results]) = after
+            .chat_history
+            .strip_prefix(before.chat_history.as_slice())
+        else {
+            bail!("expected one new batch and one receipt")
+        };
+        let Message::Assistant(batch) = assistant.as_ref() else {
+            bail!("missing assistant batch")
+        };
+        ensure!(batch.content.len() == orders.len());
+        for (item, &(id, page)) in batch.content.iter().zip(orders) {
+            let AssistantContent::ToolCall(call) = item else {
+                bail!("missing call for {page}")
+            };
+            ensure!(call.id == CallId::from_wire(id));
+            ensure!(call.function.name.as_str() == "print");
+            ensure!(call.function.arguments_value() == json!({"page":page}));
+        }
+        ensure!(
+            results.as_ref() == &expected,
+            "receipt {results:?}, expected {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn last_turn_can_finish_jobs_but_cannot_dispatch_again() -> Result<()> {
+    let (model, tool) = fixture()?;
+    let mut state = start(PROMPT, 1);
+    let [cover, index, map] = pending(&mut state, &model, &tool, FIRST).await?;
+    deliver(&mut state, map, "C")?;
+    state = restore(&state)?;
+    pending(&mut state, &model, &tool, [("z", "cover"), ("a", "index")]).await?;
+    check_cost(&state, &model, 1, 7)?;
+    deliver(&mut state, index, "B")?;
+    deliver(&mut state, cover, "A")?;
+    state = restore(&state)?;
+    let Boundary::Exhausted(1, prompt) = advance(&mut state, &model, &tool).await? else {
+        bail!("missing budget stop")
+    };
+    ensure!(prompt == receipt(&[("z", "A"), ("a", "B"), ("m", "C")])?);
+    check_cost(&state, &model, 1, 7)
+}

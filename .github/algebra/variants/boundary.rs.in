@@ -1,0 +1,154 @@
+use std::{convert::Infallible, sync::Arc};
+
+use anyhow::{Result, bail, ensure};
+use rig_agent::{
+    Agent, AgentBuilder, AgentRun, Chat,
+    agent::RunBoundary,
+    run::{AgentRunStep, ExecCall, PendingToolCall::Execute},
+};
+use rig_core::tool::{RegisteredTool, Tool, ToolContext, ToolResult, args_schema, decode_args};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{Backend, Museum};
+
+struct Reading(Museum);
+
+#[derive(Deserialize, JsonSchema)]
+struct ReadingArgs {
+    number: u32,
+}
+
+impl Tool for Reading {
+    const NAME: &'static str = "reading";
+    type Args = ReadingArgs;
+    type Output = String;
+    type Error = Infallible;
+
+    fn description(&self) -> String {
+        "Read a crate's temperature band and sensor reference.".into()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(&self, _: &mut ToolContext, args: Self::Args) -> Result<String, Infallible> {
+        let (band, sensor) = self.0.reading(args.number);
+        Ok(format!("Band: {band}\nSensor: {sensor}"))
+    }
+}
+
+struct Booking(Museum);
+
+#[derive(Deserialize, JsonSchema)]
+struct BookingArgs {
+    number: u32,
+    band: String,
+}
+
+impl Tool for Booking {
+    const NAME: &'static str = "booking";
+    type Args = BookingArgs;
+    type Output = String;
+    type Error = Infallible;
+
+    fn description(&self) -> String {
+        "Provisionally book transport for a crate in the given temperature band and return its ticket.".into()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(&self, _: &mut ToolContext, args: Self::Args) -> Result<String, Infallible> {
+        Ok(self.0.booking(args.number, args.band))
+    }
+}
+
+fn desk(model: Backend, museum: Museum) -> AgentBuilder {
+    AgentBuilder::new(model)
+        .preamble("For a transport reservation, read the crate's climate, book once using the returned band, and report the ticket. Answer follow-ups from the conversation.")
+        .tool(Reading(museum))
+        .max_turns(3)
+}
+
+pub struct Desk {
+    chat: Chat<Agent>,
+}
+
+impl Desk {
+    pub fn new(model: Backend, museum: Museum) -> Self {
+        let chat = desk(model, museum.clone())
+            .tool(Booking(museum))
+            .build_chat();
+        Self { chat }
+    }
+
+    pub async fn ask(&mut self, question: &str) -> Result<String> {
+        Ok(self.chat.prompt(question).await?.output)
+    }
+}
+
+async fn execute<T: Tool + 'static>(call: &ExecCall, tool: T) -> Result<ToolResult> {
+    ensure!(call.name().as_str() == T::NAME, "unexpected tool");
+    let result = RegisteredTool::from(tool)
+        .execute(
+            call.tool_call().function.raw_arguments(),
+            &mut ToolContext::new(),
+        )
+        .await;
+    ensure!(result.is_success(), "tool failed: {result:?}");
+    Ok(result)
+}
+
+pub async fn start(
+    model: Backend,
+    museum: Museum,
+    question: &str,
+) -> Result<(u32, String, Vec<u8>)> {
+    let agent = Desk::new(model, museum.clone()).chat.destination;
+    let RunBoundary::Tools { mut run, calls } = agent.prompt(question).until_tools().await? else {
+        bail!("no booking proposed")
+    };
+    let [Execute(a), Execute(b)] = calls.as_slice() else {
+        bail!("expected one reading and one booking")
+    };
+    let (read, book) = if a.name().as_str() == Reading::NAME {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    ensure!(book.name().as_str() == Booking::NAME, "missing booking");
+    let review: BookingArgs = decode_args(&book.arguments())?;
+    run.answer(read.clone().answer(execute(read, Reading(museum)).await?))?;
+    Ok((review.number, review.band, serde_json::to_vec(&run)?))
+}
+
+pub async fn resume(
+    model: Backend,
+    museum: Museum,
+    handoff: Vec<u8>,
+    approve: bool,
+) -> Result<(Desk, String)> {
+    let mut run: AgentRun = serde_json::from_slice(&handoff)?;
+    let AgentRunStep::CallTools { calls } = run.next_step()? else {
+        bail!("no pending decision")
+    };
+    let [Execute(book)] = calls.as_slice() else {
+        bail!("expected a single outstanding booking")
+    };
+    ensure!(book.name().as_str() == Booking::NAME, "unexpected decision");
+    let result = if approve {
+        execute(book, Booking(museum.clone())).await?
+    } else {
+        ToolResult::skipped("Booking denied")
+    };
+    run.answer(book.clone().answer(result))?;
+    let mut chat = desk(model, museum).build_chat();
+    let reply = chat.destination.resume(run).await?;
+    let output = reply.output();
+    chat.history = reply.messages.into_iter().map(Arc::new).collect();
+    Ok((Desk { chat }, output))
+}

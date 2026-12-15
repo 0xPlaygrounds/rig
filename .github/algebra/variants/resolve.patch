@@ -1,0 +1,580 @@
+diff --git a/crates/rig-agent/src/agent/engine.rs b/crates/rig-agent/src/agent/engine.rs
+index 7d82e4839..e04e641ff 100644
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -39,14 +39,14 @@ use super::{
+     telemetry::{build_chat_span, new_execute_tool_span},
+ };
+ use crate::run::{
+-    AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall,
++    AgentRun, AgentRunStep, ExecCall, ModelTurn, ModelTurnOutcome, PendingToolCall,
+     response::{CompletionCall, PromptResponse, output_content},
+     streamed::{StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent},
+ };
+ use crate::{
+     completion::{PromptError, Usage},
+     streaming::{Item, Part, StreamEvent},
+-    tool::{ToolCatalog, ToolResult},
++    tool::{RegisteredTool, ToolCatalog, ToolResult},
+ };
+ use dispatch::{CompletionReply, CompletionScope, DispatchScope};
+ use projection::{ProjectedItems, committed_stream_items};
+@@ -72,6 +72,7 @@ pub(super) trait Accept: WasmCompatSend {
+
+ pub(super) enum Medium<'a> {
+     Unary(Option<&'a mut dyn Accept>),
++    Propose(&'a mut Option<AgentRun>),
+     Streaming,
+ }
+
+@@ -192,6 +193,7 @@ pub(super) fn drive_agent(
+         }
+
+         let mut turn_retries_used: u32 = 0;
++        let proposing = matches!(medium, Medium::Propose(_));
+
+         'outer: loop {
+             flush_entries!();
+@@ -205,6 +207,9 @@ pub(super) fn drive_agent(
+
+             match step {
+                 AgentRunStep::CallModel { prompt, history, turn } => {
++                    if proposing && pending_tool_snapshot.is_some() {
++                        fail!(run.cancel_error("expected tool proposals on the first attempt"), break 'outer);
++                    }
+                     drop(pending_tool_snapshot.take());
+                     if runner.config.max_turns() > 1 {
+                         tracing::info!("Current conversation Turns: {}/{}", turn, runner.config.max_turns());
+@@ -460,6 +465,7 @@ pub(super) fn drive_agent(
+                     scope.fire(&runner, &hook_ctx, turn_error.as_ref()).await;
+                     if let Some(err) = turn_error {
+                         if let Some(policy) = &runner.config.turn_retry
++                            && !proposing
+                             && run.can_retry_turn()
+                             && run.is_awaiting_unrecorded_model()
+                             && turn_retries_used < policy.retries
+@@ -476,21 +482,12 @@ pub(super) fn drive_agent(
+                     pending_tool_snapshot = Some(turn_tool_snapshot);
+                 }
+                 AgentRunStep::CallTools { calls } => {
+-                    // Resume cannot restore registration leases; bind advertised names
+-                    // to this process's current implementations.
+-                    if pending_tool_snapshot.is_none()
+-                        && let Some(advertised) = run.advertised_tools()
+-                    {
+-                        let names: Vec<String> = advertised
+-                            .definitions
+-                            .iter()
+-                            .map(|definition| definition.name.to_string())
+-                            .collect();
+-                        pending_tool_snapshot = Some(Arc::new(
+-                            runner.stage.tool_server_handle.snapshot_with_dynamic(&names),
+-                        ));
++                    if let Medium::Propose(destination) = medium {
++                        *destination = Some(run);
++                        break 'outer;
+                     }
+-                    let Some(tool_snapshot) = pending_tool_snapshot.take() else {
++                    let Some(tool_snapshot) = pending_tool_snapshot.take()
++                        .or_else(|| runner.resume_snapshot(&run)) else {
+                         fail!(PromptError::Provider(ProviderError::Response(
+                             "agent requested tool execution without a prepared registry snapshot"
+                                 .to_string(),
+@@ -503,7 +500,7 @@ pub(super) fn drive_agent(
+                             &runner,
+                             &hook_ctx,
+                             &mut run,
+-                            calls,
++                            ToolWork::Batch(calls),
+                             tool_snapshot,
+                             chain_span,
+                             streams.then_some(report),
+@@ -528,6 +525,9 @@ pub(super) fn drive_agent(
+                 }
+                 AgentRunStep::Done(response) => {
+                     flush_entries!();
++                    if proposing {
++                        fail!(run.cancel_error("expected tool proposals, got a final response"), break 'outer);
++                    }
+                     if let Medium::Unary(Some(reader)) = medium && !reader.accept(&response) {
+                         // A custom deserializer can include model content in its error.
+                         fail!(PromptError::Provider(ProviderError::Response(
+@@ -584,7 +584,104 @@ async fn settle_run(
+     }
+ }
+
++impl AgentBuilder<Running> {
++    // Registration leases cannot survive serialization. Rebind only the names
++    // advertised that turn, plus this agent's always-exposed tools.
++    fn resume_snapshot(&self, run: &AgentRun) -> Option<Arc<ToolCatalog>> {
++        let names: Vec<_> = run
++            .advertised_tools()?
++            .definitions
++            .iter()
++            .map(|definition| definition.name.to_string())
++            .collect();
++        Some(Arc::new(
++            self.stage.tool_server_handle.snapshot_with_dynamic(&names),
++        ))
++    }
++
++    fn reviewed_snapshot(
++        &self,
++        run: &AgentRun,
++        call: &ExecCall,
++        approved: &RegisteredTool,
++    ) -> Result<Arc<ToolCatalog>, PromptError> {
++        let mut earlier = run
++            .pending_before(call)
++            .ok_or_else(|| run.cancel_error("reviewed call is not pending"))?;
++        let snapshot = self
++            .resume_snapshot(run)
++            .ok_or_else(|| run.cancel_error("missing tool advertisement"))?;
++        let advertised = run.advertised_tools().is_some_and(|tools| {
++            tools.turn == run.turn() && tools.definitions.contains(approved.definition())
++        });
++        let bound = snapshot.get(call.name().as_str()).is_some_and(|tool| {
++            tool.definition() == approved.definition() && tool.handler().ptr_eq(approved.handler())
++        });
++        if !advertised || !bound {
++            return Err(run.cancel_error("reviewed tool is not advertised and bound"));
++        }
++        if self.stage.ordered {
++            let selected = footprint(&snapshot, call.tool_call());
++            if earlier.any(|prior| selected.conflicts_with(&footprint(&snapshot, prior))) {
++                return Err(run.cancel_error("reviewed call waits for an earlier call"));
++            }
++        }
++        Ok(snapshot)
++    }
++
++    /// Resolve one reviewed call on a resumed run without requesting a model turn.
++    /// Pass the exact pending call and a clone of the local registration you trust.
++    /// On restart the host must authorize the new registration. Bind the decision
++    /// to a trusted, single-use run and the same deployment and tool context.
++    ///
++    /// Returns the run after one answer, including a skip or failure result.
++    /// Rejects a missing or changed call, definition or handler, a conflicting
++    /// ordered predecessor, a dispatch rewrite or a fatal dispatch error.
++    /// Only tool hooks run. No memory save or final settlement occurs on success.
++    pub fn resolve_tool(
++        self,
++        call: &ExecCall,
++        approved: &RegisteredTool,
++    ) -> impl Future<Output = Result<AgentRun, PromptError>> + WasmCompatSend {
++        let (span, _) = self.open_agent_span(tracing::Span::current());
++        async move {
++            let mut run = self.build_run();
++            let snapshot = self.reviewed_snapshot(&run, call, approved)?;
++            let ctx = self.hook_context(false);
++            ctx.seed_entries(run.entries());
++            ctx.set_turn(run.turn());
++            ctx.set_output_tool(run.output_tool_name());
++            let settled = drive_tool_calls(
++                &self,
++                &ctx,
++                &mut run,
++                ToolWork::Reviewed(call),
++                snapshot,
++                std::convert::identity,
++                None,
++            )
++            .await;
++            for entry in ctx.drain_pending_entries() {
++                run.append_entry(entry);
++            }
++            if let Err(error) = settled {
++                let reason = error.to_string();
++                settle_run(&self, &ctx, &run, SettledOutcome::Error(&reason)).await;
++                return Err(error);
++            }
++            Ok(run)
++        }
++        .instrument(span)
++    }
++}
++
++pub(crate) enum ToolWork<'a> {
++    Batch(Vec<PendingToolCall>),
++    Reviewed(&'a ExecCall),
++}
++
+ /// Execute a turn's tool calls **atomically per batch**, shared by both surfaces.
++/// Reviewed work submits just its original slot and ignores the projection.
+ /// It streams nothing: the engine projects what it commits. It returns one
+ /// slot per committed result, in commit order, holding the effective call when
+ /// that body ran (a [`ToolExecutionCommitted`](crate::agent::MultiTurnStreamItem::ToolExecutionCommitted)).
+@@ -617,7 +714,7 @@ pub(crate) fn drive_tool_calls<'a, F>(
+     runner: &'a AgentBuilder<Running>,
+     hook_ctx: &'a HookContext,
+     run: &'a mut AgentRun,
+-    calls: Vec<PendingToolCall>,
++    work: ToolWork<'a>,
+     tool_snapshot: Arc<ToolCatalog>,
+     chain_tool_span: F,
+     live: Option<mpsc::UnboundedSender<(LiveTool, oneshot::Sender<()>)>>,
+@@ -626,6 +723,10 @@ where
+     F: Fn(tracing::Span) -> tracing::Span + WasmCompatSend + 'a,
+ {
+     Box::pin(async move {
++        let (calls, reviewed) = match work {
++            ToolWork::Batch(calls) => (calls, false),
++            ToolWork::Reviewed(call) => (vec![PendingToolCall::Execute(call.clone())], true),
++        };
+         let mut queued: Vec<_> = calls
+             .into_iter()
+             .map(|call| Some((call, chain_tool_span(new_execute_tool_span()))))
+@@ -635,7 +736,7 @@ where
+         let mut footprints: Vec<_> = queued
+             .iter()
+             .map(|entry| match entry {
+-                Some((PendingToolCall::Execute(call), _)) if runner.stage.ordered => {
++                Some((PendingToolCall::Execute(call), _)) if runner.stage.ordered && !reviewed => {
+                     Some(footprint(&tool_snapshot, call.tool_call()))
+                 }
+                 _ => None,
+@@ -665,6 +766,7 @@ where
+                             &tool_snapshot,
+                             tool_call,
+                             &tool_body_ran,
++                            reviewed,
+                         )
+                         .await;
+                         if let (Some(live), Ok(outcome)) = (&live, &outcome) {
+@@ -747,6 +849,10 @@ where
+             });
+         }
+
++        // A partial batch has no commit to project.
++        if reviewed {
++            return Ok(Vec::new());
++        }
+         // The batch is committed as one user message holding a result per
+         // call, in call order: a call answered here holds its effective call
+         // when its body ran, and any other slot (answered before) holds none.
+@@ -1095,6 +1201,7 @@ pub(crate) async fn run_single_tool(
+     tool_snapshot: &ToolCatalog,
+     tool_call: &ToolCall,
+     tool_body_ran: &AtomicBool,
++    reviewed: bool,
+ ) -> Result<ToolCallOutcome, ErrorReport> {
+     let record_content = runner.config.record_telemetry_content;
+     let (tool_name, call_id) = (tool_call.function.name.as_str(), &tool_call.id);
+@@ -1132,6 +1239,20 @@ pub(crate) async fn run_single_tool(
+     let mut published: Option<crate::tool::ToolContext> = None;
+     let mut executed = false;
+     let tool_entry = tool_snapshot.get(tool_name);
++    if reviewed && args != model_args {
++        let report = ErrorReport::new(ErrorKind::Cancelled, "tool arguments changed after review");
++        let definition = tool_entry.map(|tool| tool.definition().as_ref());
++        let _ = scope
++            .close(
++                runner,
++                ctx,
++                &Err(report.clone()),
++                Some((call_id, &inbound)),
++                definition,
++            )
++            .await;
++        return Err(report);
++    }
+     let outcome: Result<Answered, ErrorReport> = match denied {
+         Some(report) if report.kind == ErrorKind::Denied => Ok(Answered::ToolResult {
+             result: ToolResult::failed(report.refused().into()),
+diff --git a/crates/rig-agent/src/agent/engine/tests.rs b/crates/rig-agent/src/agent/engine/tests.rs
+index 0cd136394..d4948b8fa 100644
+--- a/crates/rig-agent/src/agent/engine/tests.rs
++++ b/crates/rig-agent/src/agent/engine/tests.rs
+@@ -1880,6 +1880,161 @@ async fn touch_log(paths: &[&str], ordered: bool) -> Vec<String> {
+     tool.log.lock().expect("log").clone()
+ }
+
++#[tokio::test]
++async fn reviewed_resolution_requires_the_same_open_slot_and_never_advances_the_model() {
++    use crate::run::PendingToolCall::Execute;
++    use crate::tool::RegisteredTool;
++
++    struct Rewrite;
++    impl AgentHook for Rewrite {
++        async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
++            DispatchAction::rewrite_tool_args(event.kind, json!({"id": "C", "path": "file"}))
++        }
++    }
++
++    let turn = |ids: [&str; 2]| {
++        MockTurn::from_contents(ids.map(|id| {
++            AssistantContent::ToolCall(MessageToolCall::from_wire(
++                "repeated",
++                ToolFunction::new(
++                    rig_core::message::ToolName::new("touch").expect("valid name"),
++                    json!({"id": id, "path": "file"}),
++                ),
++            ))
++        }))
++    };
++    let model = Model::from_turns([turn(["A", "B"]), turn(["B", "A"]), MockTurn::text("done")]);
++    let tool = TouchTool::default();
++    let approved = RegisteredTool::from(tool.clone());
++    let agent = AgentBuilder::new(model.clone())
++        .tool(approved.clone())
++        .max_turns(3)
++        .build();
++    let run = agent
++        .prompt("go")
++        .propose_tools()
++        .await
++        .expect("first batch");
++    let calls = run.pending_tool_calls();
++    let [Execute(a), Execute(b)] = calls.as_slice() else {
++        panic!("expected two calls")
++    };
++    let reversed = agent
++        .prompt("again")
++        .propose_tools()
++        .await
++        .expect("reversed batch");
++    assert!(
++        agent
++            .resume(reversed)
++            .resolve_tool(b, &approved)
++            .await
++            .is_err()
++    );
++    assert!(
++        agent
++            .resume(run.clone())
++            .ordered_by_footprint(true)
++            .resolve_tool(b, &approved)
++            .await
++            .is_err()
++    );
++    assert!(
++        agent
++            .resume(run.clone())
++            .add_hook(Rewrite)
++            .resolve_tool(b, &approved)
++            .await
++            .is_err()
++    );
++    assert!(tool.log.lock().expect("log").is_empty());
++    let run = agent
++        .resume(run)
++        .resolve_tool(b, &approved)
++        .await
++        .expect("second slot");
++    let saved = serde_json::to_vec(&run).expect("persist partial batch");
++    let run: crate::run::AgentRun = serde_json::from_slice(&saved).expect("restore partial batch");
++    assert!(run.effect_committed());
++    assert!(
++        matches!(run.pending_tool_calls().as_slice(), [Execute(left)] if left.tool_call() == a.tool_call())
++    );
++    assert!(
++        agent
++            .resume(run.clone())
++            .resolve_tool(b, &approved)
++            .await
++            .is_err()
++    );
++    let run = agent
++        .resume(run)
++        .resolve_tool(a, &approved)
++        .await
++        .expect("first slot");
++    assert!(run.pending_tool_calls().is_empty());
++    assert!(
++        agent
++            .resume(run.clone())
++            .resolve_tool(a, &approved)
++            .await
++            .is_err()
++    );
++    assert_eq!(model.request_count(), 2);
++    assert_eq!(
++        *tool.log.lock().expect("log"),
++        ["start B", "end B", "start A", "end A"]
++    );
++    assert_eq!(
++        agent.resume(run).await.expect("continuation").output(),
++        "done"
++    );
++}
++
++#[tokio::test]
++async fn reviewed_resolution_rejects_a_replacement_with_the_same_definition() {
++    let model = blocking_model();
++    let bodies = Arc::new(AtomicU32::new(0));
++    let tool = crate::tool::RegisteredTool::from(Counted(MockAddTool, bodies.clone()));
++    let agent = AgentBuilder::new(model.clone()).tool(tool.clone()).build();
++    let run = agent.prompt("go").propose_tools().await.expect("batch");
++    let calls = run.pending_tool_calls();
++    let [crate::run::PendingToolCall::Execute(call)] = calls.as_slice() else {
++        panic!("expected add")
++    };
++    let mut unadvertised = run.clone();
++    unadvertised.advertise_tools(run.turn(), Vec::new());
++    assert!(
++        agent
++            .resume(unadvertised)
++            .resolve_tool(call, &tool)
++            .await
++            .is_err()
++    );
++    agent
++        .tool_server_handle()
++        .add_tool(Counted(MockAddTool, bodies.clone()));
++    assert!(agent.resume(run).resolve_tool(call, &tool).await.is_err());
++    assert_eq!(bodies.load(SeqCst), 0);
++    assert_eq!(model.request_count(), 1);
++}
++
++#[tokio::test]
++async fn proposal_does_not_follow_a_retry_or_a_final_response() {
++    let model = Model::from_turns([MockTurn::text("retry"), MockTurn::text("done")]);
++    let agent = AgentBuilder::new(model.clone()).max_turns(3).build();
++    assert!(
++        agent
++            .prompt("go")
++            .add_hook(AlwaysRepeatModelTurn)
++            .propose_tools()
++            .await
++            .is_err()
++    );
++    assert_eq!(model.request_count(), 1);
++    assert!(agent.prompt("go").propose_tools().await.is_err());
++    assert_eq!(model.request_count(), 2);
++}
++
+ /// Ordered by footprint, a call waits for an earlier call of its reply that
+ /// writes the same file: the second starts after the first ends.
+ #[tokio::test]
+diff --git a/crates/rig-agent/src/agent/runner.rs b/crates/rig-agent/src/agent/runner.rs
+index 5457069a2..0629066a0 100644
+--- a/crates/rig-agent/src/agent/runner.rs
++++ b/crates/rig-agent/src/agent/runner.rs
+@@ -16,7 +16,7 @@
+
+ use std::sync::Arc;
+
+-use futures::TryFutureExt;
++use futures::{StreamExt, TryFutureExt};
+ use tracing_futures::Instrument;
+
+ use super::{AgentBuilder, completion::Agent, hook::HookContext, telemetry::acquire_agent_span};
+@@ -329,6 +329,33 @@ impl AgentBuilder<Running> {
+         HookContext::new(is_streaming, self.config.handlers.clone())
+     }
+
++    /// Request a single unary turn for a fresh prompt and return its run
++    /// before dispatching tools. Inspect [`AgentRun::pending_tool_calls`],
++    /// then use [`Self::resolve_tool`] on a resumed runner or answer manually.
++    /// No registration leases or hook scratchpad survive this boundary.
++    /// A resumed input, retry or final response is an error. A successful
++    /// suspension neither settles the run nor saves conversation memory.
++    pub fn propose_tools(
++        self,
++    ) -> impl Future<Output = Result<AgentRun, PromptError>> + rig_core::wasm_compat::WasmCompatSend
++    {
++        let ambient = tracing::Span::current();
++        async move {
++            if let RunOrigin::Resume(run) = &self.stage.origin {
++                return Err(run.cancel_error("tool proposals require a fresh prompt"));
++            }
++            let mut run = None;
++            {
++                let medium = super::engine::Medium::Propose(&mut run);
++                let mut driver = Box::pin(super::engine::drive_agent(self, medium, ambient));
++                while let Some(item) = driver.next().await {
++                    item.map_err(|(err, _)| err)?;
++                }
++            }
++            run.ok_or_else(no_final_response)
++        }
++    }
++
+     /// Drive the agent loop to completion, returning the aggregated
+     /// [`PromptResponse`]. Hooks fire at every observable point; the first hook
+     /// to terminate cancels the run. The run belongs to the span this method
+diff --git a/crates/rig-agent/src/agent/streaming/tests.rs b/crates/rig-agent/src/agent/streaming/tests.rs
+index 8abbf4e8e..3e248732c 100644
+--- a/crates/rig-agent/src/agent/streaming/tests.rs
++++ b/crates/rig-agent/src/agent/streaming/tests.rs
+@@ -6,7 +6,7 @@ use crate::agent::{
+
+ use super::*;
+ use crate::agent::AgentBuilder;
+-use crate::agent::engine::drive_tool_calls;
++use crate::agent::engine::{ToolWork, drive_tool_calls};
+ use crate::agent::hook::{AgentHook, HookContext};
+ use crate::agent::runner::prompt_tests::PatchChoiceThenSkip;
+ use crate::completion::{CompletionRequest, FinishReason, PromptError, ToolDefinition, Usage};
+@@ -424,7 +424,7 @@ async fn execution_commit_items_are_not_emitted_when_run_commit_fails() {
+         &runner,
+         &hook_context,
+         &mut run,
+-        calls,
++        ToolWork::Batch(calls),
+         tool_snapshot,
+         |span| span,
+         None,
+diff --git a/crates/rig-agent/src/run/mod.rs b/crates/rig-agent/src/run/mod.rs
+index a1dc76c66..d4e94b2d6 100644
+--- a/crates/rig-agent/src/run/mod.rs
++++ b/crates/rig-agent/src/run/mod.rs
+@@ -884,6 +884,46 @@ impl AgentRun {
+         }
+     }
+
++    /// The unanswered calls of the current tool batch, in proposal order.
++    /// Empty outside a tool step. This never advances the run.
++    pub fn pending_tool_calls(&self) -> Vec<PendingToolCall> {
++        match &self.state {
++            RunState::ExecutingTools(batch, _) => batch.pending(self.current_turn),
++            _ => Vec::new(),
++        }
++    }
++
++    /// The open executable predecessors of this exact slot, or `None` if the
++    /// reviewed call is no longer pending. Compare executable bytes too since
++    /// JSON equality can identify different inputs such as signed zero.
++    pub(crate) fn pending_before(
++        &self,
++        call: &ExecCall,
++    ) -> Option<impl Iterator<Item = &ToolCall>> {
++        let RunState::ExecutingTools(batch, _) = &self.state else {
++            return None;
++        };
++        let ToolSlot::Execute(current) = batch.slots.get(call.index)? else {
++            return None;
++        };
++        if self.current_turn != call.turn
++            || current != call.tool_call()
++            || current.function.arguments_json() != call.tool_call().function.arguments_json()
++        {
++            return None;
++        }
++        Some(
++            batch
++                .slots
++                .iter()
++                .take(call.index)
++                .filter_map(|slot| match slot {
++                    ToolSlot::Execute(earlier) => Some(earlier),
++                    _ => None,
++                }),
++        )
++    }
++
+     /// The invalid tool call currently awaiting
+     /// [`AgentRun::resolve_invalid_tool_call`], if any. Useful to re-derive
+     /// the resolution context after deserializing a suspended run.
+@@ -1022,8 +1062,8 @@ impl AgentRun {
+                 self.history.commit(assistant_turn(turn.head, turn.items.clone()));
+                 Ok(self.finish(turn.items, 0))
+             }
+-            RunState::ExecutingTools(batch, _) => Ok(AgentRunStep::CallTools {
+-                calls: batch.pending(self.current_turn),
++            RunState::ExecutingTools(..) => Ok(AgentRunStep::CallTools {
++                calls: self.pending_tool_calls(),
+             }),
+             RunState::Done(response) => Ok(AgentRunStep::Done(response.clone())),
+             RunState::ResolvingToolCalls(_) => Err(self.protocol_violation(

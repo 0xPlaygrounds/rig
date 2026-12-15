@@ -1,0 +1,182 @@
+use std::sync::Arc;
+
+use anyhow::{Result, bail, ensure};
+use rig_agent::{
+    Agent, AgentBuilder,
+    agent::Running,
+    rig_tool,
+    run::{
+        AgentRun, AgentRunStep, ExecCall, ModelTurn, ModelTurnOutcome, PendingToolCall,
+        prepare_request,
+    },
+};
+use rig_core::{
+    message::Message,
+    tool::{Tool, ToolContext, ToolExecutionError, ToolOutput, ToolResult, decode_args},
+};
+
+use crate::{Backend, Museum};
+
+/// Read a crate's temperature band and sensor reference.
+#[rig_tool]
+fn reading(
+    #[rig(context)] ctx: &mut ToolContext,
+    number: u32,
+) -> Result<String, ToolExecutionError> {
+    let museum = ctx
+        .scope::<Museum>()
+        .ok_or_else(|| ToolExecutionError::refused("No reader"))?;
+    let (band, sensor) = museum.reading(number);
+    Ok(format!("Band: {band}\nSensor: {sensor}"))
+}
+
+struct BookingGrant(Museum);
+
+/// Provisionally book transport for a crate in the given temperature band and return its ticket.
+#[rig_tool]
+fn booking(
+    #[rig(context)] ctx: &mut ToolContext,
+    number: u32,
+    band: String,
+) -> Result<String, ToolExecutionError> {
+    let grant = ctx
+        .scope::<BookingGrant>()
+        .ok_or_else(|| ToolExecutionError::refused("Booking not approved"))?;
+    Ok(grant.0.booking(number, band))
+}
+
+enum Flow {
+    Ordinary,
+    Propose,
+    Reviewed,
+}
+
+pub struct Desk {
+    agent: Agent,
+    context: ToolContext,
+    history: Vec<Message>,
+}
+
+impl Desk {
+    fn for_flow(model: Backend, museum: Museum, flow: Flow) -> Self {
+        let builder = AgentBuilder::new(model).tool(Reading).max_turns(3);
+        let mut context = ToolContext::new().with_scope(Arc::new(museum.clone()));
+        let builder = match flow {
+            Flow::Ordinary => {
+                context = context.with_scope(Arc::new(BookingGrant(museum)));
+                builder.tool(Booking).preamble("For a transport reservation, read the crate's climate, book once using the returned band, and report the ticket. Answer follow-ups from the conversation.")
+            }
+            Flow::Propose => builder.tool(Booking).preamble("In one turn, request exactly one reading for the crate to inspect and propose exactly one booking for the reservation crate using the specified band. These are independent requests. The booking needs human approval."),
+            Flow::Reviewed => builder.preamble("Report the reading and the booking outcome from the supplied results. Do not attempt another booking. Answer follow-ups from the conversation."),
+        };
+        Self {
+            agent: builder.build(),
+            context,
+            history: Vec::new(),
+        }
+    }
+
+    pub fn new(model: Backend, museum: Museum) -> Self {
+        Self::for_flow(model, museum, Flow::Ordinary)
+    }
+
+    async fn finish(&mut self, runner: AgentBuilder<Running>) -> Result<String> {
+        let response = runner.tool_context(self.context.clone()).await?;
+        let output = response.output();
+        self.history.extend(response.messages);
+        Ok(output)
+    }
+
+    pub async fn ask(&mut self, question: &str) -> Result<String> {
+        self.finish(self.agent.prompt(question).history(&self.history))
+            .await
+    }
+}
+
+fn booking_args(call: &ExecCall) -> Result<BookingParameters> {
+    ensure!(
+        call.name() == Booking::NAME,
+        "unexpected tool: {}",
+        call.name()
+    );
+    Ok(decode_args(&call.arguments())?)
+}
+
+pub async fn start(
+    model: Backend,
+    museum: Museum,
+    question: &str,
+) -> Result<(u32, String, Vec<u8>)> {
+    let mut desk = Desk::for_flow(model.clone(), museum, Flow::Propose);
+    let spec = desk.agent.run_spec();
+    let mut run = AgentRun::from_spec(&spec, question, None);
+    let AgentRunStep::CallModel {
+        prompt, history, ..
+    } = run.next_step()?
+    else {
+        bail!("expected initial prompt")
+    };
+    let prepared = prepare_request(
+        &spec,
+        &model.capabilities().completion,
+        prompt.as_ref(),
+        &history,
+        desk.agent.tool_definitions(None).await?,
+        None,
+        None,
+    )?;
+    let response = model.call(prepared.request).await?;
+    let turn = ModelTurn::from_policy(&response, prepared.policy);
+    if let ModelTurnOutcome::NeedsResolution(_) = run.model_response(turn)? {
+        run.resolve_unhandled_invalid_tool_call()?;
+    }
+    let AgentRunStep::CallTools { calls } = run.next_step()? else {
+        bail!("expected a proposal")
+    };
+    let [PendingToolCall::Execute(a), PendingToolCall::Execute(b)] = calls.as_slice() else {
+        bail!("expected exactly two executable calls")
+    };
+    let (read, book) = if a.name() == Reading::NAME {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    ensure!(
+        read.name() == Reading::NAME && read.id() != book.id(),
+        "expected a distinct reading call"
+    );
+    let args = booking_args(book)?;
+    let reading = decode_args(&read.arguments())?;
+    let result = READING.call(&mut desk.context, reading).await?;
+    run.answer(
+        read.clone()
+            .answer(ToolResult::success(ToolOutput::text(result))),
+    )?;
+    Ok((args.number, args.band, serde_json::to_vec(&run)?))
+}
+
+pub async fn resume(
+    model: Backend,
+    museum: Museum,
+    handoff: Vec<u8>,
+    approve: bool,
+) -> Result<(Desk, String)> {
+    let mut run: AgentRun = serde_json::from_slice(&handoff)?;
+    let AgentRunStep::CallTools { calls } = run.next_step()? else {
+        bail!("expected tool calls")
+    };
+    let [PendingToolCall::Execute(call)] = calls.as_slice() else {
+        bail!("expected exactly one outstanding booking")
+    };
+    let args = booking_args(call)?;
+    let result = if approve {
+        let mut once = ToolContext::new().with_scope(Arc::new(BookingGrant(museum.clone())));
+        ToolResult::success(ToolOutput::text(BOOKING.call(&mut once, args).await?))
+    } else {
+        ToolResult::skipped("Booking refused")
+    };
+    run.answer(call.clone().answer(result))?;
+    let mut desk = Desk::for_flow(model, museum, Flow::Reviewed);
+    let answer = desk.finish(desk.agent.resume(run)).await?;
+    Ok((desk, answer))
+}

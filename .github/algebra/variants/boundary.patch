@@ -1,0 +1,318 @@
+diff --git a/crates/rig-agent/src/agent/engine.rs b/crates/rig-agent/src/agent/engine.rs
+index 7d82e4839..99824d8af 100644
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -29,7 +29,7 @@ use rig_core::{
+ };
+
+ use super::{
+-    AgentBuilder, Running,
++    AgentBuilder, RunBoundary, Running,
+     completion::build_prepared_completion_request,
+     hook::{
+         AgentHook, CompletionCallEvent, HookAction, HookContext, HookStack, ModelSelection,
+@@ -72,6 +72,7 @@ pub(super) trait Accept: WasmCompatSend {
+
+ pub(super) enum Medium<'a> {
+     Unary(Option<&'a mut dyn Accept>),
++    UntilTools(&'a mut Option<RunBoundary>),
+     Streaming,
+ }
+
+@@ -476,6 +477,10 @@ pub(super) fn drive_agent(
+                     pending_tool_snapshot = Some(turn_tool_snapshot);
+                 }
+                 AgentRunStep::CallTools { calls } => {
++                    if let Medium::UntilTools(paused) = medium {
++                        *paused = Some(RunBoundary::Tools { run, calls });
++                        break 'outer;
++                    }
+                     // Resume cannot restore registration leases; bind advertised names
+                     // to this process's current implementations.
+                     if pending_tool_snapshot.is_none()
+diff --git a/crates/rig-agent/src/agent/engine/tests.rs b/crates/rig-agent/src/agent/engine/tests.rs
+index 0cd136394..699dadafc 100644
+--- a/crates/rig-agent/src/agent/engine/tests.rs
++++ b/crates/rig-agent/src/agent/engine/tests.rs
+@@ -5786,6 +5786,139 @@ fn no_dispatch_events_are_built_outside_the_scope() -> anyhow::Result<()> {
+     Ok(())
+ }
+
++#[tokio::test]
++async fn resuming_after_host_answers_preserves_the_turn_budget() {
++    use crate::agent::RunBoundary;
++    use crate::run::PendingToolCall::Execute;
++    use rig_core::tool::ToolResult;
++
++    let model = Model::from_turns([MockTurn::from_contents([
++        tool_call_content("dup", json!({"x":1, "y":2})),
++        tool_call_content("dup", json!({"x":3, "y":4})),
++    ])]);
++    let agent = AgentBuilder::new(model.clone()).tool(MockAddTool).build();
++    let RunBoundary::Tools { mut run, calls } = agent
++        .prompt("go")
++        .max_turns(1)
++        .until_tools()
++        .await
++        .expect("pause")
++    else {
++        panic!("expected pending calls")
++    };
++    for call in calls.into_iter().rev() {
++        let Execute(call) = call else {
++            panic!("valid arguments")
++        };
++        run.answer(call.answer(ToolResult::skipped("denied")))
++            .expect("skip");
++    }
++    let error = agent
++        .resume(run)
++        .max_turns(3)
++        .until_tools()
++        .await
++        .expect_err("no turns left");
++    assert!(matches!(error, PromptError::MaxTurns { max_turns: 1, .. }));
++    assert_eq!(model.request_count(), 1);
++}
++
++#[tokio::test]
++async fn background_jobs_can_finish_out_of_order_without_delegating_dispatch() {
++    use crate::agent::{RunBoundary, RunSettled, SettledOutcome};
++    use crate::run::PendingToolCall::Execute;
++    use rig_core::tool::{ToolOutput, ToolResult};
++    use rig_memory::{MemoryStore, load};
++
++    struct Observe(Arc<AtomicU32>);
++    impl AgentHook for Observe {
++        async fn on_model_turn_finished(
++            &self,
++            ctx: &HookContext,
++            _: ModelTurnFinished<'_>,
++        ) -> HookAction<RetryRequest> {
++            ctx.append_entry("job", &ctx.turn()).expect("record turn");
++            HookAction::Continue
++        }
++        async fn on_run_settled(&self, ctx: &HookContext, event: RunSettled<'_>) {
++            assert!(matches!(event.outcome, SettledOutcome::Response(_)));
++            assert_eq!(ctx.entries("job").len(), 2);
++            self.0.fetch_add(1, SeqCst);
++        }
++    }
++
++    let model = Model::from_turns([
++        MockTurn::from_contents([
++            tool_call_content("a", json!({"x":1, "y":2})),
++            tool_call_content("b", json!({"x":3, "y":4})),
++        ]),
++        MockTurn::text("done"),
++    ]);
++    let store = MemoryStore::default();
++    let settlements = Arc::new(AtomicU32::new(0));
++    let recording = RecordingHook::default();
++    let agent = |entries| {
++        AgentBuilder::new(model.clone())
++            .memory(store.clone())
++            .tool(Counted(MockAddTool, entries))
++            .max_turns(2)
++            .add_hook(Observe(settlements.clone()))
++            .add_hook(recording.clone())
++            .build()
++    };
++    let old = Arc::new(AtomicU32::new(0));
++    let new = Arc::new(AtomicU32::new(0));
++    let RunBoundary::Tools { mut run, calls } = agent(old.clone())
++        .prompt("go")
++        .until_tools()
++        .await
++        .expect("pause")
++    else {
++        panic!("expected two jobs")
++    };
++    let [Execute(first), Execute(second)] = calls.as_slice() else {
++        panic!("two open jobs")
++    };
++    assert_eq!(run.entries().len(), 1);
++    assert_eq!(run.advertised_tools().expect("offer").definitions.len(), 1);
++    let result = |value| ToolResult::success(ToolOutput::text(value));
++    run.answer(second.clone().answer(result("seven")))
++        .expect("finish b");
++    let bytes = serde_json::to_vec(&run).expect("persist");
++    let another = agent(new.clone());
++    let resumed = another.resume(serde_json::from_slice(&bytes).expect("restore"));
++    let RunBoundary::Tools { mut run, calls } = resumed.until_tools().await.expect("pending")
++    else {
++        panic!("only a remains")
++    };
++    assert!(matches!(calls.as_slice(), [Execute(call)] if call.id() == first.id()));
++    assert_eq!(model.request_count(), 1);
++    assert_eq!(settlements.load(SeqCst), 0);
++    assert!(load(&store, "agent").expect("read").messages().is_empty());
++    assert!(run.effect_committed());
++    run.answer(first.clone().answer(result("three")))
++        .expect("finish a");
++    let RunBoundary::Done(reply) = another.resume(run).until_tools().await.expect("finish") else {
++        panic!("no jobs left")
++    };
++    assert_eq!(reply.requests(), 2);
++    assert_eq!(recording.count(Event::CompletionDispatch), 2);
++    assert_eq!(recording.count(Event::ToolDispatch), 0);
++    assert_eq!((old.load(SeqCst), new.load(SeqCst)), (0, 0));
++    assert_eq!(settlements.load(SeqCst), 1);
++    assert_eq!(load(&store, "agent").expect("read").messages().len(), 4);
++    let [_, _, Message::User { content }, _] = reply.messages() else {
++        panic!("one committed batch")
++    };
++    assert_eq!(
++        content.as_slice(),
++        [
++            UserContent::ToolResult(first.tool_call().answer(&result("three"))),
++            UserContent::ToolResult(second.tool_call().answer(&result("seven"))),
++        ]
++    );
++}
++
+ /// A host that drives the step protocol, answers one call of a batch and
+ /// persists the run hands off to the engine: `resume` runs only the
+ /// unanswered call and commits both results in call order.
+diff --git a/crates/rig-agent/src/agent/mod.rs b/crates/rig-agent/src/agent/mod.rs
+index 32faacdc9..a1a8e797e 100644
+--- a/crates/rig-agent/src/agent/mod.rs
++++ b/crates/rig-agent/src/agent/mod.rs
+@@ -51,7 +51,7 @@ pub use rig_core::completion::ModelRef;
+ /// completion calls, and hook events.
+ pub use rig_core::completion::ResponseIdentity;
+ pub use rig_core::message::Text;
+-pub use runner::Running;
++pub use runner::{RunBoundary, Running};
+ pub use settings::AgentBuilder;
+ pub use streaming::{
+     MultiTurnStreamItem, RUN_EVENTS_CAPACITY, RunEvents, StreamToStdoutError, stream_to_stdout,
+diff --git a/crates/rig-agent/src/agent/runner.rs b/crates/rig-agent/src/agent/runner.rs
+index 5457069a2..1fe449656 100644
+--- a/crates/rig-agent/src/agent/runner.rs
++++ b/crates/rig-agent/src/agent/runner.rs
+@@ -31,6 +31,20 @@ use crate::{
+
+ use super::UNKNOWN_AGENT_NAME;
+
++/// The next external decision or the settled response of [`AgentBuilder::until_tools`].
++#[derive(Debug)]
++pub enum RunBoundary {
++    /// No tool in this batch has been dispatched by this drive.
++    Tools {
++        /// Persist this run or feed it answers with [`AgentRun::answer`].
++        run: AgentRun,
++        /// Outstanding calls in proposal order. Reissue with [`AgentRun::next_step`].
++        calls: Vec<crate::run::PendingToolCall>,
++    },
++    /// The agent completed without needing another tool answer.
++    Done(PromptResponse),
++}
++
+ /// The execution stage of an [`AgentBuilder`], created by [`Agent::prompt`]
+ /// or [`Agent::resume`]. `O` selects the raw [`PromptResponse`] or a
+ /// [`TypedOutput`](super::TypedOutput). Only raw runs expose streaming.
+@@ -329,6 +343,22 @@ impl AgentBuilder<Running> {
+         HookContext::new(is_streaming, self.config.handlers.clone())
+     }
+
++    /// Drive the configured model loop until the next pending batch or completion.
++    /// Errors and final answers settle as in [`Self::run`]. A pause neither settles
++    /// the run nor saves memory. No tool dispatch hooks, handlers or ordering policy
++    /// apply to answers the host supplies. The run retains no registration leases.
++    ///
++    /// Use [`Agent::resume`] with `until_tools` again to keep control of every batch.
++    /// Awaiting the resumed runner directly authorizes automatic dispatch with the
++    /// new agent's tools, including for any remaining calls in the paused batch.
++    pub fn until_tools(
++        self,
++    ) -> impl Future<Output = Result<RunBoundary, PromptError>> + rig_core::wasm_compat::WasmCompatSend
++    {
++        let ambient = tracing::Span::current();
++        self.boundary_under(ambient.clone()).instrument(ambient)
++    }
++
+     /// Drive the agent loop to completion, returning the aggregated
+     /// [`PromptResponse`]. Hooks fire at every observable point; the first hook
+     /// to terminate cancels the run. The run belongs to the span this method
+diff --git a/crates/rig-agent/src/agent/streaming.rs b/crates/rig-agent/src/agent/streaming.rs
+index 23ac766c7..f5359f627 100644
+--- a/crates/rig-agent/src/agent/streaming.rs
++++ b/crates/rig-agent/src/agent/streaming.rs
+@@ -13,7 +13,7 @@ use rig_core::{
+
+ use crate::{
+     agent::engine::{Accept, DriveItem, LiveTool, Medium, drive_agent},
+-    agent::{AgentBuilder, Running},
++    agent::{AgentBuilder, RunBoundary, Running},
+     streaming::{Item, StreamEvent},
+ };
+ use futures::{
+@@ -297,6 +297,18 @@ impl AgentBuilder<Running> {
+         })
+     }
+
++    pub(super) async fn boundary_under(
++        self,
++        ambient: tracing::Span,
++    ) -> Result<RunBoundary, PromptError> {
++        let mut paused = None;
++        let events = self.events(Medium::UntilTools(&mut paused), ambient);
++        match Self::drain(Box::pin(events), None).await {
++            Some(result) => result.map(RunBoundary::Done).map_err(|(err, _)| err),
++            None => paused.ok_or_else(super::runner::no_final_response),
++        }
++    }
++
+     pub(super) async fn run_under(
+         self,
+         ambient: tracing::Span,
+@@ -305,11 +317,21 @@ impl AgentBuilder<Running> {
+         Self::collect_run(Box::pin(self.events(Medium::Unary(reader), ambient)), None).await
+     }
+
+-    /// Drain through terminal yields so spans and dispatch lineage close before returning.
+     async fn collect_run(
++        events: impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> + Unpin,
++        feed: Option<mpsc::Sender<MultiTurnStreamItem>>,
++    ) -> Result<PromptResponse, (PromptError, Usage)> {
++        Self::drain(events, feed)
++            .await
++            .unwrap_or_else(|| Err((super::runner::no_final_response(), Usage::default())))
++    }
++
++    /// Drain through terminal yields so spans and dispatch lineage close before returning.
++    /// A pause ends the drive without settling the run, so it has no terminal event.
++    async fn drain(
+         mut events: impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> + Unpin,
+         mut feed: Option<mpsc::Sender<MultiTurnStreamItem>>,
+-    ) -> Result<PromptResponse, (PromptError, Usage)> {
++    ) -> Option<Result<PromptResponse, (PromptError, Usage)>> {
+         while let Some(event) = events.next().await {
+             let result = match event {
+                 Err(error) => Err(error),
+@@ -331,9 +353,9 @@ impl AgentBuilder<Running> {
+                 }
+             };
+             while events.next().await.is_some() {}
+-            return result;
++            return Some(result);
+         }
+-        Err((super::runner::no_final_response(), Usage::default()))
++        None
+     }
+ }
+
+diff --git a/crates/rig-agent/src/prelude.rs b/crates/rig-agent/src/prelude.rs
+index 3e7057093..780d4647c 100644
+--- a/crates/rig-agent/src/prelude.rs
++++ b/crates/rig-agent/src/prelude.rs
+@@ -11,7 +11,7 @@
+
+ pub use crate::agent::{
+     Agent, AgentBuilder, AgentHook, HookAction, HookContext, ModelExt, ModelRef, ModelSelection,
+-    MultiTurnStreamItem, RunEvents,
++    MultiTurnStreamItem, RunBoundary, RunEvents,
+ };
+ pub use crate::completion::{Message, PromptError, StructuredOutputError};
+ pub use crate::tool::{Tool, ToolSet};
