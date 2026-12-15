@@ -354,29 +354,27 @@ fn answer(
         if decision.is_decided() {
             continue;
         }
-        let offered = |id: &&String| ask.choices.iter().any(|choice| &choice.id == *id);
-        let taken = ask.choices.iter().map(|choice| &choice.id);
-        let taken: Vec<String> = taken.filter(|id| answers.0.contains(id)).cloned().collect();
-        let answer = match ask.multiple {
-            true => Some(taken)
-                .filter(|taken| !taken.is_empty())
-                .map(Answer::choices),
-            false => answers.0.iter().find(offered).cloned().map(Answer::choice),
+        // Multiple answers follow the question's order. A single choice follows --answer order.
+        let offered = ask.choices.iter().map(|choice| &choice.id);
+        let answer = if ask.multiple {
+            Answer::choices(offered.filter(|id| answers.0.contains(id)))
+        } else {
+            let matches = |id: &&String| offered.clone().any(|choice| choice == *id);
+            Answer::choices(answers.0.iter().find(matches))
         };
-        let outcome = match answer {
-            Some(answer) => answer.outcome(),
-            None => {
-                let why = match answers.0.is_empty() {
-                    true => format!(
-                        "nobody answers questions in a -p run, such as “{}”: --answer=ID \
-                         answers them",
-                        ask.title
-                    ),
-                    false => format!("--answer offers none of the choices of “{}”", ask.title),
-                };
-                notices.write(Notice::warn(None, why.clone()));
-                Outcome::refused(why)
-            }
+        let outcome = if answer.choices.is_empty() {
+            let why = match answers.0.is_empty() {
+                true => format!(
+                    "nobody answers questions in a -p run, such as “{}”: --answer=ID \
+                     answers them",
+                    ask.title
+                ),
+                false => format!("--answer offers none of the choices of “{}”", ask.title),
+            };
+            notices.write(Notice::warn(None, why.clone()));
+            Outcome::refused(why)
+        } else {
+            answer.outcome()
         };
         decision.decide(Decider::plugin(ORIGIN), outcome);
     }

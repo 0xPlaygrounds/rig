@@ -18,8 +18,8 @@ use crate::link::{Downlink, Ordered, Protocol, Sole};
 use crate::operation::{Completion, ReplyFold};
 use crate::providers::internal::wire::decode_known;
 use crate::providers::openai::responses_api::streaming::{
-    ResponsesDecoder, ResponsesEvent, classify_socket_payload, document, done_body,
-    is_lifecycle_event, terminal_status,
+    ResponsesDecoder, ResponsesEvent, classify_payload, document, done_body, is_lifecycle_event,
+    terminal_status,
 };
 use crate::providers::openai::responses_api::wire::Responses;
 use crate::session::{Clock, Input, LinkSession, Machine, Tx};
@@ -133,16 +133,6 @@ impl ResponsesWebSocketDoneEvent {
     pub fn response_id(&self) -> Option<&str> {
         self.response.str("id")
     }
-
-    fn frame(&self) -> Result<WireEvent<ResponsesEvent>, ProviderError> {
-        if !self.response.is_object() {
-            return Err(ProviderError::Provider(
-                "OpenAI websocket turn ended with response.done before a terminal response body was available".to_owned(),
-            ));
-        }
-        terminal_response_result(&self.response)?;
-        Ok(done_body(&self.response))
-    }
 }
 
 /// The event kind for the terminal websocket event.
@@ -189,9 +179,7 @@ impl ResponsesWebSocketEvent {
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         match self {
-            Self::Response { kind, response } => {
-                terminal_status(kind, response.str("status")).is_some()
-            }
+            Self::Response { kind, .. } => terminal_status(kind, None).is_some(),
             Self::Done(_) | Self::Error(_) => true,
             Self::Item(_) | Self::Unknown(_) => false,
         }
@@ -644,9 +632,11 @@ impl Machine for ResponsesTurns {
             Input::Frame(Sole, payload) => return self.read(now, payload, out),
             Input::Closed(_) if !self.in_flight() => return Ok(ControlFlow::Break(())),
             Input::Closed(close) => {
-                let reason = close.map(|close| close.reason);
-                let reason = reason.filter(|reason| !reason.is_empty());
-                let reason = reason.unwrap_or_else(|| "without a close reason".to_string());
+                let reason = close
+                    .as_ref()
+                    .map(|close| close.reason.as_str())
+                    .filter(|reason| !reason.is_empty())
+                    .unwrap_or("without a close reason");
                 return Err(ProviderError::Provider(format!(
                     "The OpenAI websocket connection closed {reason}"
                 )));
@@ -928,12 +918,12 @@ impl<C> Drop for ResponsesWebSocketSession<C> {
     }
 }
 
-fn terminal_response_result(response: &Value) -> Result<(), ProviderError> {
+fn terminal_response_result(response: &Value) -> Result<&Value, ProviderError> {
     match response.str("status") {
         // An incomplete response (e.g. hitting `max_output_tokens`) is a
         // genuine terminal: the partial output and usage are kept, and the
         // decoder maps its status and reason to the finish.
-        Some("completed" | "incomplete") | None => Ok(()),
+        Some("completed" | "incomplete") | None => Ok(response),
         // Preserve provider error envelopes as reserialized JSON without an HTTP status.
         // Without an error object, return a local diagnostic instead.
         Some("failed") => match response.get("error").filter(|error| !error.is_null()) {
@@ -970,7 +960,7 @@ fn parse_server_event(
     use ResponsesWebSocketEvent as Event;
     use serde::de::Error as _;
 
-    let classified = classify_socket_payload(payload);
+    let classified = classify_payload(payload, true);
     let (event, frame) = crate::driver::triage(classified, |item| match item {
         Item::Event(ResponsesEvent::Failure(raw)) => decode_known(raw.as_bytes()).map(Event::Error),
         Item::Event(ResponsesEvent::Frame { kind, .. }) if kind == "response.done" => {
@@ -992,9 +982,12 @@ fn parse_server_event(
     let event = event?;
     let frame = match &event {
         Event::Error(error) => Err(provider_error_from_event(error)),
-        Event::Done(done) => done.frame(),
+        Event::Done(done) if !done.response.is_object() => Err(ProviderError::Provider(
+            "OpenAI websocket turn ended with response.done before a terminal response body was available".to_owned(),
+        )),
+        Event::Done(done) => terminal_response_result(&done.response).map(done_body),
         Event::Response { response, .. } if event.is_terminal() => {
-            terminal_response_result(response).map(|()| frame)
+            terminal_response_result(response).map(|_| frame)
         }
         _ => Ok(frame),
     };

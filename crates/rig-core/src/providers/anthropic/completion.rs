@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::sync::Arc;
 
 #[doc(hidden)]
@@ -164,17 +164,15 @@ pub(super) fn drops_unbound_thinking(
 /// `body`'s `thinking` with `drop_block` set: the caller's adaptive
 /// settings, or the model's default adaptive thinking when it names none.
 pub(crate) fn drop_unbound_thinking(body: &mut Map<String, Value>) {
-    let binding = json!({ "prefix_mismatch_behavior": "drop_block" });
+    let binding = || json!({ "prefix_mismatch_behavior": "drop_block" });
     match body.get_mut("thinking") {
         Some(Value::Object(thinking)) => {
-            thinking.entry("block_binding").or_insert(binding);
+            thinking.entry("block_binding").or_insert_with(binding);
         }
         Some(_) => {}
         None => {
-            body.insert(
-                "thinking".into(),
-                json!({ "type": "adaptive", "block_binding": binding }),
-            );
+            let thinking = object! { "type": "adaptive", "block_binding": binding() };
+            body.insert("thinking".into(), thinking);
         }
     }
 }
@@ -334,7 +332,7 @@ fn base(
             if output.sanitize {
                 sanitize_schema(&mut schema);
             }
-            json!({ "format": { "type": "json_schema", "schema": schema } })
+            object! { "format": object! { "type": "json_schema", "schema": schema } }
         });
     let container = input
         .param("container")
@@ -349,7 +347,7 @@ fn base(
         ("temperature", request.temperature.map(Value::from)),
         (
             "tool_choice",
-            request.tool_choice.clone().map(tool_choice).transpose()?,
+            request.tool_choice.as_ref().map(tool_choice).transpose()?,
         ),
         ("tools", nonempty(tools)),
         ("output_config", output_config),
@@ -414,15 +412,13 @@ fn user_part(
                     ToolResultContent::Image(part) => image_part(part)?,
                 });
             }
-            let content = if content.is_empty() {
+            let content = nonempty(content).unwrap_or_else(|| {
                 Value::from(if result.is_error {
                     "Tool failed with no output."
                 } else {
                     ""
                 })
-            } else {
-                Value::Array(content)
-            };
+            });
             Value::Object(set_fields([
                 ("type", Some(json!("tool_result"))),
                 ("tool_use_id", Some(Value::from(ids.spell(&result.call)))),
@@ -543,8 +539,8 @@ fn source(attachment: Option<Attachment<'_>>) -> Result<Value, EncodeError> {
 }
 
 /// A `tool_choice` on the wire.
-fn tool_choice(choice: message::ToolChoice) -> Result<Value, EncodeError> {
-    Ok(match choice {
+fn tool_choice(choice: impl Borrow<message::ToolChoice>) -> Result<Value, EncodeError> {
+    Ok(match choice.borrow() {
         message::ToolChoice::Auto => json!({ "type": "auto" }),
         message::ToolChoice::None => json!({ "type": "none" }),
         message::ToolChoice::Required => json!({ "type": "any" }),
@@ -571,15 +567,12 @@ fn tools(
     eager: bool,
 ) -> Vec<Value> {
     let rig = tools.iter().map(|tool| {
-        let strict_wire = if supports_strict {
-            match tool.strict {
-                Some(completion::Strictness::ProviderDefault) => None,
-                Some(completion::Strictness::Off) => Some(false),
-                Some(completion::Strictness::On) => Some(true),
-                None => default_strict.then_some(true),
-            }
-        } else {
-            None
+        use completion::Strictness;
+        let strict_wire = match (supports_strict, tool.strict) {
+            (false, _) | (_, Some(Strictness::ProviderDefault)) => None,
+            (_, Some(Strictness::Off)) => Some(false),
+            (_, Some(Strictness::On)) => Some(true),
+            (_, None) => default_strict.then_some(true),
         };
         let mut schema = tool.parameters.clone();
         if strict_wire == Some(true) {
@@ -656,7 +649,7 @@ fn nest_root_combinators(schema: &mut Value) {
         })
         .collect();
     root.entry("type").or_insert_with(|| json!("object"));
-    root.insert("not".to_owned(), json!({ "not": nested }));
+    root.insert("not".to_owned(), object! { "not": nested });
 }
 
 /// The keywords whose value is a subschema or an array of them.
@@ -698,9 +691,10 @@ fn repoint_moved_references(schema: &mut Map<String, Value>, moved: &[String]) {
     for keyword in ["$ref", "$dynamicRef"] {
         if let Some(Value::String(reference)) = schema.get_mut(keyword)
             && let Some(pointer) = reference.strip_prefix("#/")
-            && moved.iter().any(|key| {
-                let token = key.replace('~', "~0").replace('/', "~1");
-                pointer.split('/').next() == Some(token.as_str())
+            && let Some(token) = pointer.split('/').next()
+            && moved.iter().any(|key| match key.contains(['~', '/']) {
+                true => key.replace('~', "~0").replace('/', "~1") == token,
+                false => key == token,
             })
         {
             *reference = format!("#/not/not/{pointer}");
@@ -961,16 +955,17 @@ fn apply_cache_control(
     messages: &mut [Value],
     tools: &mut [Value],
 ) -> Result<(), EncodeError> {
+    let mut marked = 0;
     for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
-        if tool.get("cache_control").is_some_and(Value::is_null) {
-            remove_preserving_order(tool, "cache_control");
+        match tool.get("cache_control") {
+            Some(Value::Null) => {
+                remove_preserving_order(tool, "cache_control");
+            }
+            Some(_) => marked += 1,
+            None => {}
         }
     }
     let budget = MAX_CACHE_CONTROL_MARKERS - usize::from(top.is_some());
-    let marked = tools
-        .iter()
-        .filter(|tool| tool.get("cache_control").is_some())
-        .count();
     let Some(mut remaining) = budget.checked_sub(marked) else {
         return Err(EncodeError::request(format!(
             "Too many Anthropic tool `cache_control` markers: {marked} exceeds the available \
@@ -990,7 +985,7 @@ fn apply_cache_control(
     }
     let manual = wire.prompt_caching || placed;
     if manual || wire.static_prefix_cache_ttl.is_some() {
-        let marker = ephemeral(wire.static_prefix_cache_ttl.as_ref().or(top_ttl));
+        let ttl = wire.static_prefix_cache_ttl.as_ref().or(top_ttl);
         let last_tool = tools
             .iter_mut()
             .filter_map(Value::as_object_mut)
@@ -1005,14 +1000,14 @@ fn apply_cache_control(
                      cache point budget",
                 ));
             }
-            tool.insert("cache_control".into(), marker.clone());
+            tool.insert("cache_control".into(), ephemeral(ttl));
             remaining -= 1;
         }
         if remaining > 0
             && let Some(Value::Object(block)) = system.last_mut()
             && !block.contains_key("cache_control")
         {
-            block.insert("cache_control".into(), marker);
+            block.insert("cache_control".into(), ephemeral(ttl));
             remaining -= 1;
         }
     }
@@ -1226,7 +1221,7 @@ fn merge_properties(schema: &mut Map<String, Value>, sibling: Value) {
         let merged = match remove_preserving_order(properties, &name) {
             None => sibling,
             Some(existing) if existing == sibling => existing,
-            Some(existing) => json!({ "allOf": [existing, sibling] }),
+            Some(existing) => object! { "allOf": vec![existing, sibling] },
         };
         properties.insert(name, merged);
     }

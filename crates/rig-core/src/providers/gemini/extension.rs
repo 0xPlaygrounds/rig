@@ -22,14 +22,14 @@
 //! # let _ = request;
 //! ```
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::completion::{
     IntoOpt, MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
 };
+
+use crate::providers::internal::object;
 
 pub use super::image_generation::ImageConfig;
 
@@ -446,12 +446,12 @@ impl SafetySetting {
 #[expect(clippy::ptr_arg, reason = "an encoder takes `&V`, here `&Vec<_>`")]
 fn interactions_safety(settings: &Vec<SafetySetting>) -> Result<Value, serde_json::Error> {
     let settings = settings.iter().map(|setting| {
-        BTreeMap::from([
-            ("type", setting.category.interactions()),
-            ("threshold", setting.threshold.interactions()),
-        ])
+        object! {
+            "threshold": setting.threshold.interactions(),
+            "type": setting.category.interactions(),
+        }
     });
-    serde_json::to_value(settings.collect::<Vec<_>>())
+    Ok(Value::Array(settings.collect()))
 }
 
 /// Whether the reply carries summaries of the model's thoughts.

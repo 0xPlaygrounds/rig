@@ -21,7 +21,7 @@ use rig_core::message::{AssistantMessage, ToolFunction, ToolName, ToolResult, Us
 
 use super::render::{Lights, light};
 use super::renderers::{
-    CallState, ChildCall, ContentRender, EntryRender, LookLine, Pass, RenderContent, RenderInput,
+    CallState, ChildCall, ContentRender, EntryRender, LookLine, RenderContent, RenderInput,
     RenderKey, RenderRequest, Renderers, ToolRender, plugin_name, reasoning_lines, result_style,
     result_text, text_rows, user_lines,
 };
@@ -669,7 +669,7 @@ impl<'a> Look<'a> {
     fn digest(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         let mut indices: Vec<&usize> = self.inside.keys().collect();
-        indices.sort();
+        indices.sort_unstable();
         for index in indices {
             index.hash(&mut hasher);
             self.hash_inside(*index, &mut hasher);
@@ -951,8 +951,8 @@ impl Part {
     /// `lines`, with the items `marks` says are in them, wrapped to
     /// `width`.
     pub(crate) fn rows(
-        lines: &[LookLine],
-        marks: &[(TranscriptItem, Range<usize>)],
+        lines: Vec<LookLine>,
+        marks: Vec<(TranscriptItem, Range<usize>)>,
         width: usize,
     ) -> Self {
         Self::Rows(wrap_marked(lines, marks, width))
@@ -990,11 +990,11 @@ impl Transcript {
                 message: entry.message.clone(),
                 facts: entry.facts.clone(),
                 look: hash,
-                wrapped: wrap_marked(&lines, &marks, look.width),
+                wrapped: wrap_marked(lines, marks, look.width),
             }
         };
-        if look.renderers.pass == Pass::Finish {
-            for &index in &look.renderers.messages {
+        if let Some(messages) = &look.renderers.finish {
+            for &index in messages {
                 if let Some((slot, entry)) = self.messages.get_mut(index).zip(entries.get(index)) {
                     *slot = draw(index, entry, slot.look);
                 }
@@ -1305,8 +1305,8 @@ impl Transcript {
 /// `lines` wrapped to `width`, and `marks` of lines moved to the rows
 /// they wrap to.
 fn wrap_marked(
-    lines: &[LookLine],
-    marks: &[(TranscriptItem, Range<usize>)],
+    lines: Vec<LookLine>,
+    mut marks: Vec<(TranscriptItem, Range<usize>)>,
     width: usize,
 ) -> Wrapped {
     let mut rows = Vec::with_capacity(lines.len());
@@ -1322,15 +1322,14 @@ fn wrap_marked(
             continues.push(joint);
         }
         if line.code.is_some() {
-            code.push((start..rows.len(), line.clone()));
+            code.push((start..rows.len(), line));
         }
     }
     starts.push(rows.len());
     let row = |line: usize| starts.get(line).copied().unwrap_or(rows.len());
-    let marks = marks
-        .iter()
-        .map(|(item, lines)| (item.clone(), row(lines.start)..row(lines.end)))
-        .collect();
+    for (_, lines) in &mut marks {
+        *lines = row(lines.start)..row(lines.end);
+    }
     Wrapped {
         rows,
         continues,
@@ -1520,7 +1519,7 @@ fn message_lines(
         }
     };
     let media = |index,
-                 content,
+                 content: &dyn Fn() -> RenderContent,
                  lines: &mut Vec<LookLine>,
                  marks: &mut Vec<(TranscriptItem, Range<usize>)>| {
         let key = RenderKey::Content(at, index);
@@ -1528,7 +1527,7 @@ fn message_lines(
             RenderInput::Content(ContentRender {
                 message: id,
                 index,
-                content,
+                content: content(),
                 assistant: matches!(message, Message::Assistant(_)),
             })
         });
@@ -1553,7 +1552,7 @@ fn message_lines(
                 author.filter(|author| author.kind != AuthorKind::User || author.title.is_some());
             for (item_at, item) in content.iter().enumerate() {
                 inside_before(item_at, &mut lines, &mut marks);
-                let block = match item {
+                let block: &dyn Fn() -> RenderContent = match item {
                     UserContent::Text(text) => {
                         if let Some((label, body)) = attached_file(&text.text) {
                             let count = body.lines().count();
@@ -1597,10 +1596,12 @@ fn message_lines(
                         lines.extend(on_band(rows, look.theme.tool));
                         continue;
                     }
-                    UserContent::Image(image) => RenderContent::Image(image.clone()),
-                    UserContent::Audio(audio) => RenderContent::Audio(audio.clone()),
-                    UserContent::Video(video) => RenderContent::Video(video.clone()),
-                    UserContent::Document(document) => RenderContent::Document(document.clone()),
+                    UserContent::Image(image) => &move || RenderContent::Image(image.clone()),
+                    UserContent::Audio(audio) => &move || RenderContent::Audio(audio.clone()),
+                    UserContent::Video(video) => &move || RenderContent::Video(video.clone()),
+                    UserContent::Document(document) => {
+                        &move || RenderContent::Document(document.clone())
+                    }
                 };
                 media(item_at, block, &mut lines, &mut marks);
             }
@@ -1656,8 +1657,12 @@ fn message_lines(
                         look.call_lines(key, item, call, (&mut lines, &mut marks));
                     }
                     AssistantContent::Image(image) => {
-                        let block = RenderContent::Image(image.clone());
-                        media(item_at, block, &mut lines, &mut marks);
+                        media(
+                            item_at,
+                            &|| RenderContent::Image(image.clone()),
+                            &mut lines,
+                            &mut marks,
+                        );
                     }
                     // A provider item with no meaning here shows nothing.
                     _ => {}

@@ -29,8 +29,7 @@ use rig_harness::rig_core::conversation::Note;
 use serde_json::json;
 
 use super::{
-    Below, CallFacts, ChildCalls, Look, Part, Pass, Renderers, Scroll, ShownEntries, Stops,
-    Transcript,
+    Below, CallFacts, ChildCalls, Look, Part, Renderers, Scroll, ShownEntries, Stops, Transcript,
 };
 use crate::render::CallStates;
 use crate::tests::{drawn_rows, line_of, on_screen, press, say, view_app};
@@ -71,7 +70,7 @@ fn a_view_scrolled_up_leaves_its_last_row_to_the_marker() {
         .map(|n| Line::from(format!("row-{n}")).into())
         .collect();
     let mut transcript = Transcript::default();
-    transcript.commit(vec![Part::rows(&lines, &[], usize::from(WIDTH))]);
+    transcript.commit(vec![Part::rows(lines, vec![], usize::from(WIDTH))]);
     let shown = |scroll: &mut Scroll, height| {
         let visible = transcript.visible((WIDTH, height), scroll, &[]);
         let rows: Vec<String> = visible.rows.iter().map(ToString::to_string).collect();
@@ -146,7 +145,7 @@ fn a_view_held_in_an_item_stays_on_it_while_rows_come_above_it() {
             .map(|row| Line::from(format!("{name}-{row}")).into())
             .collect();
         let marks = [(TranscriptItem::Notice(notice), 0..rows)];
-        Part::rows(&lines, &marks, usize::from(WIDTH))
+        Part::rows(lines, marks.into(), usize::from(WIDTH))
     };
     let mut transcript = Transcript::default();
     let mut shown = |scroll: &mut Scroll, earlier: usize, later: usize| {
@@ -174,7 +173,7 @@ fn a_view_held_in_an_item_left_with_no_rows_stays_where_it_is() {
             .map(|row| Line::from(format!("{notice}-{row}")).into())
             .collect();
         let marks = [(TranscriptItem::Notice(notice), 0..marked)];
-        Part::rows(&lines, &marks, usize::from(WIDTH))
+        Part::rows(lines, marks.into(), usize::from(WIDTH))
     };
     let mut transcript = Transcript::default();
     let mut top = |scroll: &mut Scroll, earlier: usize, marked: usize| {
@@ -197,7 +196,7 @@ fn a_resize_keeps_the_item_held_on_top_while_a_part_comes_above_it() {
             .map(|row| Line::from(format!("{name}-{row}")).into())
             .collect();
         let marks = [(TranscriptItem::Notice(notice), 0..rows)];
-        Part::rows(&lines, &marks, usize::from(WIDTH))
+        Part::rows(lines, marks.into(), usize::from(WIDTH))
     };
     let mut transcript = Transcript::default();
     let top = |transcript: &Transcript, scroll: &mut Scroll, width| {
@@ -398,7 +397,7 @@ fn a_running_calls_renderer_gets_all_its_output_so_far() {
     for line in ["cc a.c", "cc b.c", "ld app"] {
         let text = outputs.entry(at).or_insert_with(String::new);
         text.push_str(&format!("{line}\n"));
-        renderers.pass = Pass::Collect;
+        renderers.finish = None;
         drawn(
             &mut transcript,
             &conversation,

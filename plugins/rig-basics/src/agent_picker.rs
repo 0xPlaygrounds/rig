@@ -18,6 +18,8 @@
 //! }
 //! ```
 
+use std::fmt::Write as _;
+
 use crate::activity::{Activity, ActivityStatus};
 use crate::sessions::forks::tree::family;
 use crate::subagents::Lifecycle;
@@ -210,42 +212,41 @@ impl Agents<'_, '_> {
                 selected = items.len();
             }
             let depth = self.parents.iter_ancestors(listed.entity).count();
-            let from = (listed.from.and_then(|from| from.agents().next()))
-                .map(|from| format!(" · fork of {}", short_id(from)))
-                .unwrap_or_default();
-            let current = if Some(listed.entity) == main {
-                " · current"
-            } else {
-                ""
-            };
             let model = listed.model.map_or("no model", |model| model.0.as_str());
             let state = self.state(&listed, working(listed.entity));
-            let dir = listed
-                .dir
-                .map_or_else(String::new, |dir| format!(" · {}", dir.0.display()));
+            let mut label = format!(
+                "{:indent$}{} {} · {model} · {state}",
+                "",
+                listed.name,
+                listed.id.short(),
+                indent = depth * 2,
+            );
+            if Some(listed.entity) == main {
+                label.push_str(" · current");
+            }
+            if let Some(from) = listed.from.and_then(|from| from.agents().next()) {
+                let _ = write!(label, " · fork of {}", short_id(from));
+            }
             let mut own: Vec<&AgentColumn> = (listed.columns.into_iter())
                 .flat_map(|of| of.iter())
                 .filter_map(|column| self.columns.get(column).ok())
                 .filter(|column| !column.text.is_empty())
                 .collect();
             own.sort_by(|a, b| a.tag.cmp(&b.tag));
-            let own: String = own
-                .iter()
-                .map(|column| format!(" · {}", column.text))
-                .collect();
-            let branches = branches
-                .get(family(listed.id, listed.from))
-                .filter(|&&(owner, count)| owner == listed.entity && count != 0)
-                .map_or_else(String::new, |(_, count)| {
-                    let noun = if *count == 1 { "branch" } else { "branches" };
-                    format!(" · {count} {noun} (/tree)")
-                });
-            let label = format!(
-                "{}{} {} · {model} · {state}{current}{from}{own}{branches}{dir}",
-                "  ".repeat(depth),
-                listed.name,
-                listed.id.short(),
-            );
+            for column in own {
+                label.push_str(" · ");
+                label.push_str(&column.text);
+            }
+            if let Some(&(owner, count)) = branches.get(family(listed.id, listed.from))
+                && owner == listed.entity
+                && count != 0
+            {
+                let noun = if count == 1 { "branch" } else { "branches" };
+                let _ = write!(label, " · {count} {noun} (/tree)");
+            }
+            if let Some(dir) = listed.dir {
+                let _ = write!(label, " · {}", dir.0.display());
+            }
             items.push(PickItem::new(label, format!("agents {}", listed.id.0)));
         }
         (items, selected)

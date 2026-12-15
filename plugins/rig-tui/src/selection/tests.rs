@@ -132,8 +132,8 @@ fn a_character_drag_reaches_visible_and_covered_heads_on_the_anchor_surface() {
     let mut world = World::new();
     let mut transcript = crate::transcript::Transcript::default();
     transcript.commit(vec![Part::rows(
-        &[Line::from("first").into(), Line::from("second").into()],
-        &[],
+        vec![Line::from("first").into(), Line::from("second").into()],
+        vec![],
         8,
     )]);
     let pane = PaneState {
@@ -182,8 +182,8 @@ fn a_logical_line_clips_a_wide_glyph_at_an_overlay_and_rejects_a_repainted_hit_r
     let pane_id = world.spawn_empty().id();
     let mut transcript = crate::transcript::Transcript::default();
     transcript.commit(vec![Part::rows(
-        &[Line::from("alpha 界a beta").into()],
-        &[],
+        vec![Line::from("alpha 界a beta").into()],
+        vec![],
         8,
     )]);
     let pane = PaneState {

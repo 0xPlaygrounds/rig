@@ -1598,32 +1598,27 @@ impl Decoder<Completion> for ChatDecoder {
         }
         // The in-band error envelope arrives with a 200 status and is this
         // wire's own terminal failure, whatever else the frame is.
+        let classified = classify_chat_completions_value(&data);
         let envelope = |value: &Value| provider_error_envelope(value, &data);
-        match classify_chat_completions_value(&data) {
-            WireEvent::Known(frame) => WireEvent::Known(match envelope(&frame) {
-                Some(error) => ChatEvent::Failure(error),
-                None => Self::chunk_or_whole(frame),
-            }),
-            WireEvent::Unknown { event_type, value } => {
-                if let Some(error) = envelope(value.value()) {
-                    WireEvent::Known(ChatEvent::Failure(error))
-                } else if let (true, Some(text)) = (
-                    self.quirks.accepts_bare_string_reply,
-                    value.value().as_str(),
-                ) {
-                    WireEvent::Known(ChatEvent::BareText(text.to_owned()))
-                } else {
-                    WireEvent::Unknown { event_type, value }
+        let error = match &classified {
+            WireEvent::Known(frame) => envelope(frame),
+            WireEvent::Unknown { value, .. } => {
+                if self.quirks.accepts_bare_string_reply
+                    && let Some(text) = value.value().as_str()
+                {
+                    return WireEvent::Known(ChatEvent::BareText(text.to_owned()));
                 }
+                envelope(value.value())
             }
-            // A frame with a duplicate `object` or `choices` is still JSON.
-            WireEvent::Corrupt(error) => match serde_json::from_str::<Value>(&data)
+            // Duplicate `object` or `choices` keys can still hide a provider error.
+            WireEvent::Corrupt(_) => serde_json::from_str::<Value>(&data)
                 .ok()
-                .and_then(|value| envelope(&value))
-            {
-                Some(error) => WireEvent::Known(ChatEvent::Failure(error)),
-                None => WireEvent::Corrupt(error),
-            },
+                .as_ref()
+                .and_then(envelope),
+        };
+        match error {
+            Some(error) => WireEvent::Known(ChatEvent::Failure(error)),
+            None => classified.map(Self::chunk_or_whole),
         }
     }
 

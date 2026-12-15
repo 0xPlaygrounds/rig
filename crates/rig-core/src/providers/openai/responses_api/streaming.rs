@@ -73,16 +73,21 @@ pub(in crate::providers::openai) fn terminal_status(
     }
 }
 
-/// Normalize a lifecycle body for both decoding and recording. Return whether
-/// this is the final document. The public socket event keeps the stated body.
-fn normalize(kind: &str, response: &mut Value) -> bool {
-    let Some(status) = terminal_status(kind, response.str("status")) else {
-        return false;
+/// Decode and record the same lifecycle body, even for a sparse frame.
+/// The public socket event keeps the stated body instead.
+fn normalized(kind: &str, body: Option<Cow<'_, Value>>) -> (Value, bool) {
+    let mut response = match body {
+        Some(body) if body.is_object() => body.into_owned(),
+        _ => json!({}),
     };
-    if let Some(fields) = response.as_object_mut() {
-        fields.insert("status".to_owned(), Value::from(status));
+    let stated = response.str("status");
+    let Some(status) = terminal_status(kind, stated) else {
+        return (response, false);
+    };
+    if stated != Some(status) {
+        super::set(&mut response, "status", Value::from(status));
     }
-    true
+    (response, true)
 }
 
 /// A classified Responses payload.
@@ -139,7 +144,7 @@ pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
     if data.trim() == "[DONE]" {
         return WireEvent::Known(ResponsesEvent::Sentinel);
     }
-    classify_response_frame(data, false).map(|frame| response_event(frame, || data.to_owned()))
+    classify_payload(data, false)
 }
 
 /// Classify the JSON frame before projecting errors to their verbatim payload.
@@ -158,8 +163,8 @@ pub(in crate::providers::openai) fn classify_response_frame(
     )
 }
 
-pub(super) fn classify_socket_payload(data: &str) -> WireEvent<ResponsesEvent> {
-    classify_response_frame(data, true).map(|frame| response_event(frame, || data.to_owned()))
+pub(super) fn classify_payload(data: &str, socket: bool) -> WireEvent<ResponsesEvent> {
+    classify_response_frame(data, socket).map(|frame| response_event(frame, || data.to_owned()))
 }
 
 fn response_event(frame: Value, raw: impl FnOnce() -> String) -> ResponsesEvent {
@@ -267,8 +272,9 @@ const CLIENT_EXECUTED: &[&str] = &[
     "mcp_approval_request",
 ];
 
-fn item_id(item: &Value) -> Option<&str> {
-    item.str("id").filter(|id| !id.is_empty())
+/// Empty identifiers, names and ciphertext do not constitute a statement.
+fn stated<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
+    item.str(key).filter(|s| !s.is_empty())
 }
 
 /// The text a done item states: a message's parts joined, refusals
@@ -395,12 +401,7 @@ fn citations_of(item: &Value) -> Vec<WireCitation> {
 /// The source an annotation names; `None` for an annotation that names
 /// none or is of an unknown type.
 fn source_of(annotation: &Value) -> Option<Source> {
-    let text = |key: &str| {
-        annotation
-            .str(key)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
+    let text = |key: &str| stated(annotation, key).map(str::to_owned);
     let location = match annotation.str("type")? {
         "url_citation" => SourceLocation::Url { url: text("url")? },
         "file_citation" | "file_path" | "container_file_citation" => SourceLocation::File {
@@ -514,13 +515,13 @@ impl ResponsesDecoder {
         let draft = self.slots.push_mut(Slot {
             at,
             kind,
-            id: item_id(item).map(str::to_owned),
+            id: stated(item, "id").map(str::to_owned),
             open: true,
             streamed: String::new(),
             reasoning: None,
             custom,
-            named: item.str("call_id").is_some_and(|id| !id.is_empty()),
-            titled: item.str("name").is_some_and(|name| !name.is_empty()),
+            named: stated(item, "call_id").is_some(),
+            titled: stated(item, "name").is_some(),
         });
         if let Some(index) = index {
             self.indexed.insert(index, slot);
@@ -634,14 +635,14 @@ impl ResponsesDecoder {
         };
         done.open = false;
         if done.id.is_none() {
-            done.id = item_id(&item).map(str::to_owned);
+            done.id = stated(&item, "id").map(str::to_owned);
         }
         let at = done.at;
         let mut nameless = false;
         let incomplete = done.kind == Kind::Call && item.str("status") == Some("incomplete");
         match done.kind {
             Kind::Call => {
-                nameless = !done.titled && item.str("name").is_none_or(str::is_empty);
+                nameless = !done.titled && stated(&item, "name").is_none();
                 finish_call(done, &item, out)?;
             }
             Kind::Message | Kind::Reasoning => {
@@ -704,7 +705,7 @@ impl ResponsesDecoder {
         if added {
             return self.added(index, kind, item, out).map(|_| ());
         }
-        let id = item_id(item);
+        let id = stated(item, "id");
         // A named index takes precedence over a conflicting item id.
         let known = self.addressed(&frame, index, kind).and_then(|at| {
             let slot = self.slots.get(at)?;
@@ -770,7 +771,7 @@ impl ResponsesDecoder {
         };
         if self.slots.is_empty()
             && !output.iter().any(|item| Kind::of(item) == Kind::Reasoning)
-            && let Some(reasoning) = response.str("reasoning").filter(|text| !text.is_empty())
+            && let Some(reasoning) = stated(&response, "reasoning")
         {
             // Index 0 orders it before the output; it closes at once, so the
             // output's first item may open there after it.
@@ -792,13 +793,13 @@ impl ResponsesDecoder {
                 };
             }
         }
-        for (index, item) in output
+        for (index, mut item) in output
             .into_iter()
             .enumerate()
             .filter(|(_, item)| item.is_object())
         {
             let kind = Kind::of(&item);
-            let slot = match self.restated(index, item_id(&item), kind, &mut positions) {
+            let slot = match self.restated(index, stated(&item, "id"), kind, &mut positions) {
                 Some(slot) => slot,
                 None => self.added(
                     Some(index).filter(|index| !self.indexed.contains_key(index)),
@@ -813,15 +814,12 @@ impl ResponsesDecoder {
             if held.open {
                 self.done(slot, item, &mut out)?;
             } else if held.kind == Kind::Reasoning
-                && let Some(cipher) = item
-                    .str("encrypted_content")
-                    .filter(|cipher| !cipher.is_empty())
+                && let Some(Value::String(cipher)) = item.get_mut("encrypted_content")
+                && !cipher.is_empty()
             {
                 out.edit(held.at, |native| {
-                    if native.str("encrypted_content").is_none_or(str::is_empty)
-                        && let Some(fields) = native.as_object_mut()
-                    {
-                        fields.insert("encrypted_content".to_owned(), Value::from(cipher));
+                    if stated(native, "encrypted_content").is_none() {
+                        super::set(native, "encrypted_content", std::mem::take(cipher).into());
                     }
                 })?;
             }
@@ -840,11 +838,8 @@ impl ResponsesDecoder {
         let end = Finish {
             usage: response.get("usage").map(usage_of).unwrap_or_default(),
             reason: Some(reason),
-            response_id: item_id(&response).map(str::to_owned),
-            model: response
-                .str("model")
-                .filter(|model| !model.is_empty())
-                .map(str::to_owned),
+            response_id: stated(&response, "id").map(str::to_owned),
+            model: stated(&response, "model").map(str::to_owned),
             error,
         };
         Ok(out.end(end))
@@ -950,12 +945,8 @@ impl Decoder<Completion> for ResponsesDecoder {
                     Err(ProviderError::from_provider_body(raw.unwrap_or_default()))
                 }
                 kind if terminal_status(kind, None).is_some() => {
-                    let mut response = frame
-                        .get_mut("response")
-                        .map(Value::take)
-                        .filter(Value::is_object)
-                        .unwrap_or_else(|| json!({}));
-                    normalize(kind, &mut response);
+                    let body = frame.get_mut("response").map(|v| Cow::Owned(v.take()));
+                    let (response, _) = normalized(kind, body);
                     self.finish(response, out)
                 }
                 "response.output_item.added" | "response.output_item.done" => {
@@ -974,10 +965,7 @@ impl Decoder<Completion> for ResponsesDecoder {
             ResponsesEvent::Whole(body)
                 if body.str("status") == Some("failed")
                     && body.get("error").is_some_and(|error| !error.is_null())
-                    && body
-                        .get("output")
-                        .and_then(Value::as_array)
-                        .is_none_or(Vec::is_empty) =>
+                    && body.arr("output").is_empty() =>
             {
                 Err(ProviderError::from_provider_body(body.to_string()))
             }

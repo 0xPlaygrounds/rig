@@ -728,16 +728,32 @@ impl Walk<'_> {
         self.waiting.blocks.clear();
         if !missing.is_empty() {
             if let Some((first, rest)) = pending.split_first_mut() {
-                // Keep the missing batch in call order, behind every real answer
-                // to the same id. The stable sort below moves text out of its way.
-                let calls = || missing.iter().filter_map(UserContent::as_tool_result);
-                let target = rest.iter_mut().rfind(|(_, parts)| {
-                    parts
-                        .iter()
-                        .filter_map(UserContent::as_tool_result)
-                        .any(|answer| calls().any(|call| call.call == answer.call))
+                // Repair at the first text boundary unless that would steal an
+                // earlier occurrence of a repeated id from a real answer.
+                let overlaps = |part: &UserContent| {
+                    part.as_tool_result().is_some_and(|answer| {
+                        missing
+                            .iter()
+                            .filter_map(UserContent::as_tool_result)
+                            .any(|result| result.call == answer.call)
+                    })
+                };
+                let boundary = first.1.iter().take_while(|part| is_result(part)).count();
+                let later = rest.iter_mut().rev().find_map(|(_, parts)| {
+                    let at = parts.iter().rposition(overlaps)?;
+                    Some((parts, at + 1))
                 });
-                target.unwrap_or(first).1.extend(missing);
+                let (parts, at) = later.unwrap_or_else(|| {
+                    let at = first
+                        .1
+                        .iter()
+                        .enumerate()
+                        .skip(boundary)
+                        .rfind(|(_, part)| overlaps(part))
+                        .map_or(boundary, |(i, _)| i + 1);
+                    (&mut first.1, at)
+                });
+                parts.splice(at..at, missing);
             } else {
                 pending.push((None, missing));
             }

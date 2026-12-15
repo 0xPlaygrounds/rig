@@ -31,7 +31,9 @@
 //! hosted-tool parts.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -156,12 +158,6 @@ impl Lease {
     }
 }
 
-/// When a cache given `ttl_secs` at `now` expires, or `None` past the last
-/// second a clock can read.
-pub(crate) fn deadline(now: u64, ttl_secs: u64) -> Option<u64> {
-    now.checked_add(ttl_secs)
-}
-
 /// Something that happened to a cache.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CacheEvent {
@@ -277,7 +273,8 @@ struct Life {
 #[derive(Default)]
 struct Lineage {
     /// Two distinct first contents suffice to prove sharing.
-    firsts: HashSet<String>,
+    first: Option<String>,
+    shared: bool,
     /// When the current run of calls began: the calls one cache made then
     /// would have served.
     run_start: Option<u64>,
@@ -800,10 +797,11 @@ impl CacheBook {
         // Who shares this prefix: a second conversation on it (sub-agents,
         // concurrent users, or the conversation a compaction started).
         let lineage = book.lineages.entry(at(0).to_owned()).or_default();
-        if n >= 1 && lineage.firsts.len() < 2 {
-            lineage.firsts.insert(at(1).to_owned());
+        if n > 0 && !lineage.shared {
+            let first = at(1);
+            let original = lineage.first.get_or_insert_with(|| first.to_owned());
+            lineage.shared = original.as_str() != first;
         }
-        let shared = lineage.firsts.len() >= 2;
 
         // Retire conversation caches nobody reads any more.
         let idle: Vec<Lease> = book
@@ -821,27 +819,29 @@ impl CacheBook {
 
         // The longest live cache this request starts with that is not being
         // retired; never the newest content.
-        let read = (0..n.max(1)).rev().find_map(|k| {
-            book.leases
-                .get(at(k))
-                .filter(|lease| lease.model == model)
-                .filter(|lease| lease.live_at(now))
-                .filter(|lease| !idle.iter().any(|gone| gone.name == lease.name))
-                .cloned()
-        });
-        let covered = read.as_ref().map_or(0, |lease| lease.covers);
+        let held_prefix = book.leases.get(at(0));
+        // Skip the history walk when the book holds nothing but this prefix.
+        let other = book.leases.len() > usize::from(held_prefix.is_some());
+        let read = (1..if other { n } else { 1 })
+            .rev()
+            .filter_map(|k| book.leases.get(at(k)))
+            .chain(held_prefix)
+            .find(|lease| {
+                lease.model == model
+                    && lease.live_at(now)
+                    && !idle.iter().any(|gone| gone.name == lease.name)
+            });
+        let covered = read.map_or(0, |lease| lease.covers);
         let tail: u64 = previous.get(covered..).unwrap_or_default().iter().sum();
-        let coverable = match &read {
+        let coverable = match read {
             Some(lease) => lease.tokens.saturating_add(calibrated(tail)),
             None => calibrated(prefix_estimate + tail),
         };
 
         // The conversation's line: its cache, or its first content when inline.
         let line_key = read
-            .as_ref()
             .filter(|lease| lease.covers > 0)
             .map_or_else(|| at(1.min(n)).to_owned(), |lease| lease.digest.clone());
-        let held_prefix = book.leases.get(at(0));
         let prefix_leased = held_prefix.is_some_and(|lease| lease.live_at(now));
         let prefix_proven = held_prefix
             .and_then(|lease| book.lives.get(&lease.name))
@@ -881,7 +881,7 @@ impl CacheBook {
             .saturating_mul(1 + u64::from(prefix_unread));
 
         let mut plan = Plan {
-            read,
+            read: None,
             create: None,
             retire: idle,
             extend: None,
@@ -893,23 +893,23 @@ impl CacheBook {
         // Past the ceiling, implicit caching serves: go inline until it fails.
         let implicit_serving = line.implicit.is_none_or(|ratio| ratio >= 0.5);
         if coverable >= p.implicit_ceiling && implicit_serving {
-            plan.read = None;
             return plan;
         }
+        plan.read = read.cloned();
 
         // Create only what lives to the line's next call, or every call would
         // create one. A gap past what the longest TTL spans is an idle spell,
         // which must not stop a later cache. Nor is one asked for, or extended,
         // whose expiry no clock can read.
         let next_call = longest_gap.min(MAX_TTL_SECS / 2);
-        let expires = deadline(now, ttl_secs).is_some();
+        let expires = now.checked_add(ttl_secs).is_some();
         let may_create = expires
             && ttl_secs > next_call + EXPIRY_MARGIN_SECS
             && !line
                 .failed_at
                 .is_some_and(|at| coverable < at.saturating_add(p.min_gain));
         if plan.read.is_none()
-            && shared
+            && lineage.shared
             && !prefix_leased
             && calibrated(prefix_estimate) >= p.min_tokens
             && may_create
@@ -933,7 +933,7 @@ impl CacheBook {
                     covers: n - 1,
                     digest: at(n - 1).to_owned(),
                     ttl_secs,
-                    estimate: prefix_estimate + previous.iter().sum::<u64>(),
+                    estimate: prefix_estimate + previous.iter().take(covered).sum::<u64>() + tail,
                     expected: coverable,
                 });
             }
@@ -987,7 +987,7 @@ impl CacheBook {
             digest: create.digest.clone(),
             covers: create.covers,
             tokens,
-            expires_at: deadline(now, create.ttl_secs).unwrap_or(u64::MAX),
+            expires_at: now.saturating_add(create.ttl_secs),
             model: model.to_owned(),
         };
         let mut book = self.book();
@@ -1065,7 +1065,7 @@ impl CacheBook {
     /// cache; if not, the extend kept a retired cache alive.
     pub(crate) fn extended(&self, lease: &Lease, ttl_secs: u64) -> bool {
         let now = self.now();
-        let expires_at = deadline(now, ttl_secs).unwrap_or(u64::MAX);
+        let expires_at = now.saturating_add(ttl_secs);
         let book = &mut *self.book();
         let held = book.leases.get_mut(&lease.digest);
         let held = held.filter(|held| held.name == lease.name);

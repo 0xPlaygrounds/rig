@@ -17,7 +17,7 @@ use super::{CacheRetention, OnUnsupported, UnsupportedOption};
 use crate::completion::provider_options::{SHARED, expand};
 use crate::completion::{CompletionRequest, ReplayTarget};
 use crate::error::EncodeError;
-use crate::json_utils::{deep_merge, remove_preserving_order};
+use crate::json_utils::{deep_merge, merge_value, needs_text, remove_preserving_order};
 use crate::providers::openai::wire::BodyRewrite;
 use crate::wire::Body;
 
@@ -97,12 +97,8 @@ impl FinalBody {
         // Read in place: a `Value` of the body would copy the whole history.
         // A body holding an integer beyond u64 or i64 is read as
         // `json_utils::from_value` reads it.
-        if self
-            .fields
-            .values()
-            .any(crate::json_utils::holds_wide_integer)
-        {
-            return crate::json_utils::from_value(&Value::Object(self.fields.clone()));
+        if needs_text(self.fields.values()) {
+            return serde_json::from_str(&serde_json::to_string(&self.fields)?);
         }
         let fields = self.fields.iter().map(|(key, value)| (key.as_str(), value));
         T::deserialize(serde::de::value::MapDeserializer::new(fields))
@@ -646,9 +642,9 @@ fn placed(raw: Map<String, Value>, raw_at: RawAt) -> Map<String, Value> {
                 }
             }
             if !under.is_empty() {
-                deep_merge(
-                    &mut body,
-                    Map::from_iter([(rest.to_owned(), Value::Object(under))]),
+                merge_value(
+                    body.entry(rest).or_insert(Value::Null),
+                    Value::Object(under),
                 );
             }
             body
@@ -690,24 +686,26 @@ fn overlay(
 /// reader of these layers on the completion path outside the merge. A
 /// wire's `map_options` must not call it, since it calls `map_options`.
 pub fn param(target: &dyn ReplayTarget, request: &CompletionRequest, key: &str) -> Option<Value> {
+    let take = |mut map: Map<String, Value>| map.get_mut(key).map(Value::take);
     let map = target.map_options(request, request.options.fields());
     let sends = map
         .into_slots()
         .into_iter()
-        .filter_map(|(_, mapping)| match mapping {
-            Mapping::Send(Value::Object(send)) => Some(send),
+        .map(|(_, mapping)| match mapping {
+            Mapping::Send(Value::Object(send)) => take(send),
             _ => None,
         });
     let (provider, _) = provider_layer(target, request, &[]);
     let raw = request
         .additional_params
         .as_ref()
-        .and_then(|params| params.get(key))
-        .map(|value| (key.to_owned(), value.clone()))
-        .into_iter()
-        .collect();
-    let mut upper = overlay(Map::new(), layers(sends, provider, raw));
-    remove_preserving_order(&mut upper, key)
+        .and_then(|params| params.get(key));
+    layers(sends, take(provider), raw.cloned())
+        .flatten()
+        .reduce(|mut lower, upper| {
+            merge_value(&mut lower, upper);
+            lower
+        })
 }
 
 /// The body `target` sends for `request`. Reports each refused option

@@ -394,22 +394,18 @@ impl ProviderId {
         let malformed = || SelectionError::Malformed {
             selection: selection.to_owned(),
         };
-        let (vendor, format) = match selection.split_once('/') {
-            Some((_, rest)) if rest.contains('/') => return Err(malformed()),
-            Some((vendor, format)) => (vendor, Some(format)),
-            None => (selection, None),
-        };
-        if vendor.is_empty() {
-            return Err(malformed());
+        match selection.split_once('/') {
+            None if selection.is_empty() => Err(malformed()),
+            None => Self::selection(selection, None),
+            Some((vendor, format)) if vendor.is_empty() || format.contains('/') => Err(malformed()),
+            Some((vendor, format)) => {
+                let family =
+                    Format::named(format).ok_or_else(|| SelectionError::UnknownFormat {
+                        format: format.to_owned(),
+                    })?;
+                Self::selection(vendor, Some(family))
+            }
         }
-        let family = format
-            .map(|format| {
-                Format::named(format).ok_or_else(|| SelectionError::UnknownFormat {
-                    format: format.to_owned(),
-                })
-            })
-            .transpose()?;
-        Self::selection(vendor, family)
     }
 
     /// Build this selection's preset with `api_key`, or `None` for a
@@ -435,13 +431,10 @@ impl ProviderId {
     /// credentials, and for a declared one.
     pub fn api_key_envs(&self) -> Vec<&'static str> {
         match &self.0 {
-            Kind::OpenAi(dialect) => std::iter::once(dialect.api_key_env)
-                .chain(
-                    dialect
-                        .alternate_auth
-                        .map(|alternative| alternative.api_key_env),
-                )
-                .collect(),
+            Kind::OpenAi(dialect) => match dialect.alternate_auth {
+                Some(alt) => vec![dialect.api_key_env, alt.api_key_env],
+                None => vec![dialect.api_key_env],
+            },
             Kind::Anthropic(dialect) => vec![dialect.api_key_env],
             Kind::Gemini => vec![gemini::API_KEY_ENV],
             Kind::CatalogOnly(_) | Kind::Declared(_) => Vec::new(),
@@ -509,6 +502,10 @@ impl ProviderId {
         if let Some(config) = api_key.and_then(|key| self.config(key)) {
             return Ok(config);
         }
+        let catalog_only = |served_by| ConnectError::CatalogOnly {
+            vendor: self.vendor().to_owned(),
+            served_by,
+        };
         let credential = || {
             key_from_env(
                 self.vendor(),
@@ -532,17 +529,11 @@ impl ProviderId {
                 )?,
             ),
             Kind::Gemini => ProviderConfig::Gemini(gemini::GeminiConfig::new(credential()?.0)),
-            Kind::CatalogOnly(provider) => {
-                return Err(ConnectError::CatalogOnly {
-                    vendor: provider.vendor.to_owned(),
-                    served_by: provider.home,
-                });
-            }
-            Kind::Declared(vendor) => {
-                return Err(ConnectError::CatalogOnly {
-                    vendor: vendor.to_owned(),
-                    served_by: "whoever declared it: provide it with `Connector::provide`",
-                });
+            Kind::CatalogOnly(provider) => return Err(catalog_only(provider.home)),
+            Kind::Declared(_) => {
+                return Err(catalog_only(
+                    "whoever declared it: provide it with `Connector::provide`",
+                ));
             }
         })
     }
@@ -1056,19 +1047,16 @@ impl Catalog {
                 )
             }
         };
-        let config = provider
+        let mut config = provider
             .selecting(options.format)?
             .preset(options.api_key)?;
-        let config = match (config, options.account_id) {
-            (ProviderConfig::OpenAi(provider), Some(account_id)) => {
-                ProviderConfig::OpenAi(provider.with_account_id(account_id))
-            }
-            (config, _) => config,
-        };
-        let config = match options.base_url {
-            Some(base_url) => config.with_base_url(base_url),
-            None => config,
-        };
+        if let (ProviderConfig::OpenAi(provider), Some(account)) = (&mut config, options.account_id)
+        {
+            provider.account_id = Some(account);
+        }
+        if let Some(base_url) = options.base_url {
+            config = config.with_base_url(base_url);
+        }
         let http = options
             .http
             .or_else(|| Transport::default().shared())

@@ -263,7 +263,7 @@ impl ToolRender {
     /// The look of a tool no render system draws: the name, the arguments and
     /// the result.
     pub fn default_lines(&self) -> Vec<LookLine> {
-        let arguments = serde_json::Value::Object(self.call.function.arguments.clone()).to_string();
+        let arguments = self.call.function.arguments_json();
         let mut lines = vec![self.header(self.name().to_owned(), arguments).into()];
         lines.extend(self.result_lines());
         lines
@@ -773,23 +773,11 @@ pub(crate) fn add(app: &mut App) {
 #[derive(Default)]
 pub(crate) struct Renderers {
     batch: RefCell<RenderBatch>,
-    pub(crate) pass: Pass,
-    /// The messages to lay out again in [`Pass::Finish`].
-    pub(crate) messages: HashSet<usize>,
+    /// None during collection, then the messages whose outputs changed.
+    pub(crate) finish: Option<HashSet<usize>>,
     /// Outputs of items outside any message, kept between frames.
     pub(crate) cached: HashMap<RenderKey, RenderRequest>,
     collected: RefCell<HashMap<RenderKey, Collected>>,
-}
-
-/// Which traversal of a layout runs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Pass {
-    /// Draw default lines and collect the requests of the items not cached.
-    #[default]
-    Collect,
-    /// Lay out again the messages whose requests a system changed, drawing
-    /// the batch's outputs.
-    Finish,
 }
 
 /// Where a request was drawn and what the first pass displayed. A cache
@@ -821,7 +809,7 @@ impl Renderers {
     }
 
     /// Runs [`TranscriptRender`] over the collected requests and switches to
-    /// [`Pass::Finish`]. Returns whether a system changed any output, so the
+    /// the finish pass. Returns whether a system changed any output, so the
     /// layout must run again; otherwise the collected layout stands.
     pub(crate) fn run(&mut self, world: &mut World) -> bool {
         let collected = std::mem::take(self.collected.get_mut());
@@ -830,8 +818,7 @@ impl Renderers {
                 .get(key)
                 .is_some_and(|item| item.message.is_none())
         });
-        self.messages.clear();
-        self.pass = Pass::Finish;
+        let messages = self.finish.insert(HashSet::new());
         let batch = std::mem::take(self.batch.get_mut());
         if batch.requests.is_empty() {
             return false;
@@ -852,7 +839,7 @@ impl Renderers {
             if defaults != Some(&request.output.lines) || !request.output.decorations.is_empty() {
                 changed = true;
                 if let Some(index) = message {
-                    self.messages.insert(index);
+                    messages.insert(index);
                 }
             }
             message.is_none()
@@ -888,7 +875,7 @@ impl Renderers {
         key: RenderKey,
         input: impl FnOnce() -> RenderInput,
     ) -> (Vec<LookLine>, Vec<(String, Range<usize>)>) {
-        if self.pass == Pass::Finish {
+        if self.finish.is_some() {
             let batch = self.batch.borrow();
             let request = batch.requests.get(&key).or_else(|| self.cached.get(&key));
             return request.map_or_else(

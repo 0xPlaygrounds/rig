@@ -559,7 +559,7 @@ fn lay_out_transcript(
         for notice in notices.filter(|(_, notice)| notice.agent.is_none()) {
             marks.push(notice_lines(notice, &mut extra));
         }
-        parts.push(Part::rows(&extra, &marks, wrap_width));
+        parts.push(Part::rows(extra, marks, wrap_width));
         return parts;
     };
     let turn = agent.and_then(|(entity, _)| from.active.get(entity).ok());
@@ -637,7 +637,7 @@ fn lay_out_transcript(
                 Annotation::Aside(..) => {
                     let mut lines = Vec::new();
                     if let Some(mark) = annotation.draw(&look, None, &mut lines) {
-                        parts.push(Part::rows(&lines, &[mark], wrap_width));
+                        parts.push(Part::rows(lines, vec![mark], wrap_width));
                     }
                 }
                 Annotation::Notice(..) => marks.extend(annotation.draw(&look, None, &mut extra)),
@@ -673,7 +673,7 @@ fn lay_out_transcript(
             if let Some((entity, _)) = agent {
                 inbox_lines(from, entity, theme, &mut extra);
             }
-            parts.push(Part::rows(&extra, &marks, wrap_width));
+            parts.push(Part::rows(extra, marks, wrap_width));
             break;
         }
         let stands_for = entries
@@ -691,7 +691,7 @@ fn lay_out_transcript(
             ]);
         }
         if !extra.is_empty() {
-            parts.push(Part::rows(&extra, &marks, wrap_width));
+            parts.push(Part::rows(extra, marks, wrap_width));
         }
         parts.push(Part::Message(index));
     }

@@ -44,6 +44,7 @@ use crate::live::{
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode};
+use crate::providers::internal::{object, set_fields};
 use crate::session::{Input, Machine, Tx};
 
 /// Gemini Live–specific events emitted inside [`LiveEvent::Native`].
@@ -385,46 +386,44 @@ fn send_setup(
     let voice = setup.voice.as_ref().and_then(VoiceId::as_named).map(|voice| {
         json!({"speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}})
     });
-    let message = json!({
-        "model": format_gemini_model_name(&setup.model),
-        "generationConfig": merged(json!({"responseModalities": ["AUDIO"]}), voice),
-        "systemInstruction": {"parts": [{"text": setup.instructions}]},
-        "inputAudioTranscription": {},
-        "outputAudioTranscription": {},
+    let generation = merged(json!({"responseModalities": ["AUDIO"]}), voice);
+    let tools = (!setup.tools.is_empty()).then(|| {
+        let declared: Vec<_> = setup.tools.iter().map(|tool| {
+            json!({"name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
+        }).collect();
+        Value::Array(vec![object! { "functionDeclarations": declared }])
     });
-    let declared = setup.tools.iter().map(|tool| {
-        json!({"name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
-    });
-    let declared: Vec<_> = declared.collect();
-    let tools =
-        (!declared.is_empty()).then(|| json!({"tools": [{"functionDeclarations": declared}]}));
-    let message = merged(message, tools);
-
-    let resumption_field = match resume {
-        Some(handle) => Some(json!({"sessionResumption": {"handle": handle}})),
-        None if resumption => Some(json!({"sessionResumption": {}})),
+    let session = match resume {
+        Some(handle) => Some(object! { "handle": handle }),
+        None if resumption => Some(json!({})),
         None => None,
     };
-    let message = merged(message, resumption_field);
-
-    let history_config = (resume.is_none() && !setup.history.is_empty())
-        .then(|| json!({"historyConfig": {"initialHistoryInClientContent": true}}));
-    let message = merged(message, history_config);
-
-    let compression_field = context_compression.map(|c| {
-        json!({
-            "contextWindowCompression": {
-                "triggerTokens": c.trigger_tokens.to_string(),
-                "slidingWindow": {
-                    "targetTokens": c.target_tokens.to_string()
-                }
-            }
-        })
+    let history = (resume.is_none() && !setup.history.is_empty())
+        .then(|| json!({"initialHistoryInClientContent": true}));
+    let compression = context_compression.map(|c| {
+        object! {
+            "triggerTokens": c.trigger_tokens.to_string(),
+            "slidingWindow": object! { "targetTokens": c.target_tokens.to_string() },
+        }
     });
-    let message = merged(message, compression_field);
-
-    let message = merged(message, setup.extra.clone());
-    let frame = json!({"setup": message});
+    let message = Value::Object(set_fields([
+        (
+            "model",
+            Some(Value::String(format_gemini_model_name(&setup.model))),
+        ),
+        ("generationConfig", Some(generation)),
+        (
+            "systemInstruction",
+            Some(json!({"parts": [{"text": setup.instructions}]})),
+        ),
+        ("inputAudioTranscription", Some(json!({}))),
+        ("outputAudioTranscription", Some(json!({}))),
+        ("tools", tools),
+        ("sessionResumption", session),
+        ("historyConfig", history),
+        ("contextWindowCompression", compression),
+    ]));
+    let frame = object! {"setup": merged(message, setup.extra.clone())};
     text(&frame, "/setup/model").clone_into(model);
     send(out, frame)
 }
@@ -497,35 +496,19 @@ fn history_parts(value: &Value) -> Option<(&str, &[Value])> {
 /// maximum seconds bound (`315_576_000_000`).
 fn parse_proto_duration(raw: &str) -> Option<Duration> {
     const MAX_PROTO_SECONDS: u64 = 315_576_000_000;
-    let trimmed = raw.trim();
-    let body = trimmed.strip_suffix('s')?;
-    if body.is_empty() || body.starts_with('-') || body.starts_with('+') {
+    let body = raw.trim().strip_suffix('s')?;
+    let (seconds, fraction) = body.split_once('.').unwrap_or((body, ""));
+    if seconds.starts_with('+') || fraction.len() > 9 {
         return None;
     }
-    let (secs_str, frac_str) = match body.split_once('.') {
-        Some((s, f)) => (s, Some(f)),
-        None => (body, None),
-    };
-    if secs_str.is_empty() || !secs_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let secs: u64 = secs_str.parse().ok()?;
+    let secs: u64 = seconds.parse().ok()?;
     if secs > MAX_PROTO_SECONDS {
         return None;
     }
-    let nanos: u32 = match frac_str {
-        None | Some("") => 0,
-        Some(frac) => {
-            if frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let mut padded = [b'0'; 9];
-            for (dst, src) in padded.iter_mut().zip(frac.as_bytes()) {
-                *dst = *src;
-            }
-            let s = std::str::from_utf8(&padded).ok()?;
-            s.parse().ok()?
-        }
+    let nanos = match fraction {
+        "" => 0,
+        digits if digits.starts_with('+') => return None,
+        digits => digits.parse::<u32>().ok()? * 10u32.pow(9 - digits.len() as u32),
     };
     Some(Duration::new(secs, nanos))
 }
@@ -772,23 +755,16 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         validate_tool_object_schema(tool, "tools", true)?;
     }
     for item in &setup.history {
-        match item {
-            HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
-            HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } => {
-                item.validate_tool()?
-            }
-            HistoryItem::Backend(val) => {
-                let ok = history_parts(val).is_some_and(|(role, parts)| {
-                    matches!(role, "user" | "model") && !parts.is_empty()
-                });
-                if !ok {
-                    return Err(SetupError::new(
-                        "history",
-                        "backend",
-                        "Gemini Live backend history item must be an object with `role` (`user`/`model`) and non-empty `parts`",
-                    ));
-                }
-            }
+        item.validate_tool()?;
+        if let HistoryItem::Backend(value) = item
+            && !history_parts(value)
+                .is_some_and(|(role, parts)| matches!(role, "user" | "model") && !parts.is_empty())
+        {
+            return Err(SetupError::new(
+                "history",
+                "backend",
+                "Gemini Live backend history item must be an object with `role` (`user`/`model`) and non-empty `parts`",
+            ));
         }
     }
     if let Some(extra) = validate_extra_object(&setup.extra, "extra")? {
@@ -1028,13 +1004,11 @@ impl GeminiLive {
             // initial setup can never poison a recovered session's handle.
             if self.ready()
                 && update.resumable != Some(false)
-                && let Some(handle) = update.new_handle.as_option().filter(|h| !h.is_empty())
+                && let Some(handle) = update.new_handle.0.filter(|h| !h.is_empty())
             {
-                let owned = handle.to_owned();
-                self.last_resumption_handle = Some(owned.clone());
-                out.emit(LiveEvent::Native(GeminiLiveEvent::Resumable {
-                    handle: owned,
-                }))?;
+                let handle = handle.into_owned();
+                self.last_resumption_handle = Some(handle.clone());
+                out.emit(LiveEvent::Native(GeminiLiveEvent::Resumable { handle }))?;
             }
         }
 
@@ -1095,10 +1069,8 @@ impl GeminiLive {
         // A call the provider took back waits for no result.
         if let Some(cancel) = event.tool_call_cancellation.0 {
             recognized = true;
-            for id in cancel.ids.as_slice() {
-                if let Some(id) = id.as_option() {
-                    self.replies.cancel(id, CallClosed::Withdrawn, out)?;
-                }
+            for id in cancel.ids.as_slice().iter().filter_map(OptStr::as_option) {
+                self.replies.cancel(id, CallClosed::Withdrawn, out)?;
             }
         }
         let Some(content) = event.server_content.0 else {

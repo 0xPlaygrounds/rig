@@ -328,6 +328,18 @@ fn a_scalar_provider_field_erases_lower_objects_before_raw_merges() {
 }
 
 #[test]
+fn a_deeper_pointer_replaces_a_scalar_without_erasing_its_siblings() {
+    const LIMIT: OptionKey<Schema<FakeShared>, u32> = KEYS.option(&["sampling", "mode", "limit"]);
+    let options = ProviderOptions::new()
+        .set(LIMIT, 3)
+        .set(SAMPLING, json!({"mode": false, "min_p": 0.1}));
+    let mut request = request(through_serde(&options)).top_p(0.5);
+    request.additional_params = Some(json!({"sampling": {"mode": {"seed": null}}}));
+    let expected = json!({"top_p": 0.5, "min_p": 0.1, "mode": {"limit": 3, "seed": null}});
+    assert_eq!(param(&RESPONSES, &request, "sampling"), Some(expected));
+}
+
+#[test]
 fn the_layer_is_top_level_wherever_the_raw_layer_goes() {
     let mut request = request(top_k(4));
     request.additional_params = Some(json!({"top_k": 9}));

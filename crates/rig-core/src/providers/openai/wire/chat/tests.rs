@@ -1057,6 +1057,24 @@ fn usage_counts_audio_tokens_reported_beside_the_prompt_as_input() {
     assert_eq!(text.input_tokens, Some(19));
 }
 
+#[test]
+fn only_an_error_envelope_overrides_corrupt_chat_discriminators() {
+    let decoder = wire().decoder();
+    let classify = |data: &str| decoder.classify(WireFrame::Text(data.to_owned()));
+    for data in [
+        r#"{ "error":"oops" }"#,
+        r#"{ "error":"oops", "choices":[] }"#,
+        r#"{ "error":"oops", "choices":null, "choices":[] }"#,
+    ] {
+        assert!(
+            matches!(classify(data), WireEvent::Known(ChatEvent::Failure(error))
+            if error.provider_response_body() == Some(data))
+        );
+    }
+    let populated = r#"{"error":"metadata","choices":null,"choices":[{}]}"#;
+    assert!(matches!(classify(populated), WireEvent::Corrupt(_)));
+}
+
 /// A padded `[DONE]` sentinel still classifies as `Done` rather than
 /// failing the completed reply as corrupt JSON.
 #[test]

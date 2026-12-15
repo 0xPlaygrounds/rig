@@ -251,7 +251,7 @@ fn a_transcript_colors_only_the_code_on_screen_and_draws_it_colored() {
     let all: Vec<LookLine> = lines(&top).chain(lines(&bottom)).collect();
     let width = 40;
     let mut transcript = Transcript::default();
-    transcript.commit(vec![Part::rows(&all, &[], width)]);
+    transcript.commit(vec![Part::rows(all, vec![], width)]);
     let lit = [Highlight {
         text: "'a string".to_owned(),
         style: Style::new().reversed(),

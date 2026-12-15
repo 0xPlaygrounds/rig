@@ -187,6 +187,27 @@ fn normalization_keeps_real_answers_in_their_entries_before_repairs() {
 }
 
 #[test]
+fn repeated_id_repair_does_not_move_past_an_unrelated_answer() {
+    let calls = assistant(vec![call("x"), call("x"), call("y")]);
+    let normalized = normalize(vec![
+        Entry::new(calls),
+        Entry::new(Message::user("note")),
+        Entry::new(results(&["x", "y"])),
+    ]);
+    let [_, note, results] = normalized.entries.as_slice() else {
+        panic!("expected three entries")
+    };
+    assert_eq!(note.message.as_ref(), &Message::user("note"));
+    let Message::User { content } = results.message.as_ref() else {
+        panic!("expected user results")
+    };
+    assert!(
+        matches!(content.as_slice(), [first, UserContent::ToolResult(missing), last]
+        if first == &result("x") && missing.call == id("x") && missing.is_error && last == &result("y"))
+    );
+}
+
+#[test]
 fn a_failed_turn_owes_no_results_and_its_results_are_orphans() {
     for stop in [
         StopReason::Error("boom".to_owned()),

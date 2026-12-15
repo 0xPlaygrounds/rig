@@ -758,7 +758,7 @@ pub(crate) fn on_focus(
     for (_, mut state) in following {
         state.scroll.follow();
     }
-    let _ = view.completion.take_open();
+    view.completion.close();
 }
 
 /// Scrolls the pane a [`ScrollTo`] names to its item, which the next frame

@@ -151,10 +151,9 @@ impl<S: Copy> Schema<S> {
     /// A request key at `path`, each element one body object key. An empty
     /// path or one deeper than 32 segments fails the entry it is set on.
     pub const fn option<V: Serialize>(self, path: &'static [&'static str]) -> OptionKey<Self, V> {
-        fn encode<V: Serialize>(value: &V) -> Result<Value, serde_json::Error> {
-            serde_json::to_value(value)
-        }
-        self.option_with(path, encode)
+        self.option_with(path, |value: &V| {
+            value.serialize(serde_json::value::Serializer)
+        })
     }
 
     /// A map whose entries are set one key at a time under `path`.
@@ -770,22 +769,17 @@ fn head(pointer: &str) -> std::borrow::Cow<'_, str> {
 pub(super) fn expand(leaves: &BTreeMap<String, Value>) -> Map<String, Value> {
     let mut root = Map::new();
     for (at, value) in leaves {
-        let mut cursor = &mut root;
-        let mut keys = segments(at).map(std::borrow::Cow::into_owned).peekable();
-        while let Some(key) = keys.next() {
-            if keys.peek().is_none() {
-                cursor.insert(key, value.clone());
-                break;
-            }
-            let slot = cursor
-                .entry(key)
-                .or_insert_with(|| Value::Object(Map::new()));
+        let mut keys = segments(at).map(std::borrow::Cow::into_owned);
+        let Some(first) = keys.next() else { continue };
+        let mut slot = root.entry(first).or_insert(Value::Null);
+        for key in keys {
             if !slot.is_object() {
                 *slot = Value::Object(Map::new());
             }
-            let Value::Object(next) = slot else { break };
-            cursor = next;
+            let Value::Object(children) = slot else { break };
+            slot = children.entry(key).or_insert(Value::Null);
         }
+        *slot = value.clone();
     }
     root
 }

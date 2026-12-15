@@ -372,9 +372,10 @@ fn report_when_finished(
         {
             continue;
         }
-        from.request = Some(last.clone());
+        let mut author = from.clone();
+        author.request = Some(last.clone());
         agents.commands.spawn((
-            Incoming::new(text.as_str(), mode).with_author(from.clone()),
+            Incoming::new(text.as_str(), mode).with_author(author),
             ForAgent(asker.entity),
             Report,
         ));
@@ -497,16 +498,20 @@ fn report_after_restore(
         agents.iter().map(|(entity, id)| (id, entity)).collect();
     let mut owing = bevy_ecs::entity::EntityHashSet::default();
     for (conversation, mut awaiting) in &mut ledgers {
-        if awaiting.0.is_empty() {
+        let before = awaiting.0.len();
+        if before == 0 {
             continue;
         }
-        let mut open = awaiting.clone();
+        // Restoration can only remove requests. Mark the ledger only when it shrank.
+        let open = awaiting.bypass_change_detection();
         for author in conversation.entries().filter_map(|entry| entry.author) {
             open.settle(author);
         }
         open.0.retain(|r| ids.contains_key(&r.to));
         owing.extend(open.0.iter().filter_map(|r| ids.get(&r.to).copied()));
-        awaiting.set_if_neq(open);
+        if open.0.len() != before {
+            awaiting.set_changed();
+        }
     }
     for (agent, conversation) in &idle {
         let waiting = ledgers.get(agent).is_ok_and(|(_, a)| !a.0.is_empty());

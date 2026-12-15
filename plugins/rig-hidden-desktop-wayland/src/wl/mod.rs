@@ -340,14 +340,12 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for WlState {
         };
         match event {
             zwlr_screencopy_frame_v1::Event::Buffer {
-                format,
+                format: WEnum::Value(format),
                 width,
                 height,
                 stride,
             } => {
-                if let WEnum::Value(fmt) = format {
-                    cap.buffer = Some((fmt, width, height, stride));
-                }
+                cap.buffer = Some((format, width, height, stride));
             }
             zwlr_screencopy_frame_v1::Event::BufferDone => {
                 cap.buffer_done = true;
