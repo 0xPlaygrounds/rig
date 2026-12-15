@@ -178,15 +178,8 @@ async fn drive(
         run.advertise_tools(turn, prepared.request.tools.clone());
         run.set_previous_model(model.id().unwrap_or_else(|| model.name()).into());
         let response = model.call(prepared.request).await?;
-        let mut outcome = run.model_response(ModelTurn {
-            head: response.head(),
-            identity: response.identity(),
-            finish_reason: response.finish_reason(),
-            choice: response.choice,
-            usage: response.usage,
-            raw: response.raw,
-            policy: prepared.policy,
-        })?;
+        let mut outcome =
+            run.model_response(ModelTurn::from_response(response, prepared.policy))?;
         while matches!(outcome, ModelTurnOutcome::NeedsResolution(_)) {
             outcome = run.resolve_unhandled_invalid_tool_call()?;
         }

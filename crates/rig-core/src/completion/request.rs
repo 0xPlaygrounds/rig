@@ -478,9 +478,9 @@ impl CompletionResponse {
     /// reason [truncated its output](FinishReason::truncated_output), the
     /// output limit or a content filter. Empty for any other finish reason
     /// or none, even with unfinished calls, such as a reply the caller
-    /// stopped reading, whose calls are its own to settle. Today only a
-    /// streamed reply marks calls unfinished, so a reply that came whole
-    /// has none.
+    /// stopped reading, whose calls are its own to settle. A whole reply
+    /// can also mark calls unfinished. Complete calls in a truncated reply
+    /// are not cut off.
     pub fn cut_off_calls(&self) -> impl Iterator<Item = &ToolCall> {
         self.finish_reason
             .iter()

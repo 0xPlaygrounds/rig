@@ -485,16 +485,8 @@ impl StreamedTurnAssembler {
             response.choice.iter().map(Cow::Borrowed),
             std::iter::empty(),
         );
-        // An ignored call shifts positions, so mark them in the resolved choice.
-        let cuts: Vec<_> = response.cut_off_calls().collect();
-        let cut_off = choice
-            .iter()
-            .enumerate()
-            .filter_map(|(at, content)| {
-                let call = content.as_tool_call()?;
-                cuts.iter().any(|cut| cut.id == call.id).then_some(at)
-            })
-            .collect();
+        let cuts: Vec<_> = response.cut_off_calls().map(|call| &call.id).collect();
+        let cut_off = super::cut_positions(&choice, &cuts);
         StreamedTurn {
             head: response.head(),
             choice,

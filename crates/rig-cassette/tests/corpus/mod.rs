@@ -2192,13 +2192,10 @@ async fn hand_drive(program: &Program, resume: Resume) {
                         .await
                         .expect("a stream that reached its end carries its response");
                     let streamed = assembler.finish(&response);
-                    ModelTurn::new(
-                        streamed.head,
-                        streamed.choice,
-                        response.usage,
-                        streamed.policy,
-                        response.raw,
-                    )
+                    ModelTurn {
+                        choice: streamed.choice,
+                        ..ModelTurn::from_response(response, streamed.policy)
+                    }
                 } else {
                     let response = match (within(model.call(request)).await, program.ending) {
                         (Ok(response), _) => response,
@@ -2214,7 +2211,7 @@ async fn hand_drive(program: &Program, resume: Resume) {
                             panic!("the replayer recognised the request: {report:?}")
                         }
                     };
-                    ModelTurn::from_policy(&response, prepared.policy.clone())
+                    ModelTurn::from_response(response, prepared.policy.clone())
                 };
                 let choice = turn.choice.clone();
                 let mut outcome = run.model_response(turn).expect("a model turn");

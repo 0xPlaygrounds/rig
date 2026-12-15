@@ -213,14 +213,8 @@ async fn drive_until_tool(scenario: Scenario, tools_before_stop: usize) -> (Agen
                 .expect("prepared");
                 run.advertise_tools(turn, request.tools.clone());
                 let response = within(model.call(request)).await.expect("the model");
-                run.model_response(ModelTurn::new(
-                    response.head(),
-                    response.choice,
-                    response.usage,
-                    policy,
-                    response.raw,
-                ))
-                .expect("a model turn");
+                run.model_response(ModelTurn::from_response(response, policy))
+                    .expect("a model turn");
             }
             AgentRunStep::CallTools { calls } => {
                 if tools_done == tools_before_stop {

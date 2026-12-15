@@ -159,6 +159,13 @@ job system) depends on this crate with default features off: that graph
 carries no async runtime, transport or MCP client (a dependency guard pins it),
 and `tests/fixtures/agent_run_stepper` is that host in miniature.
 
+When stepping a unary reply, use `ModelTurn::from_response(response, policy)`
+or `ModelTurn::from_policy(&response, policy)` if you still need the reply.
+Both retain the IDs of cut-off calls. Even a valid JSON argument object can
+be incomplete. No cut-off call gets an execution ticket. On an otherwise
+successful output-limit turn, completed siblings can still run. Use
+`ModelTurn::new` only for hand-built turns with no cut-off calls.
+
 A hand-written streaming driver passes owned items to `StreamedTurnAssembler::ingest`.
 On `ControlFlow::Continue(items)`, iterate the `(item, tool_name)` pairs before
 the next input. On `Break(invalid)`, check whether the provider ended the reply

@@ -166,12 +166,9 @@ async fn main() -> Result<()> {
                     .iter()
                     .map(|def| def.name.to_string())
                     .collect();
-                let mut outcome = run.model_response(ModelTurn::new(
-                    response.head(),
-                    response.choice.clone(),
-                    response.usage,
+                let mut outcome = run.model_response(ModelTurn::from_response(
+                    response,
                     TurnPolicy::new(tool_names, None, None)?,
-                    response.raw.clone(),
                 ))?;
                 while let ModelTurnOutcome::NeedsResolution(context) = outcome {
                     eprintln!("model called unknown tool `{}`", context.tool_name);

@@ -30,6 +30,7 @@ pub use patch::RequestPatch;
 pub use prepare::{PreparedRequest, prepare_request};
 pub use spec::RunSpec;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -40,7 +41,7 @@ use rig_core::error::ProviderError;
 
 use rig_core::conversation::Aside;
 use rig_core::message::{
-    AssistantContent, AssistantMessage, StopReason, ToolCall, ToolName, UserContent,
+    AssistantContent, AssistantMessage, CallId, StopReason, ToolCall, ToolName, UserContent,
 };
 use rig_core::tool::feedback::{
     invalid_arguments_feedback, invalid_call_feedback, not_executed, output_limit_feedback,
@@ -122,6 +123,10 @@ pub struct ModelTurn {
     pub identity: ResponseIdentity,
     /// The assistant content returned by the model.
     pub choice: Vec<AssistantContent>,
+    /// IDs of [`CompletionResponse::cut_off_calls`]. Every occurrence is
+    /// non-executable, even if [`Self::choice`] is reordered before admission.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_off_ids: Vec<CallId>,
     /// Token usage reported by the provider for this completion request.
     pub usage: Usage,
     /// The tool policy this attempt was prepared with.
@@ -139,20 +144,41 @@ impl ModelTurn {
     /// attempt: it alone carries the turn's tool choice to the Skip gate and
     /// the invalid-call context.
     pub fn from_policy(resp: &CompletionResponse, policy: TurnPolicy) -> Self {
+        Self::project(Cow::Borrowed(resp), policy)
+    }
+
+    /// Like [`Self::from_policy`], moving the response content and raw document.
+    pub fn from_response(response: CompletionResponse, policy: TurnPolicy) -> Self {
+        Self::project(Cow::Owned(response), policy)
+    }
+
+    fn project(response: Cow<'_, CompletionResponse>, policy: TurnPolicy) -> Self {
+        let head = response.head();
+        let identity = response.identity();
+        let finish_reason = response.finish_reason();
+        let cut_off_ids = response
+            .cut_off_calls()
+            .map(|call| call.id.clone())
+            .collect();
+        let usage = response.usage;
+        let (choice, raw) = match response {
+            Cow::Borrowed(resp) => (resp.choice.clone(), resp.raw.clone()),
+            Cow::Owned(resp) => (resp.choice, resp.raw),
+        };
         Self {
-            head: resp.head(),
-            identity: resp.identity(),
-            choice: resp.choice.clone(),
-            usage: resp.usage,
+            head,
+            identity,
+            choice,
+            cut_off_ids,
+            usage,
             policy,
-            finish_reason: resp.finish_reason(),
-            raw: resp.raw.clone(),
+            finish_reason,
+            raw,
         }
     }
 
-    /// Create a model turn from response parts, the policy the turn was
-    /// prepared with, and the provider's own response `raw` (see
-    /// [`Self::raw`]).
+    /// Build a turn from parts with no cut-off calls, response IDs or finish
+    /// reason. For a provider reply use [`Self::from_response`] instead.
     pub fn new(
         head: AssistantMessage,
         choice: Vec<AssistantContent>,
@@ -164,6 +190,7 @@ impl ModelTurn {
             head,
             identity: ResponseIdentity::default(),
             choice,
+            cut_off_ids: Vec::new(),
             usage,
             policy,
             finish_reason: None,
@@ -256,7 +283,50 @@ struct TurnState {
     cut_off: Vec<usize>,
 }
 
+/// Mark every occurrence of a cut ID in the choice actually being admitted.
+fn cut_positions(
+    choice: &[AssistantContent],
+    ids: &[impl std::borrow::Borrow<CallId>],
+) -> Vec<usize> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    choice
+        .iter()
+        .enumerate()
+        .filter_map(|(at, item)| {
+            let call = item.as_tool_call()?;
+            ids.iter().any(|id| id.borrow() == &call.id).then_some(at)
+        })
+        .collect()
+}
+
 impl TurnState {
+    fn new(
+        head: AssistantMessage,
+        items: Vec<AssistantContent>,
+        policy: TurnPolicy,
+        cut_off: Vec<usize>,
+    ) -> Self {
+        Self {
+            head,
+            items,
+            policy,
+            cut_off,
+            skipped: BTreeMap::new(),
+        }
+    }
+
+    /// Only a non-cut invalid call can be ignored. All skips precede it.
+    fn ignore_invalid(&mut self, at: usize) {
+        self.items.remove(at);
+        for position in &mut self.cut_off {
+            if *position > at {
+                *position -= 1;
+            }
+        }
+    }
+
     /// Only the first submission decides the answer. Count its peers for the receipt.
     fn submission(&self) -> Option<(usize, &ToolCall, usize)> {
         let name = self.policy.output_tool()?;
@@ -1065,13 +1135,8 @@ impl AgentRun {
         }
 
         self.record_completion(turn.usage, turn.identity, turn.finish_reason, turn.raw);
-        let turn = TurnState {
-            head: turn.head,
-            items: turn.choice,
-            skipped: BTreeMap::new(),
-            policy: turn.policy,
-            cut_off: Vec::new(),
-        };
+        let cut_off = cut_positions(&turn.choice, &turn.cut_off_ids);
+        let turn = TurnState::new(turn.head, turn.choice, turn.policy, cut_off);
         Ok(self.advance_resolution(turn, 0, None, false))
     }
 
@@ -1307,7 +1372,7 @@ impl AgentRun {
             resolving.recovered = true;
             resolving.next_index += 1;
         } else {
-            resolving.turn.items.remove(at);
+            resolving.turn.ignore_invalid(at);
         }
         Ok(self.advance_resolution(
             resolving.turn,
@@ -1514,13 +1579,7 @@ impl AgentRun {
             ));
         }
 
-        let turn = TurnState {
-            head: turn.head,
-            items: turn.choice,
-            skipped: BTreeMap::new(),
-            policy: turn.policy,
-            cut_off: turn.cut_off,
-        };
+        let turn = TurnState::new(turn.head, turn.choice, turn.policy, turn.cut_off);
         if let Some((_, call)) = turn.next_invalid(0) {
             let name = call.function.name.to_string();
             let history = self.owned_history(assistant_turn(turn.head, turn.items));
@@ -1570,7 +1629,7 @@ impl AgentRun {
     /// prepares each model call. `spec.tool_choice` reaches invalid-call
     /// validation only through the turn's [`TurnPolicy`]: pass
     /// `prepared.policy` from [`prepare_request`] to
-    /// [`ModelTurn::from_policy`] or [`ModelTurn::new`].
+    /// [`ModelTurn::from_response`] or [`ModelTurn::from_policy`].
     pub fn from_spec(
         spec: &RunSpec,
         prompt: impl Into<Message>,

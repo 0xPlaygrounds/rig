@@ -481,6 +481,122 @@ fn a_length_turn_with_a_complete_call_runs_it() {
     assert_eq!(pending(&calls[0]).function.name, "add");
 }
 
+fn cut_reply(choice: Vec<AssistantContent>) -> CompletionResponse {
+    let mut reply = CompletionResponse::new(
+        choice,
+        usage(5, 3),
+        rig_core::message::Origin::new("test.api", "mock", "model"),
+        hand_raw(),
+    )
+    .with_unfinished_calls([CallId::from_wire("cut")])
+    .with_finish_reason(FinishReason::Length);
+    reply.origin.response_id = Some("reply".into());
+    reply.provider_request_id = Some("request".into());
+    reply
+}
+
+#[test]
+fn cuts_follow_repeated_ids_across_reordering_ignores_and_checkpoints() {
+    let reply = cut_reply(vec![
+        tool_call("cut", "add"),
+        tool_call("second", "unknown"),
+        AssistantContent::text("working"),
+        tool_call("cut", "unknown"),
+        tool_call("done", "add"),
+        tool_call("first", "unknown"),
+    ]);
+    let mut turn = ModelTurn::from_policy(&reply, policy(&["add"]));
+    turn.choice.rotate_right(1);
+    let turn = serde_json::from_value(serde_json::to_value(turn).expect("save turn"))
+        .expect("restore turn");
+    let mut run = AgentRun::new("go").max_turns(2);
+    expect_call_model(&mut run);
+    let mut outcome = run.model_response(turn).expect("admit");
+    for id in ["first", "second"] {
+        let invalid = expect_needs_resolution(outcome);
+        assert_eq!(invalid.tool_call_id, Some(CallId::from_wire(id)));
+        run = persist_and_resume(run);
+        outcome = run.ignore_invalid_tool_call().expect("ignore");
+    }
+    expect_continue(outcome);
+    let mut run = persist_and_resume(run);
+    let calls = expect_call_tools(&mut run);
+    assert!(
+        matches!(calls.as_slice(), [PendingToolCall::Execute(call)] if call.tool_call().id == CallId::from_wire("done"))
+    );
+    let mut run = persist_and_resume(run);
+    answer_calls(&mut run, "ok").expect("only the complete sibling runs");
+    let answers = last_result_texts(&run.full_history());
+    assert!(matches!(answers.as_slice(), [known, unknown, done]
+        if known.contains("output limit") && unknown.contains("output limit") && done == "ok"));
+    let [call] = run.completion_calls() else {
+        panic!("one attempt")
+    };
+    assert_eq!(call.identity, reply.identity());
+    assert_eq!(call.finish_reason, reply.finish_reason());
+    assert_eq!(call.usage, reply.usage);
+    assert_eq!(call.raw, reply.raw);
+    assert!(
+        matches!(run.messages().get(1).map(AsRef::as_ref), Some(Message::Assistant(message))
+        if message.stop == Some(StopReason::Length) && message.origin.as_ref() == Some(&reply.origin))
+    );
+}
+
+#[test]
+fn a_cut_output_submission_reprompts_instead_of_accepting_valid_json() {
+    let reply = cut_reply(vec![
+        tool_call("cut", "final_result"),
+        tool_call("done", "add"),
+    ]);
+    let policy =
+        TurnPolicy::new(tool_names(&["add"]), None, Some("final_result".into())).expect("policy");
+    let mut run = AgentRun::new("go")
+        .max_turns(2)
+        .with_output_validation(None, 1);
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(ModelTurn::from_response(reply, policy))
+            .expect("admit"),
+    );
+    expect_call_model(&mut run);
+    let answers = last_result_texts(&run.full_history());
+    assert!(
+        matches!(answers.as_slice(), [cut, peer] if cut.contains("output limit")
+        && peer == rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER)
+    );
+}
+
+#[test]
+fn rollback_closes_a_cut_peer_without_carrying_its_id_into_the_retry() {
+    let reply = cut_reply(vec![tool_call("cut", "add"), tool_call("bad", "unknown")]);
+    let mut run = AgentRun::new("go")
+        .max_turns(2)
+        .max_invalid_tool_call_retries(1);
+    expect_call_model(&mut run);
+    let turn = ModelTurn::from_response(reply, policy(&["add"]));
+    expect_needs_resolution(run.model_response(turn).expect("admit"));
+    assert!(matches!(
+        run.resolve_invalid_tool_call(InvalidToolCallAction::retry("fix")),
+        Ok(ModelTurnOutcome::TurnRetried)
+    ));
+    assert_eq!(
+        last_result_texts(&run.full_history()),
+        [
+            rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER,
+            "fix"
+        ]
+    );
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(tool_call_turn("cut", "add"))
+            .expect("retry"),
+    );
+    assert!(matches!(
+        expect_call_tools(&mut run).as_slice(),
+        [PendingToolCall::Execute(_)]
+    ));
+}
+
 #[test]
 fn invalid_tool_call_fail_returns_unknown_tool_call() {
     let mut run = AgentRun::new("call something");

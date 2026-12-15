@@ -169,13 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 run.advertise_tools(turn, request.tools.clone());
                 let response = block_on(model.call(request))?;
                 model_calls += 1;
-                run.model_response(ModelTurn::new(
-                    response.head(),
-                    response.choice,
-                    response.usage,
-                    policy,
-                    response.raw,
-                ))?;
+                run.model_response(ModelTurn::from_response(response, policy))?;
             }
             AgentRunStep::CallTools { calls } => {
                 for call in calls {
