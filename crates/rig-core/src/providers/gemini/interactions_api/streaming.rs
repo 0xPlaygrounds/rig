@@ -329,7 +329,10 @@ impl InteractionsDecoder {
                 }
             },
             (Open::Thought, "thought_summary") => {
-                let content = delta.remove("content").unwrap_or_default();
+                let content = delta
+                    .get_mut("content")
+                    .map(Value::take)
+                    .unwrap_or_default();
                 if let Some(text) = summary_text(&content) {
                     out.push(index, text)?;
                 }
