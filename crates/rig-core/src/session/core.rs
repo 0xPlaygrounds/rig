@@ -473,16 +473,18 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
             let waits = self.tx.lanes.waits();
             return self.ended(verdict(How::Plain { status, waits }));
         }
+        let next = match next {
+            Next::Flushed(flushed) => Next::Flushed(flushed.filter(|_| {
+                self.tx.close.asked() && !self.tx.lanes.waits() && self.tx.lanes.refused.is_none()
+            })),
+            other @ (Next::Begin | Next::Frames(_) | Next::Ready(..) | Next::Drain) => other,
+        };
         let (link, scan) = match (self.phase, next) {
-            (Phase::Live(_, Wire::Full(link)), Next::Flushed(Some(flushed)))
-                if self.tx.close.asked()
-                    && !self.tx.lanes.waits()
-                    && self.tx.lanes.refused.is_none() =>
-            {
+            (phase @ (Phase::Live(_, Wire::Opening(_) | Wire::Plain(_)) | Phase::Gone(_)), _)
+            | (phase, Next::Flushed(None)) => return Self { phase, ..self }.rest(now, hand),
+            (Phase::Live(_, Wire::Full(link)), Next::Flushed(Some(flushed))) => {
                 return Act::Shut(link, self.tx.close.status(), Shutting(hand, flushed));
             }
-            (phase @ (Phase::Live(_, Wire::Opening(_) | Wire::Plain(_)) | Phase::Gone(_)), _)
-            | (phase, Next::Flushed(_)) => return Self { phase, ..self }.rest(now, hand),
             (Phase::Live(_, Wire::Full(link)), Next::Begin) => (link, Some(Scan::START)),
             (Phase::Live(_, Wire::Full(link)), Next::Frames(scan)) => (link, Some(scan)),
             (Phase::Live(_, Wire::Full(link)), Next::Ready(lane, scan)) => {
