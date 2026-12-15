@@ -1,5 +1,5 @@
 //! Where programs build: one cargo cache directory holding a target
-//! directory every build shares, so a dependency builds once; the
+//! directory shared for artifact reuse across compatible builds; the
 //! `rig_host` crate programs call tools with, one directory per version of
 //! it; a few slots, each a package that one build holds at a time, across
 //! processes; and each running program's own copy, so its slot is free
@@ -171,8 +171,22 @@ impl Slot {
     ) -> Result<(), ToolExecutionError> {
         let manifest = manifest(&self.name, &self.guest, dependencies, cwd)
             .map_err(ToolExecutionError::invalid_args)?;
-        write_if_changed(&self.dir.join("Cargo.toml"), &manifest).map_err(prepare_error)?;
-        write_if_changed(&self.dir.join("src/main.rs"), code).map_err(prepare_error)
+        let path = self.dir.join("Cargo.toml");
+        if !has_contents(&path, &manifest)? {
+            // A different program may have pinned a still-compatible version.
+            // Invalidate before publishing the new manifest, even across a stop.
+            if let Err(error) = fs::remove_file(self.dir.join("Cargo.lock"))
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(prepare_error(error));
+            }
+            fs::write(path, manifest).map_err(prepare_error)?;
+        }
+        let source = self.dir.join("src/main.rs");
+        if !has_contents(&source, code)? {
+            fs::write(source, code).map_err(prepare_error)?;
+        }
+        Ok(())
     }
 }
 
@@ -233,13 +247,13 @@ fn fnv1a(parts: &[&str]) -> u64 {
         })
 }
 
-/// Writes `contents` to `path` unless it holds them already, so cargo sees
-/// an unchanged file as unchanged.
-fn write_if_changed(path: &Path, contents: &str) -> io::Result<()> {
-    if fs::read(path).is_ok_and(|held| held == contents.as_bytes()) {
-        return Ok(());
+/// Rewriting an unchanged file would invalidate Cargo's freshness check.
+fn has_contents(path: &Path, contents: &str) -> Result<bool, ToolExecutionError> {
+    match fs::read(path) {
+        Ok(held) => Ok(held == contents.as_bytes()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(prepare_error(error)),
     }
-    fs::write(path, contents)
 }
 
 #[cfg(test)]

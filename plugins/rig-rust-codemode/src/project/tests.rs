@@ -23,6 +23,36 @@ fn a_slot_writes_the_source_verbatim() {
 }
 
 #[test]
+fn a_slot_reuses_a_lockfile_only_for_its_manifest() {
+    let root = rig_harness_test_support::scratch_dir("rust-codemode-lockfile");
+    let project = Project::new(root.clone());
+    let slot = project.try_slot();
+    assert!(matches!(slot, Ok(Some(_))));
+    let Ok(Some(slot)) = slot else { return };
+    let old = [("itoa".to_owned(), json!("=1.0.1"))].into();
+    let new = [("itoa".to_owned(), json!("1"))].into();
+    let lock = slot.dir.join("Cargo.lock");
+    let caller_lock = root.join("Cargo.lock");
+    assert!(fs::write(&caller_lock, "caller").is_ok());
+    assert!(slot.write("fn main() {}", &old, &root).is_ok());
+    assert!(fs::write(&lock, "prior resolution").is_ok());
+    assert!(slot.write("fn main() { let _ = 1; }", &old, &root).is_ok());
+    assert!(fs::read_to_string(&lock).is_ok_and(|s| s == "prior resolution"));
+    let invalid = [(GUEST.to_owned(), json!("1"))].into();
+    assert!(slot.write("", &invalid, &root).is_err());
+    assert!(lock.exists());
+    // A failed invalidation must not publish the new manifest ahead of its lockfile.
+    assert!(fs::remove_file(&lock).is_ok() && fs::create_dir(&lock).is_ok());
+    assert!(slot.write("fn main() {}", &new, &root).is_err());
+    assert!(fs::remove_dir(&lock).is_ok() && fs::write(&lock, "prior resolution").is_ok());
+    assert!(slot.write("fn main() {}", &new, &root).is_ok());
+    assert!(!lock.exists());
+    assert!(fs::read_to_string(caller_lock).is_ok_and(|s| s == "caller"));
+    drop(slot);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn the_manifest_names_its_dependencies_and_refuses_what_cargo_cannot_read() {
     let dependencies: BTreeMap<String, Value> = [
         ("regex".to_owned(), json!("1")),
@@ -114,12 +144,14 @@ fn a_running_copy_is_kept_and_an_abandoned_one_is_reaped() {
     let interrupted = root.join("runs/0-1");
     assert!(fs::create_dir_all(&interrupted).is_ok());
     assert!(fs::write(interrupted.join("program"), "prog").is_ok());
+    assert!(fs::write(&built, "replacement").is_ok());
     let next = project.launch(&built);
     assert!(next.is_ok(), "{:?}", next.as_ref().err());
     let Ok(next) = next else { return };
     assert!(!abandoned.exists() && !interrupted.exists());
     assert!(fs::read_to_string(running.program()).is_ok_and(|text| text == "program"));
     let copy = next.program();
+    assert!(fs::read_to_string(&copy).is_ok_and(|text| text == "replacement"));
     drop(next);
     assert!(!copy.exists());
     drop(running);

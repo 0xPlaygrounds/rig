@@ -100,11 +100,15 @@ cannot establish which side effects committed or which replies reached the
 guest. Check before retrying. Native operations outside the bridge are not
 counted.
 
-Inline builds happen under `RIG_HOME/cache/rust-codemode`, in one target directory
-shared across calls for dependency reuse; cargo runs from the working
-directory, so the project's cargo configuration applies. Up to four programs
-build at once, also across rig processes, taking turns on the shared target
-directory; each then runs from a copy of its own, so any number run at once. The first build fetches
+Inline builds share a Cargo target directory under `RIG_HOME/cache/rust-codemode`.
+Up to four builds can hold slots across Rig processes. Cargo runs from the
+working directory and may serialize access to the shared cache. A slot keeps
+its generated lockfile across source edits. Changing its generated manifest
+starts a fresh resolution without clearing compiled artifacts. For pinned
+versions across calls use your own project with `cargo` and `--locked`.
+
+Each program runs from a private copy after releasing its build slot.
+The first build fetches
 `serde` and `serde_json` for `rig_host`, and needs crates.io. A launcher
 wrapper set for every process (a sandbox with a private `/tmp`, say) also
 wraps cargo and the program, which then may not reach the tool socket.
