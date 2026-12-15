@@ -1,0 +1,103 @@
+use futures::StreamExt;
+use rig_core::completion::{AssistantContent, CompletionRequest, FinishReason};
+use rig_core::providers::openai::OpenAIConfig;
+use rig_core::streaming::{Item, StreamEvent, delivered};
+use rig_core::test_utils::SequencedStreamingHttpClient;
+use serde_json::json;
+
+#[tokio::test]
+async fn native_replay_requires_taking_both_parts_of_one_terminal_frame() {
+    let output = ["one", "two"].map(|text| json!({
+        "type": "message", "id": format!("msg_{text}"), "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}]
+    }));
+    let frame = json!({
+        "type": "response.completed", "sequence_number": 1,
+        "response": {"id": "resp_pair", "object": "response", "model": "gpt-5.4",
+                     "status": "completed", "output": output, "tools": [], "created_at": 0}
+    });
+    let open = || {
+        let body = format!("data: {frame}\n\n");
+        OpenAIConfig::new("test-key")
+            .connect(SequencedStreamingHttpClient::new(vec![Ok(body.into())]))
+            .responses("gpt-5.4")
+            .stream(CompletionRequest::new("hello"))
+            .unwrap_or_else(|error| panic!("opening response: {error}"))
+    };
+
+    let mut stream = open();
+    let mut events = Vec::new();
+    while let Some(item) = stream.next().await {
+        events.push(item.unwrap_or_else(|error| panic!("reading response: {error}")));
+    }
+    let full = stream
+        .finish()
+        .await
+        .unwrap_or_else(|error| panic!("finishing response: {error}"));
+    assert_eq!(full.finish_reason(), Some(FinishReason::Stop));
+    assert_eq!(
+        full.choice
+            .iter()
+            .filter_map(AssistantContent::native_item)
+            .collect::<Vec<_>>(),
+        output.iter().collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Item::Event(StreamEvent::Start { .. }),
+                Item::Event(StreamEvent::Text { .. }),
+                Item::Event(StreamEvent::End { .. }),
+                Item::Event(StreamEvent::Start { .. }),
+                Item::Event(StreamEvent::Text { .. }),
+                Item::Event(StreamEvent::End { .. }),
+            ]
+        ),
+        "{events:?}"
+    );
+
+    let mut noncanonical = Vec::new();
+    for n in 0..=events.len() {
+        let mut paused = open();
+        let mut prefix = Vec::new();
+        for expected in events.iter().take(n) {
+            let Some(Ok(item)) = paused.next().await else {
+                panic!("missing event at prefix {n}")
+            };
+            assert_eq!(&item, expected);
+            prefix.push(item);
+        }
+        let partial = paused.partial();
+        drop(paused);
+        if n == events.len() {
+            assert_eq!(partial.choice, full.choice);
+            continue;
+        }
+        let canonical = delivered(&prefix);
+        assert_eq!(
+            partial
+                .choice
+                .iter()
+                .map(AssistantContent::canonical)
+                .collect::<Vec<_>>(),
+            canonical,
+            "prefix {n}"
+        );
+        if partial.choice != canonical {
+            noncanonical.push((
+                n,
+                partial
+                    .choice
+                    .iter()
+                    .filter_map(AssistantContent::native_item)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ));
+        }
+    }
+    assert!(
+        noncanonical.is_empty(),
+        "native items before the final End, by prefix: {noncanonical:?}"
+    );
+}

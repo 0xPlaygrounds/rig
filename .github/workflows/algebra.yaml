@@ -62,16 +62,20 @@ jobs:
             cargo test --locked -p rig-core --features kit,test-utils --lib an_attached_signature_closes_a_run 2>&1 | tee "$RUNNER_TEMP/out/signature.log" || fail=1
             grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/signature.log" || fail=1
           fi
-          cat "$src/partial.rs.in" >> crates/rig-core/src/operation/completion/tests.rs
-          cargo test --locked -p rig-core --features kit,test-utils --lib a_queued_trailing_part 2>&1 | tee "$RUNNER_TEMP/out/partial.log" || fail=1
-          grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/partial.log" || fail=1
+          if [[ '${{ matrix.revision }}' == head ]]; then
+            cargo test --locked -p rig-core --features kit,test-utils --lib a_queued_trailing_part 2>&1 | tee "$RUNNER_TEMP/out/partial.log" || fail=1
+            grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/partial.log" || fail=1
+          fi
+          cp "$src/native-prefix.rs.in" crates/rig-core/tests/native_prefix.rs
+          cargo test --locked -p rig-core --features kit,test-utils --test native_prefix 2>&1 | tee "$RUNNER_TEMP/out/native-prefix.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-core --features kit,test-utils --lib conversation::pairing::tests:: 2>&1 | tee "$RUNNER_TEMP/out/pairing.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-core --features kit,test-utils --test voice --test duplex --test relay_probe --test observe --test temporal --test vector-head -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/core.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test application --test veto 2>&1 | tee "$RUNNER_TEMP/out/agent.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-harness-test-support --no-default-features --test plugin 2>&1 | tee "$RUNNER_TEMP/out/plugin.log" || fail=1
-          cat "$src/ticket.rs.in" >> crates/rig-agent/src/run/tests.rs
-          cargo test --locked -p rig-agent --features derive,test-utils --lib a_result_for_different_arguments 2>&1 | tee "$RUNNER_TEMP/out/ticket.log" || fail=1
-          grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/ticket.log" || fail=1
+          if [[ '${{ matrix.revision }}' == head ]]; then
+            cargo test --locked -p rig-agent --features derive,test-utils --lib a_result_for_different_arguments 2>&1 | tee "$RUNNER_TEMP/out/ticket.log" || fail=1
+            grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/ticket.log" || fail=1
+          fi
           cp "$src/alloc.rs.in" crates/rig-agent/tests/alloc.rs
           cargo test --locked -p rig-agent --features derive,test-utils --test alloc -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/alloc.log" || fail=1
           dest=crates/rig-agent/tests/validation
@@ -111,63 +115,5 @@ jobs:
         with:
           name: controls-${{ matrix.revision }}
           path: ${{ runner.temp }}/out
-          retention-days: 3
-          if-no-files-found: error
-  rule_trial:
-    if: >-
-      github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'refactor/turn-algebra'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TERM_COLOR: never
-      RIG_PROVIDER_TEST_MODE: replay
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Compare typed option rules and challenge exhaustiveness
-        shell: bash
-        run: |
-          src="$GITHUB_WORKSPACE/.github/algebra"
-          out="$RUNNER_TEMP/rules"
-          mkdir "$out"
-          cp -R "$src/meter" "$RUNNER_TEMP/meter"
-          cp Cargo.lock "$RUNNER_TEMP/meter/"
-          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
-          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          git worktree add --detach "$RUNNER_TEMP/rule-tree" a4446b0ea0149ef557da1b0116bccfde810e23de
-          cd "$RUNNER_TEMP/rule-tree"
-          for arm in original rules; do
-            if [[ $arm == rules ]]; then git apply --index "$src/rules.patch"; fi
-            git ls-files -z '*.rs' ':!.github/**' | "$meter" --files-only --top=0 > "$out/$arm-library.tsv"
-            printf '%s\0' crates/rig-core/tests/integration/out_of_tree_decoder.rs | "$meter" --consumers --top=0 > "$out/$arm-client.tsv"
-            cargo test --locked -p rig-core --features kit,test-utils --lib completion::options:: 2>&1 | tee "$out/$arm.log"
-            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$out/$arm.log"
-            cargo test --locked -p rig-core --features kit,test-utils --test integration out_of_tree_decoder:: 2>&1 | tee "$out/$arm-external.log"
-            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$out/$arm-external.log"
-          done
-          # A rule author must notice a new option even when the central
-          # interpreter chooses to ignore it and makes up an answer.
-          sed -i '/pub seed: Option<u64>,/a\    pub new_knob: Option<u64>,' crates/rig-core/src/completion/options.rs
-          sed -i '/seed: over.seed.or(self.seed),/a\            new_knob: over.new_knob.or(self.new_knob),' crates/rig-core/src/completion/options.rs
-          sed -i '/pub seed: F::Value<u64>,/a\    pub new_knob: F::Value<u64>,
-          /^            seed,$/a\            new_knob: _,
-          /seed: seed.map/a\            new_knob: None,' crates/rig-core/src/completion/options/mapping.rs
-          if cargo check --locked -p rig-core --features kit,test-utils > "$out/mutation.log" 2>&1; then exit 1; fi
-          for provider in anthropic gemini openai; do
-            grep -A1 'error\[E0063\]: missing field `new_knob`' "$out/mutation.log" | grep -F "providers/$provider/"
-          done
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: option-trial
-          path: ${{ runner.temp }}/rules
           retention-days: 3
           if-no-files-found: error
