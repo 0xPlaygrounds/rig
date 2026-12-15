@@ -140,6 +140,13 @@ job system) depends on this crate with default features off: that graph
 carries no async runtime, transport or MCP client (a dependency guard pins it),
 and `tests/fixtures/agent_run_stepper` is that host in miniature.
 
+A hand-written streaming driver passes owned items to `StreamedTurnAssembler::ingest`.
+On `ControlFlow::Continue(items)`, iterate the `(item, tool_name)` pairs before
+the next input. On `Break(invalid)`, resolve the pending call on the same assembler
+with `AgentRun::resolve_streamed_invalid_tool_call`. A repair returns the held
+items with their corrected name. Forward those through the same observer path.
+A checkpoint can now contain held argument fragments. Protect it like the transcript.
+
 ## Runtime model routing
 
 High-level agents are concrete values: models are registered in the agent's

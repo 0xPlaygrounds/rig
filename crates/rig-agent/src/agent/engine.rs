@@ -2,6 +2,7 @@
 //! advances the sans-I/O [`AgentRun`] with unary or streamed model replies.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::ControlFlow;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -42,11 +43,11 @@ use super::{
 use crate::run::{
     AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall, Settlement,
     response::{CompletionCall, PromptResponse, output_content},
-    streamed::{StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent},
+    streamed::{StreamedResolution, StreamedTurnAssembler},
 };
 use crate::{
     completion::{PromptError, Usage},
-    streaming::{Item, Part, StreamEvent},
+    streaming::{Item, StreamEvent},
     tool::{ToolCatalog, ToolResult},
 };
 use dispatch::{CompletionReply, CompletionScope, DispatchScope};
@@ -333,7 +334,6 @@ pub(super) fn drive_agent(
                                 let mut assembler = StreamedTurnAssembler::new(policy);
                                 let mut deltas = buffers.clone();
                                 let mut recovered = false;
-                                let mut held: BTreeMap<Part, Vec<StreamEvent>> = BTreeMap::new();
                                 let mut ahead = VecDeque::new();
                                 let assembler = 'events: loop {
                                     let next = match ahead.pop_front() {
@@ -345,85 +345,42 @@ pub(super) fn drive_agent(
                                         Some(Ok(item)) => item,
                                         Some(Err(err)) => break 'attempt Some(err.into()),
                                     };
-                                    let event = match assembler.ingest(&item) {
-                                        Ok(event) => event,
+                                    let items = match assembler.ingest(item) {
                                         Err(err) => break 'attempt Some(err.into()),
-                                    };
-                                    // A rejected end can still be a cut-off proposal. Look only
-                                    // through immediately available items, retaining their order.
-                                    let event = if let StreamedTurnEvent::InvalidToolCall(invalid) = event {
-                                        while !matches!(ahead.back(), Some(None)) {
-                                            match futures::FutureExt::now_or_never(stream.next()) {
-                                                Some(item) => ahead.push_back(item),
-                                                None => break,
-                                            }
-                                        }
-                                        let partial = stream.partial();
-                                        let cut = matches!(ahead.back(), Some(None))
-                                            && partial.cut_off_calls().any(|cut| cut.id == invalid.tool_call.id);
-                                        if cut {
-                                            assembler.keep_pending_cut_off()
-                                        } else {
-                                            let partial = assembler.partial_turn(&partial);
-                                            let action = if has_hooks {
-                                                let context = run.streamed_invalid_tool_call_context(&partial, &invalid);
-                                                hooks.on_invalid_tool_call(&hook_ctx, &context).await
-                                            } else {
-                                                None
-                                            };
-                                            let resolution = match action.or_else(|| run.unhandled_action()) {
-                                                Some(action) => run.resolve_streamed_invalid_tool_call(&partial, &invalid, action),
-                                                None => run.ignore_streamed_invalid_tool_call(),
-                                            };
-                                            let resolution = match resolution {
-                                                Ok(resolution) => resolution,
-                                                Err(err) => break 'attempt Some(err),
-                                            };
-                                            let next = assembler.resolve_pending_invalid(&resolution);
-                                            match resolution {
-                                                StreamedResolution::Ignored => {
-                                                    if let Item::Event(event) = &item {
-                                                        held.remove(&event.part());
-                                                    }
+                                        Ok(ControlFlow::Continue(items)) => items,
+                                        Ok(ControlFlow::Break(invalid)) => {
+                                            // A rejected end can still be a cut-off proposal. Look only
+                                            // through immediately available items, retaining their order.
+                                            while !matches!(ahead.back(), Some(None)) {
+                                                match futures::FutureExt::now_or_never(stream.next()) {
+                                                    Some(item) => ahead.push_back(item),
+                                                    None => break,
                                                 }
-                                                StreamedResolution::Repaired { .. } => recovered = true,
-                                                StreamedResolution::TurnAbandoned => break 'events None,
                                             }
-                                            next
+                                            let partial = stream.partial();
+                                            let cut = matches!(ahead.back(), Some(None))
+                                                && partial.cut_off_calls().any(|cut| cut.id == invalid.tool_call.id);
+                                            if cut {
+                                                assembler.keep_pending_cut_off()
+                                            } else {
+                                                let partial = assembler.partial_turn(&partial);
+                                                let action = if has_hooks {
+                                                    let context = run.streamed_invalid_tool_call_context(&partial, &invalid);
+                                                    hooks.on_invalid_tool_call(&hook_ctx, &context).await
+                                                } else {
+                                                    None
+                                                };
+                                                match run.resolve_streamed_invalid_tool_call(&mut assembler, &partial, action) {
+                                                    Ok(StreamedResolution::Ignored) => continue,
+                                                    Ok(StreamedResolution::Repaired { items, .. }) => { recovered = true; items },
+                                                    Ok(StreamedResolution::TurnAbandoned) => break 'events None,
+                                                    Err(err) => break 'attempt Some(err),
+                                                }
+                                            }
                                         }
-                                    } else {
-                                        Some(event)
                                     };
-                                    let mut prefix = Vec::new();
-                                    let mut repaired = None;
-                                    let item = match event {
-                                        Some(StreamedTurnEvent::HoldToolCall) => {
-                                            if let Item::Event(event) = item {
-                                                held.entry(event.part()).or_default().push(event);
-                                            }
-                                            continue;
-                                        }
-                                        Some(StreamedTurnEvent::EmitToolCall { call }) => {
-                                            let Item::Event(StreamEvent::End { part, .. }) = item else { continue };
-                                            if let Some(arguments) = &mut deltas.arguments {
-                                                arguments.remove(&part.index());
-                                            }
-                                            prefix = held.remove(&part).unwrap_or_default();
-                                            if !prefix.is_empty() {
-                                                repaired = Some(call.function.name.clone());
-                                            }
-                                            Item::Event(StreamEvent::End { part, content: AssistantContent::ToolCall(call) })
-                                        }
-                                        Some(StreamedTurnEvent::EmitIngested | StreamedTurnEvent::EmitToolCallDelta) => item,
-                                        None | Some(StreamedTurnEvent::InvalidToolCall(_)) => continue,
-                                    };
-                                    // Held fragments pass through the same hooks and retry latch as live ones.
-                                    for mut item in prefix.into_iter().map(Item::Event).chain([item]) {
-                                        if let Item::Event(event) = &mut item {
-                                            if let StreamEvent::Start { name, .. } = event && repaired.is_some() {
-                                                name.clone_from(&repaired);
-                                            }
-                                            let name = |index| repaired.as_ref().or_else(|| assembler.streaming_tool_name(index));
+                                    for (item, name) in items {
+                                        if let Item::Event(event) = &item {
                                             if has_hooks && let Some(reason) = deltas.observe(hooks, &hook_ctx, event, name).await {
                                                 break 'attempt Some(run.cancel_error(reason));
                                             }
@@ -847,12 +804,12 @@ struct DeltaBuffers {
 impl DeltaBuffers {
     /// Observe one streamed delta through its matching hook, appending to its
     /// aggregated buffer first. Returns the stop reason when a hook cancels.
-    async fn observe<'a>(
+    async fn observe(
         &mut self,
         hooks: &HookStack,
         ctx: &HookContext,
         event: &StreamEvent,
-        tool_name: impl FnOnce(usize) -> Option<&'a ToolName>,
+        tool_name: Option<&ToolName>,
     ) -> Option<String> {
         let action = match event {
             StreamEvent::Text { text: delta, .. } => {
@@ -875,9 +832,7 @@ impl DeltaBuffers {
             StreamEvent::Arguments { part, json } => {
                 let aggregated = self.arguments.as_mut()?.entry(part.index()).or_default();
                 aggregated.push_str(json);
-                let tool_name = tool_name(part.index())
-                    .map(ToolName::as_str)
-                    .unwrap_or_default();
+                let tool_name = tool_name.map(ToolName::as_str).unwrap_or_default();
                 let event = ToolCallDelta {
                     part: *part,
                     tool_name,
@@ -885,6 +840,13 @@ impl DeltaBuffers {
                     aggregated,
                 };
                 hooks.on_tool_call_delta(ctx, event).await
+            }
+            StreamEvent::End {
+                part,
+                content: AssistantContent::ToolCall(_),
+            } => {
+                self.arguments.as_mut()?.remove(&part.index());
+                return None;
             }
             _ => return None,
         };

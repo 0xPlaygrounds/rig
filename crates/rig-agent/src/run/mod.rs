@@ -64,8 +64,8 @@ use rig_core::tool::validate::Problem;
 use transcript::{assistant_message, assistant_turn};
 
 pub use streamed::{
-    PartialStreamedTurn, StreamedInvalidToolCall, StreamedResolution, StreamedTurn,
-    StreamedTurnAssembler, StreamedTurnEvent,
+    Forwarded, PartialStreamedTurn, StreamedInvalidToolCall, StreamedResolution, StreamedTurn,
+    StreamedTurnAssembler,
 };
 
 /// Who still needs protocol state once the answer leaves the driver.
@@ -724,7 +724,7 @@ impl AgentRun {
     }
 
     /// The fallback when no hook resolves the call. `None` drops it.
-    pub(crate) fn unhandled_action(&self) -> Option<InvalidToolCallAction> {
+    fn unhandled_action(&self) -> Option<InvalidToolCallAction> {
         match self.unhandled_invalid_tool_call {
             UnhandledInvalidToolCall::Fail => Some(InvalidToolCallAction::fail()),
             UnhandledInvalidToolCall::Ignore => None,
@@ -1496,54 +1496,10 @@ impl AgentRun {
         invalid.policy.invalid_call_context(
             &invalid.tool_call,
             invalid.args.clone(),
-            self.streamed_diagnostic_history(partial, invalid),
+            self.streamed_diagnostic_history(partial, &invalid.tool_call),
             true,
             invalid.policy.name_reason(&invalid.tool_call),
         )
-    }
-
-    /// Resolve an invalid tool call surfaced mid-stream.
-    ///
-    /// Uses buffered-turn recovery policy with rollback messages from the partial
-    /// turn. Retry and skip abandon the stream; repair changes only the name and
-    /// rejects malformed arguments. Errors without a pending model step.
-    pub fn resolve_streamed_invalid_tool_call(
-        &mut self,
-        partial: &PartialStreamedTurn,
-        invalid: &StreamedInvalidToolCall,
-        action: InvalidToolCallAction,
-    ) -> Result<StreamedResolution, PromptError> {
-        let recorded = self.pending_attempt("resolve_streamed_invalid_tool_call")?;
-
-        // A streamed turn abandoned here never reaches `streamed_turn`, so
-        // it pins like a buffered turn that is later retried.
-        self.pin_output_tool(&invalid.policy);
-        match self.validate_invalid_tool_call_action(
-            action,
-            &invalid.tool_call,
-            &invalid.policy,
-            |run| run.streamed_diagnostic_history(partial, invalid),
-        )? {
-            Recovery::Retry(feedback) | Recovery::Skip(feedback) => {
-                self.history
-                    .commit(partial.rollback_messages(invalid.tool_call.clone(), feedback));
-                self.state = RunState::PreparingRequest {
-                    rollback_owed: !recorded,
-                };
-                Ok(StreamedResolution::TurnAbandoned)
-            }
-            Recovery::Repair(tool_name) => Ok(StreamedResolution::Repaired {
-                tool_name: tool_name.into(),
-            }),
-        }
-    }
-
-    /// Resolve a streamed call as ignored. The driver must apply the returned
-    /// resolution to the assembler so the call does not enter the turn.
-    /// Errors without a pending model step.
-    pub fn ignore_streamed_invalid_tool_call(&mut self) -> Result<StreamedResolution, PromptError> {
-        self.pending_attempt("ignore_streamed_invalid_tool_call")?;
-        Ok(StreamedResolution::Ignored)
     }
 
     /// Feed the assembled streamed turn for the pending
@@ -1582,9 +1538,9 @@ impl AgentRun {
     fn streamed_diagnostic_history(
         &self,
         partial: &PartialStreamedTurn,
-        invalid: &StreamedInvalidToolCall,
+        invalid: &ToolCall,
     ) -> Vec<Message> {
-        self.owned_history(partial.assistant_message(Some(invalid.tool_call.clone())))
+        self.owned_history(partial.assistant_message(Some(invalid.clone())))
     }
 
     /// History used for invalid tool-call diagnostics: the run's messages plus

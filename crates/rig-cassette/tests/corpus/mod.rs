@@ -16,6 +16,7 @@
 pub mod fixtures;
 
 use rig_cassette::agent::AgentReplayExt;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -28,7 +29,7 @@ use rig_agent::{
     run::{
         AgentRun, AgentRunStep, InvalidToolCallAction, ModelTurn, ModelTurnOutcome,
         PendingToolCall, PromptResponse, RunSpec, StreamedResolution, StreamedTurnAssembler,
-        StreamedTurnEvent, ToolAnswer, prepare_request,
+        ToolAnswer, prepare_request,
     },
     tool::{RegisteredTool, server::ToolServer},
 };
@@ -2071,104 +2072,77 @@ async fn hand_drive(program: &Program, resume: Resume) {
                                 panic!("the replayer re-emitted the recorded stream: {report:?}")
                             }
                         };
-                        // The observe-only hooks' stops, at the delta they
-                        // fire on: the engine leaves the stream there.
-                        let stop = match &item {
-                            Item::Event(StreamEvent::Text { .. })
-                                if program.hooks.contains(&Hook::StopOnTextDelta) =>
-                            {
-                                Some(STOP_ON_TEXT_DELTA)
-                            }
-                            Item::Event(StreamEvent::Reasoning { .. })
-                                if program.hooks.contains(&Hook::StopOnReasoningDelta) =>
-                            {
-                                Some(STOP_ON_REASONING_DELTA)
-                            }
-                            _ => None,
-                        };
-                        if stop.is_some() {
-                            delta_stop = stop;
-                            break;
-                        }
-                        let streamed = assembler.ingest(&item).expect("a well-formed stream");
-                        // An invalid call surfaced mid-stream: resolved as the
-                        // engine resolves it — the hook's decision, else the
-                        // runner's policy — through the run's streamed seam.
-                        {
-                            // An allowed call's argument fragment fires as it
-                            // streams, as in the engine.
-                            if let StreamedTurnEvent::EmitToolCallDelta = streamed {
-                                let substantive = matches!(
-                                    &item,
-                                    Item::Event(StreamEvent::Arguments { json, .. })
-                                        if !json.is_empty()
-                                );
-                                delta_stop = if program.hooks.contains(&Hook::StopOnToolCallDelta) {
-                                    Some(STOP_ON_TOOL_CALL_DELTA)
-                                } else if substantive
-                                    && program.hooks.contains(&Hook::StopOnToolArgumentsDelta)
-                                {
-                                    Some(STOP_ON_TOOL_ARGUMENTS_DELTA)
+                        let items = match assembler.ingest(item).expect("a well-formed stream") {
+                            ControlFlow::Continue(items) => items,
+                            ControlFlow::Break(invalid) => {
+                                let partial = assembler.partial_turn(&stream.partial());
+                                let action = if program.hooks.contains(&Hook::RetryUnknownTool) {
+                                    Some(retry_feedback(&invalid.tool_call.function.name))
+                                } else if program.hooks.contains(&Hook::RepairToAdd) {
+                                    Some(InvalidToolCallAction::repair("add"))
+                                } else if program.hooks.contains(&Hook::SkipUnknown) {
+                                    Some(InvalidToolCallAction::skip(SKIP_REASON))
                                 } else {
                                     None
                                 };
-                                if delta_stop.is_some() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            let StreamedTurnEvent::InvalidToolCall(invalid) = streamed else {
-                                continue;
-                            };
-                            let partial = assembler.partial_turn(&stream.partial());
-                            let action = if program.hooks.contains(&Hook::RetryUnknownTool) {
-                                Some(retry_feedback(&invalid.tool_call.function.name))
-                            } else if program.hooks.contains(&Hook::RepairToAdd) {
-                                Some(InvalidToolCallAction::repair("add"))
-                            } else if program.hooks.contains(&Hook::SkipUnknown) {
-                                Some(InvalidToolCallAction::skip(SKIP_REASON))
-                            } else {
-                                None
-                            };
-                            let resolved = match (action, program.unhandled) {
-                                (Some(action), _) => run
-                                    .resolve_streamed_invalid_tool_call(&partial, &invalid, action),
-                                (None, Unhandled::Fail) => run.resolve_streamed_invalid_tool_call(
+                                match run.resolve_streamed_invalid_tool_call(
+                                    &mut assembler,
                                     &partial,
-                                    &invalid,
-                                    InvalidToolCallAction::fail(),
-                                ),
-                                (None, Unhandled::Ignore) => {
-                                    run.ignore_streamed_invalid_tool_call()
+                                    action,
+                                ) {
+                                    Ok(StreamedResolution::Repaired { items, .. }) => items,
+                                    Ok(StreamedResolution::Ignored) => continue,
+                                    Ok(StreamedResolution::TurnAbandoned) => {
+                                        turn_abandoned = true;
+                                        break;
+                                    }
+                                    Err(error) => {
+                                        assert!(
+                                            program.ending == Ending::UnknownToolCall
+                                                && matches!(
+                                                    error,
+                                                    PromptError::UnknownToolCall { .. }
+                                                ),
+                                            "{error:?}"
+                                        );
+                                        unknown_tool_call = true;
+                                        break;
+                                    }
                                 }
+                            }
+                        };
+                        for (item, _) in items {
+                            delta_stop = match item {
+                                Item::Event(StreamEvent::Text { .. })
+                                    if program.hooks.contains(&Hook::StopOnTextDelta) =>
+                                {
+                                    Some(STOP_ON_TEXT_DELTA)
+                                }
+                                Item::Event(StreamEvent::Reasoning { .. })
+                                    if program.hooks.contains(&Hook::StopOnReasoningDelta) =>
+                                {
+                                    Some(STOP_ON_REASONING_DELTA)
+                                }
+                                Item::Event(StreamEvent::Arguments { .. })
+                                    if program.hooks.contains(&Hook::StopOnToolCallDelta) =>
+                                {
+                                    Some(STOP_ON_TOOL_CALL_DELTA)
+                                }
+                                Item::Event(StreamEvent::Arguments { json, .. })
+                                    if !json.is_empty()
+                                        && program
+                                            .hooks
+                                            .contains(&Hook::StopOnToolArgumentsDelta) =>
+                                {
+                                    Some(STOP_ON_TOOL_ARGUMENTS_DELTA)
+                                }
+                                _ => None,
                             };
-                            match resolved {
-                                Ok(resolution @ StreamedResolution::Repaired { .. })
-                                | Ok(resolution @ StreamedResolution::Ignored) => {
-                                    let replayed = assembler.resolve_pending_invalid(&resolution);
-                                    assert!(
-                                        replayed.iter().all(|e| !matches!(
-                                            e,
-                                            StreamedTurnEvent::InvalidToolCall(_)
-                                        )),
-                                        "a repair names an allowed tool"
-                                    );
-                                }
-                                Ok(resolution @ StreamedResolution::TurnAbandoned) => {
-                                    assembler.resolve_pending_invalid(&resolution);
-                                    turn_abandoned = true;
-                                }
-                                Err(error) => {
-                                    assert!(
-                                        program.ending == Ending::UnknownToolCall
-                                            && matches!(error, PromptError::UnknownToolCall { .. }),
-                                        "{error:?}"
-                                    );
-                                    unknown_tool_call = true;
-                                }
+                            if delta_stop.is_some() {
+                                break;
                             }
                         }
-                        if turn_abandoned || unknown_tool_call || delta_stop.is_some() {
+                        if delta_stop.is_some() {
                             break;
                         }
                     }

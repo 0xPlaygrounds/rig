@@ -2610,11 +2610,14 @@ fn recording_before_or_after_stream_rollback_matches_a_buffered_retry() {
     let Some(AssistantContent::ToolCall(call)) = turn.choice.first() else {
         panic!("expected a tool call");
     };
-    let invalid = StreamedInvalidToolCall {
-        tool_call: call.clone(),
-        args: None,
-        policy: turn.policy.clone(),
-    };
+    use rig_core::streaming::{Item, Part, StreamEvent};
+    let mut assembler = StreamedTurnAssembler::new(turn.policy.clone());
+    let _ = assembler
+        .ingest(Item::Event(StreamEvent::End {
+            part: Part::new(0),
+            content: AssistantContent::ToolCall(call.clone()),
+        }))
+        .expect("invalid end");
     let partial = PartialStreamedTurn {
         head: turn.head.clone(),
         content: turn.choice.clone(),
@@ -2641,7 +2644,7 @@ fn recording_before_or_after_stream_rollback_matches_a_buffered_retry() {
             assert!(record(&mut run).is_ok());
         }
         assert!(matches!(
-            run.resolve_streamed_invalid_tool_call(&partial, &invalid, retry()),
+            run.resolve_streamed_invalid_tool_call(&mut assembler.clone(), &partial, Some(retry())),
             Ok(StreamedResolution::TurnAbandoned)
         ));
         let mut run = persist_and_resume(run);

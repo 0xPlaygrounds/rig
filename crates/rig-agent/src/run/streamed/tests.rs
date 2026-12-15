@@ -81,7 +81,7 @@ fn items(events: impl IntoIterator<Item = Vec<serde_json::Value>>) -> Vec<Item<S
 
 fn ingest_all(asm: &mut StreamedTurnAssembler, items: &[Item<StreamEvent>]) {
     for item in items {
-        asm.ingest(item).expect("ingest");
+        let _ = asm.ingest(item.clone()).expect("ingest");
     }
 }
 
@@ -243,7 +243,7 @@ fn decode_outcome_matrix_is_total_and_no_shape_is_silent() {
     for (shape, payload) in cases {
         let item = Item::Unknown(payload.clone().into());
         let mut asm = assembler();
-        asm.ingest(&item).expect("ingest");
+        let _ = asm.ingest(item).expect("ingest");
         match expected(shape) {
             ExpectedOutcome::ExcludedAndCounted => {
                 assert_eq!(
@@ -269,10 +269,7 @@ fn an_ignored_call_stays_out_of_the_turn_after_a_checkpoint() {
     let multiply = tool_call("c1", "multiply");
     let mut asm = assembler();
     surface_invalid(&mut asm, &items([call(0, &multiply)]));
-    assert!(
-        asm.resolve_pending_invalid(&StreamedResolution::Ignored)
-            .is_none()
-    );
+    ignore_pending(&mut asm);
     let asm: StreamedTurnAssembler =
         serde_json::from_str(&serde_json::to_string(&asm).unwrap()).unwrap();
     let turn = asm.finish(&response(vec![AssistantContent::ToolCall(multiply)]));
@@ -287,10 +284,7 @@ fn an_ignored_call_leaves_a_peer_with_its_id_in_the_turn() {
     let stream = items([call(0, &multiply), call(1, &add)]);
     let mut asm = assembler();
     surface_invalid(&mut asm, &stream[..3]);
-    assert!(
-        asm.resolve_pending_invalid(&StreamedResolution::Ignored)
-            .is_none()
-    );
+    ignore_pending(&mut asm);
     ingest_all(&mut asm, &stream[3..]);
     let turn = asm.finish(&response(vec![
         AssistantContent::ToolCall(multiply),
@@ -305,10 +299,7 @@ fn a_cut_call_keeps_its_position_after_an_ignored_call_is_removed() {
     let cut = tool_call("cut", "add");
     let mut asm = assembler();
     surface_invalid(&mut asm, &items([call(0, &ignored)]));
-    assert!(
-        asm.resolve_pending_invalid(&StreamedResolution::Ignored)
-            .is_none()
-    );
+    ignore_pending(&mut asm);
     let id = cut.id.clone();
     let reply = response(vec![
         AssistantContent::ToolCall(ignored),
@@ -328,33 +319,78 @@ fn ingest_refuses_items_while_an_invalid_call_awaits_resolution() {
     let mut asm = assembler();
     let stream = items([call(0, &tool_call("c1", "multiply")), text(1, "after")]);
     surface_invalid(&mut asm, &stream[..3]);
-    assert!(asm.ingest(&stream[3]).is_err());
+    assert!(asm.ingest(stream[3].clone()).is_err());
 }
 
-/// Ingest `stream`, returning what its last item asks of the driver.
-fn asm_ingest_to(
-    asm: &mut StreamedTurnAssembler,
-    stream: &[Item<StreamEvent>],
-) -> StreamedTurnEvent {
-    let (last, before) = stream.split_last().expect("a stream");
-    ingest_all(asm, before);
-    asm.ingest(last).expect("ingest should succeed")
+fn surface_invalid(asm: &mut StreamedTurnAssembler, stream: &[Item<StreamEvent>]) {
+    ingest_all(asm, stream);
+    assert!(asm.pending_invalid().is_some());
 }
 
-fn expect_invalid(event: StreamedTurnEvent) -> StreamedInvalidToolCall {
-    match event {
-        StreamedTurnEvent::InvalidToolCall(invalid) => invalid,
-        other => panic!("expected InvalidToolCall, got {other:?}"),
+fn ignore_pending(asm: &mut StreamedTurnAssembler) {
+    let mut run = AgentRun::new("ignore");
+    run.next_step().expect("call model");
+    assert!(matches!(
+        run.ignore_streamed_invalid_tool_call(asm),
+        Ok(StreamedResolution::Ignored)
+    ));
+}
+
+#[test]
+fn a_checkpoint_keeps_held_arguments_until_their_name_is_repaired() {
+    let policy = TurnPolicy::new(["add".to_owned(), "sub".to_owned()].into(), None, None).unwrap();
+    let mut asm = StreamedTurnAssembler::new(policy);
+    let mut held = items([call(0, &tool_call("c", "typo"))]);
+    let end = held.pop().expect("end");
+    for item in held {
+        let ControlFlow::Continue(mut released) = asm.ingest(item).unwrap() else {
+            panic!("premature resolution")
+        };
+        assert!(released.next().is_none());
     }
-}
-
-/// Ingest a stream whose last item is an invalid call's end, and return
-/// the call surfaced for resolution.
-fn surface_invalid(
-    asm: &mut StreamedTurnAssembler,
-    stream: &[Item<StreamEvent>],
-) -> StreamedInvalidToolCall {
-    expect_invalid(asm_ingest_to(asm, stream))
+    let peer = tool_call("c", "sub");
+    for item in items([call(1, &peer)]) {
+        let ControlFlow::Continue(mut released) = asm.ingest(item.clone()).unwrap() else {
+            panic!("unexpected invalid call")
+        };
+        assert_eq!(
+            released
+                .next()
+                .map(|(item, name)| (item, name.map(ToolName::as_str))),
+            Some((item, Some("sub")))
+        );
+        assert!(released.next().is_none());
+    }
+    assert!(asm.ingest(end).unwrap().is_break());
+    let mut restored: StreamedTurnAssembler =
+        serde_json::from_value(serde_json::to_value(&asm).unwrap()).unwrap();
+    assert!(restored.pending_invalid().is_some());
+    let mut run = AgentRun::new("repair");
+    run.next_step().expect("call model");
+    let partial = restored.partial_turn(&response(vec![AssistantContent::ToolCall(peer)]));
+    let StreamedResolution::Repaired {
+        items: released, ..
+    } = run
+        .resolve_streamed_invalid_tool_call(
+            &mut restored,
+            &partial,
+            Some(InvalidToolCallAction::repair("add")),
+        )
+        .expect("repair")
+    else {
+        panic!("expected a repair")
+    };
+    let observed = released
+        .map(|(item, name)| {
+            assert_eq!(name.map(ToolName::as_str), Some("add"));
+            item
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(observed, items([call(0, &tool_call("c", "add"))]));
+    assert!(
+        run.ignore_streamed_invalid_tool_call(&mut restored)
+            .is_err()
+    );
 }
 
 #[test]
@@ -425,7 +461,7 @@ fn streamed_invalid_tool_call_stop_leaves_run_terminal() {
     run.next_step().expect("next_step");
 
     let mut asm = assembler();
-    let invalid = surface_invalid(
+    surface_invalid(
         &mut asm,
         &items([call(0, &tool_call("tc_1", "default_api"))]),
     );
@@ -433,9 +469,9 @@ fn streamed_invalid_tool_call_stop_leaves_run_terminal() {
 
     let err = run
         .resolve_streamed_invalid_tool_call(
+            &mut asm,
             &partial,
-            &invalid,
-            InvalidToolCallAction::stop("operator stop"),
+            Some(InvalidToolCallAction::stop("operator stop")),
         )
         .expect_err("stop should cancel the run");
     assert!(matches!(
