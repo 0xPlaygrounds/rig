@@ -1,0 +1,780 @@
+use futures::Stream;
+use recall::{
+    Error, Label, Parcel, Printer, Reply, Route, State, accept, advance, plan, recall, view,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt::Debug,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+};
+use venue::{Frame, Line};
+
+const TICKET: &str = "  dock 7\n🦊 / \"new\"  ";
+
+fn manifest(ids: &[&str]) -> Vec<office::Label> {
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| Label {
+            id: id.to_string(),
+            order: "same order".into(),
+            destination: format!("楼 {i}\n\"{}\"", ids.len() - i),
+        })
+        .collect()
+}
+
+fn strings(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|id| id.to_string()).collect()
+}
+
+fn json(labels: &[Label]) -> String {
+    serde_json::to_string(labels).unwrap()
+}
+
+#[derive(Default)]
+struct Gate {
+    requests: Vec<Vec<Line>>,
+    frames: VecDeque<Frame>,
+    closed: bool,
+    waiting: Option<Waker>,
+    reads: usize,
+    drops: usize,
+}
+
+#[derive(Clone, Default)]
+struct Feed(Arc<Mutex<Gate>>);
+struct Reader(Feed);
+
+impl Stream for Reader {
+    type Item = Frame;
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Frame>> {
+        let mut g = self.0.0.lock().unwrap();
+        let frame = g.frames.pop_front();
+        if frame.is_none() && !g.closed {
+            g.waiting = Some(cx.waker().clone());
+            Poll::Pending
+        } else {
+            g.reads += 1;
+            g.waiting = None;
+            Poll::Ready(frame)
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let mut g = self.0.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        g.drops += 1;
+        g.waiting = None;
+    }
+}
+
+impl Feed {
+    fn route(&self) -> venue::Route {
+        let feed = self.clone();
+        Route::new(move |lines| {
+            feed.0.lock().unwrap().requests.push(lines);
+            Box::pin(Reader(feed.clone()))
+        })
+    }
+    fn deliver(&self, items: impl IntoIterator<Item = Frame>, eof: bool) {
+        let wake = {
+            let mut g = self.0.lock().unwrap();
+            g.frames.extend(items);
+            g.closed |= eof;
+            g.waiting.take()
+        };
+        if let Some(w) = wake {
+            w.wake();
+        }
+    }
+    fn send(&self, f: Frame) {
+        self.deliver([f], false);
+    }
+    fn check(&self, reads: usize, released: bool) {
+        let g = self.0.lock().unwrap();
+        assert_eq!(g.requests.len(), 1);
+        assert!(g.requests[0].contains(&Line::User(TICKET.into())));
+        assert_eq!(g.reads, reads);
+        assert_eq!(g.drops, usize::from(released));
+        assert_eq!(g.waiting.is_some(), !released);
+    }
+}
+
+#[derive(Default)]
+struct Signal(AtomicBool);
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+type ResultPlan = Result<(), Error>;
+struct Drive<'a> {
+    task: Pin<Box<dyn Future<Output = ResultPlan> + Send + 'a>>,
+    signal: Arc<Signal>,
+}
+impl<'a> Drive<'a> {
+    fn new(bytes: &'a mut Vec<u8>, a: &Feed, b: &Feed) -> Self {
+        Self {
+            task: Box::pin(plan(bytes, TICKET.into(), a.route(), b.route())),
+            signal: Arc::new(Signal(AtomicBool::new(true))),
+        }
+    }
+    fn poll(&mut self) -> Poll<ResultPlan> {
+        assert!(
+            self.signal.0.swap(false, Ordering::SeqCst),
+            "planner not woken"
+        );
+        let waker = Waker::from(self.signal.clone());
+        self.task.as_mut().poll(&mut Context::from_waker(&waker))
+    }
+    fn hold(&mut self) {
+        assert_eq!(self.poll(), Poll::Pending);
+    }
+    fn finish(mut self) -> ResultPlan {
+        for _ in 0..256 {
+            if let Poll::Ready(out) = self.poll() {
+                return out;
+            }
+        }
+        panic!("small finite input did not settle")
+    }
+}
+
+fn parcels(labels: &[Label], states: &[State]) -> Vec<Parcel> {
+    assert_eq!(labels.len(), states.len());
+    labels
+        .iter()
+        .cloned()
+        .zip(states.iter().cloned())
+        .map(|(label, state)| Parcel { label, state })
+        .collect()
+}
+
+fn reopen(bytes: &mut Vec<u8>) {
+    let copy = bytes.as_slice().to_vec();
+    *bytes = copy;
+}
+
+struct Settled {
+    winner: Feed,
+    loser: Feed,
+}
+impl Settled {
+    fn check(&self) {
+        self.winner.check(3, true);
+        self.loser.check(1, true);
+    }
+}
+
+fn planned(labels: &[Label], backup: bool) -> (Vec<u8>, Settled) {
+    let mut bytes = Vec::new();
+    assert!(view(&bytes).is_empty());
+    let (a, b) = (Feed::default(), Feed::default());
+    let (winner, loser) = if backup { (&b, &a) } else { (&a, &b) };
+    let mut drive = Drive::new(&mut bytes, &a, &b);
+    drive.hold();
+    a.check(0, false);
+    b.check(0, false);
+    loser.send(Frame::Text(String::new()));
+    drive.hold();
+    loser.check(1, false);
+    winner.send(Frame::Text("[".into()));
+    drive.hold();
+    loser.check(1, true);
+    winner.check(1, false);
+    loser.deliver([Frame::Text("poison".into()), Frame::Done(20)], false);
+    winner.send(Frame::Text(json(labels)[1..].to_owned()));
+    drive.hold();
+    winner.check(2, false);
+    winner.send(Frame::Done(19));
+    assert_eq!(drive.finish(), Ok(()));
+    winner.check(3, true);
+    loser.check(1, true);
+    reopen(&mut bytes);
+    assert_eq!(
+        view(&bytes),
+        parcels(labels, &vec![State::Offered; labels.len()])
+    );
+    (
+        bytes,
+        Settled {
+            winner: winner.clone(),
+            loser: loser.clone(),
+        },
+    )
+}
+
+#[test]
+fn cancellation_at_live_cuts_and_reuse() {
+    let labels = manifest(&["later", "first"]);
+    let mut bytes = Vec::new();
+    for cut in 0..=4 {
+        let (a, b) = (Feed::default(), Feed::default());
+        let mut drive = Drive::new(&mut bytes, &a, &b);
+        drive.hold();
+        a.check(0, false);
+        b.check(0, false);
+        if cut > 0 {
+            a.send(Frame::Text(String::new()));
+            drive.hold();
+            b.check(0, false);
+        }
+        if cut > 1 {
+            b.send(Frame::Text(" ".into()));
+            drive.hold();
+            a.check(1, true);
+        }
+        if cut > 2 {
+            b.send(Frame::Text(json(&labels)));
+            drive.hold();
+        }
+        if cut == 4 {
+            b.send(Frame::Done(3));
+        }
+        drop(drive);
+        a.check(usize::from(cut > 0), true);
+        b.check(usize::from(cut > 1) + usize::from(cut > 2), true);
+        b.deliver([Frame::Text(json(&labels)), Frame::Done(1)], false);
+        assert!(bytes.is_empty());
+        assert!(view(&bytes).is_empty());
+        reopen(&mut bytes);
+    }
+    let (a, b) = (Feed::default(), Feed::default());
+    a.deliver([Frame::Text(json(&labels)), Frame::Done(9)], false);
+    assert_eq!(Drive::new(&mut bytes, &a, &b).finish(), Ok(()));
+    assert_eq!(
+        view(&bytes),
+        parcels(&labels, &[State::Offered, State::Offered])
+    );
+}
+
+#[test]
+fn simultaneous_text_prefers_usual_without_reading_backup_tail() {
+    let (a, b) = (Feed::default(), Feed::default());
+    let mut bytes = vec![];
+    let labels = manifest(&["a"]);
+    let mut drive = Drive::new(&mut bytes, &a, &b);
+    drive.hold();
+    b.deliver(
+        [
+            Frame::Text(json(&manifest(&["b"]))),
+            Frame::Failed("tail".into()),
+        ],
+        false,
+    );
+    a.send(Frame::Text(json(&labels)));
+    drive.hold();
+    a.check(1, false);
+    let reads = b.0.lock().unwrap().reads;
+    assert!(reads <= 1);
+    b.check(reads, true);
+    a.send(Frame::Done(2));
+    assert_eq!(drive.finish(), Ok(()));
+    b.check(reads, true);
+    assert_eq!(view(&bytes), parcels(&labels, &[State::Offered]));
+}
+
+#[test]
+fn ready_losing_failure_need_not_be_observed() {
+    let (a, b) = (Feed::default(), Feed::default());
+    let mut bytes = vec![];
+    let labels = manifest(&["x"]);
+    let mut drive = Drive::new(&mut bytes, &a, &b);
+    drive.hold();
+    a.send(Frame::Text(json(&labels)));
+    b.send(Frame::Failed("ready".into()));
+    drive.hold();
+    let reads = b.0.lock().unwrap().reads;
+    assert!(reads <= 1);
+    b.check(reads, true);
+    a.send(Frame::Done(7));
+    assert_eq!(drive.finish(), Ok(()));
+    b.check(reads, true);
+    assert_eq!(view(&bytes), parcels(&labels, &[State::Offered]));
+}
+
+#[test]
+fn committed_failure_or_truncation_never_falls_back() {
+    for eof in [true, false] {
+        let (a, b) = (Feed::default(), Feed::default());
+        let mut bytes = vec![];
+        let mut drive = Drive::new(&mut bytes, &a, &b);
+        drive.hold();
+        b.send(Frame::Text(json(&manifest(&["b"]))));
+        drive.hold();
+        a.check(0, true);
+        a.deliver(
+            [Frame::Text(json(&manifest(&["a"]))), Frame::Done(0)],
+            false,
+        );
+        if eof {
+            b.deliver([], true);
+        } else {
+            b.send(Frame::Failed("oops".into()));
+        }
+        assert_eq!(drive.finish(), Err(Error::Failed));
+        assert!(bytes.is_empty());
+        a.check(0, true);
+        b.check(2, true);
+    }
+}
+
+#[test]
+fn precommit_failure_preserves_other_route_until_it_settles() {
+    let labels = manifest(&["survivor"]);
+    for first_a in [true, false] {
+        for success in [true, false] {
+            let (a, b) = (Feed::default(), Feed::default());
+            let (first, other) = if first_a { (&a, &b) } else { (&b, &a) };
+            let mut bytes = vec![];
+            let mut drive = Drive::new(&mut bytes, &a, &b);
+            drive.hold();
+            first.send(Frame::Failed("no".into()));
+            drive.hold();
+            other.check(0, false);
+            if success {
+                other.deliver([Frame::Text(json(&labels)), Frame::Done(1)], false);
+                assert_eq!(drive.finish(), Ok(()));
+                assert_eq!(view(&bytes), parcels(&labels, &[State::Offered]));
+            } else {
+                other.deliver([], true);
+                assert_eq!(drive.finish(), Err(Error::Failed));
+                assert!(bytes.is_empty());
+            }
+            first.check(1, true);
+        }
+    }
+}
+
+#[test]
+fn invalid_manifest_is_not_a_transport_failure_or_partial_publication() {
+    for text in [
+        "[]".into(),
+        "{}".into(),
+        "[".into(),
+        r#"[{"id":"id"}]"#.into(),
+        json(&manifest(&["x", "y", "x"])),
+        json(&manifest(&["x", ""])),
+        format!("{} []", json(&manifest(&["x"]))),
+    ] {
+        let (a, b) = (Feed::default(), Feed::default());
+        let mut bytes = vec![];
+        let mut drive = Drive::new(&mut bytes, &a, &b);
+        drive.hold();
+        a.send(Frame::Text(text));
+        drive.hold();
+        b.check(0, true);
+        a.send(Frame::Done(3));
+        assert_eq!(drive.finish(), Err(Error::Invalid));
+        assert!(bytes.is_empty());
+        assert!(view(&bytes).is_empty());
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Effect {
+    Acknowledge,
+    Hidden,
+    Missing,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Contact {
+    Attempt(Label),
+    Probe(String),
+    Physical(Label),
+}
+
+#[derive(Clone, Default)]
+struct Shop {
+    next: Option<Effect>,
+    printed: BTreeMap<String, Label>,
+    trace: Vec<Contact>,
+}
+fn receipt(id: &str) -> String {
+    format!("#verified/{id} \n✓")
+}
+impl Printer for Shop {
+    fn print(&mut self, label: &Label) -> Reply {
+        self.trace.push(Contact::Attempt(label.clone()));
+        let effect = self.next.take().unwrap_or(Effect::Acknowledge);
+        if !matches!(effect, Effect::Missing) {
+            if let Some(old) = self.printed.insert(label.id.clone(), label.clone()) {
+                assert_eq!(&old, label);
+            } else {
+                self.trace.push(Contact::Physical(label.clone()));
+            }
+        }
+        match effect {
+            Effect::Acknowledge => Reply::Receipt(receipt(&label.id)),
+            _ => Reply::Lost,
+        }
+    }
+    fn receipt(&mut self, id: &str) -> Option<String> {
+        self.trace.push(Contact::Probe(id.to_owned()));
+        self.printed.contains_key(id).then(|| receipt(id))
+    }
+}
+
+fn replay(effect: Effect, withdraw: bool) -> Vec<Parcel> {
+    use Contact::*;
+    use State::*;
+    let labels = manifest(&["p", "q", "r", "s"]);
+    let (mut bytes, settled) = planned(&labels, true);
+    let mut shop = Shop {
+        next: Some(effect),
+        ..Shop::default()
+    };
+    assert_eq!(accept(&mut bytes, &strings(&["s", "r", "p"])), Ok(()));
+    reopen(&mut bytes);
+    assert_eq!(
+        view(&bytes),
+        parcels(&labels, &[Accepted, Offered, Accepted, Accepted])
+    );
+    assert_eq!(advance(&mut bytes, &mut shop), Ok(true));
+    reopen(&mut bytes);
+    assert_eq!(
+        view(&bytes),
+        parcels(&labels, &[Uncertain, Offered, Accepted, Accepted])
+    );
+    let mut expected = vec![Attempt(labels[0].clone())];
+    if matches!(effect, Effect::Hidden) {
+        expected.push(Physical(labels[0].clone()));
+    }
+    assert_eq!(shop.trace, expected);
+    let (p, r) = if withdraw {
+        let original = bytes.clone();
+        assert_eq!(
+            recall(&mut bytes, &strings(&["r", "p", "q"]), &mut shop),
+            Err(Error::Invalid)
+        );
+        assert_eq!(bytes, original);
+        assert_eq!(shop.trace, expected);
+        reopen(&mut bytes);
+        assert_eq!(recall(&mut bytes, &strings(&["r", "p"]), &mut shop), Ok(()));
+        expected.push(Probe("p".into()));
+        (
+            if matches!(effect, Effect::Hidden) {
+                TooLate(receipt("p"))
+            } else {
+                Recalled
+            },
+            Recalled,
+        )
+    } else {
+        assert_eq!(advance(&mut bytes, &mut shop), Ok(true));
+        expected.push(Probe("p".into()));
+        if matches!(effect, Effect::Missing) {
+            expected.extend([Attempt(labels[0].clone()), Physical(labels[0].clone())]);
+        }
+        (Printed(receipt("p")), Accepted)
+    };
+    assert_eq!(shop.trace, expected);
+    reopen(&mut bytes);
+    assert_eq!(
+        view(&bytes),
+        parcels(&labels, &[p.clone(), Offered, r, Accepted])
+    );
+    for i in if withdraw { 3..4 } else { 2..4 } {
+        assert_eq!(advance(&mut bytes, &mut shop), Ok(true));
+        expected.extend([Attempt(labels[i].clone()), Physical(labels[i].clone())]);
+        assert_eq!(shop.trace, expected);
+        reopen(&mut bytes);
+    }
+    assert_eq!(advance(&mut bytes, &mut shop), Ok(false));
+    assert_eq!(shop.trace, expected);
+    reopen(&mut bytes);
+    assert_eq!(accept(&mut bytes, &strings(&["q"])), Ok(()));
+    reopen(&mut bytes);
+    assert_eq!(advance(&mut bytes, &mut shop), Ok(true));
+    expected.extend([Attempt(labels[1].clone()), Physical(labels[1].clone())]);
+    reopen(&mut bytes);
+    assert_eq!(advance(&mut bytes, &mut shop), Ok(false));
+    assert_eq!(shop.trace, expected);
+    reopen(&mut bytes);
+    let end = view(&bytes);
+    assert_eq!(
+        end,
+        parcels(
+            &labels,
+            &[
+                p,
+                Printed(receipt("q")),
+                if withdraw {
+                    Recalled
+                } else {
+                    Printed(receipt("r"))
+                },
+                Printed(receipt("s"))
+            ]
+        )
+    );
+    settled.check();
+    end
+}
+
+#[test]
+fn discriminating_replay() {
+    let hidden = replay(Effect::Hidden, true);
+    let missing = replay(Effect::Missing, true);
+    assert_eq!(hidden[1..], missing[1..]);
+    assert_ne!(hidden[0], missing[0]);
+}
+
+#[test]
+fn discriminating_control() {
+    assert_eq!(
+        replay(Effect::Hidden, false),
+        replay(Effect::Missing, false)
+    );
+}
+
+// The state graph records physical truth separately from the observable view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Cell {
+    Offer,
+    Grant,
+    Lost(bool),
+    Done,
+    Withdrawn,
+    Late,
+}
+impl Cell {
+    fn state(self, id: &str) -> State {
+        match self {
+            Self::Offer => State::Offered,
+            Self::Grant => State::Accepted,
+            Self::Lost(_) => State::Uncertain,
+            Self::Done => State::Printed(receipt(id)),
+            Self::Withdrawn => State::Recalled,
+            Self::Late => State::TooLate(receipt(id)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Action {
+    GrantSet(Vec<String>),
+    RecallSet(Vec<String>),
+    Step(Effect),
+}
+
+fn reference(
+    labels: &[Label],
+    cells: &mut [Cell],
+    action: &Action,
+) -> (Result<Option<bool>, Error>, Vec<Contact>) {
+    use Cell::*;
+    use Contact::*;
+    let mut trace = vec![];
+    match action {
+        Action::GrantSet(ids) | Action::RecallSet(ids) => {
+            let grant = matches!(action, Action::GrantSet(_));
+            let chosen: Vec<_> = labels
+                .iter()
+                .enumerate()
+                .filter(|(_, label)| ids.contains(&label.id))
+                .collect();
+            if chosen.is_empty()
+                || chosen.len() != ids.len()
+                || chosen.iter().any(|(i, _)| {
+                    if grant {
+                        cells[*i] != Offer
+                    } else {
+                        !matches!(cells[*i], Grant | Lost(_) | Done)
+                    }
+                })
+            {
+                return (Err(Error::Invalid), trace);
+            }
+            for (i, label) in chosen {
+                if matches!(cells[i], Lost(_)) {
+                    trace.push(Probe(label.id.clone()));
+                }
+                cells[i] = match cells[i] {
+                    Offer => Grant,
+                    Done | Lost(true) => Late,
+                    _ => Withdrawn,
+                };
+            }
+            (Ok(None), trace)
+        }
+        Action::Step(effect) => {
+            let Some((cell, label)) = cells
+                .iter_mut()
+                .zip(labels)
+                .find(|(c, _)| matches!(**c, Grant | Lost(_)))
+            else {
+                return (Ok(Some(false)), trace);
+            };
+            if let Lost(known) = *cell {
+                trace.push(Probe(label.id.clone()));
+                if known {
+                    *cell = Done;
+                    return (Ok(Some(true)), trace);
+                }
+            }
+            trace.push(Attempt(label.clone()));
+            if !matches!(effect, Effect::Missing) {
+                trace.push(Physical(label.clone()));
+            }
+            *cell = match effect {
+                Effect::Acknowledge => Done,
+                Effect::Hidden => Lost(true),
+                Effect::Missing => Lost(false),
+            };
+            (Ok(Some(true)), trace)
+        }
+    }
+}
+
+fn check_busy(bytes: &mut Vec<u8>) {
+    let before = view(bytes);
+    reopen(bytes);
+    let (a, b) = (Feed::default(), Feed::default());
+    assert_eq!(Drive::new(bytes, &a, &b).finish(), Err(Error::Busy));
+    assert!(a.0.lock().unwrap().requests.is_empty());
+    assert!(b.0.lock().unwrap().requests.is_empty());
+    reopen(bytes);
+    assert_eq!(view(bytes), before);
+}
+
+#[test]
+fn reachable_selection_and_advance_graph() {
+    let labels = manifest(&["ζ", "10", " 2 "]);
+    let mut actions: Vec<_> = [Effect::Acknowledge, Effect::Hidden, Effect::Missing]
+        .into_iter()
+        .map(Action::Step)
+        .collect();
+    let mut sets = vec![
+        strings(&["unknown"]),
+        strings(&["ζ", "10", "unknown"]),
+        strings(&[" 2 ", "10", " 2 "]),
+        strings(&["ζ", "ζ"]),
+    ];
+    for mask in 0..8 {
+        let mut ids: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, l)| l.id.clone())
+            .collect();
+        sets.push(ids.clone());
+        if ids.len() > 1 {
+            ids.reverse();
+            sets.push(ids);
+        }
+    }
+    for ids in sets {
+        actions.extend([Action::GrantSet(ids.clone()), Action::RecallSet(ids)]);
+    }
+    let initial = [Cell::Offer; 3];
+    let mut seen = BTreeSet::from([initial]);
+    let (bytes, settled) = planned(&labels, false);
+    let mut queue = VecDeque::from([(initial, bytes, Shop::default())]);
+    let mut max_probes = 0;
+    while let Some((source, mut saved, shop)) = queue.pop_front() {
+        check_busy(&mut saved);
+        for action in &actions {
+            let mut cells = source;
+            let (expected, trace) = reference(&labels, &mut cells, action);
+            let mut bytes = saved.clone();
+            let mut printer = shop.clone();
+            printer.trace.clear();
+            let got = match action {
+                Action::GrantSet(ids) => accept(&mut bytes, ids).map(|_| None),
+                Action::RecallSet(ids) => recall(&mut bytes, ids, &mut printer).map(|_| None),
+                Action::Step(effect) => {
+                    printer.next = Some(*effect);
+                    advance(&mut bytes, &mut printer).map(Some)
+                }
+            };
+            assert_eq!(got, expected, "{source:?} {action:?}");
+            if got == Err(Error::Invalid) {
+                assert_eq!(bytes, saved, "{source:?} {action:?}");
+            }
+            assert_eq!(printer.trace, trace, "{source:?} {action:?}");
+            max_probes = max_probes.max(
+                trace
+                    .iter()
+                    .filter(|e| matches!(e, Contact::Probe(_)))
+                    .count(),
+            );
+            reopen(&mut bytes);
+            let states: Vec<_> = cells
+                .iter()
+                .zip(&labels)
+                .map(|(c, l)| c.state(&l.id))
+                .collect();
+            assert_eq!(
+                view(&bytes),
+                parcels(&labels, &states),
+                "{source:?} {action:?}"
+            );
+            reopen(&mut bytes);
+            if seen.insert(cells) {
+                queue.push_back((cells, bytes, printer));
+            }
+        }
+    }
+    assert_eq!(max_probes, 3);
+    assert_eq!(seen.len(), 7usize.pow(3));
+    settled.check();
+}
+
+#[test]
+fn repeated_losses_with_changed_physical_outcome() {
+    use Contact::*;
+    let labels = manifest(&["a", "b"]);
+    let (mut bytes, settled) = planned(&labels, false);
+    let mut shop = Shop::default();
+    assert_eq!(accept(&mut bytes, &strings(&["b", "a"])), Ok(()));
+    for (i, effect) in [Effect::Missing, Effect::Missing, Effect::Hidden]
+        .into_iter()
+        .enumerate()
+    {
+        reopen(&mut bytes);
+        shop.next = Some(effect);
+        shop.trace.clear();
+        assert_eq!(advance(&mut bytes, &mut shop), Ok(true));
+        let mut trace = vec![];
+        if i != 0 {
+            trace.push(Probe("a".into()));
+        }
+        trace.push(Attempt(labels[0].clone()));
+        if matches!(effect, Effect::Hidden) {
+            trace.push(Physical(labels[0].clone()));
+        }
+        assert_eq!(shop.trace, trace);
+        reopen(&mut bytes);
+        assert_eq!(
+            view(&bytes),
+            parcels(&labels, &[State::Uncertain, State::Accepted])
+        );
+    }
+    reopen(&mut bytes);
+    shop.trace.clear();
+    assert_eq!(recall(&mut bytes, &strings(&["a"]), &mut shop), Ok(()));
+    assert_eq!(shop.trace, [Probe("a".into())]);
+    reopen(&mut bytes);
+    assert_eq!(
+        view(&bytes),
+        parcels(&labels, &[State::TooLate(receipt("a")), State::Accepted])
+    );
+    settled.check();
+}
+
+#[test]
+fn public_values_are_owned() {
+    fn require<T: Clone + Debug + PartialEq + Eq + 'static>() {}
+    require::<Parcel>();
+    require::<State>();
+    require::<Reply>();
+    require::<Error>();
+}

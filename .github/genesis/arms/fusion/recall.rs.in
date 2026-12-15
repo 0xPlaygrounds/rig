@@ -1,0 +1,151 @@
+//! Race two planners once, then authorize, print and recall by parcel id.
+
+pub use office::Label;
+pub use venue::Route;
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use writer::Desk;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parcel {
+    pub label: Label,
+    pub state: State,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum State {
+    Offered,
+    Accepted,
+    Uncertain,
+    Printed(String),
+    Recalled,
+    TooLate(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Receipt(String),
+    Lost,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    Busy,
+    Failed,
+}
+
+/// Each attempt settles before return. Receipts are authoritative even after a lost reply.
+pub trait Printer {
+    fn print(&mut self, label: &Label) -> Reply;
+    fn receipt(&mut self, id: &str) -> Option<String>;
+}
+
+fn publish(saved: &mut Vec<u8>, parcels: &[Parcel]) -> Result<(), Error> {
+    *saved = serde_json::to_vec(parcels).map_err(|_| Error::Failed)?;
+    Ok(())
+}
+
+pub fn view(saved: &[u8]) -> Vec<Parcel> {
+    serde_json::from_slice(saved).unwrap_or_default()
+}
+
+pub async fn plan(saved: &mut Vec<u8>, ticket: String, a: Route, b: Route) -> Result<(), Error> {
+    if !saved.is_empty() {
+        return Err(Error::Busy);
+    }
+    let reply = Desk::ordered(race::pair(a, b), String::new())
+        .complete(ticket, &mut |_| {})
+        .await
+        .map_err(|_| Error::Failed)?;
+    let labels: Vec<Label> = serde_json::from_str(&reply.text).map_err(|_| Error::Invalid)?;
+    let mut seen = HashSet::new();
+    if labels.is_empty()
+        || labels
+            .iter()
+            .any(|label| label.id.is_empty() || !seen.insert(&label.id))
+    {
+        return Err(Error::Invalid);
+    }
+    let parcels: Vec<_> = labels
+        .into_iter()
+        .map(|label| Parcel {
+            label,
+            state: State::Offered,
+        })
+        .collect();
+    publish(saved, &parcels)
+}
+
+/// Manifest ids are unique, so matching the requested count proves full coverage.
+fn select<'a>(
+    parcels: &'a mut [Parcel],
+    ids: &[String],
+    eligible: impl Fn(&Parcel) -> bool,
+) -> Result<Vec<&'a mut Parcel>, Error> {
+    let wanted: HashSet<_> = ids.iter().collect();
+    if wanted.is_empty() || wanted.len() != ids.len() {
+        return Err(Error::Invalid);
+    }
+    let selected: Vec<_> = parcels
+        .iter_mut()
+        .filter(|p| wanted.contains(&p.label.id) && eligible(p))
+        .collect();
+    if selected.len() != ids.len() {
+        return Err(Error::Invalid);
+    }
+    Ok(selected)
+}
+
+pub fn accept(saved: &mut Vec<u8>, ids: &[String]) -> Result<(), Error> {
+    let mut parcels = view(saved);
+    for parcel in select(&mut parcels, ids, |p| p.state == State::Offered)? {
+        parcel.state = State::Accepted;
+    }
+    publish(saved, &parcels)
+}
+
+impl Parcel {
+    fn pending(&self) -> bool {
+        matches!(self.state, State::Accepted | State::Uncertain)
+    }
+
+    fn receipt(&self, printer: &mut dyn Printer) -> Option<String> {
+        match &self.state {
+            State::Printed(receipt) => Some(receipt.clone()),
+            State::Uncertain => printer.receipt(&self.label.id),
+            _ => None,
+        }
+    }
+}
+
+pub fn recall(saved: &mut Vec<u8>, ids: &[String], printer: &mut dyn Printer) -> Result<(), Error> {
+    let mut parcels = view(saved);
+    let selected = select(&mut parcels, ids, |p| {
+        p.pending() || matches!(p.state, State::Printed(_))
+    })?;
+    for parcel in selected {
+        parcel.state = parcel
+            .receipt(printer)
+            .map_or(State::Recalled, State::TooLate);
+    }
+    publish(saved, &parcels)
+}
+
+pub fn advance(saved: &mut Vec<u8>, printer: &mut dyn Printer) -> Result<bool, Error> {
+    let mut parcels = view(saved);
+    let Some(parcel) = parcels.iter_mut().find(|p| p.pending()) else {
+        return Ok(false);
+    };
+    let reply = parcel
+        .receipt(printer)
+        .map(Reply::Receipt)
+        .unwrap_or_else(|| printer.print(&parcel.label));
+    parcel.state = match reply {
+        Reply::Receipt(receipt) => State::Printed(receipt),
+        Reply::Lost => State::Uncertain,
+    };
+    publish(saved, &parcels)?;
+    Ok(true)
+}

@@ -22,6 +22,11 @@
       "dialect",
       "kernel",
       "futures"
+    ],
+    "recall": [
+      "race",
+      "serde",
+      "serde_json"
     ]
   },
   "wind": {
@@ -45,6 +50,11 @@
     "dispute": [
       "dialect",
       "kernel"
+    ],
+    "recall": [
+      "race",
+      "serde",
+      "serde_json"
     ]
   },
   "seed": {
@@ -67,6 +77,11 @@
     ],
     "dispute": [
       "dialect"
+    ],
+    "recall": [
+      "race",
+      "serde",
+      "serde_json"
     ]
   },
   "open": {
@@ -89,6 +104,11 @@
     ],
     "dispute": [
       "dialect"
+    ],
+    "recall": [
+      "race",
+      "serde",
+      "serde_json"
     ]
   },
   "fusion": {
@@ -111,6 +131,12 @@
     ],
     "dispute": [
       "dialect"
+    ],
+    "recall": [
+      "race",
+      "serde",
+      "serde_json",
+      "writer"
     ]
   },
   "solo": {
@@ -132,9 +158,44 @@
     ],
     "dispute": [
       "dialect"
+    ],
+    "recall": [
+      "race",
+      "serde",
+      "serde_json",
+      "writer"
     ]
   },
   "rig": {
+    "race": [
+      "writer",
+      "serde"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "action",
+      "race",
+      "serde"
+    ],
+    "dialect": [
+      "futures",
+      "writer",
+      "rig-core"
+    ],
+    "dispute": [
+      "dialect"
+    ],
+    "recall": [
+      "race",
+      "serde",
+      "serde_json"
+    ]
+  },
+  "local": {
     "race": [
       "writer",
       "serde"

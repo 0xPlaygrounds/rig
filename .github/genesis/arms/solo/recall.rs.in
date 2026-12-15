@@ -1,0 +1,141 @@
+//! One split shipment per trusted byte slot. Manifest order is also print priority.
+
+pub use office::Label;
+use race::Contest;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+pub use venue::Route;
+use writer::{answer, request};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parcel {
+    pub label: Label,
+    pub state: State,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum State {
+    Offered,
+    Accepted,
+    Uncertain,
+    Printed(String),
+    Recalled,
+    TooLate(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Receipt(String),
+    Lost,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    Busy,
+    Failed,
+}
+
+pub trait Printer {
+    fn print(&mut self, label: &Label) -> Reply;
+    fn receipt(&mut self, id: &str) -> Option<String>;
+}
+
+pub fn view(saved: &[u8]) -> Vec<Parcel> {
+    serde_json::from_slice(saved).unwrap_or_default()
+}
+
+fn publish(saved: &mut Vec<u8>, parcels: &[Parcel]) -> Result<(), Error> {
+    *saved = serde_json::to_vec(parcels).map_err(|_| Error::Failed)?;
+    Ok(())
+}
+
+pub async fn plan(saved: &mut Vec<u8>, ticket: String, a: Route, b: Route) -> Result<(), Error> {
+    if !saved.is_empty() {
+        return Err(Error::Busy);
+    }
+    let mut contest = Contest::new(a, b);
+    let text = answer(&mut contest, request("", [], ticket), &mut |_: &str| {})
+        .await
+        .map_err(|_| Error::Failed)?;
+    let labels: Vec<Label> = serde_json::from_str(&text).map_err(|_| Error::Invalid)?;
+    let mut ids = BTreeSet::new();
+    if labels.is_empty() || labels.iter().any(|l| l.id.is_empty() || !ids.insert(&l.id)) {
+        return Err(Error::Invalid);
+    }
+    let parcels: Vec<_> = labels
+        .into_iter()
+        .map(|label| Parcel {
+            label,
+            state: State::Offered,
+        })
+        .collect();
+    publish(saved, &parcels)
+}
+
+// Return mutable access in manifest order only after validating the entire grant or recall.
+fn select<'a>(
+    parcels: &'a mut [Parcel],
+    ids: &[String],
+    eligible: impl Fn(&State) -> bool,
+) -> Result<Vec<&'a mut Parcel>, Error> {
+    let wanted: BTreeSet<_> = ids.iter().collect();
+    if wanted.is_empty() || wanted.len() != ids.len() {
+        return Err(Error::Invalid);
+    }
+    let selected: Vec<_> = parcels
+        .iter_mut()
+        .filter(|p| wanted.contains(&p.label.id))
+        .collect();
+    if selected.len() != ids.len() || selected.iter().any(|p| !eligible(&p.state)) {
+        return Err(Error::Invalid);
+    }
+    Ok(selected)
+}
+
+pub fn accept(saved: &mut Vec<u8>, ids: &[String]) -> Result<(), Error> {
+    let mut parcels = view(saved);
+    for p in select(&mut parcels, ids, |s| matches!(s, State::Offered))? {
+        p.state = State::Accepted;
+    }
+    publish(saved, &parcels)
+}
+
+impl Parcel {
+    fn receipt(&self, printer: &mut dyn Printer) -> Option<String> {
+        match &self.state {
+            State::Printed(receipt) => Some(receipt.clone()),
+            State::Uncertain => printer.receipt(&self.label.id),
+            _ => None,
+        }
+    }
+}
+
+pub fn recall(saved: &mut Vec<u8>, ids: &[String], printer: &mut dyn Printer) -> Result<(), Error> {
+    let mut parcels = view(saved);
+    for p in select(&mut parcels, ids, |s| {
+        matches!(s, State::Accepted | State::Uncertain | State::Printed(_))
+    })? {
+        p.state = p.receipt(printer).map_or(State::Recalled, State::TooLate);
+    }
+    publish(saved, &parcels)
+}
+
+pub fn advance(saved: &mut Vec<u8>, printer: &mut dyn Printer) -> Result<bool, Error> {
+    let mut parcels = view(saved);
+    let Some(p) = parcels
+        .iter_mut()
+        .find(|p| matches!(p.state, State::Accepted | State::Uncertain))
+    else {
+        return Ok(false);
+    };
+    p.state = match p.receipt(printer) {
+        Some(receipt) => State::Printed(receipt),
+        None => match printer.print(&p.label) {
+            Reply::Receipt(receipt) => State::Printed(receipt),
+            Reply::Lost => State::Uncertain,
+        },
+    };
+    publish(saved, &parcels)?;
+    Ok(true)
+}

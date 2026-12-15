@@ -65,12 +65,12 @@ for arm, parts in json.loads((source / 'extensions.json').read_text()).items():
     for stage, dependencies in parts.items():
         folder = f'{stage}-{arm}'
         links = 'venue = { path = "../venue" }\n' if stage not in ('dialect', 'dispute') or 'writer' in dependencies else ''
-        if stage in ('action', 'combined'):
+        if stage in ('action', 'combined', 'recall'):
             links += 'office = { path = "../office" }\n'
         for name in dependencies:
-            if name in ('kernel', 'writer', 'race', 'action', 'dialect'):
+            if name in ('kernel', 'writer', 'race', 'action', 'combined', 'dialect', 'dispute'):
                 links += f'{name} = {{ package = "{name}-{arm}", path = "../{name}-{arm}" }}\n'
-            elif name in ('rig-agent', 'rig-core') and arm == 'rig':
+            elif name in ('rig-agent', 'rig-core') and arm in ('rig', 'local'):
                 path = root / 'crates' / name
                 links += f'{name} = {{ path = "{path}", default-features = false }}\n'
             else:
@@ -84,4 +84,23 @@ for arm, parts in json.loads((source / 'extensions.json').read_text()).items():
         if stage == 'combined':
             install(folder, 'tests/traffic.rs', fixture / 'traffic.rs.in')
             install(folder, 'tests/counter/mod.rs', fixture / 'counter.rs.in')
+        if stage == 'dispute':
+            install(folder, 'tests/migration.rs', fixture / 'migration.rs.in')
+
+    folder = 'desk-' + arm
+    packages.append(folder)
+    install(folder, 'src/main.rs', fixture / 'console.rs.in')
+    (study / folder / 'Cargo.toml').write_text(f'''[package]
+name = "{folder}"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[dependencies]
+futures = "=0.3.34"
+serde_json = "=1.0.154"
+venue = {{ path = "../venue" }}
+writer = {{ package = "writer-{arm}", path = "../writer-{arm}" }}
+dialect = {{ package = "dialect-{arm}", path = "../dialect-{arm}" }}
+dispute = {{ package = "dispute-{arm}", path = "../dispute-{arm}" }}
+''')
 (study / 'Cargo.toml').write_text('[workspace]\nresolver = "3"\nmembers = ' + json.dumps(packages) + '\n')

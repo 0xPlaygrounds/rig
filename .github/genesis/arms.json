@@ -53,5 +53,14 @@
     "rig": [
       "rig-core"
     ]
+  },
+  "local": {
+    "writer": [
+      "futures",
+      "serde"
+    ],
+    "rig": [
+      "rig-core"
+    ]
   }
 }

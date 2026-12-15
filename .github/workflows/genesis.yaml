@@ -64,18 +64,44 @@ jobs:
               if [[ $stage == combined ]]; then expected=7; fi
               if [[ $stage == dialect ]]; then expected=5; fi
               if [[ $stage == dispute ]]; then expected=4; fi
+              if [[ $stage == recall ]]; then expected=11; fi
               printf '%s\0' "$ext/src/lib.rs" | "$meter" --top=0 > "$out/$ext.tsv"
               cargo tree --locked --edges normal -p "$ext" > "$out/$ext.tree"
               timeout 180s cargo test --locked -p "$ext" --test contract -- --nocapture 2>&1 | tee "$out/$ext.log" || fail=1
               grep -Fq "test result: ok. $expected passed; 0 failed; 0 ignored" "$out/$ext.log" || fail=1
               cargo check --locked --target wasm32-unknown-unknown -p "$ext" --lib 2>&1 | tee "$out/$ext-wasm.log" || fail=1
+              if [[ $stage == dispute ]]; then
+                timeout 90s cargo test --locked -p "$ext" --test migration -- --nocapture 2>&1 | tee "$out/$ext-migration.log" || fail=1
+                grep -Fq 'test result: ok. 4 passed; 0 failed; 0 ignored' "$out/$ext-migration.log" || fail=1
+              fi
               if [[ $stage == combined ]]; then
                 timeout 90s cargo test --locked -p "$ext" --test traffic -- --nocapture 2>&1 | tee "$out/$ext-traffic.log" || fail=1
                 test "$(grep -c '^traffic ' "$out/$ext-traffic.log")" -eq 12 || fail=1
               fi
             done
           done
-          test "$(find "$out" -name 'dispute-*.tsv' | wc -l)" -eq 7
+          test "$(find "$out" -name 'dispute-*.tsv' | wc -l)" -eq 8
+          test "$(find "$out" -name 'recall-*.tsv' | wc -l)" -eq 7
+          # Same interactive client, no linkage to the individual kernels in its source.
+          export CARGO_PROFILE_RELEASE_STRIP=symbols
+          for arm in $(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1])))' "$src/arms.json"); do
+            pkg="desk-$arm"
+            cargo tree --locked --edges normal -p "$pkg" > "$out/$pkg.tree"
+            if timeout 600s cargo build --locked --release -p "$pkg" > "$out/$pkg-build.log" 2>&1; then
+              binary="$PWD/target/release/$pkg"
+              size "$binary" > "$out/$pkg-size.txt"
+              timeout 120s python3 -I "$src/operator.py" "$binary" "$RUNNER_TEMP" > "$out/$pkg.log" 2>&1 || fail=1
+              grep -Fxq 'OPERATOR PASS' "$out/$pkg.log" || fail=1
+            else
+              fail=1
+            fi
+          done
+          # A reversed recall can yield the right states after the wrong sequence of probes.
+          sed -i '/for parcel in select(.*granted)/s/granted)? {/granted)?.into_iter().rev() {/' recall-seed/src/lib.rs
+          if timeout 90s cargo test --locked -p recall-seed --test contract reachable_selection_and_advance_graph 2>&1 | tee "$out/recall-mutant.log"; then fail=1; fi
+          grep -Fq 'test reachable_selection_and_advance_graph ... FAILED' "$out/recall-mutant.log" || fail=1
+          grep -Fq 'RecallSet' "$out/recall-mutant.log" || fail=1
+          grep -Fq 'left: [Probe(' "$out/recall-mutant.log" || fail=1
           # Keep both identities, but reverse priority in a ready tie.
           sed -i '/(Side::Left, left),/{N;s/(Side::Left, left),\n            (Side::Right, right),/(Side::Right, right),\n            (Side::Left, left),/;}' dispute-wind/src/lib.rs
           if timeout 90s cargo test --locked -p dispute-wind --test contract both_ready_on_first_poll_only_left_publishes 2>&1 | tee "$out/dispute-mutant.log"; then fail=1; fi
