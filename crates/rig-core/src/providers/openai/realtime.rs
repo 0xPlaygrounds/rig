@@ -680,7 +680,7 @@ pub(super) fn parse_provider_error(error: Option<&RawValue>) -> ParsedProviderEr
     else {
         return ParsedProviderError::default();
     };
-    let mut field = |name: &str| match parsed.remove(name) {
+    let mut field = |name: &str| match parsed.get_mut(name).map(Value::take) {
         Some(Value::String(s)) if !s.is_empty() => Some(s),
         _ => None,
     };

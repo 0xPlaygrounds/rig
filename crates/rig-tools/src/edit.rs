@@ -22,9 +22,9 @@ use rig_core::tool::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::fs::diff;
+use crate::fs::{common_prefix_len, common_suffix_len, diff};
 use crate::workspace::{Endings, Root, Workspace, text_error, text_of};
-use crate::{Seen, Source, blocking, excerpt, shell_path};
+use crate::{Seen, Source, excerpt, shell_path};
 
 /// Most matches an ambiguity error lists by line, and most changed places
 /// a reply lists.
@@ -122,10 +122,7 @@ impl Tool for Edit {
     }
 
     fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations::default()
-            .with_destructive(true)
-            .with_idempotent(false)
-            .with_open_world(false)
+        crate::changing(false)
     }
 
     fn footprint(&self, args: &EditArgs) -> Touches {
@@ -137,12 +134,11 @@ impl Tool for Edit {
         context: &mut ToolContext,
         args: EditArgs,
     ) -> Result<String, ToolExecutionError> {
-        let path = self.root.place(&args.path)?;
-        let workspace = self.root.workspace.clone();
+        let (workspace, path) = self.root.plan(&args.path)?;
         let seen = self.seen.clone();
-        let (output, change) = blocking(move || edit(&*workspace, &seen, path, args)).await?;
-        context.insert_result(FilesChanged(vec![change]))?;
-        Ok(output)
+        let (output, change) =
+            crate::blocking(move || edit(&*workspace, &seen, path, args)).await?;
+        crate::publish(context, output, FilesChanged(vec![change]), None)
     }
 }
 
@@ -194,7 +190,11 @@ fn edit(
 /// What an edit that wrote `applied` to `resolved` answers and publishes,
 /// noting the text it left as seen.
 fn reply(seen: &Seen, resolved: &Path, args: &EditArgs, applied: Applied) -> (String, FileChange) {
-    seen.saw_whole(resolved, &applied.text);
+    let after = applied.change.after.as_ref();
+    match after.and_then(|state| state.hash.clone()) {
+        Some(hash) => seen.remember(resolved, hash, &applied.text),
+        None => seen.saw_whole(resolved, &applied.text),
+    }
     let (places, changed) = summarize(&applied.change);
     let at = changed_at(&places, &applied.change, applied.replaced, args.edits.len());
     let mut out = format!("Edited {}: {at}.", args.path);
@@ -342,15 +342,12 @@ fn differs(old: &str, new: &str) -> Range<usize> {
 /// What `one` starts with as `other` does, and what the rest of it ends
 /// with as the rest of `other` does.
 fn common_ends<'a>(one: &'a str, other: &str) -> (&'a str, &'a str) {
-    let same = |(a, b): &(char, char)| a == b;
-    let bytes = |(a, _): (char, char)| a.len_utf8();
-    let starts = one.chars().zip(other.chars());
-    let start: usize = starts.take_while(same).map(bytes).sum();
-    let (head, rest) = one.split_at_checked(start).unwrap_or_default();
-    let others = other.get(start..).unwrap_or_default().chars().rev();
-    let ends = rest.chars().rev().zip(others);
-    let end: usize = ends.take_while(same).map(bytes).sum();
-    (head, rest.get(rest.len() - end..).unwrap_or_default())
+    let prefix = common_prefix_len(one.as_bytes(), other.as_bytes());
+    let (head, rest) = one.split_at(one.floor_char_boundary(prefix));
+    let (_, other) = other.split_at(head.len());
+    let suffix = common_suffix_len(rest.as_bytes(), other.as_bytes());
+    let start = rest.ceil_char_boundary(rest.len() - suffix);
+    (head, rest.split_at(start).1)
 }
 
 /// Each run of changed lines in `change`'s hunks, in order, and the
@@ -509,9 +506,7 @@ fn apply_to(
                     ));
                 }
             }
-            Err(Miss::Ambiguous { lines, loose }) => {
-                failed.push(format!("{label}{}", ambiguous(&lines, loose)));
-            }
+            Err(Miss::Ambiguous(why)) => failed.push(format!("{label}{why}")),
             Ok(found) => {
                 if found.loose {
                     notes.push(format!(
@@ -645,36 +640,32 @@ struct Found {
 enum Miss {
     /// It matches nowhere.
     NotFound,
-    /// It matches at these 1-based lines, `loose` when only after evening
-    /// out whitespace or punctuation.
-    Ambiguous { lines: Vec<usize>, loose: bool },
+    /// More than one match, with the first line numbers.
+    Ambiguous(String),
 }
 
-/// What an `old_text` that matches at `lines` ([`Miss::Ambiguous`]) got
-/// wrong, and what to send instead.
-fn ambiguous(lines: &[usize], loose: bool) -> String {
-    let listed: Vec<String> = lines
-        .iter()
+/// Only compute positions that the model will see. Counting newlines from
+/// the start for every match would be quadratic in a repetitive file.
+fn ambiguous(lines: impl ExactSizeIterator<Item = usize>, loose: bool) -> Miss {
+    let count = lines.len();
+    let listed: Vec<_> = lines
         .take(MAX_LISTED)
-        .map(ToString::to_string)
+        .map(|line| line.to_string())
         .collect();
-    let more = lines.len().saturating_sub(MAX_LISTED);
-    let more = if more > 0 {
-        format!(" and {more} more")
-    } else {
-        String::new()
+    let more = match count.saturating_sub(MAX_LISTED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
     };
     // `replace_all` takes exact matches only.
     let (how, all) = match loose {
         true => ("does not match exactly, and loosely ", ""),
         false => ("", ", or set `replace_all` to change every one"),
     };
-    format!(
-        "`old_text` {how}matches {} places, starting at lines {}{more}; add the lines around the \
+    Miss::Ambiguous(format!(
+        "`old_text` {how}matches {count} places, starting at lines {}{more}; add the lines around the \
          one to change so it matches once{all}",
-        lines.len(),
         listed.join(", ")
-    )
+    ))
 }
 
 /// Why an `old_text` matched nowhere in `path`, which `changed` since it
@@ -760,10 +751,8 @@ fn locate(text: &str, old: &str, replace_all: bool) -> Result<Found, Miss> {
         .map(|start| start..start + old.len())
         .collect();
     if spans.len() > 1 && !replace_all {
-        return Err(Miss::Ambiguous {
-            lines: spans.iter().map(|span| line_of(text, span.start)).collect(),
-            loose: false,
-        });
+        let lines = spans.iter().map(|span| line_of(text, span.start));
+        return Err(ambiguous(lines, false));
     }
     if !spans.is_empty() {
         return Ok(Found {
@@ -787,7 +776,7 @@ fn locate(text: &str, old: &str, replace_all: bool) -> Result<Found, Miss> {
     let first = match lines.as_slice() {
         [] => return Err(Miss::NotFound),
         [first] => *first,
-        _ => return Err(Miss::Ambiguous { lines, loose: true }),
+        _ => return Err(ambiguous(lines.into_iter(), true)),
     };
     // Resolve only the winning window. Keep its final LF unless the edit includes it.
     let mut source = text.split_inclusive('\n');

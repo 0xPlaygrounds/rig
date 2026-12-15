@@ -30,22 +30,20 @@ impl Out<'_, '_> {
     /// of one kind as one chunk.
     pub(super) fn stream(&mut self) {
         let agent = main_agent(&self.primary);
-        let mut runs: Vec<(bool, String)> = Vec::new();
-        for delta in self.read.0.read(&self.deltas) {
-            if delta.agent != agent || !self.calls.contains(delta.effect) {
-                continue;
+        let deltas = self.read.0.read(&self.deltas);
+        let mut parts = deltas
+            .filter(|delta| delta.agent == agent && self.calls.contains(delta.effect))
+            .filter_map(|delta| match &delta.event {
+                StreamEvent::Text { text, .. } => Some((false, text)),
+                StreamEvent::Reasoning { text, .. } => Some((true, text)),
+                _ => None,
+            })
+            .peekable();
+        while let Some((thought, first)) = parts.next() {
+            let mut text = first.clone();
+            while let Some((_, more)) = parts.next_if(|(kind, _)| *kind == thought) {
+                text.push_str(more);
             }
-            let (thought, text) = match &delta.event {
-                StreamEvent::Text { text, .. } => (false, text),
-                StreamEvent::Reasoning { text, .. } => (true, text),
-                _ => continue,
-            };
-            match runs.last_mut() {
-                Some((kind, run)) if *kind == thought => run.push_str(text),
-                _ => runs.push((thought, text.clone())),
-            }
-        }
-        for (thought, text) in runs {
             let chunk = acp::ContentChunk::new(acp::ContentBlock::from(text));
             self.session.send(match thought {
                 true => acp::SessionUpdate::AgentThoughtChunk(chunk),
@@ -94,7 +92,7 @@ pub(super) fn call_asked(
             return;
         }
         let cwd = translate::cwd_of(dirs.get(agent).ok(), &root);
-        let call = translate::tool_call(&request.call, id, &cwd, &*workspace.0);
+        let call = translate::tool_call(&request.call, id, cwd, &*workspace.0);
         out.send(acp::SessionUpdate::ToolCall(call));
     }
 }
@@ -128,7 +126,7 @@ pub(super) fn settled(
     {
         let result = outcome.tool_result();
         let output = translate::tool_output(result.output().as_content());
-        let done = translate::tool_done(&id, !result.is_success(), output);
+        let done = translate::tool_done(id, !result.is_success(), output);
         out.send(acp::SessionUpdate::ToolCallUpdate(done));
     }
 }

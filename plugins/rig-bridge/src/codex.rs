@@ -20,11 +20,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 use crate::harness::{
-    Call, ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Listed, Outcome, Part,
-    Prompt, Running, Steer, ToolChannel, effort_wire, env_path, failure, link_auth, parse_effort,
+    Call, ContextSnapshot, Controls, Event, Harness, Launch, Listed, Outcome, Part, Prompt,
+    Running, ToolChannel, effort_wire, env_path, failure, link_auth, parse_effort,
     parse_reasoning_levels, parse_usage, provider_failure, signed_out, spawn_driver,
 };
-use crate::rpc::{RpcCodec, RpcError, Wire, method_not_found, positive_u32};
+use crate::rpc::{RpcCodec, RpcError, TurnCodec, Wire, method_not_found, positive_u32, startup};
 
 #[cfg(test)]
 mod tests;
@@ -216,8 +216,7 @@ impl Harness for Codex {
                 let codec = Codec::new(tool_map, call_tx, reply_tx);
                 let mut wire =
                     Wire::with_codec(ends.stdout, ends.stdin, ends.events, codec, Some(reply_rx));
-                let (prompts, steers, stops) = (ends.prompted, ends.steered, ends.stopped);
-                converse(&mut wire, opening, prompts, steers, stops).await
+                converse(&mut wire, opening, ends.controls).await
             },
         )
     }
@@ -357,8 +356,7 @@ impl Codec {
     }
 }
 
-impl RpcCodec for Codec {
-    const VERSIONED: bool = false;
+impl TurnCodec for Codec {
     const TURN_ID: &'static str = "/turn/id";
     const NEEDS_TURN_ID: bool = true;
 
@@ -381,6 +379,11 @@ impl RpcCodec for Codec {
     fn take_end(&mut self) -> Option<Event> {
         self.ended.take()
     }
+}
+
+impl RpcCodec for Codec {
+    const VERSIONED: bool = false;
+    type Events = Vec<Event>;
 
     /// Forwards `item/tool/call` for registered Rig tools asynchronously, and
     /// refuses any other server request.
@@ -560,15 +563,13 @@ fn input(prompt: &[Part], dir: &Path, images: &mut usize) -> Result<Vec<Value>, 
 pub(crate) async fn converse<R, W>(
     wire: &mut Wire<R, W, Codec>,
     opening: Opening,
-    prompts: mpsc::UnboundedReceiver<Prompt>,
-    steers: mpsc::UnboundedReceiver<Steer>,
-    stops: mpsc::UnboundedReceiver<u64>,
+    controls: Controls,
 ) -> Result<(), ErrorReport>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let thread = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let thread = startup(async {
         let hello = json!({
             "clientInfo": { "name": "rig", "title": "Rig", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": { "experimentalApi": true },
@@ -610,11 +611,10 @@ where
             .to_owned();
         Ok::<_, ErrorReport>(thread)
     })
-    .await
-    .map_err(|_| failure("it did not finish starting in time"))??;
+    .await?;
 
     let mut images = 0;
-    wire.turns(thread, prompts, steers, stops, |parts| {
+    wire.turns(thread, controls, |parts| {
         input(parts, &opening.dir, &mut images)
     })
     .await

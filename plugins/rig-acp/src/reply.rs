@@ -12,7 +12,7 @@ use tokio::sync::watch;
 /// is left unanswered, however the session or the router ended.
 pub(crate) struct Reply<T: JsonRpcResponse> {
     pending: Mutex<Option<(Responder<T>, Result<T, Error>)>>,
-    _held: Option<Held>,
+    _held: Option<watch::Receiver<()>>,
 }
 
 impl<T: JsonRpcResponse> Reply<T> {
@@ -26,7 +26,7 @@ impl<T: JsonRpcResponse> Reply<T> {
     pub(crate) fn owed(
         responder: Responder<T>,
         unanswered: Result<T, Error>,
-        held: Option<Held>,
+        held: Option<watch::Receiver<()>>,
     ) -> Self {
         Self {
             pending: Mutex::new(Some((responder, unanswered))),
@@ -63,38 +63,25 @@ pub(crate) fn ended() -> Error {
     )
 }
 
-/// How many requests are owed, each counted by a [`Held`] while it is.
+/// Each owed request owns one subscription until it is answered or dropped.
 #[derive(Clone)]
-pub(crate) struct Pending(watch::Sender<usize>);
+pub(crate) struct Pending(watch::Sender<()>);
 
 impl Pending {
     pub(crate) fn new() -> Self {
-        Self(watch::Sender::new(0))
+        Self(watch::Sender::new(()))
     }
 
-    /// Counts one more until the [`Held`] is dropped.
-    pub(crate) fn hold(&self) -> Held {
-        self.0.send_modify(|count| *count += 1);
-        Held(self.0.clone())
+    pub(crate) fn hold(&self) -> watch::Receiver<()> {
+        self.0.subscribe()
     }
 
-    /// Whether none is owed.
     pub(crate) fn is_none(&self) -> bool {
-        *self.0.borrow() == 0
+        self.0.is_closed()
     }
 
-    /// Done once none is owed.
     pub(crate) async fn none(&self) {
-        self.0.subscribe().wait_for(|count| *count == 0).await.ok();
-    }
-}
-
-/// One owed request of a [`Pending`].
-pub(crate) struct Held(watch::Sender<usize>);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.0.send_modify(|count| *count = count.saturating_sub(1));
+        self.0.closed().await;
     }
 }
 

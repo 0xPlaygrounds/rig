@@ -182,11 +182,7 @@ impl Tool for Shell {
         args: ShellArgs,
     ) -> Result<String, ToolExecutionError> {
         let (ran, cut) = self.execute(args).await?;
-        context.insert_result(ran.status)?;
-        if let Some(cut) = cut {
-            context.insert_result(cut)?;
-        }
-        Ok(ran.output)
+        crate::publish(context, ran.output, ran.status, cut)
     }
 }
 

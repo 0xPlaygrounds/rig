@@ -72,12 +72,15 @@ impl ToolSet {
     }
 
     pub(super) fn insert_registration(&mut self, name: String, mut registration: ToolRegistration) {
-        if let Some(current) = self.tools.get_mut(&name) {
-            registration.always_exposed |= current.always_exposed;
-            *current = registration;
-            tracing::warn!(tool_name = %name, "replacing an existing tool registration");
-        } else {
-            self.tools.insert(name, registration);
+        match self.tools.entry(name) {
+            indexmap::map::Entry::Occupied(mut entry) => {
+                registration.always_exposed |= entry.get().always_exposed;
+                entry.insert(registration);
+                tracing::warn!(tool_name = %entry.key(), "replacing an existing tool registration");
+            }
+            indexmap::map::Entry::Vacant(entry) => {
+                entry.insert(registration);
+            }
         }
     }
 
@@ -136,13 +139,10 @@ impl ToolSet {
     }
 
     /// Move `name` to the end of the insertion order.
-    pub(crate) fn move_to_end(&mut self, name: &str) -> bool {
-        self.tools
-            .shift_remove_entry(name)
-            .is_some_and(|(name, registration)| {
-                self.tools.insert(name, registration);
-                true
-            })
+    pub(super) fn move_to_end(&mut self, name: &str) {
+        if let Some(index) = self.tools.get_index_of(name) {
+            self.tools.move_index(index, self.tools.len() - 1);
+        }
     }
 
     /// The always-exposed registrations as a catalog.
@@ -151,29 +151,24 @@ impl ToolSet {
     }
 
     /// Pin retrieved names first, then always-exposed registrations in insertion order.
-    pub(crate) fn catalog_with_dynamic(&self, dynamic_tool_ids: &[String]) -> ToolCatalog {
+    pub(super) fn catalog_with_dynamic<'a>(
+        &'a self,
+        dynamic_tool_ids: impl IntoIterator<Item = &'a String>,
+    ) -> ToolCatalog {
         let mut tools = IndexMap::new();
-        let mut pin = |name: &str, registered: Option<&RegisteredTool>| {
-            if tools.contains_key(name) {
-                tracing::debug!(
-                    tool_name = %name,
-                    "dropping duplicate tool definition from the request"
-                );
-                return;
-            }
-            if let Some(tool) = registered.or_else(|| self.get(name)) {
-                tools.insert(name.to_owned(), tool.clone());
-            } else {
+        let retrieved = dynamic_tool_ids.into_iter().filter_map(|name| {
+            let Some(entry) = self.tools.get(name) else {
                 tracing::warn!("Tool implementation not found in toolset: {name}");
-            }
-        };
-
-        for name in dynamic_tool_ids {
-            pin(name, None);
-        }
-        for (name, registration) in &self.tools {
-            if registration.always_exposed {
-                pin(name, Some(&registration.tool));
+                return None;
+            };
+            Some((name, entry))
+        });
+        let always = self.tools.iter().filter(|(_, entry)| entry.always_exposed);
+        for (name, entry) in retrieved.chain(always) {
+            if tools.contains_key(name) {
+                tracing::debug!(tool_name = %name, "dropping duplicate tool definition from the request");
+            } else {
+                tools.insert(name.clone(), entry.tool.clone());
             }
         }
         ToolCatalog::from_registered(tools)
@@ -181,9 +176,8 @@ impl ToolSet {
 
     /// Every definition, in insertion order.
     pub fn tool_definitions(&self) -> Vec<Arc<ToolDefinition>> {
-        self.tools
-            .values()
-            .map(|registration| Arc::clone(registration.tool.definition()))
+        self.iter()
+            .map(|(_, tool)| tool.definition().clone())
             .collect()
     }
 
@@ -209,11 +203,10 @@ impl ToolSet {
 
     /// The embedding schemas of the retrievable registrations.
     pub fn schemas(&self) -> Vec<ToolSchema> {
-        self.tools
-            .iter()
-            .filter_map(|(name, registration)| {
-                registration.tool.embedding().map(|embedding| ToolSchema {
-                    name: name.clone(),
+        self.iter()
+            .filter_map(|(name, tool)| {
+                tool.embedding().map(|embedding| ToolSchema {
+                    name: name.to_owned(),
                     context: embedding.context.clone(),
                     embedding_docs: embedding.embedding_docs.clone(),
                 })

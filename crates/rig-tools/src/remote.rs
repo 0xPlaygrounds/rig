@@ -39,6 +39,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
+use std::process::Output;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use rig_core::tool::{ContentHash, content_hash};
@@ -138,21 +139,9 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// What a remote script printed and how it ended.
-struct Ran {
-    code: Option<i32>,
-    /// The signal that ended the transport, when one did.
-    signal: Option<i32>,
-    out: Vec<u8>,
-    err: String,
-}
-
-impl Ran {
-    /// Whether the transport failed or was killed, so the script may not
-    /// have run there at all.
-    fn dropped(&self) -> bool {
-        self.code.is_none_or(|code| code == TRANSPORT_FAILED)
-    }
+/// The transport failed or was killed, so the script may not have run.
+fn dropped(ran: &Output) -> bool {
+    matches!(ran.status.code(), None | Some(TRANSPORT_FAILED))
 }
 
 impl fmt::Debug for Remote {
@@ -209,61 +198,45 @@ impl Remote {
         &self.name
     }
 
-    /// The transport's arguments with `script` as the last one, run with
-    /// `sh` there whatever the remote user's shell is.
-    fn command(&self, script: &str) -> Vec<OsString> {
-        let mut args = self.args.clone();
-        args.push(format!("sh -c {}", quote(script)).into());
-        args
+    /// Start the transport here, but run the script under `sh` there.
+    fn transport(
+        &self,
+        mut launcher: Launcher,
+        script: &str,
+        how: Spawn,
+        hold: bool,
+    ) -> io::Result<Process> {
+        launcher.cwd = None;
+        let script = OsString::from(format!("sh -c {}", quote(script)));
+        let args = self.args.iter().chain([&script]);
+        launcher
+            .spawn_holding(&self.program, args, how, hold)
+            .map_err(|error| self.unstarted(error))
     }
 
-    /// Runs `script` there once, with `stdin`, when its turn comes, and
-    /// says how it ended.
-    fn once(&self, script: &str, stdin: Option<&[u8]>) -> io::Result<Ran> {
-        let args = self.command(script);
+    /// Take a turn before asking for the current launcher policy.
+    fn once(&self, script: &str, stdin: Option<&[u8]>) -> io::Result<Output> {
         let _turn = Turn::take(&self.running);
-        let mut launcher = (self.launcher)();
-        launcher.cwd = None;
-        let mut command = launcher.command(&self.program);
-        command.args(args);
         let how = Spawn {
             stdin: stdin.map(<[u8]>::to_vec),
-            merge_stderr: false,
             ..Spawn::default()
         };
-        let output = Process::start(command, how)
-            .map_err(|error| self.unstarted(&self.program, error))?
-            .output(None)?;
-        #[cfg(unix)]
-        let signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
-        #[cfg(not(unix))]
-        let signal = None;
-        Ok(Ran {
-            code: output.status.code(),
-            signal,
-            out: output.stdout,
-            err: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        })
+        self.transport((self.launcher)(), script, how, false)?
+            .output(None)
     }
 
-    /// Runs `script` there, failing when the transport failed or was
-    /// killed, after trying again once when `again` allows.
-    fn run(&self, script: &str, stdin: Option<&[u8]>, again: Again) -> io::Result<Ran> {
-        let mut ran = self.once(script, stdin)?;
-        if ran.dropped() && again == Again::Once {
-            ran = self.once(script, stdin)?;
+    /// Only reads may retry a dropped transport. Each script interprets
+    /// its own exit codes, including those of the final attempt.
+    fn run(&self, script: &str, again: Again) -> io::Result<Output> {
+        let ran = self.once(script, None)?;
+        if again == Again::Once && dropped(&ran) {
+            return self.once(script, None);
         }
-        match ran.dropped() {
-            true => Err(self.failed(&ran, again)),
-            false => Ok(ran),
-        }
+        Ok(ran)
     }
 
-    /// Runs `script` there: an exit code the script names becomes its
-    /// error, another an error with its stderr.
-    fn checked(&self, script: &str, stdin: Option<&[u8]>, again: Again) -> io::Result<Vec<u8>> {
-        let ran = self.run(script, stdin, again)?;
-        known(ran).unwrap_or_else(|ran| Err(self.failed(&ran, again)))
+    fn checked(&self, script: &str, again: Again) -> io::Result<Vec<u8>> {
+        known(self.run(script, again)?).unwrap_or_else(|ran| Err(self.failed(&ran, again)))
     }
 
     /// What a call fails with when its script ended as `ran` did, with no
@@ -272,10 +245,10 @@ impl Remote {
     /// failed when it ended with [`TRANSPORT_FAILED`] or by a signal, after
     /// the tries
     /// `again` allowed.
-    fn failed(&self, ran: &Ran, again: Again) -> io::Error {
+    fn failed(&self, ran: &Output, again: Again) -> io::Error {
         let (kind, ended) = self.ended(ran);
         let after = match again {
-            Again::Once if ran.dropped() => " (tried twice)",
+            Again::Once if dropped(ran) => " (tried twice)",
             Again::Once => "",
             Again::Never => {
                 "; the change may have been made or not, so read the file before trying again"
@@ -285,9 +258,11 @@ impl Remote {
     }
 
     /// How a script that ended as `ran` did ended, and what it said.
-    fn ended(&self, ran: &Ran) -> (ErrorKind, String) {
+    fn ended(&self, ran: &Output) -> (ErrorKind, String) {
         let name = &self.name;
-        let (kind, how) = match ran.code {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt as _;
+        let (kind, how) = match ran.status.code() {
             Some(TRANSPORT_FAILED) => (
                 ErrorKind::NotConnected,
                 format!("the transport to {name} failed (exit status {TRANSPORT_FAILED})"),
@@ -296,20 +271,20 @@ impl Remote {
                 ErrorKind::Other,
                 format!("the operation on {name} ended with exit status {code}"),
             ),
-            None => (
-                ErrorKind::ConnectionAborted,
-                match ran.signal {
-                    #[cfg(unix)]
-                    Some(signal) => format!(
-                        "the transport to {name} was killed by {} (signal {signal}), which rig \
-                         did not send",
-                        crate::shell::sent(signal).0
-                    ),
-                    _ => format!("the transport to {name} was killed by a signal rig did not send"),
-                },
-            ),
+            None => {
+                let cause = "a signal";
+                #[cfg(unix)]
+                let cause = ran.status.signal().map_or_else(
+                    || cause.to_owned(),
+                    |signal| format!("{} (signal {signal}), which", crate::shell::sent(signal).0),
+                );
+                (
+                    ErrorKind::ConnectionAborted,
+                    format!("the transport to {name} was killed by {cause} rig did not send"),
+                )
+            }
         };
-        let said = match ran.err.as_str() {
+        let said = match String::from_utf8_lossy(&ran.stderr).trim() {
             "" => " and said nothing".to_owned(),
             err => format!(": {err}"),
         };
@@ -333,7 +308,7 @@ impl Remote {
              h=$({{ sha256sum || shasum -a 256; }} < \"$p\" 2>/dev/null); echo \"${{h%% *}}\"",
             quote_path(path)
         );
-        let checked = self.checked(&check, None, Again::Once);
+        let checked = self.checked(&check, Again::Once);
         let sent = content_hash(bytes).0;
         let found = match checked.as_deref().map(|out| String::from_utf8_lossy(out)) {
             Ok(hash) if hash.trim() == sent => {
@@ -361,7 +336,7 @@ impl Remote {
     /// What a call fails with when its transport could not start: never
     /// an error of the file's own kind, such as `NotFound` for a missing
     /// transport, unless the call was stopped.
-    fn unstarted(&self, program: &OsStr, error: io::Error) -> io::Error {
+    fn unstarted(&self, error: io::Error) -> io::Error {
         let kind = match error.kind() {
             ErrorKind::Interrupted => ErrorKind::Interrupted,
             _ => ErrorKind::Other,
@@ -370,7 +345,7 @@ impl Remote {
             kind,
             format!(
                 "could not start `{}`, the transport to {}: {error}",
-                program.to_string_lossy(),
+                self.program.to_string_lossy(),
                 self.name
             ),
         )
@@ -380,9 +355,9 @@ impl Remote {
 /// What `ran` comes to when it ended with an exit code the scripts name:
 /// its output on exit 0, else the error the code stands for; `ran` itself
 /// for any other ending.
-fn known(ran: Ran) -> Result<io::Result<Vec<u8>>, Ran> {
-    Ok(match ran.code {
-        Some(0) => Ok(ran.out),
+fn known(ran: Output) -> Result<io::Result<Vec<u8>>, Output> {
+    Ok(match ran.status.code() {
+        Some(0) => Ok(ran.stdout),
         Some(NOT_FOUND) => Err(ErrorKind::NotFound.into()),
         Some(NOT_A_FILE) => Err(not_a_file()),
         Some(READ_ONLY) => Err(read_only()),
@@ -392,7 +367,11 @@ fn known(ran: Ran) -> Result<io::Result<Vec<u8>>, Ran> {
             format!(
                 "it is a link there to `{}`, which a write there does not follow; write that \
                  file instead",
-                ran.err.lines().last().unwrap_or_default()
+                String::from_utf8_lossy(&ran.stderr)
+                    .trim()
+                    .lines()
+                    .next_back()
+                    .unwrap_or_default()
             ),
         )),
         Some(NO_HASH) => Err(io::Error::new(
@@ -417,7 +396,8 @@ impl Workspace for Remote {
              elif gone \"$p\"; then echo m; else echo u; fi",
             quote_path(path)
         );
-        let out = String::from_utf8_lossy(&self.checked(&script, None, Again::Once)?).into_owned();
+        let bytes = self.checked(&script, Again::Once)?;
+        let out = String::from_utf8_lossy(&bytes);
         let mut words = out.split_whitespace();
         Ok(match (words.next(), words.next()) {
             (Some("d"), _) => Stat::Dir,
@@ -439,7 +419,7 @@ impl Workspace for Remote {
              wc -c < \"$p\" && head -c {limit} -- \"$p\"",
             quote_path(path)
         );
-        sized(&self.checked(&script, None, Again::Once)?)
+        sized(&self.checked(&script, Again::Once)?)
     }
 
     /// One script that sends the file's size, its line count, its hash and
@@ -459,7 +439,7 @@ impl Workspace for Remote {
              if [ $s -le {MAX_BYTES} ]; then cat \"$t\"; else sed -n '{first},{last}p;{last}q' \"$t\"; fi",
             quote_path(path)
         );
-        let out = self.checked(&script, None, Again::Once)?;
+        let out = self.checked(&script, Again::Once)?;
         let mut rest = out.as_slice();
         let mut line = || take_line(&mut rest);
         let size: u64 = line()
@@ -512,9 +492,9 @@ impl Workspace for Remote {
             );
             // The script names no exit status, so any but 0 is a failure
             // with what it said ([`failed`](Self::failed)).
-            let ran = self.run(&script, None, Again::Once);
-            let out = ran.and_then(|ran| match ran.code {
-                Some(0) => Ok(ran.out),
+            let ran = self.run(&script, Again::Once);
+            let out = ran.and_then(|ran| match ran.status.code() {
+                Some(0) => Ok(ran.stdout),
                 _ => Err(self.failed(&ran, Again::Once)),
             });
             let out = match out {
@@ -653,7 +633,7 @@ impl Workspace for Remote {
              [ -e \"$p\" ] || [ -L \"$p\" ] || exit {NOT_FOUND}; rm -f -- \"$p\"",
             quote_path(path)
         );
-        self.checked(&script, None, Again::Never).map(drop)
+        self.checked(&script, Again::Never).map(drop)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -663,7 +643,7 @@ impl Workspace for Remote {
             quote_path(from),
             quote_path(to)
         );
-        self.checked(&script, None, Again::Never).map(drop)
+        self.checked(&script, Again::Never).map(drop)
     }
 
     /// A path starting with `~` stays whole: the remote `sh` reads it as
@@ -722,8 +702,8 @@ impl Workspace for Remote {
              else find . -type f -print0; fi",
             quote_path(root)
         );
-        let ran = self.run(&script, None, Again::Once)?;
-        match ran.code {
+        let ran = self.run(&script, Again::Once)?;
+        match ran.status.code() {
             Some(ROOT_IS_A_FILE) => {
                 return Ok(Listed {
                     files: vec![root.to_path_buf()],
@@ -734,7 +714,7 @@ impl Workspace for Remote {
             Some(NOT_FOUND) => return Err(ErrorKind::NotFound.into()),
             _ => return Err(self.failed(&ran, Again::Once)),
         }
-        let mut files: Vec<PathBuf> = String::from_utf8_lossy(&ran.out)
+        let mut files: Vec<PathBuf> = String::from_utf8_lossy(&ran.stdout)
             .split('\0')
             .map(|name| Path::new(name.trim_start_matches("./")))
             .filter(|name| !name.as_os_str().is_empty() && listing.keeps(name, false))
@@ -788,13 +768,8 @@ impl Workspace for Remote {
             true => format!("{cd}; {}", guarded(&run)),
             false => format!("{cd}; exec {run}"),
         };
-        let line = self.command(&script);
-        let mut launcher = launcher.clone();
-        launcher.cwd = None;
-        launcher
-            .spawn_holding(&self.program, line, how, hold)
+        self.transport(launcher.clone(), &script, how, hold)
             .map(|process| process.through(&self.name))
-            .map_err(|error| self.unstarted(&self.program, error))
     }
 }
 
@@ -991,7 +966,9 @@ impl Workspace for Hosts {
         listing: Listing,
     ) -> io::Result<crate::watch::Watch> {
         match self.route(root) {
-            Some(_) => crate::watch::poll(self, root, recursive, listing),
+            Some(_) => {
+                crate::watch::poll_every(self, root, recursive, listing, crate::watch::EVERY)
+            }
             None => self.inner.clone().watch(root, recursive, listing),
         }
     }

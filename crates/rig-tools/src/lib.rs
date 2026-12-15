@@ -43,6 +43,8 @@
 
 use std::ops::Range;
 
+use rig_core::completion::ToolAnnotations;
+use rig_core::tool::{ContextValue, KeptEnd, OutputCut, ToolContext, ToolExecutionError};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -77,6 +79,42 @@ pub use search::{
 pub use shell::{Shell, ShellArgs, ShellRun, split_status};
 pub use spill::Spill;
 pub use write::{Write, WriteArgs};
+
+fn reading() -> ToolAnnotations {
+    ToolAnnotations::default()
+        .with_read_only(true)
+        .with_open_world(false)
+}
+
+fn changing(idempotent: bool) -> ToolAnnotations {
+    ToolAnnotations::default()
+        .with_destructive(true)
+        .with_idempotent(idempotent)
+        .with_open_world(false)
+}
+
+/// The cut for a listing or read, counting only the lines from its offset.
+fn prefix_cut(kept_lines: usize, total_lines: usize) -> Option<OutputCut> {
+    (kept_lines < total_lines).then_some(OutputCut {
+        kept: KeptEnd::Start,
+        kept_lines,
+        total_lines,
+        spill: None,
+    })
+}
+
+fn publish<T>(
+    context: &mut ToolContext,
+    output: T,
+    fact: impl ContextValue,
+    cut: Option<OutputCut>,
+) -> Result<T, ToolExecutionError> {
+    context.insert_result(fact)?;
+    if let Some(cut) = cut {
+        context.insert_result(cut)?;
+    }
+    Ok(output)
+}
 
 /// Most lines a tool returns.
 pub const MAX_LINES: usize = 2000;

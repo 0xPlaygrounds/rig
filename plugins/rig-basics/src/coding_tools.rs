@@ -209,17 +209,17 @@ fn attach(
         let hold = (Name::new("attachments"), Reading(agent), HoldOf(message));
         let base = dirs.get(agent).map_or(&root.0, |dir| &dir.0).clone();
         let workspace = workspace.0.clone();
-        // Its references, each written as a reference reads it back: those
-        // on this machine, and those on another.
+        let text = typed.text();
         let (mut here, mut there) = (Vec::new(), Vec::new());
-        for reference in Reference::parse(typed.text()) {
+        for reference in Reference::parse(text) {
             let path = workspace.join(&base, Path::new(&*reference.path));
-            let written = Reference::format(&reference.path);
+            let written = text.get(reference.span).unwrap_or_default();
             match workspace.host_for(&path) {
                 Some(_) => there.push(written),
                 None => here.push(written),
             }
         }
+        let there = there.join(" ");
         // Attached now, for the plugins after this set, even when the
         // message waits.
         if !here.is_empty() {
@@ -230,8 +230,7 @@ fn attach(
             let order = (Reference::parse(typed.text()))
                 .map(|reference| reference.label(&base, &*workspace))
                 .collect();
-            let text = there.join(" ");
-            let read = blocking(move || Ok(attachments(&text, &base, &*workspace)));
+            let read = blocking(move || Ok(attachments(&there, &base, &*workspace)));
             let pool = IoTaskPool::get_or_init(TaskPool::default);
             let running = Running::spawn_into::<ReadFiles, _>(pool, &wake, read);
             commands.spawn((hold, running, Order(order)));
@@ -339,21 +338,20 @@ fn stop_reading(
 /// Puts the attachments of `parts` that `order` names in its order, in the
 /// places they take, leaving the others where they are.
 fn in_order(parts: &mut [MessagePart], order: &[String]) {
-    let rank = |part: &MessagePart| match part {
-        MessagePart::Attachment(attached) => {
-            order.iter().position(|label| *label == attached.label)
+    let mut slots = Vec::new();
+    let mut ranked = Vec::new();
+    for part in parts {
+        if let MessagePart::Attachment(file) = part
+            && let Some(rank) = order.iter().position(|label| *label == file.label)
+        {
+            let file = std::mem::replace(part, MessagePart::Text(String::new()));
+            ranked.push((rank, file));
+            slots.push(part);
         }
-        MessagePart::Text(_) => None,
-    };
-    let mut ranked: Vec<(usize, usize, MessagePart)> = (parts.iter().enumerate())
-        .filter_map(|(slot, part)| Some((slot, rank(part)?, part.clone())))
-        .collect();
-    let slots: Vec<usize> = ranked.iter().map(|&(slot, ..)| slot).collect();
-    ranked.sort_by_key(|&(_, rank, _)| rank);
-    for (slot, (_, _, part)) in slots.into_iter().zip(ranked) {
-        if let Some(place) = parts.get_mut(slot) {
-            *place = part;
-        }
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    for (slot, (_, file)) in slots.into_iter().zip(ranked) {
+        *slot = file;
     }
 }
 

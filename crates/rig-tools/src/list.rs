@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rig_core::completion::ToolAnnotations;
 use rig_core::tool::{
-    ContextValue, KeptEnd, OutputCut, Scope, Tool, ToolContext, ToolExecutionError, Touches,
-    args_schema,
+    ContextValue, OutputCut, Scope, Tool, ToolContext, ToolExecutionError, Touches, args_schema,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -113,9 +112,7 @@ impl Tool for List {
     }
 
     fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations::default()
-            .with_read_only(true)
-            .with_open_world(false)
+        crate::reading()
     }
 
     fn footprint(&self, args: &ListArgs) -> Touches {
@@ -129,14 +126,9 @@ impl Tool for List {
         context: &mut ToolContext,
         args: ListArgs,
     ) -> Result<String, ToolExecutionError> {
-        let root = self.root.place(args.path.as_deref().unwrap_or("."))?;
-        let workspace = self.root.workspace.clone();
+        let (workspace, root) = self.root.plan(args.path.as_deref().unwrap_or("."))?;
         let (text, listed, cut) = blocking(move || list(&*workspace, &root, &args)).await?;
-        context.insert_result(listed)?;
-        if let Some(cut) = cut {
-            context.insert_result(cut)?;
-        }
-        Ok(text)
+        crate::publish(context, text, listed, cut)
     }
 }
 
@@ -182,18 +174,13 @@ fn list(
         text.push('\n');
         kept.push(entry);
     }
-    let cut = (kept.len() < total).then(|| {
+    let cut = crate::prefix_cut(kept.len(), total);
+    if let Some(cut) = &cut {
         text.push_str(&format!(
             "[{} more entries; narrow the listing with path, depth or glob]\n",
-            total - kept.len()
+            cut.cut_lines()
         ));
-        OutputCut {
-            kept: KeptEnd::Start,
-            kept_lines: kept.len(),
-            total_lines: total,
-            spill: None,
-        }
-    });
+    }
     if !listed.failed.is_empty() {
         let failed = listed.failed.iter().map(|(path, error)| {
             let below = path.strip_prefix(root).ok();

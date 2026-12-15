@@ -3,12 +3,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rig_core::message::{ImageMediaType, ToolResultContent};
 use rig_core::tool::{
-    ContentHash, FileRead, FilesRead, KeptEnd, LinesShown, OutputCut, Scope, Tool, ToolContext,
-    ToolExecutionError, ToolOutput, Touches, args_schema, content_hash,
+    ContentHash, FileRead, FilesRead, LinesShown, Scope, Tool, ToolContext, ToolExecutionError,
+    ToolOutput, Touches, args_schema, content_hash,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -24,7 +24,7 @@ use crate::{
 /// image as a line saying what it is and the image. Publishes the file it
 /// read ([`FilesRead`]), by its [resolved](Root::resolve) path, with the hash
 /// of the bytes it read and, for a text file, the lines it showed, and,
-/// when lines after those were left out, [`OutputCut`].
+/// when lines after those were left out, [`OutputCut`](rig_core::tool::OutputCut).
 #[derive(Clone, Debug, Default)]
 pub struct Read {
     /// Where the files are, and the directory a relative path is taken from.
@@ -62,30 +62,29 @@ struct Files {
 impl Files {
     /// Drops the text kept of `path`, if one is.
     fn drop_text(&mut self, path: &Path) {
-        let Self { texts, bytes, .. } = self;
-        texts.retain(|(kept, _, text)| {
-            let same = kept == path;
-            if same {
-                *bytes -= text.len();
-            }
-            !same
-        });
+        if let Some(index) = self.texts.iter().position(|(kept, ..)| kept == path)
+            && let Some((_, _, text)) = self.texts.remove(index)
+        {
+            self.bytes -= text.len();
+        }
     }
 }
 
 impl Seen {
+    fn files(&self) -> MutexGuard<'_, Files> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// A `Seen` holding what this one holds now, whose notes from then on
     /// are its own: for a call whose writes do not reach the files, such
     /// as one run on an overlay to preview it.
     pub fn fork(&self) -> Self {
-        let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        Self(Arc::new(Mutex::new(seen.clone())))
+        Self(Arc::new(Mutex::new(self.files().clone())))
     }
 
     /// Notes that the file `path` held the text with `hash`.
     pub fn saw(&self, path: &Path, hash: ContentHash) {
-        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.hashes.insert(path.to_path_buf(), hash);
+        self.files().hashes.insert(path.to_path_buf(), hash);
     }
 
     /// Notes that the file `path` held `text`, all of it: its hash, and the
@@ -95,8 +94,8 @@ impl Seen {
     }
 
     /// `hash` must be the verified hash of the whole `text`.
-    fn remember(&self, path: &Path, hash: ContentHash, text: &str) {
-        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(crate) fn remember(&self, path: &Path, hash: ContentHash, text: &str) {
+        let mut seen = self.files();
         seen.hashes.insert(path.to_path_buf(), hash.clone());
         seen.drop_text(path);
         let Files { texts, bytes, .. } = &mut *seen;
@@ -115,21 +114,20 @@ impl Seen {
     /// Forgets what `path` held, as after a write of it that may or may
     /// not have happened, so the next edit starts from the file itself.
     pub fn forget(&self, path: &Path) {
-        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seen = self.files();
         seen.hashes.remove(path);
         seen.drop_text(path);
     }
 
     /// The hash of the text `path` last held when it was seen, if it was.
     pub fn hash(&self, path: &Path) -> Option<ContentHash> {
-        let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.hashes.get(path).cloned()
+        self.files().hashes.get(path).cloned()
     }
 
     /// The whole text `path` held when it was last seen, and its hash, if
     /// it was seen whole then and the text is still kept.
     pub fn text(&self, path: &Path) -> Option<(ContentHash, Arc<str>)> {
-        let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = self.files();
         let last = seen.hashes.get(path)?;
         seen.texts
             .iter()
@@ -212,9 +210,7 @@ impl Tool for Read {
     }
 
     fn annotations(&self) -> rig_core::completion::ToolAnnotations {
-        rig_core::completion::ToolAnnotations::default()
-            .with_read_only(true)
-            .with_open_world(false)
+        crate::reading()
     }
 
     fn footprint(&self, args: &ReadArgs) -> Touches {
@@ -231,11 +227,10 @@ impl Tool for Read {
                 "offset counts lines from 1; give 1 or more, or leave it out",
             ));
         }
-        let path = self.root.place(&args.path)?;
+        let (workspace, path) = self.root.plan(&args.path)?;
         let shown = path.to_string_lossy().into_owned();
         // The name asked counts too, for a link named as an image.
         let image = is_image_path(&path) || is_image_path(Path::new(&args.path));
-        let workspace = self.root.workspace.clone();
         let seen = self.seen.clone();
         let (output, read) = blocking(move || {
             if image {
@@ -293,25 +288,12 @@ impl Tool for Read {
             Ok::<_, ToolExecutionError>((ToolOutput::text(output), read))
         })
         .await?;
-        let cut = read.lines.and_then(cut_of);
-        context.insert_result(FilesRead(vec![read]))?;
-        if let Some(cut) = cut {
-            context.insert_result(cut)?;
-        }
-        Ok(output)
+        let cut = read.lines.and_then(|lines| {
+            let from_first = lines.total.checked_sub(lines.first.saturating_sub(1))?;
+            crate::prefix_cut(lines.count, from_first)
+        });
+        crate::publish(context, output, FilesRead(vec![read]), cut)
     }
-}
-
-/// How a read that showed `lines` was cut: from its first line on, the
-/// lines after those it showed, which its last line names.
-fn cut_of(lines: LinesShown) -> Option<OutputCut> {
-    let from_first = lines.total.checked_sub(lines.first.saturating_sub(1))?;
-    (lines.count < from_first).then_some(OutputCut {
-        kept: KeptEnd::Start,
-        kept_lines: lines.count,
-        total_lines: from_first,
-        spill: None,
-    })
 }
 
 /// `text`'s lines from line `first` (counted from 1) as [`Read`] shows
@@ -356,13 +338,13 @@ fn show(
     let mut first_cut = None;
     for line in &asked {
         let part = excerpt(line, None, width);
-        let text = part.shown();
         // The first line always shows, so a read always makes progress.
-        if lines.count > 0 && out.len() + text.len() + 1 > max_bytes {
+        if lines.count > 0 && out.len() + part.shown_len() + 1 > max_bytes {
             break;
         }
-        out.push_str(&text);
+        out.push_str(part.kept());
         if part.is_cut() {
+            out.push_str(crate::CUT_MARK);
             cut += 1;
             first_cut.get_or_insert((first + lines.count, part.kept().len(), line.len()));
         }

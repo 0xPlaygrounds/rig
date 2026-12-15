@@ -84,11 +84,15 @@ impl ToolServerState {
 
     /// Take the key of `name`'s registration off the tables, unless a later
     /// registration was published under it.
-    fn unpublish(&mut self, name: &str) {
-        let Some(key) = self.toolset.get(name).map(|tool| tool.key().raw().clone()) else {
-            return;
-        };
-        if self.bindings.get(&key).is_some_and(|owner| owner == name) {
+    fn unpublish(&mut self, name: &str, replacement: Option<&HandlerKey>) {
+        if let Some(tool) = self.toolset.get(name)
+            && Some(tool.key().raw()) != replacement
+            && self
+                .bindings
+                .get(tool.key().raw())
+                .is_some_and(|owner| owner == name)
+        {
+            let key = tool.key().raw().clone();
             self.bindings.remove(&key);
             self.for_each_table(|table| {
                 table.deregister(&key);
@@ -114,15 +118,10 @@ impl ToolServerState {
             tool
         };
         // An explicit key that is the live key replaces the handler in place.
-        let same_key = self
-            .toolset
-            .get(&name)
-            .is_some_and(|live| live.key() == tool.key());
-        if !same_key {
-            self.unpublish(&name);
-        }
-        self.publish(tool.key().raw(), tool.handler());
-        self.bindings.insert(tool.key().raw().clone(), name.clone());
+        let key = tool.key().raw();
+        self.unpublish(&name, Some(key));
+        self.publish(key, tool.handler());
+        self.bindings.insert(key.clone(), name.clone());
         self.toolset.insert_registration(
             name.clone(),
             super::registry::ToolRegistration {
@@ -134,9 +133,9 @@ impl ToolServerState {
         name
     }
 
-    fn register_managed(&mut self, tool: RegisteredTool) -> (String, ManagedToolToken) {
+    fn register_managed(&mut self, tool: DynamicTool) -> (String, ManagedToolToken) {
         let token = ManagedToolToken::new();
-        (self.register(tool, true, Some(token.clone())), token)
+        (self.register(tool.into(), true, Some(token.clone())), token)
     }
 
     fn owns(&self, name: &str, token: &ManagedToolToken) -> bool {
@@ -148,7 +147,7 @@ impl ToolServerState {
     }
 
     fn remove(&mut self, name: &str) {
-        self.unpublish(name);
+        self.unpublish(name, None);
         self.toolset.remove_tool(name);
     }
 
@@ -368,11 +367,12 @@ impl ToolServerHandle {
                         rig_core::vector_store::VectorStoreError::DatastoreError(Box::new(report))
                     })
             });
-        let dynamic_tool_ids = futures::future::try_join_all(searches)
+        let ids = futures::future::try_join_all(searches)
             .await
-            .map_err(ProviderError::request)?
-            .concat();
-        Ok(self.snapshot_with_dynamic(&dynamic_tool_ids).definitions())
+            .map_err(ProviderError::request)?;
+        let catalog =
+            self.with_registry(|state| state.toolset.catalog_with_dynamic(ids.iter().flatten()));
+        Ok(catalog.definitions())
     }
 
     /// Return registered retrieval index keys in registration order.
@@ -452,24 +452,22 @@ const _: () = {
     assert_send_sync_static::<ToolServerHandle>();
 };
 
+fn live_tools(tools: Vec<DynamicTool>) -> impl Iterator<Item = DynamicTool> {
+    tools.into_iter().filter(|tool| {
+        let live = tool.is_live();
+        if !live {
+            tracing::debug!(tool_name = %tool.name(), "ignored registration from disconnected MCP owner");
+        }
+        live
+    })
+}
+
 impl ManagedToolSink for ToolServerHandle {
     fn add_managed_tools(&self, tools: Vec<DynamicTool>) -> HashMap<String, ManagedToolToken> {
         let mut state = self.state_mut();
         let mut managed = HashMap::with_capacity(tools.len());
 
-        for tool in tools.into_iter().map(RegisteredTool::from) {
-            if !tool.is_live() {
-                tracing::debug!(
-                    tool_name = %tool.name(),
-                    "ignored initial registration from disconnected MCP owner"
-                );
-                continue;
-            }
-
-            let (name, token) = state.register_managed(tool);
-            managed.insert(name, token);
-        }
-
+        managed.extend(live_tools(tools).map(|tool| state.register_managed(tool)));
         managed
     }
 
@@ -484,23 +482,15 @@ impl ManagedToolSink for ToolServerHandle {
 
         state.retire_disconnected_tools();
 
-        for tool in tools.into_iter().map(RegisteredTool::from) {
-            if !tool.is_live() {
-                tracing::debug!(
-                    tool_name = %tool.name(),
-                    "ignored registration from disconnected MCP owner"
-                );
-                continue;
-            }
-
-            let name = tool.name();
-            if !seen.insert(name.clone()) {
+        for tool in live_tools(tools) {
+            let name = tool.name().as_str();
+            if !seen.insert(name.to_owned()) {
                 tracing::warn!(tool_name = %name, "ignoring duplicate MCP tool definition");
                 continue;
             }
-            let previous = expected.remove(&name);
-            if !state.toolset.contains(&name)
-                || previous.is_some_and(|token| state.owns(&name, &token))
+            let previous = expected.remove(name);
+            if !state.toolset.contains(name)
+                || previous.is_some_and(|token| state.owns(name, &token))
             {
                 let (name, token) = state.register_managed(tool);
                 state.toolset.move_to_end(&name);

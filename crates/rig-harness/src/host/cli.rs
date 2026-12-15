@@ -253,17 +253,6 @@ impl Cli {
         self.chosen().is_some_and(|front| front.sessionless)
     }
 
-    /// Whether the front of this run, once chosen, shows pickers; `None`
-    /// before, or when no front takes the run.
-    pub(crate) fn pickers(&self) -> Option<bool> {
-        self.chosen().map(|front| front.pickers)
-    }
-
-    /// Whether the front of this run takes an interactive terminal.
-    pub(crate) fn terminal(&self) -> bool {
-        self.chosen().is_some_and(|front| front.terminal)
-    }
-
     /// Whether the run's front was chosen, even as none, as while the
     /// build describes itself.
     pub(crate) fn decided(&self) -> bool {
@@ -348,37 +337,28 @@ fn flag_refusal(world: &mut World) -> Option<String> {
 
 /// Chooses the front of the run, once: none while the build describes
 /// itself.
-pub(crate) fn choose(world: &mut World) -> Option<&'static str> {
+pub(crate) fn choose(world: &mut World) -> Option<&Front> {
     if world.get_resource_or_init::<Cli>().chosen.is_none() {
         let chosen = if world.contains_resource::<Describing>() {
             Ok(None)
         } else {
-            let fronts = declared::<Front>(world)
-                .into_iter()
-                .map(|(_, _, front)| front);
-            front_of(
-                fronts,
-                world
-                    .get_resource::<Invoked>()
-                    .unwrap_or(&Invoked::default()),
-            )
+            front_of(world)
         };
         world.resource_mut::<Cli>().chosen = Some(chosen);
     }
-    world.resource::<Cli>().front()
+    world.resource::<Cli>().chosen()
 }
 
-/// The front of `fronts` that takes the run `invoked` describes.
-fn front_of(
-    fronts: impl Iterator<Item = Front>,
-    invoked: &Invoked,
-) -> Result<Option<Front>, String> {
-    let command = invoked.command().map(|(name, _)| name);
+fn front_of(world: &mut World) -> Result<Option<Front>, String> {
+    let fronts = declared::<Front>(world);
+    let invoked = world.get_resource::<Invoked>();
+    let command = invoked.and_then(Invoked::command).map(|(name, _)| name);
+    let interactive = invoked.is_some_and(Invoked::interactive);
     let mut fallback = None;
     let mut chosen = None;
     let mut names = Vec::new();
-    for front in fronts {
-        let suitable = if invoked.interactive() {
+    for (_, _, front) in fronts {
+        let suitable = if interactive {
             front.terminal
         } else {
             front.headless
@@ -387,7 +367,9 @@ fn front_of(
             (Some(cmd), _) if Some(cmd.name) == command => {
                 names.push(format!("the command `{}`", cmd.name))
             }
-            (_, Some(flag)) if invoked.flag(flag.name) => names.push(format!("--{}", flag.name)),
+            (_, Some(flag)) if invoked.is_some_and(|args| args.flag(flag.name)) => {
+                names.push(format!("--{}", flag.name))
+            }
             (None, None) if suitable && fallback.is_none() => {
                 fallback = Some(front);
                 continue;
@@ -461,7 +443,7 @@ impl AppCliExt for App {
     }
 
     fn runs_front(&mut self, name: &str) -> bool {
-        choose(self.world_mut()) == Some(name)
+        choose(self.world_mut()).is_some_and(|front| front.name == name)
     }
 
     fn refuse_run(&mut self, why: String) -> &mut Self {

@@ -4,10 +4,7 @@ use crate::serve::adapters::ToolAdapter;
 use crate::serve::{ErasedHandler, Serve};
 use crate::{
     completion::ToolDefinition,
-    effect::{
-        EffectKind, Family, FamilyDescriptor, Key, ToolCallRequest, ToolEmbeddingDescriptor,
-        tool_key,
-    },
+    effect::{EffectKind, Family, FamilyDescriptor, Key, ToolCallRequest, ToolEmbeddingDescriptor},
     error::{ErrorKind, ErrorReport},
     message::ToolName,
     tool::{
@@ -22,7 +19,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct RegisteredTool {
     definition: Arc<ToolDefinition>,
-    embedding: Option<ToolEmbeddingDescriptor>,
+    embedding: Option<Arc<ToolEmbeddingDescriptor>>,
     key: Key<ToolCallRequest>,
     handler: ErasedHandler,
     liveness: ToolLiveness,
@@ -57,7 +54,7 @@ impl RegisteredTool {
     fn from_adapter<T: Tool + 'static>(adapter: ToolAdapter<T>) -> Self {
         Self::from_parts(
             tool_definition(adapter.tool()),
-            adapter.embedding().cloned(),
+            adapter.embedding.clone(),
             ErasedHandler::new(adapter),
             ToolLiveness::default(),
         )
@@ -67,6 +64,7 @@ impl RegisteredTool {
     /// Returns `HandlerUnavailable` if the descriptor is not tool-family.
     pub fn from_handler(handler: impl Serve + 'static) -> Result<Self, ErrorReport> {
         let descriptor = handler.descriptor();
+        let key = descriptor.key;
         let FamilyDescriptor::Tool {
             name,
             description,
@@ -77,8 +75,7 @@ impl RegisteredTool {
             return Err(ErrorReport::new(
                 ErrorKind::HandlerUnavailable,
                 format!(
-                    "handler `{}` serves the {} family, not tool_call",
-                    descriptor.key,
+                    "handler `{key}` serves the {} family, not tool_call",
                     descriptor.family.family()
                 ),
             ));
@@ -86,16 +83,13 @@ impl RegisteredTool {
         let name = ToolName::new(name).map_err(|_| {
             ErrorReport::new(
                 ErrorKind::HandlerUnavailable,
-                format!(
-                    "handler `{}` serves a tool with an empty name",
-                    descriptor.key
-                ),
+                format!("handler `{key}` serves a tool with an empty name"),
             )
         })?;
         Ok(Self {
             definition: Arc::new(ToolDefinition::new(name, description, parameters)),
-            embedding,
-            key: Key::new_unchecked(descriptor.key),
+            embedding: embedding.map(Arc::new),
+            key: Key::new_unchecked(key),
             handler: ErasedHandler::new(handler),
             liveness: ToolLiveness::default(),
         })
@@ -103,15 +97,14 @@ impl RegisteredTool {
 
     fn from_parts(
         definition: ToolDefinition,
-        embedding: Option<ToolEmbeddingDescriptor>,
+        embedding: Option<Arc<ToolEmbeddingDescriptor>>,
         handler: ErasedHandler,
         liveness: ToolLiveness,
     ) -> Self {
-        let key = Key::new_unchecked(tool_key(&definition.name));
         Self {
             definition: Arc::new(definition),
             embedding,
-            key,
+            key: Key::new_unchecked(handler.key().clone()),
             handler,
             liveness,
         }
@@ -147,7 +140,7 @@ impl RegisteredTool {
 
     /// The embedding context, for retrievable tools.
     pub fn embedding(&self) -> Option<&ToolEmbeddingDescriptor> {
-        self.embedding.as_ref()
+        self.embedding.as_deref()
     }
 
     /// Whether the tool's owner still serves it (`true` without a probe).
@@ -161,16 +154,13 @@ impl RegisteredTool {
     /// the future mid-call leaves the caller's entire context unchanged.
     /// Handler errors and wrong-family outcomes become failed tool results.
     pub async fn execute(&self, args: String, context: &mut ToolContext) -> ToolResult {
-        let name = self.definition.name.to_string();
+        let name = self.name();
         // Context travels outside the serializable effect payload.
         let published = crate::tool::PublishedContext::new();
         let outcome = crate::serve::serve_inline_with(
             &self.handler,
             EffectKind::ToolCall { name, args },
-            vec![
-                Arc::new(context.for_dispatch()),
-                published.clone() as Arc<dyn std::any::Any + Send + Sync>,
-            ],
+            vec![Arc::new(context.for_dispatch()), published.clone()],
         )
         .await;
         // What the tool published is this call's result metadata; a handler
