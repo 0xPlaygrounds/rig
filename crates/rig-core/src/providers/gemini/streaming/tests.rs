@@ -520,6 +520,28 @@ fn a_part_that_is_not_an_object_never_replays() {
     }
 }
 
+#[test]
+fn an_attached_signature_closes_a_run_before_another_signed_fragment() {
+    let response = decoded(json!({
+        "candidates": [{"content": {"role": "model", "parts": [
+            {"text": "first"}, {"thoughtSignature": "YQ=="},
+            {"text": "second", "thoughtSignature": "Yg=="}
+        ]}, "finishReason": "STOP"}]
+    }))
+    .expect("the reply decodes");
+    let signed: Vec<_> = response
+        .choice
+        .iter()
+        .filter_map(|part| {
+            Some((
+                part.as_text()?,
+                part.native_item()?.str("thoughtSignature")?,
+            ))
+        })
+        .collect();
+    assert_eq!(signed, [("first", "YQ=="), ("second", "Yg==")]);
+}
+
 /// Two thought parts with their own signatures stay two blocks, each with
 /// its signature: merged, the first signature would be lost.
 #[test]

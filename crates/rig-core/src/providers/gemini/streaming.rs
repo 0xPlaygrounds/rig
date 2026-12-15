@@ -354,6 +354,7 @@ impl GenerateContentDecoder {
                     item.insert("thoughtSignature".to_owned(), Value::from(signature));
                 }
             })?;
+            self.signed = true;
             return Ok(None);
         }
         self.whole(Block::Opaque { replay: data }, part, "", out)
