@@ -264,11 +264,15 @@ fn refresh(
         .map(|(_, fact)| {
             let outgoing = next.path.contains(&fact.from);
             let incoming = next.path.contains(&fact.to);
+            let relation = match fact.relation.as_str() {
+                super::TeamFact::DECLARED_INPUT => "declared input from",
+                other => other,
+            };
             let text = format!(
                 "{:?} · {} {} {}",
                 fact.evidence,
                 endpoint(fact.from),
-                clean(&fact.relation),
+                clean(relation),
                 endpoint(fact.to)
             );
             (!outgoing, !incoming, text)

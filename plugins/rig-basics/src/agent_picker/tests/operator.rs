@@ -198,7 +198,7 @@ fn a_dense_overview_reserves_the_live_wait_path_before_unrelated_traffic() {
     app.world_mut().spawn(TeamFact {
         from: reviewer,
         to: other,
-        relation: "declared input from".into(),
+        relation: TeamFact::DECLARED_INPUT.into(),
         source: "test".into(),
         evidence: Evidence::Declared,
     });
@@ -411,7 +411,7 @@ fn signal_view_preserves_public_claim_and_direction_before_long_titles() {
     app.world_mut().spawn(TeamFact {
         from: reader,
         to: source,
-        relation: "declared input from".into(),
+        relation: TeamFact::DECLARED_INPUT.into(),
         source: "not part of overview".into(),
         evidence: Evidence::Declared,
     });

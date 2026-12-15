@@ -67,6 +67,10 @@ pub struct TeamFact {
     pub evidence: Evidence,
 }
 
+impl TeamFact {
+    pub(crate) const DECLARED_INPUT: &str = "declared input";
+}
+
 pub(super) fn add(app: &mut App) {
     app.add_command(
         "team",
