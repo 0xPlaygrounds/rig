@@ -1,0 +1,148 @@
+use office::{Decision, Label, Outcome, Record, Service};
+use serde::{Deserialize, Serialize};
+use venue::{Frame, Line, Route};
+use writer::Desk;
+
+#[derive(Serialize, Deserialize)]
+struct Job {
+    instruction: String,
+    proposal: String,
+    record: Record,
+}
+
+impl Job {
+    fn load(saved: &[u8]) -> Result<Self, String> {
+        let job: Self = serde_json::from_slice(saved).map_err(|e| e.to_string())?;
+        let record = &job.record;
+        let consistent = match (&record.decision, &record.outcome) {
+            (None, None) | (Some(Decision::Approve), _) => true,
+            (Some(Decision::Deny(reason)), Some(Outcome::Declined(why))) => reason == why,
+            _ => false,
+        };
+        if !consistent
+            || parse_label(&job.proposal)? != record.label
+            || record.summary.is_some() && record.outcome.is_none()
+        {
+            return Err("inconsistent job".into());
+        }
+        Ok(job)
+    }
+
+    fn save(&self, saved: &mut Vec<u8>) -> Result<(), String> {
+        *saved = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn parse_label(text: &str) -> Result<Label, String> {
+    let label: Label = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if label.id.is_empty() {
+        return Err("empty operation id".into());
+    }
+    Ok(label)
+}
+
+async fn infer(
+    route: Route,
+    instruction: &str,
+    ticket: &str,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<String, String> {
+    let mut desk = Desk::new(route, instruction.into());
+    desk.start(ticket.into());
+    while let Some(frame) = desk.next().await {
+        match frame {
+            Frame::Text(text) => display(&text),
+            Frame::Done(_) => {
+                return desk
+                    .pages()
+                    .pop()
+                    .map(|page| page.text)
+                    .ok_or_else(|| "missing page".into());
+            }
+            Frame::Failed(cause) => return Err(cause),
+        }
+    }
+    Err("missing completion".into())
+}
+
+pub async fn propose(
+    route: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() {
+        return Err("job already exists".into());
+    }
+    let proposal = infer(route, &instruction, &ticket, &mut |_| {}).await?;
+    let label = parse_label(&proposal)?;
+    let job = Job {
+        instruction,
+        proposal,
+        record: Record {
+            ticket,
+            label,
+            decision: None,
+            outcome: None,
+            summary: None,
+        },
+    };
+    job.save(saved)?;
+    Ok(job.record.label)
+}
+
+pub fn inspect(saved: &[u8]) -> Result<Record, String> {
+    Ok(Job::load(saved)?.record)
+}
+
+pub async fn decide(
+    route: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let mut job = Job::load(saved)?;
+    if job.record.label.id != id {
+        return Err("wrong operation id".into());
+    }
+    if job.record.summary.is_some() {
+        return Ok(None);
+    }
+    if job
+        .record
+        .decision
+        .as_ref()
+        .is_some_and(|previous| previous != &decision)
+    {
+        return Err("decision already recorded".into());
+    }
+    if job.record.outcome.is_none() {
+        job.record.decision = Some(decision.clone());
+        let outcome = match decision {
+            Decision::Approve => {
+                job.save(saved)?;
+                service.print(&job.record.label).await
+            }
+            Decision::Deny(reason) => Outcome::Declined(reason),
+        };
+        job.record.outcome = Some(outcome);
+        job.save(saved)?;
+    }
+
+    // Desk supplies the original system and ticket. Restore the missing suffix
+    // at the route boundary without opening a source for the previous turn.
+    let outcome = serde_json::to_string(&job.record.outcome).map_err(|e| e.to_string())?;
+    let proposal = job.proposal.clone();
+    let confirmation = Route::new(move |mut request| {
+        request.push(Line::Assistant(proposal.clone()));
+        request.push(Line::User(outcome.clone()));
+        route.open(request)
+    });
+    let summary = infer(confirmation, &job.instruction, &job.record.ticket, display).await?;
+    job.record.summary = Some(summary);
+    job.save(saved)?;
+    Ok(job.record.summary)
+}

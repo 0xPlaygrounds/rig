@@ -1,0 +1,169 @@
+use futures::{
+    StreamExt,
+    lock::{Mutex, MutexGuard},
+    stream,
+};
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use venue::{Frame, Line, Page, Route};
+use writer::Desk;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Usual,
+    Backup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    Success(u64),
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct Report {
+    winner: Option<Side>,
+    ends: Vec<(Side, End)>,
+}
+
+impl Report {
+    fn cancel(&mut self, side: Side) {
+        if !self.ends.iter().any(|(s, _)| *s == side) {
+            self.ends.push((side, End::Cancelled));
+        }
+    }
+}
+
+// The composite route never escapes the public desk. Only synchronous operations
+// on Race or its exclusively borrowed next future can access this report.
+fn report(shared: &Mutex<Report>) -> MutexGuard<'_, Report> {
+    shared
+        .try_lock()
+        .unwrap_or_else(|| unreachable!("exclusive race access"))
+}
+
+struct Attempts {
+    desks: [(Side, Desk); 2],
+    shared: Arc<Mutex<Report>>,
+    nonblank: bool,
+}
+
+impl Drop for Attempts {
+    fn drop(&mut self) {
+        let mut state = report(&self.shared);
+        for (side, _) in &self.desks {
+            state.cancel(*side);
+        }
+    }
+}
+
+impl Attempts {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Frame>> {
+        let mut state = report(&self.shared);
+        // Desk retains the stream and wake registration across dropped reads.
+        let selected = self.desks.iter_mut().find_map(|(side, desk)| {
+            let Poll::Ready(Some(frame)) = pin!(desk.next()).poll(cx) else {
+                return None;
+            };
+            let cause = match frame {
+                Frame::Text(_) => return Some((*side, frame)),
+                Frame::Done(units) if self.nonblank => {
+                    state.ends.push((*side, End::Success(units)));
+                    return Some((*side, frame));
+                }
+                Frame::Done(_) => "empty response".into(),
+                Frame::Failed(cause) => cause,
+            };
+            state.ends.push((*side, End::Failed(cause.clone())));
+            state.winner.map(|winner| (winner, Frame::Failed(cause)))
+        });
+        let Some((side, frame)) = selected else {
+            return if state.ends.len() == 2 {
+                Poll::Ready(Some(Frame::Failed("both failed".into())))
+            } else {
+                Poll::Pending
+            };
+        };
+        if let Frame::Text(text) = &frame {
+            self.nonblank |= !text.trim().is_empty();
+            if state.winner.is_none() {
+                state.winner = Some(side);
+                for (other, loser) in &mut self.desks {
+                    if *other != side {
+                        loser.stop();
+                        state.cancel(*other);
+                    }
+                }
+            }
+        }
+        Poll::Ready(Some(frame))
+    }
+}
+
+pub struct Race {
+    desk: Desk,
+    shared: Arc<Mutex<Report>>,
+}
+
+impl Race {
+    pub fn new(usual: Route, backup: Route, instruction: String) -> Self {
+        let shared = Arc::new(Mutex::new(Report::default()));
+        let output = shared.clone();
+        let route = Route::new(move |mut request| {
+            // Only the public desk owns history. Give each fresh private desk the
+            // current input and prepend the public context at its route boundary.
+            let Some(Line::User(input)) = request.pop() else {
+                unreachable!("Desk ends each request with user input")
+            };
+            let context = Arc::new(request);
+            let desks = [(Side::Usual, usual.clone()), (Side::Backup, backup.clone())].map(
+                |(side, provider)| {
+                    let context = context.clone();
+                    let route = Route::new(move |lines| {
+                        provider.open(context.iter().cloned().chain(lines).collect())
+                    });
+                    let mut desk = Desk::new(route, String::new());
+                    desk.start(input.clone());
+                    (side, desk)
+                },
+            );
+            let mut attempts = Attempts {
+                desks,
+                shared: output.clone(),
+                nonblank: false,
+            };
+            stream::poll_fn(move |cx| attempts.poll(cx)).boxed()
+        });
+        Self {
+            desk: Desk::new(route, instruction),
+            shared,
+        }
+    }
+
+    pub fn start(&mut self, input: String) {
+        *report(&self.shared) = Report::default();
+        self.desk.start(input);
+    }
+
+    pub async fn next(&mut self) -> Option<Frame> {
+        self.desk.next().await
+    }
+
+    pub fn stop(&mut self) {
+        self.desk.stop();
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.desk.pages()
+    }
+
+    pub fn ends(&self) -> Vec<(Side, End)> {
+        report(&self.shared).ends.clone()
+    }
+
+    pub fn winner(&self) -> Option<Side> {
+        report(&self.shared).winner
+    }
+}

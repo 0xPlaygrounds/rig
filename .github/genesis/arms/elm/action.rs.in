@@ -1,0 +1,163 @@
+use office::{Decision, Label, Outcome, Record, Service};
+use serde::{Deserialize, Serialize};
+use venue::{Frame, Line, Route};
+use writer::Desk;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Job {
+    instruction: String,
+    proposal: String,
+    record: Record,
+}
+
+impl Job {
+    fn save(&self, saved: &mut Vec<u8>) -> Result<(), String> {
+        *saved = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn load(saved: &[u8]) -> Result<Self, String> {
+        let job: Self = serde_json::from_slice(saved).map_err(|e| e.to_string())?;
+        let r = &job.record;
+        let consistent = match (&r.decision, &r.outcome) {
+            (None, None) | (Some(Decision::Approve), _) => true,
+            (Some(Decision::Deny(reason)), Some(Outcome::Declined(s))) => reason == s,
+            _ => false,
+        };
+        if !consistent
+            || (r.summary.is_some() && r.outcome.is_none())
+            || label(&job.proposal)? != r.label
+        {
+            return Err("inconsistent job".into());
+        }
+        Ok(job)
+    }
+}
+
+fn label(text: &str) -> Result<Label, String> {
+    let label: Label = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if label.id.is_empty() {
+        return Err("empty operation id".into());
+    }
+    Ok(label)
+}
+
+async fn answer(
+    mut desk: Desk,
+    input: String,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<String, String> {
+    desk.start(input);
+    while let Some(frame) = desk.next().await {
+        match frame {
+            Frame::Text(s) => display(&s),
+            Frame::Failed(reason) => return Err(reason),
+            Frame::Done(_) => {
+                return desk
+                    .pages()
+                    .pop()
+                    .map(|page| page.text)
+                    .ok_or_else(|| "missing reply".into());
+            }
+        }
+    }
+    Err("missing terminal frame".into())
+}
+
+pub async fn propose(
+    route: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() {
+        return Err("job already exists".into());
+    }
+    // Desk requires nonempty input. Restore an empty ticket at the route boundary.
+    let (route, input) = if ticket.is_empty() {
+        (
+            Route::new(move |mut lines| {
+                if let Some(Line::User(s)) = lines.last_mut() {
+                    s.clear();
+                }
+                route.open(lines)
+            }),
+            " ".into(),
+        )
+    } else {
+        (route, ticket.clone())
+    };
+    let proposal = answer(Desk::new(route, instruction.clone()), input, &mut |_| {}).await?;
+    let label = label(&proposal)?;
+    Job {
+        instruction,
+        proposal,
+        record: Record {
+            ticket,
+            label: label.clone(),
+            decision: None,
+            outcome: None,
+            summary: None,
+        },
+    }
+    .save(saved)?;
+    Ok(label)
+}
+
+pub fn inspect(saved: &[u8]) -> Result<Record, String> {
+    Ok(Job::load(saved)?.record)
+}
+
+pub async fn decide(
+    route: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let mut job = Job::load(saved)?;
+    if job.record.label.id != id {
+        return Err("wrong operation id".into());
+    }
+    if job.record.summary.is_some() {
+        return Ok(None);
+    }
+    match &job.record.decision {
+        Some(previous) if previous != &decision => return Err("decision already recorded".into()),
+        Some(_) => (),
+        None => {
+            job.record.decision = Some(decision.clone());
+            if decision == Decision::Approve {
+                job.save(saved)?;
+            }
+        }
+    }
+    if job.record.outcome.is_none() {
+        job.record.outcome = Some(match decision {
+            Decision::Approve => service.print(&job.record.label).await,
+            Decision::Deny(reason) => Outcome::Declined(reason),
+        });
+        job.save(saved)?;
+    }
+    let input = serde_json::to_string(&job.record.outcome).map_err(|e| e.to_string())?;
+    // Desk has no transcript import. Insert the saved pair before the new user line.
+    let ticket = job.record.ticket.clone();
+    let proposal = job.proposal.clone();
+    let resumed = Route::new(move |mut lines| {
+        let end = lines.len() - 1;
+        lines.splice(
+            end..end,
+            [
+                Line::User(ticket.clone()),
+                Line::Assistant(proposal.clone()),
+            ],
+        );
+        route.open(lines)
+    });
+    let summary = answer(Desk::new(resumed, job.instruction.clone()), input, display).await?;
+    job.record.summary = Some(summary.clone());
+    job.save(saved)?;
+    Ok(Some(summary))
+}

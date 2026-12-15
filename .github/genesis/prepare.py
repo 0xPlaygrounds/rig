@@ -1,4 +1,4 @@
-"""Materialize the reviewed pilot crates outside the checkout. No Rust generation."""
+"""Materialize reviewed crates outside the checkout. No Rust generation."""
 import json
 import shutil
 import sys
@@ -62,4 +62,25 @@ for arm, deps in json.loads((source / 'arms.json').read_text()).items():
     install(folder, 'tests/cost.rs', fixture / 'cost.rs.in')
     if (code / 'minimize.rs.in').exists():
         install(folder, 'tests/minimize.rs', code / 'minimize.rs.in')
+package('office', 'office', ['futures', 'serde'], fixture / 'office.rs.in')
+for arm, parts in json.loads((source / 'extensions.json').read_text()).items():
+    for stage, dependencies in parts.items():
+        folder = f'{stage}-{arm}'
+        links = 'venue = { path = "../venue" }\n'
+        if stage != 'race':
+            links += 'office = { path = "../office" }\n'
+        for name in dependencies:
+            if name in ('kernel', 'writer', 'race', 'action'):
+                links += f'{name} = {{ package = "{name}-{arm}", path = "../{name}-{arm}" }}\n'
+            elif name in ('rig-agent', 'rig-core') and arm in ('oak', 'ash'):
+                path = root / 'crates' / name
+                links += f'{name} = {{ path = "{path}", default-features = false, features = ["test-utils"] }}\n'
+            else:
+                links += f'{name} = {versions[name]}\n'
+        links += '[dev-dependencies]\n'
+        for name in (['futures'] if stage == 'race' else ['futures', 'serde', 'serde_json']):
+            if name not in dependencies:
+                links += f'{name} = {versions[name]}\n'
+        package(folder, stage, [], source / 'arms' / arm / f'{stage}.rs.in', links)
+        install(folder, 'tests/contract.rs', fixture / f'{stage}.rs.in')
 (study / 'Cargo.toml').write_text('[workspace]\nresolver = "3"\nmembers = ' + json.dumps(packages) + '\n')

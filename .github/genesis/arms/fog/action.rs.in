@@ -1,0 +1,148 @@
+use office::{Decision, Label, Outcome, Record, Service};
+use serde::{Deserialize, Serialize};
+use venue::{Frame, Line, Route};
+use writer::Desk;
+
+#[derive(Serialize, Deserialize)]
+struct Job {
+    instruction: String,
+    proposal: String,
+    record: Record,
+}
+
+impl Job {
+    fn load(saved: &[u8]) -> Result<Self, String> {
+        let job: Self = serde_json::from_slice(saved).map_err(|e| e.to_string())?;
+        let record = &job.record;
+        if parse_label(&job.proposal)? != record.label
+            || (record.summary.is_some() && record.outcome.is_none())
+            || (record.decision.is_none() && record.outcome.is_some())
+        {
+            return Err("inconsistent job".into());
+        }
+        if let Some(Decision::Deny(reason)) = &record.decision
+            && !matches!(&record.outcome, Some(Outcome::Declined(s)) if s == reason)
+        {
+            return Err("inconsistent denial".into());
+        }
+        Ok(job)
+    }
+
+    fn store(&self, saved: &mut Vec<u8>) -> Result<(), String> {
+        *saved = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn parse_label(text: &str) -> Result<Label, String> {
+    let label: Label = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if label.id.is_empty() {
+        return Err("empty operation id".into());
+    }
+    Ok(label)
+}
+
+async fn answer(
+    route: Route,
+    instruction: String,
+    input: String,
+    mut display: impl FnMut(&str) + Send,
+) -> Result<String, String> {
+    let mut desk = Desk::new(route, instruction);
+    desk.start(input);
+    while let Some(frame) = desk.next().await {
+        match frame {
+            Frame::Text(fragment) => display(&fragment),
+            Frame::Failed(cause) => return Err(cause),
+            Frame::Done(_) => {
+                return desk
+                    .pages()
+                    .pop()
+                    .map(|page| page.text)
+                    .ok_or_else(|| "missing answer".into());
+            }
+        }
+    }
+    Err("missing completion".into())
+}
+
+pub async fn propose(
+    route: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() {
+        return Err("job already exists".into());
+    }
+    let proposal = answer(route, instruction.clone(), ticket.clone(), |_| {}).await?;
+    let label = parse_label(&proposal)?;
+    Job {
+        instruction,
+        proposal,
+        record: Record {
+            ticket,
+            label: label.clone(),
+            decision: None,
+            outcome: None,
+            summary: None,
+        },
+    }
+    .store(saved)?;
+    Ok(label)
+}
+
+pub fn inspect(saved: &[u8]) -> Result<Record, String> {
+    Ok(Job::load(saved)?.record)
+}
+
+pub async fn decide(
+    route: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let mut job = Job::load(saved)?;
+    if job.record.label.id != id {
+        return Err("wrong operation id".into());
+    }
+    if job.record.summary.is_some() {
+        return Ok(None);
+    }
+    match &job.record.decision {
+        Some(previous) if previous != &decision => return Err("conflicting decision".into()),
+        Some(_) => (),
+        None => job.record.decision = Some(decision.clone()),
+    }
+    if job.record.outcome.is_none() {
+        job.record.outcome = Some(match decision {
+            Decision::Approve => {
+                job.store(saved)?;
+                service.print(&job.record.label).await
+            }
+            Decision::Deny(reason) => Outcome::Declined(reason),
+        });
+        job.store(saved)?;
+    }
+    let input = serde_json::to_string(&job.record.outcome).map_err(|e| e.to_string())?;
+    // Desk has no history import. Insert the saved exchange before its last user line.
+    let ticket = job.record.ticket.clone();
+    let proposal = job.proposal.clone();
+    let resumed = Route::new(move |mut lines| {
+        let at = lines.len() - 1;
+        lines.splice(
+            at..at,
+            [
+                Line::User(ticket.clone()),
+                Line::Assistant(proposal.clone()),
+            ],
+        );
+        route.open(lines)
+    });
+    let summary = answer(resumed, job.instruction.clone(), input, display).await?;
+    job.record.summary = Some(summary.clone());
+    job.store(saved)?;
+    Ok(Some(summary))
+}

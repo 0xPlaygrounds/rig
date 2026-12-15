@@ -8,6 +8,7 @@ concurrency:
 jobs:
   pilot:
     if: >-
+      github.event.repository.visibility == 'public' &&
       github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'research/genesis'
@@ -58,7 +59,26 @@ jobs:
               timeout 180s cargo test --locked -p "$pkg" --test minimize -- --nocapture 2>&1 | tee "$out/$arm-minimize.log" || fail=1
               grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$out/$arm-minimize.log" || fail=1
             fi
+            for stage in race action; do
+              ext="$stage-$arm"
+              expected=8
+              if [[ $stage == action ]]; then expected=7; fi
+              printf '%s\0' "$ext/src/lib.rs" | "$meter" --top=0 > "$out/$ext.tsv"
+              cargo tree --locked --edges normal -p "$ext" > "$out/$ext.tree"
+              timeout 180s cargo test --locked -p "$ext" --test contract -- --nocapture 2>&1 | tee "$out/$ext.log" || fail=1
+              grep -Fq "test result: ok. $expected passed; 0 failed; 0 ignored" "$out/$ext.log" || fail=1
+              cargo check --locked --target wasm32-unknown-unknown -p "$ext" --lib 2>&1 | tee "$out/$ext-wasm.log" || fail=1
+            done
           done
+          # Calibrate independent obligations before corrupting their common dependency.
+          sed -i 's/self.winner = Some(side);/self.winner = None;/' race-bare/src/lib.rs
+          if timeout 90s cargo test --locked -p race-bare --test contract tie_break_is_not_wake_order_or_arrival_order 2>&1 | tee "$out/race-mutant.log"; then fail=1; fi
+          grep -Fq 'test tie_break_is_not_wake_order_or_arrival_order ... FAILED' "$out/race-mutant.log" || fail=1
+          grep -Fq 'Some(Usual)' "$out/race-mutant.log" || fail=1
+          sed -i '/job.stage = Stage::Printing;/{n;/job.save(saved)?;/d;}' action-bare/src/lib.rs
+          if timeout 90s cargo test --locked -p action-bare --test contract accepted_job_retries_same_payload_and_receipt_then_replay_is_inert 2>&1 | tee "$out/action-mutant.log"; then fail=1; fi
+          grep -Fq 'test accepted_job_retries_same_payload_and_receipt_then_replay_is_inert ... FAILED' "$out/action-mutant.log" || fail=1
+          grep -Fq 'Some(Approve)' "$out/action-mutant.log" || fail=1
           # The same observer must reject loss of a fragment's leading space.
           target=writer-bare/src/lib.rs
           sed -i 's/page.text.push_str(part);/page.text.push_str(part.trim());/' "$target"

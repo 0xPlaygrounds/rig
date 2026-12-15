@@ -1,0 +1,554 @@
+use Side::{Backup, Usual};
+use futures::Stream;
+use futures::stream::BoxStream;
+use race::{End, Race, Side};
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use venue::{Frame, Line, Page, Route, State};
+
+fn text(s: &str) -> Frame {
+    Frame::Text(s.into())
+}
+fn failed(s: &str) -> Frame {
+    Frame::Failed(s.into())
+}
+fn page(input: &str, text: &str, state: State) -> Page {
+    Page {
+        input: input.into(),
+        text: text.into(),
+        state,
+    }
+}
+
+#[derive(Default, Debug, Clone, PartialEq)]
+struct Log {
+    requests: Vec<Vec<Line>>,
+    polls: usize,
+    reads: usize,
+    drops: usize,
+}
+
+#[derive(Default)]
+struct Gate {
+    log: Log,
+    queue: VecDeque<Option<Frame>>,
+    waiting: Option<Waker>,
+    terminal: bool,
+}
+#[derive(Default, Clone)]
+struct Wire(Arc<Mutex<Gate>>);
+
+struct Reply(Wire);
+impl Stream for Reply {
+    type Item = Frame;
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Frame>> {
+        let mut gate = self.0.0.lock().unwrap();
+        assert!(!gate.terminal, "read after terminal");
+        gate.log.polls += 1;
+        assert!(gate.log.polls < 32768, "poll spin");
+        gate.waiting = None;
+        if let Some(item) = gate.queue.pop_front() {
+            gate.log.reads += 1;
+            gate.terminal = !matches!(item, Some(Frame::Text(_)));
+            Poll::Ready(item)
+        } else {
+            gate.waiting = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+impl Drop for Reply {
+    fn drop(&mut self) {
+        let mut gate = self.0.0.lock().unwrap_or_else(|err| err.into_inner());
+        gate.log.drops += 1;
+        gate.waiting = None;
+        gate.queue.clear();
+    }
+}
+impl Wire {
+    fn route(&self) -> Route {
+        let wire = self.clone();
+        Route::new(move |request| -> BoxStream<'static, Frame> {
+            let mut gate = wire.0.lock().unwrap();
+            assert_eq!(
+                gate.log.requests.len(),
+                gate.log.drops,
+                "overlapping attempts"
+            );
+            gate.log.requests.push(request);
+            gate.terminal = false;
+            Box::pin(Reply(wire.clone()))
+        })
+    }
+    fn feed(&self, items: impl IntoIterator<Item = Option<Frame>>) {
+        let waiter = {
+            let mut gate = self.0.lock().unwrap();
+            gate.queue.extend(items);
+            gate.waiting.take()
+        };
+        if let Some(w) = waiter {
+            w.wake()
+        }
+    }
+    fn send(&self, frame: Frame) {
+        self.feed([Some(frame)])
+    }
+    fn log(&self) -> Log {
+        self.0.lock().unwrap().log.clone()
+    }
+    fn waiting(&self) -> bool {
+        self.0.lock().unwrap().waiting.is_some()
+    }
+}
+
+#[derive(Default)]
+struct Bell(AtomicBool);
+impl Wake for Bell {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+// Drive the same consumer future through any internal cooperative yields. Never
+// retry a pending poll unless the exact waker supplied to it was notified.
+struct Demand<F> {
+    bell: Arc<Bell>,
+    future: Pin<Box<F>>,
+}
+impl<F: Future<Output = Option<Frame>> + Send> Demand<F> {
+    fn new(future: F) -> Self {
+        Self {
+            bell: Arc::new(Bell(AtomicBool::new(true))),
+            future: Box::pin(future),
+        }
+    }
+    fn drive(&mut self) -> Poll<Option<Frame>> {
+        let waker = Waker::from(self.bell.clone());
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..4096 {
+            assert!(
+                self.bell.0.swap(false, Ordering::SeqCst),
+                "lost consumer wake"
+            );
+            if let Poll::Ready(answer) = self.future.as_mut().poll(&mut cx) {
+                return Poll::Ready(answer);
+            }
+            if !self.bell.0.load(Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+        }
+        panic!("self-wake spin")
+    }
+}
+
+fn pending(r: &mut Race) {
+    assert_eq!(Demand::new(r.next()).drive(), Poll::Pending);
+}
+fn next(r: &mut Race, expected: Frame) {
+    assert_eq!(Demand::new(r.next()).drive(), Poll::Ready(Some(expected)));
+}
+fn setup(instruction: &str) -> (Race, Wire, Wire) {
+    fn send<T: Send>() {}
+    send::<Race>();
+    let u = Wire::default();
+    let b = Wire::default();
+    (Race::new(u.route(), b.route(), instruction.into()), u, b)
+}
+fn sides() -> [(Side, Side); 2] {
+    [(Usual, Backup), (Backup, Usual)]
+}
+fn order(side: Side, u: &Wire, b: &Wire) -> (Wire, Wire) {
+    if side == Usual {
+        (u.clone(), b.clone())
+    } else {
+        (b.clone(), u.clone())
+    }
+}
+fn arm(r: &mut Race, u: &Wire, b: &Wire) {
+    r.start("draft".into());
+    assert_eq!(r.pages(), [page("draft", "", State::Writing)]);
+    assert_eq!(r.winner(), None);
+    assert!(r.ends().is_empty());
+    let mut demand = Demand::new(r.next());
+    let waker = Waker::from(demand.bell.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(demand.future.as_mut().poll(&mut cx), Poll::Pending);
+    for w in [u, b] {
+        assert_eq!(w.log().requests, [vec![Line::User("draft".into())]]);
+        assert!(w.waiting());
+    }
+}
+fn settled(r: &mut Race, u: &Wire, b: &Wire) {
+    let logs = [u.log(), b.log()];
+    for log in &logs {
+        assert_eq!(log.drops, log.requests.len());
+    }
+    let views = (r.pages(), r.ends(), r.winner());
+    for _ in 0..2 {
+        assert_eq!(Demand::new(r.next()).drive(), Poll::Ready(None));
+        r.stop();
+        assert_eq!((r.pages(), r.ends(), r.winner()), views);
+        assert_eq!([u.log(), b.log()], logs);
+    }
+}
+
+#[test]
+fn failures_settle_in_observation_order_in_one_continuous_demand() {
+    for (first, second) in sides() {
+        for eof_first in [false, true] {
+            let (mut r, u, b) = setup("");
+            let (a, z) = order(first, &u, &b);
+            r.start("draft".into());
+            let mut demand = Demand::new(r.next());
+            assert_eq!(demand.drive(), Poll::Pending);
+            assert!(u.waiting() && b.waiting());
+            let (f, g, x, y) = if eof_first {
+                (None, Some(failed("β\n")), "truncated", "β\n")
+            } else {
+                (Some(failed("α!")), None, "α!", "truncated")
+            };
+            a.feed([Some(text("")), f]);
+            assert_eq!(demand.drive(), Poll::Pending);
+            assert_eq!(a.log().drops, 1);
+            assert!(z.waiting());
+            z.feed([g]);
+            assert_eq!(demand.drive(), Poll::Ready(Some(failed("both failed"))));
+            drop(demand);
+            assert_eq!(
+                r.ends(),
+                [
+                    (first, End::Failed(x.into())),
+                    (second, End::Failed(y.into()))
+                ]
+            );
+            assert_eq!(r.winner(), None);
+            assert_eq!(
+                r.pages(),
+                [page("draft", "", State::Failed("both failed".into()))]
+            );
+            settled(&mut r, &u, &b);
+        }
+    }
+}
+
+#[test]
+fn two_explicit_errors_across_dropped_pending_demand() {
+    for (first, second) in sides() {
+        let (mut r, u, b) = setup("");
+        arm(&mut r, &u, &b);
+        let (a, z) = order(first, &u, &b);
+        a.send(failed("one"));
+        pending(&mut r);
+        assert_eq!(r.ends(), [(first, End::Failed("one".into()))]);
+        assert_eq!(r.pages(), [page("draft", "", State::Writing)]);
+        z.send(failed("two"));
+        next(&mut r, failed("both failed"));
+        assert_eq!(
+            r.ends(),
+            [
+                (first, End::Failed("one".into())),
+                (second, End::Failed("two".into()))
+            ]
+        );
+        assert_eq!(
+            r.pages(),
+            [page("draft", "", State::Failed("both failed".into()))]
+        );
+        assert_eq!(r.winner(), None);
+        settled(&mut r, &u, &b);
+    }
+}
+
+#[test]
+fn cancel_before_commit_with_zero_or_one_observed_failure() {
+    for failed_side in [None, Some(Usual), Some(Backup)] {
+        let (mut r, u, b) = setup("");
+        arm(&mut r, &u, &b);
+        let (a, z) = order(failed_side.unwrap_or(Usual), &u, &b);
+        a.send(if failed_side.is_some() {
+            failed("lost")
+        } else {
+            text("")
+        });
+        pending(&mut r);
+        assert_eq!(a.log().drops, usize::from(failed_side.is_some()));
+        z.send(text("too late"));
+        let logs = [u.log(), b.log()];
+        assert_eq!(r.pages(), [page("draft", "", State::Writing)]);
+        assert_eq!(r.winner(), None);
+        assert_eq!(r.ends().len(), usize::from(failed_side.is_some()));
+        assert_eq!([u.log(), b.log()], logs);
+        r.stop();
+        for (wire, mut log) in [&u, &b].into_iter().zip(logs) {
+            log.drops = 1;
+            assert_eq!(wire.log(), log);
+        }
+        assert_eq!(r.pages(), [page("draft", "", State::Interrupted)]);
+        assert_eq!(r.winner(), None);
+        if let Some(side) = failed_side {
+            let other = if side == Usual { Backup } else { Usual };
+            assert_eq!(
+                r.ends(),
+                [(side, End::Failed("lost".into())), (other, End::Cancelled)]
+            );
+        } else {
+            assert!(
+                sides()
+                    .into_iter()
+                    .any(|(a, b)| r.ends() == [(a, End::Cancelled), (b, End::Cancelled)])
+            );
+        }
+        settled(&mut r, &u, &b);
+    }
+}
+
+#[test]
+fn tie_break_is_not_wake_order_or_arrival_order() {
+    for preloaded in [false, true] {
+        for (first, _) in sides() {
+            let (mut r, u, b) = setup("");
+            let (a, z) = order(first, &u, &b);
+            r.start("draft".into());
+            let mut demand = Demand::new(r.next());
+            if !preloaded {
+                assert_eq!(demand.drive(), Poll::Pending);
+            }
+            for (w, side) in [(a, first), (z, if first == Usual { Backup } else { Usual })] {
+                if side == Usual {
+                    w.send(text("U"));
+                } else {
+                    w.feed([
+                        Some(text("B")),
+                        Some(text("forbidden tail")),
+                        Some(Frame::Done(19)),
+                    ]);
+                }
+            }
+            assert_eq!(demand.drive(), Poll::Ready(Some(text("U"))));
+            drop(demand);
+            let loser = b.log();
+            assert_eq!(loser.requests, [vec![Line::User("draft".into())]]);
+            assert_eq!(loser.drops, 1);
+            assert!(loser.reads <= 1);
+            assert_eq!(r.winner(), Some(Usual));
+            assert_eq!(r.ends(), [(Backup, End::Cancelled)]);
+            u.send(Frame::Done(0));
+            next(&mut r, Frame::Done(0));
+            assert_eq!(r.pages(), [page("draft", "U", State::Complete(0))]);
+            assert_eq!(
+                r.ends(),
+                [(Backup, End::Cancelled), (Usual, End::Success(0))]
+            );
+            assert_eq!(b.log(), loser);
+            settled(&mut r, &u, &b);
+        }
+    }
+}
+
+#[test]
+fn empty_is_private_but_spaces_commit_and_loser_drops_before_next_demand() {
+    for (winner, loser) in sides() {
+        let (mut r, u, b) = setup("");
+        let (a, z) = order(winner, &u, &b);
+        r.start("draft".into());
+        let mut demand = Demand::new(r.next());
+        assert_eq!(demand.drive(), Poll::Pending);
+        for wire in [&z, &a, &z] {
+            wire.send(text(""));
+            assert_eq!(demand.drive(), Poll::Pending);
+            assert!(a.waiting() && z.waiting());
+        }
+        a.send(text(" \t"));
+        assert_eq!(demand.drive(), Poll::Ready(Some(text(" \t"))));
+        drop(demand);
+        assert_eq!(z.log().drops, 1);
+        assert_eq!(r.winner(), Some(winner));
+        assert_eq!(r.ends(), [(loser, End::Cancelled)]);
+        assert_eq!(r.pages(), [page("draft", " \t", State::Writing)]);
+        a.feed([text(""), text("雪"), Frame::Done(u64::MAX)].map(Some));
+        next(&mut r, text("雪"));
+        assert_eq!(r.pages(), [page("draft", " \t雪", State::Writing)]);
+        next(&mut r, Frame::Done(u64::MAX));
+        assert_eq!(
+            r.ends(),
+            [(loser, End::Cancelled), (winner, End::Success(u64::MAX))]
+        );
+        assert_eq!(
+            r.pages(),
+            [page("draft", " \t雪", State::Complete(u64::MAX))]
+        );
+        settled(&mut r, &u, &b);
+    }
+}
+
+#[test]
+fn empty_fragment_does_not_mask_ready_text() {
+    for (winner, loser) in sides() {
+        let (mut r, u, b) = setup("");
+        arm(&mut r, &u, &b);
+        let (a, z) = order(winner, &u, &b);
+        z.send(text(""));
+        a.send(text("real"));
+        next(&mut r, text("real"));
+        assert_eq!(r.winner(), Some(winner));
+        assert_eq!(z.log().drops, 1);
+        assert_eq!(r.ends(), [(loser, End::Cancelled)]);
+        a.send(Frame::Done(0));
+        next(&mut r, Frame::Done(0));
+        assert_eq!(
+            r.ends(),
+            [(loser, End::Cancelled), (winner, End::Success(0))]
+        );
+        assert_eq!(r.pages(), [page("draft", "real", State::Complete(0))]);
+        settled(&mut r, &u, &b);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Finish {
+    Stop,
+    Error,
+    Eof,
+    Done,
+}
+
+#[test]
+fn gated_prefix_schedule_sweep() {
+    for (winner, loser) in sides() {
+        for prior_failure in [false, true] {
+            for finish in [Finish::Stop, Finish::Error, Finish::Eof, Finish::Done] {
+                eprintln!("winner={winner:?}, prior_failure={prior_failure}, finish={finish:?}");
+                let (mut r, u, b) = setup("");
+                arm(&mut r, &u, &b);
+                let (a, z) = order(winner, &u, &b);
+                let other = if prior_failure {
+                    z.send(failed("private"));
+                    pending(&mut r);
+                    assert_eq!(z.log().drops, 1);
+                    assert_eq!(r.ends(), [(loser, End::Failed("private".into()))]);
+                    End::Failed("private".into())
+                } else {
+                    End::Cancelled
+                };
+                let mut published = String::new();
+                for fragment in ["π", "π", "\n"] {
+                    let mut demand = Demand::new(r.next());
+                    assert_eq!(demand.drive(), Poll::Pending);
+                    a.send(text(fragment));
+                    assert_eq!(demand.drive(), Poll::Ready(Some(text(fragment))));
+                    drop(demand);
+                    assert_eq!(z.log().drops, 1);
+                    published.push_str(fragment);
+                    assert_eq!(r.pages(), [page("draft", &published, State::Writing)]);
+                    assert_eq!(r.ends(), [(loser, other.clone())]);
+                    assert_eq!(r.winner(), Some(winner));
+                }
+                pending(&mut r);
+                assert!(a.waiting());
+                let (end, state) = match finish {
+                    Finish::Stop => {
+                        a.send(text("unpublished"));
+                        let mut expected = a.log();
+                        expected.drops = 1;
+                        r.stop();
+                        assert_eq!(a.log(), expected);
+                        (End::Cancelled, State::Interrupted)
+                    }
+                    Finish::Error | Finish::Eof => {
+                        let why = if matches!(finish, Finish::Eof) {
+                            a.feed([None]);
+                            "truncated"
+                        } else {
+                            a.send(failed("postcommit!"));
+                            "postcommit!"
+                        };
+                        next(&mut r, failed(why));
+                        (End::Failed(why.into()), State::Failed(why.into()))
+                    }
+                    Finish::Done => {
+                        a.send(Frame::Done(44));
+                        next(&mut r, Frame::Done(44));
+                        (End::Success(44), State::Complete(44))
+                    }
+                };
+                assert_eq!(r.winner(), Some(winner));
+                assert_eq!(r.ends(), [(loser, other), (winner, end)]);
+                assert_eq!(r.pages(), [page("draft", &published, state)]);
+                settled(&mut r, &u, &b);
+            }
+        }
+    }
+}
+
+#[test]
+fn both_requests_follow_the_committed_exchange_across_switches_without_replay() {
+    for instruction in ["", "  preserve\nÉ "] {
+        let (mut r, u, b) = setup(instruction);
+        settled(&mut r, &u, &b);
+        let mut history = Vec::new();
+        if !instruction.is_empty() {
+            history.push(Line::System(instruction.into()));
+        }
+        let mut requests = Vec::new();
+        let mut pages = Vec::new();
+        for (winner, loser, input, reply, n, prior_failure) in [
+            (Backup, Usual, "A?", "α", 1, false),
+            (Usual, Backup, "revise", "β\n", 0, true),
+            (Backup, Usual, "revise", "β\n", 3, false),
+            (Usual, Backup, " last ", "!!", 9, false),
+        ] {
+            let (a, z) = order(winner, &u, &b);
+            history.push(Line::User(input.into()));
+            requests.push(history.clone());
+            r.start(input.into());
+            assert_eq!(r.winner(), None);
+            assert!(r.ends().is_empty());
+            let mut open_pages = pages.clone();
+            open_pages.push(page(input, "", State::Writing));
+            assert_eq!(r.pages(), open_pages);
+            pending(&mut r);
+            for wire in [&u, &b] {
+                assert_eq!(wire.log().requests, requests);
+                assert!(wire.waiting());
+            }
+            let other = if prior_failure {
+                z.send(failed("not in history"));
+                pending(&mut r);
+                End::Failed("not in history".into())
+            } else {
+                End::Cancelled
+            };
+            let reads = a.log().reads;
+            a.feed(
+                [
+                    text(reply),
+                    text(" "),
+                    text(reply),
+                    Frame::Done(n),
+                    text("poison"),
+                ]
+                .map(Some),
+            );
+            for (i, fragment) in [reply, " ", reply].into_iter().enumerate() {
+                next(&mut r, text(fragment));
+                assert!(a.log().reads <= reads + i + 2, "excess lookahead");
+                assert_eq!(z.log().drops, requests.len());
+                assert_eq!(r.winner(), Some(winner));
+                assert_eq!(r.ends(), [(loser, other.clone())]);
+            }
+            next(&mut r, Frame::Done(n));
+            let answer = format!("{reply} {reply}");
+            pages.push(page(input, &answer, State::Complete(n)));
+            assert_eq!(r.pages(), pages);
+            history.push(Line::Assistant(answer));
+            assert_eq!(r.ends(), [(loser, other), (winner, End::Success(n))]);
+            for wire in [&u, &b] {
+                assert_eq!(wire.log().requests, requests);
+            }
+            settled(&mut r, &u, &b);
+        }
+    }
+}

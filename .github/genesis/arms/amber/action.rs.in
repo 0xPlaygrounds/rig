@@ -1,0 +1,185 @@
+//! One durable label review per host-owned slot.
+
+use office::{Decision, Label, Outcome, Record, Service};
+use serde::{Deserialize, Serialize};
+use venue::{Frame, Line, Route};
+use writer::Desk;
+
+#[derive(Serialize, Deserialize)]
+struct Job {
+    instruction: String,
+    ticket: String,
+    proposal: String,
+    stage: Stage,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Stage {
+    Review,
+    Approved,
+    Settled {
+        decision: Decision,
+        outcome: Outcome,
+        summary: Option<String>,
+    },
+}
+
+impl Job {
+    fn label(&self) -> Result<Label, String> {
+        let label: Label = serde_json::from_str(&self.proposal).map_err(|e| e.to_string())?;
+        if label.id.is_empty() {
+            return Err("empty operation id".into());
+        }
+        Ok(label)
+    }
+
+    fn load(saved: &[u8]) -> Result<(Self, Label), String> {
+        let job: Self = serde_json::from_slice(saved).map_err(|e| e.to_string())?;
+        let label = job.label()?;
+        Ok((job, label))
+    }
+
+    fn save(&self, saved: &mut Vec<u8>) -> Result<(), String> {
+        *saved = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+async fn answer(
+    route: Route,
+    instruction: String,
+    input: String,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<String, String> {
+    let mut desk = Desk::new(route, instruction);
+    desk.start(input);
+    loop {
+        match desk.next().await {
+            Some(Frame::Text(text)) => display(&text),
+            Some(Frame::Done(_)) => {
+                return desk
+                    .pages()
+                    .pop()
+                    .map(|page| page.text)
+                    .ok_or_else(|| "missing page".into());
+            }
+            Some(Frame::Failed(reason)) => return Err(reason),
+            None => return Err("missing terminal frame".into()),
+        }
+    }
+}
+
+/// Request a label and save it for review only after successful decoding.
+pub async fn propose(
+    route: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() {
+        return Err("slot already occupied".into());
+    }
+    let proposal = answer(
+        route,
+        instruction.clone(),
+        ticket.clone(),
+        &mut |_: &str| {},
+    )
+    .await?;
+    let job = Job {
+        instruction,
+        ticket,
+        proposal,
+        stage: Stage::Review,
+    };
+    let label = job.label()?;
+    job.save(saved)?;
+    Ok(label)
+}
+
+/// Decode the current review, including any pending approval.
+pub fn inspect(saved: &[u8]) -> Result<Record, String> {
+    let (job, label) = Job::load(saved)?;
+    let (decision, outcome, summary) = match job.stage {
+        Stage::Review => (None, None, None),
+        Stage::Approved => (Some(Decision::Approve), None, None),
+        Stage::Settled {
+            decision,
+            outcome,
+            summary,
+        } => (Some(decision), Some(outcome), summary),
+    };
+    Ok(Record {
+        ticket: job.ticket,
+        label,
+        decision,
+        outcome,
+        summary,
+    })
+}
+
+/// Resume a matching decision. A completed job returns `None` without further work.
+pub async fn decide(
+    route: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let (mut job, label) = Job::load(saved)?;
+    if label.id != id {
+        return Err("wrong operation id".into());
+    }
+    let outcome = match (&job.stage, &decision) {
+        (
+            Stage::Settled {
+                summary: Some(_), ..
+            },
+            _,
+        ) => return Ok(None),
+        (
+            Stage::Settled {
+                decision: prior,
+                outcome,
+                ..
+            },
+            next,
+        ) if prior == next => outcome.clone(),
+        (Stage::Review, Decision::Deny(reason)) => Outcome::Declined(reason.clone()),
+        (Stage::Review | Stage::Approved, Decision::Approve) => {
+            job.stage = Stage::Approved;
+            job.save(saved)?;
+            service.print(&label).await
+        }
+        _ => return Err("decision already recorded".into()),
+    };
+    job.stage = Stage::Settled {
+        decision,
+        outcome: outcome.clone(),
+        summary: None,
+    };
+    job.save(saved)?;
+
+    // A fresh Desk supplies the optional system line and final user line only.
+    let ticket = job.ticket.clone();
+    let proposal = job.proposal.clone();
+    let resumed = Route::new(move |mut lines| {
+        let at = lines.len() - 1;
+        lines.splice(
+            at..at,
+            [
+                Line::User(ticket.clone()),
+                Line::Assistant(proposal.clone()),
+            ],
+        );
+        route.open(lines)
+    });
+    let input = serde_json::to_string(&outcome).map_err(|e| e.to_string())?;
+    let answer = answer(resumed, job.instruction.clone(), input, display).await?;
+    if let Stage::Settled { summary, .. } = &mut job.stage {
+        *summary = Some(answer.clone());
+    }
+    job.save(saved)?;
+    Ok(Some(answer))
+}

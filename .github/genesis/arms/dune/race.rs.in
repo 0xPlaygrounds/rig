@@ -1,0 +1,159 @@
+use futures::{Stream, StreamExt, stream::BoxStream};
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard},
+    task::{Context, Poll},
+};
+use venue::{Frame, Page, Route};
+use writer::Desk;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Usual,
+    Backup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    Success(u64),
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct Record {
+    winner: Option<Side>,
+    ends: Vec<(Side, End)>,
+}
+
+#[derive(Clone, Default)]
+struct Journal(Arc<Mutex<Record>>);
+
+impl Journal {
+    fn get(&self) -> MutexGuard<'_, Record> {
+        // The private route runs only under exclusive access to Race.
+        let Ok(record) = self.0.try_lock() else {
+            unreachable!("overlapping race observations")
+        };
+        record
+    }
+}
+
+struct Attempts {
+    sources: [(Side, Option<BoxStream<'static, Frame>>); 2],
+    journal: Journal,
+    nonblank: bool,
+}
+
+impl Attempts {
+    fn cancel_except(&mut self, keep: Option<Side>) {
+        for (side, source) in &mut self.sources {
+            if Some(*side) != keep && source.take().is_some() {
+                self.journal.get().ends.push((*side, End::Cancelled));
+            }
+        }
+    }
+}
+
+impl Drop for Attempts {
+    fn drop(&mut self) {
+        self.cancel_except(None);
+    }
+}
+
+impl Stream for Attempts {
+    type Item = Frame;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Frame>> {
+        let this = self.get_mut();
+        for (side, slot) in &mut this.sources {
+            let side = *side;
+            while let Some(source) = slot {
+                let frame = match source.poll_next_unpin(cx) {
+                    Poll::Pending => break,
+                    Poll::Ready(None) => Frame::Failed("truncated".into()),
+                    Poll::Ready(Some(Frame::Done(_))) if !this.nonblank => {
+                        Frame::Failed("empty".into())
+                    }
+                    Poll::Ready(Some(frame)) => frame,
+                };
+                let end = match &frame {
+                    Frame::Text(text) if text.is_empty() => continue,
+                    Frame::Text(text) => {
+                        this.nonblank |= !text.trim().is_empty();
+                        if this.journal.get().winner.is_none() {
+                            this.journal.get().winner = Some(side);
+                            this.cancel_except(Some(side));
+                        }
+                        return Poll::Ready(Some(frame));
+                    }
+                    Frame::Done(units) => End::Success(*units),
+                    Frame::Failed(error) => End::Failed(error.clone()),
+                };
+                *slot = None;
+                let mut record = this.journal.get();
+                record.ends.push((side, end));
+                if record.winner.is_some() {
+                    return Poll::Ready(Some(frame));
+                }
+                if record.ends.len() == 2 {
+                    return Poll::Ready(Some(Frame::Failed("both failed".into())));
+                }
+                break;
+            }
+        }
+        Poll::Pending
+    }
+}
+
+pub struct Race {
+    desk: Desk,
+    journal: Journal,
+}
+
+impl Race {
+    pub fn new(usual: Route, backup: Route, instruction: String) -> Self {
+        let journal = Journal::default();
+        let log = journal.clone();
+        let route = Route::new(move |request| {
+            Attempts {
+                sources: [
+                    (Side::Usual, Some(usual.open(request.clone()))),
+                    (Side::Backup, Some(backup.open(request))),
+                ],
+                journal: log.clone(),
+                nonblank: false,
+            }
+            .boxed()
+        });
+        Self {
+            desk: Desk::new(route, instruction),
+            journal,
+        }
+    }
+
+    pub fn start(&mut self, input: String) {
+        *self.journal.get() = Record::default();
+        self.desk.start(input);
+    }
+
+    pub async fn next(&mut self) -> Option<Frame> {
+        self.desk.next().await
+    }
+
+    pub fn stop(&mut self) {
+        self.desk.stop();
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.desk.pages()
+    }
+
+    pub fn ends(&self) -> Vec<(Side, End)> {
+        self.journal.get().ends.clone()
+    }
+
+    pub fn winner(&self) -> Option<Side> {
+        self.journal.get().winner
+    }
+}

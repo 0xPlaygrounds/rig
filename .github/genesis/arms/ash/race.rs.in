@@ -1,0 +1,170 @@
+//! Race two private writing desks for one public draft.
+
+use std::{future::poll_fn, pin::pin, sync::Arc, task::Poll};
+use venue::{Frame, Line, Page, Route, State};
+use writer::Desk;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Usual,
+    Backup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    Success(u64),
+    Failed(String),
+    Cancelled,
+}
+
+struct Attempt {
+    side: Side,
+    route: Route,
+    live: Option<Desk>,
+}
+
+/// A shared transcript with fresh, independently cancellable attempts per turn.
+pub struct Race {
+    instruction: String,
+    attempts: [Attempt; 2],
+    pages: Vec<Page>,
+    ends: Vec<(Side, End)>,
+    winner: Option<Side>,
+}
+
+impl Race {
+    pub fn new(usual: Route, backup: Route, instruction: String) -> Self {
+        Self {
+            instruction,
+            attempts: [(Side::Usual, usual), (Side::Backup, backup)].map(|(side, route)| Attempt {
+                side,
+                route,
+                live: None,
+            }),
+            pages: Vec::new(),
+            ends: Vec::new(),
+            winner: None,
+        }
+    }
+
+    /// Start a fresh race or revise the last completed page.
+    pub fn start(&mut self, input: String) {
+        self.ends.clear();
+        self.winner = None;
+        let history: Arc<[Line]> = self
+            .pages
+            .iter()
+            .flat_map(|page| {
+                [
+                    Line::User(page.input.clone()),
+                    Line::Assistant(page.text.clone()),
+                ]
+            })
+            .collect();
+        for attempt in &mut self.attempts {
+            let history = history.clone();
+            let route = attempt.route.clone();
+            // A fresh desk supplies the optional instruction and the current user line.
+            let contextual = Route::new(move |mut request| {
+                let current = request.pop();
+                request.extend(history.iter().cloned());
+                request.extend(current);
+                route.open(request)
+            });
+            let mut desk = Desk::new(contextual, self.instruction.clone());
+            desk.start(input.clone());
+            attempt.live = Some(desk);
+        }
+        self.pages.push(Page {
+            input,
+            text: String::new(),
+            state: State::Writing,
+        });
+    }
+
+    /// Publish one fragment or terminal outcome. A dropped wait leaves the desks live.
+    pub async fn next(&mut self) -> Option<Frame> {
+        let page = self.pages.last_mut()?;
+        if page.state != State::Writing {
+            return None;
+        }
+        let frame = poll_fn(|cx| {
+            let mut pending = false;
+            // Desk retains the pending relay. Poll in priority order and stop at first text.
+            for attempt in &mut self.attempts {
+                let Some(desk) = &mut attempt.live else {
+                    continue;
+                };
+                let next = pin!(desk.next()).poll(cx);
+                let Poll::Ready(frame) = next else {
+                    pending = true;
+                    continue;
+                };
+                let cause = match frame {
+                    Some(Frame::Text(text)) => {
+                        self.winner = Some(attempt.side);
+                        return Poll::Ready(Frame::Text(text));
+                    }
+                    Some(Frame::Done(units)) if !page.text.trim().is_empty() => {
+                        attempt.live = None;
+                        self.ends.push((attempt.side, End::Success(units)));
+                        return Poll::Ready(Frame::Done(units));
+                    }
+                    Some(Frame::Done(_)) => "incomplete reply".to_owned(),
+                    Some(Frame::Failed(cause)) => cause,
+                    None => "truncated".to_owned(),
+                };
+                attempt.live = None;
+                self.ends.push((attempt.side, End::Failed(cause.clone())));
+                if self.winner.is_some() {
+                    return Poll::Ready(Frame::Failed(cause));
+                }
+            }
+            if pending {
+                Poll::Pending
+            } else {
+                Poll::Ready(Frame::Failed("both failed".into()))
+            }
+        })
+        .await;
+        match &frame {
+            Frame::Text(text) => {
+                page.text.push_str(text);
+                self.cancel_except(self.winner);
+            }
+            Frame::Done(units) => page.state = State::Complete(*units),
+            Frame::Failed(cause) => page.state = State::Failed(cause.clone()),
+        }
+        Some(frame)
+    }
+
+    fn cancel_except(&mut self, keep: Option<Side>) {
+        for attempt in &mut self.attempts {
+            if Some(attempt.side) != keep && attempt.live.take().is_some() {
+                self.ends.push((attempt.side, End::Cancelled));
+            }
+        }
+    }
+
+    /// Release all remaining provider work without another poll.
+    pub fn stop(&mut self) {
+        if let Some(page) = self.pages.last_mut()
+            && page.state == State::Writing
+        {
+            page.state = State::Interrupted;
+            self.cancel_except(None);
+        }
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.pages.clone()
+    }
+
+    pub fn ends(&self) -> Vec<(Side, End)> {
+        self.ends.clone()
+    }
+
+    pub fn winner(&self) -> Option<Side> {
+        self.winner
+    }
+}

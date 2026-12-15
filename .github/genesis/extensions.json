@@ -1,0 +1,98 @@
+{
+  "bare": {
+    "race": [
+      "writer"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ]
+  },
+  "amber": {
+    "race": [
+      "futures",
+      "writer"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ]
+  },
+  "bay": {
+    "race": [
+      "writer"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ]
+  },
+  "clay": {
+    "race": [
+      "futures",
+      "writer"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ]
+  },
+  "dune": {
+    "race": [
+      "futures",
+      "writer"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ]
+  },
+  "elm": {
+    "race": [
+      "futures",
+      "writer"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ]
+  },
+  "fog": {
+    "race": [
+      "futures",
+      "writer"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ]
+  },
+  "oak": {
+    "race": [
+      "futures",
+      "writer"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ]
+  },
+  "ash": {
+    "race": [
+      "writer"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ]
+  }
+}
