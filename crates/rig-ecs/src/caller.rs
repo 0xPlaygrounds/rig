@@ -132,7 +132,7 @@ impl AgentCaller {
     }
 
     /// Spawns an agent from `spec`, a child of the agent `parent` when
-    /// given, as a [`Spawner`](crate::spawn::Spawner) does, and returns its
+    /// given, as a [`Spawner`] does, and returns its
     /// id. It is idle until a message is sent to it. Refused for a tool in
     /// `spec.tools` the parent may not call.
     pub async fn spawn_agent(
@@ -241,7 +241,7 @@ fn dispatch(
     mut spawner: Spawner,
     mut commands: Commands,
 ) {
-    let find = |id: AgentId| id.find_in(&agents).ok_or(CallerError::AgentNotFound(id));
+    let find = |id: AgentId| id.find_in(agents).ok_or(CallerError::AgentNotFound(id));
     match job {
         Job::Spawn(mut spec, parent, answer) => {
             let result = scope.and_then(|scope| {

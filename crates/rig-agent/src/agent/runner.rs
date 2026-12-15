@@ -45,8 +45,6 @@ pub struct Running<O = ()> {
 }
 
 /// What remains with the driver after the input moves into the run.
-pub(crate) type Driver = AgentBuilder<RunTools>;
-
 #[derive(Clone)]
 pub(crate) struct RunTools {
     pub(crate) tool_server_handle: ToolServerHandle,
@@ -302,7 +300,7 @@ impl<S> AgentBuilder<S> {
 impl AgentBuilder<Running> {
     /// Move the durable state into the run, keeping only configuration and
     /// live tool bindings on the driver.
-    pub(crate) fn into_driver(self) -> (Driver, AgentRun) {
+    pub(crate) fn into_driver(self) -> (AgentBuilder<RunTools>, AgentRun) {
         let run = match self.stage.origin {
             RunOrigin::Resume(run) => run,
             RunOrigin::Prompt(prompt) => {

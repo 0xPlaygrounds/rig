@@ -36,7 +36,7 @@ use super::{
         ModelTurnFinished, OutcomeAction, ReasoningDelta, RunSettled, RunStart, SettledOutcome,
         StepEventKind, TextDelta, ToolCallDelta,
     },
-    runner::{Driver, RunOrigin},
+    runner::{RunOrigin, RunTools},
     telemetry::{build_chat_span, new_execute_tool_span},
 };
 use crate::run::{
@@ -579,7 +579,7 @@ pub(super) fn drive_agent(
 /// Call `on_run_settled` with `outcome` and the messages `run` committed,
 /// when a hook observes it.
 async fn settle_run(
-    runner: &Driver,
+    runner: &AgentBuilder<RunTools>,
     hook_ctx: &HookContext,
     run: &AgentRun,
     outcome: SettledOutcome<'_>,
@@ -623,7 +623,7 @@ async fn settle_run(
 /// its hooks and body run, then its accepted output items once its outcome
 /// hooks ran, and waits until each report is taken.
 pub(crate) fn drive_tool_calls<'a, F>(
-    runner: &'a Driver,
+    runner: &'a AgentBuilder<RunTools>,
     hook_ctx: &'a HookContext,
     run: &'a mut AgentRun,
     calls: Vec<PendingToolCall>,
@@ -897,7 +897,7 @@ impl DeltaBuffers {
 }
 
 fn finish_streaming(
-    runner: &Driver,
+    runner: &AgentBuilder<RunTools>,
     mut response: PromptResponse,
     choice: Vec<AssistantContent>,
     response_id: Option<String>,
@@ -934,7 +934,7 @@ enum ModelTurnDecision {
 /// Record content on advance or termination, never on retry. Unary telemetry
 /// uses the parked choice and streaming telemetry the scope's choice.
 async fn settle_model_turn(
-    runner: &Driver,
+    runner: &AgentBuilder<RunTools>,
     hook_ctx: &HookContext,
     run: &mut AgentRun,
     scope: &mut CompletionScope,
@@ -1009,7 +1009,7 @@ async fn settle_model_turn(
 /// through here; completions and tool calls have their own
 /// entry points because their denials have run-level meaning.
 pub(crate) async fn dispatch_effect(
-    runner: &Driver,
+    runner: &AgentBuilder<RunTools>,
     ctx: &HookContext,
     key: &rig_core::effect::HandlerKey,
     kind: EffectKind,
@@ -1088,7 +1088,7 @@ mod tests;
 /// divergence ends the run with its report; other failures are tool results.
 /// Records `gen_ai.tool.*` on the current span.
 pub(crate) async fn run_single_tool(
-    runner: &Driver,
+    runner: &AgentBuilder<RunTools>,
     ctx: &HookContext,
     tool_snapshot: &ToolCatalog,
     tool_call: &ToolCall,

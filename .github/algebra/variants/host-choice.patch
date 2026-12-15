@@ -76,7 +76,7 @@ index 76c93a0b4..4be734e36 100644
  use rig_core::Model;
  use rig_core::completion::Document;
 diff --git a/crates/rig-agent/src/agent/engine.rs b/crates/rig-agent/src/agent/engine.rs
-index 6ea1ee378..8a75f6fcb 100644
+index 6ea1ee378..28793de66 100644
 --- a/crates/rig-agent/src/agent/engine.rs
 +++ b/crates/rig-agent/src/agent/engine.rs
 @@ -17,7 +17,7 @@ use tracing::{Instrument, span::Id};
@@ -110,7 +110,12 @@ index 6ea1ee378..8a75f6fcb 100644
      Streaming,
  }
 
-@@ -85,6 +89,10 @@ pub(super) fn drive_agent(
+@@ -81,10 +85,14 @@ pub(super) enum Medium<'a> {
+ /// the run created receives run-level telemetry.
+ pub(super) fn drive_agent(
+     runner: AgentBuilder<Running>,
+-    medium: Medium<'_>,
++    mut medium: Medium<'_>,
      ambient: tracing::Span,
  ) -> impl Stream<Item = Result<DriveItem, (PromptError, Usage)>> {
      let streams = matches!(medium, Medium::Streaming);
@@ -240,6 +245,15 @@ index 6ea1ee378..8a75f6fcb 100644
                      // Resume cannot restore registration leases; bind advertised names
                      // to this process's current implementations.
                      if pending_tool_snapshot.is_none()
+@@ -534,7 +570,7 @@ pub(super) fn drive_agent(
+                 }
+                 AgentRunStep::Done(response) => {
+                     flush_entries!();
+-                    if let Medium::Unary(Some(reader)) = medium && !reader.accept(&response) {
++                    if let Medium::Unary(Some(reader)) = &mut medium && !reader.accept(&response) {
+                         // A custom deserializer can include model content in its error.
+                         fail!(PromptError::Provider(ProviderError::Response(
+                             "structured output rejected".to_owned(),
 @@ -558,7 +594,13 @@ pub(super) fn drive_agent(
                          }
                          agent_span.record_token_usage(&response.usage);
