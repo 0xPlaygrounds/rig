@@ -49,6 +49,7 @@ mod policy;
 
 pub use auth::{HttpCredentialSource, Signed, StaticBearer};
 pub use dyn_model::DynModel;
+use dyn_model::ErasedModel;
 pub use local::{Local, Step};
 pub use policy::{
     AcquirePermit, Backoff, Deadline, Fallback, Hedge, Limits, Permit, PermitPool, PolicyClock,
@@ -141,9 +142,8 @@ impl<W, T> Model<W, T> {
 
     /// Apply response [`Limits`] (such as `max_response_bytes`) to this model.
     #[must_use]
-    pub fn with_limits(mut self, limits: Limits) -> Self {
-        limits.apply(&mut self.plan);
-        self
+    pub fn with_limits(self, limits: Limits) -> Self {
+        self.layer(limits)
     }
 
     /// Replace the [`PolicyClock`] used by request layers and stream stall
@@ -192,25 +192,25 @@ where
         &self,
         request: &crate::completion::CompletionRequest,
     ) -> Result<(), crate::completion::CheckError> {
-        check_with(request, |request| self.dry_run(request))
+        check_with(request, self)
     }
 }
 
-/// The answer of `run`, a dry run of `request` without its messages, for
+/// A dry run of `request` on `model` without its messages, for
 /// [`Model::check`]. The run goes on past each refusal as under
 /// [`OnUnsupported::Ignore`](crate::completion::OnUnsupported::Ignore), so
 /// it meets every one; a request whose options are default stays default,
 /// so it is not checked against the catalog, as when it is sent.
-pub(crate) fn check_with(
+fn check_with(
     request: &crate::completion::CompletionRequest,
-    run: impl FnOnce(crate::completion::CompletionRequest) -> Result<(), ProviderError>,
+    model: &(impl ErasedModel<crate::operation::Completion> + ?Sized),
 ) -> Result<(), crate::completion::CheckError> {
     use crate::completion::{CheckError, OnUnsupported};
     let mut request = without_messages(request);
     if !request.options.is_default() {
         request.options.on_unsupported = Some(OnUnsupported::Ignore);
     }
-    match crate::completion::options::collect_refusals(|| run(request)) {
+    match crate::completion::options::collect_refusals(|| model.dry_run(request)) {
         (Err(error), _) => Err(CheckError::Invalid(error)),
         (Ok(()), refusals) if refusals.is_empty() => Ok(()),
         (Ok(()), refusals) => Err(CheckError::Unsupported(refusals)),
@@ -669,17 +669,6 @@ where
             .await
     }
 
-    /// `request` prepared and encoded as [`Self::call`] would, with nothing
-    /// sent.
-    pub(crate) fn dry_run(
-        &self,
-        request: <W::Op as Operation>::Request,
-    ) -> Result<(), ProviderError> {
-        let request = <W::Op as Operation>::prepare(request, &self.descriptor(&self.wire))?;
-        self.wire.encode(request, Mode::Unary)?;
-        Ok(())
-    }
-
     fn descriptor<'a>(&'a self, wire: &'a W) -> Descriptor<'a> {
         Descriptor {
             prepared: Some(&self.prepared),
@@ -958,27 +947,18 @@ where
         describe.name,
         serde_json::Value::Null,
     );
-    let origin = decoded
-        .outcome
+    // An error that ended the reply is already its last item.
+    let response = decoded.outcome.ok();
+    let origin = response
         .as_ref()
-        .map(|response| response.origin.clone())
-        .ok();
-    let relayed: Vec<Result<Relayed, ErrorReport>> = origin
-        .map(|origin| Ok(Relayed::Origin(origin)))
+        .map(|reply| Ok(Relayed::Origin(reply.origin.clone())));
+    let items = decoded
+        .items
         .into_iter()
-        .chain(decoded.items.into_iter().map(|item| match item {
-            Ok(item) => Ok(Relayed::Item(item)),
-            Err(error) => Err(ErrorReport::from(&error)),
-        }))
-        // An error that ended the reply is already its last item.
-        .chain(
-            decoded
-                .outcome
-                .ok()
-                .map(|response| Ok(Relayed::Done(std::sync::Arc::new(response)))),
-        )
-        .collect();
-    Box::pin(futures::stream::iter(relayed))
+        .map(|item| item.map(Relayed::Item).map_err(ErrorReport::from));
+    let end = response.map(|reply| Ok(Relayed::Done(Arc::new(reply))));
+    let frames: Vec<_> = origin.into_iter().chain(items).chain(end).collect();
+    Box::pin(futures::stream::iter(frames))
 }
 
 #[cfg(test)]

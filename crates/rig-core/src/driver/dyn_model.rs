@@ -11,38 +11,15 @@ use crate::streaming::Streamed;
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::{Capabilities, Descriptor, Mode, Operation, Wire};
 
-/// Object-safe mirror of the calls a [`Model`] answers, with the wire and
-/// transport fixed. Private: the only way to reach it is through
-/// [`DynModel`], which re-exposes the public surface.
-pub(crate) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
+/// The driver shared by static and erased model calls. A [`Model`] uses
+/// it directly. A [`DynModel`] holds a trait object with the same operation.
+pub(super) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
     fn describe(&self) -> Descriptor<'_>;
 
     fn open(&self, request: Op::Request, exchange: Exchange)
     -> Result<Streamed<Op>, ProviderError>;
 
     fn dry_run(&self, request: Op::Request) -> Result<(), ProviderError>;
-}
-
-impl<W, T> ErasedModel<W::Op> for Model<W, T>
-where
-    W: Wire,
-    T: Transport<W>,
-{
-    fn describe(&self) -> Descriptor<'_> {
-        self.wire.describe()
-    }
-
-    fn open(
-        &self,
-        request: <W::Op as Operation>::Request,
-        exchange: Exchange,
-    ) -> Result<Streamed<W::Op>, ProviderError> {
-        Model::open(self, request, exchange)
-    }
-
-    fn dry_run(&self, request: <W::Op as Operation>::Request) -> Result<(), ProviderError> {
-        Model::dry_run(self, request)
-    }
 }
 
 /// A model of one operation with its wire and transport erased. Clones share
@@ -193,7 +170,7 @@ impl DynModel<crate::operation::Completion> {
         &self,
         request: &crate::completion::CompletionRequest,
     ) -> Result<(), crate::completion::CheckError> {
-        super::check_with(request, |request| self.inner.dry_run(request))
+        super::check_with(request, self.inner.as_ref())
     }
 }
 
