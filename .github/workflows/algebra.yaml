@@ -117,3 +117,64 @@ jobs:
           path: ${{ runner.temp }}/out
           retention-days: 3
           if-no-files-found: error
+  client_trial:
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'refactor/turn-algebra'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      RIG_PROVIDER_TEST_MODE: replay
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check configured inference designs against actual example packages
+        shell: bash
+        run: |
+          src="$GITHUB_WORKSPACE/.github/algebra"
+          out="$RUNNER_TEMP/clients"
+          mkdir "$out"
+          cp -R "$src/meter" "$RUNNER_TEMP/meter"
+          cp Cargo.lock "$RUNNER_TEMP/meter/"
+          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
+          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
+          git worktree add --detach "$RUNNER_TEMP/client-tree" 5b2bf28e228e75e277538e98399a2b20d297d7f0
+          cd "$RUNNER_TEMP/client-tree"
+          programs=(
+            examples/agent/src/main.rs
+            examples/agent/src/bin/agent_prompt_chaining.rs
+            examples/agent/src/bin/agent_with_context.rs
+            examples/agent/src/bin/request_hook.rs
+            examples/agent_with_tools/src/main.rs
+            examples/agent_with_memory/src/main.rs
+            examples/agent_stream_chat/src/main.rs
+            examples/agent_evaluator_optimizer/src/main.rs
+            examples/multi_agent/src/main.rs
+            examples/extractor/src/main.rs
+          )
+          fail=0
+          for arm in original best direct grant recipe; do
+            if [[ $arm != original ]]; then git apply --index "$src/clients/$arm.patch"; fi
+            git ls-files -z '*.rs' ':!.github/**' | "$meter" --files-only --top=0 > "$out/$arm-library.tsv"
+            printf '%s\0' "${programs[@]}" | "$meter" --consumers --top=0 > "$out/$arm-client.tsv"
+            cargo check --locked --bins -p agent -p agent_with_tools -p agent_with_memory -p agent_stream_chat -p agent_evaluator_optimizer -p multi_agent -p extractor 2>&1 | tee "$out/$arm-check.log" || fail=1
+            cargo test --locked -p rig-agent --features derive,test-utils --no-fail-fast --lib --test integration 2>&1 | tee "$out/$arm.log" || fail=1
+            if [[ $arm != original ]]; then git apply --index -R "$src/clients/$arm.patch"; fi
+            git diff --exit-code HEAD
+          done
+          exit "$fail"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: client-trial
+          path: ${{ runner.temp }}/clients
+          retention-days: 3
+          if-no-files-found: error

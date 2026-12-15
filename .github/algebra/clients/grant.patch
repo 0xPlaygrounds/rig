@@ -1,0 +1,429 @@
+diff --git a/README.md b/README.md
+index c7cbb2b94..6342feae4 100644
+--- a/README.md
++++ b/README.md
+@@ -85,5 +85,5 @@ rig --model claude-code/claude-opus-5-5
+
+ Start with a model. Ask one question directly, keep a transcript with
+-`model.chat()`, or grant a Rust function as a tool with `model.with_tool`.
++`model.chat()`, or grant a Rust function as a tool with `model.agent`.
+ Switch providers by changing the model line.
+
+@@ -123,8 +123,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+     // Reads OPENAI_API_KEY.
+     let model = OpenAI::from_env()?.completion(openai::GPT_6_2_SOL);
+-    let agent = model.with_tool(Add)
+-        .preamble("Use your tools to answer.")
+-        .max_turns(2)
+-        .build();
++    let agent = model.agent(|a| a.tool(Add).preamble("Use your tools to answer.").max_turns(2));
+
+     let response = agent.prompt("What is 1234 + 4321?").await?;
+@@ -142,5 +139,5 @@ and the tool stay as they are.
+ - A dozen vector stores behind one interface. Pass `rig::vector_store::VectorSearchRequest::new("guide", 5)` to `top_n_ids` for the five nearest matches.
+ - `.tool(...)` registers typed tools, runtime callbacks or existing registrations. [`DynamicTool::typed`](examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
+-- Import `rig::ModelExt` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Use `model.with_tool(tool)` to configure an agent and `agent.prompt(input).stream()` for tool events and retry boundaries.
++- Import `rig::ModelExt` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Use `model.agent(|a| a.tool(tool))` for a reusable agent, `model.try_agent` for fallible setup and `agent.prompt(input).stream()` for tool events and retry boundaries.
+ - Use `model.drive(&mut run, &spec, &definitions).await?` for [externally answered tool calls](crates/rig-agent/README.md#the-run-protocol). A definition advertises work without granting the model a local executor.
+ - Use `model.chat()` or `builder.build_chat()` for [local chat](crates/rig-agent/README.md#local-chat) across text, typed and streamed prompts. Explicit history takes precedence over automatic memory.
+diff --git a/crates/rig-agent/README.md b/crates/rig-agent/README.md
+index 94bbd4d20..6b59ebaaf 100644
+--- a/crates/rig-agent/README.md
++++ b/crates/rig-agent/README.md
+@@ -21,5 +21,7 @@ println!("{}", answer.output);
+ `ModelExt` works on concrete and erased completion models. `model.ask(input)` and `model.extract::<T>(input)` send one logical request without an agent. Both require a normal stop and nonblank text. Extraction requests a native schema and checks it locally before deserialization, with no automatic correction. Use `model.call(input)` to inspect other finish reasons or non-text content.
+
+-For hooks, tools and policy use an agent. `agent.prompt(input).stream_text(display).await?` borrows each provisional fragment, including text that a later tool call or retry may supersede. For retry boundaries or tool events, consume `.stream()` instead.
++For hooks, tools and policy use an agent. `model.agent(|a| a.preamble("Be concise.").max_tokens(128))` configures it once, before any registrations are published. Use `model.try_agent` for fallible setup. An error drops the staged registrations without rolling back the callback's own effects. For a host's handler table or a named default model, start with `AgentBuilder::over_handlers` or `AgentBuilder::named_model` instead.
++
++`agent.prompt(input).stream_text(display).await?` borrows each provisional fragment, including text that a later tool call or retry may supersede. For retry boundaries or tool events, consume `.stream()` instead.
+
+ `AgentBuilder::tool` accepts a typed `Tool`, a `DynamicTool` or a `RegisteredTool`. Use `tools` for an iterator. The live server and `ToolSet` accept the same inputs through `add_tool`. A retrievable tool still needs `add_retrieved_tool` to capture its embedding.
+@@ -39,5 +41,5 @@ fn brief<S>(settings: AgentBuilder<S>) -> AgentBuilder<S> {
+ ```
+
+-`brief(AgentBuilder::new(model)).build()` sets defaults. `brief(agent.prompt(input)).await?` applies the policy once. Whole option sets still replace defaults on the builder and overlay them on the run.
++`model.agent(|a| brief(a))` sets defaults. `brief(agent.prompt(input)).await?` applies the policy once. Whole option sets still replace defaults on the builder and overlay them on the run.
+
+ ## Local chat
+diff --git a/crates/rig-agent/src/agent/builder.rs b/crates/rig-agent/src/agent/builder.rs
+index a0e875d17..d527517cd 100644
+--- a/crates/rig-agent/src/agent/builder.rs
++++ b/crates/rig-agent/src/agent/builder.rs
+@@ -11,4 +11,5 @@
+ //! ```
+
++use std::marker::PhantomData;
+ use std::sync::{Arc, OnceLock};
+
+@@ -98,5 +99,10 @@ enum Binding {
+ /// owners to avoid replacing each other's bindings. The explicit owner takes
+ /// precedence over the agent name, then a generated `agent#<n>` label.
+-pub struct Building {
++///
++/// Only a standalone builder (`'static`) can publish its registrations.
++/// [`ModelExt::agent`](super::ModelExt::agent) lends a fresh scope for setup.
++pub struct Building<'scope> {
++    // Invariance keeps a standalone builder from replacing the one in scope.
++    scope: PhantomData<fn(&'scope ()) -> &'scope ()>,
+     /// The tools added through the builder.
+     tools: ToolServer,
+@@ -108,5 +114,5 @@ pub struct Building {
+ }
+
+-impl AgentBuilder {
++impl AgentBuilder<Building<'_>> {
+     /// Name the agent.
+     pub fn name(mut self, name: impl Into<String>) -> Self {
+@@ -289,5 +295,7 @@ impl AgentBuilder {
+         self
+     }
++}
+
++impl AgentBuilder {
+     /// Build the agent.
+     pub fn build(self) -> Agent {
+@@ -370,4 +378,5 @@ impl AgentBuilder {
+             config: AgentConfig::new(handlers, Key::new_unchecked(model)),
+             stage: Building {
++                scope: PhantomData,
+                 tools: ToolServer::new(),
+                 shared: None,
+@@ -378,5 +387,7 @@ impl AgentBuilder {
+         }
+     }
++}
+
++impl AgentBuilder<Building<'_>> {
+     /// Use a pre-existing shared registry; tools added through the builder
+     /// join it at build.
+diff --git a/crates/rig-agent/src/agent/builder/tests.rs b/crates/rig-agent/src/agent/builder/tests.rs
+index 389322c72..7f7d4d32a 100644
+--- a/crates/rig-agent/src/agent/builder/tests.rs
++++ b/crates/rig-agent/src/agent/builder/tests.rs
+@@ -26,4 +26,28 @@ async fn one_policy_applies_to_defaults_or_just_one_run() {
+ }
+
++#[test]
++fn a_failed_setup_never_publishes_its_grants() {
++    use crate::ModelExt;
++
++    let shared = ToolServer::new().tool(MockSubtractTool).run();
++    let result = Model::text("unused").try_agent(|a| {
++        let _pending = a.tool(MockAddTool).tool_server_handle(shared.clone());
++        Err(42)
++    });
++    assert!(matches!(result, Err(42)));
++    assert_eq!(shared.snapshot().names().collect::<Vec<_>>(), ["subtract"]);
++
++    let agent = Model::text("unused").agent(|a| {
++        let configured = a.tool(MockAddTool).tool_server_handle(shared.clone());
++        assert_eq!(shared.snapshot().names().collect::<Vec<_>>(), ["subtract"]);
++        configured.name("calculator")
++    });
++    assert_eq!(agent.model_key().as_str(), "calculator/model:default");
++    assert_eq!(
++        shared.snapshot().names().collect::<Vec<_>>(),
++        ["subtract", "add"]
++    );
++}
++
+ /// Tools added through the builder join a shared registry at build, after
+ /// the ones it already holds.
+diff --git a/crates/rig-agent/src/agent/chat.rs b/crates/rig-agent/src/agent/chat.rs
+index 9448e2f7f..f8633a0f7 100644
+--- a/crates/rig-agent/src/agent/chat.rs
++++ b/crates/rig-agent/src/agent/chat.rs
+@@ -19,5 +19,5 @@ use serde::de::DeserializeOwned;
+
+ use super::{
+-    Agent, AgentBuilder, CompletionCall, PromptResponse, Running, TypedPromptResponse,
++    Agent, AgentBuilder, Building, CompletionCall, PromptResponse, Running, TypedPromptResponse,
+     typed::decode_native,
+ };
+@@ -29,5 +29,5 @@ use crate::run::{
+
+ /// Direct prompts and explicit tool grants for concrete and erased completion models.
+-/// Only [`Self::with_tool`] installs an agent runtime.
++/// Use [`Self::agent`] for a reusable runtime or [`Self::with_tool`] to start a builder.
+ ///
+ /// ```no_run
+@@ -113,4 +113,46 @@ pub trait ModelExt: Into<DynModel<Completion>> {
+     }
+
++    /// Configure this model once and register the returned settings as a reusable agent.
++    /// The callback can set defaults and stage tools, routes and hooks, but cannot
++    /// publish those registrations itself or substitute a different builder.
++    ///
++    /// ```
++    /// use rig_agent::{Agent, ModelExt};
++    /// fn concise(model: impl ModelExt) -> Agent {
++    ///     model.agent(|a| a.preamble("Be concise.").max_tokens(128))
++    /// }
++    /// ```
++    ///
++    /// ```compile_fail
++    /// use rig_agent::{Agent, ModelExt};
++    /// fn substitute(model: impl ModelExt, other: rig_agent::AgentBuilder) -> Agent {
++    ///     model.agent(|_| other)
++    /// }
++    /// ```
++    fn agent(
++        self,
++        configure: impl for<'a> FnOnce(AgentBuilder<Building<'a>>) -> AgentBuilder<Building<'a>>,
++    ) -> Agent {
++        configure(AgentBuilder::new(self)).build()
++    }
++
++    /// Configure an agent as in [`Self::agent`], publishing registrations only on success.
++    /// Returns the callback's error unchanged. Effects of the callback itself are not undone.
++    ///
++    /// ```compile_fail
++    /// use rig_agent::{Agent, ModelExt};
++    /// fn publish_before_error(model: impl ModelExt) -> Result<Agent, Agent> {
++    ///     model.try_agent(|a| Err(a.build()))
++    /// }
++    /// ```
++    fn try_agent<E>(
++        self,
++        configure: impl for<'a> FnOnce(
++            AgentBuilder<Building<'a>>,
++        ) -> Result<AgentBuilder<Building<'a>>, E>,
++    ) -> Result<Agent, E> {
++        Ok(configure(AgentBuilder::new(self))?.build())
++    }
++
+     /// Grant a tool and configure an agent. Set [`AgentBuilder::max_turns`] to
+     /// allow a follow-up request after a tool result. The default is one call.
+diff --git a/crates/rig-agent/src/agent/settings.rs b/crates/rig-agent/src/agent/settings.rs
+index c0777eed7..fc888c900 100644
+--- a/crates/rig-agent/src/agent/settings.rs
++++ b/crates/rig-agent/src/agent/settings.rs
+@@ -27,5 +27,5 @@ use super::{Building, completion::AgentConfig, hook::AgentHook};
+ #[derive(Clone)]
+ #[must_use = "settings do nothing until built or run"]
+-pub struct AgentBuilder<S = Building> {
++pub struct AgentBuilder<S = Building<'static>> {
+     pub(crate) config: AgentConfig,
+     /// What only this stage holds.
+diff --git a/examples/agent/src/bin/agent_prompt_chaining.rs b/examples/agent/src/bin/agent_prompt_chaining.rs
+index e60efbb1d..ad835bf48 100644
+--- a/examples/agent/src/bin/agent_prompt_chaining.rs
++++ b/examples/agent/src/bin/agent_prompt_chaining.rs
+@@ -4,5 +4,4 @@
+
+ use anyhow::Result;
+-use rig::operation::Completion;
+ use rig::prelude::*;
+ use rig::providers::openai::{self, OpenAI};
+@@ -14,10 +13,10 @@ const ADDER_PREAMBLE: &str =
+     "Add 1000 to the number you receive, unless it is 0. Return only the final number.";
+
+-fn build_rng_agent(model: impl Into<DynModel<Completion>>) -> rig::agent::Agent {
+-    AgentBuilder::new(model).preamble(RNG_PREAMBLE).build()
++fn build_rng_agent(model: impl ModelExt) -> Agent {
++    model.agent(|a| a.preamble(RNG_PREAMBLE))
+ }
+
+-fn build_adder_agent(model: impl Into<DynModel<Completion>>) -> rig::agent::Agent {
+-    AgentBuilder::new(model).preamble(ADDER_PREAMBLE).build()
++fn build_adder_agent(model: impl ModelExt) -> Agent {
++    model.agent(|a| a.preamble(ADDER_PREAMBLE))
+ }
+
+diff --git a/examples/agent/src/bin/agent_with_context.rs b/examples/agent/src/bin/agent_with_context.rs
+index f124becb3..9e0ec01b7 100644
+--- a/examples/agent/src/bin/agent_with_context.rs
++++ b/examples/agent/src/bin/agent_with_context.rs
+@@ -4,5 +4,5 @@
+
+ use anyhow::Result;
+-use rig::agent::AgentBuilder;
++use rig::ModelExt;
+ use rig::providers::cohere::{COMMAND_A_03_2025, Cohere};
+
+@@ -19,11 +19,5 @@ async fn main() -> Result<()> {
+     let cohere = Cohere::from_env()?;
+     let model = cohere.completion(COMMAND_A_03_2025);
+-    let agent = CONTEXT_DOCS
+-        .iter()
+-        .copied()
+-        .fold(AgentBuilder::new(model), |builder, doc| {
+-            builder.context(doc)
+-        })
+-        .build();
++    let agent = model.agent(|a| CONTEXT_DOCS.into_iter().fold(a, |a, doc| a.context(doc)));
+
+     let response = agent.prompt(CONTEXT_PROMPT).await?.output();
+diff --git a/examples/agent/src/bin/request_hook.rs b/examples/agent/src/bin/request_hook.rs
+index 2bf7beffd..21881f32a 100644
+--- a/examples/agent/src/bin/request_hook.rs
++++ b/examples/agent/src/bin/request_hook.rs
+@@ -140,7 +140,7 @@ impl AgentHook for TurnCounterHook {
+ #[tokio::main]
+ async fn main() -> Result<()> {
+-    let agent = AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_4O))
+-        .preamble("You are a comedian here to entertain the user using humour and jokes.")
+-        .build();
++    let agent = OpenAI::from_env()?.completion(openai::GPT_4O).agent(|a| {
++        a.preamble("You are a comedian here to entertain the user using humour and jokes.")
++    });
+
+     // Attach four hooks. They run in registration order on every event; the two
+diff --git a/examples/agent/src/main.rs b/examples/agent/src/main.rs
+index 855f10e94..2cee33a14 100644
+--- a/examples/agent/src/main.rs
++++ b/examples/agent/src/main.rs
+@@ -12,7 +12,7 @@ const PROMPT: &str = "Entertain me!";
+ #[tokio::main]
+ async fn main() -> Result<()> {
+-    let agent = AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_4O))
+-        .preamble(PREAMBLE)
+-        .build();
++    let agent = OpenAI::from_env()?
++        .completion(openai::GPT_4O)
++        .agent(|a| a.preamble(PREAMBLE));
+
+     let response = agent.prompt(PROMPT).await?.output();
+diff --git a/examples/agent_evaluator_optimizer/src/main.rs b/examples/agent_evaluator_optimizer/src/main.rs
+index ba72548fe..e930c05c5 100644
+--- a/examples/agent_evaluator_optimizer/src/main.rs
++++ b/examples/agent_evaluator_optimizer/src/main.rs
+@@ -28,6 +28,6 @@ async fn main() -> Result<(), anyhow::Error> {
+     let model = openai_client.completion(openai::GPT_4O).erase();
+
+-    let generator_agent = AgentBuilder::new(model.clone())
+-        .preamble(
++    let generator_agent = model.clone().agent(|a| {
++        a.preamble(
+             "
+             Your goal is to complete the task based on <user input>. If there are feedback
+@@ -43,5 +43,5 @@ async fn main() -> Result<(), anyhow::Error> {
+         ",
+         )
+-        .build();
++    });
+
+     let evaluator_agent = AgentBuilder::new(model)
+diff --git a/examples/agent_stream_chat/src/main.rs b/examples/agent_stream_chat/src/main.rs
+index f2c39c1d3..ba2f63e7b 100644
+--- a/examples/agent_stream_chat/src/main.rs
++++ b/examples/agent_stream_chat/src/main.rs
+@@ -19,7 +19,7 @@ fn sample_history() -> Vec<Message> {
+ #[tokio::main]
+ async fn main() -> Result<()> {
+-    let agent = AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_4O))
+-        .preamble(PREAMBLE)
+-        .build();
++    let agent = OpenAI::from_env()?
++        .completion(openai::GPT_4O)
++        .agent(|a| a.preamble(PREAMBLE));
+
+     let history = sample_history();
+diff --git a/examples/agent_with_memory/src/main.rs b/examples/agent_with_memory/src/main.rs
+index 342540a2a..f08313e91 100644
+--- a/examples/agent_with_memory/src/main.rs
++++ b/examples/agent_with_memory/src/main.rs
+@@ -16,7 +16,7 @@ use rig::providers::openai::{self, OpenAI};
+ async fn main() -> Result<()> {
+     let streamed = std::env::args().any(|arg| arg == "--stream");
+-    let agent = AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_4O))
+-        .preamble("You are a helpful assistant with persistent memory.")
+-        .build();
++    let agent = OpenAI::from_env()?
++        .completion(openai::GPT_4O)
++        .agent(|a| a.preamble("You are a helpful assistant with persistent memory."));
+
+     let store = rig::memory::MemoryStore::default();
+diff --git a/examples/agent_with_tools/src/main.rs b/examples/agent_with_tools/src/main.rs
+index 24ae0a289..8c94ea837 100644
+--- a/examples/agent_with_tools/src/main.rs
++++ b/examples/agent_with_tools/src/main.rs
+@@ -16,22 +16,24 @@ struct OperationArgs {
+ #[tokio::main]
+ async fn main() -> Result<()> {
+-    let agent = AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_4O))
+-        .preamble(
+-            "You are a calculator here to help the user perform arithmetic operations. \
+-             You must use the provided tools before answering.",
+-        )
+-        .tools([
+-            DynamicTool::typed("add", "Add x and y", |a: OperationArgs| async move {
+-                Ok(a.x + a.y)
+-            })?,
+-            DynamicTool::typed(
+-                "subtract",
+-                "Subtract y from x",
+-                |a: OperationArgs| async move { Ok(a.x - a.y) },
+-            )?,
+-        ])
+-        .max_tokens(1024)
+-        .max_turns(2)
+-        .build();
++    let agent = OpenAI::from_env()?
++        .completion(openai::GPT_4O)
++        .try_agent::<anyhow::Error>(|a| {
++            Ok(a.preamble(
++                "You are a calculator here to help the user perform arithmetic operations. \
++                 You must use the provided tools before answering.",
++            )
++            .tools([
++                DynamicTool::typed("add", "Add x and y", |a: OperationArgs| async move {
++                    Ok(a.x + a.y)
++                })?,
++                DynamicTool::typed(
++                    "subtract",
++                    "Subtract y from x",
++                    |a: OperationArgs| async move { Ok(a.x - a.y) },
++                )?,
++            ])
++            .max_tokens(1024)
++            .max_turns(2))
++        })?;
+
+     let response = agent.prompt("Calculate 2 - 5.").await?.output();
+diff --git a/examples/multi_agent/src/main.rs b/examples/multi_agent/src/main.rs
+index f903a2706..73b2d45b4 100644
+--- a/examples/multi_agent/src/main.rs
++++ b/examples/multi_agent/src/main.rs
+@@ -3,9 +3,4 @@ use rig::integrations::cli_chatbot::ChatBot;
+ use rig::prelude::*;
+ use rig::providers::openai::{self, OpenAI};
+-use rig::{
+-    agent::{Agent, AgentBuilder},
+-    completion::Message,
+-    tool::Tool,
+-};
+ use serde::Deserialize;
+ use serde_json::json;
+@@ -76,15 +71,15 @@ async fn main() -> Result<(), anyhow::Error> {
+     let model = openai_client.completion(openai::GPT_4O).erase();
+
+-    let translator_agent = AgentBuilder::new(model.clone())
+-                .preamble(
+-                    "You are a translator assistant that will translate any input text into english. \
+-                    If the text is already in english, simply respond with the original text but fix any mistakes (grammar, syntax, etc.)."
+-                )
+-                .build();
++    let translator_agent = model.clone().agent(|a| {
++        a.preamble(
++            "You are a translator assistant that will translate any input text into english. \
++             If the text is already in english, simply respond with the original text but fix any mistakes (grammar, syntax, etc.).",
++        )
++    });
+
+     let translator_tool = TranslatorTool(translator_agent);
+
+-    let multi_agent_system = AgentBuilder::new(model)
+-        .preamble(format!(
++    let multi_agent_system = model.agent(|a| {
++        a.preamble(format!(
+             "You are a helpful assistant that can work with text in any language. \
+             When you receive input that is not in English, or contains grammatical errors \
+@@ -93,5 +88,5 @@ async fn main() -> Result<(), anyhow::Error> {
+         ))
+         .tool(translator_tool)
+-        .build();
++    });
+
+     // Spin up a CLI chatbot using the multi-agent system
