@@ -35,20 +35,20 @@ async fn batch_multi_extract_chain() -> Result<()> {
         |cassette| async move {
             let client = cassette.openai;
             let names_extractor =
-                rig::extractor::ExtractorBuilder::<Names>::new(client.completion(openai::GPT_4O_MINI))
+                rig::AgentBuilder::new(client.completion(openai::GPT_4O_MINI))
+                    .extractor::<Names>()
                     .append_preamble("Extract names from the given text.")
-                    .retries(2)
-                    .build();
+                    .retries(2);
             let topics_extractor =
-                rig::extractor::ExtractorBuilder::<Topics>::new(client.completion(openai::GPT_4O_MINI))
+                rig::AgentBuilder::new(client.completion(openai::GPT_4O_MINI))
+                    .extractor::<Topics>()
                     .append_preamble("Extract topics from the given text.")
-                    .retries(2)
-                    .build();
+                    .retries(2);
             let sentiment_extractor =
-                rig::extractor::ExtractorBuilder::<Sentiment>::new(client.completion(openai::GPT_4O_MINI))
+                rig::AgentBuilder::new(client.completion(openai::GPT_4O_MINI))
+                    .extractor::<Sentiment>()
                     .append_preamble("Extract sentiment and confidence from the given text.")
-                    .retries(2)
-                    .build();
+                    .retries(2);
 
             // Fan out each input to the three extractors concurrently
             // (`try_join!`), and run up to four inputs at a time

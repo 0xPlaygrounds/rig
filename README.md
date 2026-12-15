@@ -106,6 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent = AgentBuilder::new(model)
         .preamble("Use your tools to answer.")
         .tool(Add)
+        .default_max_turns(2)
         .build();
 
     let response = agent.prompt("What is 1234 + 4321?").await?;
@@ -127,8 +128,21 @@ and the tool stay as they are.
 - OpenTelemetry GenAI conventions.
 - `rig-core` and `rig-agent` build for browser WASM.
 
-Integrations such as vector stores, local models and saved conversations are
-Cargo features, for example `cargo add rig --features memory,fastembed`.
+For a model without tools, start with `let agent = Agent::new(model);`.
+Use `agent.prompt(input).typed::<Answer>().await?` for native structured output
+or `agent.extractor::<Answer>()` for reusable extraction through a `submit` tool.
+
+To collect a streamed answer, use
+`rig::agent::PromptResponse::from_stream(agent.prompt(input).stream()).await?`.
+The final response includes the messages to append to caller-owned history.
+
+The `agent` feature includes `rig::memory`. For example, give an agent builder
+`.memory(rig::memory::MemoryStore::default()).conversation("desk")` to keep
+accepted exchanges across text, typed and streamed prompts. A rejected typed
+answer does not become the next prompt's history. Enable `memory` separately
+for database session stores or to use memory without agents.
+
+Vector stores and local models are Cargo features, for example `cargo add rig --features memory,fastembed`.
 [docs.rs lists every feature](https://docs.rs/crate/rig/latest/features).
 For scoped SQLite or PostgreSQL sessions, see [rig-memory](crates/rig-memory)
 and the [rig-ecs persistence guide](crates/rig-ecs#rig-ecs).

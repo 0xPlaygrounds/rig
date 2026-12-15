@@ -22,7 +22,8 @@ async fn test_azure_structured_output() -> anyhow::Result<()> {
         .build();
 
     let result: Person = agent
-        .prompt_typed("Hello! My name is John Doe and I'm 54 years old.")
+        .prompt("Hello! My name is John Doe and I'm 54 years old.")
+        .typed()
         .await?
         .output;
 

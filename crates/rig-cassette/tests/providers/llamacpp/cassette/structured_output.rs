@@ -55,7 +55,8 @@ async fn structured_output_smoke() {
             let agent = rig::AgentBuilder::new(client.completion(CASSETTE_MODEL)).build();
 
             let response: SmokeStructuredOutput = agent
-                .prompt_typed(STRUCTURED_OUTPUT_PROMPT)
+                .prompt(STRUCTURED_OUTPUT_PROMPT)
+                .typed()
                 .await
                 .expect("structured output prompt should succeed")
                 .output;
@@ -76,9 +77,10 @@ async fn prompt_typed_extended_details_structured_output() {
             .build();
 
         let extended = agent
-            .prompt_typed::<WeatherForecast>(
+            .prompt(
                 "Return JSON weather data for Los Angeles with fields city, current.temperature_f, current.humidity_pct, and current.description.",
             )
+            .typed::<WeatherForecast>()
             .await
             .expect("extended prompt_typed should succeed");
         assert_weather_forecast(&extended.output, &["los angeles", "la"]);

@@ -7,7 +7,6 @@ use rig::bedrock::{
     completion::{self, Converse},
     image::{self as bedrock_image, Images},
 };
-use rig::extractor::ExtractorBuilder;
 
 pub(crate) const BEDROCK_COMPLETION_MODEL: &str = completion::AMAZON_NOVA_LITE;
 pub(crate) const BEDROCK_IMAGE_MODEL: &str = bedrock_image::AMAZON_NOVA_CANVAS;
@@ -36,18 +35,6 @@ impl Bedrock {
 
     pub(crate) fn agent(&self, model: &str) -> AgentBuilder {
         AgentBuilder::new(self.completion(model))
-    }
-
-    pub(crate) fn extractor<T>(&self, model: &str) -> ExtractorBuilder<T>
-    where
-        T: schemars::JsonSchema
-            + serde::de::DeserializeOwned
-            + serde::Serialize
-            + Send
-            + Sync
-            + 'static,
-    {
-        ExtractorBuilder::new(self.completion(model))
     }
 }
 

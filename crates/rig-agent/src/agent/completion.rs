@@ -10,7 +10,6 @@
 
 use super::hook::{HookStack, RequestPatch};
 use super::runner::AgentRunner;
-use super::typed::TypedOutput;
 use crate::handlers::{Handle, Handlers};
 use crate::run::{AgentRun, spec::RunSpec};
 use crate::{
@@ -314,6 +313,12 @@ impl AgentConfig {
 }
 
 impl Agent {
+    /// Use `model` for prompts with the default configuration and a private handler table.
+    /// Use [`AgentBuilder`](super::AgentBuilder) to register tools or routes before first use.
+    pub fn new(model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>) -> Self {
+        super::AgentBuilder::new(model).build()
+    }
+
     /// Return serializable request settings and run policy, excluding live models,
     /// tools, and hooks.
     pub fn run_spec(&self) -> RunSpec {
@@ -544,35 +549,7 @@ impl Agent {
         chat_history.extend(response.messages.iter().cloned());
         Ok(response)
     }
-
-    /// Run `prompt` and deserialize the accepted structured response as `T`.
-    ///
-    /// The JSON schema for `T` is generated and sent to the provider as the
-    /// run's structured-output schema. Providers that support native structured
-    /// outputs constrain the model's response to match it.
-    ///
-    /// ```no_run
-    /// # async fn example(agent: rig_agent::Agent) -> Result<(), Box<dyn std::error::Error>> {
-    /// #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-    /// struct WeatherForecast { city: String, temperature_f: f64 }
-    /// let forecast = agent
-    ///     .prompt_typed::<WeatherForecast>("What's the weather in NYC?")
-    ///     .max_turns(3)
-    ///     .await?
-    ///     .output;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn prompt_typed<T>(&self, prompt: impl Into<Message>) -> AgentRunner<TypedOutput<T>>
-    where
-        T: JsonSchema + DeserializeOwned + WasmCompatSend,
-    {
-        AgentRunner::native(self, prompt)
-    }
 }
-
-use schemars::JsonSchema;
-use serde::de::DeserializeOwned;
 
 #[cfg(test)]
 mod request_identity_tests;

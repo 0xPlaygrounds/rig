@@ -95,7 +95,8 @@ async fn prompt_typed_with_tool_call_roundtrip() -> Result<()> {
         // The tool call needs a second turn to become an answer; the default
         // is one, which is why this cell had never passed.
         let response: WeatherResponse = agent
-            .prompt_typed("Hello, whats the weather in London?")
+            .prompt("Hello, whats the weather in London?")
+            .typed()
             .max_turns(4)
             .await?.output;
 

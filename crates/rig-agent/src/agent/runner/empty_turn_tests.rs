@@ -8,7 +8,6 @@ use serde_json::json;
 use crate::{
     agent::{AgentBuilder, AgentHook, DispatchAction, DispatchEvent, HookContext},
     completion::Message,
-    extractor::ExtractorBuilder,
     test_utils::{MockStreamEvent, MockTurn},
 };
 use rig_core::Model;
@@ -94,7 +93,7 @@ async fn a_streamed_run_rejects_each_empty_piece_before_the_provider() {
 #[tokio::test]
 async fn an_extraction_rejects_empty_input_before_the_provider() {
     let model = Model::from_turns([MockTurn::text("unreachable")]);
-    let extractor = ExtractorBuilder::<serde_json::Value>::new(model.clone()).build();
+    let extractor = AgentBuilder::new(model.clone()).extractor::<serde_json::Value>();
     let error = extractor
         .extract(parsed(json!({"role": "user", "content": []})))
         .await

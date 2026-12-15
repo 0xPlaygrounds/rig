@@ -21,14 +21,12 @@ const STEP_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 fn build_counter_extractor(
     model: impl Into<DynModel<Completion>>,
 ) -> rig::extractor::Extractor<Counter> {
-    rig::extractor::ExtractorBuilder::new(model)
-        .append_preamble(
-            "
+    Agent::new(model).extractor::<Counter>().append_preamble(
+        "
             Add a random whole number between 1 and 64 to the number you receive.
             Return only the updated number.
         ",
-        )
-        .build()
+    )
 }
 
 #[tokio::main]

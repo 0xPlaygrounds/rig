@@ -40,21 +40,18 @@ async fn batch_multi_extract_chain() -> Result<()> {
         CassetteSpec::new("multi_extract/batch_multi_extract_chain").unordered(),
         |client| async move {
             let model = CASSETTE_MODEL;
-            let names_extractor =
-                rig::extractor::ExtractorBuilder::<Names>::new(client.completion(model))
-                    .append_preamble("Extract names from the given text.")
-                    .retries(2)
-                    .build();
-            let topics_extractor =
-                rig::extractor::ExtractorBuilder::<Topics>::new(client.completion(model))
-                    .append_preamble("Extract topics from the given text.")
-                    .retries(2)
-                    .build();
-            let sentiment_extractor =
-                rig::extractor::ExtractorBuilder::<Sentiment>::new(client.completion(model))
-                    .append_preamble("Extract sentiment and confidence from the given text.")
-                    .retries(2)
-                    .build();
+            let names_extractor = rig::AgentBuilder::new(client.completion(model))
+                .extractor::<Names>()
+                .append_preamble("Extract names from the given text.")
+                .retries(2);
+            let topics_extractor = rig::AgentBuilder::new(client.completion(model))
+                .extractor::<Topics>()
+                .append_preamble("Extract topics from the given text.")
+                .retries(2);
+            let sentiment_extractor = rig::AgentBuilder::new(client.completion(model))
+                .extractor::<Sentiment>()
+                .append_preamble("Extract sentiment and confidence from the given text.")
+                .retries(2);
 
             let inputs = vec![
                 "Screw you Putin!",

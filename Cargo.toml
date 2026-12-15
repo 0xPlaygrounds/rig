@@ -504,7 +504,7 @@ default = ["rig-core/default", "reqwest", "agent", "derive", "rustls", "cli"]
 # The `rig` binary, the launcher of the rig coding agent (rig-cli). On wasm it
 # adds nothing.
 cli = ["dep:rig-cli"]
-agent = ["dep:rig-agent", "rig-cassette?/agent"]
+agent = ["dep:rig-agent", "dep:rig-memory", "rig-cassette?/agent"]
 # `rig::cassette`: effect-log recording and replay. With `agent`, also the
 # classic-agent adapter (`rig::cassette::agent`).
 cassette = ["dep:rig-cassette"]

@@ -6,7 +6,7 @@ use std::sync::{
 use serde_json::json;
 
 use super::*;
-use crate::agent::{HookAction, HookContext, OutcomeAction, OutcomeEvent, RetryRequest};
+use crate::agent::{AgentHook, HookAction, HookContext, OutcomeAction, OutcomeEvent, RetryRequest};
 use crate::completion::{PromptError, StructuredOutputError, Usage};
 use crate::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig_core::Model;
@@ -27,7 +27,7 @@ fn usage(total_tokens: u64) -> Usage {
 }
 
 fn extractor(model: Model<MockScript, MockRuntime>, retries: usize) -> Extractor<Person> {
-    ExtractorBuilder::new(model).retries(retries).build()
+    Agent::new(model).extractor().retries(retries)
 }
 
 fn submit_turn(name: &str) -> MockTurn {
@@ -137,14 +137,14 @@ async fn extractor_dynamic_context_uses_the_agent_hook_lifecycle() {
     let model = Model::from_turns([submit_turn("John")]);
     let probe = model.clone();
     let queries = Arc::new(Mutex::new(Vec::new()));
-    let response = ExtractorBuilder::<Person>::new(model)
+    let response = AgentBuilder::new(model)
         .dynamic_context(
             2,
             ExtractorContextIndex {
                 queries: queries.clone(),
             },
         )
-        .build()
+        .extractor::<Person>()
         .extract("John")
         .await
         .expect("extraction should succeed");
@@ -190,13 +190,13 @@ async fn assert_billed_hook_termination_usage(case: &str, phase: StopFirstBilled
         submit_turn("ignored").with_usage(usage(10)),
         submit_turn("John").with_usage(usage(5)),
     ]);
-    let response = ExtractorBuilder::<Person>::new(model)
-        .retries(1)
+    let response = AgentBuilder::new(model)
         .add_hook(StopFirstBilledResponse {
             phase,
             calls: Arc::new(AtomicUsize::new(0)),
         })
-        .build()
+        .extractor::<Person>()
+        .retries(1)
         .extract("John")
         .await
         .unwrap_or_else(|error| panic!("{case}: second attempt should succeed: {error}"));
@@ -251,9 +251,9 @@ async fn skip_hook_preserves_valid_submit_sibling() {
     ]);
     let model = Model::from_turns([turn]);
 
-    let response = ExtractorBuilder::<Person>::new(model)
+    let response = AgentBuilder::new(model)
         .add_hook(SkipUnexpected)
-        .build()
+        .extractor::<Person>()
         .extract("John")
         .await
         .expect("skipping an invalid sibling should preserve submit");

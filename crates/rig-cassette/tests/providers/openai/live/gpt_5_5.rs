@@ -110,7 +110,8 @@ async fn responses_structured_output_smoke() {
     let agent = rig::AgentBuilder::new(client.completion(openai::GPT_5_5)).build();
 
     let response: Gpt55Event = agent
-        .prompt_typed("Return a concise event object for a local Rust meetup in Seattle.")
+        .prompt("Return a concise event object for a local Rust meetup in Seattle.")
+        .typed()
         .await
         .expect("typed prompt should succeed")
         .output;
@@ -137,8 +138,7 @@ async fn responses_structured_output_smoke() {
 async fn responses_extractor_smoke() {
     let client = OpenAiModels::from_env().expect("config should build from env");
     let extractor =
-        rig::extractor::ExtractorBuilder::<SmokePerson>::new(client.completion(openai::GPT_5_5))
-            .build();
+        rig::AgentBuilder::new(client.completion(openai::GPT_5_5)).extractor::<SmokePerson>();
 
     let response = extractor
         .extract(EXTRACTOR_TEXT)
@@ -361,8 +361,7 @@ async fn chat_completions_extractor_smoke() {
         .expect("config should build from env")
         .map_config(|config| config.with_route(Route::Chat));
     let extractor =
-        rig::extractor::ExtractorBuilder::<SmokePerson>::new(client.completion(openai::GPT_5_5))
-            .build();
+        rig::AgentBuilder::new(client.completion(openai::GPT_5_5)).extractor::<SmokePerson>();
 
     let response = extractor
         .extract(EXTRACTOR_TEXT)

@@ -1,4 +1,4 @@
-//! The weather tool and typed reply the `prompt_typed()` tool-call suites share.
+//! The weather tool and typed reply the `prompt(...).typed()` tool-call suites share.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

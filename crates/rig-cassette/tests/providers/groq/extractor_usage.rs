@@ -47,10 +47,8 @@ fn assert_compatible_professions(left: Option<&str>, right: &str) -> Result<()> 
 #[ignore = "requires GROQ_API_KEY"]
 async fn extract_backward_compatibility() -> Result<()> {
     let groq = OpenAiModels::from_env_for(&GROQ).expect("GROQ_API_KEY should be set");
-    let extractor = rig::extractor::ExtractorBuilder::<Person>::new(
-        groq.completion(EXTRACTOR_USAGE_BACKWARD_MODEL),
-    )
-    .build();
+    let extractor = rig::AgentBuilder::new(groq.completion(EXTRACTOR_USAGE_BACKWARD_MODEL))
+        .extractor::<Person>();
 
     let person = extractor
         .extract("John Doe is a 30 year old software engineer.")
@@ -68,10 +66,8 @@ async fn extract_backward_compatibility() -> Result<()> {
 #[ignore = "requires GROQ_API_KEY"]
 async fn extract_with_usage_returns_data_and_usage() -> Result<()> {
     let groq = OpenAiModels::from_env_for(&GROQ).expect("GROQ_API_KEY should be set");
-    let extractor = rig::extractor::ExtractorBuilder::<Person>::new(
-        groq.completion(EXTRACTOR_USAGE_WITH_USAGE_MODEL),
-    )
-    .build();
+    let extractor = rig::AgentBuilder::new(groq.completion(EXTRACTOR_USAGE_WITH_USAGE_MODEL))
+        .extractor::<Person>();
 
     let response: TypedPromptResponse<Person> = extractor
         .extract("Jane Smith is a 45 year old data scientist.")
@@ -91,10 +87,8 @@ async fn extract_with_usage_returns_data_and_usage() -> Result<()> {
 #[ignore = "requires GROQ_API_KEY"]
 async fn extract_with_chat_history_with_usage_works() -> Result<()> {
     let groq = OpenAiModels::from_env_for(&GROQ).expect("GROQ_API_KEY should be set");
-    let extractor = rig::extractor::ExtractorBuilder::<Address>::new(
-        groq.completion(EXTRACTOR_USAGE_CHAT_HISTORY_MODEL),
-    )
-    .build();
+    let extractor = rig::AgentBuilder::new(groq.completion(EXTRACTOR_USAGE_CHAT_HISTORY_MODEL))
+        .extractor::<Address>();
 
     let chat_history = vec![Message::user(
         "I'm looking at a property that might be interesting.",
@@ -119,10 +113,8 @@ async fn extract_with_chat_history_with_usage_works() -> Result<()> {
 #[ignore = "requires GROQ_API_KEY"]
 async fn extract_and_extract_with_usage_return_same_data() -> Result<()> {
     let groq = OpenAiModels::from_env_for(&GROQ).expect("GROQ_API_KEY should be set");
-    let extractor = rig::extractor::ExtractorBuilder::<Person>::new(
-        groq.completion(EXTRACTOR_USAGE_SAME_DATA_MODEL),
-    )
-    .build();
+    let extractor = rig::AgentBuilder::new(groq.completion(EXTRACTOR_USAGE_SAME_DATA_MODEL))
+        .extractor::<Person>();
 
     let text = "Bob Johnson is a 55 year old retired teacher.";
     let person = extractor.extract(text).await?.output;
@@ -147,19 +139,15 @@ async fn extract_and_extract_with_usage_return_same_data() -> Result<()> {
 async fn usage_tracking_works_for_different_schemas() -> Result<()> {
     let groq = OpenAiModels::from_env_for(&GROQ).expect("GROQ_API_KEY should be set");
 
-    let person_extractor = rig::extractor::ExtractorBuilder::<Person>::new(
-        groq.completion(EXTRACTOR_USAGE_TRACKING_MODEL),
-    )
-    .build();
+    let person_extractor = rig::AgentBuilder::new(groq.completion(EXTRACTOR_USAGE_TRACKING_MODEL))
+        .extractor::<Person>();
     let person_response = person_extractor
         .extract("Alice is a 25 year old developer.")
         .await?;
     anyhow::ensure!(person_response.usage.total_tokens.is_some_and(|n| n > 0));
 
-    let address_extractor = rig::extractor::ExtractorBuilder::<Address>::new(
-        groq.completion(EXTRACTOR_USAGE_TRACKING_MODEL),
-    )
-    .build();
+    let address_extractor = rig::AgentBuilder::new(groq.completion(EXTRACTOR_USAGE_TRACKING_MODEL))
+        .extractor::<Address>();
     let address_response = address_extractor
         .extract("456 Oak Avenue, Cambridge, MA 02139")
         .await?;

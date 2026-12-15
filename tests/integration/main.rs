@@ -4,6 +4,8 @@
 
 use rig_test_support::{goldens, reasoning, support};
 
+#[cfg(all(feature = "agent", feature = "test-utils"))]
+mod agent_memory;
 mod api_surface;
 #[allow(clippy::expect_used)]
 #[path = "../providers/azure/mod.rs"]

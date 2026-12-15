@@ -15,9 +15,21 @@ use rig_agent::prelude::*;
 use rig_core::{Model, providers::openai::{self, OpenAI}};
 
 let model = OpenAI::from_env()?.completion(openai::GPT_5_2);
-let agent = AgentBuilder::new(model).build();
+let agent = Agent::new(model);
 let answer = agent.prompt("Explain ownership briefly.").await?;
 ```
+
+Use `agent.prompt(input).typed::<Answer>().await?` to request a native
+structured reply. `agent.extractor::<Answer>()` builds a reusable `submit`
+extractor instead. Configure hooks, context or sampling with `AgentBuilder`
+before calling `.extractor::<Answer>()` or `.build()`. Building is the point
+where pending tools and model routes become visible to a shared registry.
+
+For streaming, keep the events you want and pass the remaining stream to
+`rig_agent::agent::PromptResponse::from_stream(stream).await?` before reading
+its terminal item. It returns the same response type as an awaited prompt.
+Only the final `messages` are for appending to caller-owned history. A
+streamed delta is provisional and a tool start does not prove completion.
 
 ## Conversation memory
 
@@ -25,7 +37,10 @@ let answer = agent.prompt("Explain ownership briefly.").await?;
 `AsyncStore`: a local `MemoryStore` or `DirStore`, or a store behind a network
 or a JavaScript promise. A run loads the conversation (`conversation(log)`
 names it) before its first model call and saves its messages with one append
-once it finished. A failed load or save fails the run with
+once it finished. A typed attempt must deserialize successfully before
+Rig appends it. Whole-attempt retries count usage from rejected answers but
+do not replay those answers from memory. A retry can repeat external tool
+effects. A failed load or save fails the run with
 `PromptError::Memory`; a run that fails or is cancelled saves nothing. A save
 appends only if the log is as the save read it, the store checking and
 appending in one step: of two runs that loaded the same log, the second to

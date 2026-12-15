@@ -1288,13 +1288,14 @@ where
     const SCENARIO: &str = "structured_extraction";
     const INPUT: &str = "Hello, my name is Ada Lovelace and I work as a mathematician.";
     let started = Instant::now();
-    let mut builder = crate::extractor::ExtractorBuilder::<ExtractedPerson>::new(model)
-        .max_tokens(384)
-        .retries(0);
+    let mut builder = crate::AgentBuilder::new(model).max_tokens(384);
     if let Some(params) = additional_params {
         builder = builder.additional_params(params);
     }
-    let response = builder.build().extract(INPUT).await?;
+    let response = builder
+        .extractor::<ExtractedPerson>()
+        .extract(INPUT)
+        .await?;
     validate_extraction_fields(
         SCENARIO,
         response.output.first_name.as_deref(),

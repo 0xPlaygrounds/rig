@@ -13,13 +13,6 @@ pub use crate::agent::{
     Agent, AgentBuilder, AgentHook, HookAction, HookContext, ModelRef, ModelSelection,
     MultiTurnStreamItem, RunEvents,
 };
-pub use crate::completion::{Message, PromptError, StructuredOutputError};
-pub use crate::tool::{Tool, ToolSet};
-pub use rig_core::driver::{DynModel, Model};
-pub use rig_core::error::ProviderError;
-
-pub use rig_core::Embed;
-pub use rig_core::embeddings::EmbeddingsBuilder;
-pub use rig_core::vector_store::VectorStoreIndex;
-pub use rig_core::vector_store::in_memory_store::InMemoryVectorStore;
-pub use rig_core::vector_store::request::VectorSearchRequest;
+pub use crate::completion::{PromptError, StructuredOutputError};
+pub use crate::tool::{ToolContext, ToolSet};
+pub use rig_core::prelude::*;

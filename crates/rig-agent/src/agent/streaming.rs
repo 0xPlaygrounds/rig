@@ -27,7 +27,7 @@ use std::io::Write;
 use std::pin::Pin;
 use tracing_futures::Instrument;
 
-use crate::completion::{PromptError, Usage};
+use crate::completion::PromptError;
 use crate::run::response::{CompletionCall, PromptResponse};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -226,24 +226,18 @@ impl AgentRunner {
         // The span the stream is built under is the one it runs under, not
         // whichever span first polls it: a host may build the stream in a
         // request span and hand it to a task of its own.
-        let events = self.stream_under(tracing::Span::current());
-        Box::pin(events.map(|item| item.map_err(|(err, _)| err)))
+        let ambient = tracing::Span::current();
+        Box::pin(
+            self.events(Medium::Streaming, ambient.clone())
+                .instrument(ambient),
+        )
     }
 
-    fn stream_under(
-        self,
-        ambient: tracing::Span,
-    ) -> impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> {
-        self.events(Medium::Streaming, ambient.clone())
-            .instrument(ambient)
-    }
-
-    /// Keep failure usage until the consumer chooses whether to retain it.
     fn events(
         self,
-        medium: Medium,
+        medium: Medium<'static>,
         ambient: tracing::Span,
-    ) -> impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> {
+    ) -> impl Stream<Item = Result<MultiTurnStreamItem, PromptError>> {
         let driver = future::lazy(move |_| {
             // Keep the large driver off the lazy adapter's stack.
             Box::pin(drive_agent(self, medium, ambient))
@@ -262,7 +256,7 @@ impl AgentRunner {
                     return stream::iter(items).map(Ok).left_stream();
                 }
                 Ok(DriveItem::Done(done)) => Ok(MultiTurnStreamItem::FinalResponse(done)),
-                Err(error) => Err(error),
+                Err((error, _)) => Err(error),
             };
             stream::iter([single]).right_stream()
         })
@@ -271,15 +265,36 @@ impl AgentRunner {
     pub(super) async fn run_under(
         self,
         ambient: tracing::Span,
-    ) -> Result<PromptResponse, (PromptError, Usage)> {
-        Self::collect_run(Box::pin(self.events(Medium::Unary, ambient)), None).await
+    ) -> Result<PromptResponse, PromptError> {
+        PromptResponse::from_stream(Box::pin(self.events(Medium::Unary, ambient))).await
+    }
+}
+
+impl PromptResponse {
+    /// Drain a prompt stream and return its final response, including the transcript.
+    /// You may consume intermediate events first. Leave the terminal item for this
+    /// method. The stream must end after its error or final response. Returns the
+    /// run error or an error for a missing end.
+    ///
+    /// ```no_run
+    /// # async fn example(agent: rig_agent::Agent) -> Result<(), rig_agent::completion::PromptError> {
+    /// use rig_agent::agent::PromptResponse;
+    /// let response = PromptResponse::from_stream(agent.prompt("Hello").stream()).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn from_stream(
+        events: impl Stream<Item = Result<MultiTurnStreamItem, PromptError>>,
+    ) -> Result<Self, PromptError> {
+        Self::collect_run(events, None).await
     }
 
     /// Drain through terminal yields so spans and dispatch lineage close before returning.
     async fn collect_run(
-        mut events: WasmBoxedStream<'static, Result<MultiTurnStreamItem, (PromptError, Usage)>>,
+        events: impl Stream<Item = Result<MultiTurnStreamItem, PromptError>>,
         mut feed: Option<mpsc::Sender<MultiTurnStreamItem>>,
-    ) -> Result<PromptResponse, (PromptError, Usage)> {
+    ) -> Result<Self, PromptError> {
+        let mut events = std::pin::pin!(events);
         while let Some(event) = events.next().await {
             let result = match event {
                 Err(error) => Err(error),
@@ -303,7 +318,7 @@ impl AgentRunner {
             while events.next().await.is_some() {}
             return result;
         }
-        Err((super::runner::no_final_response(), Usage::default()))
+        Err(super::runner::no_final_response())
     }
 }
 
@@ -390,13 +405,7 @@ impl AgentRunner {
         RunEvents,
     ) {
         let (sender, receiver) = mpsc::channel(RUN_EVENTS_CAPACITY);
-        // Captured here, not when the future is first polled: the doc above
-        // says to spawn the future, and the run must still belong to the span
-        // that split it.
-        let ambient = tracing::Span::current();
-        let events = Box::pin(self.stream_under(ambient));
-        let future =
-            Self::collect_run(events, Some(sender)).map(|result| result.map_err(|(err, _)| err));
+        let future = PromptResponse::collect_run(self.stream(), Some(sender));
         (future, RunEvents { receiver })
     }
 }

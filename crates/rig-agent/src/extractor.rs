@@ -1,13 +1,13 @@
 //! Typed extraction through an agent's `submit` output tool, with configurable retries.
 //!
 //! ```no_run
-//! use rig_agent::extractor::ExtractorBuilder;
+//! use rig_agent::Agent;
 //! use rig_core::{Model, providers::openai::{self, OpenAI}};
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! #[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 //! struct Person { name: String, age: u8 }
 //! let model = OpenAI::from_env()?.completion(openai::GPT_4O);
-//! let extractor = ExtractorBuilder::<Person>::new(model).retries(2).build();
+//! let extractor = Agent::new(model).extractor::<Person>().retries(2);
 //! let person = extractor.extract("John is 30.").await?.output;
 //! # Ok(())
 //! # }
@@ -20,40 +20,64 @@ use serde::de::DeserializeOwned;
 
 use rig_core::{
     message::{Message, ToolChoice},
-    vector_store::{VectorStoreIndex, request::DynamicSearchFilter},
-    wasm_compat::{WasmCompatSend, WasmCompatSync},
+    wasm_compat::WasmCompatSend,
 };
 
-use crate::agent::{Agent, AgentBuilder, AgentHook, AgentRunner, OutputMode, TypedOutput};
+use crate::agent::{Agent, AgentBuilder, AgentRunner, OutputMode, TypedOutput};
 
 const SUBMIT_TOOL_NAME: &str = "submit";
+const PREAMBLE: &str = "\
+                    You are an AI assistant whose purpose is to extract structured data from the provided text.\n\
+                    You will have access to a `submit` function that defines the structure of the data to extract from the provided text.\n\
+                    Use the `submit` function to submit the structured data.\n\
+                    Be sure to fill out every field and ALWAYS CALL THE `submit` function, even with default values!!!.
+                ";
 
-/// An agent configured for structured extraction: every [`extract`](Self::extract)
-/// is a one-call [`AgentRunner`] in output-tool mode with this extractor's retry
-/// budget.
-pub struct Extractor<T>
-where
-    T: JsonSchema + DeserializeOwned + WasmCompatSend + WasmCompatSync,
-{
+/// A reusable one-turn submit-tool configuration for `T`.
+pub struct Extractor<T> {
     agent: Agent,
     retries: usize,
-    _t: PhantomData<T>,
+    _t: PhantomData<fn() -> T>,
 }
 
-impl<T> Extractor<T>
-where
-    T: JsonSchema + DeserializeOwned + WasmCompatSend + WasmCompatSync,
-{
-    /// Extract structured data from `text`.
-    ///
-    /// The returned run supports history, a per-run model, and retry overrides,
-    /// and can be awaited for a
-    /// [`TypedPromptResponse<T>`](crate::agent::TypedPromptResponse). The
-    /// model must call the `submit` tool; a run in which it does not is an
-    /// empty response and, within the retry budget, is retried from scratch.
-    /// Usage accumulates across attempts, including attempts that received a
-    /// billed response but failed extraction; attempts whose completion call
-    /// itself errored contribute no usage.
+impl AgentBuilder {
+    /// Build an extractor with this agent's tools, hooks and context.
+    /// Replaces the preamble, output schema, tool choice and output mode.
+    pub fn extractor<T>(self) -> Extractor<T>
+    where
+        T: JsonSchema + DeserializeOwned + WasmCompatSend,
+    {
+        self.build().extractor()
+    }
+}
+
+impl Agent {
+    /// Configure this agent to extract `T` using the required `submit` tool.
+    /// Replaces the preamble, output schema, tool choice and output mode.
+    /// Add task instructions with [`Extractor::append_preamble`].
+    pub fn extractor<T>(mut self) -> Extractor<T>
+    where
+        T: JsonSchema + DeserializeOwned + WasmCompatSend,
+    {
+        let spec = self.config.spec_mut();
+        spec.preamble = Some(PREAMBLE.to_owned());
+        spec.output_schema = Some(rig_core::completion::OutputSchema::new(
+            schemars::schema_for!(T),
+        ));
+        spec.tool_choice = Some(ToolChoice::Required);
+        spec.output_mode = OutputMode::Tool;
+        Extractor {
+            agent: self,
+            retries: 0,
+            _t: PhantomData,
+        }
+    }
+}
+
+impl<T: JsonSchema + DeserializeOwned + WasmCompatSend> Extractor<T> {
+    /// Extract `T` from `text`. Accept the submit arguments or a complete JSON
+    /// answer when the provider uses native structured output instead.
+    /// The run can override the model, history and retry budget.
     pub fn extract(&self, text: impl Into<Message>) -> AgentRunner<TypedOutput<T>> {
         let runner = self.agent.prompt(text).max_turns(1).output_tool(
             SUBMIT_TOOL_NAME,
@@ -62,116 +86,24 @@ where
         );
         AgentRunner::<TypedOutput<T>>::output_tool(runner).retries(self.retries)
     }
-}
 
-/// Builder for the Extractor
-pub struct ExtractorBuilder<T>
-where
-    T: JsonSchema + DeserializeOwned + WasmCompatSend + WasmCompatSync + 'static,
-{
-    agent_builder: AgentBuilder,
-    _t: PhantomData<T>,
-    retries: usize,
-}
-
-/// Generate setters forwarding to the matching inner [`AgentBuilder`] methods.
-macro_rules! forward_agent_builder {
-    ($( $(#[$attr:meta])* $name:ident $([$gen:ident : $($bound:tt)+])?
-        ( $($arg:ident : $ty:ty),* );)+) => {$(
-        $(#[$attr])*
-        pub fn $name $(<$gen>)? (mut self, $($arg: $ty),*) -> Self
-        $(where $gen: $($bound)+)?
-        {
-            self.agent_builder = self.agent_builder.$name($($arg),*);
-            self
-        }
-    )+};
-}
-
-impl<T> ExtractorBuilder<T>
-where
-    T: JsonSchema + DeserializeOwned + WasmCompatSend + WasmCompatSync + 'static,
-{
-    /// An extractor of `T` over `model`.
-    pub fn new(model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>) -> Self {
-        Self::from_agent_builder(AgentBuilder::new(model))
-    }
-
-    /// Configure an agent builder for extraction of `T`, replacing its preamble,
-    /// output schema, tool choice, and output mode. The tool choice is always
-    /// [`ToolChoice::Required`], since an extraction is one turn that must call
-    /// the `submit` tool.
-    pub fn from_agent_builder(builder: AgentBuilder) -> Self {
-        Self {
-            agent_builder: builder
-                .preamble("\
-                    You are an AI assistant whose purpose is to extract structured data from the provided text.\n\
-                    You will have access to a `submit` function that defines the structure of the data to extract from the provided text.\n\
-                    Use the `submit` function to submit the structured data.\n\
-                    Be sure to fill out every field and ALWAYS CALL THE `submit` function, even with default values!!!.
-                ")
-                .output_schema::<T>()
-                .tool_choice(ToolChoice::Required)
-                .output_mode(OutputMode::Tool),
-            retries: 0,
-            _t: PhantomData,
-        }
-    }
-
-    /// Append instructions to the extractor's preamble. The extraction
-    /// preamble itself is fixed (it tells the model to call the output
-    /// tool); this adds to it, as [`AgentBuilder::append_preamble`] does,
-    /// and never replaces it.
+    /// Append task instructions after the fixed extraction prompt.
     pub fn append_preamble(mut self, preamble: &str) -> Self {
-        self.agent_builder = self.agent_builder.append_preamble(&format!(
-            "\n=============== ADDITIONAL INSTRUCTIONS ===============\n{preamble}"
-        ));
+        let instructions = self
+            .agent
+            .config
+            .spec_mut()
+            .preamble
+            .get_or_insert_default();
+        instructions.push_str("\n\n=============== ADDITIONAL INSTRUCTIONS ===============\n");
+        instructions.push_str(preamble);
         self
     }
 
-    forward_agent_builder! {
-        /// Add a context document to the extractor
-        context(doc: &str);
-
-        /// Set provider-specific parameters for every extraction attempt.
-        additional_params(params: serde_json::Value);
-
-        /// Set the maximum number of tokens for the completion
-        max_tokens(max_tokens: u64);
-
-        /// Add a provider-independent lifecycle hook to every extraction attempt.
-        ///
-        /// Completion-response hooks receive canonical Rig content, usage, prompt,
-        /// and identity fields, just like hooks attached directly to an agent.
-        add_hook[H: AgentHook + 'static](hook: H);
-    }
-
-    /// Retrieve `samples` documents from `index` for every extraction.
-    ///
-    /// This delegates to [`AgentBuilder::dynamic_context`] and therefore uses
-    /// the same completion-call hook lifecycle as an agent.
-    pub fn dynamic_context<I, F>(mut self, samples: usize, index: I) -> Self
-    where
-        I: VectorStoreIndex<Filter = F> + 'static,
-        F: DynamicSearchFilter + WasmCompatSend + WasmCompatSync + 'static,
-    {
-        self.agent_builder = self.agent_builder.dynamic_context(samples, index);
-        self
-    }
-
-    /// Set the maximum number of retries for the extractor.
+    /// Set the default number of additional attempts per input.
     pub fn retries(mut self, retries: usize) -> Self {
         self.retries = retries;
         self
-    }
-
-    /// Build the Extractor
-    pub fn build(self) -> Extractor<T> {
-        Extractor {
-            agent: self.agent_builder.build(),
-            _t: PhantomData,
-            retries: self.retries,
-        }
     }
 }
 
