@@ -1062,22 +1062,22 @@ fn output<'a>(
         .filter(|section| !section.text.is_empty())
         .collect();
     sections.sort_by(|a, b| a.tag.cmp(&b.tag));
-    let answer = answer.map(str::trim_end).map(|answer| match terminal {
+    let mut block = answer.map(str::trim_end).map(|answer| match terminal {
         Some(terminal) => terminal.markdown(answer),
         None => answer.to_owned(),
     });
-    if sections.is_empty() {
-        return answer;
-    }
-    let sections = sections.iter().map(|section| {
-        let text = section.text.trim_end();
-        match terminal {
-            Some(terminal) => terminal.text(text, Style::new()),
-            None => text.to_owned(),
+    for section in sections {
+        if let Some(previous) = &mut block {
+            previous.push_str("\n\n");
         }
-    });
-    let parts: Vec<String> = answer.into_iter().chain(sections).collect();
-    Some(parts.join("\n\n"))
+        let text = section.text.trim_end();
+        let block = block.get_or_insert_default();
+        match terminal {
+            Some(terminal) => block.push_str(&terminal.text(text, Style::new())),
+            None => block.push_str(text),
+        }
+    }
+    block
 }
 
 /// Writes each new line of a running call's [`ToolProgress`] to stderr,
@@ -1606,15 +1606,8 @@ fn settled(
 /// A model call's usage was recorded ([`Spent`]): its agent's, a
 /// plugin's for a call made elsewhere, such as a helper's, included.
 fn spent(spent: On<Spent>, mut out: Out) {
-    let Spent {
-        agent,
-        model,
-        purpose,
-        usage,
-        ..
-    } = spent.event();
-    let fields = json!({ "model": model, "purpose": purpose, "usage": usage });
-    out.emit(*agent, "usage", fields);
+    let fields = json!({ "model": spent.model, "purpose": spent.purpose, "usage": spent.usage });
+    out.emit(spent.agent, "usage", fields);
 }
 
 /// The fields of a `turn_end` line.
