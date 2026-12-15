@@ -1,0 +1,24 @@
+#[test]
+fn a_result_for_different_arguments_cannot_close_the_same_position() {
+    let mut run = AgentRun::new("add").max_turns(2);
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(tool_call_turn("same", "add"))
+            .expect("proposal"),
+    );
+    let correct = exec_call(expect_call_tools(&mut run).remove(0));
+    let mut changed = serde_json::to_value(&correct).expect("save ticket");
+    *changed
+        .pointer_mut("/tool_call/function/arguments/x")
+        .expect("argument") = json!(2);
+    let wrong: ExecCall = serde_json::from_value(changed).expect("restore changed ticket");
+    let mut restored = persist_and_resume(run);
+    assert_eq!(wrong.id(), correct.id());
+    assert_ne!(wrong.arguments(), correct.arguments());
+    assert!(restored.answer(wrong.answer(success("ok"))).is_err());
+    assert!(!restored.effect_committed());
+    assert_eq!(expect_call_tools(&mut restored).len(), 1);
+    restored
+        .answer(correct.answer(success("ok")))
+        .expect("correct call after rejection");
+}

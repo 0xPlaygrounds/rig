@@ -66,6 +66,9 @@ jobs:
           cargo test --locked --no-fail-fast -p rig-core --features kit,test-utils --test voice --test duplex --test relay_probe --test observe --test temporal --test vector-head -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/core.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test application --test veto 2>&1 | tee "$RUNNER_TEMP/out/agent.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-harness-test-support --no-default-features --test plugin 2>&1 | tee "$RUNNER_TEMP/out/plugin.log" || fail=1
+          cat "$src/ticket.rs.in" >> crates/rig-agent/src/run/tests.rs
+          cargo test --locked -p rig-agent --features derive,test-utils --lib a_result_for_different_arguments 2>&1 | tee "$RUNNER_TEMP/out/ticket.log" || fail=1
+          grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/ticket.log" || fail=1
           cp "$src/alloc.rs.in" crates/rig-agent/tests/alloc.rs
           cargo test --locked -p rig-agent --features derive,test-utils --test alloc -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/alloc.log" || fail=1
           dest=crates/rig-agent/tests/validation
