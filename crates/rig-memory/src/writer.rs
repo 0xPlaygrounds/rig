@@ -325,7 +325,8 @@ impl Book {
         };
         let selected = crate::fork::prefix(from, &lines, point)?;
         let mut bytes = Vec::new();
-        let header = Header::new(to, None);
+        let mut header = Header::new(to, None);
+        header.copied_through = selected.has_retirement.then_some(selected.seq);
         let lineage = header.lineage;
         write(
             &mut bytes,
@@ -555,7 +556,8 @@ impl Writer {
     /// [`summarized_in_log`](crate::summarized_in_log) read it as they read `from`,
     /// and has its own header and lineage. Returns the agent of the copy:
     /// its conversation continues the new log, and its saved values are
-    /// those `from` had at the cut. A whole fork of an empty source also
+    /// those `from` had at the cut. A retirement in the copied history does
+    /// not retire the copy. A whole fork of an empty source also
     /// writes the source's header if not yet stored.
     ///
     /// # Errors
@@ -595,11 +597,7 @@ impl Writer {
         };
         book.flush(&**store)?;
         let folded = book.fork(&**store, (from, to), point, state)?;
-        // A copied retirement belongs to the source, not to the new agent.
-        Ok(SavedAgent {
-            retired: false,
-            ..folded.agent
-        })
+        Ok(folded.agent)
     }
 
     /// Queues that the agent of the log `log` is gone for good.

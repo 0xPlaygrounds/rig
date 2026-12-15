@@ -72,7 +72,8 @@ pub enum LogRecord {
         /// Its value.
         value: Option<Value>,
     },
-    /// The agent is gone for good.
+    /// The agent that wrote this record is gone for good. A fork keeps
+    /// the record in its history without inheriting the retirement.
     Retired,
 }
 
@@ -198,10 +199,14 @@ impl Fold<'_> {
         let mut last = started;
         let mut tallied = 0;
         let mut failed = None;
+        let mut stopped_at_cut = false;
         for (line, end, bytes) in lines.iter().skip(1) {
             let refuse = |why| SessionError::record(name, line, why);
             match self {
-                Fold::Before(n) if stamp_of(bytes).map_err(refuse)?.0.n >= *n => break,
+                Fold::Before(n) if stamp_of(bytes).map_err(refuse)?.0.n >= *n => {
+                    stopped_at_cut = true;
+                    break;
+                }
                 Fold::Tally => {
                     let (stamp, change) = stamp_of(bytes).map_err(refuse)?;
                     if change {
@@ -220,12 +225,29 @@ impl Fold<'_> {
                 }
             };
             last = stamp;
+            if matches!(body, Body::Meta(Meta::Retired))
+                && header.copied_through.is_some_and(|cut| stamp.seq <= cut)
+                && !matches!(self, Fold::History(_))
+            {
+                continue;
+            }
             self.record(&mut log, line, stamp, body, blob)?;
         }
         if let Some((line, end, why)) = failed
             && (end != lines.len() || !lines.check_tail())
         {
             return Err(SessionError::record(name, line, why));
+        }
+        // Resuming inside the inherited prefix could hide a new local retirement.
+        if !stopped_at_cut
+            && let Some(cut) = header.copied_through
+            && cut > last.seq
+        {
+            let why = format!(
+                "copied_through {cut} exceeds the last sequence {}",
+                last.seq
+            );
+            return Err(SessionError::record(name, 1, why));
         }
         let changes = log.agent.conversation.revision() + tallied;
         log.agent.conversation.continue_log(header.lineage, changes);
