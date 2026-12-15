@@ -21,6 +21,8 @@ let answer = agent.prompt("Explain ownership briefly.").await?;
 
 `AgentBuilder::tool` accepts a typed `Tool`, a `DynamicTool` or a `RegisteredTool`. Use `tools` for an iterator. The live server and `ToolSet` accept the same inputs through `add_tool`. A retrievable tool still needs `add_retrieved_tool` to capture its embedding.
 
+`builder.extractor::<T>()` requires the `submit` tool and places the builder's preamble after the extraction instructions. Use `builder.without_preamble().extractor::<T>()` to start with just the extraction instructions.
+
 ## Reusable settings
 
 Use the same function for a builder and an individual prompt. The type of the input keeps the operations available at that stage. A run changes only its own copy.

@@ -35,6 +35,32 @@ fn submit_turn(name: &str) -> MockTurn {
         .with_response_id("extractor-message")
 }
 
+#[tokio::test]
+async fn extraction_keeps_instructions_on_either_side_of_the_preset() {
+    let model = Model::from_turns([submit_turn("Ada"), submit_turn("Ada"), submit_turn("Ada")]);
+    let instruction = "Keep given names only.";
+    let configured = AgentBuilder::new(model.clone()).preamble(instruction);
+    let appended = AgentBuilder::new(model.clone())
+        .extractor::<Person>()
+        .append_preamble(instruction);
+    let cleared = AgentBuilder::new(model.clone())
+        .preamble(instruction)
+        .without_preamble();
+    for extractor in [configured.extractor(), appended, cleared.extractor()] {
+        extractor.extract("Ada").await.expect("submission");
+    }
+    let requests = model.requests();
+    let [before, after, cleared] = requests.as_slice() else {
+        panic!("expected three requests")
+    };
+    let prompt = before.system_instructions().expect("system prompt");
+    assert_eq!(Some(prompt), after.system_instructions());
+    assert_eq!(prompt.matches(instruction).count(), 1);
+    let base = cleared.system_instructions().expect("extraction prompt");
+    assert!(base.contains("submit") && !base.contains(instruction));
+    assert!(prompt.starts_with(base));
+}
+
 fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> AssistantContent {
     AssistantContent::ToolCall(ToolCall::from_wire(
         id,

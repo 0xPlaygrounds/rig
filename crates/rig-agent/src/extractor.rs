@@ -83,16 +83,18 @@ where
 }
 
 impl AgentBuilder {
-    /// Build an extractor of `T` from this builder, replacing its preamble,
-    /// output schema, tool choice, and output mode. Configure context,
-    /// parameters, hooks, and dynamic context before this call. The tool
-    /// choice is always [`ToolChoice::Required`], since an extraction is one
-    /// turn that must call the `submit` tool.
-    pub fn extractor<T>(self) -> Extractor<T>
+    /// Build an extractor of `T`, keeping the configured preamble as
+    /// additional instructions after the extraction prompt. Use
+    /// [`Self::without_preamble`] first to discard it.
+    ///
+    /// Replaces the schema, tool choice and output mode. Each extraction
+    /// attempt is one turn that must call the `submit` tool.
+    pub fn extractor<T>(mut self) -> Extractor<T>
     where
         T: JsonSchema + DeserializeOwned + WasmCompatSend + WasmCompatSync + 'static,
     {
-        Extractor {
+        let instructions = self.config.spec_mut().preamble.take();
+        let extractor = Extractor {
             agent: self
                 .preamble("\
                     You are an AI assistant whose purpose is to extract structured data from the provided text.\n\
@@ -106,6 +108,10 @@ impl AgentBuilder {
                 .build(),
             retries: 0,
             _t: PhantomData,
+        };
+        match instructions {
+            Some(text) => extractor.append_preamble(&text),
+            None => extractor,
         }
     }
 }
