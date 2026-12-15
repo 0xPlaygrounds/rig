@@ -18,6 +18,7 @@
 //! and reply is not asked at all. A summary call's text is in [`Summarizing::summary`] in
 //! [`ReviewSystems::Act`], where a reviewer may edit it or set it to `None` to cancel.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use rig_core::catalog::ModelSpec;
@@ -248,8 +249,10 @@ impl Summarizing {
         let (messages, turn_prefix, history) = match prepared.to_summarize.is_empty() {
             // Rewrite an existing checkpoint rather than appending another split-turn
             // block verbatim each time a single long turn crosses the window.
-            true if previous.is_some() => (prepared.turn_prefix, None, None),
-            true => (prepared.turn_prefix, None, Some(no_history(None))),
+            true => {
+                let first = previous.is_none() && !prepared.turn_prefix.is_empty();
+                (prepared.turn_prefix, None, first.then(|| no_history(None)))
+            }
             false => {
                 let prefix =
                     (!prepared.turn_prefix.is_empty()).then(|| prepared.turn_prefix.into());
@@ -264,23 +267,6 @@ impl Summarizing {
             messages: messages.into(),
             turn_prefix,
             history,
-            summary: None,
-            rest: None,
-            shrink: 0,
-            ceiling: None,
-        }
-    }
-
-    /// A `/compact` with nothing to summarize. A plugin may replan it before Fit.
-    fn nothing(reason: CompactReason) -> Self {
-        Self {
-            reason,
-            replaces: Arc::new([]),
-            state: SummaryState::default(),
-            previous: None,
-            messages: Arc::new([]),
-            turn_prefix: None,
-            history: None,
             summary: None,
             rest: None,
             shrink: 0,
@@ -590,11 +576,9 @@ fn compact_near_the_window(
             })
             .unwrap_or(messages.len());
         let prompt = model.prompt.as_ref().map(|prompt| prompt.text());
-        let tools = spec
-            .tools
+        let tools = (spec.tools && !model.request.tools.is_empty())
             .then(|| serde_json::to_string(&model.request.tools).ok())
-            .flatten()
-            .filter(|_| !model.request.tools.is_empty());
+            .flatten();
         let parts = (prompt.as_deref(), tools.as_deref());
         // What Start sends: the call's own history, else the request's, which has no ids to
         // anchor a reported count to.
@@ -727,8 +711,9 @@ fn on_compact(
         focus: compact.focus.clone(),
     };
     let keep = default.0.keep_recent_tokens;
-    let plan = Summarizing::plan(conversation, keep, reason.clone())
-        .unwrap_or_else(|| Summarizing::nothing(reason));
+    // A plugin may replan an empty `/compact` before Fit.
+    let prepared = prepare_compaction(conversation, keep, false).unwrap_or_default();
+    let plan = Summarizing::of(prepared, reason);
     let route = (None, &*connection.spec, reasoning.and_then(|it| it.0));
     let of = (agent, None, None);
     start(&mut commands, &mut notices, of, route, plan);
@@ -1092,15 +1077,14 @@ fn take_summary(
         let _ = spliced;
         Ok((older, kept))
     });
-    let mut failure = None;
-    let summarized = match summary {
+    let failure = match summary {
         Ok((older, kept)) => {
             notices.write(Notice::info(agent, compacted_text(older, kept)));
-            true
+            None
         }
         Err(NotTaken::Cancelled) => {
             notices.write(Notice::info(agent, "Compaction cancelled."));
-            false
+            Some(Cow::Borrowed("the compaction was cancelled"))
         }
         Err(NotTaken::Failed(why)) => {
             // pi's words for an automatic compaction that failed.
@@ -1112,31 +1096,31 @@ fn take_summary(
                 }
             };
             notices.write(Notice::error(agent, text));
-            failure = Some(why);
-            false
+            Some(Cow::Owned(why))
         }
     };
     // As in pi, the context is unknown until a reply reports it.
     if conversation.revision() != revision {
         commands.entity(agent).try_insert(ContextStale::default());
     }
-    match hold {
+    match (hold, failure) {
         // Built again unchanged, the refused call would be refused again: it settles as it is,
         // its failure naming why the summary that was to make room failed; a reply cut short is
         // dropped, as pi omits it before it compacts, and the turn fails.
-        Some(call) if !summarized && summarizing.reason == CompactReason::Overflow => {
-            let why = failure.or_else(|| Some("the compaction was cancelled".to_owned()));
+        (Some(call), Some(why)) if summarizing.reason == CompactReason::Overflow => {
             commands.queue(move |world: &mut World| {
-                fail_recovered(world, (call, agent), why.as_deref());
+                fail_recovered(world, (call, agent), Some(&why));
             });
         }
-        Some(call) => {
+        (Some(call), _) => {
             let parent = held.get(call).ok().and_then(|effect| effect.parent);
             supersede(&mut commands, (turn, agent, call), parent);
         }
         // The turn started for it is done, unless it ended.
-        None if !ended => commands.trigger(StopTurn::plugin_done(agent, "compaction", COMPACTED)),
-        None => {}
+        (None, _) if !ended => {
+            commands.trigger(StopTurn::plugin_done(agent, "compaction", COMPACTED))
+        }
+        (None, _) => {}
     }
 }
 

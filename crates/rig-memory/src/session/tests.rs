@@ -706,6 +706,14 @@ fn remote_failure_after_commit_never_replays_file_append() -> Result<(), Box<dyn
 fn an_async_store_keeps_a_conversation_as_a_local_one_does() {
     let remote = Remote::default();
     let mut conversation = edited();
+    // The earlier image was spliced out. Keep a distinct one in the projection.
+    conversation.push(Message::User {
+        content: vec![UserContent::image_base64(
+            "AAECA/7/BAU=",
+            Some(ImageMediaType::PNG),
+            None,
+        )],
+    });
     poll(super::save_async(&remote, "agent", &mut conversation), 100)
         .expect("finished")
         .expect("saved");
@@ -714,11 +722,19 @@ fn an_async_store_keeps_a_conversation_as_a_local_one_does() {
         .expect("loaded");
     assert_eq!(loaded, conversation);
     assert_eq!(load(&remote.store, "agent").expect("read locally"), loaded);
+    let session = poll(Session::read_async(&remote), 100)
+        .expect("finished")
+        .expect("session");
+    assert!(session.repairs.is_empty());
+    assert_eq!(
+        session.agent("agent").expect("agent").conversation,
+        conversation
+    );
     assert_eq!(
         crate::blobs::blob_names(&remote.store)
             .expect("blobs")
             .len(),
-        1
+        2
     );
 }
 
@@ -863,6 +879,20 @@ impl Store for Gate {
     }
 }
 
+#[test]
+fn async_projection_checks_unrelated_files_before_decoding_logs() {
+    let gate = Gate::default();
+    gate.append_log("broken", 0, b"{}\n").expect("bad header");
+    gate.write_file("plugins/note", b"data").expect("note");
+    gate.unreadable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let read = || poll(Session::read_async(&gate), 1).expect("local store");
+    assert!(matches!(read(), Err(SessionError::Io(_))));
+    gate.unreadable
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(read(), Err(SessionError::Format { .. })));
+}
+
 /// Two saves that read the log at the same moment: the store appends the
 /// first and refuses the second, whose conversation keeps its change.
 #[test]
@@ -958,6 +988,8 @@ fn a_failed_image_read_fails_the_load() {
     assert!(matches!(load(&gate, "agent"), Err(SessionError::Io(_))));
     let loaded = poll(super::load_async(&gate, "agent"), 1).expect("finished");
     assert!(matches!(loaded, Err(SessionError::Io(_))), "{loaded:?}");
+    let read = || poll(Session::read_async(&gate), 1).expect("local store");
+    assert!(matches!(read(), Err(SessionError::Io(_))));
     for agent in [Some("agent"), None] {
         let read = crate::read_conversation(&gate, agent);
         assert!(matches!(read, Err(SessionError::Io(_))), "{read:?}");
@@ -970,6 +1002,10 @@ fn a_failed_image_read_fails_the_load() {
             .remove_file(&format!("{}{blob}", crate::BLOBS))
             .expect("removed");
     }
+    let session = read().expect("a missing blob is recoverable");
+    assert!(
+        matches!(session.repairs.as_slice(), [Repair::LostImage { log, .. }] if log == "agent")
+    );
     let loaded = load(&gate, "agent").expect("a missing blob is a placeholder");
     assert_eq!(loaded.messages().len(), conversation.messages().len());
 }

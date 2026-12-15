@@ -45,9 +45,9 @@ impl Log {
             depth,
             next_seq: folded.next_seq,
             started: true,
-            state: folded.state.clone(),
-            lineage: folded.header.lineage,
-            changes: folded.conversation.revision(),
+            state: folded.agent.saved.clone(),
+            lineage: folded.agent.conversation.lineage(),
+            changes: folded.agent.conversation.revision(),
             len: folded.len,
             ..Self::default()
         }
@@ -86,17 +86,17 @@ impl Book {
     pub fn after(folded: &[Folded]) -> Self {
         let parents: HashMap<&str, Option<&str>> = folded
             .iter()
-            .map(|log| (log.name.as_str(), log.header.parent.as_deref()))
+            .map(|log| (log.agent.id.as_str(), log.agent.parent.as_deref()))
             .collect();
         let mut book = Self::default();
         for log in folded {
             // Parents come from the logs' headers; the bound stops a corrupt store's loop.
-            let ancestors = std::iter::successors(log.header.parent.as_deref(), |parent| {
+            let ancestors = std::iter::successors(log.agent.parent.as_deref(), |parent| {
                 parents.get(parent).copied().flatten()
             });
             let known = ancestors.take_while(|parent| parents.contains_key(parent));
             let kept = Log::continuing(log, known.take(folded.len()).count());
-            book.logs.insert(log.name.clone(), kept);
+            book.logs.insert(log.agent.id.clone(), kept);
             book.next_n = book.next_n.max(log.next_n);
         }
         book
@@ -344,7 +344,7 @@ impl Book {
             lineage,
             selected.lineage,
             selected.seq,
-            &folded.conversation,
+            &folded.agent.conversation,
         )?;
         let mut bytes = copy.into_prefix();
         let mut next_n = self.next_n.max(folded.next_n);
@@ -595,12 +595,10 @@ impl Writer {
         };
         book.flush(&**store)?;
         let folded = book.fork(&**store, (from, to), point, state)?;
+        // A copied retirement belongs to the source, not to the new agent.
         Ok(SavedAgent {
-            id: folded.name,
-            started_ms: folded.started_ms,
-            conversation: folded.conversation,
-            saved: folded.state,
-            ..SavedAgent::default()
+            retired: false,
+            ..folded.agent
         })
     }
 
