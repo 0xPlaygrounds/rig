@@ -67,20 +67,20 @@ package('office', 'office', ['futures', 'serde'], fixture / 'office.rs.in')
 for arm, parts in json.loads((source / 'extensions.json').read_text()).items():
     for stage, dependencies in parts.items():
         folder = f'{stage}-{arm}'
-        links = 'venue = { path = "../venue" }\n'
-        if stage != 'race':
+        links = 'venue = { path = "../venue" }\n' if stage != 'dialect' or 'writer' in dependencies else ''
+        if stage in ('action', 'combined'):
             links += 'office = { path = "../office" }\n'
         for name in dependencies:
             if name in ('kernel', 'writer', 'race', 'action'):
                 links += f'{name} = {{ package = "{name}-{arm}", path = "../{name}-{arm}" }}\n'
-            elif name in ('rig-agent', 'rig-core') and arm in ('oak', 'ash', 'direct'):
+            elif name in ('rig-agent', 'rig-core') and arm in ('oak', 'ash', 'direct', 'main'):
                 path = root / 'crates' / name
                 feature = ', features = ["test-utils"]' if stage == 'action' else ''
                 links += f'{name} = {{ path = "{path}", default-features = false{feature} }}\n'
             else:
                 links += f'{name} = {versions[name]}\n'
         links += '[dev-dependencies]\n'
-        for name in (['futures'] if stage == 'race' else ['futures', 'serde', 'serde_json']):
+        for name in (['futures'] if stage in ('race', 'dialect') else ['futures', 'serde', 'serde_json']):
             if name not in dependencies:
                 links += f'{name} = {versions[name]}\n'
         package(folder, stage, [], source / 'arms' / arm / f'{stage}.rs.in', links)

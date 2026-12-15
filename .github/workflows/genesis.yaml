@@ -61,12 +61,12 @@ jobs:
             fi
           done
           for arm in $(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1])))' "$src/extensions.json"); do
-            for stage in race action combined; do
-              if [[ $arm == direct && $stage == combined ]]; then continue; fi
+            for stage in $(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))[sys.argv[2]])' "$src/extensions.json" "$arm"); do
               ext="$stage-$arm"
               expected=8
               if [[ $stage == action ]]; then expected=7; fi
               if [[ $stage == combined ]]; then expected=7; fi
+              if [[ $stage == dialect ]]; then expected=5; fi
               printf '%s\0' "$ext/src/lib.rs" | "$meter" --top=0 > "$out/$ext.tsv"
               cargo tree --locked --edges normal -p "$ext" > "$out/$ext.tree"
               timeout 180s cargo test --locked -p "$ext" --test contract -- --nocapture 2>&1 | tee "$out/$ext.log" || fail=1
@@ -78,6 +78,21 @@ jobs:
               fi
             done
           done
+          test "$(find "$out" -name 'dialect-*.tsv' | wc -l)" -eq 8
+          # Isolate the cost of serializing an opaque nested byte vector as JSON integers.
+          git apply "$src/trials/framed.patch"
+          printf '%s\0' combined-bare/src/lib.rs | "$meter" --top=0 > "$out/framed.tsv"
+          timeout 180s cargo test --locked -p combined-bare --test contract -- --nocapture 2>&1 | tee "$out/framed.log" || fail=1
+          grep -Fq 'test result: ok. 7 passed; 0 failed; 0 ignored' "$out/framed.log" || fail=1
+          timeout 90s cargo test --locked -p combined-bare --test traffic -- --nocapture 2>&1 | tee "$out/framed-traffic.log" || fail=1
+          test "$(grep -c '^traffic ' "$out/framed-traffic.log")" -eq 12 || fail=1
+          git apply -R "$src/trials/framed.patch"
+          cmp combined-bare/src/lib.rs "$src/arms/bare/combined.rs.in"
+          # A corrected seal is still provisional until End.
+          sed -i 's/=> row.seal = Some((text.clone(), \*receipt)),/=> { row.seal = Some((text.clone(), *receipt)); row.status = Status::Published(0); },/' dialect-plain/src/lib.rs
+          if timeout 90s cargo test --locked -p dialect-plain --test contract corrected_minutes_and_interrupted_retry 2>&1 | tee "$out/dialect-mutant.log"; then fail=1; fi
+          grep -Fq 'test corrected_minutes_and_interrupted_retry ... FAILED' "$out/dialect-mutant.log" || fail=1
+          grep -Fq 'receipt: 42' "$out/dialect-mutant.log" || fail=1
           # Cancellation runs Drop. Abandonment must expose a delayed checkpoint.
           target=combined-amber/src/lib.rs
           sed -i "/^pub async fn decide(/,/^}/ { /^).*String> {/r $src/fixture/deferred.rs.in
@@ -167,6 +182,16 @@ jobs:
             test "$(grep -c '^receipt ' "$out/$arm-cost.log")" -eq 32 || fail=1
             "${run[@]}" --lib --test integration > "$out/$arm-suite.log" 2>&1 || fail=1
             test "$(grep -Ec 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/$arm-suite.log")" -eq 2 || fail=1
+            git apply --index --unidiff-zero "$src/trials/customer.patch"
+            replay=(cargo test --locked -p corpus-rf-07 --lib a_recorded_run_replays_forks_and_refuses_from_its_files)
+            if [[ $arm == base ]]; then
+              if "${replay[@]}" > "$out/$arm-customer.log" 2>&1; then fail=1; fi
+              grep -Fq 'the ending changed: recorded answer' "$out/$arm-customer.log" || fail=1
+            else
+              "${replay[@]}" > "$out/$arm-customer.log" 2>&1 || fail=1
+              grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/$arm-customer.log" || fail=1
+            fi
+            git apply -R --index --unidiff-zero "$src/trials/customer.patch"
             if [[ $arm != base ]]; then git apply -R --index --unidiff-zero "$patch"; fi
             git diff HEAD --exit-code
           done
@@ -304,6 +329,20 @@ jobs:
             git diff HEAD --exit-code
           done
           exit "$fail"
+      - name: Observe durable start identity before any changing outcome
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          suite=crates/rig-ecs/src/restore/tests.rs
+          log="$RUNNER_TEMP/ledger/startcut.log"
+          git diff HEAD --exit-code
+          printf '\n' >> "$suite"
+          cat .github/genesis/fixture/startcut.rs.in >> "$suite"
+          if timeout 240s cargo test --locked -p rig-ecs --lib -- restore::tests::startcut_ --test-threads=1 > "$log" 2>&1; then exit 1; fi
+          grep -Fq 'startcut_same_id_successor_control ... ok' "$log"
+          grep -Fq 'startcut_renamed_successor_protects_original_slot ... FAILED' "$log"
+          grep -Fq 'startcut_shared_successor_protects_both_slots ... FAILED' "$log"
+          test "$(grep -c 'invoked writer=' "$log")" -eq 2
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

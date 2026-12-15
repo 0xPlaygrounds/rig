@@ -184,6 +184,10 @@
     "combined": [
       "race",
       "action"
+    ],
+    "dialect": [
+      "futures",
+      "writer"
     ]
   },
   "main": {
@@ -200,6 +204,10 @@
       "race",
       "action",
       "serde"
+    ],
+    "dialect": [
+      "futures",
+      "rig-core"
     ]
   },
   "flax": {
@@ -215,6 +223,10 @@
     "combined": [
       "race",
       "action"
+    ],
+    "dialect": [
+      "futures",
+      "kernel"
     ]
   },
   "glass": {
@@ -229,6 +241,12 @@
     "combined": [
       "race",
       "action"
+    ],
+    "dialect": [
+      "futures",
+      "kernel",
+      "serde",
+      "serde_json"
     ]
   },
   "reed": {
@@ -245,6 +263,10 @@
     "combined": [
       "race",
       "action"
+    ],
+    "dialect": [
+      "futures",
+      "kernel"
     ]
   },
   "loom": {
@@ -261,6 +283,10 @@
     "combined": [
       "race",
       "action"
+    ],
+    "dialect": [
+      "futures",
+      "kernel"
     ]
   },
   "tide": {
@@ -278,6 +304,15 @@
     "combined": [
       "race",
       "action"
+    ],
+    "dialect": [
+      "futures",
+      "kernel"
+    ]
+  },
+  "plain": {
+    "dialect": [
+      "futures"
     ]
   }
 }

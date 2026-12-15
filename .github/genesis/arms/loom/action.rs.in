@@ -104,14 +104,19 @@ where
     F: Fn(K) -> Route + Send,
     D: FnMut(&str) + Send,
 {
-    async fn perform(&mut self, command: Command<'_, K>) -> Result<Advanced, String> {
-        match command {
-            Command::Print(label, reply) => Ok(reply.resume(self.service.print(label).await)),
-            Command::Confirm(proposal, outcome, reply) => {
-                let input = serde_json::to_string(outcome).map_err(|e| e.to_string())?;
-                let desk = proposal.reopen((self.route)(proposal.winner));
-                let answer = desk.answer(input, self.display).await?;
-                Ok(reply.resume(answer.text))
+    fn perform(
+        &mut self,
+        command: <Job<K> as Program>::Command<'_>,
+    ) -> impl Future<Output = Result<Advanced, String>> + Send {
+        async move {
+            match command {
+                Command::Print(label, reply) => Ok(reply.resume(self.service.print(label).await)),
+                Command::Confirm(proposal, outcome, reply) => {
+                    let input = serde_json::to_string(outcome).map_err(|e| e.to_string())?;
+                    let desk = proposal.reopen((self.route)(proposal.winner));
+                    let answer = desk.answer(input, self.display).await?;
+                    Ok(reply.resume(answer.text))
+                }
             }
         }
     }

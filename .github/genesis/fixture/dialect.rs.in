@@ -1,0 +1,397 @@
+use dialect::{Evidence, Feed, Minute, Packet, Request, Room, Status};
+use futures::{Stream, channel::mpsc};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    task::{Context, Poll, Wake, Waker},
+};
+
+#[derive(Default)]
+struct Signal(AtomicUsize);
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+// Stop at the first suspension without a wake. Never manufacture progress by polling.
+fn drive<F: Future + Send>(
+    mut future: Pin<&mut F>,
+    signal: &Arc<Signal>,
+    first: impl FnOnce(),
+) -> Poll<F::Output> {
+    let waker = Waker::from(signal.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut first = Some(first);
+    for _ in 0..128 {
+        signal.0.store(0, SeqCst);
+        let result = future.as_mut().poll(&mut cx);
+        if let Some(check) = first.take() {
+            check();
+        }
+        if result.is_ready() || signal.0.load(SeqCst) == 0 {
+            return result;
+        }
+    }
+    panic!("next kept waking without progress");
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Trace {
+    requests: Vec<Request>,
+    reads: usize,
+    yielded: usize,
+    drops: usize,
+}
+
+struct Source {
+    rx: mpsc::UnboundedReceiver<Packet>,
+    trace: Arc<Mutex<Trace>>,
+    ended: bool,
+    polls: usize,
+}
+
+impl Stream for Source {
+    type Item = Packet;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Packet>> {
+        assert!(!self.ended, "read after End");
+        self.polls += 1;
+        assert!(self.polls < 1024, "source polling watchdog");
+        let packet = Pin::new(&mut self.rx).poll_next(cx);
+        self.ended = matches!(packet, Poll::Ready(Some(Packet::End(_))));
+        let mut trace = self.trace.lock().unwrap();
+        trace.reads += 1;
+        trace.yielded += usize::from(packet.is_ready());
+        packet
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.trace.lock().unwrap().drops += 1;
+    }
+}
+
+#[derive(Default)]
+struct Station {
+    trace: Arc<Mutex<Trace>>,
+    slot: Arc<Mutex<Option<mpsc::UnboundedReceiver<Packet>>>>,
+    expected: Vec<Request>,
+    delivered: usize,
+}
+
+impl Station {
+    fn feed(&self) -> Feed {
+        let slot = self.slot.clone();
+        let trace = self.trace.clone();
+        Arc::new(move |request| {
+            trace.lock().unwrap().requests.push(request);
+            let rx = slot.lock().unwrap().take().expect("unexpected feed open");
+            Box::pin(Source {
+                rx,
+                trace: trace.clone(),
+                ended: false,
+                polls: 0,
+            })
+        })
+    }
+
+    fn log(&self) -> Trace {
+        self.trace.lock().unwrap().clone()
+    }
+
+    fn opened(&self) {
+        assert_eq!(self.log().requests, self.expected);
+    }
+}
+
+struct Meeting {
+    room: Room,
+    current: Station,
+    other: Station,
+    minutes: Vec<Minute>,
+    rows: BTreeMap<u64, Vec<Evidence>>,
+    user: u64,
+}
+
+impl Meeting {
+    fn new() -> Self {
+        fn is_send<T: Send>() {}
+        is_send::<Room>();
+        let current = Station::default();
+        let mut meeting = Self {
+            room: Room::new(current.feed()),
+            current,
+            other: Station::default(),
+            minutes: vec![],
+            rows: BTreeMap::new(),
+            user: 0,
+        };
+        meeting.idle();
+        meeting
+    }
+
+    fn logs(&self) -> (Trace, Trace) {
+        (self.current.log(), self.other.log())
+    }
+
+    fn check(&self) {
+        let before = self.logs();
+        for _ in 0..2 {
+            let minutes: Vec<Minute> = self.room.minutes();
+            assert_eq!(minutes, self.minutes);
+            for (&user, expected) in &self.rows {
+                let rows: Vec<Evidence> = self.room.evidence(user);
+                assert_eq!(&rows, expected, "user {user}");
+            }
+            for user in [0, 1, 7, 9, u64::MAX] {
+                if !self.rows.contains_key(&user) {
+                    assert!(self.room.evidence(user).is_empty(), "unknown user {user}");
+                }
+            }
+        }
+        assert_eq!(self.logs(), before);
+    }
+
+    fn idle(&mut self) {
+        let before = self.logs();
+        for station in [&self.current, &self.other] {
+            station.opened();
+            assert_eq!(station.log().drops, station.expected.len());
+        }
+        self.check();
+        let waker = Waker::from(Arc::new(Signal::default()));
+        assert_eq!(
+            std::pin::pin!(self.room.next()).poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(None)
+        );
+        self.check();
+        assert_eq!(self.logs(), before);
+    }
+
+    fn start(&mut self, user: u64, said: &str, ready: &[Packet]) -> mpsc::UnboundedSender<Packet> {
+        let (tx, rx) = mpsc::unbounded();
+        for packet in ready {
+            tx.unbounded_send(packet.clone()).unwrap();
+        }
+        assert!(self.current.slot.lock().unwrap().replace(rx).is_none());
+        self.current.expected.push(Request {
+            prior: self.minutes.clone(),
+            user,
+            said: said.into(),
+        });
+        self.user = user;
+        self.rows.entry(user).or_default().push(Evidence {
+            said: said.into(),
+            previews: vec![],
+            seal: None,
+            status: Status::Live,
+        });
+        self.room.start(user, said.into());
+        assert!(self.current.log().yielded <= self.current.delivered + 1);
+        self.check();
+        tx
+    }
+
+    fn take(&mut self, expected: Packet, gate: Option<&mpsc::UnboundedSender<Packet>>) {
+        {
+            let mut next = Box::pin(self.room.next());
+            let signal = Arc::new(Signal::default());
+            let reads = self.current.log().reads;
+            let mut result = drive(next.as_mut(), &signal, || self.current.opened());
+            if let Some(tx) = gate {
+                assert!(
+                    self.current.log().reads <= reads + 1,
+                    "polled a pending source again without a wake"
+                );
+                assert!(
+                    result.is_pending(),
+                    "returned before gate opened: {result:?}"
+                );
+                tx.unbounded_send(expected.clone()).unwrap();
+                assert!(signal.0.load(SeqCst) > 0, "lost source wake");
+                result = drive(next.as_mut(), &signal, || {});
+            }
+            assert_eq!(result, Poll::Ready(Some(expected.clone())));
+            if matches!(expected, Packet::End(_)) {
+                assert_eq!(
+                    self.current.log().drops,
+                    self.current.expected.len(),
+                    "source still live when End returned"
+                );
+            }
+        }
+        self.current.delivered += 1;
+        let trace = self.current.log();
+        assert!(
+            (self.current.delivered..=self.current.delivered + 1).contains(&trace.yielded),
+            "read beyond one frame of lookahead: {trace:?}"
+        );
+        let row = self.rows.get_mut(&self.user).unwrap().last_mut().unwrap();
+        match expected {
+            Packet::Preview(text) => row.previews.push(text),
+            Packet::Seal(text, receipt) => row.seal = Some((text, receipt)),
+            Packet::End(units) => {
+                row.status = Status::Published(units);
+                let (caption, receipt) = row.seal.clone().unwrap();
+                self.minutes.push(Minute {
+                    user: self.user,
+                    said: row.said.clone(),
+                    caption,
+                    receipt,
+                });
+                self.idle();
+                return;
+            }
+        }
+        if gate.is_some() {
+            assert_eq!(trace.drops + 1, self.current.expected.len());
+        }
+        self.check();
+    }
+
+    fn cancel_pending(&mut self) {
+        let mut next = Box::pin(self.room.next());
+        let signal = Arc::new(Signal::default());
+        assert!(drive(next.as_mut(), &signal, || self.current.opened()).is_pending());
+        let before = self.current.log();
+        assert_eq!(before.drops + 1, before.requests.len());
+        drop(next);
+        assert_eq!(self.current.log(), before);
+        self.check();
+    }
+
+    fn switch(&mut self, live: bool) {
+        let (mut old, new) = self.logs();
+        if live {
+            self.rows
+                .get_mut(&self.user)
+                .unwrap()
+                .last_mut()
+                .unwrap()
+                .status = Status::Interrupted;
+            old.drops += 1;
+        }
+        self.room.switch(self.other.feed());
+        assert_eq!(self.logs(), (old, new));
+        std::mem::swap(&mut self.current, &mut self.other);
+        // Discard any undelivered lookahead from the last use of this station.
+        self.current.delivered = self.current.log().yielded;
+        self.idle();
+    }
+}
+
+use Packet::{End, Preview, Seal};
+
+#[test]
+fn corrected_minutes_and_interrupted_retry() {
+    let mut meeting = Meeting::new();
+    let a1 = meeting.start(7, "yes", &[]);
+    for packet in [Preview("YES".into()), Seal("Yes.".into(), 42), End(3)] {
+        meeting.take(packet, Some(&a1));
+    }
+    let a2 = meeting.start(9, "yes", &[]);
+    for packet in [
+        Preview("no".into()),
+        Preview(String::new()),
+        Seal("No!".into(), 17),
+    ] {
+        meeting.take(packet, Some(&a2));
+    }
+    meeting.cancel_pending();
+    meeting.switch(true);
+    let b = meeting.start(9, "yes", &[]);
+    for packet in [
+        Preview("sí".into()),
+        Preview("sí".into()),
+        Seal("Sí.".into(), 0),
+        End(8),
+    ] {
+        meeting.take(packet, Some(&b));
+    }
+}
+
+#[test]
+fn queued_corrections_then_zero_preview_and_full_ordered_history() {
+    let mut meeting = Meeting::new();
+    let said = "\n  e\u{301}🦊\0\t\"user\":0 ";
+    let packets = [
+        Preview(String::new()),
+        Preview("🦊".into()),
+        Preview("狐\n".into()),
+        Preview(" ".into()),
+        Seal("\t完全に違う\n".into(), u64::MAX),
+        End(0),
+    ];
+    let _first = meeting.start(0, said, &packets);
+    for packet in packets {
+        meeting.take(packet, None);
+    }
+    meeting.switch(false);
+    let _second = meeting.start(u64::MAX, said, &[Seal("Second".into(), 0), End(u64::MAX)]);
+    meeting.take(Seal("Second".into(), 0), None);
+    meeting.take(End(u64::MAX), None);
+    meeting.switch(false);
+    let third = meeting.start(0, "different", &[]);
+    meeting.take(Seal("Third".into(), u64::MAX), Some(&third));
+    meeting.take(End(1), Some(&third));
+}
+
+#[test]
+fn switch_before_first_packet_and_after_clear() {
+    let mut meeting = Meeting::new();
+    let _first = meeting.start(1, "never heard", &[]);
+    meeting.cancel_pending();
+    meeting.switch(true);
+    let second = meeting.start(1, "not for publication", &[]);
+    meeting.take(Preview("private".into()), Some(&second));
+    meeting.take(Preview(String::new()), Some(&second));
+    meeting.cancel_pending();
+    meeting.switch(true);
+    let third = meeting.start(1, "published", &[]);
+    meeting.take(Seal("OK".into(), 4), Some(&third));
+    meeting.take(End(7), Some(&third));
+}
+
+#[test]
+fn ready_burst_followed_by_gated_correction() {
+    let mut meeting = Meeting::new();
+    let ready = [
+        Preview("1".into()),
+        Preview("12".into()),
+        Preview("1".into()),
+    ];
+    let tx = meeting.start(9, "count", &ready);
+    for packet in ready {
+        meeting.take(packet, None);
+    }
+    meeting.take(Preview(String::new()), Some(&tx));
+    meeting.take(Seal("One.".into(), 9), Some(&tx));
+    meeting.take(End(0), Some(&tx));
+}
+
+#[test]
+fn interrupted_ready_queue_retains_only_delivered_evidence() {
+    let mut meeting = Meeting::new();
+    let _first = meeting.start(
+        7,
+        "discard",
+        &[
+            Preview("visible".into()),
+            Seal("not delivered".into(), 55),
+            End(66),
+        ],
+    );
+    meeting.take(Preview("visible".into()), None);
+    meeting.switch(true);
+    let second = meeting.start(9, "keep", &[]);
+    meeting.take(Seal("published".into(), 55), Some(&second));
+    meeting.take(End(0), Some(&second));
+}

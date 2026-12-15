@@ -1,0 +1,28 @@
+--- a/combined-bare/src/lib.rs
++++ b/combined-bare/src/lib.rs
+@@ -44,5 +44,4 @@
+ }
+
+-#[derive(Serialize, Deserialize)]
+ struct Job {
+     selection: Selection,
+@@ -52,9 +51,17 @@
+ impl Job {
+     fn load(saved: &[u8]) -> Result<Self, String> {
+-        serde_json::from_slice(saved).map_err(|e| e.to_string())
++        let mut pieces = saved.splitn(2, |byte| *byte == b'\n');
++        let head = pieces.next().ok_or("missing selection")?;
++        let selection = serde_json::from_slice(head).map_err(|e| e.to_string())?;
++        let action = pieces.next().ok_or("missing action")?.to_vec();
++        Ok(Self { selection, action })
+     }
+
+     fn save(&self, saved: &mut Vec<u8>) -> Result<(), String> {
+-        *saved = serde_json::to_vec(self).map_err(|e| e.to_string())?;
++        // Compact JSON escapes newlines. The remainder can be any opaque bytes.
++        let mut bytes = serde_json::to_vec(&self.selection).map_err(|e| e.to_string())?;
++        bytes.push(b'\n');
++        bytes.extend_from_slice(&self.action);
++        *saved = bytes;
+         Ok(())
+     }

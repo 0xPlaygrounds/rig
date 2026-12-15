@@ -1,0 +1,143 @@
+//! One caption stream per utterance, with minutes and speaker evidence projected
+//! from the same ordered record of attempts.
+use futures::stream::BoxStream;
+use kernel::{Pool, Rules, Verdict};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Minute {
+    pub user: u64,
+    pub said: String,
+    pub caption: String,
+    pub receipt: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub prior: Vec<Minute>,
+    pub user: u64,
+    pub said: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Packet {
+    Preview(String),
+    Seal(String, u64),
+    End(u64),
+}
+
+pub type Feed = Arc<dyn Fn(Request) -> BoxStream<'static, Packet> + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Live,
+    Interrupted,
+    Published(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    pub said: String,
+    pub previews: Vec<String>,
+    pub seal: Option<(String, u64)>,
+    pub status: Status,
+}
+
+fn rules() -> Rules<Packet, Status> {
+    Rules {
+        classify: |packet| match packet {
+            Packet::Preview(_) | Packet::Seal(..) => Verdict::Commit,
+            Packet::End(units) => Verdict::Settle(Status::Published(*units)),
+        },
+        eof: || unreachable!("feed must send End before EOF"),
+        exhausted: None,
+        cancelled: Status::Interrupted,
+    }
+}
+
+pub struct Room {
+    feed: Feed,
+    turn: Pool<(), Packet, Status>,
+    attempts: Vec<(u64, Evidence)>,
+}
+
+impl Room {
+    pub fn new(feed: Feed) -> Self {
+        Self {
+            feed,
+            turn: Pool::new([], rules()),
+            attempts: Vec::new(),
+        }
+    }
+
+    /// Start only while idle. The source opens synchronously.
+    pub fn start(&mut self, user: u64, said: String) {
+        let source = (self.feed)(Request {
+            prior: self.minutes(),
+            user,
+            said: said.clone(),
+        });
+        self.turn = Pool::new([((), source)], rules());
+        self.attempts.push((
+            user,
+            Evidence {
+                said,
+                previews: Vec::new(),
+                seal: None,
+                status: Status::Live,
+            },
+        ));
+    }
+
+    pub async fn next(&mut self) -> Option<Packet> {
+        let packet = self.turn.next().await?;
+        let (_, row) = self.attempts.last_mut()?;
+        match &packet {
+            Packet::Preview(text) => row.previews.push(text.clone()),
+            Packet::Seal(text, receipt) => row.seal = Some((text.clone(), *receipt)),
+            Packet::End(_) => self.record_end(),
+        }
+        Some(packet)
+    }
+
+    pub fn switch(&mut self, feed: Feed) {
+        self.turn.stop();
+        self.record_end();
+        self.feed = feed;
+    }
+
+    fn record_end(&mut self) {
+        if let (Some((_, row)), Some((_, status))) = (
+            self.attempts.last_mut(),
+            self.turn.selection().ends().last(),
+        ) {
+            row.status = status.clone();
+        }
+    }
+
+    pub fn minutes(&self) -> Vec<Minute> {
+        self.attempts
+            .iter()
+            .filter_map(|(user, row)| {
+                let Status::Published(_) = row.status else {
+                    return None;
+                };
+                let (caption, receipt) = row.seal.as_ref()?;
+                Some(Minute {
+                    user: *user,
+                    said: row.said.clone(),
+                    caption: caption.clone(),
+                    receipt: *receipt,
+                })
+            })
+            .collect()
+    }
+
+    pub fn evidence(&self, user: u64) -> Vec<Evidence> {
+        self.attempts
+            .iter()
+            .filter(|(speaker, _)| *speaker == user)
+            .map(|(_, row)| row.clone())
+            .collect()
+    }
+}
