@@ -1,0 +1,87 @@
+//! A two-route desk with ordered attribution for the current turn.
+use serde::{Deserialize, Serialize};
+use venue::{Frame, Page, Route, State};
+use writer::{Audit, Desk, Exchange};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Usual,
+    Backup,
+}
+
+impl Side {
+    fn at(index: usize) -> Self {
+        [Self::Usual, Self::Backup][index]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum End {
+    Success(u64),
+    Failed(String),
+    Cancelled,
+}
+
+/// Attribution attached to the proposal, independent of subsequent turns.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Report {
+    winner: Option<Side>,
+    ends: [Option<(Side, End)>; 2],
+}
+
+impl Audit for Report {
+    fn selected(&mut self, index: usize) {
+        self.winner = Some(Side::at(index));
+    }
+
+    fn ended(&mut self, index: usize, state: &State) {
+        let end = match state {
+            State::Complete(units) => End::Success(*units),
+            State::Failed(reason) => End::Failed(reason.clone()),
+            State::Interrupted => End::Cancelled,
+            State::Writing => unreachable!("not a terminal state"),
+        };
+        let slot = usize::from(self.ends[0].is_some());
+        self.ends[slot] = Some((Side::at(index), end));
+    }
+}
+
+impl Report {
+    pub fn winner(&self) -> Option<Side> {
+        self.winner
+    }
+    pub fn ends(&self) -> Vec<(Side, End)> {
+        self.ends.iter().flatten().cloned().collect()
+    }
+}
+
+pub struct Race(Desk<2, Report>);
+
+impl Race {
+    pub fn new(usual: Route, backup: Route, instruction: String) -> Self {
+        Self(Desk::with_routes([usual, backup], instruction))
+    }
+    pub fn start(&mut self, input: String) {
+        self.0.start(input);
+    }
+    pub async fn next(&mut self) -> Option<Frame> {
+        self.0.next().await
+    }
+    pub fn stop(&mut self) {
+        self.0.stop();
+    }
+    pub fn pages(&self) -> Vec<Page> {
+        self.0.pages()
+    }
+    pub fn ends(&self) -> Vec<(Side, End)> {
+        self.0.audit().map(Report::ends).unwrap_or_default()
+    }
+    pub fn winner(&self) -> Option<Side> {
+        self.0.audit().and_then(Report::winner)
+    }
+
+    /// Race a single fresh exchange to completion, preserving both dispositions.
+    pub async fn complete(self, input: String) -> Result<Exchange<Report>, String> {
+        self.0.complete(input).await
+    }
+}

@@ -1,0 +1,178 @@
+//! Serial label jobs. Each checkpoint replaces the caller's complete slot,
+//! including routing provenance, before the next external effect.
+
+use office::{Decision, Label, Outcome, Record, Service};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use venue::Route;
+use writer::{Desk, End, Exchange};
+
+#[derive(Serialize, Deserialize)]
+enum Stage {
+    Review,
+    Approved,
+    Resolved {
+        decision: Decision,
+        outcome: Outcome,
+        summary: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Job<K> {
+    proposal: Exchange<K>,
+    stage: Stage,
+}
+
+impl<K> Job<K> {
+    fn save(&self, saved: &mut Vec<u8>) -> Result<(), String>
+    where
+        K: Serialize,
+    {
+        *saved = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn load(saved: &[u8]) -> Result<Self, String>
+    where
+        K: DeserializeOwned,
+    {
+        serde_json::from_slice(saved).map_err(|e| e.to_string())
+    }
+
+    fn label(&self) -> Result<Label, String> {
+        let label: Label = serde_json::from_str(&self.proposal.text).map_err(|e| e.to_string())?;
+        if label.id.is_empty() {
+            return Err("empty operation id".into());
+        }
+        Ok(label)
+    }
+}
+
+/// Poll a fresh inference only for an empty slot. Preserve its key type on disk.
+pub async fn propose_with<K: Serialize>(
+    inference: impl Future<Output = Result<Exchange<K>, String>>,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() {
+        return Err("existing job".into());
+    }
+    let job = Job {
+        proposal: inference.await?,
+        stage: Stage::Review,
+    };
+    let label = job.label()?;
+    job.save(saved)?;
+    Ok(label)
+}
+
+pub async fn propose(
+    route: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    propose_with(
+        Desk::new(route, instruction).answer(ticket, &mut |_| {}),
+        saved,
+    )
+    .await
+}
+
+/// Decode a job using the route key type supplied to `propose_with`.
+pub fn inspect_with<K: DeserializeOwned>(
+    saved: &[u8],
+) -> Result<(Record, K, Vec<(K, End)>), String> {
+    let job = Job::<K>::load(saved)?;
+    let label = job.label()?;
+    let (decision, outcome, summary) = match job.stage {
+        Stage::Review => (None, None, None),
+        Stage::Approved => (Some(Decision::Approve), None, None),
+        Stage::Resolved {
+            decision,
+            outcome,
+            summary,
+        } => (Some(decision), Some(outcome), summary),
+    };
+    let record = Record {
+        ticket: job.proposal.input,
+        label,
+        decision,
+        outcome,
+        summary,
+    };
+    Ok((record, job.proposal.winner, job.proposal.ends))
+}
+
+pub fn inspect(saved: &[u8]) -> Result<Record, String> {
+    inspect_with::<()>(saved).map(|(record, _, _)| record)
+}
+
+/// Resolve a fresh route only when a known result needs confirmation. Reuse
+/// the original operation key and payload for an approval missing its receipt.
+pub async fn decide_with<K: Copy + Serialize + DeserializeOwned>(
+    route: impl FnOnce(K) -> Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let mut job = Job::<K>::load(saved)?;
+    let label = job.label()?;
+    if id != label.id {
+        return Err("wrong operation id".into());
+    }
+    match &job.stage {
+        Stage::Resolved {
+            summary: Some(_), ..
+        } => return Ok(None),
+        Stage::Resolved {
+            decision: prior, ..
+        } if prior != &decision => return Err("conflicting decision".into()),
+        Stage::Approved if decision != Decision::Approve => {
+            return Err("conflicting decision".into());
+        }
+        _ => {}
+    }
+    if !matches!(job.stage, Stage::Resolved { .. }) {
+        let outcome = match &decision {
+            Decision::Approve => {
+                if matches!(job.stage, Stage::Review) {
+                    job.stage = Stage::Approved;
+                    job.save(saved)?;
+                }
+                service.print(&label).await
+            }
+            Decision::Deny(reason) => Outcome::Declined(reason.clone()),
+        };
+        job.stage = Stage::Resolved {
+            decision,
+            outcome,
+            summary: None,
+        };
+        job.save(saved)?;
+    }
+    let Stage::Resolved {
+        outcome, summary, ..
+    } = &mut job.stage
+    else {
+        unreachable!()
+    };
+    let input = serde_json::to_string(outcome).map_err(|e| e.to_string())?;
+    let desk = job.proposal.resume(route(job.proposal.winner))?;
+    let answer = desk.answer(input, display).await?.text;
+    *summary = Some(answer.clone());
+    job.save(saved)?;
+    Ok(Some(answer))
+}
+
+pub async fn decide(
+    route: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    decide_with(|()| route, service, saved, id, decision, display).await
+}

@@ -1,0 +1,398 @@
+// Append after startcut.rs. Every case has one original, one live reply slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdentityPath {
+    Direct,
+    EditId,
+    Replace,
+    Relink,
+}
+
+fn identity_edit(mut requests: Query<&mut ToolRequest, (Added<Admitted>, With<InReply>)>) {
+    for mut request in &mut requests {
+        if request.call.function.name.as_str() == "cut_write" {
+            request.call.id = CallId::from_wire("edited");
+        }
+    }
+}
+
+fn identity_writer(id: &str) -> Option<ToolRequest> {
+    let name = ToolName::new("cut_write").ok()?;
+    let function = ToolFunction::new(name, serde_json::json!({}));
+    Some(ToolRequest {
+        call: ToolCall::from_wire(id, function),
+    })
+}
+
+#[derive(Resource)]
+struct IdentityDetour {
+    original: Entity,
+    x: Entity,
+    hold: Entity,
+    observed: Option<CallRef>,
+}
+
+// Only the relink trial installs this system. X is a plugin-owned writer,
+// not parented to the model effect, and remains held until after W starts.
+fn identity_hold(
+    calls: Query<(Entity, &ToolRequest, &ForAgent), (ReadyToStart, With<InReply>)>,
+    mut commands: Commands,
+) {
+    for (original, request, &ForAgent(agent)) in &calls {
+        if request.call.function.name.as_str() == "touch"
+            && let Some(writer) = identity_writer("x")
+        {
+            let x = commands.spawn((writer, ForAgent(agent))).id();
+            let hold = commands.spawn(HoldOf(x)).id();
+            commands.entity(original).insert(SupersededBy(x));
+            commands.insert_resource(IdentityDetour {
+                original,
+                x,
+                hold,
+                observed: None,
+            });
+        }
+    }
+}
+
+fn identity_replace(
+    calls: Query<
+        (
+            Entity,
+            &ToolRequest,
+            &InReply,
+            &Effect,
+            &CallOf,
+            &ForAgent,
+            Option<&SupersededBy>,
+            &Footprint,
+        ),
+        (
+            With<Admitted>,
+            Without<Started>,
+            Without<Outcome>,
+            Without<Settled>,
+            Without<Holds>,
+        ),
+    >,
+    held: Query<(&InReply, &Supersedes), (With<Holds>, Without<Started>)>,
+    mut detour: Option<ResMut<IdentityDetour>>,
+    mut commands: Commands,
+) {
+    for (a, request, place, effect, &CallOf(turn), &ForAgent(agent), by, footprint) in &calls {
+        let name = request.call.function.name.as_str();
+        if !matches!(name, "look" | "touch") {
+            continue;
+        }
+        assert_eq!(footprint.0.reads_only(), name == "look");
+        if let Some(detour) = detour.as_deref_mut() {
+            assert_eq!(detour.original, a);
+            assert_eq!(by.map(SupersededBy::successor), Some(detour.x));
+            // Do not infer propagation from command ordering. Read both ends
+            // and the inherited position before queuing any unlink command.
+            let observed = held
+                .get(detour.x)
+                .ok()
+                .and_then(|(at, previous)| previous.iter().any(|old| old == a).then_some(at.at()));
+            assert_eq!(
+                observed,
+                Some(place.at()),
+                "X never inherited A before relinking"
+            );
+            detour.observed = observed;
+            commands.entity(a).remove::<SupersededBy>();
+        } else {
+            assert!(by.is_none());
+        }
+        if let Some(writer) = identity_writer("c1") {
+            commands
+                .spawn((
+                    writer,
+                    Effect::with_parent_id(effect.parent),
+                    CallOf(turn),
+                    ForAgent(agent),
+                ))
+                .add_related::<SupersededBy>(&[a]);
+        }
+    }
+}
+
+fn identity_gate(
+    calls: Query<(Entity, &ToolRequest, &Footprint, &Decision), ReadyToStart>,
+    mut cut: ResMut<StartCut>,
+) {
+    for (entity, request, footprint, decision) in &calls {
+        if request.call.function.name.as_str() == "cut_write" {
+            assert_eq!(footprint.0, Touches::Writes(Scope::Anything));
+            assert!(!decision.is_decided());
+            cut.approved.push(entity);
+        }
+    }
+}
+
+fn identity_install(app: &mut App) -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.insert_resource(crate::tasks::Wake::new(move || {
+        let _ = tx.send(());
+    }))
+    .insert_resource(StartCut {
+        originals: 1,
+        winner_id: "c1",
+        approved: Vec::new(),
+        entered: Vec::new(),
+    })
+    .add_open_tool(
+        "cut_write",
+        "Change one item.",
+        ToolOptions {
+            footprint: Some(Touches::Writes(Scope::Anything)),
+        },
+        startcut_write,
+    );
+    rx
+}
+
+struct IdentityLog {
+    agent: String,
+    bytes: Vec<u8>,
+    at: CallRef,
+    marks: Vec<(CallRef, CallId)>,
+}
+
+fn identity_log(live: &App, name: &str, id: &str) -> Option<(Entity, IdentityLog)> {
+    let cut = live.world().resource::<StartCut>();
+    let &(writer, ref actual, ref agent, ref bytes) = cut.entered.last()?;
+    assert_eq!(cut.approved.last(), Some(&writer));
+    assert_eq!(actual, &CallId::from_wire(id));
+    assert!(live.world().get::<Started>(writer).is_some());
+    assert!(live.world().get::<Outcome>(writer).is_none());
+    let bytes = bytes.as_ref().ok()?.clone();
+    let store = MemoryStore::default();
+    store.append_log(agent, 0, &bytes).ok()?;
+    let session = rig_memory::Session::read(&store).ok()?;
+    assert!(session.repairs.is_empty());
+    assert_eq!(session.agents.len(), 1);
+    let conversation = &session.agents.first()?.conversation;
+    let pending = conversation.pending_calls();
+    assert_eq!(pending.len(), 1);
+    let (at, request) = pending.first()?;
+    assert_eq!(request.id, CallId::from_wire("c1"));
+    assert_eq!(request.function.name.as_str(), name);
+    let mut marks = Vec::new();
+    for (_, aside) in conversation.asides().filter(|(_, a)| a.kind == "rig.call") {
+        let Some(super::CallMark::Started {
+            at: Some(place),
+            call,
+        }) = aside.read("rig.call")
+        else {
+            return None;
+        };
+        marks.push((place, call));
+    }
+    Some((
+        writer,
+        IdentityLog {
+            agent: agent.clone(),
+            bytes,
+            at: *at,
+            marks,
+        },
+    ))
+}
+
+fn identity_cut(name: &str, path: IdentityPath) -> Option<IdentityLog> {
+    let store = MemoryStore::default();
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::tool_call("c1", name, serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let mut wakes = None;
+    let mut live = tools_app(&store, &model, |app| {
+        wakes = Some(identity_install(app));
+        match path {
+            IdentityPath::Direct => {}
+            IdentityPath::EditId => {
+                app.add_systems(AgentPass, identity_edit.in_set(PrepareSystems::Input));
+            }
+            IdentityPath::Replace => {
+                app.add_systems(AgentPass, identity_replace.in_set(Stage::Gate));
+            }
+            IdentityPath::Relink => {
+                app.add_systems(
+                    AgentPass,
+                    (identity_hold, identity_replace)
+                        .chain()
+                        .in_set(Stage::Gate),
+                );
+            }
+        }
+        app.add_systems(AgentPass, identity_gate.in_set(Stage::Gate));
+    });
+    let wakes = wakes?;
+    let agent = first_agent(&mut live)?;
+    live.world_mut()
+        .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    live.update();
+    startcut_drive(&mut live, &wakes, |world| {
+        !world.resource::<StartCut>().entered.is_empty()
+    });
+    assert_eq!(live.world().resource::<StartCut>().entered.len(), 1);
+    let id = if path == IdentityPath::EditId {
+        "edited"
+    } else {
+        "c1"
+    };
+    let (winner, first) = identity_log(&live, name, id)?;
+    assert_eq!(live.world().get::<InReply>(winner)?.at(), first.at);
+    if path != IdentityPath::Relink {
+        return Some(first);
+    }
+
+    let detour = live.world_mut().remove_resource::<IdentityDetour>()?;
+    assert_eq!(detour.observed, Some(first.at));
+    assert_eq!(
+        live.world()
+            .get::<SupersededBy>(detour.original)?
+            .successor(),
+        winner
+    );
+    assert!(
+        live.world()
+            .get::<Supersedes>(detour.x)
+            .is_none_or(|old| old.is_empty())
+    );
+    assert!(live.world().get::<CallOf>(detour.x).is_none());
+    assert!(live.world().get::<Effect>(detour.x)?.parent.is_none());
+    assert!(live.world().get::<Started>(detour.x).is_none());
+    assert_eq!(first.marks, [(first.at, CallId::from_wire("c1"))]);
+    let inherited = live.world().get::<InReply>(detour.x).map(InReply::at);
+    live.world_mut().entity_mut(detour.hold).despawn();
+    live.update();
+    startcut_drive(&mut live, &wakes, |world| {
+        world.resource::<StartCut>().entered.len() == 2
+    });
+    let (second, after) = identity_log(&live, name, "x")?;
+    assert_eq!(second, detour.x);
+    assert_eq!(after.at, first.at);
+    assert_eq!(after.agent, first.agent);
+    assert!(after.bytes.starts_with(&first.bytes));
+    assert!(live.world().get::<Started>(winner).is_some());
+    assert!(live.world().get::<Outcome>(winner).is_none());
+    assert_eq!(
+        live.world()
+            .get::<SupersededBy>(detour.original)?
+            .successor(),
+        winner
+    );
+    eprintln!(
+        "X before unlink={:?}, after unlink={inherited:?}; marks before={:?}, after={:?}",
+        detour.observed, first.marks, after.marks
+    );
+    Some(after)
+}
+
+fn identity_restart(log: &IdentityLog, resume: bool) -> Option<(StartCutRestore, String)> {
+    let store = MemoryStore::default();
+    store.append_log(&log.agent, 0, &log.bytes).ok()?;
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::text("done"),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let mut wakes = None;
+    let mut app = tools_app(&store, &model, |app| {
+        wakes = Some(identity_install(app));
+        app.init_resource::<StartCutRestore>()
+            .add_observer(startcut_admitted);
+        if resume {
+            app.add_systems(
+                AgentPass,
+                (carry_on, startcut_prevent_repeat).in_set(Stage::Gate),
+            );
+        }
+    });
+    let wakes = wakes?;
+    startcut_drive(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    let ended = app.world().resource::<Ended>().0.as_slice();
+    assert!(
+        matches!(
+            (resume, ended),
+            (true, [TurnOutcome::Answered(_)]) | (false, [TurnOutcome::Stopped(_)])
+        ),
+        "unexpected turn {ended:?}"
+    );
+    assert!(app.world().resource::<StartCut>().entered.is_empty());
+    let seen = app.world_mut().remove_resource::<StartCutRestore>()?;
+    assert_eq!(seen.admitted.len(), 1);
+    let (at, id, _) = seen.admitted.first()?;
+    assert_eq!(*at, log.at);
+    assert_eq!(*id, CallId::from_wire("c1"));
+    let agent = first_agent(&mut app)?;
+    let conversation = app.world().get::<Conversation>(agent)?;
+    let results: Vec<_> = conversation
+        .messages()
+        .iter()
+        .flat_map(|message| message.results())
+        .collect();
+    assert_eq!(results.len(), 1);
+    let result = results.first()?;
+    assert_eq!(result.call, *id);
+    assert!(result.is_error);
+    Some((seen, serde_json::to_string(&result.content).ok()?))
+}
+
+fn identity_protected(name: &str, path: IdentityPath) -> Option<()> {
+    let log = identity_cut(name, path)?;
+    let (seen, text) = identity_restart(&log, true)?;
+    assert!(
+        log.marks == [(log.at, CallId::from_wire("c1"))]
+            && seen.admitted.first()?.2
+            && seen.would_repeat.is_empty(),
+        "{path:?}: durable starts={:?}, restart={seen:?}, result={text}",
+        log.marks
+    );
+    Some(())
+}
+
+fn identity_feedback(name: &str) -> Option<()> {
+    let log = identity_cut(name, IdentityPath::Replace)?;
+    assert_eq!(log.marks, [(log.at, CallId::from_wire("c1"))]);
+    let (stopped, stop) = identity_restart(&log, false)?;
+    let (resumed, resume) = identity_restart(&log, true)?;
+    assert!(
+        stopped.admitted.first()?.2
+            && resumed.admitted.first()?.2
+            && resumed.would_repeat.is_empty()
+    );
+    let conservative = |text: &str| text.contains(&interrupted()) && !text.contains("It only read");
+    assert!(
+        conservative(&stop) && conservative(&resume),
+        "{name} replaced by an admitted writer: default={stop}, CarryOn={resume}"
+    );
+    Some(())
+}
+
+#[test]
+fn identity_direct_writer_control() {
+    assert!(identity_protected("cut_write", IdentityPath::Direct).is_some());
+}
+
+#[test]
+fn identity_prepare_edit_keeps_model_id() {
+    assert!(identity_protected("cut_write", IdentityPath::EditId).is_some());
+}
+
+#[test]
+fn identity_changing_original_feedback_control() {
+    assert!(identity_feedback("touch").is_some());
+}
+
+#[test]
+fn identity_read_replaced_by_writer_warns_before_retry() {
+    assert!(identity_feedback("look").is_some());
+}
+
+#[test]
+fn identity_detached_writer_cannot_rewrite_live_slot() {
+    assert!(identity_protected("touch", IdentityPath::Relink).is_some());
+}

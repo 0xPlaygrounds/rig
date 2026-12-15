@@ -1,0 +1,409 @@
+#![cfg(not(target_family = "wasm"))]
+
+use dialect::{
+    Feed, Minute, Packet,
+    Packet::{End, Preview, Seal},
+    Request,
+};
+use dispute::{
+    Attempt, Contest, Event, Outcome, Side,
+    Side::{Left, Right},
+};
+use futures::{Stream, channel::mpsc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    task::{Context, Poll, Wake, Waker},
+};
+
+#[derive(Default)]
+struct Signal(AtomicUsize);
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+// One initial poll per demand, then only wakes. Either sibling can wake the contest.
+fn drive<F: Future + Send>(
+    mut next: Pin<&mut F>,
+    signal: &Arc<Signal>,
+    ports: &[Port; 2],
+) -> Poll<F::Output> {
+    let waker = Waker::from(signal.clone());
+    let mut cx = Context::from_waker(&waker);
+    for _ in 0..128 {
+        signal.0.store(0, SeqCst);
+        let result = next.as_mut().poll(&mut cx);
+        for port in ports {
+            assert_eq!(
+                port.log().request,
+                port.expected,
+                "{:?} request by first poll",
+                port.side
+            );
+        }
+        if result.is_ready() || signal.0.load(SeqCst) == 0 {
+            return result;
+        }
+    }
+    panic!("next kept waking without progress");
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+struct Log {
+    request: Option<Request>,
+    reads: usize,
+    yielded: usize,
+    ended: bool,
+    drops: usize,
+}
+
+#[derive(Default)]
+struct Gate {
+    log: Log,
+    waiting: Option<mpsc::UnboundedReceiver<Packet>>,
+}
+
+struct Source {
+    rx: mpsc::UnboundedReceiver<Packet>,
+    gate: Arc<Mutex<Gate>>,
+}
+
+impl Stream for Source {
+    type Item = Packet;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Packet>> {
+        let packet = Pin::new(&mut self.rx).poll_next(cx);
+        let mut gate = self.gate.lock().unwrap();
+        let log = &mut gate.log;
+        log.reads += 1;
+        let reads = log.reads;
+        let ended = log.ended;
+        if let Poll::Ready(Some(item)) = &packet {
+            log.yielded += 1;
+            log.ended = matches!(item, End(_));
+        }
+        drop(gate);
+        assert!(!ended, "read after End");
+        assert!(reads < 1024, "source polling watchdog");
+        packet
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.gate.lock().unwrap().log.drops += 1;
+    }
+}
+
+struct Port {
+    side: Side,
+    gate: Arc<Mutex<Gate>>,
+    tx: Option<mpsc::UnboundedSender<Packet>>,
+    expected: Option<Request>,
+    delivered: usize,
+}
+
+impl Port {
+    fn new(side: Side) -> Self {
+        Self {
+            side,
+            gate: Arc::default(),
+            tx: None,
+            expected: None,
+            delivered: 0,
+        }
+    }
+
+    fn feed(&self) -> Feed {
+        let gate = self.gate.clone();
+        Arc::new(move |request| {
+            let mut state = gate.lock().unwrap();
+            let rx = state.waiting.take();
+            state.log.request = Some(request);
+            drop(state);
+            Box::pin(Source {
+                rx: rx.expect("extra open or replay"),
+                gate: gate.clone(),
+            })
+        })
+    }
+
+    fn arm(&mut self, request: Request) {
+        let (tx, rx) = mpsc::unbounded();
+        self.tx = Some(tx);
+        self.expected = Some(request);
+        self.delivered = 0;
+        *self.gate.lock().unwrap() = Gate {
+            log: Log::default(),
+            waiting: Some(rx),
+        };
+    }
+
+    fn log(&self) -> Log {
+        self.gate.lock().unwrap().log.clone()
+    }
+}
+
+fn send(ports: &[Port; 2], side: Side, packet: Packet) {
+    let [left, right] = ports;
+    let port = match side {
+        Left => left,
+        Right => right,
+    };
+    port.tx.as_ref().unwrap().unbounded_send(packet).unwrap();
+}
+
+fn logs(ports: &[Port; 2]) -> [Log; 2] {
+    ports.each_ref().map(Port::log)
+}
+
+struct Probe {
+    contest: Contest,
+    ports: [Port; 2],
+    minutes: Vec<Minute>,
+    rows: Vec<(u64, Side, Attempt)>,
+}
+
+impl Probe {
+    fn new() -> Self {
+        fn send_type<T: Send>() {}
+        send_type::<Contest>();
+        let left = Port::new(Left);
+        let right = Port::new(Right);
+        let mut probe = Self {
+            contest: Contest::new(left.feed(), right.feed()),
+            ports: [left, right],
+            minutes: vec![],
+            rows: vec![],
+        };
+        probe.idle();
+        probe
+    }
+
+    fn check(&self) {
+        let before = logs(&self.ports);
+        for _ in 0..2 {
+            let minutes: Vec<Minute> = self.contest.minutes();
+            assert_eq!(minutes, self.minutes);
+            for user in [0, 1, 7, 9, u64::MAX] {
+                for side in [Left, Right] {
+                    let expected: Vec<_> = self
+                        .rows
+                        .iter()
+                        .filter(|(u, s, _)| (*u, *s) == (user, side))
+                        .map(|(_, _, row)| row.clone())
+                        .collect();
+                    let actual: Vec<Attempt> = self.contest.evidence(user, side);
+                    assert_eq!(actual, expected, "user {user} {side:?}");
+                }
+            }
+        }
+        assert_eq!(logs(&self.ports), before, "query advanced a source");
+    }
+
+    fn idle(&mut self) {
+        self.check();
+        let before = logs(&self.ports);
+        for log in &before {
+            assert_eq!(log.drops, usize::from(log.request.is_some()));
+        }
+        let waker = Waker::from(Arc::new(Signal::default()));
+        assert_eq!(
+            std::pin::pin!(self.contest.next()).poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(None)
+        );
+        self.contest.stop();
+        self.check();
+        assert_eq!(logs(&self.ports), before);
+    }
+
+    fn start(&mut self, user: u64, said: &str) {
+        for port in &mut self.ports {
+            port.arm(Request {
+                prior: self.minutes.clone(),
+                user,
+                said: said.into(),
+            });
+            self.rows.push((
+                user,
+                port.side,
+                Attempt {
+                    said: said.into(),
+                    previews: vec![],
+                    seal: None,
+                    outcome: Outcome::Live,
+                },
+            ));
+        }
+        self.contest.start(user, said.into());
+        self.check();
+    }
+
+    fn gated(&mut self, side: Side, packet: Packet) {
+        self.take(side, packet.clone(), &[(side, packet)]);
+    }
+
+    // With no releases the expected packet must already be ready. Otherwise wait
+    // for quiescence, release the entire batch, then poll the same future.
+    fn take(&mut self, side: Side, packet: Packet, releases: &[(Side, Packet)]) {
+        let signal = Arc::new(Signal::default());
+        let mut next = Box::pin(self.contest.next());
+        let mut result = drive(next.as_mut(), &signal, &self.ports);
+        if !releases.is_empty() {
+            assert!(result.is_pending(), "event before gate: {result:?}");
+            for (s, item) in releases {
+                send(&self.ports, *s, item.clone());
+            }
+            assert!(signal.0.load(SeqCst) > 0, "lost wake for {side:?}");
+            result = drive(next.as_mut(), &signal, &self.ports);
+        }
+        assert_eq!(
+            result,
+            Poll::Ready(Some(Event {
+                side,
+                packet: packet.clone()
+            }))
+        );
+        for port in &mut self.ports {
+            port.delivered += usize::from(port.side == side);
+            let log = port.log();
+            assert!(
+                (port.delivered..=port.delivered + 1).contains(&log.yielded),
+                "{:?} read ahead: {log:?}",
+                port.side
+            );
+            match packet {
+                End(_) => assert_eq!(log.drops, 1, "source held past End"),
+                Seal(..) if port.side != side => assert_eq!(log.drops, 1, "loser held past Seal"),
+                _ if !log.ended => assert_eq!(log.drops, 0, "premature release"),
+                _ => {}
+            }
+        }
+        drop(next);
+        for (user, s, row) in self.rows.iter_mut().rev().take(2) {
+            match &packet {
+                Preview(text) if *s == side => row.previews.push(text.clone()),
+                Seal(text, receipt) if *s == side => row.seal = Some((text.clone(), *receipt)),
+                Seal(..) => row.outcome = Outcome::Lost,
+                End(units) if *s == side => {
+                    row.outcome = Outcome::Won(*units);
+                    let (caption, receipt) = row.seal.clone().unwrap();
+                    self.minutes.push(Minute {
+                        user: *user,
+                        said: row.said.clone(),
+                        caption,
+                        receipt,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if matches!(packet, End(_)) {
+            self.idle();
+        } else {
+            self.check();
+        }
+    }
+
+    fn cancel_then_stop(&mut self) {
+        let signal = Arc::new(Signal::default());
+        let mut next = Box::pin(self.contest.next());
+        assert!(drive(next.as_mut(), &signal, &self.ports).is_pending());
+        let mut before = logs(&self.ports);
+        drop(next);
+        assert_eq!(logs(&self.ports), before, "dropping wait changed sources");
+        self.check();
+        for ((_, _, row), log) in self
+            .rows
+            .iter_mut()
+            .rev()
+            .take(2)
+            .zip(before.iter_mut().rev())
+        {
+            if row.outcome == Outcome::Live {
+                assert_eq!(log.drops, 0);
+                log.drops = 1;
+                row.outcome = Outcome::Interrupted;
+            }
+        }
+        self.contest.stop();
+        assert_eq!(logs(&self.ports), before, "stop must release without reads");
+        self.idle();
+    }
+}
+
+#[test]
+fn losing_previews_interrupted_retry_and_shared_history() {
+    let mut p = Probe::new();
+    p.start(7, "yes");
+    p.gated(Left, Preview("NO".into()));
+    p.gated(Right, Preview("sí".into()));
+    p.gated(Left, Preview(String::new()));
+    p.gated(Right, Preview("sí".into()));
+    p.gated(Right, Seal("Sí.".into(), 0));
+    p.gated(Right, End(8));
+
+    p.start(9, "yes");
+    p.gated(Right, Preview("maybe".into()));
+    p.gated(Left, Preview("no".into()));
+    p.cancel_then_stop();
+
+    p.start(9, "yes");
+    let winner = Seal("Yes.".into(), 42);
+    p.take(
+        Left,
+        winner.clone(),
+        &[(Right, Seal("Never.".into(), 17)), (Left, winner)],
+    );
+    p.gated(Left, End(0));
+
+    p.start(0, "\tnew\n🦊");
+    p.cancel_then_stop();
+}
+
+#[test]
+fn stop_after_seal_interrupts_only_winner_and_excludes_unpublished_words() {
+    let mut p = Probe::new();
+    p.start(u64::MAX, "discard");
+    p.gated(Left, Preview("provisional".into()));
+    p.gated(Right, Seal("Unpublished".into(), u64::MAX));
+    p.cancel_then_stop();
+    p.start(u64::MAX, "keep");
+    p.gated(Left, Seal("\nKept.\t".into(), 0));
+    p.gated(Left, End(u64::MAX));
+}
+
+#[test]
+fn both_ready_on_first_poll_only_left_publishes() {
+    let mut p = Probe::new();
+    p.start(0, "zero previews");
+    send(&p.ports, Right, Seal("Other".into(), 2));
+    send(&p.ports, Right, End(42));
+    send(&p.ports, Left, Seal("Chosen".into(), 1));
+    send(&p.ports, Left, End(11));
+    p.take(Left, Seal("Chosen".into(), 1), &[]);
+    p.take(Left, End(11), &[]);
+}
+
+#[test]
+fn ready_fronts_keep_both_previews_but_not_queued_losing_data() {
+    let mut p = Probe::new();
+    p.start(1, "e\u{301}\0🦊");
+    send(&p.ports, Right, Preview("right".into()));
+    send(&p.ports, Left, Preview("left".into()));
+    p.take(Left, Preview("left".into()), &[]);
+    p.take(Right, Preview("right".into()), &[]);
+    send(&p.ports, Right, Preview("hidden".into()));
+    send(&p.ports, Right, Seal("loser".into(), 6));
+    send(&p.ports, Right, End(8));
+    send(&p.ports, Left, Seal("published".into(), 4));
+    p.take(Left, Seal("published".into(), 4), &[]);
+    p.gated(Left, End(3));
+}

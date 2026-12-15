@@ -1,0 +1,142 @@
+//! One durable review: a successful exchange and the downstream facts known so far.
+
+use office::{Decision, Label, Outcome, Record, Service};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use venue::Route;
+use writer::{Desk, End, Exchange};
+
+#[derive(Serialize, Deserialize)]
+enum Stage {
+    Review,
+    Approved,
+    Known(Decision, Outcome, Option<String>),
+}
+
+fn error(e: serde_json::Error) -> String {
+    e.to_string()
+}
+
+fn save<K: Serialize>(
+    saved: &mut Vec<u8>,
+    reply: &Exchange<K>,
+    stage: &Stage,
+) -> Result<(), String> {
+    *saved = serde_json::to_vec(&(reply, stage)).map_err(error)?;
+    Ok(())
+}
+
+fn proposal<K>(reply: &Exchange<K>) -> Result<Label, String> {
+    let label: Label = serde_json::from_str(&reply.text).map_err(error)?;
+    if label.id.is_empty() {
+        return Err("empty operation id".into());
+    }
+    Ok(label)
+}
+
+fn load<K: DeserializeOwned>(saved: &[u8]) -> Result<(Exchange<K>, Stage, Label), String> {
+    let (reply, stage) = serde_json::from_slice(saved).map_err(error)?;
+    let label = proposal(&reply)?;
+    Ok((reply, stage, label))
+}
+
+pub async fn propose(
+    route: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    propose_on(vec![((), route)], instruction, ticket, saved).await
+}
+
+/// Review the sole successful document from one route or a priority pair.
+pub async fn propose_on<K: Copy + Serialize>(
+    routes: Vec<(K, Route)>,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() {
+        return Err("occupied slot".into());
+    }
+    let reply = Desk::ordered(routes, instruction)
+        .complete(ticket, &mut |_| {})
+        .await?;
+    let label = proposal(&reply)?;
+    save(saved, &reply, &Stage::Review)?;
+    Ok(label)
+}
+
+pub fn inspect(saved: &[u8]) -> Result<Record, String> {
+    Ok(inspect_on::<()>(saved)?.0)
+}
+
+/// Decode the trusted slot with the same key type used for proposal.
+pub fn inspect_on<K: Copy + DeserializeOwned>(
+    saved: &[u8],
+) -> Result<(Record, K, Vec<(K, End)>), String> {
+    let (reply, stage, label) = load(saved)?;
+    let winner = reply.winner()?.0;
+    let (decision, outcome, summary) = match stage {
+        Stage::Review => (None, None, None),
+        Stage::Approved => (Some(Decision::Approve), None, None),
+        Stage::Known(d, o, s) => (Some(d), Some(o), s),
+    };
+    let record = Record {
+        ticket: reply.input,
+        label,
+        decision,
+        outcome,
+        summary,
+    };
+    Ok((record, winner, reply.ends))
+}
+
+pub async fn decide(
+    route: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    decide_on(vec![((), route)], service, saved, id, decision, display).await
+}
+
+/// Supply the same keyed routes with fresh handles. Only a durable approval
+/// enables printing. The service must deduplicate by operation ID and payload.
+pub async fn decide_on<K: Copy + Eq + Serialize + DeserializeOwned>(
+    routes: Vec<(K, Route)>,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let (reply, mut stage, label) = load::<K>(saved)?;
+    if id != label.id {
+        return Err("wrong id".into());
+    }
+    loop {
+        stage = match (stage, &decision) {
+            (Stage::Known(_, _, Some(_)), _) => return Ok(None),
+            (Stage::Review, Decision::Approve) => Stage::Approved,
+            (Stage::Review, Decision::Deny(reason)) => {
+                Stage::Known(decision.clone(), Outcome::Declined(reason.clone()), None)
+            }
+            (Stage::Approved, Decision::Approve) => {
+                Stage::Known(Decision::Approve, service.print(&label).await, None)
+            }
+            (Stage::Known(old, outcome, None), new) if &old == new => {
+                let prompt = serde_json::to_string(&outcome).map_err(error)?;
+                let desk = reply.resume(&routes)?;
+                let answer = desk.complete(prompt, display).await?.text;
+                Stage::Known(old, outcome, Some(answer))
+            }
+            _ => return Err("conflicting decision".into()),
+        };
+        save(saved, &reply, &stage)?;
+        if let Stage::Known(_, _, Some(summary)) = stage {
+            return Ok(Some(summary));
+        }
+    }
+}

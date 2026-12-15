@@ -1,0 +1,166 @@
+//! Correctable captions. All feeds share an utterance and only one can seal it.
+use futures::stream::BoxStream;
+use kernel::Group;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Minute {
+    pub user: u64,
+    pub said: String,
+    pub caption: String,
+    pub receipt: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub prior: Vec<Minute>,
+    pub user: u64,
+    pub said: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Packet {
+    Preview(String),
+    Seal(String, u64),
+    End(u64),
+}
+pub type Feed = Arc<dyn Fn(Request) -> BoxStream<'static, Packet> + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Live,
+    Interrupted,
+    Published(u64),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    pub said: String,
+    pub previews: Vec<String>,
+    pub seal: Option<(String, u64)>,
+    pub status: Status,
+}
+
+/// One start. The seal identifies the only feed still eligible to publish.
+/// Status describes the utterance, not any feed that lost to that seal.
+pub struct Utterance<const N: usize> {
+    user: u64,
+    pub said: String,
+    pub previews: [Vec<String>; N],
+    pub seal: Option<(usize, (String, u64))>,
+    pub status: Status,
+}
+
+pub struct Room<const N: usize = 1> {
+    feeds: [Feed; N],
+    sources: Group<BoxStream<'static, Packet>, N>,
+    log: Vec<Utterance<N>>,
+}
+
+impl Room {
+    pub fn new(feed: Feed) -> Self {
+        Self::with_feeds([feed])
+    }
+
+    pub async fn next(&mut self) -> Option<Packet> {
+        Some(self.next_tagged().await?.1)
+    }
+
+    pub fn switch(&mut self, feed: Feed) {
+        self.stop();
+        self.feeds = [feed];
+    }
+
+    pub fn evidence(&self, user: u64) -> Vec<Evidence> {
+        self.utterances(user)
+            .map(|row| Evidence {
+                said: row.said.clone(),
+                previews: row.previews[0].clone(),
+                seal: row.seal.as_ref().map(|(_, seal)| seal.clone()),
+                status: row.status.clone(),
+            })
+            .collect()
+    }
+}
+
+impl<const N: usize> Room<N> {
+    /// Supply feeds in descending priority, all obeying Preview* Seal End.
+    pub fn with_feeds(feeds: [Feed; N]) -> Self {
+        Self {
+            feeds,
+            sources: Group::default(),
+            log: Vec::new(),
+        }
+    }
+
+    pub fn start(&mut self, user: u64, said: String) {
+        let request = Request {
+            prior: self.minutes(),
+            user,
+            said: said.clone(),
+        };
+        self.sources
+            .start(&self.feeds, request, |feed, request| feed(request));
+        self.log.push(Utterance {
+            user,
+            said,
+            previews: std::array::from_fn(|_| Vec::new()),
+            seal: None,
+            status: Status::Live,
+        });
+    }
+
+    /// Return a delivered packet with its original feed index.
+    pub async fn next_tagged(&mut self) -> Option<(usize, Packet)> {
+        let row = self.log.last_mut()?;
+        self.sources
+            .next(
+                |source, cx| {
+                    futures::Stream::poll_next(source.as_mut(), cx)
+                        .map(|item| item.expect("feed ended before End"))
+                },
+                |front, packet| {
+                    let index = front.index();
+                    match &packet {
+                        Packet::Preview(text) => row.previews[index].push(text.clone()),
+                        Packet::Seal(caption, receipt) => {
+                            front.select(|_| {});
+                            row.seal = Some((index, (caption.clone(), *receipt)));
+                        }
+                        Packet::End(units) => {
+                            front.finish();
+                            row.status = Status::Published(*units);
+                        }
+                    }
+                    Some((index, packet))
+                },
+            )
+            .await
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(row) = self.log.last_mut() {
+            self.sources.stop(|_| row.status = Status::Interrupted);
+        }
+    }
+
+    pub fn minutes(&self) -> Vec<Minute> {
+        self.log
+            .iter()
+            .filter_map(|row| {
+                if !matches!(row.status, Status::Published(_)) {
+                    return None;
+                }
+                let (_, (caption, receipt)) = row.seal.as_ref()?;
+                Some(Minute {
+                    user: row.user,
+                    said: row.said.clone(),
+                    caption: caption.clone(),
+                    receipt: *receipt,
+                })
+            })
+            .collect()
+    }
+
+    /// Borrow every start for this speaker in chronological order.
+    pub fn utterances(&self, user: u64) -> impl Iterator<Item = &Utterance<N>> {
+        self.log.iter().filter(move |row| row.user == user)
+    }
+}

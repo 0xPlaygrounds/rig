@@ -55,10 +55,6 @@ jobs:
             timeout 180s cargo test --locked -p "$pkg" --test cost -- --nocapture 2>&1 | tee "$out/$arm-cost.log" || fail=1
             test "$(grep -c '^measure ' "$out/$arm-cost.log")" -eq 15 || fail=1
             cargo check --locked --target wasm32-unknown-unknown -p "$pkg" --lib 2>&1 | tee "$out/$arm-wasm.log" || fail=1
-            if [[ -f $pkg/tests/minimize.rs ]]; then
-              timeout 180s cargo test --locked -p "$pkg" --test minimize -- --nocapture 2>&1 | tee "$out/$arm-minimize.log" || fail=1
-              grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$out/$arm-minimize.log" || fail=1
-            fi
           done
           for arm in $(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1])))' "$src/extensions.json"); do
             for stage in $(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))[sys.argv[2]])' "$src/extensions.json" "$arm"); do
@@ -67,6 +63,7 @@ jobs:
               if [[ $stage == action ]]; then expected=7; fi
               if [[ $stage == combined ]]; then expected=7; fi
               if [[ $stage == dialect ]]; then expected=5; fi
+              if [[ $stage == dispute ]]; then expected=4; fi
               printf '%s\0' "$ext/src/lib.rs" | "$meter" --top=0 > "$out/$ext.tsv"
               cargo tree --locked --edges normal -p "$ext" > "$out/$ext.tree"
               timeout 180s cargo test --locked -p "$ext" --test contract -- --nocapture 2>&1 | tee "$out/$ext.log" || fail=1
@@ -78,46 +75,12 @@ jobs:
               fi
             done
           done
-          test "$(find "$out" -name 'dialect-*.tsv' | wc -l)" -eq 8
-          # Isolate the cost of serializing an opaque nested byte vector as JSON integers.
-          git apply "$src/trials/framed.patch"
-          printf '%s\0' combined-bare/src/lib.rs | "$meter" --top=0 > "$out/framed.tsv"
-          timeout 180s cargo test --locked -p combined-bare --test contract -- --nocapture 2>&1 | tee "$out/framed.log" || fail=1
-          grep -Fq 'test result: ok. 7 passed; 0 failed; 0 ignored' "$out/framed.log" || fail=1
-          timeout 90s cargo test --locked -p combined-bare --test traffic -- --nocapture 2>&1 | tee "$out/framed-traffic.log" || fail=1
-          test "$(grep -c '^traffic ' "$out/framed-traffic.log")" -eq 12 || fail=1
-          git apply -R "$src/trials/framed.patch"
-          cmp combined-bare/src/lib.rs "$src/arms/bare/combined.rs.in"
-          # A corrected seal is still provisional until End.
-          sed -i 's/=> row.seal = Some((text.clone(), \*receipt)),/=> { row.seal = Some((text.clone(), *receipt)); row.status = Status::Published(0); },/' dialect-plain/src/lib.rs
-          if timeout 90s cargo test --locked -p dialect-plain --test contract corrected_minutes_and_interrupted_retry 2>&1 | tee "$out/dialect-mutant.log"; then fail=1; fi
-          grep -Fq 'test corrected_minutes_and_interrupted_retry ... FAILED' "$out/dialect-mutant.log" || fail=1
-          grep -Fq 'receipt: 42' "$out/dialect-mutant.log" || fail=1
-          # Cancellation runs Drop. Abandonment must expose a delayed checkpoint.
-          target=combined-amber/src/lib.rs
-          sed -i "/^pub async fn decide(/,/^}/ { /^).*String> {/r $src/fixture/deferred.rs.in
-          }" "$target"
-          grep -Fq 'struct Deferred' "$target"
-          if timeout 90s cargo test --locked -p combined-amber --test contract -- accepted_without_receipt approval_survives_acceptance 2>&1 | tee "$out/combined-mutant.log"; then fail=1; fi
-          grep -Fq 'test accepted_without_receipt_retries_exact_payload_and_confirms_on_winner_only ... ok' "$out/combined-mutant.log" || fail=1
-          grep -Fq 'test approval_survives_acceptance_without_running_future_destructors ... FAILED' "$out/combined-mutant.log" || fail=1
-          grep -Fq 'decision: Some(Approve)' "$out/combined-mutant.log" || fail=1
-          # Calibrate independent obligations before corrupting their common dependency.
-          sed -i 's/self.winner = Some(side);/self.winner = None;/' race-bare/src/lib.rs
-          if timeout 90s cargo test --locked -p race-bare --test contract tie_break_is_not_wake_order_or_arrival_order 2>&1 | tee "$out/race-mutant.log"; then fail=1; fi
-          grep -Fq 'test tie_break_is_not_wake_order_or_arrival_order ... FAILED' "$out/race-mutant.log" || fail=1
-          grep -Fq 'Some(Usual)' "$out/race-mutant.log" || fail=1
-          sed -i '/job.stage = Stage::Printing;/{n;/job.save(saved)?;/d;}' action-bare/src/lib.rs
-          if timeout 90s cargo test --locked -p action-bare --test contract accepted_job_retries_same_payload_and_receipt_then_replay_is_inert 2>&1 | tee "$out/action-mutant.log"; then fail=1; fi
-          grep -Fq 'test accepted_job_retries_same_payload_and_receipt_then_replay_is_inert ... FAILED' "$out/action-mutant.log" || fail=1
-          grep -Fq 'Some(Approve)' "$out/action-mutant.log" || fail=1
-          # The same observer must reject loss of a fragment's leading space.
-          target=writer-bare/src/lib.rs
-          sed -i 's/page.text.push_str(part);/page.text.push_str(part.trim());/' "$target"
-          grep -Fq 'push_str(part.trim())' "$target"
-          if timeout 90s cargo test --locked -p writer-bare --test pilot live_revision 2>&1 | tee "$out/mutant.log"; then fail=1; fi
-          grep -Fq 'test live_revision ... FAILED' "$out/mutant.log" || fail=1
-          grep -Fq 'Rain taps' "$out/mutant.log" || fail=1
+          test "$(find "$out" -name 'dispute-*.tsv' | wc -l)" -eq 7
+          # Keep both identities, but reverse priority in a ready tie.
+          sed -i '/(Side::Left, left),/{N;s/(Side::Left, left),\n            (Side::Right, right),/(Side::Right, right),\n            (Side::Left, left),/;}' dispute-wind/src/lib.rs
+          if timeout 90s cargo test --locked -p dispute-wind --test contract both_ready_on_first_poll_only_left_publishes 2>&1 | tee "$out/dispute-mutant.log"; then fail=1; fi
+          grep -Fq 'test both_ready_on_first_poll_only_left_publishes ... FAILED' "$out/dispute-mutant.log" || fail=1
+          grep -Fq 'side: Right, packet: Seal' "$out/dispute-mutant.log" || fail=1
           exit "$fail"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -164,7 +127,10 @@ jobs:
             cp "$src/fixture/$name.rs.in" "$tests/$name.rs"
           done
           fail=0
-          for arm in base tight outcome; do
+          mkdir -p corpus/rf-07/tests
+          test ! -e corpus/rf-07/tests/process.rs
+          cp "$src/fixture/process.rs.in" corpus/rf-07/tests/process.rs
+          for arm in base tight outcome resolved; do
             patch="$src/trials/$arm.patch"
             if [[ $arm != base ]]; then git apply --index --unidiff-zero "$patch"; fi
             printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/$arm.tsv"
@@ -192,6 +158,14 @@ jobs:
               grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/$arm-customer.log" || fail=1
             fi
             git apply -R --index --unidiff-zero "$src/trials/customer.patch"
+            live=(timeout 180s cargo test --locked -p corpus-rf-07 --test process)
+            if [[ $arm == base ]]; then
+              if "${live[@]}" > "$out/$arm-process.log" 2>&1; then fail=1; fi
+              grep -Fq 'terminal replay lost the recorded answer' "$out/$arm-process.log" || fail=1
+            else
+              "${live[@]}" > "$out/$arm-process.log" 2>&1 || fail=1
+              grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/$arm-process.log" || fail=1
+            fi
             if [[ $arm != base ]]; then git apply -R --index --unidiff-zero "$patch"; fi
             git diff HEAD --exit-code
           done
@@ -252,9 +226,9 @@ jobs:
           cp Cargo.lock "$RUNNER_TEMP/meter/"
           cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
           meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          files=(crates/rig-core/src/{driver.rs,driver/policy.rs,operation/completion.rs,serve/writer.rs,streaming/mod.rs,wire.rs,providers/openai/responses_api/websocket.rs})
+          files=(crates/rig-core/src/{driver.rs,driver/policy.rs,operation/completion.rs,serve/writer.rs,streaming/mod.rs,wire.rs,providers/openai/responses_api/websocket.rs,test_utils/history_conformance.rs})
           fail=0
-          for arm in base hop move cursor final; do
+          for arm in base gap thin demand lookup; do
             patch="$src/trials/$arm.patch"
             if [[ $arm != base ]]; then git apply --index --unidiff-zero "$patch"; fi
             printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/$arm.tsv"
@@ -262,8 +236,16 @@ jobs:
             check=(cargo test --locked --manifest-path "$study/Cargo.toml")
             timeout 240s "${check[@]}" --test cuts -- --skip baseline_gap > "$out/$arm-cuts.log" 2>&1 || fail=1
             grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$out/$arm-cuts.log" || fail=1
-            if timeout 60s "${check[@]}" --test cuts -- --exact baseline_gap_drained_native_matches_finish > "$out/$arm-gap.log" 2>&1; then fail=1; fi
-            grep -Fq 'a never-emitted position is not an unread or unfinished part' "$out/$arm-gap.log" || fail=1
+            gap=(timeout 60s "${check[@]}" --test cuts -- --exact baseline_gap_drained_native_matches_finish)
+            if [[ $arm == gap ]]; then
+              "${gap[@]}" > "$out/$arm-gap.log" 2>&1 || fail=1
+              grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/$arm-gap.log" || fail=1
+            else
+              if "${gap[@]}" > "$out/$arm-gap.log" 2>&1; then fail=1; fi
+              grep -Fq 'a never-emitted position is not an unread or unfinished part' "$out/$arm-gap.log" || fail=1
+            fi
+            timeout 600s cargo test --locked -p rig-core --lib > "$out/$arm-suite.log" 2>&1 || fail=1
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/$arm-suite.log" || fail=1
             timeout 180s "${check[@]}" --test measure -- --exact measure --nocapture --test-threads=1 > "$out/$arm-measure.log" 2>&1 || fail=1
             grep -o $'RIGPROBE\t.*' "$out/$arm-measure.log" > "$out/$arm-measure.tsv" || fail=1
             awk -F '\t' 'NF!=12 {bad=1} $8=="total" {n++} END {exit (bad || NR!=4220 || n!=690)}' "$out/$arm-measure.tsv" || fail=1
@@ -308,10 +290,10 @@ jobs:
           cp Cargo.lock "$RUNNER_TEMP/meter/"
           cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
           meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          files=(crates/rig-ecs/src/{restore,stage,turn}.rs crates/rig-core/src/conversation/mod.rs)
+          files=(crates/rig-ecs/src/{restore,stage,tools,turn}.rs crates/rig-core/src/conversation/mod.rs)
           suite=crates/rig-ecs/src/restore/tests.rs
           fail=0
-          for arm in base index delta residual; do
+          for arm in base product joint; do
             patch="$src/trials/$arm.patch"
             if [[ $arm != base ]]; then git apply --index --unidiff-zero "$patch"; fi
             printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/$arm.tsv"
@@ -322,6 +304,23 @@ jobs:
             grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/$arm.log" || fail=1
             test "$(grep -c 'ledger n=' "$out/$arm.log")" -eq 5 || fail=1
             cp "$RUNNER_TEMP/suite.rs" "$suite"
+            for probe in startcut identity; do
+              printf '\n' >> "$suite"
+              cat "$src/fixture/$probe.rs.in" >> "$suite"
+            done
+            cuts=(timeout 240s cargo test --locked -p rig-ecs --lib -- restore::tests::startcut_ restore::tests::identity_ --test-threads=1)
+            log="$out/$arm-starts.log"
+            if [[ $arm == base ]]; then
+              if "${cuts[@]}" > "$log" 2>&1; then fail=1; fi
+              grep -Fq 'test result: FAILED. 3 passed; 5 failed; 0 ignored' "$log" || fail=1
+              test "$(grep -c 'invoked writer=' "$log")" -eq 2 || fail=1
+              test "$(grep -c ': durable starts=' "$log")" -eq 2 || fail=1
+              grep -Fq 'replaced by an admitted writer: default=' "$log" || fail=1
+            else
+              "${cuts[@]}" > "$log" 2>&1 || fail=1
+              grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$log" || fail=1
+            fi
+            cp "$RUNNER_TEMP/suite.rs" "$suite"
             git update-index --refresh -- "$suite"
             timeout 300s cargo test --locked -p rig-ecs --lib > "$out/$arm-suite.log" 2>&1 || fail=1
             grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/$arm-suite.log" || fail=1
@@ -329,20 +328,6 @@ jobs:
             git diff HEAD --exit-code
           done
           exit "$fail"
-      - name: Observe durable start identity before any changing outcome
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          suite=crates/rig-ecs/src/restore/tests.rs
-          log="$RUNNER_TEMP/ledger/startcut.log"
-          git diff HEAD --exit-code
-          printf '\n' >> "$suite"
-          cat .github/genesis/fixture/startcut.rs.in >> "$suite"
-          if timeout 240s cargo test --locked -p rig-ecs --lib -- restore::tests::startcut_ --test-threads=1 > "$log" 2>&1; then exit 1; fi
-          grep -Fq 'startcut_same_id_successor_control ... ok' "$log"
-          grep -Fq 'startcut_renamed_successor_protects_original_slot ... FAILED' "$log"
-          grep -Fq 'startcut_shared_successor_protects_both_slots ... FAILED' "$log"
-          test "$(grep -c 'invoked writer=' "$log")" -eq 2
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

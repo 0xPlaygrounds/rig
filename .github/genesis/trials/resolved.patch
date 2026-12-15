@@ -1,0 +1,104 @@
+diff --git a/crates/rig-agent/src/agent/engine.rs b/crates/rig-agent/src/agent/engine.rs
+index fe8fcf76d2af677a1af379b1bc7d2e5f4a5fcaeb..ec93cffa9c79ed7923a035f583d164a8dfb5f1a8 100644
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -123,3 +123,2 @@ pub(super) fn drive_agent(
+-        // Keep the provider order for the stream even if history reorders it.
+-        let mut last_final_choice = Vec::new();
+-        let mut last_response_id = None;
++        // A checkpoint can settle without another live model turn.
++        let mut live_calls = None;
+@@ -399,7 +398,4 @@ pub(super) fn drive_agent(
+-                                let turn = assembler.finish(response);
+-                                last_response_id = response.response_id().map(str::to_owned);
+-                                last_final_choice = std::mem::take(&mut response.choice);
+-                                // Only hooks and content telemetry read the scope's resolved choice.
+-                                if has_hooks || runner.config.record_telemetry_content {
+-                                    response.choice = turn.choice.clone();
+-                                }
++                                let (turn, had_calls) = assembler.for_driver(
++                                    response, has_hooks || runner.config.record_telemetry_content,
++                                );
++                                live_calls = Some(had_calls);
+@@ -418,3 +414 @@ pub(super) fn drive_agent(
+-                            Ok(ModelTurnDecision::Advance { replaced: Some(choice) }) if streams => {
+-                                last_final_choice = choice;
+-                            }
++                            Ok(ModelTurnDecision::Replaced) => live_calls = Some(false),
+@@ -525 +519 @@ pub(super) fn drive_agent(
+-                        finish_streaming(&runner, response, last_final_choice, last_response_id)
++                        finish_streaming(&runner, response, live_calls)
+@@ -866,2 +860 @@ fn finish_streaming(
+-    choice: Vec<AssistantContent>,
+-    response_id: Option<String>,
++    live_calls: Option<bool>,
+@@ -869,4 +862,12 @@ fn finish_streaming(
+-    response.content = if crate::run::has_tool_calls(&choice) {
+-        output_content(choice, response.output())
+-    } else {
+-        if choice.iter().all(AssistantContent::is_blank) {
++    match live_calls {
++        // The stream collapses accompanying prose even when every tool was
++        // ignored. A successful output submission is already in this form.
++        Some(true) if response.output_tool_calls() == 0 => {
++            let output = response.output();
++            response.content = output_content(response.content, output);
++        }
++        Some(false) if response.content.iter().all(AssistantContent::is_blank) => {
++            let response_id = response
++                .completion_calls
++                .last()
++                .and_then(|call| call.identity.response_id.as_deref());
+@@ -879,2 +880,2 @@ fn finish_streaming(
+-        choice
+-    };
++        _ => {}
++    }
+@@ -886,6 +887,2 @@ enum ModelTurnDecision {
+-    /// Accept the turn and advance normally. Carries the content a hook
+-    /// replaced the turn with, when one did. The streaming surface's final item
+-    /// follows it.
+-    Advance {
+-        replaced: Option<Vec<AssistantContent>>,
+-    },
++    Advance,
++    Replaced,
+@@ -919 +916 @@ async fn settle_model_turn(
+-        return Ok(ModelTurnDecision::Advance { replaced: None });
++        return Ok(ModelTurnDecision::Advance);
+@@ -967 +964,5 @@ async fn settle_model_turn(
+-    Ok(ModelTurnDecision::Advance { replaced })
++    Ok(if replaced.is_some() {
++        ModelTurnDecision::Replaced
++    } else {
++        ModelTurnDecision::Advance
++    })
+diff --git a/crates/rig-agent/src/run/streamed.rs b/crates/rig-agent/src/run/streamed.rs
+index 5dd5942eb84e0a42cd3959dcf3d7badfdf0857e6..e1defeb43aa188e1edf313601da190e5c0fa9ed2 100644
+--- a/crates/rig-agent/src/run/streamed.rs
++++ b/crates/rig-agent/src/run/streamed.rs
+@@ -497,0 +498,24 @@ impl StreamedTurnAssembler {
++    /// The accepted turn and whether the original contained calls. Only
++    /// observers still need the resolved choice in the completion scope.
++    pub(crate) fn for_driver(
++        self,
++        response: &mut CompletionResponse,
++        observed: bool,
++    ) -> (StreamedTurn, bool) {
++        let calls = super::has_tool_calls(&response.choice);
++        let turn = if calls {
++            self.finish(response)
++        } else {
++            StreamedTurn {
++                head: response.head(),
++                choice: std::mem::take(&mut response.choice),
++                policy: self.policy,
++                cut_off: Vec::new(),
++            }
++        };
++        if observed {
++            response.choice.clone_from(&turn.choice);
++        }
++        (turn, calls)
++    }
++

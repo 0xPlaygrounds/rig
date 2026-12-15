@@ -1,0 +1,68 @@
+//! Two interpreters share a meeting. A lost reading differs from a stopped winner.
+
+use dialect::{Feed, Meeting, Minute, Packet, Status};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub side: Side,
+    pub packet: Packet,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Live,
+    Lost,
+    Interrupted,
+    Won(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attempt {
+    pub said: String,
+    pub previews: Vec<String>,
+    pub seal: Option<(String, u64)>,
+    pub outcome: Outcome,
+}
+
+pub struct Contest(Meeting<Side, 2>);
+
+impl Contest {
+    pub fn new(left: Feed, right: Feed) -> Self {
+        Self(Meeting::new([(Side::Left, left), (Side::Right, right)]))
+    }
+    pub fn start(&mut self, user: u64, said: String) {
+        self.0.start(user, said);
+    }
+    pub async fn next(&mut self) -> Option<Event> {
+        let (side, packet) = self.0.next().await?;
+        Some(Event { side, packet })
+    }
+    pub fn stop(&mut self) {
+        self.0.stop();
+    }
+    pub fn minutes(&self) -> Vec<Minute> {
+        self.0.minutes()
+    }
+    pub fn evidence(&self, user: u64, side: Side) -> Vec<Attempt> {
+        self.0
+            .readings(user, side)
+            .map(|(row, lost)| Attempt {
+                said: row.said,
+                previews: row.previews,
+                seal: row.seal,
+                outcome: match row.status {
+                    Status::Live => Outcome::Live,
+                    Status::Interrupted if lost => Outcome::Lost,
+                    Status::Interrupted => Outcome::Interrupted,
+                    Status::Published(units) => Outcome::Won(units),
+                },
+            })
+            .collect()
+    }
+}

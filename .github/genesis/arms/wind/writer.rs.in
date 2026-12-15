@@ -1,0 +1,207 @@
+//! Shared conversation and text protocol for ordered writing routes.
+
+use kernel::{Cancel, Driver, Fold, Step};
+use serde::{Deserialize, Serialize};
+use venue::{Frame, Line, Page, Route, State};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum End {
+    Success(u64),
+    Failed(String),
+    Cancelled,
+}
+
+/// A single successful exchange, including the exact wire text and provenance.
+#[derive(Serialize, Deserialize)]
+pub struct Exchange<K> {
+    instruction: String,
+    pub input: String,
+    pub text: String,
+    pub winner: K,
+    pub ends: Vec<(K, End)>,
+}
+
+impl<K> Exchange<K> {
+    /// Continue from this exchange without reopening its original routes.
+    pub fn resume(&self, route: Route) -> Result<Desk, String> {
+        let Some((_, End::Success(units))) = self.ends.last() else {
+            return Err("missing successful exchange".into());
+        };
+        let mut desk = Desk::new(route, self.instruction.clone());
+        let page = Page {
+            input: self.input.clone(),
+            text: self.text.clone(),
+            state: State::Complete(*units),
+        };
+        desk.driver = Driver::new(Ledger::new(vec![page]));
+        Ok(desk)
+    }
+}
+
+struct Ledger<K> {
+    pages: Vec<Page>,
+    winner: Option<K>,
+    ends: Vec<(K, End)>,
+}
+
+impl<K> Ledger<K> {
+    fn new(pages: Vec<Page>) -> Self {
+        Self {
+            pages,
+            winner: None,
+            ends: Vec::new(),
+        }
+    }
+}
+
+impl<K: Copy> Fold<K, Frame> for Ledger<K> {
+    type Event = Frame;
+
+    fn consume(&mut self, key: K, item: Option<Frame>, last: bool) -> Step<Frame> {
+        let Some(page) = self.pages.last_mut() else {
+            unreachable!()
+        };
+        let failure = match item {
+            Some(Frame::Text(text)) => {
+                if text.is_empty() {
+                    return Step::Skip;
+                }
+                page.text.push_str(&text);
+                let event = Frame::Text(text);
+                return if self.winner.is_none() {
+                    self.winner = Some(key);
+                    Step::Select(event)
+                } else {
+                    Step::Emit(event)
+                };
+            }
+            Some(Frame::Done(units)) if !page.text.trim().is_empty() => {
+                self.ends.push((key, End::Success(units)));
+                page.state = State::Complete(units);
+                return Step::Close(Some(Frame::Done(units)));
+            }
+            Some(Frame::Done(_)) => "empty answer".to_owned(),
+            Some(Frame::Failed(cause)) => cause,
+            None => "truncated".to_owned(),
+        };
+        self.ends.push((key, End::Failed(failure.clone())));
+        if !last {
+            return Step::Close(None);
+        }
+        let cause = if self.winner.is_none() && self.ends.len() > 1 {
+            "both failed".to_owned()
+        } else {
+            failure
+        };
+        page.state = State::Failed(cause.clone());
+        Step::Close(Some(Frame::Failed(cause)))
+    }
+
+    fn cancel(&mut self, key: K, reason: Cancel) {
+        self.ends.push((key, End::Cancelled));
+        if reason == Cancel::Stopped
+            && let Some(page) = self.pages.last_mut()
+        {
+            page.state = State::Interrupted;
+        }
+    }
+}
+
+/// A serial conversation. The first route with nonempty text owns the page.
+pub struct Desk<K = ()> {
+    routes: Vec<(K, Route)>,
+    instruction: String,
+    driver: Driver<K, Frame, Ledger<K>>,
+}
+
+impl Desk {
+    pub fn new(route: Route, instruction: String) -> Self {
+        Self::with_routes(vec![((), route)], instruction)
+    }
+}
+
+impl<K: Copy> Desk<K> {
+    /// Supply one or two distinctly keyed routes, highest priority first.
+    pub fn with_routes(routes: Vec<(K, Route)>, instruction: String) -> Self {
+        assert!((1..=2).contains(&routes.len()));
+        Self {
+            routes,
+            instruction,
+            driver: Driver::new(Ledger::new(Vec::new())),
+        }
+    }
+
+    pub fn start(&mut self, input: String) {
+        self.driver.start(
+            &self.routes,
+            |ledger| {
+                let mut request = Vec::new();
+                if !self.instruction.is_empty() {
+                    request.push(Line::System(self.instruction.clone()));
+                }
+                for page in &ledger.pages {
+                    if matches!(page.state, State::Complete(_)) {
+                        request.push(Line::User(page.input.clone()));
+                        request.push(Line::Assistant(page.text.clone()));
+                    }
+                }
+                request.push(Line::User(input.clone()));
+                ledger.pages.push(Page {
+                    input,
+                    text: String::new(),
+                    state: State::Writing,
+                });
+                ledger.winner = None;
+                ledger.ends.clear();
+                request
+            },
+            Route::open,
+        );
+    }
+
+    pub async fn next(&mut self) -> Option<Frame> {
+        self.driver.next().await
+    }
+    pub fn stop(&mut self) {
+        self.driver.stop();
+    }
+    pub fn pages(&self) -> Vec<Page> {
+        self.driver.state().pages.clone()
+    }
+    pub fn ends(&self) -> Vec<(K, End)> {
+        self.driver.state().ends.clone()
+    }
+    pub fn winner(&self) -> Option<K> {
+        self.driver.state().winner
+    }
+
+    /// Drive one turn to explicit completion, displaying fragments as delivered.
+    /// The returned exchange contains this turn only.
+    pub async fn answer(
+        mut self,
+        input: String,
+        display: &mut (impl FnMut(&str) + Send),
+    ) -> Result<Exchange<K>, String> {
+        self.start(input);
+        while let Some(frame) = self.next().await {
+            match frame {
+                Frame::Text(text) => display(&text),
+                Frame::Failed(cause) => return Err(cause),
+                Frame::Done(_) => {
+                    let mut ledger = self.driver.into_state();
+                    let (Some(page), Some(winner)) = (ledger.pages.pop(), ledger.winner) else {
+                        unreachable!()
+                    };
+                    return Ok(Exchange {
+                        instruction: self.instruction,
+                        input: page.input,
+                        text: page.text,
+                        winner,
+                        ends: ledger.ends,
+                    });
+                }
+            }
+        }
+        Err("missing completion".into())
+    }
+}

@@ -1,0 +1,43 @@
+//! Race only the proposal. The job carries the winning key through every checkpoint.
+
+use office::{Decision, Label, Record, Service};
+use race::{End, Race, Side};
+use venue::Route;
+
+pub async fn propose(
+    usual: Route,
+    backup: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    let race = Race::new(usual, backup, instruction);
+    action::propose_with(race.answer(ticket), saved).await
+}
+
+pub fn inspect(saved: &[u8]) -> Result<(Record, Side, Vec<(Side, End)>), String> {
+    action::inspect_with(saved)
+}
+
+pub async fn decide(
+    usual: Route,
+    backup: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    action::decide_with(
+        |side| match side {
+            Side::Usual => usual,
+            Side::Backup => backup,
+        },
+        service,
+        saved,
+        id,
+        decision,
+        display,
+    )
+    .await
+}

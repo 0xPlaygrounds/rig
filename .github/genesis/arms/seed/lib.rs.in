@@ -1,0 +1,177 @@
+//! Fixed-width, ordered pull over independently cancellable sources.
+//!
+//! The caller owns protocol state. The group owns all live sources across
+//! demands. A synchronous reducer sees one ready item and an affine handle
+//! to its front. It can keep polling, narrow the group or end a source
+//! without ever acquiring ownership of a source or suspending mid-update.
+
+use std::future::poll_fn;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+
+// One edge for the group, not separate readiness queues. A wake from a
+// lower-priority source must also enable a fresh check of higher priorities.
+#[derive(Default)]
+struct Signal {
+    state: Mutex<Registration>,
+}
+
+#[derive(Default)]
+struct Registration {
+    notified: bool,
+    waiter: Option<Waker>,
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let waiter = {
+            let mut state = self.state.lock().unwrap();
+            state.notified = true;
+            state.waiter.take()
+        };
+        if let Some(waker) = waiter {
+            waker.wake();
+        }
+    }
+}
+
+struct Demand(Arc<Signal>);
+
+impl Demand {
+    fn register(&self, waiter: Waker) -> bool {
+        let mut state = self.0.state.lock().unwrap();
+        let previous = state.waiter.replace(waiter);
+        let notified = std::mem::take(&mut state.notified);
+        drop(state);
+        drop(previous);
+        notified
+    }
+}
+
+impl Drop for Demand {
+    fn drop(&mut self) {
+        let waiter = self.0.state.lock().unwrap().waiter.take();
+        drop(waiter);
+    }
+}
+
+/// A single active set. Indices are stable and lower indices have priority.
+pub struct Group<S, const N: usize> {
+    sources: [Option<S>; N],
+    pending: [bool; N],
+    signal: Option<Arc<Signal>>,
+}
+
+impl<S, const N: usize> Default for Group<S, N> {
+    fn default() -> Self {
+        Self {
+            sources: std::array::from_fn(|_| None),
+            pending: [false; N],
+            signal: None,
+        }
+    }
+}
+
+impl<S, const N: usize> Group<S, N> {
+    /// Open every source from one input, moving the last copy. Requires idle.
+    pub fn start<R, Q: Clone>(
+        &mut self,
+        factories: &[R; N],
+        input: Q,
+        mut open: impl FnMut(&R, Q) -> S,
+    ) {
+        assert!(N > 0 && self.sources.iter().all(Option::is_none));
+        self.pending.fill(false);
+        self.signal = None;
+        let (last, rest) = factories.split_last().unwrap();
+        for (slot, factory) in self.sources.iter_mut().zip(rest) {
+            *slot = Some(open(factory, input.clone()));
+        }
+        self.sources[N - 1] = Some(open(last, input));
+    }
+
+    /// Release each remaining source before notifying its observer.
+    pub fn stop(&mut self, mut stopped: impl FnMut(usize)) {
+        self.remove_except(None, &mut stopped);
+    }
+
+    fn remove_except(&mut self, keep: Option<usize>, stopped: &mut impl FnMut(usize)) {
+        for (index, slot) in self.sources.iter_mut().enumerate() {
+            if Some(index) != keep && slot.is_some() {
+                *slot = None;
+                stopped(index);
+            }
+        }
+    }
+
+    /// Demand one output. `read` must consume one input on Ready (including
+    /// a protocol-defined terminal at EOF), registering the waker on Pending.
+    /// Returning None from `reduce` hides the input; finish on terminal inputs.
+    /// A pending source waits for a group wake even across demands. Dropping
+    /// the wait preserves all progress in the group and the caller's state.
+    pub async fn next<I, O>(
+        &mut self,
+        mut read: impl FnMut(&mut S, &mut Context<'_>) -> Poll<I>,
+        mut reduce: impl FnMut(Front<'_, S, N>, I) -> Option<O>,
+    ) -> Option<O> {
+        if self.sources.iter().all(Option::is_none) {
+            return None;
+        }
+        let demand = Demand(self.signal.get_or_insert_with(Arc::default).clone());
+        let waker = Waker::from(demand.0.clone());
+        poll_fn(|cx| {
+            if demand.register(cx.waker().clone()) {
+                self.pending.fill(false);
+            }
+            let mut source_cx = Context::from_waker(&waker);
+            for index in 0..N {
+                if self.pending[index] {
+                    continue;
+                }
+                while let Some(source) = &mut self.sources[index] {
+                    let Poll::Ready(input) = read(source, &mut source_cx) else {
+                        self.pending[index] = true;
+                        break;
+                    };
+                    if let Some(output) = reduce(Front { group: self, index }, input) {
+                        return Poll::Ready(Some(output));
+                    }
+                }
+            }
+            if self.sources.iter().any(Option::is_some) {
+                Poll::Pending
+            } else {
+                Poll::Ready(None)
+            }
+        })
+        .await
+    }
+}
+
+/// Authority over the active set for exactly one ready input.
+pub struct Front<'a, S, const N: usize> {
+    group: &'a mut Group<S, N>,
+    index: usize,
+}
+
+impl<S, const N: usize> Front<'_, S, N> {
+    /// Original position in the array passed to `start`.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Keep this source alone, notifying once per released sibling.
+    pub fn select(self, mut lost: impl FnMut(usize)) {
+        self.group.remove_except(Some(self.index), &mut lost);
+    }
+
+    /// Release this source. True iff it was the last live source.
+    pub fn finish(self) -> bool {
+        self.group.sources[self.index] = None;
+        self.group.sources.iter().all(Option::is_none)
+    }
+}

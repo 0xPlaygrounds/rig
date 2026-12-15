@@ -1,0 +1,208 @@
+//! One public draft, with optional observation of the routes competing for it.
+
+use kernel::{Fold, Pull, Removal, Retain};
+use serde::{Deserialize, Serialize};
+use venue::{Frame, Line, Page, Route, State};
+
+/// Per-turn observations indexed by opening order. Only the last remaining failure is
+/// visible, and the observer may replace its public explanation.
+pub trait Attempts<const N: usize>: Default {
+    fn commit(&mut self, index: usize);
+    fn success(&mut self, index: usize, units: u64);
+    fn failure(&mut self, index: usize, cause: String) -> String;
+    fn cancel(&mut self, index: usize);
+}
+
+impl Attempts<1> for () {
+    fn commit(&mut self, _: usize) {}
+    fn success(&mut self, _: usize, _: u64) {}
+    fn failure(&mut self, _: usize, cause: String) -> String {
+        cause
+    }
+    fn cancel(&mut self, _: usize) {}
+}
+
+struct Book<A, const N: usize> {
+    pages: Vec<Page>,
+    attempts: A,
+}
+
+impl<A: Attempts<N>, const N: usize> Fold for Book<A, N> {
+    type Item = Frame;
+    type Output = Frame;
+
+    fn step(&mut self, index: usize, item: Option<Frame>, sole: bool) -> (Retain, Option<Frame>) {
+        let Some(page) = self.pages.last_mut() else {
+            unreachable!()
+        };
+        let cause = match item {
+            Some(Frame::Text(text)) => {
+                if text.is_empty() {
+                    return (Retain::All, None);
+                }
+                let retain = if page.text.is_empty() {
+                    self.attempts.commit(index);
+                    Retain::OnlyThis
+                } else {
+                    Retain::All
+                };
+                page.text.push_str(&text);
+                return (retain, Some(Frame::Text(text)));
+            }
+            Some(Frame::Done(units)) if !page.text.trim().is_empty() => {
+                page.state = State::Complete(units);
+                self.attempts.success(index, units);
+                return (Retain::ExceptThis, Some(Frame::Done(units)));
+            }
+            Some(Frame::Done(_)) => "blank answer".into(),
+            Some(Frame::Failed(cause)) => cause,
+            None => "truncated".into(),
+        };
+        let cause = self.attempts.failure(index, cause);
+        let output = sole.then(|| {
+            page.state = State::Failed(cause.clone());
+            Frame::Failed(cause)
+        });
+        (Retain::ExceptThis, output)
+    }
+
+    fn remove(&mut self, index: usize, why: Removal) {
+        self.attempts.cancel(index);
+        if let Removal::Stopped = why
+            && let Some(page) = self.pages.last_mut()
+        {
+            page.state = State::Interrupted;
+        }
+    }
+}
+
+/// A single successful exchange plus observations, suitable for continuation.
+#[derive(Serialize, Deserialize)]
+pub struct Exchange<A> {
+    instruction: String,
+    pub input: String,
+    pub text: String,
+    pub attempts: A,
+}
+
+impl<A> Exchange<A> {
+    /// Ask a single route to continue from this exact exchange.
+    pub async fn reply(
+        &self,
+        route: Route,
+        input: String,
+        display: &mut (impl FnMut(&str) + Send),
+    ) -> Result<String, String> {
+        let mut desk = Desk::new(route, self.instruction.clone());
+        desk.begin(input, Some((self.input.clone(), self.text.clone())));
+        Ok(desk.finish(display).await?.text)
+    }
+}
+
+pub struct Desk<A = (), const N: usize = 1>
+where
+    A: Attempts<N>,
+{
+    routes: [Route; N],
+    instruction: String,
+    pull: Pull<Book<A, N>, N>,
+}
+
+impl Desk {
+    pub fn new(route: Route, instruction: String) -> Self {
+        Self::with_routes([route], instruction)
+    }
+}
+
+impl<A: Attempts<N>, const N: usize> Desk<A, N> {
+    /// Earlier routes have priority until the first nonempty fragment.
+    pub fn with_routes(routes: [Route; N], instruction: String) -> Self {
+        assert!(N > 0);
+        Self {
+            routes,
+            instruction,
+            pull: Pull::new(Book {
+                pages: Vec::new(),
+                attempts: A::default(),
+            }),
+        }
+    }
+
+    pub fn attempts(&self) -> &A {
+        &self.pull.state().attempts
+    }
+    pub fn pages(&self) -> Vec<Page> {
+        self.pull.state().pages.clone()
+    }
+    pub fn stop(&mut self) {
+        self.pull.stop();
+    }
+    pub async fn next(&mut self) -> Option<Frame> {
+        self.pull.next().await
+    }
+    pub fn start(&mut self, input: String) {
+        self.begin(input, None);
+    }
+
+    fn begin(&mut self, input: String, prior: Option<(String, String)>) {
+        self.pull.start(
+            |book| {
+                let mut lines = Vec::new();
+                if !self.instruction.is_empty() {
+                    lines.push(Line::System(self.instruction.clone()));
+                }
+                let complete = book
+                    .pages
+                    .iter()
+                    .filter(|p| matches!(p.state, State::Complete(_)));
+                for (prompt, answer) in prior
+                    .into_iter()
+                    .chain(complete.map(|p| (p.input.clone(), p.text.clone())))
+                {
+                    lines.push(Line::User(prompt));
+                    lines.push(Line::Assistant(answer));
+                }
+                lines.push(Line::User(input.clone()));
+                book.pages.push(Page {
+                    input,
+                    text: String::new(),
+                    state: State::Writing,
+                });
+                book.attempts = A::default();
+                lines
+            },
+            |i, lines| self.routes[i].open(lines),
+        );
+    }
+
+    /// Consume a fresh desk for one complete exchange. No partial successes.
+    pub async fn complete(mut self, input: String) -> Result<Exchange<A>, String> {
+        assert!(self.pull.state().pages.is_empty());
+        self.start(input);
+        self.finish(&mut |_: &str| {}).await
+    }
+
+    async fn finish(
+        mut self,
+        display: &mut (impl FnMut(&str) + Send),
+    ) -> Result<Exchange<A>, String> {
+        loop {
+            match self.next().await {
+                Some(Frame::Text(text)) => display(&text),
+                Some(Frame::Done(_)) => break,
+                Some(Frame::Failed(cause)) => return Err(cause),
+                None => return Err("no active draft".into()),
+            }
+        }
+        let mut book = self.pull.into_state();
+        let Some(Page { input, text, .. }) = book.pages.pop() else {
+            unreachable!()
+        };
+        Ok(Exchange {
+            instruction: self.instruction,
+            input,
+            text,
+            attempts: book.attempts,
+        })
+    }
+}

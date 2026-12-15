@@ -1,0 +1,43 @@
+//! Left-first competition for a single correction in the shared room.
+
+pub use dialect::{Attempt, Outcome};
+use dialect::{Feed, Minute, Packet, Room};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub side: Side,
+    pub packet: Packet,
+}
+
+pub struct Contest(Room<Side>);
+
+impl Contest {
+    pub fn new(left: Feed, right: Feed) -> Self {
+        Self(Room::ordered(vec![
+            (Side::Left, left),
+            (Side::Right, right),
+        ]))
+    }
+    pub fn start(&mut self, user: u64, said: String) {
+        self.0.start(user, said);
+    }
+    pub async fn next(&mut self) -> Option<Event> {
+        let (side, packet) = self.0.receive().await?;
+        Some(Event { side, packet })
+    }
+    pub fn stop(&mut self) {
+        self.0.stop();
+    }
+    pub fn minutes(&self) -> Vec<Minute> {
+        self.0.minutes()
+    }
+    pub fn evidence(&self, user: u64, side: Side) -> Vec<Attempt> {
+        self.0.attempts(user, side).collect()
+    }
+}

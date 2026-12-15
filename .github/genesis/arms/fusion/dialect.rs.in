@@ -1,0 +1,204 @@
+//! Corrected captions. A single seal may survive in evidence without publication.
+
+use futures::stream::BoxStream;
+use kernel::{Selection, Step};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Minute {
+    pub user: u64,
+    pub said: String,
+    pub caption: String,
+    pub receipt: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub prior: Vec<Minute>,
+    pub user: u64,
+    pub said: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Packet {
+    Preview(String),
+    Seal(String, u64),
+    End(u64),
+}
+pub type Feed = Arc<dyn Fn(Request) -> BoxStream<'static, Packet> + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Live,
+    Interrupted,
+    Published(u64),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    pub said: String,
+    pub previews: Vec<String>,
+    pub seal: Option<(String, u64)>,
+    pub status: Status,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Live,
+    Lost,
+    Interrupted,
+    Won(u64),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attempt {
+    pub said: String,
+    pub previews: Vec<String>,
+    pub seal: Option<(String, u64)>,
+    pub outcome: Outcome,
+}
+
+struct Utterance<K> {
+    user: u64,
+    said: String,
+    previews: Vec<(K, String)>,
+    seal: Option<(String, u64)>,
+    turn: Selection<K, Packet, Outcome>,
+}
+
+pub struct Room<K = ()> {
+    feeds: Vec<(K, Feed)>,
+    history: Vec<Utterance<K>>,
+}
+
+impl Room {
+    pub fn new(feed: Feed) -> Self {
+        Self::ordered(vec![((), feed)])
+    }
+    pub async fn next(&mut self) -> Option<Packet> {
+        Some(self.receive().await?.1)
+    }
+    pub fn switch(&mut self, feed: Feed) {
+        self.stop();
+        self.feeds = vec![((), feed)];
+    }
+    pub fn evidence(&self, user: u64) -> Vec<Evidence> {
+        self.attempts(user, ())
+            .map(|a| Evidence {
+                said: a.said,
+                previews: a.previews,
+                seal: a.seal,
+                status: match a.outcome {
+                    Outcome::Live => Status::Live,
+                    Outcome::Won(n) => Status::Published(n),
+                    Outcome::Interrupted | Outcome::Lost => Status::Interrupted,
+                },
+            })
+            .collect()
+    }
+}
+
+impl<K: Copy + Eq> Room<K> {
+    /// Provide distinct feed keys in decreasing priority order.
+    pub fn ordered(feeds: Vec<(K, Feed)>) -> Self {
+        Self {
+            feeds,
+            history: Vec::new(),
+        }
+    }
+
+    /// Start only while idle. Each feed must send previews, one seal, then End.
+    pub fn start(&mut self, user: u64, said: String) {
+        let live = self
+            .feeds
+            .iter()
+            .map(|(key, feed)| {
+                (
+                    *key,
+                    feed(Request {
+                        prior: self.minutes(),
+                        user,
+                        said: said.clone(),
+                    }),
+                )
+            })
+            .collect();
+        self.history.push(Utterance {
+            user,
+            said,
+            previews: Vec::new(),
+            seal: None,
+            turn: Selection::new(live),
+        });
+    }
+
+    /// Deliver a native packet, selecting at Seal and publishing at End.
+    pub async fn receive(&mut self) -> Option<(K, Packet)> {
+        let row = self.history.last_mut()?;
+        let (side, packet) = row
+            .turn
+            .next(Outcome::Lost, |input| match input {
+                Some(packet @ Packet::Preview(_)) => Step::Show(packet),
+                Some(packet @ Packet::Seal(..)) => Step::Select(packet),
+                Some(Packet::End(n)) => Step::End(Packet::End(n), Outcome::Won(n)),
+                None => unreachable!("feeds terminate with End"),
+            })
+            .await?;
+        match &packet {
+            Packet::Preview(text) => row.previews.push((side, text.clone())),
+            Packet::Seal(text, receipt) => row.seal = Some((text.clone(), *receipt)),
+            Packet::End(_) => {}
+        }
+        Some((side, packet))
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(row) = self.history.last_mut() {
+            row.turn.cancel(Outcome::Interrupted);
+        }
+    }
+
+    pub fn minutes(&self) -> Vec<Minute> {
+        self.history
+            .iter()
+            .filter_map(|row| {
+                let (_, Outcome::Won(_)) = row.turn.ends().last()? else {
+                    return None;
+                };
+                let (caption, receipt) = row.seal.clone()?;
+                Some(Minute {
+                    user: row.user,
+                    said: row.said.clone(),
+                    caption,
+                    receipt,
+                })
+            })
+            .collect()
+    }
+
+    /// Select one row per utterance for a configured feed, even before delivery.
+    pub fn attempts(&self, user: u64, key: K) -> impl Iterator<Item = Attempt> + '_ {
+        self.history
+            .iter()
+            .filter(move |row| row.user == user)
+            .map(move |row| {
+                let outcome = row
+                    .turn
+                    .ends()
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map_or(Outcome::Live, |(_, end)| end.clone());
+                Attempt {
+                    said: row.said.clone(),
+                    previews: row
+                        .previews
+                        .iter()
+                        .filter(|(k, _)| *k == key)
+                        .map(|(_, v)| v.clone())
+                        .collect(),
+                    seal: if row.turn.winner() == Some(key) {
+                        row.seal.clone()
+                    } else {
+                        None
+                    },
+                    outcome,
+                }
+            })
+    }
+}

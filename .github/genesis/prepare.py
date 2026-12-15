@@ -48,8 +48,7 @@ for arm, deps in json.loads((source / 'arms.json').read_text()).items():
     if 'rig' in deps:
         for name in deps['rig']:
             path = root / 'crates' / name
-            features = ', features = ["test-utils"]' if arm in ('oak', 'main') else ''
-            extra += f'{name} = {{ path = "{path}", default-features = false{features} }}\n'
+            extra += f'{name} = {{ path = "{path}", default-features = false }}\n'
     elif 'kernel' in deps:
         package('kernel-' + arm, 'kernel', deps['kernel'], code / 'lib.rs.in')
         extra += f'kernel = {{ package = "kernel-{arm}", path = "../kernel-{arm}" }}\n'
@@ -61,26 +60,23 @@ for arm, deps in json.loads((source / 'arms.json').read_text()).items():
     install(folder, 'tests/pilot.rs', fixture / 'pilot.rs.in')
     install(folder, 'tests/cost.rs', fixture / 'cost.rs.in')
     install(folder, 'tests/counter/mod.rs', fixture / 'counter.rs.in')
-    if (code / 'minimize.rs.in').exists():
-        install(folder, 'tests/minimize.rs', code / 'minimize.rs.in')
 package('office', 'office', ['futures', 'serde'], fixture / 'office.rs.in')
 for arm, parts in json.loads((source / 'extensions.json').read_text()).items():
     for stage, dependencies in parts.items():
         folder = f'{stage}-{arm}'
-        links = 'venue = { path = "../venue" }\n' if stage != 'dialect' or 'writer' in dependencies else ''
+        links = 'venue = { path = "../venue" }\n' if stage not in ('dialect', 'dispute') or 'writer' in dependencies else ''
         if stage in ('action', 'combined'):
             links += 'office = { path = "../office" }\n'
         for name in dependencies:
-            if name in ('kernel', 'writer', 'race', 'action'):
+            if name in ('kernel', 'writer', 'race', 'action', 'dialect'):
                 links += f'{name} = {{ package = "{name}-{arm}", path = "../{name}-{arm}" }}\n'
-            elif name in ('rig-agent', 'rig-core') and arm in ('oak', 'ash', 'direct', 'main'):
+            elif name in ('rig-agent', 'rig-core') and arm == 'rig':
                 path = root / 'crates' / name
-                feature = ', features = ["test-utils"]' if stage == 'action' else ''
-                links += f'{name} = {{ path = "{path}", default-features = false{feature} }}\n'
+                links += f'{name} = {{ path = "{path}", default-features = false }}\n'
             else:
                 links += f'{name} = {versions[name]}\n'
         links += '[dev-dependencies]\n'
-        for name in (['futures'] if stage in ('race', 'dialect') else ['futures', 'serde', 'serde_json']):
+        for name in (['futures'] if stage in ('race', 'dialect', 'dispute') else ['futures', 'serde', 'serde_json']):
             if name not in dependencies:
                 links += f'{name} = {versions[name]}\n'
         package(folder, stage, [], source / 'arms' / arm / f'{stage}.rs.in', links)

@@ -1,254 +1,4 @@
 {
-  "bare": {
-    "race": [
-      "writer"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "futures",
-      "race",
-      "action",
-      "serde",
-      "serde_json"
-    ]
-  },
-  "amber": {
-    "race": [
-      "futures",
-      "writer"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "futures",
-      "race",
-      "action",
-      "serde",
-      "serde_json"
-    ]
-  },
-  "bay": {
-    "race": [
-      "writer"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "futures",
-      "race",
-      "action",
-      "serde",
-      "serde_json"
-    ]
-  },
-  "clay": {
-    "race": [
-      "futures",
-      "writer"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "futures",
-      "race",
-      "action",
-      "serde",
-      "serde_json"
-    ]
-  },
-  "dune": {
-    "race": [
-      "futures",
-      "writer"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "futures",
-      "race",
-      "action",
-      "serde",
-      "serde_json"
-    ]
-  },
-  "elm": {
-    "race": [
-      "futures",
-      "writer"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "futures",
-      "race",
-      "action",
-      "serde",
-      "serde_json"
-    ]
-  },
-  "fog": {
-    "race": [
-      "futures",
-      "writer"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "futures",
-      "race",
-      "action",
-      "serde",
-      "serde_json"
-    ]
-  },
-  "oak": {
-    "race": [
-      "futures",
-      "writer"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "futures",
-      "race",
-      "action",
-      "serde",
-      "serde_json"
-    ]
-  },
-  "ash": {
-    "race": [
-      "writer"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json",
-      "futures"
-    ],
-    "combined": [
-      "futures",
-      "race",
-      "action",
-      "serde",
-      "serde_json"
-    ]
-  },
-  "direct": {
-    "race": [
-      "futures",
-      "rig-core"
-    ],
-    "action": [
-      "futures",
-      "serde",
-      "serde_json",
-      "rig-core"
-    ]
-  },
-  "vine": {
-    "race": [
-      "writer",
-      "serde"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "race",
-      "action"
-    ],
-    "dialect": [
-      "futures",
-      "writer"
-    ]
-  },
-  "main": {
-    "race": [
-      "writer",
-      "serde"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "race",
-      "action",
-      "serde"
-    ],
-    "dialect": [
-      "futures",
-      "rig-core"
-    ]
-  },
-  "flax": {
-    "race": [
-      "writer",
-      "serde"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "race",
-      "action"
-    ],
-    "dialect": [
-      "futures",
-      "kernel"
-    ]
-  },
-  "glass": {
-    "race": [
-      "writer"
-    ],
-    "action": [
-      "writer",
-      "serde",
-      "serde_json"
-    ],
-    "combined": [
-      "race",
-      "action"
-    ],
-    "dialect": [
-      "futures",
-      "kernel",
-      "serde",
-      "serde_json"
-    ]
-  },
   "reed": {
     "race": [
       "writer",
@@ -267,52 +17,145 @@
     "dialect": [
       "futures",
       "kernel"
+    ],
+    "dispute": [
+      "dialect",
+      "kernel",
+      "futures"
     ]
   },
-  "loom": {
+  "wind": {
     "race": [
       "writer",
       "serde"
     ],
     "action": [
-      "kernel",
       "writer",
       "serde",
       "serde_json"
     ],
     "combined": [
-      "race",
-      "action"
+      "action",
+      "race"
     ],
     "dialect": [
       "futures",
       "kernel"
+    ],
+    "dispute": [
+      "dialect",
+      "kernel"
     ]
   },
-  "tide": {
+  "seed": {
     "race": [
-      "kernel",
       "writer",
       "serde"
     ],
     "action": [
-      "kernel",
       "writer",
       "serde",
       "serde_json"
     ],
     "combined": [
-      "race",
-      "action"
+      "action",
+      "race"
     ],
     "dialect": [
       "futures",
       "kernel"
+    ],
+    "dispute": [
+      "dialect"
     ]
   },
-  "plain": {
+  "open": {
+    "race": [
+      "writer",
+      "serde"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "action",
+      "race"
+    ],
+    "dialect": [
+      "futures",
+      "kernel"
+    ],
+    "dispute": [
+      "dialect"
+    ]
+  },
+  "fusion": {
+    "race": [
+      "writer",
+      "serde"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "action",
+      "race"
+    ],
+    "dialect": [
+      "futures",
+      "kernel"
+    ],
+    "dispute": [
+      "dialect"
+    ]
+  },
+  "solo": {
+    "race": [
+      "writer",
+      "serde"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "action",
+      "race"
+    ],
     "dialect": [
       "futures"
+    ],
+    "dispute": [
+      "dialect"
+    ]
+  },
+  "rig": {
+    "race": [
+      "writer",
+      "serde"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "action",
+      "race",
+      "serde"
+    ],
+    "dialect": [
+      "futures",
+      "writer",
+      "rig-core"
+    ],
+    "dispute": [
+      "dialect"
     ]
   }
 }
