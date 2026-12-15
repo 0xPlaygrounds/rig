@@ -26,7 +26,7 @@ use crate::session::{Clock as SessionClock, LinkSession};
 use crate::streaming::{Reading, Streamed, Taken};
 use crate::telemetry::{ProviderRequestSpan, RequestTelemetry, ResponseTelemetry};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
-use crate::wire::{Call, Mode, Operation, State, Wire};
+use crate::wire::{Call, Mode, Operation, State, Wire, reply::Disposition};
 
 /// Monotonic time source driving [`Deadline`], [`RetryPolicy`] backoff, [`Hedge`],
 /// and [`StallPolicy`] timers on native and WASM targets.
@@ -773,7 +773,7 @@ impl<W: Wire> ActiveAttempt<W> {
             let items = &mut self.session.tx.events;
             if mode == Mode::Unary {
                 // Unary events are private to this fold, not published output.
-                self.session.machine.state.drain(items, drop)?;
+                self.session.machine.state.drain(items, None)?;
             }
             if !items.is_empty() || !matches!(turn, Ok(ControlFlow::Continue(()))) {
                 return Poll::Ready(turn);
@@ -1371,16 +1371,16 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
         Poll::Ready(turn)
     }
 
-    fn take(&mut self, usage: bool) -> Option<Taken<<W::Op as Operation>::Event>> {
+    fn take(&mut self, how: Disposition) -> Option<Taken<<W::Op as Operation>::Event>> {
         match &mut self.stage {
             Stage::Committed(attempt) => {
                 let session = &mut attempt.session;
                 session
                     .machine
                     .state
-                    .take_next(usage, || session.tx.events.pop_front())
+                    .take_next(how, || session.tx.events.pop_front())
             }
-            _ => self.output.take_next(usage, || None),
+            _ => self.output.take_next(how, || None),
         }
     }
 

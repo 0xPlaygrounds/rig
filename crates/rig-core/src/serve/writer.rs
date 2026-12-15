@@ -82,17 +82,17 @@ impl StreamWriter {
     /// A text fragment: extends the open text part, or opens one after
     /// closing an open reasoning part.
     pub async fn text(&mut self, text: impl Into<String>) -> Result<(), SinkClosed> {
-        self.write(Block::Text, &text.into()).await
+        self.write(Block::Text, text.into()).await
     }
 
     /// A reasoning fragment: extends the open reasoning part, or opens one
     /// after closing an open text part.
     pub async fn reasoning(&mut self, text: impl Into<String>) -> Result<(), SinkClosed> {
-        self.write(Block::Reasoning { redacted: false }, &text.into())
+        self.write(Block::Reasoning { redacted: false }, text.into())
             .await
     }
 
-    async fn write(&mut self, block: Block, fragment: &str) -> Result<(), SinkClosed> {
+    async fn write(&mut self, block: Block, fragment: String) -> Result<(), SinkClosed> {
         if let Err(error) = self
             .turn
             .run_item(&mut self.items, &mut self.notes, block, fragment)
@@ -175,7 +175,7 @@ impl StreamWriter {
         self.events.is_closed()
     }
 
-    /// Send what the writer emitted, folding each event as it leaves.
+    /// Send what the writer emitted, retaining the blocks for the response.
     async fn flush(&mut self) -> Result<(), SinkClosed> {
         let notes = self.notes.drain(..);
         notes.for_each(crate::wire::reply::Note::log);
@@ -183,7 +183,7 @@ impl StreamWriter {
             let item = match item {
                 Ok(item) => {
                     if let Item::Event(event) = &item {
-                        let _ = self.turn.absorb(event);
+                        self.turn.retain_end(event);
                     }
                     Ok(Relayed::Item(item))
                 }

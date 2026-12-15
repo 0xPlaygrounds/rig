@@ -361,7 +361,7 @@ impl ResponsesReply {
     pub fn response(self) -> Result<completion::CompletionResponse, ProviderError> {
         let _entered = self.span.enter();
         let Folding { reply, out } = self.folding?;
-        crate::driver::settle(reply.state, out.events, Ok(()), &self.provider, Value::Null).outcome
+        crate::driver::settle(reply.state, out.events, Ok(()), &self.provider, None)
     }
 
     /// Log what the reply noted, under the turn's span, for a caller who

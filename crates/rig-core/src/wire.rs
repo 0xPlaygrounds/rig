@@ -314,10 +314,10 @@ impl<'a> Call<'a> {
 
 /// One reply's state for an operation.
 ///
-/// Each event is [`absorb`](Self::absorb)ed as the consumer takes it, so
-/// the fold never runs ahead of what was delivered. The reply's end is what
-/// [`finish`](Self::finish) needs: without the provider's end there is no
-/// response.
+/// A [`Free`] operation absorbs each event in order, including when the
+/// caller drains the reply without reading individual events. The completion
+/// writer can take whole blocks when no partial response is needed.
+/// [`finish`](Self::finish) requires the provider's end.
 pub trait Fold<Op: Operation> {
     /// Absorb one event the consumer is about to see. An error fails the
     /// reply.
@@ -364,6 +364,8 @@ pub(crate) mod reply {
     use super::{Fold, Operation, ProviderError, Reply};
     use crate::streaming::Item;
 
+    pub(crate) type Record<E> = Vec<Result<Item<E>, ProviderError>>;
+
     /// One reply's fold and end, owned by the machine that reads the reply.
     pub struct State<Op: Operation> {
         pub(crate) fold: Op::Fold,
@@ -373,7 +375,7 @@ pub(crate) mod reply {
         pub(crate) usage: Option<crate::completion::Usage>,
         raw: Option<serde_json::Value>,
         whole: bool,
-        /// The response a relayed reply's origin already folded.
+        /// A response already folded by the unary attempt or relay origin.
         pub(crate) response: Option<Op::Response>,
         /// The transport's request id, HTTP status and request path.
         pub(crate) request_id: Option<String>,
@@ -476,18 +478,20 @@ pub(crate) mod reply {
             self.raw.as_ref()
         }
 
-        /// Deliver `item`: an event is absorbed by the fold before
-        /// it leaves. Only unscrubbed errors inherit the reply's request id.
+        /// Only errors from the queue inherit the request id, not failures of the fold.
         pub(crate) fn deliver(
             &mut self,
-            item: Option<Result<Item<Op::Event>, ProviderError>>,
-        ) -> Option<Result<Item<Op::Event>, ProviderError>> {
-            self.notes.drain(..).for_each(Note::log);
-            Some(match item? {
-                Ok(Item::Event(event)) => self.fold.absorb(&event).map(|()| Item::Event(event)),
-                Ok(unknown) => Ok(unknown),
+            how: Disposition,
+            item: Result<Item<Op::Event>, ProviderError>,
+        ) -> Result<Option<Item<Op::Event>>, ProviderError> {
+            match item {
+                Ok(Item::Event(event)) => {
+                    <Op::Emit as Closing<Op>>::take(&mut self.fold, how, event)
+                        .map(|event| event.map(Item::Event))
+                }
+                Ok(unknown) => Ok(Some(unknown)),
                 Err(error) => Err(self.stamp(error)),
-            })
+            }
         }
 
         pub(crate) fn stamp(&self, error: ProviderError) -> ProviderError {
@@ -498,14 +502,19 @@ pub(crate) mod reply {
             }
         }
 
-        /// Absorb queued items in order, stopping at the first failure.
+        /// Fold queued items in order, moving them unless a recording needs them.
         pub(crate) fn drain(
             &mut self,
             items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
-            mut record: impl FnMut(Item<Op::Event>),
+            mut record: Option<&mut Record<Op::Event>>,
         ) -> Result<(), ProviderError> {
-            while let Some(item) = self.deliver(items.pop_front()) {
-                record(item?);
+            self.notes.drain(..).for_each(Note::log);
+            while let Some(item) = items.pop_front() {
+                if let Some(record) = &mut record {
+                    record.extend(self.deliver(Disposition::Forward, item)?.map(Ok));
+                } else {
+                    drop(self.deliver(Disposition::Consume, item)?);
+                }
             }
             Ok(())
         }
@@ -544,8 +553,25 @@ pub(crate) mod reply {
         }
     }
 
-    /// What the reply's end closes, after it is recorded.
+    /// Who still needs a queued event after the fold takes it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Disposition {
+        Observe,
+        Forward,
+        Consume,
+    }
+
+    /// How a reply takes events and closes. Only Consume may keep the event.
     pub trait Closing<Op: Operation> {
+        fn take(
+            fold: &mut Op::Fold,
+            _how: Disposition,
+            event: Op::Event,
+        ) -> Result<Option<Op::Event>, ProviderError> {
+            fold.absorb(&event)?;
+            Ok(Some(event))
+        }
+
         fn close(
             state: &mut State<Op>,
             items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
