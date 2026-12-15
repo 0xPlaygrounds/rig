@@ -101,6 +101,10 @@ pub const NEEDS_INPUT_STATE_ENV: &str = "RIG_LINEAR_NEEDS_INPUT_STATE";
 /// (e.g. `"Triaged"`).
 pub const DONE_STATE_ENV: &str = "RIG_LINEAR_DONE_STATE";
 
+/// Variable naming the workflow state to transition into when reporting `done`
+/// after the run opened a pull request (e.g. `"In Review"`).
+pub const PULL_REQUEST_STATE_ENV: &str = "RIG_LINEAR_PULL_REQUEST_STATE";
+
 /// Comma-separated list of workflow state names that automated claim, resume,
 /// and outcome transitions must never overwrite (e.g. `"In Review"`).
 pub const PROTECTED_STATES_ENV: &str = "RIG_LINEAR_PROTECTED_STATES";
@@ -203,6 +207,10 @@ pub struct LinearSettings {
     pub needs_input_state: Option<String>,
     /// Workflow state name to transition into on `done` (e.g. `"Triaged"`).
     pub done_state: Option<String>,
+    /// Workflow state name to transition into on `done` when a `gh pr create`
+    /// in the run printed its pull request (e.g. `"In Review"`), instead of
+    /// `done_state` (overridden by [`PULL_REQUEST_STATE_ENV`]).
+    pub pull_request_state: Option<String>,
     /// Workflow state names that automated claim, resume, and outcome
     /// transitions must never overwrite (overridden by [`PROTECTED_STATES_ENV`]).
     pub protected_states: Vec<String>,
@@ -221,6 +229,7 @@ impl Default for LinearSettings {
             started_state: None,
             needs_input_state: None,
             done_state: None,
+            pull_request_state: None,
             protected_states: Vec::new(),
         }
     }
@@ -254,6 +263,7 @@ struct Setup {
     redactor: Redactor,
     require_outcome: bool,
     done_state: Option<String>,
+    pull_request_state: Option<String>,
 }
 
 /// The Linear agent session id saved with this rig session, so a reload
@@ -311,6 +321,10 @@ struct Linear {
     needs_input_state: Option<String>,
     /// Workflow state name on `done`.
     done_state: Option<String>,
+    /// Workflow state name on `done` once the run opened a pull request.
+    pull_request_state: Option<String>,
+    /// Whether a `gh pr create` in the run printed its pull request.
+    opened_pull_request: bool,
     /// Pre-fetched, redacted, immutable `<issue>` section rendered at session start.
     issue_section: Option<String>,
     /// Frozen prior elicitation body shown in `<linear>` when resuming.
@@ -348,6 +362,8 @@ impl Linear {
             needs_input_state: setup.config.needs_input_state.clone(),
             pending: Some((setup.config, queued, tell, setup.redactor)),
             done_state: setup.done_state,
+            pull_request_state: setup.pull_request_state,
+            opened_pull_request: false,
             issue_section: None,
             last_elicitation: None,
         }
@@ -433,6 +449,7 @@ impl Linear {
                         .arg("command")
                         .and_then(|command| pull_request(command, call.output()))
                 {
+                    self.opened_pull_request = true;
                     commands.spawn(link);
                 }
                 if !show {
@@ -658,6 +675,8 @@ fn configure(
     let needs_input_state =
         given(env(NEEDS_INPUT_STATE_ENV)).or_else(|| given(settings.needs_input_state.clone()));
     let done_state = given(env(DONE_STATE_ENV)).or_else(|| given(settings.done_state.clone()));
+    let pull_request_state =
+        given(env(PULL_REQUEST_STATE_ENV)).or_else(|| given(settings.pull_request_state.clone()));
     let protected_states =
         csv_env_or_setting(PROTECTED_STATES_ENV, env, &settings.protected_states);
     Some(Setup {
@@ -682,6 +701,7 @@ fn configure(
         redactor,
         require_outcome,
         done_state,
+        pull_request_state,
     })
 }
 
@@ -1167,8 +1187,16 @@ fn report_outcome(
             linear.queue(Job::TransitionState(state));
         }
         linear.end(activity);
+        let done_state = if linear.opened_pull_request {
+            linear
+                .pull_request_state
+                .clone()
+                .or_else(|| linear.done_state.clone())
+        } else {
+            linear.done_state.clone()
+        };
         if matches!(called.args.status, OutcomeKind::Done)
-            && let Some(state) = linear.done_state.clone()
+            && let Some(state) = done_state
         {
             linear.queue(Job::TransitionState(state));
         }

@@ -2216,3 +2216,61 @@ fn hide_outcome_from_subagents_strips_tool_from_subagent_requests_and_refuses_ca
     app.world_mut().write_message(AppExit::Success);
     app.update();
 }
+
+/// The `issueUpdate` state ids sent to `linear`, in order.
+fn state_updates(linear: &StandIn) -> Vec<Value> {
+    linear
+        .requests()
+        .into_iter()
+        .filter(|r| r.query().contains("issueUpdate"))
+        .filter_map(|r| r.json().pointer("/variables/input/stateId").cloned())
+        .collect()
+}
+
+#[test]
+fn done_moves_the_issue_to_the_pull_request_state_only_after_a_pull_request_was_opened() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let states = "done_state = \"Diagnostic Done\"\npull_request_state = \"In Review\"\n";
+    for (opens_pull_request, expected) in [(true, "state-review"), (false, "state-diagnostic")] {
+        let linear = StandIn::start();
+        let mut app = active_app(&linear.url, states, &runtime);
+        wait_until_started(&mut app);
+        let Some(main) = main_agent_of(&mut app) else {
+            return;
+        };
+        let command = if opens_pull_request {
+            "gh pr create --fill"
+        } else {
+            "gh pr list"
+        };
+        recorded(
+            &mut app,
+            vec![call(
+                1,
+                "main",
+                "shell",
+                json!({ "command": command }),
+                "https://github.com/acme/widgets/pull/7\n[exit code 0]",
+                Some(0),
+            )],
+        );
+        call_outcome(
+            &mut app,
+            main,
+            OutcomeArgs {
+                status: OutcomeKind::Done,
+                summary: "Finished.".to_owned(),
+                options: vec![],
+            },
+        );
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert_eq!(
+            state_updates(&linear),
+            vec![json!(expected)],
+            "opens a pull request: {opens_pull_request}"
+        );
+    }
+}
