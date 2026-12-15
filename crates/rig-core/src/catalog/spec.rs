@@ -1052,7 +1052,8 @@ impl ModelSpec {
     /// limit, price, sampling rule or reasoning default, or empty caching)
     /// is left out, so laid over another row it keeps that row's value.
     pub fn to_row_json(&self) -> serde_json::Value {
-        super::row::Row::from_spec(self).to_json()
+        // Rows contain only string-keyed maps and JSON-compatible fields.
+        serde_json::to_value(super::row::Row::from_spec(self)).unwrap_or_default()
     }
 
     /// Checks `options` against the rules [`Self::refusals`] applies,
@@ -1333,15 +1334,14 @@ impl ReasoningSupport {
     /// name of the first of [`Self::choices`] that is `setting`, or else
     /// `off`, the level's word or `<n> tokens`.
     pub fn name_of(&self, setting: Option<Reasoning>) -> String {
-        let choices = self.choices();
-        match choices.iter().find(|choice| choice.reasoning == setting) {
-            Some(choice) => choice.name.to_owned(),
-            None => match setting {
-                None => "default".to_owned(),
-                Some(Reasoning::Off) => "off".to_owned(),
-                Some(Reasoning::Effort(level)) => level.as_str().to_owned(),
-                Some(Reasoning::Budget { tokens }) => format!("{tokens} tokens"),
-            },
+        match setting {
+            None => "default".to_owned(),
+            Some(Reasoning::Off) => "off".to_owned(),
+            Some(Reasoning::Effort(level)) => level.as_str().to_owned(),
+            Some(Reasoning::Budget { tokens }) => {
+                let named = self.choices().into_iter().find(|c| c.reasoning == setting);
+                named.map_or_else(|| format!("{tokens} tokens"), |c| c.name.to_owned())
+            }
         }
     }
 

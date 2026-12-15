@@ -243,9 +243,8 @@ pub fn classify_or<T>(
 ) -> WireEvent<T> {
     match first(data) {
         WireEvent::Corrupt(first_error) => match then(data) {
-            WireEvent::Known(event) => WireEvent::Known(event),
-            WireEvent::Corrupt(error) => WireEvent::Corrupt(error),
             WireEvent::Unknown { .. } => WireEvent::Corrupt(first_error),
+            event => event,
         },
         event => event,
     }
@@ -291,18 +290,18 @@ pub fn classify_or_untagged<T: DeserializeOwned, E>(
     untagged: impl Fn(&str) -> WireEvent<E>,
 ) -> WireEvent<E> {
     classify_object(data, Scan(&[tag]), true, |found| {
-        match found.first().copied().flatten() {
-            None => match untagged(data) {
-                WireEvent::Unknown { .. } => classify_untyped_line(data.as_bytes()).map(tagged),
-                event => event,
-            },
-            Some(value) => match text(Some(value)) {
-                Some(event_type) if !is_known_event_type(&event_type) => {
-                    unknown(data, |_| event_type.into_owned())
-                }
-                _ => classify_untyped_line(data.as_bytes()).map(tagged),
-            },
+        let tag = found.first().copied().flatten();
+        if tag.is_none() {
+            let fallback = untagged(data);
+            if !matches!(fallback, WireEvent::Unknown { .. }) {
+                return fallback;
+            }
+        } else if let Some(event_type) = text(tag)
+            && !is_known_event_type(&event_type)
+        {
+            return unknown(data, |_| event_type.into_owned());
         }
+        classify_untyped_line(data.as_bytes()).map(tagged)
     })
 }
 
@@ -326,16 +325,16 @@ impl<'de, 'k> Visitor<'de> for Scan<'k> {
         let mut found = vec![None; self.0.len()];
         let mut duplicate = None;
         while let Some(index) = map.next_key_seed(Key(self.0))? {
-            match index.and_then(|index| found.get_mut(index).zip(self.0.get(index))) {
-                Some((slot @ None, _)) => *slot = Some(map.next_value()?),
-                Some((Some(_), key)) => {
-                    duplicate = duplicate.or(Some(*key));
-                    map.next_value::<IgnoredAny>()?;
+            if let Some(index) = index
+                && let Some(slot) = found.get_mut(index)
+            {
+                if slot.is_none() {
+                    *slot = Some(map.next_value()?);
+                    continue;
                 }
-                None => {
-                    map.next_value::<IgnoredAny>()?;
-                }
+                duplicate = duplicate.or(self.0.get(index).copied());
             }
+            map.next_value::<IgnoredAny>()?;
         }
         Ok((found, duplicate))
     }

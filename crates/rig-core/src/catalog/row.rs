@@ -411,13 +411,6 @@ impl Row {
         }
     }
 
-    /// The row as JSON, as an override file spells it.
-    pub(super) fn to_json(&self) -> serde_json::Value {
-        // A row holds only strings, numbers, booleans and lists, and no map
-        // keyed by anything but a string, so it always converts.
-        serde_json::to_value(self).unwrap_or_default()
-    }
-
     /// Explicit overrides merge the provider field by field, even on pinned rows.
     pub(super) fn overlay(&self, over: Row) -> Row {
         self.merge(over, Layer::Override)
@@ -542,7 +535,7 @@ impl Row {
             .format
             .or(self.sdk_format())
             .and_then(|format| ProviderId::new(vendor, format))
-            .or_else(|| ProviderId::catalog(vendor).filter(ProviderId::is_registered))
+            .or_else(|| ProviderId::declared_primary(vendor))
             .unwrap_or(provider);
         let max_output_tokens = positive(self.limit.output);
         let details = self.details();
@@ -739,27 +732,28 @@ impl Facts {
 /// keys leading to it (`[]` for the row, `["limit"]`, `["reasoning_options",
 /// "0"]`), or `None` when that object's keys are free, such as a provider
 /// body or the names of its modes.
-pub(super) fn known_fields(path: &[&str]) -> Option<Vec<&'static str>> {
+pub(super) fn known_fields(path: &[&str]) -> Option<&'static [&'static str]> {
+    static TIER: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
     Some(match path {
-        [] => struct_fields::<Row>().to_vec(),
-        ["limit"] => struct_fields::<Limit>().to_vec(),
-        ["cost"] => struct_fields::<Cost>().to_vec(),
-        ["rig"] => struct_fields::<Facts>().to_vec(),
-        ["modalities"] => struct_fields::<RowModalities>().to_vec(),
-        ["reasoning_options", _] => struct_fields::<ReasoningOption>().to_vec(),
+        [] => struct_fields::<Row>(),
+        ["limit"] => struct_fields::<Limit>(),
+        ["cost"] => struct_fields::<Cost>(),
+        ["rig"] => struct_fields::<Facts>(),
+        ["modalities"] => struct_fields::<RowModalities>(),
+        ["reasoning_options", _] => struct_fields::<ReasoningOption>(),
         // `interleaved` is `true`, `false`, or this object.
-        ["interleaved"] => vec!["field"],
+        ["interleaved"] => &["field"],
         ["cost", "context_over_200k"] | ["experimental", "modes", _, "cost"] => {
-            struct_fields::<Rates>().to_vec()
+            struct_fields::<Rates>()
         }
         // A tier's rates are flattened beside it, which serde does not list.
-        ["cost", "tiers", _] => [struct_fields::<Rates>(), &["tier"]].concat(),
-        ["cost", "tiers", _, "tier"] => struct_fields::<Tier>().to_vec(),
+        ["cost", "tiers", _] => TIER.get_or_init(|| [struct_fields::<Rates>(), &["tier"]].concat()),
+        ["cost", "tiers", _, "tier"] => struct_fields::<Tier>(),
         ["provider"] | ["experimental", "modes", _, "provider"] => {
-            struct_fields::<ProviderOverride>().to_vec()
+            struct_fields::<ProviderOverride>()
         }
-        ["experimental"] => struct_fields::<Experimental>().to_vec(),
-        ["experimental", "modes", _] => struct_fields::<Mode>().to_vec(),
+        ["experimental"] => struct_fields::<Experimental>(),
+        ["experimental", "modes", _] => struct_fields::<Mode>(),
         _ => return None,
     })
 }
@@ -834,14 +828,9 @@ impl Experimental {
     /// `over` laid over this, mode by mode.
     fn overlay(mut self, over: Experimental) -> Experimental {
         for (name, mode) in over.modes {
-            let merged = match self.modes.remove(&name) {
-                Some(base) => Mode {
-                    cost: both(base.cost, mode.cost, rates),
-                    provider: both(base.provider, mode.provider, provider),
-                },
-                None => mode,
-            };
-            self.modes.insert(name, merged);
+            let base = self.modes.entry(name).or_default();
+            base.cost = both(base.cost, mode.cost, rates);
+            base.provider = both(base.provider.take(), mode.provider, provider);
         }
         self
     }
@@ -914,18 +903,10 @@ fn provider(base: ProviderOverride, over: ProviderOverride) -> ProviderOverride 
         npm: over.npm.or(base.npm),
         api: over.api.or(base.api),
         shape: over.shape.or(base.shape),
-        body: both(base.body, over.body, json),
+        body: both(base.body, over.body, |mut body, upper| {
+            crate::json_utils::merge_value(&mut body, upper);
+            body
+        }),
         headers,
-    }
-}
-
-/// `over` laid over `base`: objects key by key, anything else replaced.
-fn json(base: serde_json::Value, over: serde_json::Value) -> serde_json::Value {
-    match (base, over) {
-        (serde_json::Value::Object(mut base), serde_json::Value::Object(over)) => {
-            crate::json_utils::deep_merge(&mut base, over);
-            serde_json::Value::Object(base)
-        }
-        (_, over) => over,
     }
 }
