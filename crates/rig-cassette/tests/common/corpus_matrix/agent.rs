@@ -141,7 +141,7 @@ fn configure(
         builder = builder.output_mode(mode.mode());
     }
     if let Some(default_max_turns) = program.default_max_turns {
-        builder = builder.default_max_turns(default_max_turns);
+        builder = builder.max_turns(default_max_turns);
     }
     if let Some(capture) = settlement {
         assert_eq!(program.hooks, &[corpus::Hook::RecordSettled]);
@@ -210,7 +210,7 @@ where
             let nesting: Nesting = program.nesting.expect("the nesting program");
             let server = rig_agent::tool::server::ToolServer::new()
                 .owner(OWNER)
-                .registered_tool(
+                .tool(
                     rig_agent::tool::RegisteredTool::from_handler(Lookup {
                         nesting,
                         model_key: HandlerKey::from(format!("{OWNER}/model:default")),

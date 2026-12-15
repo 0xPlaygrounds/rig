@@ -14,7 +14,7 @@ use qdrant_client::{
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     providers::openai::{self, OpenAI},
     vector_store::{InsertDocuments, VectorStoreIndex, request::SearchFilter},
 };
@@ -53,20 +53,21 @@ async fn main() -> Result<(), anyhow::Error> {
         .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
         .erase();
 
-    let documents = EmbeddingsBuilder::new(model.clone())
-        .document(Word {
+    let documents = EmbeddingBatch::new([
+        Word {
             id: "0981d983-a5f8-49eb-89ea-f7d3b2196d2e".to_string(),
             definition: "Definition of a *flurbo*: A flurbo is a green alien that lives on cold planets".to_string(),
-        })?
-        .document(Word {
+        },
+        Word {
             id: "62a36d43-80b6-4fd6-990c-f75bb02287d1".to_string(),
             definition: "Definition of a *glarb-glarb*: A glarb-glarb is an ancient tool used by the ancestors of the inhabitants of planet Jiro to farm the land.".to_string(),
-        })?
-        .document(Word {
+        },
+        Word {
             id: "f9e17d59-32e5-440c-be02-b2759a654824".to_string(),
             definition: "Definition of a *linglingdong*: A term used by inhabitants of the far side of the moon to describe humans.".to_string(),
-        })?
-        .build()
+        },
+    ])?
+        .embed(model.clone())
         .await?;
 
     let query_params = QueryPointsBuilder::new(COLLECTION_NAME).with_payload(true);

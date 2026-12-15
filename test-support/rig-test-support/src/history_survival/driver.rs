@@ -310,7 +310,7 @@ pub async fn run(
     let mut builder = AgentBuilder::new(model)
         .preamble(PREAMBLE)
         .max_tokens(cell.max_tokens)
-        .default_max_turns(8);
+        .max_turns(8);
     if let Some(params) = (cell.params)() {
         builder = builder.additional_params(params);
     }

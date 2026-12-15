@@ -90,7 +90,7 @@ async fn tools_smoke() {
             .preamble(TOOLS_PREAMBLE)
             .tool(Adder)
             .tool(Subtract)
-            .default_max_turns(2)
+            .max_turns(2)
             .additional_params(serde_json::json!({ "store": false }))
             .build();
 

@@ -334,7 +334,7 @@ async fn run_workspace_canary_attempt(
         .preamble(WORKSPACE_STYLE_PREAMBLE)
         .additional_params(gemini_canary_additional_params())
         .tool(JavaScript)
-        .default_max_turns(CANARY_MAX_TURNS)
+        .max_turns(CANARY_MAX_TURNS)
         .temperature(0.0)
         .build();
     let repair_hook = DefaultApiRepairHook::default();

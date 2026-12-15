@@ -75,7 +75,7 @@ async fn mcp_tool_runs_as_a_dynamic_tool_without_rig_agent() {
         .expect("tool name");
     assert_eq!(greet.name(), "greet");
     assert_eq!(greet.definition().description, "greet tool");
-    let output = rig_agent::tool::RegisteredTool::from_dynamic(greet)
+    let output = rig_agent::tool::RegisteredTool::from(greet)
         .execute(
             serde_json::json!({ "who": "rig" }).to_string(),
             &mut rig_agent::tool::ToolContext::new(),
@@ -92,7 +92,7 @@ async fn mcp_tool_runs_as_a_dynamic_tool_without_rig_agent() {
         .map(|tool| DynamicTool::try_from(McpTool::new(tool, &client)).expect("tool name"));
     let _greet_again = many.next().expect("two tools");
     let missing = many.next().expect("two tools");
-    let error = rig_agent::tool::RegisteredTool::from_dynamic(missing)
+    let error = rig_agent::tool::RegisteredTool::from(missing)
         .execute("{}".to_owned(), &mut rig_agent::tool::ToolContext::new())
         .await
         .into_result()

@@ -1400,7 +1400,7 @@ fn sqlite_json_operator_operand_len(operand: &str) -> Option<usize> {
 /// # Example
 /// ```no_run
 /// use rig_core::{
-///     embeddings::EmbeddingsBuilder,
+///     embeddings::EmbeddingBatch,
 ///     providers::openai::{TEXT_EMBEDDING_ADA_002, OpenAI},
 ///     vector_store::{InsertDocuments, VectorStoreIndex},
 ///     Embed,
@@ -1470,10 +1470,7 @@ fn sqlite_json_operator_operand_len(operand: &str) -> Option<usize> {
 /// ];
 ///
 /// // Generate embeddings
-/// let embeddings = EmbeddingsBuilder::new(model.clone())
-///     .documents(documents)?
-///     .build()
-///     .await?;
+/// let embeddings = EmbeddingBatch::new(documents)?.embed(model.clone()).await?;
 ///
 /// // Add to vector store
 /// vector_store.insert_documents(embeddings).await?;

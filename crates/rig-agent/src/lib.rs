@@ -46,8 +46,7 @@ pub mod tool;
 
 pub use agent::TypedPromptResponse;
 pub use agent::{
-    Agent, AgentBuilder, AgentHook, AgentRun, AgentRunner, HookAction, HookContext, ModelRef,
-    ModelSelection,
+    Agent, AgentBuilder, AgentHook, AgentRun, HookAction, HookContext, ModelRef, ModelSelection,
 };
 
 #[cfg(feature = "derive")]
@@ -60,7 +59,7 @@ pub use rig_derive::rig_tool;
 const _: fn() = || {
     fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<Agent>();
-    assert_send_sync_static::<AgentRunner>();
+    assert_send_sync_static::<AgentBuilder<agent::Running>>();
     assert_send_sync_static::<handlers::Handle<rig_core::completion::CompletionRequest>>();
     assert_send_sync_static::<agent::MultiTurnStreamItem>();
     assert_send_sync_static::<agent::RunEvents>();

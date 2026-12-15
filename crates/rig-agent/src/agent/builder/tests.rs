@@ -2,6 +2,29 @@ use super::*;
 use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockSubtractTool};
 use rig_core::Model;
 
+#[tokio::test]
+async fn one_policy_applies_to_defaults_or_just_one_run() {
+    fn budget<S>(settings: AgentBuilder<S>, tokens: u64) -> AgentBuilder<S> {
+        settings
+            .max_turns(1)
+            .max_tokens(tokens)
+            .without_temperature()
+    }
+
+    let model = Model::from_turns(["first", "second"].map(rig_core::test_utils::MockTurn::text));
+    let agent = budget(AgentBuilder::new(model.clone()).temperature(0.3), 512).build();
+    budget(agent.prompt("short").temperature(0.7), 32)
+        .await
+        .expect("override");
+    agent.prompt("normal").await.expect("defaults");
+    let requests = model.requests();
+    let limits: Vec<_> = requests
+        .iter()
+        .map(|r| (r.max_tokens, r.temperature))
+        .collect();
+    assert_eq!(limits, [(Some(32), None), (Some(512), None)]);
+}
+
 /// Tools added through the builder join a shared registry at build, after
 /// the ones it already holds.
 #[test]

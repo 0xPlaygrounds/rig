@@ -30,7 +30,7 @@ use rig_core::{
 use crate::{
     agent::register_generated,
     completion::ToolDefinition,
-    tool::{DynamicTool, RegisteredTool, Tool, ToolCatalog, ToolSet},
+    tool::{DynamicTool, RegisteredTool, ToolCatalog, ToolSet},
 };
 
 /// The per-process counter behind a registry's default owner label.
@@ -107,7 +107,7 @@ impl ToolServerState {
         // A registration under the default `tool:<name>` key gets a fresh
         // generation; an explicit key (a replayer's recorded key, a host's
         // own) is served as given.
-        let tool = if tool.has_default_key() {
+        let tool = if *tool.key().raw() == rig_core::effect::tool_key(&tool.definition().name) {
             let key = self.generation_key(&name);
             tool.with_key(key)
         } else {
@@ -214,27 +214,15 @@ impl ToolServer {
         self
     }
 
-    /// Add a typed tool.
-    pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
+    /// Add a typed tool, dynamic tool or existing registration.
+    pub fn tool(mut self, tool: impl Into<RegisteredTool>) -> Self {
         self.toolset.add_tool(tool);
         self
     }
 
-    /// Add a runtime-defined tool.
-    pub fn dynamic_tool(mut self, tool: DynamicTool) -> Self {
-        self.toolset.add_dynamic_tool(tool);
-        self
-    }
-
-    /// Add runtime-defined tools.
-    pub fn dynamic_tools(self, tools: Vec<DynamicTool>) -> Self {
-        tools.into_iter().fold(self, Self::dynamic_tool)
-    }
-
-    /// Add a registration built elsewhere.
-    pub fn registered_tool(mut self, tool: RegisteredTool) -> Self {
-        self.toolset.add_registered_tool(tool);
-        self
+    /// Add tools in iteration order.
+    pub fn tools<T: Into<RegisteredTool>>(self, tools: impl IntoIterator<Item = T>) -> Self {
+        tools.into_iter().fold(self, Self::tool)
     }
 
     /// Add retrievable tools: `sample` of them are advertised per request,
@@ -299,21 +287,9 @@ impl ToolServerHandle {
         self.state().owner.clone()
     }
 
-    /// Add a typed tool.
-    pub fn add_tool<T>(&self, tool: T)
-    where
-        T: Tool + 'static,
-    {
-        self.add_registered_tool(RegisteredTool::from_tool(tool));
-    }
-
-    /// Add a runtime-defined tool.
-    pub fn add_dynamic_tool(&self, tool: DynamicTool) {
-        self.add_registered_tool(RegisteredTool::from_dynamic(tool));
-    }
-
-    /// Add a registration built elsewhere.
-    pub fn add_registered_tool(&self, tool: RegisteredTool) {
+    /// Add a typed tool, dynamic tool or existing registration.
+    pub fn add_tool(&self, tool: impl Into<RegisteredTool>) {
+        let tool = tool.into();
         self.state_mut().register(tool, true, None);
     }
 
@@ -481,7 +457,7 @@ impl ManagedToolSink for ToolServerHandle {
         let mut state = self.state_mut();
         let mut managed = HashMap::with_capacity(tools.len());
 
-        for tool in tools.into_iter().map(RegisteredTool::from_dynamic) {
+        for tool in tools.into_iter().map(RegisteredTool::from) {
             if !tool.is_live() {
                 tracing::debug!(
                     tool_name = %tool.name(),
@@ -508,7 +484,7 @@ impl ManagedToolSink for ToolServerHandle {
 
         state.retire_disconnected_tools();
 
-        for tool in tools.into_iter().map(RegisteredTool::from_dynamic) {
+        for tool in tools.into_iter().map(RegisteredTool::from) {
             if !tool.is_live() {
                 tracing::debug!(
                     tool_name = %tool.name(),

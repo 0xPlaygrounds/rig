@@ -133,7 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 2. An erased tool set, pinned into a catalog for the turn.
     let mut tools = ToolSet::default();
-    tools.add_dynamic_tool(add_tool());
+    tools.add_tool(add_tool());
     let catalog: ToolCatalog = tools.catalog();
     assert_eq!(catalog.names().collect::<Vec<_>>(), ["add"]);
 

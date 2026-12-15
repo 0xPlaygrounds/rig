@@ -1,4 +1,3 @@
-use rig::extractor::ExtractorBuilder;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
 
@@ -45,7 +44,8 @@ async fn main() -> Result<(), anyhow::Error> {
         )
         .build();
 
-    let evaluator_agent = ExtractorBuilder::<Evaluation>::new(model)
+    let evaluator_agent = AgentBuilder::new(model)
+        .extractor::<Evaluation>()
         .append_preamble("
             Evaluate this following code implementation for:
             1. code correctness
@@ -59,8 +59,7 @@ async fn main() -> Result<(), anyhow::Error> {
             Provide detailed feedback if there are areas that need improvement. You should specify what needs improvement and why.
 
             Only output JSON.
-        ")
-        .build();
+        ");
 
     let mut memories: Vec<String> = Vec::new();
     let mut response = generator_agent.prompt(TASK).await?.output();

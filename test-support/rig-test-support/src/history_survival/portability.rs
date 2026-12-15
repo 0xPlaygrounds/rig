@@ -220,7 +220,7 @@ pub async fn run(
     let mut builder = AgentBuilder::new(model)
         .preamble(TOOL_SYSTEM_PROMPT)
         .max_tokens(cell.max_tokens)
-        .default_max_turns(4);
+        .max_turns(4);
     if let Some(params) = (cell.params)() {
         builder = builder.additional_params(params);
     }

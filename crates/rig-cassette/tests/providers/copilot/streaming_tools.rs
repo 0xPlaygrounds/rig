@@ -22,7 +22,7 @@ async fn example_streaming_with_tools() {
             .max_tokens(1024)
             .tool(Adder)
             .tool(Subtract)
-            .default_max_turns(2)
+            .max_turns(2)
             .build();
 
         let mut stream = agent.prompt("Calculate 2 - 5").stream();

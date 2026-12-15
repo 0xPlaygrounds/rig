@@ -26,9 +26,7 @@ fn assert_smoke_person(person: &SmokePerson) {
 #[tokio::test]
 #[ignore = "requires AWS credentials and Bedrock model access"]
 async fn extractor_smoke() {
-    let extractor = client()
-        .extractor::<SmokePerson>(BEDROCK_COMPLETION_MODEL)
-        .build();
+    let extractor = client().extractor::<SmokePerson>(BEDROCK_COMPLETION_MODEL);
 
     let response = extractor
         .extract(EXTRACTOR_TEXT)
@@ -45,9 +43,7 @@ async fn extractor_smoke() {
 #[tokio::test]
 #[ignore = "requires AWS credentials and Bedrock model access"]
 async fn extractor_with_chat_history_smoke() {
-    let extractor = client()
-        .extractor::<SmokePerson>(BEDROCK_COMPLETION_MODEL)
-        .build();
+    let extractor = client().extractor::<SmokePerson>(BEDROCK_COMPLETION_MODEL);
 
     let response = extractor
         .extract("The text is about Ada Lovelace, a mathematician.")

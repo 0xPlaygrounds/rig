@@ -13,7 +13,7 @@ use super::MultiTurnStreamItem;
 use crate::AgentRun;
 use crate::agent::hook::{AgentHook, CompletionCallEvent, HookAction, HookContext, RequestPatch};
 use crate::agent::{
-    AgentBuilder, AgentRunner, InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason,
+    AgentBuilder, InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason, Running,
 };
 use crate::run::{
     AgentRunStep, ModelTurn, ModelTurnOutcome, OutputMode, PendingToolCall, TurnPolicy,
@@ -153,7 +153,7 @@ impl AgentHook for Decide {
 }
 
 /// The run's output, or its error as text.
-async fn drive(surface: Surface, runner: AgentRunner) -> Result<String, String> {
+async fn drive(surface: Surface, runner: AgentBuilder<Running>) -> Result<String, String> {
     match surface {
         Surface::Blocking => runner
             .run()
@@ -181,7 +181,7 @@ async fn drive(surface: Surface, runner: AgentRunner) -> Result<String, String> 
 async fn run(
     surface: Surface,
     script: &[Turn],
-    configure: impl FnOnce(AgentRunner) -> AgentRunner,
+    configure: impl FnOnce(AgentBuilder<Running>) -> AgentBuilder<Running>,
 ) -> (Result<String, String>, Vec<CompletionRequest>) {
     let model = model(surface, script);
     let recorded = model.clone();

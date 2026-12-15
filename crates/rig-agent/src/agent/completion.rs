@@ -9,8 +9,8 @@
 //! ```
 
 use super::hook::{HookStack, RequestPatch};
-use super::runner::AgentRunner;
 use super::typed::TypedOutput;
+use super::{AgentBuilder, Running};
 use crate::handlers::{Handle, Handlers};
 use crate::run::{AgentRun, spec::RunSpec};
 use crate::{
@@ -41,7 +41,7 @@ pub(crate) fn retrieval_query(prompt: &Message, history: &[Arc<Message>]) -> Opt
 /// Pins executable registrations and the selected model for this attempt.
 /// Returns retrieval, preparation, and message-validation failures.
 pub(crate) async fn build_prepared_completion_request(
-    runner: &crate::agent::AgentRunner,
+    runner: &AgentBuilder<Running>,
     ctx: &crate::agent::HookContext,
     model: &Handle<CompletionRequest>,
     prompt: Arc<Message>,
@@ -49,7 +49,7 @@ pub(crate) async fn build_prepared_completion_request(
     committed_output_tool: Option<&str>,
     request_patch: Option<&RequestPatch>,
 ) -> Result<(crate::run::PreparedRequest, Arc<ToolCatalog>), ProviderError> {
-    let tool_server_handle = &runner.tool_server_handle;
+    let tool_server_handle = &runner.stage.tool_server_handle;
 
     let retrieval_query = retrieval_query(&prompt, chat_history);
 
@@ -150,7 +150,7 @@ pub(crate) struct AgentConfig {
     /// queries them.
     pub(crate) context_keys: Vec<Key<RetrieveQuery>>,
     /// The anonymous model this value selected ([`Agent::set_model`],
-    /// [`AgentRunner::using_model_value`]); its registration lives as long
+    /// [`AgentBuilder::using_model_value`]); its registration lives as long
     /// as the values sharing it.
     pub(crate) anonymous_model: Option<Arc<AnonymousModel>>,
     /// Where runs load their conversation from and save it to.
@@ -447,15 +447,15 @@ impl Agent {
 }
 
 impl Agent {
-    /// Start a run from `prompt`. The returned [`AgentRunner`] is the run:
+    /// Start a run from `prompt`. The returned `AgentBuilder<Running>` is the run:
     /// configure it (history, turn budget, tool context, hooks, …), then pick
     /// how to drive it. Nothing happens until it is driven.
     ///
-    /// - `.await` (or [`run`](AgentRunner::run)) folds the whole loop to a
+    /// - `.await` (or [`run`](AgentBuilder::run)) folds the whole loop to a
     ///   [`PromptResponse`], whose `output` is the accepted assistant text.
-    /// - [`stream`](AgentRunner::stream) yields every provider delta, tool
+    /// - [`stream`](AgentBuilder::stream) yields every provider delta, tool
     ///   event and the final response as a stream.
-    /// - [`run_channel`](AgentRunner::run_channel) splits the run into a
+    /// - [`run_channel`](AgentBuilder::run_channel) splits the run into a
     ///   future and an event feed for a host with its own executor or tick.
     ///
     /// The medium is chosen by the terminal call alone: an awaited runner asks
@@ -477,8 +477,8 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn prompt(&self, prompt: impl Into<Message>) -> AgentRunner {
-        AgentRunner::from_agent(self, prompt)
+    pub fn prompt(&self, prompt: impl Into<Message>) -> AgentBuilder<Running> {
+        AgentBuilder::from_agent(self, prompt)
     }
 
     /// Continue a persisted run instead of starting one from a prompt.
@@ -489,14 +489,14 @@ impl Agent {
     /// The run is authoritative for what it persisted: its prompt, its
     /// history, its turn budget, its invalid-tool-call retry budget and its
     /// unhandled-invalid-tool-call policy, so
-    /// [`history`](AgentRunner::history), [`max_turns`](AgentRunner::max_turns)
-    /// and [`unhandled_invalid_tool_call`](AgentRunner::unhandled_invalid_tool_call)
+    /// [`history`](AgentBuilder::history), [`max_turns`](AgentBuilder::max_turns)
+    /// and [`unhandled_invalid_tool_call`](AgentBuilder::unhandled_invalid_tool_call)
     /// on the returned runner have no effect. Everything else still comes
     /// from the agent and the runner: the request shape (preamble, documents,
     /// sampling parameters, additional params, tool choice, output mode),
-    /// [`add_hook`](AgentRunner::add_hook),
-    /// [`tool_context`](AgentRunner::tool_context),
-    /// [`tool_concurrency`](AgentRunner::tool_concurrency), the model
+    /// [`add_hook`](AgentBuilder::add_hook),
+    /// [`tool_context`](AgentBuilder::tool_context),
+    /// [`tool_concurrency`](AgentBuilder::tool_concurrency), the model
     /// selection and telemetry settings (inbound tool context is driver
     /// state, never part of the persisted run). Invalid-call hooks see, and a
     /// `Skip` is gated by, the tool choice each turn was sent with. One
@@ -507,8 +507,8 @@ impl Agent {
     /// calls re-execute on resume: a tool that ran before the suspension but
     /// whose result was not fed to the run runs again (at least once), while
     /// answered calls keep their results. Drive it like any runner: `.await`,
-    /// [`stream`](AgentRunner::stream) or
-    /// [`run_channel`](AgentRunner::run_channel). The run must have been
+    /// [`stream`](AgentBuilder::stream) or
+    /// [`run_channel`](AgentBuilder::run_channel). The run must have been
     /// suspended by the same rig version.
     ///
     /// ```rust,no_run
@@ -519,13 +519,13 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn resume(&self, run: AgentRun) -> AgentRunner {
-        AgentRunner::resuming(self, run)
+    pub fn resume(&self, run: AgentRun) -> AgentBuilder<Running> {
+        AgentBuilder::resuming(self, run)
     }
 
     /// Run `prompt` against caller-owned history with the agent's defaults,
     /// then append the messages the run committed to `chat_history`. This is
-    /// [`prompt`](Self::prompt) with [`history`](AgentRunner::history) plus
+    /// [`prompt`](Self::prompt) with [`history`](AgentBuilder::history) plus
     /// the write-back; the runner form is the one to configure or stream.
     /// The returned [`PromptResponse`] keeps its `messages`.
     ///
@@ -538,7 +538,7 @@ impl Agent {
         prompt: impl Into<Message> + WasmCompatSend,
         chat_history: &mut Vec<Message>,
     ) -> Result<PromptResponse, PromptError> {
-        let response = AgentRunner::from_agent(self, prompt)
+        let response = AgentBuilder::from_agent(self, prompt)
             .history(chat_history.iter().cloned())
             .await?;
         chat_history.extend(response.messages.iter().cloned());
@@ -563,11 +563,14 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn prompt_typed<T>(&self, prompt: impl Into<Message>) -> AgentRunner<TypedOutput<T>>
+    pub fn prompt_typed<T>(
+        &self,
+        prompt: impl Into<Message>,
+    ) -> AgentBuilder<Running<TypedOutput<T>>>
     where
         T: JsonSchema + DeserializeOwned + WasmCompatSend,
     {
-        AgentRunner::native(self, prompt)
+        AgentBuilder::<Running<TypedOutput<T>>>::native(self, prompt)
     }
 }
 

@@ -13,7 +13,7 @@ use rig_core::{
 
 use crate::{
     agent::engine::{DriveItem, LiveTool, Medium, drive_agent},
-    agent::runner::AgentRunner,
+    agent::{AgentBuilder, Running},
     streaming::{Item, StreamEvent},
 };
 use futures::{
@@ -191,13 +191,13 @@ impl From<LiveTool> for MultiTurnStreamItem {
     }
 }
 
-impl AgentRunner {
+impl AgentBuilder<Running> {
     /// Drive the agent loop as a stream of assistant content, tool activity
     /// and, last, the [`FinalResponse`](MultiTurnStreamItem::FinalResponse).
     /// Hooks fire at every observable point, including streamed text and
     /// tool-call deltas.
     ///
-    /// Like [`run`](AgentRunner::run), this is lazy: agent span creation
+    /// Like [`run`](AgentBuilder::run), this is lazy: agent span creation
     /// begins only when the stream is first polled, and a stream that is
     /// dropped unpolled has done nothing. The stream is `Send` on
     /// native targets, so it can be built in synchronous code and handed to
@@ -218,7 +218,7 @@ impl AgentRunner {
     /// ```
     ///
     /// Shares the drive loop, run construction, tool execution and fail-closed
-    /// hook handling with the blocking [`run`](AgentRunner::run) via
+    /// hook handling with the blocking [`run`](AgentBuilder::run) via
     /// `drive_agent`, so the two behave identically apart from the streamed
     /// delta events.
     #[must_use = "a stream does nothing until polled"]
@@ -307,12 +307,12 @@ impl AgentRunner {
     }
 }
 
-/// Capacity of the event queue behind [`AgentRunner::run_channel`]: the number
+/// Capacity of the event queue behind [`AgentBuilder::run_channel`]: the number
 /// of [`MultiTurnStreamItem`]s the run may buffer ahead of the consumer before
 /// it parks on back-pressure.
 pub const RUN_EVENTS_CAPACITY: usize = 32;
 
-/// Event feed of an agent run started with [`AgentRunner::run_channel`].
+/// Event feed of an agent run started with [`AgentBuilder::run_channel`].
 ///
 /// Every [`MultiTurnStreamItem`] the run would have streamed is delivered here
 /// in order, ending with [`MultiTurnStreamItem::FinalResponse`]. The feed is a
@@ -367,11 +367,11 @@ impl FusedStream for RunEvents {
     }
 }
 
-impl AgentRunner {
+impl AgentBuilder<Running> {
     /// Split the run into a driving future and a [`RunEvents`] feed.
     ///
     /// The future performs the same agent loop as
-    /// [`run`](AgentRunner::run) and [`stream`](AgentRunner::stream), and
+    /// [`run`](AgentBuilder::run) and [`stream`](AgentBuilder::stream), and
     /// resolves with the final [`PromptResponse`]; the
     /// feed receives each intermediate [`MultiTurnStreamItem`] as it happens.
     /// Spawn the future on any executor and poll the feed from wherever the

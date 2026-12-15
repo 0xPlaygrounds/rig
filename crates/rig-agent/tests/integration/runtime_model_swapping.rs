@@ -12,13 +12,13 @@ use futures::{StreamExt, stream};
 use rig_agent::{
     Agent, AgentBuilder, ModelRef,
     agent::{
-        AgentHook, AgentRunner, HookAction, HookContext, InvalidToolCallAction, ModelSelection,
-        ModelTurnFinished, MultiTurnStreamItem, RequestPatch, RetryRequest,
+        AgentHook, HookAction, HookContext, InvalidToolCallAction, ModelSelection,
+        ModelTurnFinished, MultiTurnStreamItem, RequestPatch, RetryRequest, Running,
     },
     completion::{
         CompletionRequest, CompletionResponse, Message, PromptError, ProviderCapabilities, Usage,
     },
-    extractor::{Extractor, ExtractorBuilder},
+    extractor::Extractor,
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
@@ -308,7 +308,7 @@ struct ExtractedValue {
 
 fn assert_agent(_: Agent) {}
 fn assert_builder(_: AgentBuilder) {}
-fn assert_prompt_request(_: AgentRunner) {}
+fn assert_prompt_request(_: AgentBuilder<Running>) {}
 fn assert_extractor(_: Extractor<ExtractedValue>) {}
 fn assert_agent_stream(_: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>) {}
 
@@ -325,7 +325,7 @@ async fn downstream_models_keep_typed_low_level_apis_and_share_a_concrete_agent_
     assert_agent(alpha_agent.clone());
     assert_builder(AgentBuilder::new(alpha.clone()));
     assert_prompt_request(alpha_agent.prompt("typed request"));
-    assert_extractor(ExtractorBuilder::<ExtractedValue>::new(alpha.clone()).build());
+    assert_extractor(AgentBuilder::new(alpha.clone()).extractor::<ExtractedValue>());
     assert_agent_stream(alpha_agent.prompt("stream type").stream());
 
     let unary = alpha
@@ -360,12 +360,12 @@ async fn downstream_models_keep_typed_low_level_apis_and_share_a_concrete_agent_
         usage: usage(3),
         message_id: "extract-message".to_owned(),
     };
-    let extracted = ExtractorBuilder::<ExtractedValue>::new(scripted(Script::new(
+    let extracted = AgentBuilder::new(scripted(Script::new(
         "extractor",
         [extraction_turn.clone()],
         extraction_turn,
     )))
-    .build()
+    .extractor::<ExtractedValue>()
     .extract("extract a value")
     .await
     .expect("custom model extraction");

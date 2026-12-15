@@ -3,7 +3,7 @@
 //! Part 1 steps the [`AgentRun`] state machine by hand to inspect each model call
 //! and run tools under its own policy. The machine serializes between steps, so a
 //! run can pause with tool calls pending and resume later. Part 2 attaches an
-//! [`AgentHook`] through [`rig::agent::AgentRunner`] with
+//! [`AgentHook`] through a [prompt](rig::Agent::prompt) with
 //! `agent.prompt(prompt).add_hook(h).run().await`, which observes the same events
 //! without driving the loop.
 //!
@@ -179,15 +179,15 @@ async fn main() -> Result<()> {
     }
 
     // -----------------------------------------------------------------------
-    // Part 2 — high-level AgentRunner path with hooks
+    // Part 2 — high-level prompt path with hooks
     //
     // Most use-cases don't need the manual stepping above. `agent.prompt(…)`
-    // returns an `AgentRunner` that drives the same machine internally while
+    // returns an `AgentBuilder<Running>` that drives the same machine internally while
     // firing an `AgentHook` at every observable point. Attach hooks with
     // `.add_hook(h)`; each call appends another hook to the stack.
     // -----------------------------------------------------------------------
 
-    println!("\n--- Part 2: AgentRunner with ToolLoggerHook ---");
+    println!("\n--- Part 2: Prompt with ToolLoggerHook ---");
 
     let resp = agent
         .prompt("What is 2 + 5?")

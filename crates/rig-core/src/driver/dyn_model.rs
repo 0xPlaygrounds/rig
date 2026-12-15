@@ -58,16 +58,13 @@ where
 /// dispatched, recorded and observed there.
 ///
 /// ```no_run
-/// use rig_core::embeddings::EmbeddingsBuilder;
+/// use rig_core::embeddings::EmbeddingBatch;
 /// use rig_core::vector_store::in_memory_store::InMemoryVectorStore;
 /// use rig_core::{Model, providers::openai::{self, OpenAIConfig}};
 ///
 /// # async fn example(http: rig_core::http_client::DynHttpClient) -> Result<(), Box<dyn std::error::Error>> {
 /// let model = OpenAIConfig::from_env()?.connect(http).embedding(openai::TEXT_EMBEDDING_3_SMALL, None).erase();
-/// let embeddings = EmbeddingsBuilder::new(model.clone())
-///     .documents(["a document".to_owned()])?
-///     .build()
-///     .await?;
+/// let embeddings = EmbeddingBatch::new(["a document".to_owned()])?.embed(model.clone()).await?;
 /// let index = InMemoryVectorStore::from_documents(embeddings).index(model);
 /// # let _ = index;
 /// # Ok(())

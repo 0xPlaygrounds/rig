@@ -466,7 +466,7 @@ async fn the_sent_request_holds_the_agents_section_and_the_runs() {
 /// has run.
 async fn sent_options(
     model: &Model<MockScript, MockRuntime>,
-    run: crate::agent::AgentRunner,
+    run: AgentBuilder<crate::agent::Running>,
 ) -> rig_core::completion::GenerationOptions {
     run.run().await.expect("the run's request succeeds");
     model

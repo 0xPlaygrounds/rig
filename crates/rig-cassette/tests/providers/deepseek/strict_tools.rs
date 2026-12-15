@@ -107,7 +107,7 @@ async fn an_agent_calls_a_strict_tool_and_answers() {
                 .max_tokens(1024)
                 .tool(finder)
                 .tool(TagBooks)
-                .default_max_turns(3)
+                .max_turns(3)
                 .build();
 
             let reply = agent

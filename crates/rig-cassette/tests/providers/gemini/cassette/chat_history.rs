@@ -24,7 +24,7 @@ async fn chat_appends_reasoning_tool_turns_to_caller_history() {
                     .tool(WeatherTool::new(call_count.clone()))
                     .reasoning(Reasoning::Budget { tokens: 4096 })
                     .opt(gemini::extension::INCLUDE_THOUGHTS, true)
-                    .default_max_turns(2)
+                    .max_turns(2)
                     .build();
             let mut chat_history = Vec::<Message>::new();
 

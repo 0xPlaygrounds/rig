@@ -98,7 +98,7 @@ async fn main() -> Result<()> {
     )
     .tool(Add)
     .tool(Divide)
-    .default_max_turns(10)
+    .max_turns(10)
     .build();
 
     let response = agent.prompt(PROMPT).await?.output();

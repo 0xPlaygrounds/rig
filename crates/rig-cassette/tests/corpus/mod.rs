@@ -303,7 +303,7 @@ pub struct Program {
     pub tool_choice: Option<Choice>,
     /// `output_schema_raw(schema)`.
     pub output_schema: Option<fn() -> serde_json::Value>,
-    /// The builder's `default_max_turns`, part of the run spec the header
+    /// The builder's `max_turns`, part of the run spec the header
     /// hashes; a runner-level `max_turns` is not.
     pub default_max_turns: Option<usize>,
     pub max_turns: Option<usize>,
@@ -1029,9 +1029,9 @@ impl Replay {
                 }
             };
             if program.retrievable.contains(&name) {
-                retrievable.add_registered_tool(tool);
+                retrievable.add_tool(tool);
             } else {
-                server = server.registered_tool(tool);
+                server = server.tool(tool);
             }
         }
         if let Some(sample) = program.retrieved_tools {
@@ -1125,7 +1125,7 @@ pub fn build_agent_unchecked(
         builder = builder.output_mode(mode.mode());
     }
     if let Some(default_max_turns) = program.default_max_turns {
-        builder = builder.default_max_turns(default_max_turns);
+        builder = builder.max_turns(default_max_turns);
     }
     builder = with_program_hooks(builder, program);
     // A route is the agent's to register (`model_route_handler`), as the

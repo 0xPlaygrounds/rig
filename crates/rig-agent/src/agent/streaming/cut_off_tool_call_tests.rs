@@ -15,7 +15,7 @@ use serde_json::json;
 
 use super::MultiTurnStreamItem;
 use crate::agent::hook::{AgentHook, HookContext};
-use crate::agent::{AgentBuilder, AgentRunner, InvalidToolCallAction, InvalidToolCallContext};
+use crate::agent::{AgentBuilder, InvalidToolCallAction, InvalidToolCallContext, Running};
 use crate::run::OutputMode;
 use crate::test_utils::{MockRuntime, MockScript, MockStreamEvent, mock_final};
 use crate::tool::{Tool, ToolContext, ToolExecutionError};
@@ -115,7 +115,7 @@ fn model(cut: Cut) -> Model<MockScript, MockRuntime> {
 }
 
 /// Stream `runner` to its end: its output or its error as text.
-async fn drive(runner: AgentRunner) -> Result<String, String> {
+async fn drive(runner: AgentBuilder<Running>) -> Result<String, String> {
     let mut stream = runner.stream();
     while let Some(item) = stream.next().await {
         match item {
@@ -131,7 +131,7 @@ async fn drive(runner: AgentRunner) -> Result<String, String> {
 /// requests the model saw, and how many times the tool ran.
 async fn run(
     cut: Cut,
-    configure: impl FnOnce(AgentRunner) -> AgentRunner,
+    configure: impl FnOnce(AgentBuilder<Running>) -> AgentBuilder<Running>,
 ) -> (Result<String, String>, Vec<CompletionRequest>, u32) {
     let model = model(cut);
     let recorded = model.clone();

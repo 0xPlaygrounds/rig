@@ -828,7 +828,7 @@ let request = CompletionRequest::new("hi")
 
 `opt` sets a key, `push_opt` appends one item to a list key, and
 `insert_opt` sets one entry of a map key; `CompletionRequest`,
-`AgentBuilder` and `AgentRunner` have all three, and `ProviderOptions` has
+`AgentBuilder` and `AgentBuilder<Running>` have all three, and `ProviderOptions` has
 them as `set`, `push` and `insert`. A value converts through `IntoOpt<V>`,
 which converts a number only by identity, so an unsuffixed literal infers
 as the key's own type, and a `&str`, an array or a slice converts to

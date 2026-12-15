@@ -29,13 +29,13 @@ use rig_core::{
 };
 
 use super::{
+    AgentBuilder, Running,
     completion::build_prepared_completion_request,
     hook::{
         AgentHook, CompletionCallEvent, HookAction, HookContext, HookStack, ModelSelection,
         ModelTurnFinished, OutcomeAction, ReasoningDelta, RunSettled, RunStart, SettledOutcome,
         StepEventKind, TextDelta, ToolCallDelta,
     },
-    runner::AgentRunner,
     telemetry::{build_chat_span, new_execute_tool_span},
 };
 use crate::run::{
@@ -75,7 +75,7 @@ pub(crate) enum Medium {
 /// yields an error with the usage consumed before failure. Only an agent span
 /// the run created receives run-level telemetry.
 pub(crate) fn drive_agent(
-    runner: AgentRunner,
+    runner: AgentBuilder<Running>,
     medium: Medium,
     ambient: tracing::Span,
 ) -> impl Stream<Item = Result<DriveItem, (PromptError, Usage)>> {
@@ -163,7 +163,7 @@ pub(crate) fn drive_agent(
         if let Some((store, log)) = runner.memory_log() {
             match store.load(&log).await {
                 Ok(conversation) => {
-                    if matches!(runner.origin, super::runner::RunOrigin::Prompt(_)) {
+                    if matches!(runner.stage.origin, super::runner::RunOrigin::Prompt(_)) {
                         run = run.with_history(conversation.messages().iter().cloned());
                     }
                     memory = Some((store, log, conversation));
@@ -482,7 +482,7 @@ pub(crate) fn drive_agent(
                             .map(|definition| definition.name.to_string())
                             .collect();
                         pending_tool_snapshot = Some(Arc::new(
-                            runner.tool_server_handle.snapshot_with_dynamic(&names),
+                            runner.stage.tool_server_handle.snapshot_with_dynamic(&names),
                         ));
                     }
                     let Some(tool_snapshot) = pending_tool_snapshot.take() else {
@@ -563,7 +563,7 @@ pub(crate) fn drive_agent(
 /// Call `on_run_settled` with `outcome` and the messages `run` committed,
 /// when a hook observes it.
 async fn settle_run(
-    runner: &AgentRunner,
+    runner: &AgentBuilder<Running>,
     hook_ctx: &HookContext,
     run: &AgentRun,
     outcome: SettledOutcome<'_>,
@@ -607,7 +607,7 @@ async fn settle_run(
 /// its hooks and body run, then its accepted output items once its outcome
 /// hooks ran, and waits until each report is taken.
 pub(crate) fn drive_tool_calls<'a, F>(
-    runner: &'a AgentRunner,
+    runner: &'a AgentBuilder<Running>,
     hook_ctx: &'a HookContext,
     run: &'a mut AgentRun,
     calls: Vec<PendingToolCall>,
@@ -628,7 +628,7 @@ where
         let mut footprints: Vec<_> = queued
             .iter()
             .map(|entry| match entry {
-                Some((PendingToolCall::Execute(call), _)) if runner.ordered => {
+                Some((PendingToolCall::Execute(call), _)) if runner.stage.ordered => {
                     Some(footprint(&tool_snapshot, call.tool_call()))
                 }
                 _ => None,
@@ -681,7 +681,7 @@ where
             loop {
                 for (index, slot) in queued.iter_mut().enumerate() {
                     if terminating.load(Ordering::SeqCst)
-                        || running.len() >= runner.concurrency.max(1)
+                        || running.len() >= runner.stage.concurrency.max(1)
                     {
                         break;
                     }
@@ -892,7 +892,7 @@ impl DeltaBuffers {
 }
 
 fn finish_streaming(
-    runner: &AgentRunner,
+    runner: &AgentBuilder<Running>,
     mut response: PromptResponse,
     choice: Vec<AssistantContent>,
     response_id: Option<String>,
@@ -929,7 +929,7 @@ enum ModelTurnDecision {
 /// Record content on advance or termination, never on retry. Unary telemetry
 /// uses the parked choice and streaming telemetry the scope's choice.
 async fn settle_model_turn(
-    runner: &AgentRunner,
+    runner: &AgentBuilder<Running>,
     hook_ctx: &HookContext,
     run: &mut AgentRun,
     scope: &mut CompletionScope,
@@ -1004,7 +1004,7 @@ async fn settle_model_turn(
 /// through here; completions and tool calls have their own
 /// entry points because their denials have run-level meaning.
 pub(crate) async fn dispatch_effect(
-    runner: &AgentRunner,
+    runner: &AgentBuilder<Running>,
     ctx: &HookContext,
     key: &rig_core::effect::HandlerKey,
     kind: EffectKind,
@@ -1083,7 +1083,7 @@ mod tests;
 /// divergence ends the run with its report; other failures are tool results.
 /// Records `gen_ai.tool.*` on the current span.
 pub(crate) async fn run_single_tool(
-    runner: &AgentRunner,
+    runner: &AgentBuilder<Running>,
     ctx: &HookContext,
     tool_snapshot: &ToolCatalog,
     tool_call: &ToolCall,
@@ -1107,7 +1107,7 @@ pub(crate) async fn run_single_tool(
     // The context the tool runs with travels beside the effect, never in it
     // (format 5): the hooks see it on the event, the dispatch carries it to the
     // tool's sink, and what the tool published comes back the same way.
-    let inbound = runner.tool_context.for_dispatch();
+    let inbound = runner.stage.tool_context.for_dispatch();
     let (scope, denied) = match DispatchScope::open(runner, ctx, kind, Some((call_id, &inbound)))
         .await
     {
@@ -1169,7 +1169,7 @@ pub(crate) async fn run_single_tool(
             }),
         },
     };
-    let context = published.unwrap_or_else(|| runner.tool_context.for_dispatch());
+    let context = published.unwrap_or_else(|| runner.stage.tool_context.for_dispatch());
     let definition = tool_entry.map(|tool| tool.definition().as_ref());
     let outcome = match scope
         .close(runner, ctx, &outcome, Some((call_id, &context)), definition)

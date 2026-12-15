@@ -2,7 +2,7 @@ use fixture::{as_record_batch, words};
 use rig_core::providers::openai;
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::{
-    embeddings::EmbeddingsBuilder, providers::openai::OpenAI, vector_store::VectorStoreIndex,
+    embeddings::EmbeddingBatch, providers::openai::OpenAI, vector_store::VectorStoreIndex,
 };
 use rig_lancedb::{LanceDbVectorIndex, SearchParams};
 
@@ -20,10 +20,7 @@ async fn main() -> Result<(), anyhow::Error> {
         .erase();
 
     // Generate embeddings for the test data.
-    let embeddings = EmbeddingsBuilder::new(model.clone())
-        .documents(words())?
-        .build()
-        .await?;
+    let embeddings = EmbeddingBatch::new(words())?.embed(model.clone()).await?;
 
     // Define search_params params that will be used by the vector store to perform the vector search.
     let search_params = SearchParams::default();

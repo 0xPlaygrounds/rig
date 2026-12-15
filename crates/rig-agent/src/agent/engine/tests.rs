@@ -1598,9 +1598,7 @@ mod span_safety_net {
         )
         .layered(DenyLayer);
         let server = crate::tool::server::ToolServer::new()
-            .registered_tool(
-                crate::tool::RegisteredTool::from_handler(adder).expect("a tool handler"),
-            )
+            .tool(crate::tool::RegisteredTool::from_handler(adder).expect("a tool handler"))
             .run();
         AgentBuilder::new(tool_then_text_model())
             .tool_server_handle(server)

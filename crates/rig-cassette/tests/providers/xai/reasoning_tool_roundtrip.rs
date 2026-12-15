@@ -23,7 +23,7 @@ async fn nonstreaming() {
                 .max_tokens(4096)
                 .tool(WeatherTool::new(call_count.clone()))
                 .additional_params(serde_json::json!({ "store": false }))
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
 
             let result = agent

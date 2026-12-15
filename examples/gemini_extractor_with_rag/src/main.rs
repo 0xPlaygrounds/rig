@@ -1,8 +1,6 @@
-use rig::extractor::ExtractorBuilder;
+use rig::AgentBuilder;
 use rig::providers::gemini::{self, Gemini};
-use rig::{
-    Embed, embeddings::EmbeddingsBuilder, vector_store::in_memory_store::InMemoryVectorStore,
-};
+use rig::{Embed, embeddings::EmbeddingBatch, vector_store::in_memory_store::InMemoryVectorStore};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::vec;
@@ -66,41 +64,40 @@ async fn main() -> Result<(), anyhow::Error> {
     let embedding_model = gemini_client.embedding(gemini::EMBEDDING_001, None).erase();
 
     // Generate embeddings for the definitions of all the documents using the specified embedding model.
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(vec![
-            Question {
-                id: "question_1".to_string(),
-                text: "Complete name".to_string(),
-                answer_options: "Open question".to_string(),
-            },
-            Question {
-                id: "question_2".to_string(),
-                text: "Years of experience in the manufacturing industry".to_string(),
-                answer_options:
-                    "The answers should be one of the following: Less than 1 year, 1-2 years, 2-5 years, 5-10 years, More than 10 years"
-                        .to_string(),
-            },
-            Question {
-                id: "question_3".to_string(),
-                text: "Which technical skills do you have related to the job offer?".to_string(),
-                answer_options: "Open question. Examples are: Python, SQL, Excel, Git, CI, PLC/HMI troubleshooting (Siemens/Allen-Bradley basics)".to_string(),
-            },
-        ])?
-        .build()
+    let embeddings = EmbeddingBatch::new(vec![
+        Question {
+            id: "question_1".to_string(),
+            text: "Complete name".to_string(),
+            answer_options: "Open question".to_string(),
+        },
+        Question {
+            id: "question_2".to_string(),
+            text: "Years of experience in the manufacturing industry".to_string(),
+            answer_options:
+                "The answers should be one of the following: Less than 1 year, 1-2 years, 2-5 years, 5-10 years, More than 10 years"
+                    .to_string(),
+        },
+        Question {
+            id: "question_3".to_string(),
+            text: "Which technical skills do you have related to the job offer?".to_string(),
+            answer_options: "Open question. Examples are: Python, SQL, Excel, Git, CI, PLC/HMI troubleshooting (Siemens/Allen-Bradley basics)".to_string(),
+        },
+    ])?
+        .embed(embedding_model.clone())
         .await?;
 
     // Create vector store with the embeddings
     let vector_store = InMemoryVectorStore::from_documents(embeddings);
     // Create vector store index
     let index = vector_store.index(embedding_model);
-    let rag_extractor = ExtractorBuilder::<QuestionnaireResponses>::new(gemini_client.completion("gemini-2.5-flash"))
+    let rag_extractor = AgentBuilder::new(gemini_client.completion("gemini-2.5-flash"))
+        .dynamic_context(3, index) // Samples should match the number of questions
+        .extractor::<QuestionnaireResponses>()
         .append_preamble("
             You are a questionnaire assistant provided by the procurement department to assist the user in answering the questions.
             You are provided with the questions and based on the information available, you must answer the questions with the right format.
             Use the answer ID field to map the answer to the right question ID. Answer as much as possible without inventing information.
-            ")
-        .dynamic_context(3, index) // Samples should match the number of questions
-        .build();
+            ");
 
     // Prompt the agent and print the response
     let response = rag_extractor.extract(APPLICANT_INFO).await?.output;

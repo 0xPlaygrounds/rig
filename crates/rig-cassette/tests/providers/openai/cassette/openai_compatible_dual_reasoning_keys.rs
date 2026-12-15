@@ -50,7 +50,7 @@ async fn dual_reasoning_keys_tool_roundtrip() {
             let agent = rig::AgentBuilder::new(client.completion(MODEL))
                 .preamble(reasoning::TOOL_SYSTEM_PROMPT)
                 .tool(WeatherTool::new(invocations))
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
             let result = agent
                 .chat(reasoning::TOOL_USER_PROMPT, &mut Vec::<Message>::new())

@@ -12,8 +12,7 @@ use super::DEFAULT_MODEL;
 async fn extractor_smoke() {
     let client = OpenAiModels::from_env_for(&MISTRAL).expect("MISTRAL_API_KEY should be set");
     let extractor =
-        rig::extractor::ExtractorBuilder::<SmokePerson>::new(client.completion(DEFAULT_MODEL))
-            .build();
+        rig::AgentBuilder::new(client.completion(DEFAULT_MODEL)).extractor::<SmokePerson>();
 
     let response = extractor
         .extract(EXTRACTOR_TEXT)

@@ -42,7 +42,7 @@ async fn nonstreaming_reasoning_content_tool_roundtrip() {
                 .tool(WeatherTool::new(call_count.clone()))
                 .reasoning(Effort::Medium)
                 .provider_options(stateless())
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
 
             let result = agent

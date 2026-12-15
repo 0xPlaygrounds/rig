@@ -235,7 +235,7 @@ impl LifecycleWire {
             .parallel_tool_calls(cell.shape == Shape::Parallel)
             .additional_params(json!({ "tool_choice": self.tool_choice }))
             .max_tokens(128)
-            .default_max_turns(1);
+            .max_turns(1);
         let agent = match cell.shape {
             Shape::Zero => builder.tool(Ping(Arc::clone(&invocations))).build(),
             Shape::Nested => builder

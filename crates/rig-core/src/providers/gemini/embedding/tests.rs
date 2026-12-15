@@ -45,18 +45,19 @@ impl crate::driver::Transport<Embeddings> for BatchSizes {
 
 /// `batchEmbedContents` takes at most 100 texts, so the builder splits 101.
 #[tokio::test]
-async fn the_builder_sends_at_most_100_texts_per_batch() {
+async fn the_batch_sends_at_most_100_texts_per_batch() {
     let sizes = BatchSizes::default();
     let model = crate::driver::Model::new(
         Embeddings::new(GeminiConfig::new("test-key"), EMBEDDING_001, Some(1)),
         sizes.clone(),
     );
-    let embedded = crate::embeddings::EmbeddingsBuilder::new(model)
-        .documents((0..101).map(|n| format!("text {n}")).collect::<Vec<_>>())
-        .expect("the texts embed")
-        .build()
-        .await
-        .expect("every batch answers");
+    let embedded = crate::embeddings::EmbeddingBatch::new(
+        (0..101).map(|n| format!("text {n}")).collect::<Vec<_>>(),
+    )
+    .expect("the texts embed")
+    .embed(model)
+    .await
+    .expect("every batch answers");
 
     assert_eq!(embedded.len(), 101);
     let mut sizes = sizes.0.lock().expect("sizes").clone();

@@ -8,7 +8,7 @@ use rig::sqlite::{
 use rig::vector_store::{InsertDocuments, VectorStoreIndex};
 use rig::{
     DynModel, Embed,
-    embeddings::{Embedding, EmbeddingsBuilder},
+    embeddings::{Embedding, EmbeddingBatch},
     providers::openai,
 };
 use rusqlite::ffi::{sqlite3, sqlite3_api_routines, sqlite3_auto_extension};
@@ -182,10 +182,9 @@ async fn create_embeddings(
             definition: definition.to_string(),
         });
 
-    EmbeddingsBuilder::new(model)
-        .documents(words)
+    EmbeddingBatch::new(words)
         .expect("")
-        .build()
+        .embed(model)
         .await
         .expect("")
 }

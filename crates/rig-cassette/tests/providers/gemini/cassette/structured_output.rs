@@ -71,7 +71,7 @@ async fn classic_invalid_output_recovers_through_gemini_generate_content() {
     )
     .output_schema::<SmokeStructuredOutput>()
     .output_mode(OutputMode::Tool)
-    .default_max_turns(2)
+    .max_turns(2)
     .build();
 
     let response = agent

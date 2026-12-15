@@ -144,7 +144,7 @@ fn deleting_a_middle_tool_preserves_order_of_survivors() {
     // a `swap_remove("beta")` would yield [alpha, delta, gamma].
     let mut toolset = ToolSet::default();
     for name in ["alpha", "beta", "gamma", "delta"] {
-        toolset.add_dynamic_tool(named_tool(name, "test tool"));
+        toolset.add_tool(named_tool(name, "test tool"));
     }
 
     toolset.remove_tool("beta");
@@ -182,7 +182,7 @@ async fn tool_definitions_follow_registration_order() {
     let names: Vec<String> = (0..32).map(|i| format!("tool_{i:02}")).collect();
     let mut toolset = ToolSet::default();
     for name in &names {
-        toolset.add_dynamic_tool(named_tool(name, "test tool"));
+        toolset.add_tool(named_tool(name, "test tool"));
     }
 
     let defs = toolset.tool_definitions();
@@ -232,7 +232,7 @@ fn retrieved_tool_schemas_use_canonical_name() {
         .add_retrieved_tool(RetrievedTool)
         .expect("the tool context serializes");
 
-    let schemas = toolset.schemas().unwrap();
+    let schemas = toolset.schemas();
     assert_eq!(schemas.len(), 1);
     assert_eq!(schemas[0].name, RetrievedTool::NAME);
     assert_eq!(schemas[0].embedding_docs, vec!["dynamic tool docs"]);
@@ -251,7 +251,7 @@ async fn portable_embedding_tool_uses_classic_retrieval_without_schema_drift() {
         .add_retrieved_tool(tool)
         .expect("the tool context serializes");
 
-    let schemas = toolset.schemas().unwrap();
+    let schemas = toolset.schemas();
     assert_eq!(schemas.len(), 1);
     assert_eq!(schemas[0].name, portable_schema.name);
     assert_eq!(schemas[0].context, portable_schema.context);
@@ -321,12 +321,12 @@ async fn portable_embedding_tool_uses_classic_retrieval_without_schema_drift() {
 #[tokio::test]
 async fn add_tools_merges_in_order_and_replaces_existing() {
     let mut base = ToolSet::default();
-    base.add_dynamic_tool(named_tool("alpha", "base alpha"));
-    base.add_dynamic_tool(named_tool("beta", "base beta"));
+    base.add_tool(named_tool("alpha", "base alpha"));
+    base.add_tool(named_tool("beta", "base beta"));
 
     let mut incoming = ToolSet::default();
-    incoming.add_dynamic_tool(named_tool("gamma", "incoming gamma"));
-    incoming.add_dynamic_tool(named_tool("alpha", "incoming alpha"));
+    incoming.add_tool(named_tool("gamma", "incoming gamma"));
+    incoming.add_tool(named_tool("alpha", "incoming alpha"));
 
     base.add_tools(incoming);
 

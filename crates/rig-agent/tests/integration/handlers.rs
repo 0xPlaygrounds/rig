@@ -511,7 +511,7 @@ impl rig_core::vector_store::VectorStoreIndex for AlwaysSlow {
 async fn hook_sequence_with_tool_retrieval_when_a_hook_opts_in() {
     let sequence = Sequence::default();
     let agent = AgentBuilder::new(Model::text("done"))
-        .retrieved_tools(1, AlwaysSlow, ToolSet::from_tools(vec![Slow::default()]))
+        .retrieved_tools(1, AlwaysSlow, ToolSet::from_iter([Slow::default()]))
         .add_hook(sequence.clone())
         .build();
     let response = within(agent.prompt("go").run()).await.expect("run");
@@ -575,8 +575,8 @@ fn attaching_a_table_preserves_the_latest_explicit_key_owner() {
             json!({"type": "object"}),
             |_| Box::pin(async { Ok(rig_core::tool::ToolOutput::text("answer")) }),
         );
-        server.add_registered_tool(
-            rig_agent::tool::RegisteredTool::from_dynamic(tool)
+        server.add_tool(
+            rig_agent::tool::RegisteredTool::from(tool)
                 .with_key(rig_core::effect::Key::new_unchecked(key.clone())),
         );
     }

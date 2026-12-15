@@ -168,7 +168,7 @@ async fn run_signed_agent(
         .reasoning(Reasoning::Budget { tokens: 1024 })
         .provider_options(pinned_order(&["Anthropic"]))
         .max_tokens(1200)
-        .default_max_turns(2)
+        .max_turns(2)
         .build();
 
     match transport {

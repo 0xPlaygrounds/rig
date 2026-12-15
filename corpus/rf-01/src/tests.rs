@@ -108,7 +108,7 @@ impl ThreadStore for Faulty {
 fn agent(model: &Model<MockScript, MockRuntime>) -> Agent {
     AgentBuilder::new(model.clone())
         .tool(LookupOrder)
-        .default_max_turns(4)
+        .max_turns(4)
         .build()
 }
 

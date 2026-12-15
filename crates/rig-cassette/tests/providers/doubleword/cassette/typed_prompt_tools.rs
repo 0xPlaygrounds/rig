@@ -18,7 +18,7 @@ async fn prompt_typed_with_tool_call_roundtrip() -> Result<()> {
                      matching {\"city\": string, \"weather\": string}, preserving the tool result.",
                 )
                 .tool(weather.clone())
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
             let response: WeatherResponse = agent
                 .prompt_typed("What is the weather in London?")

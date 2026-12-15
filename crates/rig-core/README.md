@@ -15,6 +15,7 @@ More information about this crate can be found in the [crate documentation](http
 
 ## Features
 - Portable contracts for agent runtimes, including completions, messages, conversations, and tools
+- `tool::DynamicTool::typed` takes a runtime name, description and async callback. Its input type determines the parameter schema and decoder. `tool::RegisteredTool` binds a tool to its handler and dispatch key.
 - `tool::Review`: accept one local decision before a deadline on the session clock. Cancellation and expiry are checked when someone answers, even if the waiter has not run.
 - `conversation`: one conversation type with stable message ids, authors, asides, branches and a change log a store replays; `rig-memory` saves it
 - Provider facts a host acts on: calls a provider cut off, prefill support, foreign reasoning
@@ -25,6 +26,7 @@ More information about this crate can be found in the [crate documentation](http
 - A model catalog an application can correct: lay a fetched copy of models.dev (`Catalog::from_models_dev`, which skips what it cannot read) and the user's override file (`Catalog::from_overrides`, which rejects a misspelt vendor, field or model id with a "did you mean" hint) over `Catalog::builtin()` with `with_models_dev` (which keeps rig's hand-reviewed facts) and `with_overrides`, and connect through the result.
 - `catalog::Connector`: reach a catalog's models by `vendor/model`, with keys or a sign-in
 - 10+ vector store integrations, all under one singular unified interface
+- `EmbeddingBatch::new(documents)?.embed(model).await?` extracts text before choosing a model, then batches requests and restores document order.
 - Full support for LLM completion and embedding workflows
 - Support for transcription, audio generation and image generation model capabilities
 - Live voice sessions with OpenAI Realtime, GPT Live and Gemini Live over a WebSocket, and with the first two over WebRTC: one request and event vocabulary (`live`), with audio in and out, a cut, and tool calls

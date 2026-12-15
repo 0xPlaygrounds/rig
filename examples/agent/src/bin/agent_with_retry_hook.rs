@@ -124,7 +124,7 @@ async fn main() -> Result<()> {
     // request. It is configured here but not run because this deterministic
     // protocol deliberately returns the same marker each time.
     let _repeat_agent = AgentBuilder::new(model)
-        .default_max_turns(2)
+        .max_turns(2)
         .add_hook(RetryOnMarker::repeat("RETRY:", 1))
         .build();
 

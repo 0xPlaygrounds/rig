@@ -6,7 +6,7 @@ use std::sync::{
 use serde_json::json;
 
 use super::*;
-use crate::agent::{HookAction, HookContext, OutcomeAction, OutcomeEvent, RetryRequest};
+use crate::agent::{AgentHook, HookAction, HookContext, OutcomeAction, OutcomeEvent, RetryRequest};
 use crate::completion::{PromptError, StructuredOutputError, Usage};
 use crate::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig_core::Model;
@@ -27,12 +27,38 @@ fn usage(total_tokens: u64) -> Usage {
 }
 
 fn extractor(model: Model<MockScript, MockRuntime>, retries: usize) -> Extractor<Person> {
-    ExtractorBuilder::new(model).retries(retries).build()
+    AgentBuilder::new(model).extractor().retries(retries)
 }
 
 fn submit_turn(name: &str) -> MockTurn {
     MockTurn::tool_call("id1", SUBMIT_TOOL_NAME, json!({ "name": name }))
         .with_response_id("extractor-message")
+}
+
+#[tokio::test]
+async fn extraction_keeps_instructions_on_either_side_of_the_preset() {
+    let model = Model::from_turns([submit_turn("Ada"), submit_turn("Ada"), submit_turn("Ada")]);
+    let instruction = "Keep given names only.";
+    let configured = AgentBuilder::new(model.clone()).preamble(instruction);
+    let appended = AgentBuilder::new(model.clone())
+        .extractor::<Person>()
+        .append_preamble(instruction);
+    let cleared = AgentBuilder::new(model.clone())
+        .preamble(instruction)
+        .without_preamble();
+    for extractor in [configured.extractor(), appended, cleared.extractor()] {
+        extractor.extract("Ada").await.expect("submission");
+    }
+    let requests = model.requests();
+    let [before, after, cleared] = requests.as_slice() else {
+        panic!("expected three requests")
+    };
+    let prompt = before.system_instructions().expect("system prompt");
+    assert_eq!(Some(prompt), after.system_instructions());
+    assert_eq!(prompt.matches(instruction).count(), 1);
+    let base = cleared.system_instructions().expect("extraction prompt");
+    assert!(base.contains("submit") && !base.contains(instruction));
+    assert!(prompt.starts_with(base));
 }
 
 fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> AssistantContent {
@@ -137,14 +163,14 @@ async fn extractor_dynamic_context_uses_the_agent_hook_lifecycle() {
     let model = Model::from_turns([submit_turn("John")]);
     let probe = model.clone();
     let queries = Arc::new(Mutex::new(Vec::new()));
-    let response = ExtractorBuilder::<Person>::new(model)
+    let response = AgentBuilder::new(model)
         .dynamic_context(
             2,
             ExtractorContextIndex {
                 queries: queries.clone(),
             },
         )
-        .build()
+        .extractor::<Person>()
         .extract("John")
         .await
         .expect("extraction should succeed");
@@ -190,13 +216,13 @@ async fn assert_billed_hook_termination_usage(case: &str, phase: StopFirstBilled
         submit_turn("ignored").with_usage(usage(10)),
         submit_turn("John").with_usage(usage(5)),
     ]);
-    let response = ExtractorBuilder::<Person>::new(model)
-        .retries(1)
+    let response = AgentBuilder::new(model)
         .add_hook(StopFirstBilledResponse {
             phase,
             calls: Arc::new(AtomicUsize::new(0)),
         })
-        .build()
+        .extractor::<Person>()
+        .retries(1)
         .extract("John")
         .await
         .unwrap_or_else(|error| panic!("{case}: second attempt should succeed: {error}"));
@@ -251,9 +277,9 @@ async fn skip_hook_preserves_valid_submit_sibling() {
     ]);
     let model = Model::from_turns([turn]);
 
-    let response = ExtractorBuilder::<Person>::new(model)
+    let response = AgentBuilder::new(model)
         .add_hook(SkipUnexpected)
-        .build()
+        .extractor::<Person>()
         .extract("John")
         .await
         .expect("skipping an invalid sibling should preserve submit");

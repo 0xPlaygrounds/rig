@@ -122,7 +122,10 @@ model line becomes
 `Anthropic::from_env()?.completion(anthropic::CLAUDE_SONNET_5_5)`. The agent
 and the tool stay as they are.
 
+- Prepare documents with `EmbeddingBatch::new(documents)?`, then call `batch.embed(model).await?`. Extraction errors are local and send no requests.
 - A dozen vector stores behind one interface. Pass `rig::vector_store::VectorSearchRequest::new("guide", 5)` to `top_n_ids` for the five nearest matches.
+- `.tool(...)` registers typed tools, runtime callbacks or existing registrations. [`DynamicTool::typed`](examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
+- Use `.max_turns(n)` on either the builder or a prompt. [Shared settings](crates/rig-agent/README.md#reusable-settings) let one policy configure either stage.
 - Agents with tools, streaming and typed hooks. `rig::tool::Review` lets a supervisor answer once before a deadline, even when the agent is paused.
 - Completion, embedding, transcription, audio and image models. Build media requests directly, for example `rig::image_generation::ImageGenerationRequest::new("A lake").width(512).height(512)`.
 - `Streamed::partial()` keeps the latest usage published to an interrupted completion stream. Uncommitted attempts stay private. `Streamed::finish_with_omitted_retry_delay` reports when the driver skipped a retry because its delay would reach or exceed the total deadline.

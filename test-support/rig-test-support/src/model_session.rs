@@ -23,8 +23,7 @@ use rig_agent::test_utils::{
     hook_rewrites_and_request_patch, hook_rewrites_and_request_patch_with_choice,
     invalid_tool_recovery, invalid_tool_recovery_with_choice, optional_argument, parallel_tools,
     sequential_tools, streaming_structured_after_tool, streaming_tool, structured_after_tool,
-    structured_extraction, tool_choice_modes, tool_output_serialization, without_temperature,
-    zero_argument_tool,
+    structured_extraction, tool_choice_modes, tool_output_serialization, zero_argument_tool,
 };
 use rig_cassette::http::CassetteClock;
 use rig_core::completion::{
@@ -401,7 +400,7 @@ fn main_agent(
         .tool(ListOrders)
         .tool(SchedulePickup)
         .max_tokens(max_tokens)
-        .default_max_turns(8)
+        .max_turns(8)
         .build()
 }
 
@@ -723,7 +722,7 @@ pub async fn anthropic(
     let mut session = Session::new("anthropic", profile.model);
     let wire = "messages";
     let plain = || models.completion(profile.model);
-    let configure = |builder: AgentBuilder| without_temperature(builder);
+    let configure = AgentBuilder::without_temperature;
 
     if !profile.fixes_only {
         let agent = main_agent(
@@ -1107,7 +1106,7 @@ async fn strict_tools(
         .preamble("Use lookup_order to answer order questions.")
         .tool(LookupOrder)
         .max_tokens(2048)
-        .default_max_turns(4);
+        .max_turns(4);
     let mut history = Vec::new();
     let response = options
         .agent(builder)
@@ -1228,7 +1227,7 @@ async fn openai_scenarios(
             if takes_temperature {
                 builder
             } else {
-                without_temperature(builder)
+                builder.without_temperature()
             }
         }
     };

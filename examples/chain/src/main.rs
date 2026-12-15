@@ -7,7 +7,7 @@ use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
 use rig::vector_store::request::VectorSearchRequest;
 use rig::vector_store::{VectorSearchResult, VectorStoreIndex};
-use rig::{embeddings::EmbeddingsBuilder, vector_store::in_memory_store::InMemoryVectorStore};
+use rig::{embeddings::EmbeddingBatch, vector_store::in_memory_store::InMemoryVectorStore};
 
 const QUERY: &str = "What does \"glarb-glarb\" mean?";
 
@@ -48,11 +48,10 @@ async fn main() -> Result<(), anyhow::Error> {
         .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
         .erase();
 
-    let mut builder = EmbeddingsBuilder::new(embedding_model.clone());
-    for definition in sample_definitions() {
-        builder = builder.document(definition)?;
-    }
-    let vector_store = InMemoryVectorStore::from_documents(builder.build().await?);
+    let embeddings = EmbeddingBatch::new(sample_definitions())?
+        .embed(embedding_model.clone())
+        .await?;
+    let vector_store = InMemoryVectorStore::from_documents(embeddings);
     let index = vector_store.index(embedding_model);
     let agent = build_dictionary_agent(client.completion(openai::GPT_4O));
 

@@ -113,7 +113,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let calculator_agent = AgentBuilder::new(model.clone())
         .preamble("You are a calculator here to help the user perform arithmetic operations. Use the tools provided to answer the user's question.")
         .max_tokens(1024)
-        .default_max_turns(2)
+        .max_turns(2)
         .tool(Adder)
         .tool(Subtract)
         .build();
@@ -122,8 +122,8 @@ async fn main() -> Result<(), anyhow::Error> {
     let agent_using_agent = AgentBuilder::new(model)
         .preamble("You are a helpful assistant that can solve problems. Use the tool provided to answer the user's question.")
         .max_tokens(1024)
-        .default_max_turns(2)
-        .dynamic_tool(calculator_agent.into_tool()?)
+        .max_turns(2)
+        .tool(calculator_agent.into_tool()?)
         .build();
 
     // Prompt the agent and print the response

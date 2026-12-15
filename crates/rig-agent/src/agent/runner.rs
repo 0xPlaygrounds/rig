@@ -18,17 +18,10 @@ use std::sync::Arc;
 
 use tracing_futures::Instrument;
 
-use super::{
-    completion::{Agent, AgentConfig},
-    hook::{AgentHook, HookContext},
-    telemetry::acquire_agent_span,
-};
+use super::{AgentBuilder, completion::Agent, hook::HookContext, telemetry::acquire_agent_span};
 use crate::run::{AgentRun, response::PromptResponse, spec::UnhandledInvalidToolCall};
-use rig_core::completion::{
-    IntoOpt, KeyTarget, MapOptionKey, ModelRef, OptionKey, ProviderOptions,
-};
+use rig_core::completion::{ModelRef, ProviderOptions};
 use rig_core::error::ProviderError;
-use rig_core::message::ToolChoice;
 
 use crate::{
     completion::{Document, Message, PromptError},
@@ -37,24 +30,11 @@ use crate::{
 
 use super::UNKNOWN_AGENT_NAME;
 
-/// A hook-aware driver over [`AgentRun`].
-///
-/// Construct one with [`Agent::prompt`] (a fresh run) or [`Agent::resume`]
-/// (a persisted one), attach hooks with [`add_hook`](Self::add_hook), then
-/// call [`run`](Self::run) (blocking), [`stream`](Self::stream)
-/// (incremental) or [`run_channel`](Self::run_channel) (a future plus an
-/// event feed). Hooks are held in a [`HookStack`](super::hook::HookStack), an ordered,
-/// runtime-composable list; `run()` and `stream()` share the same loop and fire
-/// the same events, so they behave identically apart from the streamed delta
-/// events the medium adds.
-///
-/// `O` is what `.await` recovers: `()` for the raw [`PromptResponse`], or a
-/// [`TypedOutput`](super::TypedOutput) for a typed run.
+/// The execution stage of an [`AgentBuilder`], created by [`Agent::prompt`]
+/// or [`Agent::resume`]. `O` selects the raw [`PromptResponse`] or a
+/// [`TypedOutput`](super::TypedOutput). Only raw runs expose streaming.
 #[derive(Clone)]
-#[must_use = "a run does nothing until awaited or driven"]
-pub struct AgentRunner<O = ()> {
-    /// Run-local configuration; overrides never mutate the source agent.
-    pub(crate) config: AgentConfig,
+pub struct Running<O = ()> {
     /// Where the run starts: a prompt ([`Agent::prompt`]) or a persisted
     /// run to continue ([`Agent::resume`]).
     pub(crate) origin: RunOrigin,
@@ -64,7 +44,7 @@ pub struct AgentRunner<O = ()> {
     pub(crate) tool_context: ToolContext,
     pub(crate) concurrency: usize,
     /// Whether a tool call waits for the earlier calls of its reply it
-    /// conflicts with ([`ordered_by_footprint`](Self::ordered_by_footprint)).
+    /// conflicts with ([`ordered_by_footprint`](AgentBuilder::ordered_by_footprint)).
     pub(crate) ordered: bool,
     pub(crate) output: O,
 }
@@ -77,29 +57,31 @@ pub(crate) enum RunOrigin {
     Resume(AgentRun),
 }
 
-impl AgentRunner {
+impl AgentBuilder<Running> {
     /// Build a runner from an agent, seeding it with the agent's default hook
     /// stack. The one construction site behind [`Agent::prompt`] and the
     /// typed and extractor runs.
     pub(crate) fn from_agent(agent: &Agent, prompt: impl Into<Message>) -> Self {
-        Self::new(agent, RunOrigin::Prompt(prompt.into()))
+        Self::start_run(agent, RunOrigin::Prompt(prompt.into()))
     }
 
     /// Build a runner that continues `run` ([`Agent::resume`]).
     pub(crate) fn resuming(agent: &Agent, run: AgentRun) -> Self {
-        Self::new(agent, RunOrigin::Resume(run))
+        Self::start_run(agent, RunOrigin::Resume(run))
     }
 
-    fn new(agent: &Agent, origin: RunOrigin) -> Self {
+    fn start_run(agent: &Agent, origin: RunOrigin) -> Self {
         Self {
             config: agent.config.clone(),
-            origin,
-            chat_history: None,
-            tool_server_handle: agent.tool_server_handle.clone(),
-            tool_context: ToolContext::new(),
-            concurrency: 1,
-            ordered: false,
-            output: (),
+            stage: Running {
+                origin,
+                chat_history: None,
+                tool_server_handle: agent.tool_server_handle.clone(),
+                tool_context: ToolContext::new(),
+                concurrency: 1,
+                ordered: false,
+                output: (),
+            },
         }
     }
 
@@ -125,62 +107,15 @@ impl AgentRunner {
     }
 }
 
-impl<O> AgentRunner<O> {
-    /// Append a hook to the stack (on top of any the agent already carries).
-    /// Hooks run in registration order; how their results compose is
-    /// event-dependent (model selections and `ToolCall`/`ToolResult` rewrites
-    /// chain, `CompletionCall` request patches accumulate and merge, while
-    /// model-turn steering and observe-only/recovery events use their
-    /// event-specific terminal action). See the [`hook`](crate::agent::hook)
-    /// module docs.
-    pub fn add_hook<H>(mut self, hook: H) -> Self
-    where
-        H: AgentHook + 'static,
-    {
-        self.config.hooks.push(hook);
-        self
-    }
-
-    /// Set the total model-call budget, including the initial call and every
-    /// retry or continuation. Zero emits no model calls; one permits only the
-    /// initial call. Exceeding the budget returns [`PromptError::MaxTurns`],
-    /// which a typed run wraps in
-    /// [`StructuredOutputError::Prompt`](crate::completion::StructuredOutputError::Prompt).
-    pub fn max_turns(mut self, max_turns: usize) -> Self {
-        self.config.spec_mut().max_turns = Some(max_turns);
-        self
-    }
-
-    /// Keep this run's conversation in `store`, in place of the agent's
-    /// ([`AgentBuilder::memory`](super::AgentBuilder::memory)), such as a
-    /// store chosen per request; one store also holds every user's
-    /// conversation, a log each ([`conversation`](Self::conversation)).
-    pub fn memory(
-        mut self,
-        store: impl rig_memory::AsyncStore
-        + rig_core::wasm_compat::WasmCompatSend
-        + rig_core::wasm_compat::WasmCompatSync
-        + 'static,
-    ) -> Self {
-        self.config.memory = Some(Arc::new(store));
-        self
-    }
-
-    /// The log of the memory store this run loads and saves
-    /// ([`AgentBuilder::conversation`](super::AgentBuilder::conversation)).
-    pub fn conversation(mut self, log: impl Into<String>) -> Self {
-        self.config.conversation = Some(log.into());
-        self
-    }
-
+impl<O> AgentBuilder<Running<O>> {
     /// The store and log this run keeps its conversation in: none without a
-    /// store, or with an explicit [`history`](AgentRunner::history).
+    /// store, or with an explicit [`history`](AgentBuilder::history).
     pub(crate) fn memory_log(&self) -> Option<(Arc<dyn super::memory::Persist>, String)> {
         let memory = self
             .config
             .memory
             .clone()
-            .filter(|_| self.chat_history.is_none())?;
+            .filter(|_| self.stage.chat_history.is_none())?;
         let log = self
             .config
             .conversation
@@ -213,21 +148,7 @@ impl<O> AgentRunner<O> {
 
     /// Set the typed context cloned for every tool dispatch in this run.
     pub fn tool_context(mut self, context: ToolContext) -> Self {
-        self.tool_context = context;
-        self
-    }
-
-    /// Retry failed model turns according to `retry` while no tool body has run
-    /// and no answer text has been forwarded to the caller.
-    pub fn turn_retry(mut self, retry: impl Into<rig_core::driver::RetryPolicy>) -> Self {
-        self.config.turn_retry = Some(retry.into());
-        self
-    }
-
-    /// Set how many times a final answer that fails the output schema may be
-    /// reprompted before failing the run.
-    pub fn max_output_retries(mut self, retries: usize) -> Self {
-        self.config.spec_mut().max_output_retries = retries;
+        self.stage.tool_context = context;
         self
     }
 
@@ -239,19 +160,7 @@ impl<O> AgentRunner<O> {
         T: Into<Message>,
     {
         let history = history.into_iter().map(|message| Arc::new(message.into()));
-        self.chat_history = Some(history.collect());
-        self
-    }
-
-    /// Override the agent preamble for this run.
-    pub fn preamble(mut self, preamble: impl Into<String>) -> Self {
-        self.config.spec_mut().preamble = Some(preamble.into());
-        self
-    }
-
-    /// Remove the agent's configured preamble for this run.
-    pub fn without_preamble(mut self) -> Self {
-        self.config.spec_mut().preamble = None;
+        self.stage.chat_history = Some(history.collect());
         self
     }
 
@@ -264,24 +173,6 @@ impl<O> AgentRunner<O> {
     /// Append static context documents for this run.
     pub fn documents(mut self, documents: impl IntoIterator<Item = Document>) -> Self {
         self.config.spec_mut().static_context.extend(documents);
-        self
-    }
-
-    /// Override the model temperature for this run.
-    pub fn temperature(mut self, temperature: f64) -> Self {
-        self.config.spec_mut().temperature = Some(temperature);
-        self
-    }
-
-    /// Remove the agent's configured temperature for this run.
-    pub fn without_temperature(mut self) -> Self {
-        self.config.spec_mut().temperature = None;
-        self
-    }
-
-    /// Override the maximum completion token count for this run.
-    pub fn max_tokens(mut self, max_tokens: u64) -> Self {
-        self.config.spec_mut().max_tokens = Some(max_tokens);
         self
     }
 
@@ -319,8 +210,6 @@ impl<O> AgentRunner<O> {
         self
     }
 
-    generation_option_setters!("this run's");
-
     /// Set the stop sequences in this run's generation options, keeping its
     /// other fields: the same as
     /// `.options(GenerationOptions::new().stop(stop))`. As with that overlay,
@@ -340,76 +229,6 @@ impl<O> AgentRunner<O> {
         self
     }
 
-    /// Set the typed provider option `key` to `value` for this run, in
-    /// place of the agent's value there and beside its others
-    /// ([`ProviderOptions::set`]).
-    pub fn opt<V>(mut self, key: OptionKey<impl KeyTarget, V>, value: impl IntoOpt<V>) -> Self {
-        let spec = self.config.spec_mut();
-        spec.provider_options = std::mem::take(&mut spec.provider_options).set(key, value);
-        self
-    }
-
-    /// Append `item` to the typed list option `key` for this run, after
-    /// the agent's items ([`ProviderOptions::push`]).
-    pub fn push_opt<T>(
-        mut self,
-        key: OptionKey<impl KeyTarget, Vec<T>>,
-        item: impl IntoOpt<T>,
-    ) -> Self {
-        let spec = self.config.spec_mut();
-        spec.provider_options = std::mem::take(&mut spec.provider_options).push(key, item);
-        self
-    }
-
-    /// Set entry `name` of the typed map option `key` for this run, beside
-    /// the agent's entries ([`ProviderOptions::insert`]).
-    pub fn insert_opt<K: ToString, V: serde::Serialize>(
-        mut self,
-        key: MapOptionKey<impl KeyTarget, K, V>,
-        name: impl IntoOpt<K>,
-        value: impl IntoOpt<V>,
-    ) -> Self {
-        let spec = self.config.spec_mut();
-        spec.provider_options = std::mem::take(&mut spec.provider_options).insert(key, name, value);
-        self
-    }
-
-    /// Override the tool-choice policy for this run.
-    pub fn tool_choice(mut self, tool_choice: ToolChoice) -> Self {
-        self.config.spec_mut().tool_choice = Some(tool_choice);
-        self
-    }
-
-    /// Opt in or out of recording sensitive request, response, and tool content
-    /// on GenAI telemetry spans for this run.
-    ///
-    /// Defaults to the agent's setting, which defaults to `false`. Enabling this
-    /// can expose prompts, retrieved context, tool results, model responses, the
-    /// tool definitions sent with each completion (`gen_ai.tool.definitions`),
-    /// and other sensitive or high-cardinality data through OpenTelemetry span
-    /// attributes, which can increase observability backend storage and query
-    /// costs. Only enable it when content telemetry is acceptable for this run.
-    /// Structural metadata and token usage remain available when disabled.
-    pub fn record_content_telemetry(mut self, enabled: bool) -> Self {
-        self.config.record_telemetry_content = enabled;
-        self
-    }
-
-    /// Accept finish reasons outside the normalized vocabulary
-    /// ([`FinishReason::Other`](rig_core::completion::FinishReason::Other))
-    /// as a normal stop, for this run. Off by default: such a turn fails the run,
-    /// and history replay leaves it out. When on, the turn succeeds, its
-    /// tool calls run, and it replays.
-    ///
-    /// `Other` also holds genuine failures, such as Gemini's
-    /// `MALFORMED_FUNCTION_CALL` and `RECITATION` or Bedrock's
-    /// `malformed_tool_use`, so tool calls from a malformed reply may run.
-    /// Filtered content still fails the turn.
-    pub fn accept_unknown_finish_reasons(mut self, accept: bool) -> Self {
-        self.config.spec_mut().accept_unknown_finish_reasons = accept;
-        self
-    }
-
     /// Limit concurrent tool calls in awaited and streamed runs. Defaults to one;
     /// zero is clamped to one. Sequential execution follows call order and stops
     /// at the first terminating error; concurrent hooks and side effects may interleave.
@@ -419,7 +238,7 @@ impl<O> AgentRunner<O> {
     /// and results appear in call order only after the whole batch succeeds;
     /// execution confirmations exclude calls whose bodies did not run.
     pub fn tool_concurrency(mut self, concurrency: usize) -> Self {
-        self.concurrency = concurrency.max(1);
+        self.stage.concurrency = concurrency.max(1);
         self
     }
 
@@ -438,7 +257,7 @@ impl<O> AgentRunner<O> {
     /// [`Touches::must_wait`]: rig_core::tool::Touches::must_wait
     /// [`Touches::default`]: rig_core::tool::Touches::default
     pub fn ordered_by_footprint(mut self, ordered: bool) -> Self {
-        self.ordered = ordered;
+        self.stage.ordered = ordered;
         self
     }
 
@@ -460,18 +279,23 @@ impl<O> AgentRunner<O> {
     }
 
     /// This runner recovering `output` instead, and the output it replaced.
-    pub(crate) fn replace_output<P>(self, output: P) -> (AgentRunner<P>, O) {
-        let runner = AgentRunner {
-            config: self.config,
-            origin: self.origin,
-            chat_history: self.chat_history,
-            tool_server_handle: self.tool_server_handle,
-            tool_context: self.tool_context,
-            concurrency: self.concurrency,
-            ordered: self.ordered,
+    pub(crate) fn replace_output<P>(self, output: P) -> (AgentBuilder<Running<P>>, O) {
+        let stage = Running {
+            origin: self.stage.origin,
+            chat_history: self.stage.chat_history,
+            tool_server_handle: self.stage.tool_server_handle,
+            tool_context: self.stage.tool_context,
+            concurrency: self.stage.concurrency,
+            ordered: self.stage.ordered,
             output,
         };
-        (runner, self.output)
+        (
+            AgentBuilder {
+                config: self.config,
+                stage,
+            },
+            self.stage.output,
+        )
     }
 
     pub(crate) fn agent_name_or_default(&self) -> &str {
@@ -482,15 +306,15 @@ impl<O> AgentRunner<O> {
     /// or a fresh one from its prompt and configuration. The one construction
     /// site, so the blocking and streaming drivers configure runs identically.
     pub(crate) fn build_run(&self) -> AgentRun {
-        let prompt = match &self.origin {
+        let prompt = match &self.stage.origin {
             RunOrigin::Resume(run) => return run.clone(),
             RunOrigin::Prompt(prompt) => prompt.clone(),
         };
-        AgentRun::from_spec(&self.config.spec, prompt, self.chat_history.clone())
+        AgentRun::from_spec(&self.config.spec, prompt, self.stage.chat_history.clone())
     }
 }
 
-impl AgentRunner {
+impl AgentBuilder<Running> {
     /// Open the per-run agent span, recording the prompt when content
     /// telemetry is enabled. Shared by the blocking and streaming surfaces.
     pub(crate) fn open_agent_span(&self, ambient: tracing::Span) -> (tracing::Span, bool) {
@@ -503,7 +327,7 @@ impl AgentRunner {
 
         // A resumed run's prompt is inside its state: the span records none.
         if self.config.record_telemetry_content
-            && let RunOrigin::Prompt(prompt) = &self.origin
+            && let RunOrigin::Prompt(prompt) = &self.stage.origin
             && let Some(text) = prompt.rag_text()
         {
             agent_span.record("gen_ai.prompt", text);
@@ -534,8 +358,8 @@ impl AgentRunner {
     }
 }
 
-/// `.await`ing a runner is [`run`](AgentRunner::run).
-impl std::future::IntoFuture for AgentRunner {
+/// `.await`ing a runner is [`run`](AgentBuilder::run).
+impl std::future::IntoFuture for AgentBuilder<Running> {
     type Output = Result<PromptResponse, PromptError>;
     type IntoFuture = rig_core::wasm_compat::WasmBoxedFuture<'static, Self::Output>;
 

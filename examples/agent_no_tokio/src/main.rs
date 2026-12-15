@@ -1,6 +1,6 @@
 //! An agent run driven by `bevy_tasks` instead of tokio.
 //!
-//! rig-agent has no runtime of its own: [`rig::agent::AgentRunner::run_channel`] hands back a
+//! rig-agent has no runtime of its own: [`rig::agent::AgentBuilder::run_channel`] hands back a
 //! plain future plus a bounded [`RunEvents`] feed, so the future can be spawned
 //! on any executor — here Bevy's `AsyncComputeTaskPool` — while a synchronous
 //! loop (think: a game frame, an ECS system) drains the events with

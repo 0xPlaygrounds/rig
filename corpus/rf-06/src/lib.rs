@@ -274,7 +274,7 @@ impl Gem {
                  user's notes before answering questions about them.",
             )
             .options(options)
-            .default_max_turns(8)
+            .max_turns(8)
             .memory(store)
             .conversation(settings.conversation)
             .tool(SearchNotes { notes });
@@ -367,9 +367,8 @@ impl Gem {
         dims: usize,
         texts: Vec<String>,
     ) -> Result<Vec<Vec<f64>>, GemError> {
-        let embedded = EmbeddingsBuilder::new(self.transport.embedding(model, Some(dims)))
-            .documents(texts)?
-            .build()
+        let embedded = EmbeddingBatch::new(texts)?
+            .embed(self.transport.embedding(model, Some(dims)))
             .await
             .map_err(|error| GemError::from_report(&error.report(), String::new()))?;
         Ok(embedded
@@ -400,9 +399,8 @@ impl Gem {
             }
         }
         let embedding = self.transport.embedding(model, Some(dims));
-        let embedded = EmbeddingsBuilder::new(embedding.clone())
-            .documents(notes)?
-            .build()
+        let embedded = EmbeddingBatch::new(notes)?
+            .embed(embedding.clone())
             .await
             .map_err(|error| GemError::from_report(&error.report(), String::new()))?;
         let count = embedded.len();

@@ -143,7 +143,7 @@ fn agent(client: AnthropicModels, calls: usize) -> rig::agent::Agent {
         .preamble(STREAMING_TOOLS_PREAMBLE)
         .tool(Adder)
         .tool(Subtract)
-        .default_max_turns(calls)
+        .max_turns(calls)
         .build()
 }
 

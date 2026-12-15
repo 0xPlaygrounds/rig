@@ -39,7 +39,7 @@ See the [`/examples`](./examples) folder for usage examples.
 `LanceDbVectorIndex` implements `InsertDocuments`, so you can add embedded documents to an existing table without building Arrow record batches:
 
 ```rust,ignore
-let documents = EmbeddingsBuilder::new(model.clone()).documents(words)?.build().await?;
+let documents = EmbeddingBatch::new(words)?.embed(model.clone()).await?;
 let index = LanceDbVectorIndex::new(table, model, "id", SearchParams::default()).await?;
 index.insert_documents(documents).await?;
 ```

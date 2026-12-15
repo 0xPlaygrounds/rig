@@ -61,7 +61,7 @@ async fn an_agents_log_carries_its_spec_and_the_agent_checks_it() {
     // with both hashes in the message.
     let other = AgentBuilder::new(Model::text("hi"))
         .name("planner")
-        .default_max_turns(7)
+        .max_turns(7)
         .build();
     let report = other.check_replayable(&log).expect_err("a different spec");
     assert!(
