@@ -259,7 +259,13 @@ pub struct Paired {
 /// share an origin and ended the same way, and an empty turn before a tool
 /// result is left out; `repairs` reports the input as [`pair`] read it.
 pub fn repair(messages: Vec<Message>) -> Paired {
-    let mut paired = canonical(messages, None);
+    let omitted = parting_turns(messages.iter()).unzip();
+    let mut paired = walk(
+        messages.into_iter().map(Some),
+        Pairing::canonical(),
+        None,
+        omitted,
+    );
     paired.messages.dedup_by(merge_turns);
     paired
 }
@@ -294,18 +300,14 @@ pub struct Normalized {
 /// A system entry arriving while calls wait moves after their answers.
 /// A list [`repair`] leaves as it is comes back unchanged.
 pub fn normalize(entries: Vec<Entry>) -> Normalized {
-    let (messages, mut metas): (Vec<Message>, Vec<_>) = entries
-        .into_iter()
-        .map(|entry| {
-            let message = Arc::unwrap_or_clone(entry.message);
-            (
-                message,
-                Some((entry.author, entry.id, entry.made, entry.facts)),
-            )
-        })
-        .unzip();
-    let mut sources = Vec::with_capacity(messages.len());
-    let paired = canonical(messages, Some(&mut sources));
+    let omitted = parting_turns(entries.iter().map(|entry| entry.message.as_ref())).unzip();
+    let mut metas = Vec::with_capacity(entries.len());
+    let mut sources = Vec::with_capacity(entries.len());
+    let messages = entries.into_iter().map(|entry| {
+        metas.push(Some((entry.author, entry.id, entry.made, entry.facts)));
+        Some(Message::from(entry.message))
+    });
+    let paired = walk(messages, Pairing::canonical(), Some(&mut sources), omitted);
     let mut merged = Vec::new();
     let mut entries: Vec<Entry> = Vec::with_capacity(paired.messages.len());
     for (mut message, source) in paired.messages.into_iter().zip(sources) {
@@ -338,16 +340,6 @@ pub fn normalize(entries: Vec<Entry>) -> Normalized {
         merged,
         dropped: dropped.collect(),
     }
-}
-
-fn canonical(messages: Vec<Message>, sources: Option<&mut Vec<Option<usize>>>) -> Paired {
-    let omitted = parting_turns(messages.iter()).unzip();
-    walk(
-        messages.into_iter().map(Some),
-        Pairing::canonical(),
-        sources,
-        omitted,
-    )
 }
 
 /// Whether two assistant turns in a row can be one. Replay trusts a turn's
@@ -412,14 +404,21 @@ fn merge_turns(later: &mut Message, first: &mut Message) -> bool {
 /// - Adjacent non-empty user messages become one, and a system message
 ///   arriving while calls wait is held until they are answered.
 pub fn pair(history: Vec<Option<Message>>, pairing: Pairing) -> Paired {
-    walk(history.into_iter(), pairing, None, Default::default())
+    pairing.project(history.into_iter())
+}
+
+impl Pairing {
+    /// Pair an adapting history directly, without materializing its dropped turns.
+    pub(crate) fn project(self, history: impl Iterator<Item = Option<Message>>) -> Paired {
+        walk(history, self, None, Default::default())
+    }
 }
 
 /// [`pair`]'s walk. With `sources`, adjacent user messages answer
 /// calls as one but stay in the messages they came from, and a held system
 /// message goes after them whole.
 fn walk(
-    history: impl ExactSizeIterator<Item = Option<Message>>,
+    history: impl Iterator<Item = Option<Message>>,
     pairing: Pairing,
     sources: Option<&mut Vec<Option<usize>>>,
     (mut parting, repairs): (Vec<usize>, Vec<PairingError>),
@@ -429,7 +428,7 @@ fn walk(
         answers: pairing.answers,
         sources,
         output: Paired {
-            messages: Vec::with_capacity(history.len()),
+            messages: Vec::with_capacity(history.size_hint().0),
             repairs,
         },
         waiting: Waiting::default(),
@@ -444,18 +443,19 @@ fn walk(
         .filter(|(index, _)| parting.pop_if(|at| *at == *index).is_none())
         .peekable();
 
+    let mut kept = false;
+    let mut saw_non_result = false;
     while let Some((index, message)) = iter.next() {
+        let previous = walk.after_turn.take();
         match message {
             None => {
                 walk.close();
                 walk.stored = None;
                 walk.gap = true;
-                walk.after_turn = None;
             }
             Some(Message::Assistant(turn)) => {
-                let prev_after = walk.after_turn;
-                if let Some(prev_idx) = prev_after
-                    && let Some(Message::Assistant(before)) = walk.output.messages.get(prev_idx)
+                if let Some(Message::Assistant(before)) =
+                    previous.and_then(|at| walk.output.messages.get(at))
                     && turns_merge(before, &turn)
                 {
                     walk.output
@@ -466,54 +466,41 @@ fn walk(
                 walk.stored = None;
                 walk.gap = false;
                 walk.waiting.start(index, &turn);
-                if !turn.content.is_empty() || prev_after.is_none() {
-                    walk.after_turn = Some(walk.output.messages.len());
-                }
+                walk.after_turn = if turn.content.is_empty() && previous.is_some() {
+                    previous
+                } else {
+                    Some(walk.output.messages.len())
+                };
                 walk.put(Message::Assistant(turn), Some(index));
             }
-            Some(system @ Message::System { .. }) => {
-                walk.after_turn = None;
-                if walk.waiting.is_empty() {
-                    walk.gap = false;
-                    walk.put(system, Some(index));
-                } else {
-                    walk.held.push((index, system));
-                }
+            Some(system @ Message::System { .. }) if !walk.waiting.is_empty() => {
+                walk.held.push((index, system));
             }
-            Some(Message::User { content }) if content.is_empty() => {
-                walk.after_turn = None;
-                walk.close();
-                walk.put(Message::User { content }, Some(index));
-                walk.gap = false;
-            }
-            Some(Message::User { mut content }) => {
-                walk.after_turn = None;
-                let mut source = index;
-                let mut kept = false;
-                let mut saw_non_result = false;
-                loop {
-                    saw_non_result |= walk.resolve(source, &mut content);
-                    if !content.is_empty() {
-                        kept = true;
-                        if walk.sources.is_none()
-                            && let Some((_, first)) = walk.pending.first_mut()
-                        {
-                            first.extend(content);
-                        } else {
-                            walk.pending.push((Some(source), content));
-                        }
+            Some(Message::User { mut content }) if !content.is_empty() => {
+                saw_non_result |= walk.resolve(index, &mut content);
+                if !content.is_empty() {
+                    kept = true;
+                    if walk.sources.is_none()
+                        && let Some((_, first)) = walk.pending.first_mut()
+                    {
+                        first.extend(content);
+                    } else {
+                        walk.pending.push((Some(index), content));
                     }
-                    let next = iter.next_if(|(_, next)| continues_step(next.as_ref()));
-                    let Some((at, Some(Message::User { content: more }))) = next else {
-                        break;
-                    };
-                    source = at;
-                    content = more;
                 }
-                // Only a non-empty batch of results can continue across a system.
-                if !kept || saw_non_result || walk.waiting.is_empty() {
-                    walk.close();
+                if !continues_step(iter.peek().and_then(|(_, next)| next.as_ref())) {
+                    // Only a non-empty batch of results can continue across a system.
+                    if !kept || saw_non_result || walk.waiting.is_empty() {
+                        walk.close();
+                    }
+                    kept = false;
+                    saw_non_result = false;
                 }
+            }
+            Some(message) => {
+                walk.close();
+                walk.put(message, Some(index));
+                walk.gap = false;
             }
         }
     }
@@ -727,35 +714,31 @@ impl Walk<'_> {
         };
         self.waiting.blocks.clear();
         if !missing.is_empty() {
-            if let Some((first, rest)) = pending.split_first_mut() {
-                // Repair at the first text boundary unless that would steal an
-                // earlier occurrence of a repeated id from a real answer.
-                let overlaps = |part: &UserContent| {
-                    part.as_tool_result().is_some_and(|answer| {
-                        missing
-                            .iter()
-                            .filter_map(UserContent::as_tool_result)
-                            .any(|result| result.call == answer.call)
-                    })
-                };
-                let boundary = first.1.iter().take_while(|part| is_result(part)).count();
-                let later = rest.iter_mut().rev().find_map(|(_, parts)| {
-                    let at = parts.iter().rposition(overlaps)?;
-                    Some((parts, at + 1))
-                });
-                let (parts, at) = later.unwrap_or_else(|| {
-                    let at = first
-                        .1
+            // Insert at the first text boundary, but after the last real
+            // answer that would otherwise lose its occurrence to a repair.
+            let overlaps = |part: &UserContent| {
+                part.as_tool_result().is_some_and(|answer| {
+                    missing
                         .iter()
-                        .enumerate()
-                        .skip(boundary)
-                        .rfind(|(_, part)| overlaps(part))
-                        .map_or(boundary, |(i, _)| i + 1);
-                    (&mut first.1, at)
-                });
-                parts.splice(at..at, missing);
-            } else {
+                        .filter_map(UserContent::as_tool_result)
+                        .any(|result| result.call == answer.call)
+                })
+            };
+            if pending.is_empty() {
                 pending.push((None, missing));
+            } else {
+                for (i, (_, parts)) in pending.iter_mut().enumerate().rev() {
+                    let prefix = parts
+                        .iter()
+                        .take_while(|part| i == 0 && is_result(part))
+                        .count();
+                    let conflict = parts.iter().skip(prefix).rposition(overlaps);
+                    if i == 0 || conflict.is_some() {
+                        let at = prefix + conflict.map_or(0, |pos| pos + 1);
+                        parts.splice(at..at, missing);
+                        break;
+                    }
+                }
             }
         }
         let mut text = Vec::new();

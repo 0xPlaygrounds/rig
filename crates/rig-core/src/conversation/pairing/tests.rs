@@ -208,6 +208,50 @@ fn repeated_id_repair_does_not_move_past_an_unrelated_answer() {
 }
 
 #[test]
+fn repairs_follow_the_last_conflicting_real_answer_only() {
+    let history = vec![
+        assistant(vec![
+            call("a"),
+            call("b"),
+            AssistantContent::text("wait"),
+            call("a"),
+            call("b"),
+            call("a"),
+        ]),
+        Message::user("note"),
+        results(&["ghost", "a", "b", "a", "b"]),
+    ];
+    assert_eq!(repairs(&history), [orphan(2, "ghost"), unanswered(0, "a")]);
+    let (_, waiting) = pending(&history).expect("the reply still owes a result");
+    assert!(matches!(waiting.as_slice(), [(4, call)] if call.id == id("a")));
+    let normalized = normalize(history.iter().cloned().map(Entry::new).collect());
+    let merged = repair(history);
+    for message in [
+        normalized
+            .entries
+            .last()
+            .map(|entry| entry.message.as_ref()),
+        merged.messages.last(),
+    ] {
+        let answers: Vec<_> = message
+            .expect("answers")
+            .results()
+            .map(|answer| (answer.call.clone(), answer.is_error))
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                (id("a"), false),
+                (id("b"), false),
+                (id("a"), false),
+                (id("a"), true),
+                (id("b"), false)
+            ]
+        );
+    }
+}
+
+#[test]
 fn a_failed_turn_owes_no_results_and_its_results_are_orphans() {
     for stop in [
         StopReason::Error("boom".to_owned()),
