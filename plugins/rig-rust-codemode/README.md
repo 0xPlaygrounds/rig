@@ -24,20 +24,35 @@ repeating a command that may already have changed files or started workers.
 
 ## Cargo projects
 
-Pass the argument list after `cargo`. For example, these are separate calls:
+Pass the argument list after `cargo`. To create and reuse a library with
+only `run_rust`, start in an empty directory and make these separate calls:
 
 ```json
-{"cargo":["new","--bin","probe"]}
+{"cargo":["new","--lib","--vcs","none","probe"]}
 ```
 
 ```json
-{"cwd":"probe","cargo":["test","--all-targets"]}
+{
+  "cwd": "probe",
+  "code": "fn main() -> std::io::Result<()> { std::fs::write(\"src/lib.rs\", std::io::read_to_string(std::io::stdin())?) }",
+  "stdin": "pub fn label() -> &'static str { \"project\" }\n"
+}
 ```
 
 ```json
-{"cwd":"probe","cargo":["run","--","first argument","second"]}
+{"cwd":"probe","cargo":["check","--offline"]}
 ```
 
+The next program can use that library without repeating its source:
+
+```json
+{
+  "dependencies": {"sample": {"package": "probe", "path": "./probe"}},
+  "code": "fn main() { println!(\"{}\", sample::label()); }"
+}
+```
+
+For a binary package, use `{"cargo":["run","--","first argument","second"]}`.
 Use ordinary project files for modules, workspaces, dependencies, profiles
 and build scripts. Cargo owns the manifest, lockfile and build cache. Set
 `cwd` to the project directory for Cargo's configuration discovery. Rig
@@ -60,20 +75,9 @@ passes arguments to the executable without changing its source:
 }
 ```
 
-Relative `path` dependencies start at the call's working directory. For
-example, a library with a `label` function can be used directly:
-
-```json
-{
-  "cwd": "consumer",
-  "dependencies": {"sample": {"package": "probe", "path": "../probe"}},
-  "code": "fn main() { println!(\"{}\", sample::label()); }"
-}
-```
-
-This resolves `dependencies` paths only. Cargo still builds the inline
-source in a generated package. To use a project's own modules, build scripts
-or workspace dependencies, run `cargo` in that project.
+Relative `path` dependencies start at the call's working directory. Cargo
+still builds the inline source in a generated package. To use a project's own
+modules, build scripts or workspace dependencies, run `cargo` in that project.
 
 Inline programs can call the agent's Rig tools with the `rig_host` crate. A
 call goes through the same gates as the agent's own calls, and it ends when

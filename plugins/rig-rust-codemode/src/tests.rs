@@ -94,7 +94,8 @@ fn cargo_uses_the_selected_project_and_literal_arguments() {
     let (mut app, wake, agent) = app(&root, &no_model());
     // Keep `cargo new` from adding the probe to an enclosing workspace.
     assert!(std::fs::write(root.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\n").is_ok());
-    app.insert_resource(ProjectRoot(root.clone()));
+    app.insert_resource(ProjectRoot(root.clone()))
+        .insert_resource(RunTools::new([RUN_RUST]));
     app.world_mut()
         .entity_mut(agent)
         .insert(WorkDir(root.clone()));
@@ -107,33 +108,34 @@ fn cargo_uses_the_selected_project_and_literal_arguments() {
         json!({"cargo": ["new", "--offline", "--vcs", "none", "--bin", "probe"]}),
     );
     assert!(ok, "{text}");
-    let project = root.join("probe");
-    assert!(
-        std::fs::write(
-            project.join("src/main.rs"),
-            r#"
-        mod helper;
-        fn main() {
-            println!("{}: {}", helper::label(), std::env::args().nth(1).unwrap());
-        }
-    "#
-        )
-        .is_ok()
+    // The caller has only run_rust. Let its program author the project.
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"cwd": "probe", "code": r##"fn main() -> std::io::Result<()> {
+            use std::fs;
+            fs::create_dir("../consumer")?;
+            fs::create_dir(".cargo")?;
+            fs::write(".cargo/config.toml", "[env]\nRIG_PROBE_LABEL = 'local'\n")?;
+            fs::write("src/helper.rs", r#"pub fn label() -> &'static str { "project" }"#)?;
+            fs::write("src/lib.rs", "mod helper; pub use helper::label;")?;
+            fs::write("src/main.rs", r#"fn main() {
+                println!("{} {}: {}", env!("RIG_PROBE_LABEL"), probe::label(), std::env::args().nth(1).unwrap());
+            }"#)
+        }"##}),
     );
-    assert!(
-        std::fs::write(
-            project.join("src/helper.rs"),
-            r#"pub fn label() -> &'static str { "project" }"#
-        )
-        .is_ok()
-    );
+    assert!(ok, "{text}");
     let (ok, text) = ran(
         &mut app,
         &wake,
         agent,
         json!({"cwd":"probe", "cargo":["run", "--offline", "--", "a b '$HOME; *"]}),
     );
-    assert!(ok && text.contains("project: a b '$HOME; *"), "{text}");
+    assert!(
+        ok && text.contains("local project: a b '$HOME; *"),
+        "{text}"
+    );
     let (ok, text) = ran(
         &mut app,
         &wake,
@@ -141,30 +143,30 @@ fn cargo_uses_the_selected_project_and_literal_arguments() {
         json!({"cwd":"probe", "cargo":["check", "--offline", "--bin", "missing"]}),
     );
     assert!(!ok && text.contains("missing"), "{text}");
-    // Reuse the same project as an inline dependency from another working directory.
+    // Changing the run grant should affect the same cached program. The
+    // session still owns echo, but this run has only run_rust.
+    let consumer = json!({
+        "cwd": "consumer",
+        "dependencies": {"sample": {"package": "probe", "path": "../probe"}},
+        "code": r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
+            let label = sample::label();
+            match rig_host::call_tool("echo", rig_host::json!({"text": label})) {
+                Ok(answer) => println!("{label}: echo returned {answer}"),
+                Err(rig_host::ToolError::Failed(_)) => println!("{label}: echo refused"),
+                Err(error) => return Err(error.into()),
+            }
+            Ok(())
+        }"#,
+    });
+    let (ok, text) = ran(&mut app, &wake, agent, consumer.clone());
+    assert!(ok && text.contains("project: echo refused"), "{text}");
+    app.world_mut().remove_resource::<RunTools>();
+    app.update();
+    let (ok, text) = ran(&mut app, &wake, agent, consumer);
     assert!(
-        std::fs::write(
-            project.join("src/lib.rs"),
-            "mod helper; pub use helper::label;"
-        )
-        .is_ok()
+        ok && text.contains("project: echo returned project"),
+        "{text}"
     );
-    assert!(std::fs::create_dir(root.join("consumer")).is_ok());
-    let (ok, text) = ran(
-        &mut app,
-        &wake,
-        agent,
-        json!({
-            "cwd": "consumer",
-            "dependencies": {"sample": {"package": "probe", "path": "../probe"}},
-            "code": r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
-                let answer = rig_host::call_tool("echo", rig_host::json!({"text": sample::label()}))?;
-                println!("guest: {answer}");
-                Ok(())
-            }"#,
-        }),
-    );
-    assert!(ok && text.contains("guest: project"), "{text}");
     let _ = std::fs::remove_dir_all(root);
 }
 
