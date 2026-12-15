@@ -364,8 +364,6 @@ pub(crate) mod reply {
     use super::{Fold, Operation, ProviderError, Reply};
     use crate::streaming::Item;
 
-    pub(crate) type Record<E> = Vec<Result<Item<E>, ProviderError>>;
-
     /// One reply's fold and end, owned by the machine that reads the reply.
     pub struct State<Op: Operation> {
         pub(crate) fold: Op::Fold,
@@ -506,7 +504,7 @@ pub(crate) mod reply {
         pub(crate) fn drain(
             &mut self,
             items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
-            mut record: Option<&mut Record<Op::Event>>,
+            mut record: Option<&mut Vec<Result<Item<Op::Event>, ProviderError>>>,
         ) -> Result<(), ProviderError> {
             self.notes.drain(..).for_each(Note::log);
             while let Some(item) = items.pop_front() {

@@ -35,7 +35,7 @@ use crate::session::{Input, Machine, Tx};
 use crate::streaming::{Item, Streamed};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use crate::wire::document::Reassemble;
-use crate::wire::reply::{Note, Record};
+use crate::wire::reply::Note;
 use crate::wire::{
     Call, Capabilities, Decoder, Descriptor, Flow, Mode, Operation, Out, State, Wire, WireEvent,
 };
@@ -737,7 +737,7 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
         frames: impl IntoIterator<Item = F>,
         provider: &str,
         raw: serde_json::Value,
-        record: Option<&mut Record<Op::Event>>,
+        record: Option<&mut Vec<Result<Item<Op::Event>, ProviderError>>>,
     ) -> Result<Op::Response, ProviderError> {
         let mut out = Tx::default();
         let inputs = frames.into_iter().map(|frame| Input::Frame(Sole, frame));
@@ -876,7 +876,7 @@ pub(crate) const LONGEST_TIMER: Duration = Duration::from_millis(2_147_483_647);
 /// response or the error that ended it.
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) struct Decoded<Op: Operation> {
-    pub(crate) items: Record<Op::Event>,
+    pub(crate) items: Vec<Result<Item<Op::Event>, ProviderError>>,
     pub(crate) outcome: Result<Op::Response, ProviderError>,
 }
 
@@ -900,7 +900,7 @@ pub(crate) fn settle<Op: Operation>(
     mut emitted: VecDeque<Result<Item<Op::Event>, ProviderError>>,
     fed: Result<(), ProviderError>,
     provider: &str,
-    mut record: Option<&mut Record<Op::Event>>,
+    mut record: Option<&mut Vec<Result<Item<Op::Event>, ProviderError>>>,
 ) -> Result<Op::Response, ProviderError> {
     let drained = state.drain(&mut emitted, record.as_deref_mut());
     let drained = drained.and_then(|()| fed.map_err(|error| state.stamp(error)));
