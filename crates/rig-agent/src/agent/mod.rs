@@ -36,7 +36,7 @@ pub use crate::run::{
     AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, OutputMode, PendingToolCall, TurnTools,
 };
 pub use builder::Building;
-pub use chat::{Chat, ChatReply};
+pub use chat::{Chat, ChatReply, ModelExt};
 pub use completion::Agent;
 pub(crate) use completion::register_generated;
 pub use hook::{

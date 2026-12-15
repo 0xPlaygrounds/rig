@@ -224,7 +224,7 @@ impl Catalog {
         self.overlay(fetched, Row::refresh)
     }
 
-    fn overlay(&self, other: &Catalog, merge: fn(Row, Row) -> Row) -> Catalog {
+    fn overlay(&self, other: &Catalog, merge: fn(&Row, Row) -> Row) -> Catalog {
         let mut catalog = self.clone();
         for entry in other.entries.iter() {
             catalog.put(
@@ -295,10 +295,10 @@ impl Catalog {
     }
 
     /// Add `row` for `provider`'s `id`, laid over any row already there.
-    fn put(&mut self, provider: ProviderId, id: &str, row: Row, merge: fn(Row, Row) -> Row) {
+    fn put(&mut self, provider: ProviderId, id: &str, row: Row, merge: fn(&Row, Row) -> Row) {
         let position = self.position(provider.vendor(), id);
         let (provider, row) = match position.ok().and_then(|index| self.entries.get(index)) {
-            Some(base) => (base.spec.provider, merge(Row::clone(&base.row), row)),
+            Some(base) => (base.spec.provider, merge(&base.row, row)),
             None => (provider, row),
         };
         let entry = Entry {
@@ -335,22 +335,17 @@ impl<'a> Reference<'a> {
     /// first `:` is a [`Format`]'s name.
     pub(crate) fn parse(text: &'a str) -> Option<Self> {
         let (vendor, rest) = text.split_once('/')?;
-        if vendor.is_empty() || rest.is_empty() {
-            return None;
-        }
-        if let Some((format, model)) = rest.split_once(':')
-            && let Some(format) = Format::named(format)
+        let (format, model) = if let Some((name, model)) = rest.split_once(':')
+            && let Some(format) = Format::named(name)
         {
-            return (!model.is_empty()).then_some(Self {
-                vendor,
-                model,
-                format: Some(format),
-            });
-        }
-        Some(Self {
+            (Some(format), model)
+        } else {
+            (None, rest)
+        };
+        (!vendor.is_empty() && !model.is_empty()).then_some(Self {
             vendor,
-            model: rest,
-            format: None,
+            model,
+            format,
         })
     }
 }

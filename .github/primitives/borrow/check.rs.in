@@ -1,0 +1,66 @@
+use super::Decision;
+use rig_core::{conversation::Conversation, driver::Infer};
+#[tokio::test]
+async fn only_accepted_replies_extend_the_borrowed_log() -> anyhow::Result<()> {
+    use rig_core::{Model, completion::FinishReason, test_utils::MockTurn};
+    let mut log = Conversation::new();
+    let model = Model::from_turns([
+        MockTurn::text("half").with_finish_reason(FinishReason::Length),
+        MockTurn::text(r#"{"code":false}"#),
+        MockTurn::text(r#"{"code":5}"#),
+    ]);
+    drop(model.ask("lazy").in_chat(&mut log));
+    anyhow::ensure!(model.request_count() == 0);
+    anyhow::ensure!(model.ask("truncated").in_chat(&mut log).await.is_err());
+    anyhow::ensure!(
+        model
+            .ask("no")
+            .in_chat(&mut log)
+            .typed::<Decision>()
+            .await
+            .is_err()
+    );
+    anyhow::ensure!(log.messages().is_empty());
+    let erased = model.erase();
+    let reply = erased
+        .ask("yes")
+        .in_chat(&mut log)
+        .typed::<Decision>()
+        .await?;
+    anyhow::ensure!(reply.output.code == 5 && log.messages().len() == 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_direct_reply_leaves_the_log_unchanged() -> anyhow::Result<()> {
+    use futures::{StreamExt, stream};
+    use rig_core::{
+        Model,
+        driver::{Exchange, Opened, Opening, Transport},
+        test_utils::{MockFrame, MockScript, MockStreamEvent},
+    };
+    #[derive(Clone)]
+    struct Gated;
+    impl Transport<MockScript> for Gated {
+        fn send(
+            &self,
+            _: rig_core::completion::CompletionRequest,
+            _: Exchange,
+        ) -> Opening<MockFrame> {
+            let start = MockFrame::Event(MockStreamEvent::text("progress"));
+            Opening::ready(Opened::new(
+                stream::iter([Ok(start)]).chain(stream::pending()),
+            ))
+        }
+    }
+    let model = Model::new(MockScript::default(), Gated);
+    let mut log = Conversation::new();
+    let seen = tokio::sync::Notify::new();
+    tokio::select! {
+        _ = seen.notified() => {},
+        _ = model.ask("test").in_chat(&mut log).stream_text(|_| seen.notify_one()) => anyhow::bail!("no terminal sent"),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => anyhow::bail!("text did not arrive"),
+    }
+    anyhow::ensure!(log.messages().is_empty());
+    Ok(())
+}

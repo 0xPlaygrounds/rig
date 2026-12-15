@@ -21,7 +21,7 @@ pub async fn desk(
         .build_chat();
     chat.prompt("sum").await?;
     let Decision { code } = chat.prompt_typed("classify").await?.output;
-    chat.agent = Agent::new(stream);
+    chat.destination = Agent::new(stream);
     let reply = chat.stream_text("explain", display).await?;
     Ok((code, reply.output, reply.usage, chat.into_messages()))
 }

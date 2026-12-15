@@ -106,7 +106,7 @@ async fn shares_committed_messages_and_switches_agents_without_losing_the_receip
             MockStreamEvent::final_response_with_total_tokens(7),
         ],
     ]);
-    chat.agent = Agent::new(stream.clone());
+    let mut chat = chat.delegate(Agent::new(stream.clone()));
     let mut seen = String::new();
     assert!(
         chat.stream_text("failed", |s| seen.push_str(s))

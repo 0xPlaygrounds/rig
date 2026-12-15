@@ -14,6 +14,7 @@
 //! it: the user's unanswered message goes back to the views. Every end is
 //! a [`TurnOutcome`] proposed on the turn; [`StopTurn`] ends it at once.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::mem;
 use std::sync::Arc;
@@ -46,7 +47,8 @@ use rig_core::now_ms;
 use rig_core::serve::{Reply, stream_truncated};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
 use rig_core::tool::{
-    CancelReason, ToolErrorKind, ToolExecutionError, ToolResult, Touches, feedback,
+    CancelReason, ToolErrorKind, ToolExecutionError, ToolResult, ToolResultContext, Touches,
+    feedback,
 };
 use rig_memory::Anchor;
 use web_time::Instant;
@@ -821,17 +823,10 @@ impl Stopper<'_, '_> {
             }
             // 3. Project that single frozen Outcome into the conversation,
             //    save it, and notify views before calls settle.
-            let results = tool_results_entry(slots.iter().map(|(at, asked, entity)| {
-                let facts = world
-                    .get::<Published>(*entity)
-                    .map(Published::kept)
-                    .or_else(|| world.get::<KeptFacts>(*entity).map(|kept| kept.0.clone()));
-                (
-                    *at,
-                    asked,
-                    facts,
-                    world.get::<Outcome>(*entity).map(Outcome::tool_result),
-                )
+            let results = tool_results_entry(slots.iter().map(|&(at, ref asked, entity)| {
+                let kept = facts(world.get(entity), world.get(entity));
+                let outcome = world.get::<Outcome>(entity).map(Cow::Borrowed);
+                (at, asked, kept, outcome)
             }));
             let log = world.get_resource::<SessionLog>().cloned();
             let saved = world
@@ -956,13 +951,13 @@ pub(crate) fn not_finished(why: &str, started: bool, footprint: Option<&Footprin
 
 /// Builds the tool-results conversation entry for `slots` with what each call
 /// published. `None` when that leaves no result.
-fn tool_results_entry<'a>(
+fn tool_results_entry<'a, 'o>(
     slots: impl IntoIterator<
         Item = (
             InReply,
             &'a ToolRequest,
-            Option<rig_core::tool::ToolResultContext>,
-            Option<ToolResult>,
+            Option<ToolResultContext>,
+            Option<Cow<'o, Outcome>>,
         ),
     >,
 ) -> Option<Entry> {
@@ -972,8 +967,12 @@ fn tool_results_entry<'a>(
         if let Some(published) = published.filter(|facts| !facts.is_empty()) {
             facts.push((asked.call.id.clone(), published.with_at(at.at())));
         }
-        if let Some(result) = result {
-            results.push(asked.call.answer(&result));
+        if let Some(outcome) = result {
+            // Only the model-visible output needs a copy, not the whole execution result.
+            results.push(match &outcome.0 {
+                Ok(effect::Answered::ToolResult { result }) => asked.call.answer(result),
+                _ => asked.call.answer(&outcome.tool_result()),
+            });
         }
     }
     (!results.is_empty())
@@ -995,8 +994,10 @@ fn reply_results<'a>(
         let reviewed = filter
             .filter(|_| !call.settled)
             .and_then(|filter| (filter.0)(outcome?));
-        let result = reviewed.as_ref().or(outcome).map(Outcome::tool_result);
-        (at, asked, call.facts(), result)
+        let result = reviewed
+            .map(Cow::Owned)
+            .or_else(|| outcome.map(Cow::Borrowed));
+        (at, asked, facts(call.published, call.kept), result)
     }))
 }
 
@@ -1242,29 +1243,19 @@ pub(crate) fn build_requests(
                 .try_insert_if_new(Outcome(Err(why)));
             continue;
         }
-        let history = builder.conversation.request_view();
-        let model = build((agent, &builder), connection, &parts, history);
+        let model = build(agent, &builder, connection, &parts);
         commands.entity(call.entity).try_insert(model);
     }
 }
 
-/// The request `agent`, as `builder` reads it, sends with `history` to
-/// `connection`, if it has one.
+/// The request and editable history for `agent` on `connection`.
 fn build(
-    (agent, builder): (Entity, &BuilderItem),
+    agent: Entity,
+    builder: &BuilderItem,
     connection: Option<&Connection>,
     parts: &Parts,
-    history: rig_core::conversation::Conversation,
 ) -> ModelRequest {
-    // Offered by access alone: Start takes them away from a final model
-    // that calls none. Agents with `NoProgramTools` are never offered
-    // `HostsProgram` tools.
-    let defs = parts
-        .tools
-        .iter()
-        .filter(|&(_, hosts_program)| !(builder.no_program_tools && hosts_program))
-        .map(|(def, _)| def);
-    let offered = offered(defs, builder.access);
+    let offered = offered(parts.tools.iter(), builder.access, builder.no_program_tools);
     // The role, then the sections by order, then tag.
     let mut sections: Vec<&PromptSection> = parts
         .sections
@@ -1299,7 +1290,7 @@ fn build(
         request: request.into(),
         connection: connection.cloned(),
         prompt: Some(prompt),
-        history: Some(history),
+        history: Some(builder.conversation.request_view()),
     }
 }
 
@@ -1359,14 +1350,14 @@ impl Adapted {
     pub(crate) fn start(&self, model: &mut ModelRequest) -> Vec<UnsupportedOption> {
         let request = Arc::make_mut(&mut model.request);
         let dropped = self.fit(request);
-        let history = match model.history.take() {
-            Some(history) => history.into_messages(),
-            None => mem::take(&mut request.chat_history),
-        };
-        // The system prompt, if the request has one in parts, goes first.
-        let prompt = model.prompt.take();
-        let prompt = prompt.map(|prompt| Arc::new(Message::system(prompt.text())));
-        request.chat_history = prompt.into_iter().chain(history).collect();
+        if let Some(history) = model.history.take() {
+            request.chat_history = history.into_messages();
+        }
+        if let Some(prompt) = model.prompt.take() {
+            let system = Arc::new(Message::system(prompt.text()));
+            let history = mem::take(&mut request.chat_history);
+            request.chat_history = std::iter::once(system).chain(history).collect();
+        }
         dropped
     }
 
@@ -1942,14 +1933,11 @@ struct ReplySlot<'a> {
     call: ReplyCallItem<'a, 'a>,
 }
 
-impl ReplyCallItem<'_, '_> {
-    /// What the call published, as a conversation keeps it
-    /// ([`ToolResultContext::kept`](rig_core::tool::ToolResultContext::kept)),
-    /// or, restored, as its mark kept it.
-    fn facts(&self) -> Option<rig_core::tool::ToolResultContext> {
-        let published = self.published.map(Published::kept);
-        published.or_else(|| self.kept.map(|kept| kept.0.clone()))
-    }
+/// Freshly published facts take precedence over a restored mark, even when empty.
+fn facts(published: Option<&Published>, kept: Option<&KeptFacts>) -> Option<ToolResultContext> {
+    published
+        .map(Published::kept)
+        .or_else(|| kept.map(|kept| kept.0.clone()))
 }
 
 /// The calls of the reply `reply` among `calls`, in the reply's order:
@@ -2102,12 +2090,12 @@ pub(crate) fn commit_replies(
         if calls.iter().any(|slot| !slot.call.settled) {
             for slot in calls.iter().filter(|slot| slot.call.settled) {
                 if let Some(outcome) = slot.call.outcome {
-                    let call = (&slot.asked.call.id, slot.at.at());
-                    mark_call(
-                        &mut conversation,
-                        call,
-                        Some(&|| (outcome.tool_result(), slot.call.facts().unwrap_or_default())),
-                    );
+                    let at = (&slot.asked.call.id, slot.at.at());
+                    let answer = || {
+                        let kept = facts(slot.call.published, slot.call.kept);
+                        (outcome.tool_result(), kept.unwrap_or_default())
+                    };
+                    mark_call(&mut conversation, at, Some(&answer));
                 }
             }
             continue;

@@ -21,7 +21,7 @@ use std::hash::{Hash, Hasher};
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::catalog::{Catalog, ModelFacts, ModelSpec, NotFound, Reference};
+use crate::catalog::{Catalog, ModelFacts, ModelSpec, NotFound, Reference, Transport};
 use crate::client::env::{self, EnvError};
 use crate::driver::{DynModel, Model};
 use crate::http_client::{DynHttpClient, HttpClientExt};
@@ -99,11 +99,7 @@ impl Format {
 
     /// Every family's name, for an error message.
     fn names() -> String {
-        Self::ALL
-            .iter()
-            .map(|format| format.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+        Self::ALL.map(Self::as_str).join(", ")
     }
 }
 
@@ -1044,11 +1040,7 @@ impl Catalog {
         options: ConnectOptions,
     ) -> Result<DynModel<Completion>, ConnectError> {
         let (provider, model, facts) = match model.into() {
-            ModelSelector::Spec(spec) => (
-                spec.provider,
-                spec.id.as_str(),
-                ModelFacts::new(spec.clone()).with_catalog(self),
-            ),
+            ModelSelector::Spec(spec) => (spec.provider, spec.id.as_str(), self.bind_spec(spec)),
             ModelSelector::Reference(text) => {
                 let reference = Reference::parse(text).ok_or_else(|| ConnectError::Malformed {
                     reference: text.to_owned(),
@@ -1077,24 +1069,12 @@ impl Catalog {
             Some(base_url) => config.with_base_url(base_url),
             None => config,
         };
-        let http = match options.http {
-            Some(http) => http,
-            None => shared_http()?,
-        };
+        let http = options
+            .http
+            .or_else(|| Transport::default().shared())
+            .ok_or(ConnectError::NoHttpClient)?;
         Ok(config.completion_model(model, http, facts))
     }
-}
-
-/// The shared reqwest client.
-#[cfg(feature = "reqwest")]
-fn shared_http() -> Result<DynHttpClient, ConnectError> {
-    Ok(rig_reqwest::shared())
-}
-
-/// No shared client without the `reqwest` feature.
-#[cfg(not(feature = "reqwest"))]
-fn shared_http() -> Result<DynHttpClient, ConnectError> {
-    Err(ConnectError::NoHttpClient)
 }
 
 #[cfg(test)]

@@ -1,0 +1,159 @@
+//! Direct turns on a completion model, with optional caller-owned conversation memory.
+//!
+//! ```no_run
+//! use rig_core::{DynModel, driver::Infer, operation::Completion, conversation::Conversation};
+//! # async fn run(model: DynModel<Completion>) -> Result<(), Box<dyn std::error::Error>> {
+//! let mut log = Conversation::new();
+//! model.ask("I'm Ari").in_chat(&mut log).await?;
+//! let reply = model.ask("My name?").in_chat(&mut log).stream_text(|s| eprint!("{s}")).await?;
+//! # Ok(())
+//! # }
+//! ```
+
+use super::{DynModel, Exchange, Model, Transport, dyn_model::ErasedModel};
+use crate::{
+    completion::{CompletionRequest, CompletionResponse, Usage},
+    conversation::Conversation,
+    error::ProviderError,
+    message::{Message, StopReason},
+    operation::Completion,
+    streaming::{Item, StreamEvent},
+    structured_output::{json_in_text, validate_text},
+    wasm_compat::WasmBoxedFuture,
+    wire::{Mode, Wire},
+};
+use futures::StreamExt;
+use schemars::{JsonSchema, schema_for};
+use serde::de::DeserializeOwned;
+use std::{future::IntoFuture, sync::Arc};
+
+/// Ask a model directly, without a handler table or tool-dispatch loop.
+pub trait Infer {
+    /// A lazy request borrowing this model. Only normal, nonempty text replies succeed.
+    fn ask(&self, input: impl Into<Message>) -> Question<'_>;
+}
+
+impl<W: Wire<Op = Completion>, T: Transport<W>> Infer for Model<W, T> {
+    fn ask(&self, input: impl Into<Message>) -> Question<'_> {
+        Question::new(self, input.into())
+    }
+}
+
+impl Infer for DynModel<Completion> {
+    fn ask(&self, input: impl Into<Message>) -> Question<'_> {
+        Question::new(self.inner.as_ref(), input.into())
+    }
+}
+
+/// A direct model answer and the provider's usage, including unreported counters.
+pub struct Answer<T> {
+    pub output: T,
+    pub usage: Usage,
+}
+
+/// One direct call. Dropping it leaves the conversation unchanged.
+pub struct Question<'a> {
+    model: &'a dyn ErasedModel<Completion>,
+    prompt: Message,
+    chat: Option<&'a mut Conversation>,
+}
+
+impl<'a> Question<'a> {
+    fn new(model: &'a dyn ErasedModel<Completion>, prompt: Message) -> Self {
+        Self {
+            model,
+            prompt,
+            chat: None,
+        }
+    }
+
+    /// Replay the conversation and append the exchange only on success.
+    pub fn in_chat<'b>(self, chat: &'b mut Conversation) -> Question<'b>
+    where
+        'a: 'b,
+    {
+        Question {
+            model: self.model,
+            prompt: self.prompt,
+            chat: Some(chat),
+        }
+    }
+
+    /// Stream provisional text until the terminal reply or an error.
+    pub async fn stream_text(
+        self,
+        display: impl FnMut(&str),
+    ) -> Result<Answer<String>, ProviderError> {
+        self.run(Some(display), None, Ok).await
+    }
+
+    /// Require a native schema, validate it locally, then decode the result.
+    pub async fn typed<T: JsonSchema + DeserializeOwned>(self) -> Result<Answer<T>, ProviderError> {
+        self.run(None::<fn(&str)>, Some(schema_for!(T)), |text| {
+            Ok(json_in_text(&text)?)
+        })
+        .await
+    }
+
+    async fn run<T>(
+        self,
+        mut display: Option<impl FnMut(&str)>,
+        schema: Option<schemars::Schema>,
+        decode: impl FnOnce(String) -> Result<T, ProviderError>,
+    ) -> Result<Answer<T>, ProviderError> {
+        let mut request = CompletionRequest::new(self.prompt);
+        let prompt = self
+            .chat
+            .as_ref()
+            .and_then(|_| request.chat_history.last().cloned());
+        if let Some(chat) = &self.chat {
+            request = request.messages(chat.messages().iter().cloned());
+        }
+        if let Some(schema) = &schema {
+            request = request.output_schema(schema.clone());
+        }
+        let mode = if display.is_some() {
+            Mode::Streaming
+        } else {
+            Mode::Unary
+        };
+        let mut stream = self.model.open(request, Exchange::new(mode))?;
+        if let Some(display) = &mut display {
+            while let Some(item) = stream.next().await {
+                if let Item::Event(StreamEvent::Text { text, .. }) = item? {
+                    display(&text);
+                }
+            }
+        }
+        let response: CompletionResponse = stream.finish().await?;
+        let text = response.text();
+        if response.stop() != StopReason::Stop || text.trim().is_empty() {
+            return Err(ProviderError::Response(format!(
+                "expected a text answer, got {:?}",
+                response.stop()
+            )));
+        }
+        if let Some(schema) = schema {
+            validate_text(Some(schema.as_value()), &text)
+                .map_err(|_| ProviderError::Response("answer did not match its schema".into()))?;
+        }
+        let output = decode(text)?;
+        if let (Some(chat), Some(prompt)) = (self.chat, prompt) {
+            let mut turn = response.head();
+            turn.content = response.choice;
+            chat.extend([prompt, Arc::new(Message::Assistant(turn))]);
+        }
+        Ok(Answer {
+            output,
+            usage: response.usage,
+        })
+    }
+}
+
+impl<'a> IntoFuture for Question<'a> {
+    type Output = Result<Answer<String>, ProviderError>;
+    type IntoFuture = WasmBoxedFuture<'a, Self::Output>;
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.run(None::<fn(&str)>, None, Ok))
+    }
+}

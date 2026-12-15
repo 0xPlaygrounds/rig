@@ -954,14 +954,11 @@ impl ModelSpec {
     /// cache when [`Self::caching`] lists it. A model whose caching the
     /// catalog does not know gets no cache option, which it could refuse.
     pub fn default_options(&self, reasoning: Option<Reasoning>) -> GenerationOptions {
-        let options = GenerationOptions {
+        let short = CacheRetention::Short;
+        GenerationOptions {
             reasoning,
+            cache: self.caching.retention.contains(&short).then_some(short),
             ..GenerationOptions::default()
-        };
-        if self.caching.retention.contains(&CacheRetention::Short) {
-            options.cache(CacheRetention::Short)
-        } else {
-            options
         }
     }
 
@@ -1068,7 +1065,7 @@ impl ModelSpec {
     /// The first option the model cannot take. The error names the option,
     /// the provider's vendor and this model.
     pub fn validate(&self, options: &GenerationOptions) -> Result<(), UnsupportedOption> {
-        match self.rules(options, None).into_iter().next() {
+        match self.rules(options, None).next() {
             Some(refusal) => Err(self.unsupported(refusal)),
             None => Ok(()),
         }
@@ -1093,7 +1090,6 @@ impl ModelSpec {
     /// (`DynModel::check` reports both).
     pub fn refusals(&self, request: &CompletionRequest) -> Vec<UnsupportedOption> {
         self.request_rules(request)
-            .into_iter()
             .map(|refusal| self.unsupported(refusal))
             .collect()
     }
@@ -1123,7 +1119,7 @@ impl ModelSpec {
     pub fn fit(&self, request: &mut CompletionRequest) -> Vec<UnsupportedOption> {
         let mut dropped = Vec::new();
         // Only a set option is refused, and each pass unsets one, so this ends.
-        while let Some(refusal) = self.request_rules(request).into_iter().next() {
+        while let Some(refusal) = self.request_rules(request).next() {
             refusal.option.clear(request);
             dropped.push(self.unsupported(refusal));
         }
@@ -1132,34 +1128,40 @@ impl ModelSpec {
 
     /// [`Self::refusals`] as the options and reasons the wires report under
     /// their own provider name.
-    pub(crate) fn request_rules(&self, request: &CompletionRequest) -> Vec<CatalogRefusal> {
-        if request.options.is_default() {
-            return Vec::new();
-        }
-        self.rules(&request.options, request.temperature)
+    pub(crate) fn request_rules(
+        &self,
+        request: &CompletionRequest,
+    ) -> impl Iterator<Item = CatalogRefusal> + use<> {
+        (!request.options.is_default())
+            .then(|| self.rules(&request.options, request.temperature))
+            .into_iter()
+            .flatten()
     }
 
-    /// The refusals of `options` and of a request's `temperature`.
-    fn rules(&self, options: &GenerationOptions, temperature: Option<f64>) -> Vec<CatalogRefusal> {
+    // Compute the refusals before a wire starts clearing options from the request.
+    fn rules(
+        &self,
+        options: &GenerationOptions,
+        temperature: Option<f64>,
+    ) -> impl Iterator<Item = CatalogRefusal> + use<> {
+        use OptionName::{Cache, Reasoning, Temperature, TopP};
         let reasoning = options.reasoning.as_ref();
         let reasons = self.reasons_with(reasoning);
-        let sampled = |option: OptionName, set: bool| {
-            let refusal = set.then(|| self.sampling_refusal(option.as_str(), reasons));
-            refusal.flatten()
+        let refusal = |option, reason| CatalogRefusal { option, reason };
+        let sampling = |option: OptionName| {
+            self.sampling_refusal(option.as_str(), reasons)
+                .map(|why| refusal(option, why))
         };
         let reasoned = reasoning.and_then(|it| self.reasoning.refusal(it));
-        let cached = (options.cache.as_ref()).and_then(|it| self.caching.refusal(it));
-        let temperature = sampled(OptionName::Temperature, temperature.is_some());
-        let top_p = sampled(OptionName::TopP, options.top_p.is_some());
+        let cached = options.cache.and_then(|it| self.caching.refusal(&it));
         [
-            (OptionName::Reasoning, reasoned),
-            (OptionName::Cache, cached),
-            (OptionName::Temperature, temperature),
-            (OptionName::TopP, top_p),
+            reasoned.map(|why| refusal(Reasoning, why)),
+            cached.map(|why| refusal(Cache, why)),
+            temperature.and_then(|_| sampling(Temperature)),
+            options.top_p.and_then(|_| sampling(TopP)),
         ]
         .into_iter()
-        .filter_map(|(option, reason)| reason.map(|reason| CatalogRefusal { option, reason }))
-        .collect()
+        .flatten()
     }
 
     /// Why the model takes no `field`, a sampling parameter, when it reasons
@@ -1267,42 +1269,25 @@ impl ReasoningSupport {
     /// and no levels. A model whose controls the catalog does not list
     /// offers only the default.
     pub fn choices(&self) -> Vec<ReasoningChoice> {
-        let mut choices = vec![ReasoningChoice {
-            name: "default",
-            reasoning: None,
-        }];
-        let Self::Listed {
-            levels,
-            budget,
-            can_disable,
-            ..
-        } = self
-        else {
-            return choices;
-        };
-        if *can_disable {
-            choices.push(ReasoningChoice {
-                name: "off",
-                reasoning: Some(Reasoning::Off),
-            });
+        let choice = |name, reasoning| ReasoningChoice { name, reasoning };
+        let mut choices = vec![choice("default", None)];
+        if self.can_disable() == Some(true) {
+            choices.push(choice("off", Some(Reasoning::Off)));
         }
-        choices.extend(levels.iter().map(|level| ReasoningChoice {
-            name: level.as_str(),
-            reasoning: Some(Reasoning::Effort(*level)),
-        }));
+        let levels = self.levels().unwrap_or_default();
         if levels.is_empty()
-            && let Some(range) = budget
+            && let Some(range) = self.budget()
         {
+            choices.extend(NAMED_BUDGETS.map(|(effort, tokens)| {
+                // Not `clamp`, which panics on an inverted range.
+                let tokens = tokens.max(*range.start()).min(*range.end());
+                choice(effort.as_str(), Some(Reasoning::Budget { tokens }))
+            }));
+        } else {
             choices.extend(
-                NAMED_BUDGETS
+                levels
                     .iter()
-                    .map(|&(effort, tokens)| ReasoningChoice {
-                        name: effort.as_str(),
-                        // Not `clamp`, which panics on an inverted range.
-                        reasoning: Some(Reasoning::Budget {
-                            tokens: tokens.max(*range.start()).min(*range.end()),
-                        }),
-                    }),
+                    .map(|&level| choice(level.as_str(), Some(Reasoning::Effort(level)))),
             );
         }
         choices

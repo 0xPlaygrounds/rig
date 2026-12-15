@@ -70,7 +70,8 @@ jobs:
           printf '%s\0' "$dest/client.rs" | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/validation.tsv"
           cargo test --locked -p rig-agent --features derive,test-utils --test validation 2>&1 | tee "$RUNNER_TEMP/out/validation.log" || fail=1
           if [[ '${{ matrix.revision }}' == head ]]; then
-            for arm in bench conversation model request combined direct turns; do
+            cargo test --locked -p rig-agent --features derive,test-utils --test integration model_chat:: 2>&1 | tee "$RUNNER_TEMP/out/model-chat.log" || fail=1
+            for arm in bench conversation model request combined direct turns native; do
               dest="crates/rig-agent/tests/screen_$arm"
               mkdir "$dest"
               cp "$src/screen.rs.in" "$dest/main.rs"
@@ -78,6 +79,18 @@ jobs:
               printf '%s\0' "$dest/client.rs" "$dest/design.rs" | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/$arm.tsv"
               cargo test --locked -p rig-agent --features derive,test-utils --test "screen_$arm" 2>&1 | tee "$RUNNER_TEMP/out/$arm.log" || fail=1
             done
+            # Isolate the alternative core API from all shipping and other consumer checks.
+            git apply "$src/borrow/core.patch"
+            cp "$src/borrow/inference.rs.in" crates/rig-core/src/driver/inference.rs
+            printf '%s\0' crates/rig-core/src/driver/inference.rs | "$RUNNER_TEMP/meter/target/debug/rig-meter" --top=0 > "$RUNNER_TEMP/out/borrow-core.tsv"
+            dest=crates/rig-agent/tests/screen_borrow
+            mkdir "$dest"
+            cp "$src/screen.rs.in" "$dest/main.rs"
+            echo 'mod check;' >> "$dest/main.rs"
+            for part in client check; do cp "$src/borrow/$part.rs.in" "$dest/$part.rs"; done
+            : > "$dest/design.rs"
+            printf '%s\0' "$dest/client.rs" | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/borrow.tsv"
+            cargo test --locked -p rig-agent --features derive,test-utils --test screen_borrow 2>&1 | tee "$RUNNER_TEMP/out/borrow.log" || fail=1
           fi
           exit "$fail"
       - uses: actions/upload-artifact@v4

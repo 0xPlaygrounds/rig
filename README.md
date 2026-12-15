@@ -83,13 +83,29 @@ rig --model claude-code/claude-opus-5-5
 
 ## The library
 
-One interface over more than 20 model providers. Give an agent a plain Rust
-function as a tool, and switch providers by changing the model line.
+Start with a model. Ask one question directly, keep a transcript with
+`model.chat()`, or grant a Rust function as a tool with `model.with_tool`.
+Switch providers by changing the model line.
 
 ```bash
 cargo add rig
 cargo add tokio --features macros,rt-multi-thread
 ```
+
+```rust
+use rig::prelude::*;
+use rig::providers::openai::{self, OpenAI};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = OpenAI::from_env()?.completion(openai::GPT_6_2_SOL);
+    let answer = model.ask("What is a fixed point?").await?;
+    println!("{}", answer.output);
+    Ok(())
+}
+```
+
+For tools, allow the model a second call to use the result:
 
 ```rust
 use rig::prelude::*;
@@ -106,9 +122,9 @@ fn add(x: i64, y: i64) -> Result<i64, ToolExecutionError> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Reads OPENAI_API_KEY.
     let model = OpenAI::from_env()?.completion(openai::GPT_6_2_SOL);
-    let agent = AgentBuilder::new(model)
+    let agent = model.with_tool(Add)
         .preamble("Use your tools to answer.")
-        .tool(Add)
+        .max_turns(2)
         .build();
 
     let response = agent.prompt("What is 1234 + 4321?").await?;
@@ -125,8 +141,8 @@ and the tool stay as they are.
 - Prepare documents with `EmbeddingBatch::new(documents)?`, then call `batch.embed(model).await?`. Extraction errors are local and send no requests.
 - A dozen vector stores behind one interface. Pass `rig::vector_store::VectorSearchRequest::new("guide", 5)` to `top_n_ids` for the five nearest matches.
 - `.tool(...)` registers typed tools, runtime callbacks or existing registrations. [`DynamicTool::typed`](examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
-- Start with `Agent::new(model)` when no registration is needed. `agent.prompt(input).stream_text(display).await?` forwards provisional text and returns the full response and usage. Use `.stream()` for tool events and retry boundaries.
-- Use `builder.build_chat()` for [local chat](crates/rig-agent/README.md#local-chat) across text, typed and streamed prompts. Its explicit history takes precedence over automatic memory.
+- Import `rig::ModelExt` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Use `model.with_tool(tool)` to configure an agent and `agent.prompt(input).stream()` for tool events and retry boundaries.
+- Use `model.chat()` or `builder.build_chat()` for [local chat](crates/rig-agent/README.md#local-chat) across text, typed and streamed prompts. Explicit history takes precedence over automatic memory.
 - Use `.max_turns(n)` on either the builder or a prompt. [Shared settings](crates/rig-agent/README.md#reusable-settings) let one policy configure either stage.
 - Agents with tools, streaming and typed hooks. `rig::tool::Review` lets a supervisor answer once before a deadline, even when the agent is paused.
 - Completion, embedding, transcription, audio and image models. Build media requests directly, for example `rig::image_generation::ImageGenerationRequest::new("A lake").width(512).height(512)`.
