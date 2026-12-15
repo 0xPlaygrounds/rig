@@ -27,6 +27,7 @@ impl ProviderExtension for MoonshotExt {
 /// none of them.
 #[derive(Clone, Copy, Debug)]
 pub struct MoonshotChat(());
+const CHAT: Schema<MoonshotChat> = Schema::new(MoonshotChat(()));
 
 impl Supports<MoonshotChat> for MoonshotExt {
     const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
@@ -39,11 +40,11 @@ impl OptionSchema for MoonshotChat {
 /// `thinking.keep`: which earlier turns' thinking the model keeps in
 /// context, sent beside the thinking type the generation options map.
 pub const THINKING_KEEP: OptionKey<Schema<MoonshotChat>, ThinkingKeep> =
-    OptionKey::new(MoonshotChat(()), &["thinking", "keep"]);
+    CHAT.option(&["thinking", "keep"]);
 /// `prompt_cache_key`: routes requests that share a prefix to the same
 /// cache.
 pub const PROMPT_CACHE_KEY: OptionKey<Schema<MoonshotChat>, String> =
-    OptionKey::new(MoonshotChat(()), &["prompt_cache_key"]);
+    CHAT.option(&["prompt_cache_key"]);
 
 /// Which earlier turns' thinking the model keeps in context.
 #[non_exhaustive]
@@ -63,16 +64,16 @@ impl Supports<AnthropicReply> for MoonshotExt {
 pub mod reply {
     use serde_json::Value;
 
-    use super::{MoonshotChat, MoonshotExt};
+    use super::{CHAT, MoonshotChat, MoonshotExt};
     use crate::completion::{ExtraKey, On, Schema};
     use crate::providers::anthropic::extension::reply as anthropic;
 
     /// The first choice's own `usage`.
     pub const CHOICE_USAGE: ExtraKey<Schema<MoonshotChat>, Value> =
-        ExtraKey::new(MoonshotChat(()), &["choices", "0", "usage"]);
+        CHAT.extra(&["choices", "0", "usage"]);
     /// `usage.prompt_tokens_details`.
     pub const PROMPT_TOKENS_DETAILS: ExtraKey<Schema<MoonshotChat>, Value> =
-        ExtraKey::new(MoonshotChat(()), &["usage", "prompt_tokens_details"]);
+        CHAT.extra(&["usage", "prompt_tokens_details"]);
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Moonshot.
     pub const STOP_REASON: ExtraKey<On<MoonshotExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Moonshot.

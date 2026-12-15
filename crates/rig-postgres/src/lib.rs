@@ -13,8 +13,8 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
+        Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
+        VectorSearchResult, VectorStoreError,
         request::{SearchFilter, SqlCondition, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
@@ -387,31 +387,33 @@ impl InsertDocuments for PostgresVectorStore {
     }
 }
 
-impl VectorStoreIndex for PostgresVectorStore {
+impl ProjectedIndex for PostgresVectorStore {
     type Filter = PgSearchFilter;
 
     /// Returns up to `samples` documents scored by distance, ordered by
     /// ascending distance. A row whose document fails to deserialize fails the
     /// search with [`VectorStoreError::JsonError`].
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<PgSearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let rows: Vec<SearchResult> = self.run_search(&req, true).await?;
-        rows.into_iter().map(SearchResult::into_result).collect()
-    }
-
-    /// Like `top_n` but returns only scores and ids, without deserializing documents.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<PgSearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let rows: Vec<SearchResultOnlyId> = self.run_search(&req, false).await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
-            .collect())
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        Ok(match P::COLUMNS {
+            Columns::Ids(ids) => {
+                let rows: Vec<SearchResultOnlyId> = self.run_search(&req, false).await?;
+                ids(rows
+                    .into_iter()
+                    .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
+                    .collect())
+            }
+            Columns::Documents(documents) => {
+                let rows: Vec<SearchResult> = self.run_search(&req, true).await?;
+                documents(
+                    rows.into_iter()
+                        .map(SearchResult::into_result)
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+        })
     }
 }
 

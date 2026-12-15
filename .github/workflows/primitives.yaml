@@ -55,13 +55,16 @@ jobs:
           for probe in voice duplex relay_probe observe temporal vector-head; do cp "$src/$probe.rs.in" "crates/rig-core/tests/$probe.rs"; done
           for probe in application veto; do cp "$src/$probe.rs.in" "crates/rig-agent/tests/$probe.rs"; done
           cp "$src/plugin.rs.in" test-support/rig-harness-test-support/tests/plugin.rs
+          if [[ '${{ matrix.revision }}' == head ]]; then
+            sed -i 's/OptionKey::new(GatewayKeys(()), /Schema::new(GatewayKeys(())).option(/' crates/rig-agent/tests/application.rs
+          fi
           printf '%s\0' crates/rig-agent/tests/application.rs | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/application.tsv"
           fail=0
           cargo test --locked -p rig-core --features kit,test-utils --test voice --test duplex --test relay_probe --test observe --test temporal --test vector-head 2>&1 | tee "$RUNNER_TEMP/out/core.log" || fail=1
           cargo test --locked -p rig-agent --features derive,test-utils --test application --test veto 2>&1 | tee "$RUNNER_TEMP/out/agent.log" || fail=1
           cargo test --locked -p rig-harness-test-support --no-default-features --test plugin 2>&1 | tee "$RUNNER_TEMP/out/plugin.log" || fail=1
           if [[ '${{ matrix.revision }}' == head ]]; then
-            for arm in bench conversation model request; do
+            for arm in bench conversation model request combined; do
               dest="crates/rig-agent/tests/screen_$arm"
               mkdir "$dest"
               cp "$src/screen.rs.in" "$dest/main.rs"

@@ -28,6 +28,7 @@ impl ProviderExtension for TogetherExt {
 /// The keys Together AI takes, on every route.
 #[derive(Clone, Copy, Debug)]
 pub struct TogetherShared(());
+const KEYS: Schema<TogetherShared> = Schema::new(TogetherShared(()));
 
 impl Supports<TogetherShared> for TogetherExt {
     const SECTION: &'static str = SHARED;
@@ -40,37 +41,31 @@ impl OptionSchema for TogetherShared {
 /// `chat_template_kwargs`: arguments to the model's chat template, such as
 /// `enable_thinking`.
 pub const CHAT_TEMPLATE_KWARGS: MapOptionKey<Schema<TogetherShared>, String, Value> =
-    MapOptionKey::new(TogetherShared(()), &["chat_template_kwargs"]);
+    KEYS.map(&["chat_template_kwargs"]);
 /// `top_k`: sample from the `k` most likely tokens.
-pub const TOP_K: OptionKey<Schema<TogetherShared>, i32> =
-    OptionKey::new(TogetherShared(()), &["top_k"]);
+pub const TOP_K: OptionKey<Schema<TogetherShared>, i32> = KEYS.option(&["top_k"]);
 /// `min_p`: the minimum probability of a token, relative to the most likely
 /// one.
-pub const MIN_P: OptionKey<Schema<TogetherShared>, f64> =
-    OptionKey::new(TogetherShared(()), &["min_p"]);
+pub const MIN_P: OptionKey<Schema<TogetherShared>, f64> = KEYS.option(&["min_p"]);
 /// `repetition_penalty`: penalizes tokens already in the prompt and the
 /// output.
 pub const REPETITION_PENALTY: OptionKey<Schema<TogetherShared>, f64> =
-    OptionKey::new(TogetherShared(()), &["repetition_penalty"]);
+    KEYS.option(&["repetition_penalty"]);
 /// `safety_model`: the moderation model that screens the request.
-pub const SAFETY_MODEL: OptionKey<Schema<TogetherShared>, String> =
-    OptionKey::new(TogetherShared(()), &["safety_model"]);
+pub const SAFETY_MODEL: OptionKey<Schema<TogetherShared>, String> = KEYS.option(&["safety_model"]);
 
 /// Together AI's reply keys.
 pub mod reply {
     use serde_json::Value;
 
-    use super::TogetherShared;
+    use super::{KEYS, TogetherShared};
     use crate::completion::{ExtraKey, Schema};
 
     /// `warnings`: warnings about the request.
-    pub const WARNINGS: ExtraKey<Schema<TogetherShared>, Vec<Value>> =
-        ExtraKey::new(TogetherShared(()), &["warnings"]);
+    pub const WARNINGS: ExtraKey<Schema<TogetherShared>, Vec<Value>> = KEYS.extra(&["warnings"]);
     /// The first choice's `message.reasoning`.
-    pub const REASONING: ExtraKey<Schema<TogetherShared>, String> = ExtraKey::new(
-        TogetherShared(()),
-        &["choices", "0", "message", "reasoning"],
-    );
+    pub const REASONING: ExtraKey<Schema<TogetherShared>, String> =
+        KEYS.extra(&["choices", "0", "message", "reasoning"]);
 }
 
 #[cfg(test)]

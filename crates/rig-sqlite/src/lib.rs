@@ -17,7 +17,8 @@ use rig_core::vector_store::request::{
     FilterError, SearchFilter, SqlCondition, VectorSearchRequest,
 };
 use rig_core::vector_store::{
-    InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError, VectorStoreIndex,
+    Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
+    VectorSearchResult, VectorStoreError,
 };
 use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use rusqlite::OptionalExtension;
@@ -1961,20 +1962,32 @@ fn sqlite_id_value_to_string(index: usize, value: ValueRef<'_>) -> rusqlite::Res
     }
 }
 
-impl<T: SqliteVectorStoreTable> VectorStoreIndex for SqliteVectorIndex<T> {
+impl<T: SqliteVectorStoreTable> ProjectedIndex for SqliteVectorIndex<T> {
     type Filter = SqliteSearchFilter;
 
-    async fn top_n<D>(
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<SqliteSearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<D>>, VectorStoreError>
-    where
-        D: serde::de::DeserializeOwned,
-    {
-        tracing::debug!("Finding top {} matches for query", req.samples() as usize);
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        tracing::debug!("Finding top {} matches for query", req.samples());
         if req.samples() == 0 {
             return Ok(Vec::new());
         }
+        let documents = match P::COLUMNS {
+            Columns::Ids(ids) => {
+                let rows = self
+                    .search_rows(&req, "d.id".to_string(), |row| {
+                        Ok(VectorSearchIdResult::new(
+                            row.get(1)?,
+                            sqlite_id_value_to_string(0, row.get_ref(0)?)?,
+                        ))
+                    })
+                    .await?;
+                debug!("Found {} matching document IDs", rows.len());
+                return Ok(ids(rows));
+            }
+            Columns::Documents(documents) => documents,
+        };
 
         let columns: Vec<DecodedColumn> = T::schema()
             .into_iter()
@@ -2018,14 +2031,8 @@ impl<T: SqliteVectorStoreTable> VectorStoreIndex for SqliteVectorIndex<T> {
         debug!("Found {} potential matches", rows.len());
         let mut top_n = Vec::with_capacity(rows.len());
         for (id, doc_value, score) in rows {
-            match rig_core::json_utils::from_value::<D>(&doc_value) {
-                Ok(doc) => {
-                    top_n.push(VectorSearchResult {
-                        score,
-                        id,
-                        document: doc,
-                    });
-                }
+            match rig_core::json_utils::from_value(&doc_value) {
+                Ok(doc) => top_n.push(VectorSearchResult::new(score, id, doc)),
                 Err(e) => {
                     debug!("Failed to deserialize document {}: {}", id, e);
                     continue;
@@ -2034,32 +2041,7 @@ impl<T: SqliteVectorStoreTable> VectorStoreIndex for SqliteVectorIndex<T> {
         }
 
         debug!("Returning {} matches", top_n.len());
-        Ok(top_n)
-    }
-
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<SqliteSearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        tracing::debug!(
-            "Finding top {} document IDs for query",
-            req.samples() as usize
-        );
-        if req.samples() == 0 {
-            return Ok(Vec::new());
-        }
-
-        let results = self
-            .search_rows(&req, "d.id".to_string(), |row| {
-                Ok(VectorSearchIdResult {
-                    score: row.get::<_, f64>(1)?,
-                    id: sqlite_id_value_to_string(0, row.get_ref(0)?)?,
-                })
-            })
-            .await?;
-
-        debug!("Found {} matching document IDs", results.len());
-        Ok(results)
+        Ok(documents(top_n))
     }
 }
 

@@ -32,6 +32,7 @@ impl ProviderExtension for ChatGptExt {
 /// body.
 #[derive(Clone, Copy, Debug)]
 pub struct ChatGptResponses(());
+const KEYS: Schema<ChatGptResponses> = Schema::new(ChatGptResponses(()));
 
 impl Supports<ChatGptResponses> for ChatGptExt {
     const SECTION: &'static str = RESPONSES_API;
@@ -44,13 +45,13 @@ impl OptionSchema for ChatGptResponses {
 /// `prompt_cache_key`: the key the backend routes cached prompts by. A
 /// stable one, such as a conversation id, keeps a conversation's cache.
 pub const PROMPT_CACHE_KEY: OptionKey<Schema<ChatGptResponses>, String> =
-    OptionKey::new(ChatGptResponses(()), &["prompt_cache_key"]);
+    KEYS.option(&["prompt_cache_key"]);
 /// `client_metadata`: string pairs describing the client.
 pub const CLIENT_METADATA: MapOptionKey<Schema<ChatGptResponses>, String, String> =
-    MapOptionKey::new(ChatGptResponses(()), &["client_metadata"]);
+    KEYS.map(&["client_metadata"]);
 /// `access_programs`: the access programs the request runs under.
 pub const ACCESS_PROGRAMS: OptionKey<Schema<ChatGptResponses>, AccessPrograms> =
-    OptionKey::new(ChatGptResponses(()), &["access_programs"]);
+    KEYS.option(&["access_programs"]);
 
 impl Supports<OpenAiReply> for ChatGptExt {
     const SECTION: &'static str = RESPONSES_API;

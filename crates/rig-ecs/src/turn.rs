@@ -41,9 +41,7 @@ use rig_core::conversation::{
 };
 use rig_core::effect::{self, Decider, EffectId, EffectKind, Family};
 use rig_core::error::{ErrorKind, ErrorReport};
-use rig_core::message::{
-    AssistantContent, AssistantMessage, CallId, StopReason, ToolCall, UserContent,
-};
+use rig_core::message::{AssistantContent, AssistantMessage, CallId, StopReason, UserContent};
 use rig_core::now_ms;
 use rig_core::serve::{Reply, stream_truncated};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
@@ -1778,15 +1776,15 @@ pub(crate) fn commit_turn_calls(
                         continue;
                     }
                 };
-                let tools: Vec<_> = response.tool_calls().cloned().collect();
-                if let Some(asked) = asked.filter(|_| !tools.is_empty()) {
+                if let Some(asked) = asked.filter(|_| response.tool_calls().next().is_some()) {
                     if let Some(why) = failed {
-                        let results = close_pending_with(&tools, &format!("not run: {why}"));
+                        let results =
+                            close_pending_with(response.tool_calls(), &format!("not run: {why}"));
                         commit_results(&mut answered.conversation, results);
                     } else {
                         state.reply = Some(effect.id());
                         let reply = (effect.id(), asked);
-                        spawn_reply(&mut commands, (agent, turn), tools, reply, response);
+                        spawn_reply(&mut commands, (agent, turn), reply, response);
                     }
                     continue;
                 }
@@ -1883,21 +1881,20 @@ pub(crate) struct Answered {
     last: &'static mut LastUsage,
 }
 
-/// Spawns a call of `turn`, for `agent`, for each of `calls`, in order,
+/// Spawns a call of `turn`, for `agent`, for each tool call in `response`, in order,
 /// asked for by the model call `reply`, whose reply is the entry `asked`:
 /// each call is [`InReply`] at its place. Every call exists before any is
 /// gated. A call `response` [cut off](CompletionResponse::cut_off_calls)
 /// is answered as such, never run, so the model sends less rather than the
 /// same call again.
-pub(crate) fn spawn_reply(
+fn spawn_reply(
     commands: &mut Commands,
     (agent, turn): (Entity, Entity),
-    calls: Vec<ToolCall>,
     (reply, asked): (EffectId, MessageId),
     response: &CompletionResponse,
 ) {
     let cut_off: Vec<_> = response.cut_off_calls().collect();
-    for (index, call) in (0..).zip(calls) {
+    for (index, call) in (0..).zip(response.tool_calls().cloned()) {
         let refused = cut_off.iter().find(|cut| cut.id == call.id).map(|cut| {
             let name = cut.function.name.as_str();
             let why = feedback::output_limit_feedback(name, &cut.function.raw_arguments());

@@ -29,6 +29,7 @@ impl ProviderExtension for LlamaCppExt {
 /// The keys `llama-server` takes, on every route.
 #[derive(Clone, Copy, Debug)]
 pub struct LlamaCppShared(());
+const KEYS: Schema<LlamaCppShared> = Schema::new(LlamaCppShared(()));
 
 impl Supports<LlamaCppShared> for LlamaCppExt {
     const SECTION: &'static str = SHARED;
@@ -41,41 +42,32 @@ impl OptionSchema for LlamaCppShared {
 /// `chat_template_kwargs`: arguments to the model's chat template, such as
 /// `enable_thinking`.
 pub const CHAT_TEMPLATE_KWARGS: MapOptionKey<Schema<LlamaCppShared>, String, Value> =
-    MapOptionKey::new(LlamaCppShared(()), &["chat_template_kwargs"]);
+    KEYS.map(&["chat_template_kwargs"]);
 /// `reasoning_format`: how the reply carries the reasoning.
 pub const REASONING_FORMAT: OptionKey<Schema<LlamaCppShared>, ReasoningFormat> =
-    OptionKey::new(LlamaCppShared(()), &["reasoning_format"]);
+    KEYS.option(&["reasoning_format"]);
 /// `n_probs`: how many of the most likely tokens to report per position.
-pub const N_PROBS: OptionKey<Schema<LlamaCppShared>, u32> =
-    OptionKey::new(LlamaCppShared(()), &["n_probs"]);
+pub const N_PROBS: OptionKey<Schema<LlamaCppShared>, u32> = KEYS.option(&["n_probs"]);
 /// `samplers`: the samplers, in the order they run.
-pub const SAMPLERS: OptionKey<Schema<LlamaCppShared>, Vec<String>> =
-    OptionKey::new(LlamaCppShared(()), &["samplers"]);
+pub const SAMPLERS: OptionKey<Schema<LlamaCppShared>, Vec<String>> = KEYS.option(&["samplers"]);
 /// `top_k`: sample from the `k` most likely tokens.
-pub const TOP_K: OptionKey<Schema<LlamaCppShared>, i32> =
-    OptionKey::new(LlamaCppShared(()), &["top_k"]);
+pub const TOP_K: OptionKey<Schema<LlamaCppShared>, i32> = KEYS.option(&["top_k"]);
 /// `min_p`: the minimum probability of a token, relative to the most likely
 /// one.
-pub const MIN_P: OptionKey<Schema<LlamaCppShared>, f64> =
-    OptionKey::new(LlamaCppShared(()), &["min_p"]);
+pub const MIN_P: OptionKey<Schema<LlamaCppShared>, f64> = KEYS.option(&["min_p"]);
 /// `typical_p`: locally typical sampling.
-pub const TYPICAL_P: OptionKey<Schema<LlamaCppShared>, f64> =
-    OptionKey::new(LlamaCppShared(()), &["typical_p"]);
+pub const TYPICAL_P: OptionKey<Schema<LlamaCppShared>, f64> = KEYS.option(&["typical_p"]);
 /// `mirostat`: Mirostat sampling, 0 off, 1 Mirostat, 2 Mirostat 2.0.
-pub const MIROSTAT: OptionKey<Schema<LlamaCppShared>, u8> =
-    OptionKey::new(LlamaCppShared(()), &["mirostat"]);
+pub const MIROSTAT: OptionKey<Schema<LlamaCppShared>, u8> = KEYS.option(&["mirostat"]);
 /// `mirostat_tau`: Mirostat's target entropy.
-pub const MIROSTAT_TAU: OptionKey<Schema<LlamaCppShared>, f64> =
-    OptionKey::new(LlamaCppShared(()), &["mirostat_tau"]);
+pub const MIROSTAT_TAU: OptionKey<Schema<LlamaCppShared>, f64> = KEYS.option(&["mirostat_tau"]);
 /// `mirostat_eta`: Mirostat's learning rate.
-pub const MIROSTAT_ETA: OptionKey<Schema<LlamaCppShared>, f64> =
-    OptionKey::new(LlamaCppShared(()), &["mirostat_eta"]);
+pub const MIROSTAT_ETA: OptionKey<Schema<LlamaCppShared>, f64> = KEYS.option(&["mirostat_eta"]);
 /// `id_slot`: the server slot that runs the request.
-pub const ID_SLOT: OptionKey<Schema<LlamaCppShared>, i32> =
-    OptionKey::new(LlamaCppShared(()), &["id_slot"]);
+pub const ID_SLOT: OptionKey<Schema<LlamaCppShared>, i32> = KEYS.option(&["id_slot"]);
 /// `timings_per_token`: whether every streamed chunk carries timings.
 pub const TIMINGS_PER_TOKEN: OptionKey<Schema<LlamaCppShared>, bool> =
-    OptionKey::new(LlamaCppShared(()), &["timings_per_token"]);
+    KEYS.option(&["timings_per_token"]);
 
 /// How a reply carries the reasoning.
 #[non_exhaustive]
@@ -94,12 +86,11 @@ pub enum ReasoningFormat {
 
 /// llama.cpp's reply keys.
 pub mod reply {
-    use super::{LlamaCppShared, Timings};
+    use super::{KEYS, LlamaCppShared, Timings};
     use crate::completion::{ExtraKey, Schema};
 
     /// `timings`: how long the prompt and the completion took.
-    pub const TIMINGS: ExtraKey<Schema<LlamaCppShared>, Timings> =
-        ExtraKey::new(LlamaCppShared(()), &["timings"]);
+    pub const TIMINGS: ExtraKey<Schema<LlamaCppShared>, Timings> = KEYS.extra(&["timings"]);
 }
 
 /// How long a `llama-server` request took.

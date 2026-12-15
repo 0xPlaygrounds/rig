@@ -118,7 +118,13 @@ pub trait KeyTarget: Copy + fmt::Debug {
     fn destination(self) -> (&'static str, &'static str);
 }
 
-/// The target of an unbound key declared with a witness of schema `S`.
+/// The authority to declare keys of `S` and the target of its unbound keys.
+/// A key does not expose its schema.
+///
+/// ```compile_fail,E0616
+/// use rig_core::providers::openai::extension::STORE;
+/// let _ = STORE.target.option::<bool>(&["forged"]);
+/// ```
 pub struct Schema<S>(PhantomData<fn() -> S>);
 
 impl<S> Copy for Schema<S> {}
@@ -132,6 +138,68 @@ impl<S> Clone for Schema<S> {
 impl<S> fmt::Debug for Schema<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(std::any::type_name::<Self>())
+    }
+}
+
+impl<S: Copy> Schema<S> {
+    /// Create a key factory with a witness of `S`. Keep it private and
+    /// publish only the keys to prevent other crates from declaring more.
+    pub const fn new(_witness: S) -> Self {
+        Self(PhantomData)
+    }
+
+    /// A request key at `path`, each element one body object key. An empty
+    /// path or one deeper than 32 segments fails the entry it is set on.
+    pub const fn option<V: Serialize>(self, path: &'static [&'static str]) -> OptionKey<Self, V> {
+        fn encode<V: Serialize>(value: &V) -> Result<Value, serde_json::Error> {
+            serde_json::to_value(value)
+        }
+        self.option_with(path, encode)
+    }
+
+    /// A map whose entries are set one key at a time under `path`.
+    pub const fn map<K, V>(self, path: &'static [&'static str]) -> MapOptionKey<Self, K, V> {
+        MapOptionKey {
+            target: self,
+            path,
+            entries: PhantomData,
+        }
+    }
+
+    /// A reply key at `path`, each element one object key or list index.
+    /// An absent value, `null` or an empty list reads `None`.
+    pub const fn extra<V: DeserializeOwned>(
+        self,
+        path: &'static [&'static str],
+    ) -> ExtraKey<Self, V> {
+        self.extra_with(path, |value| crate::json_utils::from_value(value).map(Some))
+    }
+
+    /// A list encoder must encode one item as an array of that one item.
+    /// [`ProviderOptions::push`] checks the array but trusts its length.
+    pub(crate) const fn option_with<V>(
+        self,
+        path: &'static [&'static str],
+        encode: fn(&V) -> Result<Value, serde_json::Error>,
+    ) -> OptionKey<Self, V> {
+        OptionKey {
+            target: self,
+            path,
+            encode,
+        }
+    }
+
+    /// A decoder only receives present values other than `null` and empty arrays.
+    pub(crate) const fn extra_with<V>(
+        self,
+        path: &'static [&'static str],
+        decode: fn(&Value) -> Result<Option<V>, serde_json::Error>,
+    ) -> ExtraKey<Self, V> {
+        ExtraKey {
+            target: self,
+            path,
+            decode,
+        }
     }
 }
 
@@ -243,8 +311,8 @@ macro_rules! key_impls {
 ///     type Provider = Gateway;
 /// }
 ///
-/// const ROUTE: OptionKey<Schema<GatewayKeys>, String> =
-///     OptionKey::new(GatewayKeys(()), &["route"]);
+/// const KEYS: Schema<GatewayKeys> = Schema::new(GatewayKeys(()));
+/// const ROUTE: OptionKey<Schema<GatewayKeys>, String> = KEYS.option(&["route"]);
 /// let options = rig_core::completion::ProviderOptions::new()
 ///     .set(ROUTE, "eu")
 ///     .set(openai::STORE.on::<Gateway>(), false);
@@ -258,10 +326,10 @@ macro_rules! key_impls {
 /// use rig_core::providers::openai::extension::OpenAiShared;
 ///
 /// const FORGED: OptionKey<Schema<OpenAiShared>, bool> =
-///     OptionKey::new(OpenAiShared(()), &["forged"]);
+///     Schema::new(OpenAiShared(())).option(&["forged"]);
 /// ```
 ///
-/// A target alone does not grant permission to declare keys:
+/// An arbitrary target cannot be used to construct a key:
 ///
 /// ```compile_fail,E0451
 /// use rig_core::completion::OptionKey;
@@ -281,33 +349,6 @@ pub struct OptionKey<T, V> {
 
 key_impls!(OptionKey<V>, encode);
 
-impl<S: Copy, V> OptionKey<Schema<S>, V> {
-    /// A list encoder must encode one item as a JSON array of that one item.
-    /// [`ProviderOptions::push`] checks the array but trusts its length.
-    pub(crate) const fn with_codec(
-        _schema: S,
-        path: &'static [&'static str],
-        encode: fn(&V) -> Result<Value, serde_json::Error>,
-    ) -> Self {
-        Self {
-            target: Schema(PhantomData),
-            path,
-            encode,
-        }
-    }
-}
-
-impl<S: Copy, V: Serialize> OptionKey<Schema<S>, V> {
-    /// The key at `path`, each element one body object key. An empty path
-    /// or one deeper than 32 segments fails the entry it is set on.
-    pub const fn new(schema: S, path: &'static [&'static str]) -> Self {
-        fn encode<V: Serialize>(value: &V) -> Result<Value, serde_json::Error> {
-            serde_json::to_value(value)
-        }
-        Self::with_codec(schema, path, encode)
-    }
-}
-
 /// A map of schema `S` whose entries are set one key at a time.
 pub struct MapOptionKey<T, K, V> {
     target: T,
@@ -316,17 +357,6 @@ pub struct MapOptionKey<T, K, V> {
 }
 
 key_impls!(MapOptionKey<K, V>, entries);
-
-impl<S: Copy, K, V> MapOptionKey<Schema<S>, K, V> {
-    /// The map of `schema` at `path`.
-    pub const fn new(_schema: S, path: &'static [&'static str]) -> Self {
-        Self {
-            target: Schema(PhantomData),
-            path,
-            entries: PhantomData,
-        }
-    }
-}
 
 /// A typed reply key of schema `S`: the value of type `V` at `path` in a
 /// reply's `raw` document, read on the routes the provider reads `S` from.
@@ -351,7 +381,7 @@ impl<S: Copy, K, V> MapOptionKey<Schema<S>, K, V> {
 /// use rig_core::providers::openai::extension::OpenAiReply;
 ///
 /// const FORGED: ExtraKey<Schema<OpenAiReply>, String> =
-///     ExtraKey::new(OpenAiReply(()), &["forged"]);
+///     Schema::new(OpenAiReply(())).extra(&["forged"]);
 /// ```
 pub struct ExtraKey<T, V> {
     target: T,
@@ -360,31 +390,6 @@ pub struct ExtraKey<T, V> {
 }
 
 key_impls!(ExtraKey<V>, decode);
-
-impl<S: Copy, V> ExtraKey<Schema<S>, V> {
-    /// A decoder only receives present values other than `null` and empty arrays.
-    pub(crate) const fn with_codec(
-        _schema: S,
-        path: &'static [&'static str],
-        decode: fn(&Value) -> Result<Option<V>, serde_json::Error>,
-    ) -> Self {
-        Self {
-            target: Schema(PhantomData),
-            path,
-            decode,
-        }
-    }
-}
-
-impl<S: Copy, V: DeserializeOwned> ExtraKey<Schema<S>, V> {
-    /// The reply key at `path`, each element one object key or list index.
-    /// An absent value, `null` or an empty list reads `None`.
-    pub const fn new(schema: S, path: &'static [&'static str]) -> Self {
-        Self::with_codec(schema, path, |value| {
-            crate::json_utils::from_value(value).map(Some)
-        })
-    }
-}
 
 /// The value `key` reads from `raw`, a reply of `provider` on route `api`:
 /// `None` when the key belongs to another provider or another route, or

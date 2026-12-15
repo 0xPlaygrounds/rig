@@ -30,6 +30,7 @@ impl ProviderExtension for CandleExt {
 /// model's default.
 #[derive(Clone, Copy, Debug)]
 pub struct CandleShared(());
+const KEYS: Schema<CandleShared> = Schema::new(CandleShared(()));
 
 impl Supports<CandleShared> for CandleExt {
     const SECTION: &'static str = SHARED;
@@ -41,57 +42,52 @@ impl OptionSchema for CandleShared {
 
 /// `top_k`: sample from the `top_k` most likely tokens. It must be positive
 /// and no larger than the vocabulary.
-pub const TOP_K: OptionKey<Schema<CandleShared>, usize> =
-    OptionKey::new(CandleShared(()), &["top_k"]);
+pub const TOP_K: OptionKey<Schema<CandleShared>, usize> = KEYS.option(&["top_k"]);
 /// `repeat_penalty`: penalize tokens repeated in the recent context; `1.0`
 /// disables it.
-pub const REPEAT_PENALTY: OptionKey<Schema<CandleShared>, f32> =
-    OptionKey::new(CandleShared(()), &["repeat_penalty"]);
+pub const REPEAT_PENALTY: OptionKey<Schema<CandleShared>, f32> = KEYS.option(&["repeat_penalty"]);
 /// `repeat_last_n`: how many recent tokens the repeat penalty considers.
-pub const REPEAT_LAST_N: OptionKey<Schema<CandleShared>, usize> =
-    OptionKey::new(CandleShared(()), &["repeat_last_n"]);
+pub const REPEAT_LAST_N: OptionKey<Schema<CandleShared>, usize> = KEYS.option(&["repeat_last_n"]);
 
 /// The local generation record of a reply, the fields of
 /// [`CandleCompletionResponse`](crate::CandleCompletionResponse).
 pub mod reply {
     use rig_core::completion::{ExtraKey, Schema};
 
-    use super::CandleShared;
+    use super::{CandleShared, KEYS};
     use crate::FinishReason;
 
     /// `text`: the decoded text, without the prompt and the stop token.
-    pub const TEXT: ExtraKey<Schema<CandleShared>, String> =
-        ExtraKey::new(CandleShared(()), &["text"]);
+    pub const TEXT: ExtraKey<Schema<CandleShared>, String> = KEYS.extra(&["text"]);
     /// `prompt_tokens`: the prompt's token count.
-    pub const PROMPT_TOKENS: ExtraKey<Schema<CandleShared>, u64> =
-        ExtraKey::new(CandleShared(()), &["prompt_tokens"]);
+    pub const PROMPT_TOKENS: ExtraKey<Schema<CandleShared>, u64> = KEYS.extra(&["prompt_tokens"]);
     /// `generated_tokens`: the sampled tokens, an end token included.
     pub const GENERATED_TOKENS: ExtraKey<Schema<CandleShared>, u64> =
-        ExtraKey::new(CandleShared(()), &["generated_tokens"]);
+        KEYS.extra(&["generated_tokens"]);
     /// `requested_max_tokens`: the output limit the request and the
     /// defaults chose.
     pub const REQUESTED_MAX_TOKENS: ExtraKey<Schema<CandleShared>, u64> =
-        ExtraKey::new(CandleShared(()), &["requested_max_tokens"]);
+        KEYS.extra(&["requested_max_tokens"]);
     /// `effective_max_tokens`: the output limit left by the model's context.
     pub const EFFECTIVE_MAX_TOKENS: ExtraKey<Schema<CandleShared>, u64> =
-        ExtraKey::new(CandleShared(()), &["effective_max_tokens"]);
+        KEYS.extra(&["effective_max_tokens"]);
     /// `finish_reason`: why generation ended.
     pub const FINISH_REASON: ExtraKey<Schema<CandleShared>, FinishReason> =
-        ExtraKey::new(CandleShared(()), &["finish_reason"]);
+        KEYS.extra(&["finish_reason"]);
     /// `prefill_duration_ms`: the prompt's prefill time, in milliseconds.
     pub const PREFILL_DURATION_MS: ExtraKey<Schema<CandleShared>, u64> =
-        ExtraKey::new(CandleShared(()), &["prefill_duration_ms"]);
+        KEYS.extra(&["prefill_duration_ms"]);
     /// `time_to_first_token_ms`: the time to the first sampled token, in
     /// milliseconds.
     pub const TIME_TO_FIRST_TOKEN_MS: ExtraKey<Schema<CandleShared>, u64> =
-        ExtraKey::new(CandleShared(()), &["time_to_first_token_ms"]);
+        KEYS.extra(&["time_to_first_token_ms"]);
     /// `generation_duration_ms`: the prefill and generation time, in
     /// milliseconds.
     pub const GENERATION_DURATION_MS: ExtraKey<Schema<CandleShared>, u64> =
-        ExtraKey::new(CandleShared(()), &["generation_duration_ms"]);
+        KEYS.extra(&["generation_duration_ms"]);
     /// `tokens_per_second`: the generated tokens per second.
     pub const TOKENS_PER_SECOND: ExtraKey<Schema<CandleShared>, f64> =
-        ExtraKey::new(CandleShared(()), &["tokens_per_second"]);
+        KEYS.extra(&["tokens_per_second"]);
 }
 
 #[cfg(test)]

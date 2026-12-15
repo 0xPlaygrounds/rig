@@ -230,6 +230,35 @@ impl AgentBuilder<Running> {
         Box::pin(events.map(|item| item.map_err(|(err, _)| err)))
     }
 
+    /// Stream provisional text to `display` and return the complete response.
+    /// Each fragment is borrowed synchronously, before reading the next event.
+    /// Text can precede tools, a rejected turn or an error. Use [`Self::stream`]
+    /// for retry boundaries, tool progress or asynchronous backpressure.
+    ///
+    /// ```no_run
+    /// # async fn example(agent: &rig_agent::Agent) -> Result<(), rig_agent::completion::PromptError> {
+    /// let reply = agent.prompt("Explain ownership").stream_text(|s| eprint!("{s}")).await?;
+    /// let usage = reply.usage;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn stream_text(
+        self,
+        mut display: impl FnMut(&str),
+    ) -> impl Future<Output = Result<PromptResponse, PromptError>> {
+        let events = self
+            .stream_under(tracing::Span::current())
+            .inspect(move |event| {
+                if let Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(
+                    StreamEvent::Text { text, .. },
+                ))) = event
+                {
+                    display(text);
+                }
+            });
+        Self::collect_run(Box::pin(events), None).map(|result| result.map_err(|(err, _)| err))
+    }
+
     fn stream_under(
         self,
         ambient: tracing::Span,
@@ -277,7 +306,7 @@ impl AgentBuilder<Running> {
 
     /// Drain through terminal yields so spans and dispatch lineage close before returning.
     async fn collect_run(
-        mut events: WasmBoxedStream<'static, Result<MultiTurnStreamItem, (PromptError, Usage)>>,
+        mut events: impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> + Unpin,
         mut feed: Option<mpsc::Sender<MultiTurnStreamItem>>,
     ) -> Result<PromptResponse, (PromptError, Usage)> {
         while let Some(event) = events.next().await {

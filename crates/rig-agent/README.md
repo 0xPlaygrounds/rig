@@ -15,9 +15,11 @@ use rig_agent::prelude::*;
 use rig_core::{Model, providers::openai::{self, OpenAI}};
 
 let model = OpenAI::from_env()?.completion(openai::GPT_5_2);
-let agent = AgentBuilder::new(model).build();
+let agent = Agent::new(model);
 let answer = agent.prompt("Explain ownership briefly.").await?;
 ```
+
+For incremental text and a final response, use `agent.prompt(input).stream_text(display).await?`. The callback borrows each provisional fragment, including text that a later tool call or retry may supersede. For retry boundaries or tool events, consume `.stream()` instead.
 
 `AgentBuilder::tool` accepts a typed `Tool`, a `DynamicTool` or a `RegisteredTool`. Use `tools` for an iterator. The live server and `ToolSet` accept the same inputs through `add_tool`. A retrievable tool still needs `add_retrieved_tool` to capture its embedding.
 

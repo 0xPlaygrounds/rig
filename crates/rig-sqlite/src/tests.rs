@@ -3,6 +3,7 @@ fn query_blob(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 use super::*;
+use rig_core::vector_store::VectorStoreIndex;
 use rusqlite::ffi::{sqlite3, sqlite3_api_routines, sqlite3_auto_extension};
 use sqlite_vec::sqlite3_vec_init;
 use std::cmp::Ordering;
@@ -839,6 +840,39 @@ async fn live_search_orders_by_similarity_and_applies_threshold() -> anyhow::Res
         "top_n_ids threshold should remove low-scoring rows: {id_results:?}"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn projection_keeps_ids_when_document_decoding_fails() -> anyhow::Result<()> {
+    let index = live_index(
+        "projection_keeps_ids_when_document_decoding_fails",
+        vec![row("guide", "docs", "manual", vec![1.0, 0.0])],
+        SqliteDistanceMetric::Cosine,
+    )
+    .await?;
+    let request = VectorSearchRequest::new("needle", 1);
+    let documents: Vec<VectorSearchResult<u32>> = index.search(request.clone()).await?;
+    anyhow::ensure!(
+        documents.is_empty(),
+        "a document object cannot decode as u32"
+    );
+    let ids: Vec<VectorSearchIdResult> = index.search(request.clone()).await?;
+    anyhow::ensure!(matches!(ids.as_slice(), [hit] if hit.id == "guide"));
+
+    // A missing payload column exposes a full SELECT even if decoding is skipped.
+    index
+        .store
+        .conn
+        .call(|conn| {
+            Ok(conn.execute_batch(&format!(
+                "ALTER TABLE {} RENAME COLUMN title TO unavailable",
+                TestDocument::name()
+            ))?)
+        })
+        .await?;
+    anyhow::ensure!(index.top_n::<TestDocument>(request.clone()).await.is_err());
+    anyhow::ensure!(index.top_n_ids(request).await? == ids);
     Ok(())
 }
 

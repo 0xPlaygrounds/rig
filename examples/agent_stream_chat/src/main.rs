@@ -2,28 +2,12 @@
 //! Requires `OPENAI_API_KEY`.
 //! Run it to see a streamed continuation of an existing exchange.
 
-use anyhow::{Result, anyhow};
-use futures::StreamExt;
+use anyhow::Result;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
-use rig::wasm_compat::WasmBoxedStream;
 
 const PREAMBLE: &str = "You are a comedian here to entertain the user using humour and jokes.";
 const PROMPT: &str = "Entertain me!";
-
-async fn collect_stream_final_response(
-    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
-) -> Result<String> {
-    let mut final_response = None;
-
-    while let Some(item) = stream.next().await {
-        if let MultiTurnStreamItem::FinalResponse(response) = item? {
-            final_response = Some(response.output().to_owned());
-        }
-    }
-
-    final_response.ok_or_else(|| anyhow!("stream finished without a final response"))
-}
 
 fn sample_history() -> Vec<Message> {
     vec![
@@ -39,9 +23,13 @@ async fn main() -> Result<()> {
         .build();
 
     let history = sample_history();
-    let mut stream = agent.prompt(PROMPT).history(&history).stream();
-    let response = collect_stream_final_response(&mut stream).await?;
-    println!("{response}");
+    let reply = agent
+        .prompt(PROMPT)
+        .history(&history)
+        .stream_text(|_| eprint!("."))
+        .await?;
+    eprintln!();
+    println!("{}", reply.output());
 
     Ok(())
 }

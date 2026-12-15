@@ -211,6 +211,7 @@ mod extension {
     pub(super) struct Alpha;
     #[derive(Clone, Copy)]
     pub(super) struct AlphaKeys(());
+    const ALPHA: Schema<AlphaKeys> = Schema::new(AlphaKeys(()));
 
     impl ProviderExtension for Alpha {
         const PROVIDER: &'static str = "alpha";
@@ -236,12 +237,10 @@ mod extension {
         type Provider = Beta;
     }
 
-    pub(super) const TOP_K: OptionKey<Schema<AlphaKeys>, u32> =
-        OptionKey::new(AlphaKeys(()), &["top_k"]);
-    pub(super) const TAGS: OptionKey<Schema<AlphaKeys>, Vec<String>> =
-        OptionKey::new(AlphaKeys(()), &["tags"]);
+    pub(super) const TOP_K: OptionKey<Schema<AlphaKeys>, u32> = ALPHA.option(&["top_k"]);
+    pub(super) const TAGS: OptionKey<Schema<AlphaKeys>, Vec<String>> = ALPHA.option(&["tags"]);
     pub(super) const MIN_P: OptionKey<Schema<BetaKeys>, f64> =
-        OptionKey::new(BetaKeys(()), &["min_p"]);
+        Schema::new(BetaKeys(())).option(&["min_p"]);
 }
 
 #[tokio::test]

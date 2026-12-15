@@ -33,6 +33,7 @@ impl ProviderExtension for BedrockExt {
 /// The Converse body keys every Bedrock call takes.
 #[derive(Clone, Copy, Debug)]
 pub struct BedrockShared(());
+const KEYS: Schema<BedrockShared> = Schema::new(BedrockShared(()));
 
 impl Supports<BedrockShared> for BedrockExt {
     const SECTION: &'static str = SHARED;
@@ -44,31 +45,27 @@ impl OptionSchema for BedrockShared {
 
 /// `guardrailConfig`: the guardrail applied to the request.
 pub const GUARDRAIL: OptionKey<Schema<BedrockShared>, Guardrail> =
-    OptionKey::new(BedrockShared(()), &["guardrailConfig"]);
+    KEYS.option(&["guardrailConfig"]);
 /// `performanceConfig.latency`: the latency profile asked for.
 pub const PERFORMANCE_LATENCY: OptionKey<Schema<BedrockShared>, PerformanceLatency> =
-    OptionKey::new(BedrockShared(()), &["performanceConfig", "latency"]);
+    KEYS.option(&["performanceConfig", "latency"]);
 /// `requestMetadata`: tags for invocation logs and cost allocation, at
 /// most 16 pairs.
 pub const REQUEST_METADATA: MapOptionKey<Schema<BedrockShared>, String, String> =
-    MapOptionKey::new(BedrockShared(()), &["requestMetadata"]);
+    KEYS.map(&["requestMetadata"]);
 /// `additionalModelResponseFieldPaths`: the JSON Pointers of the model's
 /// own reply fields to return, at most 10.
 pub const ADDITIONAL_RESPONSE_FIELD_PATHS: OptionKey<Schema<BedrockShared>, Vec<String>> =
-    OptionKey::new(BedrockShared(()), &["additionalModelResponseFieldPaths"]);
+    KEYS.option(&["additionalModelResponseFieldPaths"]);
 /// `additionalModelRequestFields.anthropic_beta`: the Anthropic betas
 /// enabled for a Claude model.
-pub const ANTHROPIC_BETA: OptionKey<Schema<BedrockShared>, Vec<String>> = OptionKey::new(
-    BedrockShared(()),
-    &["additionalModelRequestFields", "anthropic_beta"],
-);
+pub const ANTHROPIC_BETA: OptionKey<Schema<BedrockShared>, Vec<String>> =
+    KEYS.option(&["additionalModelRequestFields", "anthropic_beta"]);
 /// `additionalModelRequestFields.top_k`: sample from the `top_k` most
 /// likely tokens, the spelling Claude models read. Other model families
 /// reject it.
-pub const TOP_K: OptionKey<Schema<BedrockShared>, u32> = OptionKey::new(
-    BedrockShared(()),
-    &["additionalModelRequestFields", "top_k"],
-);
+pub const TOP_K: OptionKey<Schema<BedrockShared>, u32> =
+    KEYS.option(&["additionalModelRequestFields", "top_k"]);
 
 /// A [Bedrock guardrail](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html)
 /// to apply. An intervention ends the reply with
@@ -137,36 +134,32 @@ pub mod reply {
     use rig_core::completion::{ExtraKey, Schema};
     use serde_json::Value;
 
-    use super::{BedrockShared, CacheDetail};
+    use super::{BedrockShared, CacheDetail, KEYS};
 
     /// `stopReason`, as Bedrock spells it (`guardrail_intervened`, ...).
-    pub const STOP_REASON: ExtraKey<Schema<BedrockShared>, String> =
-        ExtraKey::new(BedrockShared(()), &["stopReason"]);
+    pub const STOP_REASON: ExtraKey<Schema<BedrockShared>, String> = KEYS.extra(&["stopReason"]);
     /// `metrics.latencyMs`.
     pub const LATENCY_MS: ExtraKey<Schema<BedrockShared>, u64> =
-        ExtraKey::new(BedrockShared(()), &["metrics", "latencyMs"]);
+        KEYS.extra(&["metrics", "latencyMs"]);
     /// `usage.cacheDetails`: the cache writes by TTL.
     pub const CACHE_DETAILS: ExtraKey<Schema<BedrockShared>, Vec<CacheDetail>> =
-        ExtraKey::new(BedrockShared(()), &["usage", "cacheDetails"]);
+        KEYS.extra(&["usage", "cacheDetails"]);
     /// `serviceTier.type`, the tier that served the request.
     pub const SERVICE_TIER: ExtraKey<Schema<BedrockShared>, String> =
-        ExtraKey::new(BedrockShared(()), &["serviceTier", "type"]);
+        KEYS.extra(&["serviceTier", "type"]);
     /// `performanceConfig.latency`, the latency profile that served it.
     pub const PERFORMANCE_LATENCY: ExtraKey<Schema<BedrockShared>, String> =
-        ExtraKey::new(BedrockShared(()), &["performanceConfig", "latency"]);
+        KEYS.extra(&["performanceConfig", "latency"]);
     /// `trace`: the guardrail and prompt-router traces, as Bedrock sent them.
-    pub const TRACE: ExtraKey<Schema<BedrockShared>, Value> =
-        ExtraKey::new(BedrockShared(()), &["trace"]);
+    pub const TRACE: ExtraKey<Schema<BedrockShared>, Value> = KEYS.extra(&["trace"]);
     /// `trace.promptRouter.invokedModelId`: the model a prompt router chose.
-    pub const INVOKED_MODEL_ID: ExtraKey<Schema<BedrockShared>, String> = ExtraKey::new(
-        BedrockShared(()),
-        &["trace", "promptRouter", "invokedModelId"],
-    );
+    pub const INVOKED_MODEL_ID: ExtraKey<Schema<BedrockShared>, String> =
+        KEYS.extra(&["trace", "promptRouter", "invokedModelId"]);
     /// `additionalModelResponseFields`: the fields
     /// [`ADDITIONAL_RESPONSE_FIELD_PATHS`](super::ADDITIONAL_RESPONSE_FIELD_PATHS)
     /// asked for.
     pub const ADDITIONAL_MODEL_RESPONSE_FIELDS: ExtraKey<Schema<BedrockShared>, Value> =
-        ExtraKey::new(BedrockShared(()), &["additionalModelResponseFields"]);
+        KEYS.extra(&["additionalModelResponseFields"]);
 }
 
 /// One cache write of a reply.

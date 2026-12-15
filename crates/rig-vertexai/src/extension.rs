@@ -71,6 +71,7 @@ pub const MEDIA_RESOLUTION: OptionKey<On<VertexExt>, MediaResolution> =
 /// the Gemini API does not share.
 #[derive(Clone, Copy, Debug)]
 pub struct Vertex(());
+const KEYS: Schema<Vertex> = Schema::new(Vertex(()));
 
 impl Supports<Vertex> for VertexExt {
     const SECTION: &'static str = API;
@@ -82,20 +83,19 @@ impl OptionSchema for Vertex {
 
 /// `generationConfig.routingConfig`: how Vertex AI picks the model.
 pub const ROUTING: OptionKey<Schema<Vertex>, RoutingConfig> =
-    OptionKey::new(Vertex(()), &["generationConfig", "routingConfig"]);
+    KEYS.option(&["generationConfig", "routingConfig"]);
 /// `generationConfig.audioTimestamp`: read timestamps in audio inputs.
 pub const AUDIO_TIMESTAMP: OptionKey<Schema<Vertex>, bool> =
-    OptionKey::new(Vertex(()), &["generationConfig", "audioTimestamp"]);
+    KEYS.option(&["generationConfig", "audioTimestamp"]);
 /// `safetySettings`, which take the place of the `null` sent otherwise.
 pub const SAFETY_SETTINGS: OptionKey<Schema<Vertex>, Vec<VertexSafetySetting>> =
-    OptionKey::new(Vertex(()), &["safetySettings"]);
+    KEYS.option(&["safetySettings"]);
 /// `labels`: user metadata Vertex AI reports billing by.
-pub const LABELS: MapOptionKey<Schema<Vertex>, String, String> =
-    MapOptionKey::new(Vertex(()), &["labels"]);
+pub const LABELS: MapOptionKey<Schema<Vertex>, String, String> = KEYS.map(&["labels"]);
 /// `modelArmorConfig`: the Model Armor templates that screen the prompt and
 /// the reply.
 pub const MODEL_ARMOR: OptionKey<Schema<Vertex>, ModelArmorConfig> =
-    OptionKey::new(Vertex(()), &["modelArmorConfig"]);
+    KEYS.option(&["modelArmorConfig"]);
 
 /// How Vertex AI picks the model that answers.
 #[non_exhaustive]
@@ -225,18 +225,17 @@ pub mod reply {
         UrlContextMetadata,
     };
 
-    use super::{Vertex, VertexCitation, VertexExt};
+    use super::{KEYS, Vertex, VertexCitation, VertexExt};
 
     /// Gemini's [`MODEL_VERSION`](gemini::MODEL_VERSION) on Vertex AI.
     pub const MODEL_VERSION: ExtraKey<On<VertexExt>, String> = gemini::MODEL_VERSION.on();
     /// Gemini's [`RESPONSE_ID`](gemini::RESPONSE_ID) on Vertex AI.
     pub const RESPONSE_ID: ExtraKey<On<VertexExt>, String> = gemini::RESPONSE_ID.on();
     /// `createTime`, an RFC 3339 timestamp.
-    pub const CREATE_TIME: ExtraKey<Schema<Vertex>, String> =
-        ExtraKey::new(Vertex(()), &["createTime"]);
+    pub const CREATE_TIME: ExtraKey<Schema<Vertex>, String> = KEYS.extra(&["createTime"]);
     /// `usageMetadata.trafficType`, such as `ON_DEMAND`.
     pub const TRAFFIC_TYPE: ExtraKey<Schema<Vertex>, String> =
-        ExtraKey::new(Vertex(()), &["usageMetadata", "trafficType"]);
+        KEYS.extra(&["usageMetadata", "trafficType"]);
     /// Gemini's [`PROMPT_TOKENS_DETAILS`](gemini::PROMPT_TOKENS_DETAILS) on
     /// Vertex AI.
     pub const PROMPT_TOKENS_DETAILS: ExtraKey<On<VertexExt>, Vec<ModalityTokenCount>> =
@@ -262,10 +261,8 @@ pub mod reply {
     /// Gemini's [`FINISH_MESSAGE`](gemini::FINISH_MESSAGE) on Vertex AI.
     pub const FINISH_MESSAGE: ExtraKey<On<VertexExt>, String> = gemini::FINISH_MESSAGE.on();
     /// `citationMetadata.citations` of the candidate.
-    pub const CITATIONS: ExtraKey<Schema<Vertex>, Vec<VertexCitation>> = ExtraKey::new(
-        Vertex(()),
-        &["candidates", "0", "citationMetadata", "citations"],
-    );
+    pub const CITATIONS: ExtraKey<Schema<Vertex>, Vec<VertexCitation>> =
+        KEYS.extra(&["candidates", "0", "citationMetadata", "citations"]);
     /// Gemini's [`GROUNDING_METADATA`](gemini::GROUNDING_METADATA) on Vertex
     /// AI.
     pub const GROUNDING_METADATA: ExtraKey<On<VertexExt>, GroundingMetadata> =

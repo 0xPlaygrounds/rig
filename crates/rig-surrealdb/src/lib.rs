@@ -11,8 +11,8 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
+        Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
+        VectorSearchResult, VectorStoreError,
         request::{DynamicSearchFilter, Filter, FilterError, SearchFilter, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
@@ -310,40 +310,39 @@ where
     }
 }
 
-impl<C> VectorStoreIndex for SurrealVectorStore<C>
+impl<C> ProjectedIndex for SurrealVectorStore<C>
 where
     C: Connection,
 {
     type Filter = SurrealSearchFilter;
 
-    /// Returns matches scored by distance and keyed by record id, ordered by descending
-    /// distance value. Errors when a stored document does not deserialize into `T`.
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    /// Returns matches by descending distance. A document decoding error fails the search.
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<SurrealSearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let mut response = self.run_search_query(&req, true).await?;
-
-        let rows: Vec<SearchResult> = response.take(0).map_err(VectorStoreError::datastore)?;
-
-        rows.into_iter().map(SearchResult::into_result).collect()
-    }
-
-    /// Like `top_n` but returns only scores and record ids, without
-    /// deserializing documents.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<SurrealSearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let mut response = self.run_search_query(&req, false).await?;
-
-        let rows: Vec<SearchResultOnlyId> =
-            response.take(0).map_err(VectorStoreError::datastore)?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| VectorSearchIdResult::new(row.distance, record_key_to_string(&row.id.key)))
-            .collect())
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let mut response = self.run_search_query(&req, P::WITH_DOCUMENT).await?;
+        Ok(match P::COLUMNS {
+            Columns::Ids(ids) => {
+                let rows: Vec<SearchResultOnlyId> =
+                    response.take(0).map_err(VectorStoreError::datastore)?;
+                ids(rows
+                    .into_iter()
+                    .map(|row| {
+                        VectorSearchIdResult::new(row.distance, record_key_to_string(&row.id.key))
+                    })
+                    .collect())
+            }
+            Columns::Documents(documents) => {
+                let rows: Vec<SearchResult> =
+                    response.take(0).map_err(VectorStoreError::datastore)?;
+                documents(
+                    rows.into_iter()
+                        .map(SearchResult::into_result)
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+        })
     }
 }
 
