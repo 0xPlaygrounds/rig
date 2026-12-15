@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -256,7 +256,7 @@ fn drawn_at(
         forked_from: None,
         calls,
         outputs,
-        inside: HashMap::new(),
+        inside: BTreeMap::new(),
         facts: &facts,
         theme: &theme,
         width: usize::from(width.max(1)),
@@ -1590,6 +1590,175 @@ fn waited(id: u64, parent: Option<u64>, call: Option<CallRef>, took: u64) -> Eff
     record
 }
 
+/// Compare the two passes of incremental layout with a fresh cache. The
+/// second tool never gets a decoration, so it need not run in finish.
+#[test]
+fn incremental_layout_tracks_the_calls_source_and_only_finishes_custom_rows() {
+    use crate::render::{Showing, lay_out_rendered};
+
+    #[derive(Resource, Default)]
+    struct Requests(usize);
+
+    let (mut app, agent) = layout_app();
+    let Ok(name) = ToolName::new("wait") else {
+        return;
+    };
+    let call = |id: &str| ToolCall::from_wire(id, ToolFunction::new(name.clone(), json!({})));
+    let first = call("first");
+    let asking = |call| {
+        Message::Assistant(AssistantMessage::new(vec![
+            AssistantContent::text("before the call"),
+            AssistantContent::ToolCall(call),
+        ]))
+    };
+    let answering = |text: &str| Message::tool_result(first.id.clone(), name.clone(), text);
+    say(&mut app, agent, asking(first.clone()));
+    say(&mut app, agent, answering("old"));
+    say(&mut app, agent, asking(call("last")));
+    let Some(reply) = message_id(&app, agent, 0) else {
+        return;
+    };
+    let Some(since) = message_id(&app, agent, 2) else {
+        return;
+    };
+    let at = CallRef { reply, index: 0 };
+    app.init_resource::<Requests>().add_systems(
+        TranscriptRender,
+        (move |mut batch: ResMut<RenderBatch>, mut count: ResMut<Requests>| {
+            for (input, output) in batch.calls_mut() {
+                count.0 += 1;
+                if input.item == Some(CallItem::Reply(at)) {
+                    let answer = input
+                        .children
+                        .first()
+                        .and_then(|child| child.answer.as_deref());
+                    output.decorate(
+                        "child",
+                        vec![Line::from(format!("{:?} {answer:?}", input.took))],
+                    );
+                }
+            }
+        })
+        .in_set(RenderSystems::Render),
+    );
+    let records = |answer: &str| {
+        let mut parent = waited(1, None, Some(at), 300);
+        parent.scope = Some(Arc::from("parent"));
+        let mut child = waited(2, Some(1), None, 50);
+        let Outcome(outcome) = Outcome::from(ToolResult::success(answer.to_owned().into()));
+        child.outcome = outcome;
+        PastEffects::new([parent, child])
+    };
+    app.world_mut().write_message(records("before"));
+    app.update();
+    let mut warm = Transcript::default();
+    let mut view = TranscriptView::default();
+    let mut held = (Scroll::default(), Scroll::default());
+    let mut compare = |app: &mut App, view: &TranscriptView, changed, width, requests, visits| {
+        if width != WIDTH {
+            warm.clear();
+        }
+        let mut cold = Transcript::default();
+        let world = app.world_mut();
+        world.resource_mut::<Requests>().0 = 0;
+        warm.visits = 0;
+        let showing = Showing::Agent(agent, changed);
+        assert!(lay_out_rendered(
+            world, &mut warm, None, view, &showing, width
+        ));
+        assert_eq!(world.resource::<Requests>().0, requests);
+        assert_eq!(warm.visits, visits);
+        assert!(lay_out_rendered(
+            world, &mut cold, None, view, &showing, width
+        ));
+        let drawn = |cache: &Transcript| cache.laid_out(Some(agent), &view.highlights, 0..0);
+        assert_eq!(drawn(&warm), drawn(&cold));
+        let visible = |cache: &Transcript, scroll: &mut Scroll| {
+            let shown = cache.visible((width, 4), scroll, &view.highlights);
+            (shown.rows, shown.top, shown.first, shown.below)
+        };
+        assert_eq!(visible(&warm, &mut held.0), visible(&cold, &mut held.1));
+        held.0.up(1);
+        held.1.up(1);
+        drawn(&warm)
+    };
+    compare(&mut app, &view, true, WIDTH, 2, 4);
+    compare(&mut app, &view, false, WIDTH, 0, 0);
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(ForkedFrom(vec![Ancestor {
+            agent: "parent".into(),
+            since,
+        }]));
+    compare(&mut app, &view, false, WIDTH, 1, 4);
+    app.world_mut().write_message(records("after"));
+    app.update();
+    let updated = compare(&mut app, &view, false, WIDTH, 1, 4);
+    assert!(updated.rows().iter().any(|row| row.text.contains("after")));
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
+        conversation.edit_each(Author::plugin("test"), |entry| {
+            (entry.index == 1).then(|| answering("new"))
+        });
+    }
+    compare(&mut app, &view, true, WIDTH, 1, 4);
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent)
+        && let Some(mut answer) = conversation.entry(1)
+    {
+        let mut context = rig_core::tool::ToolContext::new();
+        assert!(
+            context
+                .insert_result(rig_core::tool::ExitStatus::Exited(2))
+                .is_ok()
+        );
+        answer.facts = [(first.id.clone(), context.result_context().with_at(at))]
+            .into_iter()
+            .collect();
+        conversation.splice(1..2, [answer], Author::plugin("test"));
+    }
+    compare(&mut app, &view, true, WIDTH, 1, 4);
+    view.marks.push(TextMark {
+        r#in: MarkIn::Message {
+            id: reply,
+            block: 0,
+        },
+        at: 6,
+        label: "!".into(),
+        style: Style::new(),
+    });
+    compare(&mut app, &view, false, WIDTH, 1, 4);
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
+        conversation.open_turn();
+    }
+    stop(&mut app, agent, &[0]);
+    compare(&mut app, &view, true, WIDTH, 1, 3);
+    assert!(compact(&mut app, agent, 2, "summary").is_some());
+    let archived = compare(&mut app, &view, true, WIDTH, 2, 5);
+    assert!(archived.rows_of(&TranscriptItem::Message(reply)).is_none());
+    let turn = app.world_mut().spawn(TurnOf(agent)).id();
+    let partial = Partial {
+        text: "streaming".into(),
+        reasoning: String::new(),
+        calls: Vec::new(),
+    };
+    let stream = app.world_mut().spawn((CallOf(turn), partial)).id();
+    app.world_mut().flush();
+    view.marks.push(TextMark {
+        r#in: MarkIn::Streaming(stream),
+        at: 9,
+        label: "!".into(),
+        style: Style::new(),
+    });
+    let streaming = compare(&mut app, &view, false, WIDTH, 0, 0);
+    assert!(
+        streaming
+            .rows()
+            .iter()
+            .any(|row| row.text.contains("streaming!"))
+    );
+    app.world_mut().resource_mut::<crate::Theme>().tool = ratatui::style::Color::Blue;
+    compare(&mut app, &view, false, 12, 2, 5);
+}
+
 /// Neither the conversation nor the effect log changes when the same
 /// branch learns which prefix came from its parent.
 #[test]
@@ -1636,6 +1805,79 @@ fn a_new_fork_boundary_changes_rows_at_the_same_effect_revision() {
     assert_eq!(app.world().resource::<CallFacts>().changes, revision);
     assert_ne!(cold.as_ref(), Some(&before));
     assert_eq!(Some(layout(app.world_mut())), cold);
+}
+
+/// Exercise the frame gate as well as the row cache. Only the lineage
+/// changes between settled frames, never the conversation or effect log.
+#[test]
+fn the_screen_follows_lineage_insertion_edits_and_removal() {
+    #[derive(Resource, Default)]
+    struct Frames(usize);
+
+    let (mut app, agent) = view_app();
+    timing(&mut app);
+    app.insert_resource(crate::TuiTestScreen::new(WIDTH, 24))
+        .init_resource::<Frames>()
+        .add_systems(
+            bevy_app::PostUpdate,
+            (|mut frames: ResMut<Frames>| frames.0 += 1).in_set(crate::TuiSystems::Draw),
+        );
+    let Ok(name) = ToolName::new("wait") else {
+        return;
+    };
+    let call = ToolCall::from_wire("wait", ToolFunction::new(name.clone(), json!({})));
+    let Some(mut conversation) = calling(&call) else {
+        return;
+    };
+    let Some(reply) = conversation.id(0) else {
+        return;
+    };
+    conversation.push(Message::tool_result(call.id, name, "done"));
+    conversation.push(Message::assistant("finished"));
+    let since = conversation.next_id();
+    app.world_mut().entity_mut(agent).insert(conversation);
+    let mut parent = waited(1, None, Some(CallRef { reply, index: 0 }), 500);
+    parent.scope = Some(Arc::from("parent"));
+    app.world_mut().write_message(PastEffects::new([parent]));
+    app.update();
+    app.update();
+    let revision = app.world().resource::<CallFacts>().changes;
+    let frames = |app: &App| app.world().resource::<Frames>().0;
+    let check = |app: &mut App, expected_frames| {
+        let before = frames(app);
+        app.update();
+        assert_eq!(frames(app) - before, expected_frames);
+        assert_eq!(app.world().resource::<CallFacts>().changes, revision);
+        let screen = app.world().resource::<crate::TuiTestScreen>().rows();
+        let cold = timed_rows(app, agent);
+        assert_eq!(cold.len(), 1);
+        assert!(
+            cold.iter().all(|line| line_of(&screen, line).is_some()),
+            "{cold:?} missing from {screen:?}"
+        );
+        cold
+    };
+    let own = check(&mut app, 0);
+    let ancestor = Ancestor {
+        agent: "parent".into(),
+        since,
+    };
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(ForkedFrom(vec![ancestor]));
+    let inherited = check(&mut app, 1);
+    assert_ne!(inherited, own);
+    for (boundary, expected) in [(reply, &own), (since, &inherited)] {
+        if let Some(mut lineage) = app.world_mut().get_mut::<ForkedFrom>(agent)
+            && let Some(parent) = lineage.0.first_mut()
+        {
+            parent.since = boundary;
+        }
+        assert_eq!(&check(&mut app, 1), expected);
+    }
+    app.world_mut().entity_mut(agent).remove::<ForkedFrom>();
+    assert_eq!(check(&mut app, 1), own);
+    assert_eq!(check(&mut app, 0), own);
 }
 
 /// A call a fork took over shows how long it ran and the calls it started,
