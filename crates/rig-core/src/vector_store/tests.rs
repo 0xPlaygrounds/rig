@@ -175,3 +175,16 @@ fn only_document_results_run_the_decoder() {
     assert!(VectorSearchResult::<()>::project(-0.5, "id".into(), decode).is_err());
     assert_eq!(calls, 1);
 }
+
+#[test]
+fn only_document_searches_require_json_metadata() {
+    let metadata = || Err(VectorStoreError::MissingIdError("missing metadata".into()));
+    let ids = VectorSearchIdResult::project_json(0.5, "a".into(), metadata);
+    assert!(ids.is_ok());
+    let docs = VectorSearchResult::<Value>::project_json(0.5, "a".into(), metadata);
+    assert!(
+        matches!(docs, Err(VectorStoreError::MissingIdError(reason)) if reason == "missing metadata")
+    );
+    let invalid = VectorSearchResult::<String>::project_json(0.5, "a".into(), || Ok(Value::Null));
+    assert!(matches!(invalid, Err(VectorStoreError::JsonError(_))));
+}

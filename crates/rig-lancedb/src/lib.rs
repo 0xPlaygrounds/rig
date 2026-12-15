@@ -28,7 +28,7 @@ use rig_core::{
     embeddings::Embedding,
     vector_store::{
         InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError, flatten_embedded,
-        request::{FilterError, SearchFilter, VectorSearchRequest},
+        request::{FilterError, InfixFilter, SearchFilter, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
 };
@@ -156,52 +156,34 @@ impl<'de> serde::Deserialize<'de> for LanceDBFilter {
     }
 }
 
-fn zip_result(
-    l: Result<String, FilterError>,
-    r: Result<String, FilterError>,
-) -> Result<(String, String), FilterError> {
-    l.and_then(|l| r.map(|r| (l, r)))
-}
+impl InfixFilter for LanceDBFilter {
+    type Operand = serde_json::Value;
 
-impl SearchFilter for LanceDBFilter {
-    type Value = serde_json::Value;
-
-    fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(escape_value(value).map(|s| format!("{} = {s}", key.as_ref())))
+    fn compare(key: impl AsRef<str>, op: &'static str, value: Self::Operand) -> Self {
+        Self(escape_value(value).map(|s| format!("{} {op} {s}", key.as_ref())))
     }
 
-    fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(escape_value(value).map(|s| format!("{} > {s}", key.as_ref())))
-    }
-
-    fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(escape_value(value).map(|s| format!("{} < {s}", key.as_ref())))
-    }
-
-    fn and(self, rhs: Self) -> Self {
-        Self(zip_result(self.0, rhs.0).map(|(l, r)| format!("({l}) AND ({r})")))
-    }
-
-    fn or(self, rhs: Self) -> Self {
-        Self(zip_result(self.0, rhs.0).map(|(l, r)| format!("({l}) OR ({r})")))
+    fn join(self, op: &'static str, rhs: Self) -> Self {
+        Self(
+            self.0
+                .and_then(|l| rhs.0.map(|r| format!("({l}) {op} ({r})"))),
+        )
     }
 }
 
-fn escape_value(value: serde_json::Value) -> Result<String, FilterError> {
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace("'", "''"))
+}
+
+fn escape_value(value: Value) -> Result<String, FilterError> {
     use serde_json::Value::*;
 
     match value {
         Null => Ok("NULL".into()),
         Bool(b) => Ok(b.to_string()),
         Number(n) => Ok(n.to_string()),
-        String(s) => Ok(format!("'{}'", s.replace("'", "''"))),
-        Array(xs) => Ok(format!(
-            "({})",
-            xs.into_iter()
-                .map(escape_value)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+        String(s) => Ok(quoted(&s)),
+        Array(xs) => Ok(format!("({})", escaped_list(xs, ", ")?)),
         Object(_) => Err(FilterError::TypeError(
             "objects not supported in SQLite backend".into(),
         )),
@@ -209,9 +191,9 @@ fn escape_value(value: serde_json::Value) -> Result<String, FilterError> {
 }
 
 /// `values` as comma-separated SQL literals, or the first escaping error.
-fn escaped_list(values: Vec<serde_json::Value>) -> Result<String, FilterError> {
+fn escaped_list(values: Vec<Value>, separator: &str) -> Result<String, FilterError> {
     let escaped: Result<Vec<_>, _> = values.into_iter().map(escape_value).collect();
-    Ok(escaped?.join(","))
+    Ok(escaped?.join(separator))
 }
 
 impl LanceDBFilter {
@@ -229,29 +211,19 @@ impl LanceDBFilter {
         if values.is_empty() {
             return Self(Ok("FALSE".to_owned()));
         }
-        Self(escaped_list(values).map(|xs| format!("{key} IN ({xs})")))
+        Self(escaped_list(values, ",").map(|xs| format!("{key} IN ({xs})")))
     }
 
     /// Matches `key` against a case-sensitive SQL `LIKE` pattern.
-    pub fn like<S>(key: &str, pattern: S) -> Self
-    where
-        S: AsRef<str>,
-    {
-        Self(
-            escape_value(serde_json::Value::String(pattern.as_ref().into()))
-                .map(|pat| format!("{key} LIKE {pat}")),
-        )
+    pub fn like<S: AsRef<str>>(key: &str, pattern: S) -> Self {
+        let pattern = quoted(pattern.as_ref());
+        Self(Ok(format!("{key} LIKE {pattern}")))
     }
 
     /// Matches `key` against a case-insensitive `LIKE` pattern.
-    pub fn ilike<S>(key: &str, pattern: S) -> Self
-    where
-        S: AsRef<str>,
-    {
-        Self(
-            escape_value(serde_json::Value::String(pattern.as_ref().into()))
-                .map(|pat| format!("{key} ILIKE {pat}")),
-        )
+    pub fn ilike<S: AsRef<str>>(key: &str, pattern: S) -> Self {
+        let pattern = quoted(pattern.as_ref());
+        Self(Ok(format!("{key} ILIKE {pattern}")))
     }
 
     /// Matches rows whose `key` is null.
@@ -266,12 +238,12 @@ impl LanceDBFilter {
 
     /// Matches list columns sharing at least one element with `values`.
     pub fn array_has_any(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        Self(escaped_list(values).map(|xs| format!("array_has_any({key}, ARRAY[{xs}])")))
+        Self(escaped_list(values, ",").map(|xs| format!("array_has_any({key}, ARRAY[{xs}])")))
     }
 
     /// Matches list columns containing every element of `values`.
     pub fn array_has_all(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        Self(escaped_list(values).map(|xs| format!("array_has_all({key}, ARRAY[{xs}])")))
+        Self(escaped_list(values, ",").map(|xs| format!("array_has_all({key}, ARRAY[{xs}])")))
     }
 
     /// Matches list columns holding exactly `length` elements.
@@ -478,10 +450,10 @@ impl ProjectedIndex for LanceDbVectorIndex {
             .await?
             .into_iter()
             .map(|value| {
-                P::project(
+                P::project_json(
                     distance(&value, &self.id_field)?,
                     self.row_id(&value)?,
-                    || Ok(rig_core::json_utils::from_value(&value)?),
+                    || Ok(value),
                 )
             })
             .collect()

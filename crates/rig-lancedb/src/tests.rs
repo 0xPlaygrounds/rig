@@ -270,3 +270,14 @@ fn list_predicates_share_one_rendering_of_their_values() -> anyhow::Result<()> {
     anyhow::ensure!(F::array_has_all("k", unescapable).into_inner().is_err());
     Ok(())
 }
+
+#[test]
+fn escaped_predicates_keep_nested_spacing_and_propagate_errors() -> anyhow::Result<()> {
+    use crate::LanceDBFilter as F;
+    let condition = F::like("name", "a'b%").and(F::eq("pair", json!([1, "x'y"])));
+    anyhow::ensure!(condition.into_inner()? == "(name LIKE 'a''b%') AND (pair = (1, 'x''y'))");
+    let unsupported = F::lt("key", json!([1, {}]));
+    let fallback = F::ilike("name", "x");
+    anyhow::ensure!(fallback.or(unsupported).into_inner().is_err());
+    Ok(())
+}

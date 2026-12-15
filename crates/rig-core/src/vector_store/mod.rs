@@ -248,6 +248,18 @@ pub trait SearchProjection: sealed::Projection + Sized {
         id: String,
         decode: impl FnOnce() -> Result<Self::Document, VectorStoreError>,
     ) -> Result<Self, VectorStoreError>;
+
+    /// Decodes a JSON document with [`crate::json_utils::from_value`]. ID-only
+    /// searches invoke neither the metadata conversion nor the decoder.
+    fn project_json(
+        score: f64,
+        id: String,
+        metadata: impl FnOnce() -> Result<Value, VectorStoreError>,
+    ) -> Result<Self, VectorStoreError> {
+        Self::project(score, id, || {
+            Ok(crate::json_utils::from_value(&metadata()?)?)
+        })
+    }
 }
 
 impl<T: DeserializeOwned> SearchProjection for VectorSearchResult<T> {
@@ -294,17 +306,13 @@ impl<I: ProjectedIndex> VectorStoreIndex for I {
     }
 }
 
-impl<T, F> Tool for T
+impl<T: VectorStoreIndex> Tool for T
 where
-    F: SearchFilter<Value = serde_json::Value>
-        + WasmCompatSend
-        + WasmCompatSync
-        + serde::de::DeserializeOwned,
-    T: VectorStoreIndex<Filter = F>,
+    T::Filter: SearchFilter<Value = Value> + DeserializeOwned,
 {
     const NAME: &'static str = "search_vector_store";
     type Error = VectorStoreError;
-    type Args = VectorSearchRequest<F>;
+    type Args = VectorSearchRequest<T::Filter>;
     type Output = Vec<VectorSearchResult<Value>>;
 
     fn description(&self) -> String {
