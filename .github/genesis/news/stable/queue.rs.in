@@ -1,0 +1,65 @@
+use crate::{Checkpoint, Desk, Update, decide, prepare, spec};
+use rig_agent::run::{AgentRun, AgentRunStep, PreparedRequest};
+use rig_core::{
+    completion::{CompletionRequest, Message, Usage},
+    operation::Completion,
+    streaming::Streamed,
+};
+use std::sync::Arc;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+pub struct Job {
+    pub messages: Vec<Message>,
+    pub bills: Vec<Usage>,
+}
+
+/// Settle the sole remaining proposal without dispatching the next request.
+pub fn enqueue(
+    checkpoint: Vec<u8>,
+    call_id: String,
+    approve: bool,
+    desk: &mut dyn Desk,
+) -> Result<Job, Error> {
+    let state = decide(desk, &checkpoint, &call_id, approve, true)?;
+    Ok(Job {
+        messages: state.run.full_history(),
+        bills: state.into_bills(),
+    })
+}
+
+// Keep the entire results message, including any correction, as the prompt.
+fn start(mut messages: Vec<Message>) -> Result<(AgentRun, PreparedRequest), Error> {
+    let prompt = messages.pop().ok_or("empty newsroom job")?;
+    let history = messages.into_iter().map(Arc::new).collect();
+    let mut run = AgentRun::from_spec(&spec(), prompt, Some(history));
+    let AgentRunStep::CallModel {
+        prompt, history, ..
+    } = run.next_step()?
+    else {
+        return Err("expected a model turn".into());
+    };
+    // No structured output or forced tool choice depends on model capabilities.
+    let prepared = prepare(prompt, &history, &Default::default())?;
+    Ok((run, prepared))
+}
+
+/// Prepare the job for host dispatch without modifying it.
+pub fn request(job: &Job) -> Result<CompletionRequest, Error> {
+    Ok(start(job.messages.clone())?.1.request)
+}
+
+/// Consume the host's stream for this job, stopping at an answer or fresh review.
+pub async fn receive(
+    job: Job,
+    stream: Streamed<Completion>,
+    desk: &mut dyn Desk,
+) -> Result<Update, Error> {
+    let (run, prepared) = start(job.messages)?;
+    Checkpoint {
+        run,
+        prior_bills: job.bills,
+    }
+    .receive(stream, prepared.policy, desk)
+    .await
+}

@@ -222,8 +222,9 @@ fn exercise(
         let Some((starts, release)) = waves.next() else {
             panic!("{label} extra wait: {:?}", tool.log)
         };
+        // Handlers yield once between the dispatch hook and the tool body.
+        expected.extend(starts.iter().copied().map(Dispatch));
         for i in starts {
-            expected.push(Dispatch(i));
             if mode != Mode::Stop || i != 1 {
                 expected.push(Body(i));
             }

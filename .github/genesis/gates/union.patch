@@ -1,0 +1,267 @@
+diff --git a/crates/rig-ecs/src/stage.rs b/crates/rig-ecs/src/stage.rs
+index 42d7febf560d24e199c93ee962897ae8f55d7537..0f44b3eec03f43e08fd353cd723a55515ecfa6fa 100644
+--- a/crates/rig-ecs/src/stage.rs
++++ b/crates/rig-ecs/src/stage.rs
+@@ -77 +77 @@ use super::tools::{
+-    CallHandler, Footprint, InReply, OriginalCall, Serves, ToolRequest, ToolStarts, complete_calls,
++    CallHandler, Footprint, InReply, Serves, ToolRequest, ToolStarts, complete_calls,
+@@ -82,3 +82,3 @@ use super::turn::{
+-    carry_on_called, commit_replies, commit_turn_calls, end_turns, feed, is_reply_call,
+-    judge_failures, keeps_settled, model_pool, replacement_slots, route_calls, skip_steered,
+-    stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
++    carry_on_called, commit_replies, commit_turn_calls, end_turns, feed, judge_failures,
++    keeps_settled, model_pool, reply_order, route_calls, skip_steered, stop_calls, stream_partials,
++    stream_reply, wait_in_order, write_unstreamed,
+@@ -665 +665,2 @@ pub struct EffectRecorded(pub EffectRecord);
+-/// then, so Gate sees each call when it is about to run.
++/// then. Start rechecks conflicts after Gate can link replacements, but
++/// only a later Gate can release a waiting call.
+@@ -667 +668 @@ pub struct EffectRecorded(pub EffectRecord);
+-#[component(storage = "SparseSet", on_remove = moved::<Waiting>)]
++#[component(storage = "SparseSet", on_remove = released_wait)]
+@@ -670,0 +672,16 @@ pub struct Waiting;
++/// Identifies waits the kernel can release even after a replacement loses
++/// its last reply position. A plugin can put `Waiting` on its own effect.
++#[derive(Component)]
++#[component(storage = "SparseSet")]
++pub(crate) struct ReplyWait;
++
++fn released_wait(mut world: DeferredWorld, context: HookContext) {
++    if world.get::<ReplyWait>(context.entity).is_some() {
++        world
++            .commands()
++            .entity(context.entity)
++            .try_remove::<ReplyWait>();
++    }
++    moved::<Waiting>(world, context);
++}
++
+@@ -1300,0 +1318,11 @@ fn start(
++    waiting: Query<
++        (Entity, &Decision, Option<&CallOf>),
++        (
++            PendingDecision,
++            With<ToolRequest>,
++            With<Waiting>,
++            With<ReplyWait>,
++            Without<Interrupted>,
++            Without<SupersededBy>,
++        ),
++    >,
+@@ -1302 +1330 @@ fn start(
+-        Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
++        Query<(Entity, &TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
+@@ -1321,0 +1350,25 @@ fn start(
++    // A gate may have changed a link anywhere in a reply, including one
++    // that makes a later, otherwise unrelated call wait.
++    let order = reply_order(&turns, &replies);
++    let allowed = |entity, tool: bool, of: Option<&CallOf>| {
++        let entry = order.get(&entity);
++        if entry.is_some_and(|entry| entry.blocked) {
++            return false;
++        }
++        let Some((turn, &TurnOf(agent), _, _, ending)) = of.and_then(|of| turns.get(of.0).ok())
++        else {
++            return true;
++        };
++        let steered = tool
++            && entry.is_some_and(|entry| entry.positions.iter().any(|&(owner, _)| owner == turn))
++            && inboxes.user_steering(agent);
++        !steered && !ending.is_some_and(TurnOutcome::is_stopping)
++    };
++    // Replacing an existing link need not fire its add hook. Give a
++    // newly free call a Gate pass instead of starting it unseen.
++    if let Some((entity, ..)) = waiting
++        .iter()
++        .find(|(entity, decision, of)| !decision.is_decided() && allowed(*entity, true, *of))
++    {
++        passes.moved::<Waiting>(entity);
++    }
+@@ -1330,14 +1383,3 @@ fn start(
+-            if item.message || item.decision.is_decided() {
+-                return false;
+-            }
+-            let Some((&TurnOf(agent), state, calls, ending)) =
+-                item.of.and_then(|of| turns.get(of.0).ok())
+-            else {
+-                return true;
+-            };
+-            let steered = item.tool.is_some()
+-                && state.reply.is_some_and(|reply| {
+-                    inboxes.user_steering(agent)
+-                        && is_reply_call(item.entity, reply, calls, &replies)
+-                });
+-            !steered && !ending.is_some_and(TurnOutcome::is_stopping)
++            !item.message
++                && !item.decision.is_decided()
++                && allowed(item.entity, item.tool.is_some(), item.of)
+@@ -1359,9 +1400,0 @@ fn start(
+-        let tools = changing.filter(|item| item.tool.is_some());
+-        let replacements = replacement_slots(
+-            tools
+-                .clone()
+-                .filter(|item| item.supersedes)
+-                .map(|item| item.entity),
+-            &turns,
+-            &replies,
+-        );
+@@ -1369,5 +1401,0 @@ fn start(
+-        let mut mark = |agent, original: &OriginalCall| {
+-            if let Ok(mut conversation) = conversations.get_mut(agent) {
+-                mark_call(&mut conversation, original, None);
+-            }
+-        };
+@@ -1375,4 +1403,9 @@ fn start(
+-        for item in tools {
+-            if let Some(slots) = replacements.get(&item.entity) {
+-                for &(agent, original) in slots {
+-                    mark(agent, original);
++        for item in changing.filter(|item| item.tool.is_some()) {
++            let Some(entry) = order.get(&item.entity) else {
++                continue;
++            };
++            for &(turn, original) in &entry.positions {
++                if let Ok((_, &TurnOf(agent), ..)) = turns.get(turn)
++                    && let Ok(mut conversation) = conversations.get_mut(agent)
++                {
++                    mark_call(&mut conversation, original, None);
+@@ -1380,7 +1412,0 @@ fn start(
+-            } else if let Some(original) = item.original
+-                && let Some((&TurnOf(agent), state, _, _)) =
+-                    item.of.and_then(|of| turns.get(of.0).ok())
+-                && state.reply.is_some()
+-                && state.reply == item.effect.parent
+-            {
+-                mark(agent, original);
+@@ -1533,2 +1558,0 @@ struct StartItem {
+-    original: Option<&'static OriginalCall>,
+-    supersedes: Has<Supersedes>,
+diff --git a/crates/rig-ecs/src/turn.rs b/crates/rig-ecs/src/turn.rs
+index 5fa89183c3d538725fa88e9a165c7188ffa035b6..d9bb6dbf8ea8c2eed3e850dd5150afbcc19061fc 100644
+--- a/crates/rig-ecs/src/turn.rs
++++ b/crates/rig-ecs/src/turn.rs
+@@ -18 +18 @@ use std::borrow::Cow;
+-use std::collections::{HashMap, HashSet};
++use std::collections::HashSet;
+@@ -72,2 +72,2 @@ use super::stage::{
+-    PendingDecision, Published, ReadyToSettle, Settled, Started, SupersededBy, Supersedes, Waiting,
+-    apply_decision, cancel, release, stop_running,
++    PendingDecision, Published, ReadyToSettle, ReplyWait, Settled, Started, SupersededBy,
++    Supersedes, Waiting, apply_decision, cancel, release, stop_running,
+@@ -2000,5 +2000,11 @@ fn reply_slots<'a>(
+-/// Index only changing replacements. A winner need not belong to the turn
+-/// or even to the agent whose reply it answers.
+-pub(crate) fn replacement_slots<'a>(
+-    replacements: impl Iterator<Item = Entity>,
+-    turns: &Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
++/// The positions one unstarted call answers, and whether any reply blocks it.
++#[derive(Default)]
++pub(crate) struct ReplyOrder<'a> {
++    pub(crate) positions: Vec<(Entity, &'a OriginalCall)>,
++    pub(crate) blocked: bool,
++}
++
++/// Resolves each running reply in order. Each winner contributes its footprint
++/// at its first position per reply, but owes a result at every position.
++pub(crate) fn reply_order<'a>(
++    turns: &Query<(Entity, &TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
+@@ -2006,8 +2012,18 @@ pub(crate) fn replacement_slots<'a>(
+-) -> HashMap<Entity, Vec<(Entity, &'a OriginalCall)>> {
+-    let mut owners: HashMap<_, Vec<_>> = replacements.map(|entity| (entity, Vec::new())).collect();
+-    if !owners.is_empty() {
+-        for (&TurnOf(agent), state, calls, _) in turns {
+-            let Some(reply) = state.reply else { continue };
+-            for slot in reply_slots(reply, calls, replies) {
+-                if let Some(slots) = owners.get_mut(&slot.call.entity) {
+-                    slots.push((agent, slot.original));
++) -> EntityIndexMap<ReplyOrder<'a>> {
++    let anything = Touches::default();
++    let mut order = EntityIndexMap::<ReplyOrder<'a>>::new();
++    for (turn, _, state, calls, _) in turns {
++        let Some(reply) = state.reply else { continue };
++        let mut earlier = Vec::new();
++        let mut seen = EntityHashSet::new();
++        for ReplySlot { call, original, .. } in reply_slots(reply, calls, replies) {
++            if call.settled {
++                continue;
++            }
++            let first = seen.insert(call.entity);
++            let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
++            if !call.started && call.outcome.is_none() {
++                let entry = order.entry(call.entity).or_default();
++                entry.positions.push((turn, original));
++                if first {
++                    entry.blocked |= footprint.must_wait(earlier.iter().copied());
+@@ -2015,0 +2032,3 @@ pub(crate) fn replacement_slots<'a>(
++            if first {
++                earlier.push(footprint);
++            }
+@@ -2018,12 +2037 @@ pub(crate) fn replacement_slots<'a>(
+-    owners
+-}
+-
+-/// Whether `entity` is an active call of `reply` (following [`SupersededBy`])
+-/// among `calls`.
+-pub(crate) fn is_reply_call(
+-    entity: Entity,
+-    reply: EffectId,
+-    calls: &Calls,
+-    replies: &Query<ReplyCall, With<Decision>>,
+-) -> bool {
+-    reply_slots(reply, calls, replies).any(|slot| slot.call.entity == entity)
++    order
+@@ -2042 +2050 @@ pub(crate) fn wait_in_order(
+-    turns: Query<(&Turn, &Calls)>,
++    turns: Query<(Entity, &TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
+@@ -2043,0 +2052,12 @@ pub(crate) fn wait_in_order(
++    waiting: Query<
++        Entity,
++        (
++            With<Waiting>,
++            With<ReplyWait>,
++            With<ToolRequest>,
++            Without<Started>,
++            Without<Settled>,
++            Without<Outcome>,
++            Without<SupersededBy>,
++        ),
++    >,
+@@ -2046,23 +2066,4 @@ pub(crate) fn wait_in_order(
+-    let anything = Touches::default();
+-    let mut waits = EntityIndexMap::new();
+-    for (state, calls) in &turns {
+-        let Some(reply) = state.reply else {
+-            continue;
+-        };
+-        let mut earlier = Vec::new();
+-        let mut seen = HashSet::new();
+-        for ReplySlot { call, .. } in reply_slots(reply, calls, &replies) {
+-            // A winner answering multiple positions must never conflict with itself.
+-            if call.settled || !seen.insert(call.entity) {
+-                continue;
+-            }
+-            let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
+-            if !call.started && call.outcome.is_none() {
+-                // A shared writer is eligible only when every reply releases it.
+-                let blocked = footprint.must_wait(earlier.iter().copied());
+-                if call.waiting || blocked {
+-                    let (_, required) = waits.entry(call.entity).or_insert((call.waiting, false));
+-                    *required |= blocked;
+-                }
+-            }
+-            earlier.push(footprint);
++    let order = reply_order(&turns, &replies);
++    for entity in &waiting {
++        if !order.contains_key(&entity) {
++            commands.entity(entity).try_remove::<Waiting>();
+@@ -2071,4 +2072,6 @@ pub(crate) fn wait_in_order(
+-    for (entity, (waiting, required)) in waits {
+-        if waiting != required {
+-            if required {
+-                commands.entity(entity).try_insert(Waiting);
++    for (entity, entry) in order {
++        if let Ok(call) = replies.get(entity)
++            && call.waiting != entry.blocked
++        {
++            if entry.blocked {
++                commands.entity(entity).try_insert((Waiting, ReplyWait));

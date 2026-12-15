@@ -178,7 +178,6 @@ jobs:
           files=(crates/rig-ecs/src/{restore,stage,tools,turn}.rs crates/rig-core/src/conversation/mod.rs)
           suite=crates/rig-ecs/src/restore/tests.rs
           fail=0
-          printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/head.tsv"
           cp "$suite" "$RUNNER_TEMP/suite.rs"
           printf '\n' >> "$suite"
           cat "$src/fixture/ledger.rs.in" >> "$suite"
@@ -186,32 +185,38 @@ jobs:
           grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head.log" || fail=1
           test "$(grep -c 'ledger n=' "$out/head.log")" -eq 5 || fail=1
           cp "$RUNNER_TEMP/suite.rs" "$suite"
-          for probe in startcut identity; do
-            printf '\n' >> "$suite"
-            cat "$src/fixture/$probe.rs.in" >> "$suite"
+          for arm in head ready union hybrid; do
+            patch="$src/gates/$arm.patch"
+            if [[ $arm != head ]]; then git apply --index --unidiff-zero "$patch"; fi
+            printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/$arm.tsv"
+            for probe in startcut identity chains late_link topology; do
+              printf '\n' >> "$suite"
+              cat "$src/fixture/$probe.rs.in" >> "$suite"
+            done
+            log="$out/$arm-topology.log"
+            cuts=(timeout 240s cargo test --locked -p rig-ecs --lib -- restore::tests::startcut_ restore::tests::identity_ a_writer_beyond_the_turns_call_count a_shared_writer_waits_while_either_turn an_admitted_writer_linked_in_gate restore::tests::topology_ --test-threads=1)
+            if [[ $arm == head ]]; then
+              if "${cuts[@]}" > "$log" 2>&1; then fail=1; fi
+              grep -Fq 'test result: FAILED. 11 passed; 3 failed; 0 ignored' "$log" || fail=1
+              grep -Fq 'left: ["write while look held", "look settled"]' "$log" || fail=1
+              grep -Fq 'former winner stranded' "$log" || fail=1
+              grep -Fq 'topology_a_late_earlier_writer_sends_the_later_read_back_through_gate ... FAILED' "$log" || fail=1
+              grep -Fq 'left: ["link", "read started", "writer started"' "$log" || fail=1
+            elif [[ $arm == ready ]]; then
+              if "${cuts[@]}" > "$log" 2>&1; then fail=1; fi
+              grep -Fq 'test result: FAILED. 13 passed; 1 failed; 0 ignored' "$log" || fail=1
+              grep -Fq '(waiting, started) before the plugin releases its own wait' "$log" || fail=1
+            else
+              "${cuts[@]}" > "$log" 2>&1 || fail=1
+              grep -Fq 'test result: ok. 14 passed; 0 failed; 0 ignored' "$log" || fail=1
+            fi
+            cp "$RUNNER_TEMP/suite.rs" "$suite"
+            git update-index --refresh -- "$suite"
+            timeout 300s cargo test --locked -p rig-ecs --lib > "$out/$arm-suite.log" 2>&1 || fail=1
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/$arm-suite.log" || fail=1
+            if [[ $arm != head ]]; then git apply -R --index --unidiff-zero "$patch"; fi
+            git diff HEAD --exit-code
           done
-          cuts=(timeout 240s cargo test --locked -p rig-ecs --lib -- restore::tests::startcut_ restore::tests::identity_ --test-threads=1)
-          log="$out/head-starts.log"
-          "${cuts[@]}" > "$log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$log" || fail=1
-          cp "$RUNNER_TEMP/suite.rs" "$suite"
-          printf '\n' >> "$suite"
-          cat "$src/fixture/chains.rs.in" >> "$suite"
-          log="$out/chains.log"
-          timeout 240s cargo test --locked -p rig-ecs --lib -- a_writer_beyond_the_turns_call_count a_shared_writer_waits_while_either_turn --test-threads=1 > "$log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored' "$log" || fail=1
-          cp "$RUNNER_TEMP/suite.rs" "$suite"
-          printf '\n' >> "$suite"
-          cat "$src/fixture/late_link.rs.in" >> "$suite"
-          log="$out/linked.log"
-          if timeout 240s cargo test --locked -p rig-ecs --lib an_admitted_writer_linked_in_gate > "$log" 2>&1; then fail=1; fi
-          grep -Fq 'test result: FAILED. 0 passed; 1 failed; 0 ignored' "$log" || fail=1
-          grep -Fq 'left: ["write while look held", "look settled"]' "$log" || fail=1
-          cp "$RUNNER_TEMP/suite.rs" "$suite"
-          git update-index --refresh -- "$suite"
-          timeout 300s cargo test --locked -p rig-ecs --lib > "$out/head-suite.log" 2>&1 || fail=1
-          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/head-suite.log" || fail=1
-          git diff HEAD --exit-code
           exit "$fail"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -286,6 +291,8 @@ jobs:
           sed -i '/let pending = earlier.iter().filter_map(|slot| {/a\                        if matches!(slot, Active(Some(_), _)) { return None; }' "$driver"
           if timeout 240s cargo test --locked -p rig-agent --lib agent::engine::batch::changing_predecessor > "$out/mutant.log" 2>&1; then fail=1; fi
           grep -Fq 'blocked n=5 cap=3' "$out/mutant.log" || fail=1
+          grep -Fq 'left: [Dispatch(0), Dispatch(1), Dispatch(3)' "$out/mutant.log" || fail=1
+          grep -Fq 'right: [Dispatch(0), Dispatch(1), Dispatch(4)' "$out/mutant.log" || fail=1
           grep -Fq 'test result: FAILED. 0 passed; 1 failed' "$out/mutant.log" || fail=1
           cp "$RUNNER_TEMP/before.rs" "$driver"
           git update-index --refresh -- "$driver"
@@ -338,13 +345,15 @@ jobs:
           fail=0
           for arm in core stable lens turn; do
             pkg="news-$arm"
-            sources=("$pkg/src/lib.rs")
+            sources=("$pkg/src/lib.rs" "$pkg/src/queue.rs")
             if [[ -f "kernel-$arm/src/lib.rs" ]]; then sources+=("kernel-$arm/src/lib.rs"); fi
             printf '%s\0' "${sources[@]}" | "$meter" --top=0 > "$out/$arm.tsv"
             cargo tree --locked --edges normal -p "$pkg" > "$out/$arm.tree"
             timeout 300s cargo check --locked --lib -p "$pkg" > "$out/$arm-check.log" 2>&1 || fail=1
-            timeout 300s cargo test --locked -p "$pkg" --test review -- --nocapture --test-threads=1 > "$out/$arm.log" 2>&1 || fail=1
+            timeout 300s cargo test --locked -p "$pkg" --test review -- --skip queue_oracle:: --nocapture --test-threads=1 > "$out/$arm.log" 2>&1 || fail=1
             grep -Fq 'test result: ok. 9 passed; 0 failed; 0 ignored' "$out/$arm.log" || fail=1
+            timeout 180s cargo test --locked -p "$pkg" --test review -- queue_oracle:: --nocapture --test-threads=1 > "$out/$arm-queue.log" 2>&1 || fail=1
+            grep -Fq 'test result: ok. 5 passed; 0 failed; 0 ignored' "$out/$arm-queue.log" || fail=1
           done
           exit "$fail"
       - uses: actions/upload-artifact@v4

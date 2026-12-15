@@ -36,12 +36,10 @@ futures = 'futures = "=0.3.34"\n'
 json = 'serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }\n'
 for arm in ['stable', 'core', 'turn', 'lens']:
     participant = src / arm
-    dependencies = json
+    dependencies = json + futures + serde
     if arm == 'stable':
-        dependencies += futures + f'rig-agent = {{ path = "{agent}", default-features = false }}\n'
-    elif arm == 'core':
-        dependencies += futures + serde
-    else:
+        dependencies += f'rig-agent = {{ path = "{agent}", default-features = false }}\n'
+    elif arm in ('lens', 'turn'):
         crate(f'kernel-{arm}', 'kernel', participant / 'kernel.rs.in', futures + serde)
         dependencies += f'kernel = {{ path = "../kernel-{arm}", package = "kernel-{arm}" }}\n'
     dependencies += f'''[dev-dependencies]
@@ -50,6 +48,8 @@ futures = "=0.3.34"
 http = "1"
 tokio = {{ version = "1", features = ["rt", "time"] }}'''
     package = crate(f'news-{arm}', 'news', participant / 'news.rs.in', dependencies)
+    shutil.copyfile(participant / 'queue.rs.in', package / 'src/queue.rs')
     (package / 'tests').mkdir()
-    shutil.copyfile(src / 'review.rs.in', package / 'tests/review.rs')
+    (package / 'tests/review.rs').write_text(
+        (src / 'review.rs.in').read_text() + '\n' + (src / 'queue-oracle.rs.in').read_text())
 (work / 'Cargo.toml').write_text('[workspace]\nresolver = "3"\nmembers = ["news-*", "kernel-*"]\n')

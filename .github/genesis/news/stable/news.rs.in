@@ -2,18 +2,22 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use rig_agent::run::{
-    AgentRun, AgentRunStep, ExecCall, ModelTurn, ModelTurnOutcome, PendingToolCall, RunSpec,
-    prepare_request,
+    AgentRun, AgentRunStep, ExecCall, ModelTurn, ModelTurnOutcome, PendingToolCall,
+    PreparedRequest, RunSpec, TurnPolicy, prepare_request,
 };
 use rig_core::{
     DynModel,
-    completion::{Effort, GenerationOptions, Message, ToolDefinition, Usage},
+    completion::{Effort, GenerationOptions, Message, ProviderCapabilities, ToolDefinition, Usage},
     message::ToolName,
     operation::Completion,
-    streaming::{Item, StreamEvent},
+    streaming::{Item, StreamEvent, Streamed},
     tool::{ToolOutput, ToolResult},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+pub mod queue;
+use queue::Error;
 
 pub trait Desk {
     fn show(&mut self, fragment: &str);
@@ -50,7 +54,35 @@ pub struct Update {
     pub total: Usage,
 }
 
-type Error = Box<dyn std::error::Error + Send + Sync>;
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    run: AgentRun,
+    prior_bills: Vec<Usage>,
+}
+
+fn spec() -> RunSpec {
+    RunSpec {
+        max_turns: Some(2),
+        options: GenerationOptions::default().reasoning(Effort::Medium),
+        ..RunSpec::default()
+    }
+}
+
+fn prepare(
+    prompt: Arc<Message>,
+    history: &[Arc<Message>],
+    capabilities: &ProviderCapabilities,
+) -> Result<PreparedRequest, Error> {
+    Ok(prepare_request(
+        &spec(),
+        capabilities,
+        Arc::unwrap_or_clone(prompt),
+        history,
+        vec![Arc::new(publish_tool()?)],
+        None,
+        None,
+    )?)
+}
 
 fn publish_tool() -> Result<ToolDefinition, Error> {
     Ok(ToolDefinition::new(
@@ -90,11 +122,15 @@ fn decide(
     checkpoint: &[u8],
     call_id: &str,
     approve: bool,
-) -> Result<AgentRun, Error> {
-    let mut run: AgentRun = serde_json::from_slice(checkpoint)?;
-    let AgentRunStep::CallTools { calls } = run.next_step()? else {
+    require_last: bool,
+) -> Result<Checkpoint, Error> {
+    let mut state: Checkpoint = serde_json::from_slice(checkpoint)?;
+    let AgentRunStep::CallTools { calls } = state.run.next_step()? else {
         return Err("not a review checkpoint".into());
     };
+    if require_last && calls.len() != 1 {
+        return Err("other proposals still outstanding".into());
+    }
     let call = calls
         .into_iter()
         .find_map(|pending| match pending {
@@ -107,8 +143,8 @@ fn decide(
     } else {
         ToolResult::skipped("Declined by editor")
     };
-    run.answer(call.answer(result))?;
-    Ok(run)
+    state.run.answer(call.answer(result))?;
+    Ok(state)
 }
 
 /// Start a conversation or settle one outstanding proposal, then stop for review or an answer.
@@ -117,67 +153,79 @@ pub async fn advance(
     desk: &mut dyn Desk,
     action: Action,
 ) -> Result<Update, Error> {
-    let spec = RunSpec {
-        max_turns: Some(2),
-        options: GenerationOptions::default().reasoning(Effort::Medium),
-        ..RunSpec::default()
-    };
-    let mut run = match action {
-        Action::Draft(prompt) => AgentRun::from_spec(&spec, Message::user(prompt), None),
+    let mut state = match action {
+        Action::Draft(prompt) => Checkpoint {
+            run: AgentRun::from_spec(&spec(), Message::user(prompt), None),
+            prior_bills: Vec::new(),
+        },
         Action::Decide {
             checkpoint,
             call_id,
             approve,
-        } => decide(desk, &checkpoint, &call_id, approve)?,
+        } => decide(desk, &checkpoint, &call_id, approve, false)?,
     };
 
-    let mut step = run.next_step()?;
-    if let AgentRunStep::CallModel {
-        prompt, history, ..
-    } = step
-    {
-        let prepared = prepare_request(
-            &spec,
-            &model.capabilities().completion,
-            Arc::unwrap_or_clone(prompt),
-            &history,
-            vec![Arc::new(publish_tool()?)],
-            None,
-            None,
-        )?;
-        let mut stream = model.stream(prepared.request)?;
+    match state.run.next_step()? {
+        AgentRunStep::CallModel {
+            prompt, history, ..
+        } => {
+            let prepared = prepare(prompt, &history, &model.capabilities().completion)?;
+            state
+                .receive(model.stream(prepared.request)?, prepared.policy, desk)
+                .await
+        }
+        step => state.update(step),
+    }
+}
+
+impl Checkpoint {
+    async fn receive(
+        mut self,
+        mut stream: Streamed<Completion>,
+        policy: TurnPolicy,
+        desk: &mut dyn Desk,
+    ) -> Result<Update, Error> {
         while let Some(item) = stream.next().await {
             if let Item::Event(StreamEvent::Text { text, .. }) = item?
                 && !text.is_empty()
             {
-                run.record_answer_forwarded();
+                self.run.record_answer_forwarded();
                 desk.show(&text);
             }
         }
-        let turn = ModelTurn::from_response(stream.finish().await?, prepared.policy);
-        if !matches!(run.model_response(turn)?, ModelTurnOutcome::Continue { .. }) {
+        let turn = ModelTurn::from_response(stream.finish().await?, policy);
+        if !matches!(
+            self.run.model_response(turn)?,
+            ModelTurnOutcome::Continue { .. }
+        ) {
             return Err("unexpected release note tool call".into());
         }
-        step = run.next_step()?;
+        let step = self.run.next_step()?;
+        self.update(step)
     }
 
-    let page = match step {
-        AgentRunStep::CallTools { calls } => Page::Review {
-            pending: calls.into_iter().map(proposal).collect::<Result<_, _>>()?,
-            checkpoint: serde_json::to_vec(&run)?,
-        },
-        AgentRunStep::Done(reply) => Page::Finished {
-            answer: reply.output(),
-        },
-        AgentRunStep::CallModel { .. } => return Err("unexpected additional request".into()),
-    };
-    Ok(Update {
-        page,
-        bills: run
-            .completion_calls()
+    fn into_bills(mut self) -> Vec<Usage> {
+        self.prior_bills
+            .extend(self.run.completion_calls().iter().map(|call| call.usage));
+        self.prior_bills
+    }
+
+    fn update(self, step: AgentRunStep) -> Result<Update, Error> {
+        let page = match step {
+            AgentRunStep::CallTools { calls } => Page::Review {
+                pending: calls.into_iter().map(proposal).collect::<Result<_, _>>()?,
+                checkpoint: serde_json::to_vec(&self)?,
+            },
+            AgentRunStep::Done(reply) => Page::Finished {
+                answer: reply.output(),
+            },
+            AgentRunStep::CallModel { .. } => return Err("unexpected additional request".into()),
+        };
+        let bills = self.into_bills();
+        let total = bills
             .iter()
-            .map(|call| call.usage)
-            .collect(),
-        total: run.usage(),
-    })
+            .copied()
+            .fold(Usage::default(), std::ops::Add::add);
+        Ok(Update { page, bills, total })
+    }
 }

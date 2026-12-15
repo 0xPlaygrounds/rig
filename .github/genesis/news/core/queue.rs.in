@@ -1,0 +1,60 @@
+//! Settle a batch locally and let the caller schedule the next model turn.
+
+use crate::{Desk, PUBLISH, Review, Update, receive_turn};
+use rig_core::{
+    completion::{CompletionRequest, Effort, Message, ToolDefinition, Usage},
+    message::ToolName,
+    operation::Completion,
+    streaming::Streamed,
+};
+use serde_json::json;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// The conversation to dispatch and the bills for all prior turns.
+pub struct Job {
+    pub messages: Vec<Message>,
+    pub bills: Vec<Usage>,
+}
+
+/// Settle the sole remaining proposal. Reject any other decision before publishing.
+pub fn enqueue(
+    checkpoint: Vec<u8>,
+    call_id: String,
+    approve: bool,
+    desk: &mut dyn Desk,
+) -> Result<Job, Error> {
+    let mut review: Review = serde_json::from_slice(&checkpoint)?;
+    if review.pending().count() != 1 {
+        return Err("expected one outstanding proposal".into());
+    }
+    review.decide(&call_id, approve, desk)?;
+    review.close()
+}
+
+/// Prepare the full conversation, including any correction, without dispatching it.
+pub fn request(job: &Job) -> Result<CompletionRequest, Error> {
+    let publish = ToolDefinition::new(
+        ToolName::new(PUBLISH)?,
+        "Post one release note.",
+        json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": false
+        }),
+    );
+    Ok(CompletionRequest::from(job.messages.clone())
+        .reasoning(Effort::Medium)
+        .tool(publish))
+}
+
+/// Display and bill the supplied stream for this job. Return a new proposal
+/// to the inbox without publishing it. Stream errors propagate without retry.
+pub async fn receive(
+    job: Job,
+    stream: Streamed<Completion>,
+    desk: &mut dyn Desk,
+) -> Result<Update, Error> {
+    receive_turn(job, stream, desk, 1).await
+}

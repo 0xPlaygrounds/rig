@@ -1,0 +1,677 @@
+mod queue_oracle {
+    use super::*;
+    use news::queue::{self, Job};
+    use rig_core::message::{AssistantContent, StopReason, UserContent};
+
+    const EDIT: S = "Night desk: replace \"weekly\" with \"daily\".\nKeep the ☕.";
+    const FIRST: Case = Case {
+        tag: "night_a",
+        prompt: "Draft two notes for 9.3.",
+        intro: &["My ", "suggestions:"],
+        posts: &[
+            Post {
+                id: "toolu_Z71",
+                text: "New \"Export\" button",
+                receipt: None,
+            },
+            Post {
+                id: "toolu_A02",
+                text: "Weekly sync",
+                receipt: Some("morning:42\nβ"),
+            },
+        ],
+        meters: [Meter(29, Some(7), None, 13, Some(2)), BATCH.meters[1]],
+        ..BATCH
+    };
+    const AGAIN: Case = Case {
+        tag: "night_c",
+        intro: &["A correction", " ", "for approval:"],
+        posts: &[Post {
+            id: "toolu_C91",
+            text: "Daily sync ☕\nCorrected",
+            receipt: Some("night:\"300\" ✓ "),
+        }],
+        meters: [Meter(45, Some(0), Some(4), 17, Some(0)), BATCH.meters[1]],
+        ..FIRST
+    };
+    const LAST: Case = Case {
+        tag: "night_end",
+        intro: &["Correction ", "published."],
+        posts: &[],
+        meters: [Meter(57, Some(11), Some(0), 8, None), BATCH.meters[1]],
+        ..FIRST
+    };
+    const OUTSIDE: Case = Case {
+        tag: "foreign",
+        prompt: "Release the map update.",
+        intro: &["Try ", "this."],
+        posts: &[Post {
+            id: "toolu_Map8",
+            text: "Offline maps \\ terrain",
+            receipt: Some("external:6901"),
+        }],
+        meters: [Meter(14, None, Some(3), 9, Some(1)), BATCH.meters[1]],
+        ..FIRST
+    };
+    const REPLY: Case = Case {
+        tag: "desk_answer",
+        intro: &["Noted", "!"],
+        posts: &[],
+        meters: [Meter(36, Some(6), None, 5, None), BATCH.meters[1]],
+        ..FIRST
+    };
+
+    fn check_turn(m: &Message, c: Case) {
+        let Message::Assistant(a) = m else {
+            panic!("missing assistant turn")
+        };
+        let origin = a.origin.as_ref().expect("lost origin");
+        assert_eq!(origin.api.as_str(), "anthropic.messages");
+        assert_eq!(origin.provider, "anthropic");
+        assert_eq!(origin.model, MODEL);
+        assert_eq!(origin.response_model.as_deref(), Some(MODEL));
+        assert_eq!(origin.response_id.as_deref().unwrap(), c.id(0));
+        assert_eq!(
+            a.stop,
+            Some(if c.posts.is_empty() {
+                StopReason::Stop
+            } else {
+                StopReason::ToolUse
+            })
+        );
+        assert_eq!(a.text(), c.intro.concat());
+        let want = c.blocks(0);
+        assert_eq!(a.content.len(), want.len());
+        for (i, (block, native)) in a.content.iter().zip(&want).enumerate() {
+            assert_eq!(
+                block.native_item(),
+                Some(native),
+                "{}: missing or altered native block {i}",
+                c.tag
+            );
+            match (i, block) {
+                (0, AssistantContent::Reasoning(r)) => {
+                    assert!(!r.redacted);
+                    assert_eq!(r.text, format!("private:{}", c.id(0)));
+                }
+                (1, AssistantContent::Reasoning(r)) => assert!(r.redacted && r.text.is_empty()),
+                (2, AssistantContent::Text(_)) => {}
+                (i, AssistantContent::ToolCall(call)) if i >= 3 => {
+                    let p = c.posts[i - 3];
+                    assert_eq!(call.id.provider().unwrap().as_str(), p.id);
+                    assert_eq!(call.function.name.as_str(), "publish");
+                    assert_eq!(call.function.arguments_value(), json!({"text":p.text}));
+                }
+                _ => panic!("unexpected canonical block {i}"),
+            }
+        }
+    }
+    fn check_job(job: &Job, c: Case, edit: Option<S>) {
+        let [prompt, assistant, Message::User { content }] = job.messages.as_slice() else {
+            panic!("job must be user, assistant, one user result message")
+        };
+        assert_eq!(prompt, &Message::user(c.prompt));
+        check_turn(assistant, c);
+        assert_eq!(content.len(), c.posts.len() + usize::from(edit.is_some()));
+        for (part, p) in content.iter().zip(c.posts) {
+            let UserContent::ToolResult(result) = part else {
+                panic!("results must come first")
+            };
+            assert_eq!(result.call.provider().unwrap().as_str(), p.id);
+            assert_eq!(result.name.as_str(), "publish");
+            assert_eq!(result.is_error, p.receipt.is_none());
+            let literal: String = result
+                .content
+                .iter()
+                .map(|x| x.as_text().expect("receipt is literal text"))
+                .collect();
+            assert_eq!(literal, p.result());
+        }
+        if let Some(s) = edit {
+            assert_eq!(content.last(), Some(&UserContent::text(s)));
+        }
+        assert_eq!(job.bills.len(), 1);
+        check_bill(job.bills[0], c.meters[0].bill());
+    }
+    fn unpack(pair: Value, c: Case, edit: Option<S>) -> Job {
+        let (messages, bills): (Vec<Message>, Vec<Usage>) = serde_json::from_value(pair).unwrap();
+        let mut job = Job { messages, bills };
+        check_job(&job, c, None);
+        if let Some(s) = edit {
+            let Message::User { content } = job.messages.last_mut().unwrap() else {
+                panic!("no results")
+            };
+            content.push(UserContent::text(s));
+        }
+        check_job(&job, c, edit);
+        job
+    }
+    fn pack(job: Job, c: Case) -> Value {
+        check_job(&job, c, None);
+        let Job { messages, bills } = job;
+        json!([messages, bills])
+    }
+    fn checked_update(update: Update, turns: &[Case]) -> Vec<u8> {
+        assert_eq!(update.bills.len(), turns.len());
+        let mut total = Usage::new();
+        for (bill, c) in update.bills.into_iter().zip(turns) {
+            let expected = c.meters[0].bill();
+            check_bill(bill, expected);
+            total += expected;
+        }
+        check_bill(update.total, total);
+        let new = turns.last().unwrap();
+        match update.page {
+            Page::Finished { answer } if new.posts.is_empty() => {
+                assert_eq!(answer, new.intro.concat());
+                vec![]
+            }
+            Page::Review {
+                pending,
+                checkpoint,
+            } if new.posts.len() == 1 => {
+                assert!(!checkpoint.is_empty());
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].call_id, new.posts[0].id);
+                assert_eq!(pending[0].text, new.posts[0].text);
+                checkpoint
+            }
+            _ => panic!("wrong page after {}", new.tag),
+        }
+    }
+
+    // Prior turns are fixture specifications, never taken from Job or request data.
+    type Prior = (Case, Option<S>);
+    fn check_http(body: &Value, prior: &[Prior], reply: Case) {
+        if prior.is_empty() {
+            check_body(reply, 0, body, None);
+            return;
+        }
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["model"], MODEL);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"]["effort"], "medium");
+        assert!(body.get("system").is_none());
+        let [tool] = body["tools"].as_array().unwrap().as_slice() else {
+            panic!("need exactly publish")
+        };
+        assert_eq!(tool["name"], "publish");
+        let desc = tool["description"].as_str().unwrap();
+        assert!(!desc.trim().is_empty());
+        eprintln!("QUEUE_TOOL {} {desc:?}", reply.tag);
+        let schema = &tool["input_schema"];
+        for valid in ["Test release", "A \"quote\"\n☕"]
+            .into_iter()
+            .chain(reply.posts.iter().map(|p| p.text))
+        {
+            assert!(validate(schema, &json!({"text":valid})).is_ok());
+        }
+        for bad in [
+            json!({}),
+            json!("oops"),
+            json!([]),
+            json!(null),
+            json!(false),
+            json!(3),
+            json!({"text":12}),
+            json!({"text":null}),
+            json!({"text":[]}),
+            json!({"text":{}}),
+            json!({"text":true}),
+        ] {
+            assert!(
+                validate(schema, &bad).is_err(),
+                "bad publish schema accepts {bad}"
+            );
+        }
+        let m = body["messages"].as_array().unwrap();
+        assert_eq!(
+            m.len(),
+            1 + 2 * prior.len(),
+            "unexpected conversation: {m:?}"
+        );
+        assert_eq!(m[0]["role"], "user");
+        assert_eq!(text(&m[0]["content"]), prior[0].0.prompt);
+        for (turn, &(case, edit)) in prior.iter().enumerate() {
+            let assistant = &m[2 * turn + 1];
+            let user = &m[2 * turn + 2];
+            assert_eq!(assistant["role"], "assistant");
+            assert_eq!(user["role"], "user");
+            let blocks = assistant["content"].as_array().unwrap();
+            let want = case.blocks(0);
+            assert_eq!(blocks.len(), want.len(), "lost assistant blocks at {turn}");
+            for (i, (got, expected)) in blocks.iter().zip(&want).enumerate() {
+                for (key, value) in expected.as_object().unwrap() {
+                    assert_eq!(
+                        got.get(key),
+                        Some(value),
+                        "assistant turn {turn}, block {i}, {key}"
+                    );
+                }
+            }
+            let parts = user["content"].as_array().unwrap();
+            assert_eq!(
+                parts.len(),
+                case.posts.len() + usize::from(edit.is_some()),
+                "results/correction at {turn}"
+            );
+            for (part, p) in parts.iter().zip(case.posts) {
+                assert_eq!(part["type"], "tool_result");
+                assert_eq!(part["tool_use_id"], p.id);
+                assert_eq!(
+                    part.get("is_error").is_some_and(|v| v.as_bool().unwrap()),
+                    p.receipt.is_none()
+                );
+                assert_eq!(text(&part["content"]), p.result());
+            }
+            if let Some(s) = edit {
+                let tail = parts.last().unwrap();
+                assert_eq!(tail["type"], "text");
+                assert_eq!(tail["text"], s);
+            }
+        }
+    }
+    fn same_settings(a: &Value, b: &Value) {
+        for key in [
+            "output_config",
+            "thinking",
+            "max_tokens",
+            "tool_choice",
+            "temperature",
+            "top_p",
+            "top_k",
+            "stop_sequences",
+        ] {
+            assert_eq!(a.get(key), b.get(key), "changed {key}");
+        }
+        for key in ["description", "input_schema", "strict"] {
+            assert_eq!(
+                a["tools"][0].get(key),
+                b["tools"][0].get(key),
+                "changed publish {key}"
+            );
+        }
+    }
+
+    // Each invocation has its own model and counter. Slot 0 in Case is one
+    // independently scripted response, including on the second and third turns.
+    #[derive(Clone)]
+    struct Service {
+        host: Host,
+        prior: Vec<Prior>,
+        permission: Option<Post>,
+    }
+    impl Service {
+        fn new(reply: Case, prior: Vec<Prior>) -> Self {
+            let mut host = Host::new(reply);
+            host.begin(Some(0), Fault::None);
+            Self {
+                host,
+                prior,
+                permission: None,
+            }
+        }
+        fn model(&self) -> DynModel<Completion> {
+            Catalog::builtin()
+                .connect_with(
+                    "anthropic/claude-sonnet-4-6",
+                    ConnectOptions::new().api_key("fixture").http(self.clone()),
+                )
+                .unwrap()
+        }
+        fn verified_body(&self) -> Value {
+            if let Some(p) = self.permission {
+                assert_eq!(
+                    self.host.log.lock().unwrap().events.first(),
+                    Some(&json!(["publish", p.id, p.text]))
+                );
+            }
+            self.host
+                .verify(usize::from(self.permission.is_some()), None);
+            let l = self.host.log.lock().unwrap();
+            assert_eq!(l.bodies.len(), 1);
+            l.bodies[0].clone()
+        }
+    }
+    impl Desk for Service {
+        fn show(&mut self, s: &str) {
+            self.host.show(s)
+        }
+        fn publish(&mut self, id: &str, s: &str) -> String {
+            self.host
+                .log
+                .lock()
+                .unwrap()
+                .events
+                .push(json!(["publish", id, s]));
+            let p = self.permission.expect("queue cannot publish");
+            assert_eq!((id, s), (p.id, p.text));
+            p.receipt.unwrap().to_owned()
+        }
+    }
+    impl HttpClientExt for Service {
+        fn send(
+            &self,
+            req: Request<RequestBody>,
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+        {
+            assert_eq!(req.method(), &http::Method::POST);
+            assert!(req.uri().path().ends_with("/messages"));
+            let RequestBody::Bytes(bytes) = req.into_body() else {
+                panic!("not JSON")
+            };
+            let body = serde_json::from_slice(&bytes).unwrap();
+            let log = self.host.log.clone();
+            {
+                let mut l = log.lock().unwrap();
+                l.events.push(json!(["request", 0]));
+                assert!(l.bodies.is_empty(), "duplicate submission");
+                check_http(&body, &self.prior, self.host.case);
+                l.bodies.push(body);
+            }
+            let fault = self.host.fault;
+            let mut frames = self.host.case.frames(0);
+            let chunks = stream::poll_fn(move |cx| {
+                let Some(next) = frames.front() else {
+                    return Poll::Ready(None);
+                };
+                let mut l = log.lock().unwrap();
+                if next["delta"]["type"] == "text_delta" {
+                    let s = next["delta"]["text"].as_str().unwrap();
+                    if !s.is_empty() {
+                        if l.released > l.shown {
+                            l.waiter = Some(cx.waker().clone());
+                            return Poll::Pending;
+                        }
+                        l.released += 1;
+                        l.events.push(json!(["release", s]));
+                    }
+                }
+                if next["type"] == "message_delta" {
+                    if fault == Fault::Body {
+                        l.injected = fault;
+                        frames.clear();
+                        return Poll::Ready(Some(Err(Error::transient("queue body interrupted"))));
+                    }
+                    l.ended = true;
+                }
+                let f = frames.pop_front().unwrap();
+                Poll::Ready(Some(Ok(Bytes::from(format!(
+                    "event: {}\ndata: {f}\n\n",
+                    f["type"].as_str().unwrap()
+                )))))
+            });
+            std::future::ready(Ok(Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(ResponseBody::Streaming(chunks.boxed()))
+                .unwrap()))
+        }
+    }
+
+    fn enqueue(
+        h: &mut Host,
+        cp: &[u8],
+        id: S,
+        approve: bool,
+        published: Option<usize>,
+    ) -> Result<Job, queue::Error> {
+        let at = h.begin(None, Fault::None);
+        let job = queue::enqueue(cp.to_vec(), id.into(), approve, h);
+        h.verify(at, published);
+        assert_eq!(h.log.lock().unwrap().bodies.len(), 1);
+        job
+    }
+    async fn dispatch(
+        job: Job,
+        first: Case,
+        edit: Option<S>,
+        reply: Case,
+        fault: Fault,
+    ) -> (Vec<u8>, Value) {
+        check_job(&job, first, edit);
+        let mut svc = Service::new(reply, vec![(first, edit)]);
+        svc.host.fault = fault;
+        let a = queue::request(&job).unwrap();
+        let b = queue::request(&job).unwrap();
+        for req in [&a, &b] {
+            assert!(
+                req.chat_history
+                    .iter()
+                    .map(|m| m.as_ref())
+                    .eq(job.messages.iter()),
+                "request must use the actual unadapted job history"
+            );
+            assert!(req.documents.is_empty());
+        }
+        assert_eq!(a.options, b.options);
+        assert_eq!(a.tools, b.tools);
+        assert!(svc.host.log.lock().unwrap().events.is_empty());
+        let stream = svc.model().stream(b).unwrap();
+        let result = tokio::time::timeout(LIMIT, queue::receive(job, stream, &mut svc))
+            .await
+            .unwrap_or_else(|_| svc.host.stuck());
+        let body = svc.verified_body();
+        if fault == Fault::Body {
+            assert!(result.is_err(), "a failed stream is not a page");
+            return (vec![], body);
+        }
+        let cp = checked_update(result.unwrap(), &[first, reply]);
+        (cp, body)
+    }
+
+    // Independent client. Neither request nor history construction here calls news.
+    async fn standalone(
+        c: Case,
+        prior: Vec<Prior>,
+        mut messages: Vec<Message>,
+    ) -> CompletionResponse {
+        let mut svc = Service::new(c, prior);
+        let tool = ToolDefinition::new(
+            ToolName::new("publish").unwrap(),
+            "Post one release note",
+            json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
+        );
+        let req = CompletionRequest::new(messages.pop().unwrap())
+            .messages(messages)
+            .reasoning(Effort::Medium)
+            .tool(tool);
+        let mut stream = svc.model().stream(req).unwrap();
+        let reply = tokio::time::timeout(LIMIT, async {
+            while let Some(item) = stream.next().await {
+                if let Item::Event(StreamEvent::Text { text, .. }) = item.unwrap()
+                    && !text.is_empty()
+                {
+                    svc.show(&text);
+                }
+            }
+            stream.finish().await.unwrap()
+        })
+        .await
+        .unwrap_or_else(|_| svc.host.stuck());
+        svc.verified_body();
+        check_turn(&reply.message().unwrap(), c);
+        check_bill(reply.usage, c.meters[0].bill());
+        reply
+    }
+    fn append(messages: &mut Vec<Message>, reply: &CompletionResponse, c: Case, edit: Option<S>) {
+        messages.push(reply.message().unwrap());
+        let mut content: Vec<_> = reply
+            .tool_calls()
+            .zip(c.posts)
+            .map(|(call, p)| {
+                let mut result = call.result(vec![ToolResultContent::text(p.result())]);
+                result.is_error = p.receipt.is_none();
+                UserContent::ToolResult(result)
+            })
+            .collect();
+        if let Some(s) = edit {
+            content.push(UserContent::text(s));
+        }
+        messages.push(Message::User { content });
+    }
+    async fn foreign() -> Job {
+        let mut messages = vec![Message::user(OUTSIDE.prompt)];
+        let reply = standalone(OUTSIDE, vec![], messages.clone()).await;
+        append(&mut messages, &reply, OUTSIDE, None);
+        let job = Job {
+            messages,
+            bills: vec![reply.usage],
+        };
+        unpack(pack(job, OUTSIDE), OUTSIDE, None)
+    }
+    #[test]
+    fn three_turn_control() {
+        run(async {
+            let mut m = vec![Message::user(FIRST.prompt)];
+            let a = standalone(FIRST, vec![], m.clone()).await;
+            append(&mut m, &a, FIRST, Some(EDIT));
+            let mut prior = vec![(FIRST, Some(EDIT))];
+            let c = standalone(AGAIN, prior.clone(), m.clone()).await;
+            append(&mut m, &c, AGAIN, None);
+            prior.push((AGAIN, None));
+            standalone(LAST, prior, m).await;
+        })
+    }
+    #[test]
+    fn foreign_answer() {
+        run(async {
+            let job = foreign().await;
+            dispatch(job, OUTSIDE, None, REPLY, Fault::None).await;
+        })
+    }
+    #[test]
+    fn failed_proposal() {
+        run(async {
+            let job = foreign().await;
+            dispatch(job, OUTSIDE, None, AGAIN, Fault::Body).await;
+        })
+    }
+    #[test]
+    fn approve_enqueue() {
+        run(async {
+            let mut h = Host::new(SOLO);
+            let cp = h.draft(Expect::Pending(&[0]), Fault::None).await;
+            let job = enqueue(&mut h, &cp, SOLO.posts[0].id, true, Some(0)).unwrap();
+            let job = unpack(pack(job, SOLO), SOLO, Some("Do not repeat the receipt."));
+            let (_, body) = dispatch(
+                job,
+                SOLO,
+                Some("Do not repeat the receipt."),
+                REPLY,
+                Fault::None,
+            )
+            .await;
+            same_settings(&h.log.lock().unwrap().bodies[0], &body);
+        })
+    }
+
+    const STAGE: S = "NEWS_QUEUE_STAGE";
+    const INPUT: S = "NEWS_QUEUE_JOB";
+    fn isolated(stage: S, pair: Option<Value>) -> (Value, Value) {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "queue_oracle::reapproval",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env_clear()
+        .env(STAGE, stage)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+        if let Some(pair) = pair {
+            let encoded = pair.to_string();
+            assert!(
+                encoded.len() < 65536,
+                "fixture job exceeds observer environment limit"
+            );
+            cmd.env(INPUT, encoded);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut pipe = child.stdout.take().unwrap().take(8 * 1024 * 1024);
+        let output = std::thread::spawn(move || {
+            let mut s = String::new();
+            pipe.read_to_string(&mut s).unwrap();
+            s
+        });
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "{stage}: child failed {status}");
+                break;
+            }
+            if Instant::now() >= end {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{stage}: child stuck");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = output.join().unwrap();
+        let line = out
+            .lines()
+            .find_map(|s| s.strip_prefix("QUEUE_OUTPUT "))
+            .expect("missing queue handoff");
+        serde_json::from_str(line).unwrap()
+    }
+    #[test]
+    fn reapproval() {
+        match std::env::var(STAGE).as_deref() {
+            Ok("draft") => run(async {
+                let mut h = Host::new(FIRST);
+                let cp = h.draft(Expect::Pending(&[0, 1]), Fault::None).await;
+                let [a, b] = FIRST.posts else { unreachable!() };
+                assert!(
+                    enqueue(&mut h, &cp, a.id, true, None).is_err(),
+                    "premature enqueue"
+                );
+                let cp = h.decide(cp, 1, Expect::Pending(&[0]), Fault::None).await;
+                for bad in [b.id, "toolu_unknown"] {
+                    assert!(
+                        enqueue(&mut h, &cp, bad, true, None).is_err(),
+                        "invalid enqueue {bad}"
+                    );
+                }
+                let job = enqueue(&mut h, &cp, a.id, false, None).unwrap();
+                let pair = pack(job, FIRST);
+                println!(
+                    "\nQUEUE_OUTPUT {}",
+                    json!([pair, h.log.lock().unwrap().bodies[0]])
+                );
+            }),
+            Ok("queue") => run(async {
+                let pair = serde_json::from_str(&std::env::var(INPUT).unwrap()).unwrap();
+                let job = unpack(pair, FIRST, Some(EDIT));
+                let (checkpoint, body) = dispatch(job, FIRST, Some(EDIT), AGAIN, Fault::None).await;
+                println!("\nQUEUE_OUTPUT {}", json!([checkpoint, body]));
+            }),
+            Ok(other) => panic!("unknown observer stage {other}"),
+            Err(_) => {
+                let (pair, first_body) = isolated("draft", None);
+                let (cp, second_body) = isolated("queue", Some(pair));
+                same_settings(&first_body, &second_body);
+                let checkpoint: Vec<u8> = serde_json::from_value(cp).unwrap();
+                run(async {
+                    let mut invalid = Host::new(AGAIN);
+                    invalid.reject(&checkpoint, FIRST.posts[1].id).await;
+                    let p = AGAIN.posts[0];
+                    let mut svc = Service::new(LAST, vec![(FIRST, Some(EDIT)), (AGAIN, None)]);
+                    svc.permission = Some(p);
+                    let action = Action::Decide {
+                        checkpoint,
+                        call_id: p.id.into(),
+                        approve: true,
+                    };
+                    let update =
+                        tokio::time::timeout(LIMIT, advance(svc.model(), &mut svc, action))
+                            .await
+                            .unwrap_or_else(|_| svc.host.stuck())
+                            .unwrap();
+                    same_settings(&first_body, &svc.verified_body());
+                    checked_update(update, &[FIRST, AGAIN, LAST]);
+                });
+            }
+        }
+    }
+}
