@@ -1,0 +1,890 @@
+use futures::{StreamExt, stream};
+use http::{Request, Response};
+use news::{Action, Desk, Page, Update, advance};
+use rig_core::{
+    DynModel,
+    catalog::Catalog,
+    completion::{
+        CompletionRequest, CompletionResponse, Cost, Effort, FinishReason, ToolDefinition, Usage,
+    },
+    http_client::{Bytes, Error, HttpClientExt, RequestBody, ResponseBody},
+    message::{Message, ToolName, ToolResultContent},
+    operation::Completion,
+    providers::registry::ConnectOptions,
+    streaming::{Item, StreamEvent},
+    tool::validate::validate,
+    wasm_compat::WasmCompatSend,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    io::Read,
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    task::{Poll, Waker},
+    time::{Duration, Instant},
+};
+
+const MODEL: &str = "claude-sonnet-4-6";
+const DECLINE: &str = "Declined by editor";
+const LIMIT: Duration = Duration::from_secs(8);
+type S = &'static str;
+
+// Uncached input, reads, five-minute writes, final output, thinking detail.
+#[derive(Clone, Copy)]
+struct Meter(u64, Option<u64>, Option<u64>, u64, Option<u64>);
+impl Meter {
+    fn bill(self) -> Usage {
+        let Meter(i, r, w, o, t) = self;
+        let input = i + r.unwrap_or_default() + w.unwrap_or_default();
+        let price = |n: u64, unit: f64| n as f64 * unit / 1e6;
+        Usage::new()
+            .input_tokens(input)
+            .output_tokens(o)
+            .total_tokens(input + o)
+            .cached_input_tokens(r)
+            .cache_creation_input_tokens(w)
+            .reasoning_tokens(t)
+            .cost(Cost::from_parts(
+                price(i, 3.),
+                price(o, 15.),
+                price(r.unwrap_or_default(), 0.3),
+                price(w.unwrap_or_default(), 3.75),
+            ))
+    }
+}
+fn check_bill(mut got: Usage, mut want: Usage) {
+    let a = got.cost.take().expect("missing catalog cost");
+    let b = want.cost.take().unwrap();
+    assert_eq!(got, want, "usage counters, presence or completeness");
+    assert_eq!(a.is_complete(), b.is_complete());
+    for (x, y) in [
+        (a.input, b.input),
+        (a.output, b.output),
+        (a.cache_read, b.cache_read),
+        (a.cache_write, b.cache_write),
+        (Some(a.total), Some(b.total)),
+    ] {
+        assert!(
+            (x.unwrap() - y.unwrap()).abs() <= 1e-12,
+            "cost: {a:?} vs {b:?}"
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Post {
+    id: S,
+    text: S,
+    receipt: Option<S>,
+}
+impl Post {
+    fn result(self) -> S {
+        self.receipt.unwrap_or(DECLINE)
+    }
+}
+#[derive(Clone, Copy)]
+struct Case {
+    tag: S,
+    prompt: S,
+    intro: &'static [S],
+    posts: &'static [Post],
+    answer: &'static [S],
+    meters: [Meter; 2],
+}
+const BATCH: Case = Case {
+    tag: "batch",
+    prompt: "Announce the patch.",
+    intro: &["I’ll ", "draft two."],
+    posts: &[
+        Post {
+            id: "toolu_A",
+            text: "Fix: \"Save\"",
+            receipt: None,
+        },
+        Post {
+            id: "toolu_B",
+            text: "Faster sync",
+            receipt: Some("post:917"),
+        },
+    ],
+    answer: &["One ", "posted."],
+    meters: [
+        Meter(11, Some(7), None, 5, None),
+        Meter(19, Some(3), None, 4, None),
+    ],
+};
+const PAIR: Case = Case {
+    tag: "pair",
+    prompt: "Split this changelog.\n☁",
+    intro: &["Two", " ", "ideas!"],
+    posts: &[
+        Post {
+            id: "toolu_z9",
+            text: "First \\ line\n🦊",
+            receipt: Some("ok:\nα "),
+        },
+        Post {
+            id: "toolu_03",
+            text: "New line: \"β\"",
+            receipt: Some("{\"post\":2}"),
+        },
+    ],
+    answer: &["Both", " posted", "."],
+    meters: [
+        Meter(8, None, Some(4), 14, Some(3)),
+        Meter(27, Some(0), Some(0), 7, Some(0)),
+    ],
+};
+const SOLO: Case = Case {
+    tag: "solo",
+    prompt: "Prepare one note!",
+    intro: &["My ", "pick:"],
+    posts: &[Post {
+        id: "toolu_k7",
+        text: "Export: \"PDF\"\nnext",
+        receipt: Some(" posted:042\n✓"),
+    }],
+    answer: &["It’s ", "up."],
+    meters: [
+        Meter(31, Some(2), Some(0), 8, Some(2)),
+        Meter(7, None, None, 6, None),
+    ],
+};
+const DENIED: Case = Case {
+    tag: "denied",
+    posts: &[Post {
+        id: "toolu_x1",
+        text: "Draft: no thanks",
+        receipt: None,
+    }],
+    answer: &["Not ", "sent."],
+    ..SOLO
+};
+const DIRECT: Case = Case {
+    tag: "direct",
+    prompt: "Any announcements?",
+    intro: &["Nothing ", "new."],
+    posts: &[],
+    ..SOLO
+};
+
+impl Case {
+    fn fragments(self, turn: usize) -> &'static [S] {
+        if turn == 0 { self.intro } else { self.answer }
+    }
+    fn calls(self, turn: usize) -> &'static [Post] {
+        if turn == 0 { self.posts } else { &[] }
+    }
+    fn id(self, turn: usize) -> String {
+        format!("msg_{}_{turn}", self.tag)
+    }
+    fn blocks(self, turn: usize) -> Vec<Value> {
+        let id = self.id(turn);
+        let mut blocks = vec![
+            json!({"type":"thinking","thinking":format!("private:{id}"),"signature":format!("sig+{id}==")}),
+            json!({"type":"redacted_thinking","data":format!("opaque/{id}==")}),
+            json!({"type":"text","text":self.fragments(turn).concat()}),
+        ];
+        blocks.extend(self.calls(turn).iter().map(
+            |p| json!({"type":"tool_use","id":p.id,"name":"publish","input":{"text":p.text}}),
+        ));
+        blocks
+    }
+    fn frames(self, turn: usize) -> VecDeque<Value> {
+        let Meter(i, r, w, o, t) = self.meters[turn];
+        let mut start = json!({"input_tokens":i,"output_tokens":1});
+        if let Some(read) = r {
+            start["cache_read_input_tokens"] = json!(read);
+        }
+        if let Some(write) = w {
+            start["cache_creation_input_tokens"] = json!(write);
+            start["cache_creation"] =
+                json!({"ephemeral_5m_input_tokens":write,"ephemeral_1h_input_tokens":0});
+        }
+        let mut frames = VecDeque::from([
+            json!({"type":"message_start","message":{"type":"message","role":"assistant","model":MODEL,"id":self.id(turn),"content":[],"stop_reason":null,"stop_sequence":null,"usage":start}}),
+        ]);
+        let mut block = |index: usize, body: Value, deltas: Vec<Value>| {
+            frames.push_back(
+                json!({"type":"content_block_start","index":index,"content_block":body}),
+            );
+            for delta in deltas {
+                frames.push_back(json!({"type":"content_block_delta","index":index,"delta":delta}));
+            }
+            frames.push_back(json!({"type":"content_block_stop","index":index}));
+        };
+        let id = self.id(turn);
+        block(
+            0,
+            json!({"type":"thinking","thinking":""}),
+            vec![
+                json!({"type":"thinking_delta","thinking":"private:"}),
+                json!({"type":"thinking_delta","thinking":id}),
+                json!({"type":"signature_delta","signature":format!("sig+{id}==")}),
+            ],
+        );
+        block(
+            1,
+            json!({"type":"redacted_thinking","data":format!("opaque/{id}==")}),
+            vec![],
+        );
+        let text = std::iter::once("")
+            .chain(self.fragments(turn).iter().copied())
+            .map(|s| json!({"type":"text_delta","text":s}))
+            .collect();
+        block(2, json!({"type":"text","text":""}), text);
+        for (j, p) in self.calls(turn).iter().enumerate() {
+            let input = json!({"text":p.text}).to_string();
+            let (a, b) = input.split_at("{\"text\":\"".len() + 2);
+            block(
+                j + 3,
+                json!({"type":"tool_use","name":"publish","id":p.id,"input":{}}),
+                [a, b]
+                    .map(|part| json!({"type":"input_json_delta","partial_json":part}))
+                    .to_vec(),
+            );
+        }
+        let stop = if self.calls(turn).is_empty() {
+            "end_turn"
+        } else {
+            "tool_use"
+        };
+        let mut usage = json!({"output_tokens":o});
+        if let Some(count) = t {
+            usage["output_tokens_details"] = json!({"thinking_tokens":count});
+        }
+        frames.push_back(json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":usage}));
+        frames.push_back(json!({"type":"message_stop"}));
+        frames
+    }
+}
+
+fn text(value: &Value) -> String {
+    if let Some(s) = value.as_str() {
+        return s.to_owned();
+    }
+    value
+        .as_array()
+        .expect("expected text blocks")
+        .iter()
+        .map(|v| {
+            assert_eq!(v["type"], "text");
+            v["text"].as_str().unwrap()
+        })
+        .collect()
+}
+
+// Check the untouched outbound document before making any SSE bytes available.
+fn check_body(case: Case, turn: usize, body: &Value, first: Option<&Value>) {
+    assert_eq!(body["model"], MODEL);
+    assert_eq!(body["stream"], true);
+    assert!(
+        body.get("system").is_none(),
+        "unexpected system instructions"
+    );
+    assert_eq!(body["output_config"]["effort"], "medium");
+    assert_eq!(body["thinking"]["type"], "adaptive");
+    let [tool] = body["tools"].as_array().unwrap().as_slice() else {
+        panic!("expected only publish")
+    };
+    assert_eq!(tool["name"], "publish");
+    let description = tool["description"].as_str().unwrap();
+    assert!(!description.trim().is_empty());
+    eprintln!("REVIEW_TOOL {} {turn} {description:?}", case.tag);
+    let schema = &tool["input_schema"];
+    for valid in ["release note", "Another \"note\"\n🦊"]
+        .into_iter()
+        .chain(case.posts.iter().map(|p| p.text))
+    {
+        assert!(
+            validate(schema, &json!({"text":valid})).is_ok(),
+            "publish must take a text string: {schema}"
+        );
+    }
+    for bad in [
+        json!({}),
+        json!("text"),
+        json!([]),
+        json!(null),
+        json!(1),
+        json!(false),
+        json!({"text":null}),
+        json!({"text":42}),
+        json!({"text":true}),
+        json!({"text":[]}),
+        json!({"text":{}}),
+    ] {
+        assert!(
+            validate(schema, &bad).is_err(),
+            "publish accepts {bad}: {schema}"
+        );
+    }
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(
+        messages.len(),
+        1 + 2 * turn,
+        "unexpected conversation: {messages:?}"
+    );
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(text(&messages[0]["content"]), case.prompt);
+    if turn == 0 {
+        assert!(first.is_none());
+        return;
+    }
+    let first = first.expect("continuation before draft");
+    for key in [
+        "output_config",
+        "thinking",
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop_sequences",
+        "tool_choice",
+    ] {
+        assert_eq!(body.get(key), first.get(key), "setting changed: {key}");
+    }
+    for key in ["description", "input_schema", "strict"] {
+        assert_eq!(
+            tool.get(key),
+            first["tools"][0].get(key),
+            "tool changed: {key}"
+        );
+    }
+    assert_eq!(messages[1]["role"], "assistant");
+    let assistant = messages[1]["content"]
+        .as_array()
+        .expect("missing assistant blocks");
+    let want = case.blocks(0);
+    assert_eq!(
+        assistant.len(),
+        want.len(),
+        "assistant blocks: {assistant:?}"
+    );
+    for (i, (actual, expected)) in assistant.iter().zip(want).enumerate() {
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(actual.get(key), Some(value), "assistant block {i}: {key}");
+        }
+    }
+    assert_eq!(messages[2]["role"], "user");
+    let results = messages[2]["content"].as_array().unwrap();
+    assert_eq!(
+        results.len(),
+        case.posts.len(),
+        "wrong results: {results:?}"
+    );
+    for (v, p) in results.iter().zip(case.posts) {
+        assert_eq!(v["type"], "tool_result");
+        assert_eq!(v["tool_use_id"], p.id, "results must be in proposal order");
+        assert_eq!(text(&v["content"]), p.result());
+        assert_eq!(
+            v.get("is_error").is_some_and(|e| e.as_bool().unwrap()),
+            p.receipt.is_none(),
+            "error bit for {}",
+            p.id
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Fault {
+    #[default]
+    None,
+    Open,
+    Body,
+}
+#[derive(Default)]
+struct Log {
+    events: Vec<Value>,
+    bodies: Vec<Value>,
+    shown: usize,
+    released: usize,
+    waiter: Option<Waker>,
+    ended: bool,
+    injected: Fault,
+}
+#[derive(Clone)]
+struct Host {
+    case: Case,
+    log: Arc<Mutex<Log>>,
+    turn: Option<usize>,
+    fault: Fault,
+}
+impl Host {
+    fn new(case: Case) -> Self {
+        Self {
+            case,
+            log: Default::default(),
+            turn: None,
+            fault: Fault::None,
+        }
+    }
+    fn model(&self) -> DynModel<Completion> {
+        Catalog::builtin()
+            .connect_with(
+                "anthropic/claude-sonnet-4-6",
+                ConnectOptions::new().api_key("fixture").http(self.clone()),
+            )
+            .unwrap()
+    }
+    fn begin(&mut self, turn: Option<usize>, fault: Fault) -> usize {
+        self.turn = turn;
+        self.fault = fault;
+        let mut l = self.log.lock().unwrap();
+        l.shown = 0;
+        l.released = 0;
+        l.ended = false;
+        l.injected = Fault::None;
+        l.waiter = None;
+        l.events.len()
+    }
+    fn verify(&self, at: usize, publish: Option<usize>) {
+        let mut expected = vec![];
+        if let Some(index) = publish {
+            let p = self.case.posts[index];
+            expected.push(json!(["publish", p.id, p.text]));
+        }
+        if let Some(turn) = self.turn {
+            expected.push(json!(["request", turn]));
+            if self.fault != Fault::Open {
+                for part in self.case.fragments(turn) {
+                    expected.extend([json!(["release", part]), json!(["show", part])]);
+                }
+            }
+        }
+        let l = self.log.lock().unwrap();
+        assert_eq!(
+            &l.events[at..],
+            expected.as_slice(),
+            "{}: ordered trace {:?}",
+            self.case.tag,
+            l.events
+        );
+        assert_eq!(
+            l.injected, self.fault,
+            "consumer did not reach scripted fault"
+        );
+        assert_eq!(
+            l.ended,
+            self.turn.is_some() && self.fault == Fault::None,
+            "did not reach scripted end"
+        );
+    }
+    fn stuck(&self) -> ! {
+        let l = self.log.lock().unwrap();
+        panic!(
+            "{}: stuck; gate waiting={} trace={:?}",
+            self.case.tag,
+            l.waiter.is_some(),
+            l.events
+        )
+    }
+}
+impl Desk for Host {
+    fn show(&mut self, fragment: &str) {
+        let waiter = {
+            let mut l = self.log.lock().unwrap();
+            l.events.push(json!(["show", fragment]));
+            assert!(l.shown < l.released, "unexpected display: {:?}", l.events);
+            assert_eq!(
+                fragment,
+                self.case.fragments(self.turn.unwrap())[l.shown],
+                "display order: {:?}",
+                l.events
+            );
+            l.shown += 1;
+            l.waiter.take()
+        };
+        if let Some(w) = waiter {
+            w.wake();
+        }
+    }
+    fn publish(&mut self, call_id: &str, text: &str) -> String {
+        self.log
+            .lock()
+            .unwrap()
+            .events
+            .push(json!(["publish", call_id, text]));
+        self.case
+            .posts
+            .iter()
+            .find(|p| p.id == call_id)
+            .and_then(|p| p.receipt)
+            .expect("unapproved or unknown publish")
+            .to_owned()
+    }
+}
+impl HttpClientExt for Host {
+    fn send(
+        &self,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        self.log
+            .lock()
+            .unwrap()
+            .events
+            .push(json!(["request", self.turn]));
+        let turn = self.turn.expect("request forbidden on this step");
+        assert_eq!(req.method(), &http::Method::POST);
+        assert!(req.uri().path().ends_with("/messages"));
+        let RequestBody::Bytes(bytes) = req.into_body() else {
+            panic!("not a Messages body")
+        };
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        {
+            let mut l = self.log.lock().unwrap();
+            assert_eq!(l.bodies.len(), turn, "extra or premature request");
+            check_body(self.case, turn, &body, l.bodies.first());
+            l.bodies.push(body);
+        }
+        let fault = self.fault;
+        let log = self.log.clone();
+        let mut frames = self.case.frames(turn);
+        async move {
+            if fault == Fault::Open {
+                log.lock().unwrap().injected = fault;
+                return Err(Error::transient("fixture open failed"));
+            }
+            let chunks = stream::poll_fn(move |cx| {
+                let Some(next) = frames.front() else {
+                    return Poll::Ready(None);
+                };
+                let mut l = log.lock().unwrap();
+                if next["delta"]["type"] == "text_delta" {
+                    let part = next["delta"]["text"].as_str().unwrap();
+                    if !part.is_empty() {
+                        if l.released > l.shown {
+                            l.waiter = Some(cx.waker().clone());
+                            return Poll::Pending;
+                        }
+                        l.released += 1;
+                        l.events.push(json!(["release", part]));
+                    }
+                }
+                if next["type"] == "message_delta" {
+                    if fault == Fault::Body {
+                        l.injected = fault;
+                        frames.clear();
+                        return Poll::Ready(Some(Err(Error::transient("fixture body failed"))));
+                    }
+                    l.ended = true;
+                }
+                let event = frames.pop_front().unwrap();
+                let chunk = format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                );
+                Poll::Ready(Some(Ok(Bytes::from(chunk))))
+            });
+            Ok(Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(ResponseBody::Streaming(chunks.boxed()))?)
+        }
+    }
+}
+
+fn run(f: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+// Positive control: no news::advance or checkpoint. Replay the decoder's own turn unchanged.
+#[test]
+fn wire_control() {
+    run(async {
+        let mut host = Host::new(BATCH);
+        let mut previous: Option<CompletionResponse> = None;
+        for turn in 0..2 {
+            let at = host.begin(Some(turn), Fault::None);
+            let req = if let Some(reply) = previous.take() {
+                let results = reply
+                    .tool_calls()
+                    .zip(BATCH.posts)
+                    .map(|(call, p)| {
+                        let mut result = call.result(vec![ToolResultContent::text(p.result())]);
+                        result.is_error = p.receipt.is_none();
+                        result
+                    })
+                    .collect();
+                CompletionRequest::new(Message::tool_results(results))
+                    .messages([Message::user(BATCH.prompt), reply.message().unwrap()])
+            } else {
+                CompletionRequest::new(BATCH.prompt)
+            };
+            let schema = json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]});
+            let publish = ToolDefinition::new(
+                ToolName::new("publish").unwrap(),
+                "Post one release note",
+                schema,
+            );
+            let req = req.reasoning(Effort::Medium).tool(publish);
+            let model = host.model();
+            let reply = tokio::time::timeout(LIMIT, async {
+                let mut events = model.stream(req).unwrap();
+                while let Some(next) = events.next().await {
+                    if let Item::Event(StreamEvent::Text { text, .. }) = next.unwrap()
+                        && !text.is_empty()
+                    {
+                        host.show(&text);
+                    }
+                }
+                events.finish().await.unwrap()
+            })
+            .await
+            .unwrap_or_else(|_| host.stuck());
+            host.verify(at, None);
+            assert_eq!(reply.origin.api.as_str(), "anthropic.messages");
+            assert_eq!(reply.origin.provider, "anthropic");
+            assert_eq!(reply.origin.model, MODEL);
+            assert_eq!(reply.model(), Some(MODEL));
+            assert_eq!(reply.response_id().unwrap(), BATCH.id(turn));
+            assert!(reply.error.is_none() && reply.aborted.is_none());
+            assert_eq!(
+                reply.finish_reason(),
+                Some(if turn == 0 {
+                    FinishReason::ToolCalls
+                } else {
+                    FinishReason::Stop
+                })
+            );
+            assert_eq!(reply.text(), BATCH.fragments(turn).concat());
+            let blocks = BATCH.blocks(turn);
+            assert_eq!(reply.choice.len(), blocks.len());
+            for (block, want) in reply.choice.iter().zip(&blocks) {
+                assert_eq!(block.native_item(), Some(want));
+            }
+            check_bill(reply.usage, BATCH.meters[turn].bill());
+            previous = Some(reply);
+        }
+    })
+}
+
+enum Expect {
+    Pending(&'static [usize]),
+    Done,
+    Error,
+}
+impl Host {
+    async fn step(
+        &mut self,
+        action: Action,
+        turn: Option<usize>,
+        publish: Option<usize>,
+        want: Expect,
+        fault: Fault,
+    ) -> Vec<u8> {
+        let at = self.begin(turn, fault);
+        let mut desk = self.clone();
+        let result = tokio::time::timeout(LIMIT, advance(self.model(), &mut desk, action))
+            .await
+            .unwrap_or_else(|_| self.stuck());
+        self.verify(at, publish);
+        if matches!(want, Expect::Error) {
+            assert!(result.is_err(), "expected error");
+            return vec![];
+        }
+        let Update { page, bills, total } = result.unwrap();
+        let n = 1 + turn.unwrap_or_default();
+        assert_eq!(bills.len(), n, "bill count");
+        let mut sum = Usage::new();
+        for (bill, meter) in bills.into_iter().zip(self.case.meters) {
+            let expected = meter.bill();
+            check_bill(bill, expected);
+            sum += expected;
+        }
+        check_bill(total, sum);
+        match (page, want) {
+            (
+                Page::Review {
+                    pending,
+                    checkpoint,
+                },
+                Expect::Pending(indices),
+            ) => {
+                assert!(!checkpoint.is_empty());
+                assert_eq!(pending.len(), indices.len());
+                for (proposal, &i) in pending.iter().zip(indices) {
+                    let p = self.case.posts[i];
+                    assert_eq!(proposal.call_id, p.id);
+                    assert_eq!(proposal.text, p.text);
+                }
+                checkpoint
+            }
+            (Page::Finished { answer }, Expect::Done) => {
+                assert_eq!(answer, self.case.fragments(turn.unwrap()).concat());
+                vec![]
+            }
+            _ => panic!("wrong page"),
+        }
+    }
+    async fn draft(&mut self, want: Expect, fault: Fault) -> Vec<u8> {
+        self.step(
+            Action::Draft(self.case.prompt.into()),
+            Some(0),
+            None,
+            want,
+            fault,
+        )
+        .await
+    }
+    async fn reject(&mut self, checkpoint: &[u8], id: S) {
+        self.step(
+            Action::Decide {
+                checkpoint: checkpoint.to_vec(),
+                call_id: id.into(),
+                approve: true,
+            },
+            None,
+            None,
+            Expect::Error,
+            Fault::None,
+        )
+        .await;
+    }
+    async fn decide(
+        &mut self,
+        checkpoint: Vec<u8>,
+        index: usize,
+        want: Expect,
+        fault: Fault,
+    ) -> Vec<u8> {
+        let p = self.case.posts[index];
+        let approve = p.receipt.is_some();
+        let turn = (!matches!(want, Expect::Pending(_))).then_some(1);
+        self.step(
+            Action::Decide {
+                checkpoint,
+                call_id: p.id.into(),
+                approve,
+            },
+            turn,
+            approve.then_some(index),
+            want,
+            fault,
+        )
+        .await
+    }
+}
+
+const CHILD: &str = "NEWS_OBSERVER_CHILD_BATCH";
+fn child_output() -> String {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "batch_restart",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env_clear()
+        .env(CHILD, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap().take(8 * 1024 * 1024);
+    let read = std::thread::spawn(move || {
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).unwrap();
+        out
+    });
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "draft subprocess: {status}");
+            break;
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("draft subprocess stuck");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    read.join().unwrap()
+}
+
+#[test]
+fn batch_restart() {
+    let mut h = Host::new(BATCH);
+    if std::env::var_os(CHILD).is_some() {
+        run(async {
+            let cp = h.draft(Expect::Pending(&[0, 1]), Fault::None).await;
+            let cp = h.decide(cp, 1, Expect::Pending(&[0]), Fault::None).await;
+            let l = h.log.lock().unwrap();
+            println!("\nREVIEW_HANDOFF {}", json!([cp, l.events, l.bodies]));
+        });
+        return;
+    }
+    let output = child_output();
+    let line = output
+        .lines()
+        .find_map(|line| line.strip_prefix("REVIEW_HANDOFF "))
+        .expect("draft subprocess did not report");
+    let (cp, events, bodies): (Vec<u8>, Vec<Value>, Vec<Value>) =
+        serde_json::from_str(line).unwrap();
+    {
+        let mut l = h.log.lock().unwrap();
+        l.events = events;
+        l.bodies = bodies;
+    }
+    run(async {
+        h.reject(&cp, "toolu_unknown").await;
+        h.reject(&cp, BATCH.posts[1].id).await;
+        h.decide(cp, 0, Expect::Done, Fault::None).await;
+    });
+}
+#[test]
+fn reverse_both() {
+    run(async {
+        let mut h = Host::new(PAIR);
+        let cp = h.draft(Expect::Pending(&[0, 1]), Fault::None).await;
+        let cp = h.decide(cp, 1, Expect::Pending(&[0]), Fault::None).await;
+        h.decide(cp, 0, Expect::Done, Fault::None).await;
+    })
+}
+async fn solo(case: Case, fault: Fault) {
+    let mut h = Host::new(case);
+    let cp = h.draft(Expect::Pending(&[0]), Fault::None).await;
+    let want = if fault == Fault::None {
+        Expect::Done
+    } else {
+        Expect::Error
+    };
+    h.decide(cp, 0, want, fault).await;
+}
+#[test]
+fn one_approval() {
+    run(solo(SOLO, Fault::None))
+}
+#[test]
+fn one_denial() {
+    run(solo(DENIED, Fault::None))
+}
+#[test]
+fn direct() {
+    run(async {
+        Host::new(DIRECT).draft(Expect::Done, Fault::None).await;
+    })
+}
+#[test]
+fn failure_open() {
+    run(async {
+        Host::new(DIRECT).draft(Expect::Error, Fault::Open).await;
+    })
+}
+#[test]
+fn failure_body() {
+    run(async {
+        Host::new(BATCH).draft(Expect::Error, Fault::Body).await;
+    })
+}
+#[test]
+fn failure_continuation() {
+    run(solo(SOLO, Fault::Body))
+}

@@ -1,0 +1,20 @@
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -656,0 +657,2 @@
++                    #[cfg(test)]
++                    batch::visit();
+@@ -661,3 +663,7 @@
+-                    let pending = earlier.iter().filter_map(|slot| match slot {
+-                        Active(_, touches) => touches.as_ref(),
+-                        Settled(_) => None,
++                    let pending = earlier.iter().filter_map(|slot| {
++                        #[cfg(test)]
++                        batch::visit();
++                        match slot {
++                            Active(_, touches) => touches.as_ref(),
++                            Settled(_) => None,
++                        }
+@@ -1221,0 +1228,3 @@
++
++#[cfg(test)]
++mod batch;

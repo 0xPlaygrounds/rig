@@ -1,0 +1,191 @@
+diff --git a/crates/rig-agent/src/agent/engine.rs b/crates/rig-agent/src/agent/engine.rs
+index ec93cffa9c79ed7923a035f583d164a8dfb5f1a8..4c93c5e0d41884328dc3240f9f6e53d8870e4dac 100644
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -5 +5,2 @@ use std::borrow::Cow;
+-use std::collections::{BTreeMap, VecDeque};
++use std::cmp::Reverse;
++use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+@@ -548,0 +550,123 @@ async fn settle_run(
++// Launch consumes only the proposal. Its footprint stays linked until settlement.
++enum Slot<T> {
++    Active(Option<(PendingToolCall, tracing::Span)>, Option<Footprint>),
++    Settled(T),
++}
++
++struct Footprint {
++    touches: Touches,
++    previous: Option<usize>,
++    next: Option<usize>,
++    waiters: Option<usize>,
++    next_waiter: Option<usize>,
++}
++
++impl<T> Slot<T> {
++    fn footprint(&mut self) -> Option<&mut Footprint> {
++        match self {
++            Self::Active(_, footprint) => footprint.as_mut(),
++            Self::Settled(_) => None,
++        }
++    }
++}
++
++impl Footprint {
++    fn at<T>(slots: &mut [Slot<T>], link: Option<usize>) -> Option<&mut Self> {
++        slots.get_mut(link?)?.footprint()
++    }
++
++    // Search backwards. When a blocker settles, only positions before it
++    // remain to check: the intervening footprints cannot change.
++    fn blocked<T>(
++        &mut self,
++        index: usize,
++        mut before: Option<usize>,
++        earlier: &mut [Slot<T>],
++    ) -> bool {
++        while let Some(other) = Self::at(earlier, before) {
++            if self.touches.conflicts_with(&other.touches) {
++                self.next_waiter = other.waiters.replace(index);
++                return true;
++            }
++            before = other.previous;
++        }
++        false
++    }
++}
++
++struct Agenda<T> {
++    slots: Vec<Slot<T>>,
++    unseen: std::ops::Range<usize>,
++    ready: BinaryHeap<Reverse<usize>>,
++}
++
++impl<T> Agenda<T> {
++    fn order(&mut self, catalog: &ToolCatalog) {
++        let mut last: Option<(usize, &mut Footprint)> = None;
++        for (index, slot) in self.slots.iter_mut().enumerate() {
++            if let Slot::Active(Some((PendingToolCall::Execute(call), _)), node) = slot {
++                let previous = last.take().map(|(i, earlier)| {
++                    earlier.next = Some(index);
++                    i
++                });
++                let current = node.insert(Footprint {
++                    touches: footprint(catalog, call.tool_call()),
++                    previous,
++                    next: None,
++                    waiters: None,
++                    next_waiter: None,
++                });
++                last = Some((index, current));
++            }
++        }
++    }
++
++    fn launch(&mut self) -> Option<(usize, PendingToolCall, tracing::Span)> {
++        // Every awakened call precedes the entire unseen suffix.
++        let index = if let Some(Reverse(index)) = self.ready.pop() {
++            index
++        } else {
++            self.unseen.find(|&index| {
++                let (earlier, rest) = self.slots.split_at_mut(index);
++                rest.first_mut()
++                    .and_then(Slot::footprint)
++                    .is_none_or(|call| !call.blocked(index, call.previous, earlier))
++            })?
++        };
++        let Slot::Active(queued, _) = self.slots.get_mut(index)? else {
++            return None;
++        };
++        let (call, span) = queued.take()?;
++        Some((index, call, span))
++    }
++
++    fn settle(&mut self, index: usize, outcome: T, terminating: bool) {
++        let Some(slot) = self.slots.get_mut(index) else {
++            return;
++        };
++        let done = match slot {
++            Slot::Active(_, node) if !terminating => node.take(),
++            _ => None,
++        };
++        *slot = Slot::Settled(outcome);
++        let Some(done) = done else { return };
++        if let Some(previous) = Footprint::at(&mut self.slots, done.previous) {
++            previous.next = done.next;
++        }
++        if let Some(next) = Footprint::at(&mut self.slots, done.next) {
++            next.previous = done.previous;
++        }
++        let mut waiter = done.waiters;
++        while let Some(i) = waiter {
++            let (earlier, rest) = self.slots.split_at_mut(i);
++            let Some(call) = rest.first_mut().and_then(Slot::footprint) else {
++                break;
++            };
++            waiter = call.next_waiter.take();
++            if !call.blocked(i, done.previous, earlier) {
++                self.ready.push(Reverse(i));
++            }
++        }
++    }
++}
++
+@@ -591,5 +714,0 @@ where
+-        // Starting consumes the proposal. Only settlement releases its footprint.
+-        enum Slot<T> {
+-            Active(Option<(PendingToolCall, tracing::Span)>, Option<Touches>),
+-            Settled(T),
+-        }
+@@ -597,4 +716,8 @@ where
+-        let mut slots: Vec<_> = calls
+-            .into_iter()
+-            .map(|call| Active(Some((call, chain_tool_span(new_execute_tool_span()))), None))
+-            .collect();
++        let mut agenda = Agenda {
++            unseen: 0..calls.len(),
++            ready: BinaryHeap::new(),
++            slots: calls
++                .into_iter()
++                .map(|call| Active(Some((call, chain_tool_span(new_execute_tool_span()))), None))
++                .collect(),
++        };
+@@ -602,5 +725 @@ where
+-            for slot in &mut slots {
+-                if let Active(Some((PendingToolCall::Execute(call), _)), touches) = slot {
+-                    *touches = Some(footprint(&tool_snapshot, call.tool_call()));
+-                }
+-            }
++            agenda.order(&tool_snapshot);
+@@ -651,19 +770,5 @@ where
+-                for index in 0..slots.len() {
+-                    if terminating.load(Ordering::SeqCst)
+-                        || running.len() >= runner.stage.concurrency.max(1)
+-                    {
+-                        break;
+-                    }
+-                    let (earlier, rest) = slots.split_at_mut(index);
+-                    let Some(Active(queued @ Some(_), touches)) = rest.first_mut() else {
+-                        continue;
+-                    };
+-                    let pending = earlier.iter().filter_map(|slot| match slot {
+-                        Active(_, touches) => touches.as_ref(),
+-                        Settled(_) => None,
+-                    });
+-                    if !touches.as_ref().is_some_and(|t| t.must_wait(pending))
+-                        && let Some((call, span)) = queued.take()
+-                    {
+-                        running.push(start(index, call).instrument(span));
+-                    }
++                while !terminating.load(Ordering::SeqCst)
++                    && running.len() < runner.stage.concurrency.max(1)
++                    && let Some((index, call, span)) = agenda.launch()
++                {
++                    running.push(start(index, call).instrument(span));
+@@ -678,3 +783 @@ where
+-                    if let Some(slot) = slots.get_mut(index) {
+-                        *slot = Settled(outcome);
+-                    }
++                    agenda.settle(index, outcome, terminating.load(Ordering::SeqCst));
+@@ -691 +794 @@ where
+-        run.answer_all(slots.into_iter().filter_map(|slot| match slot {
++        run.answer_all(agenda.slots.into_iter().filter_map(|slot| match slot {

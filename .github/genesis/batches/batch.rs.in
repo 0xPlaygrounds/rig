@@ -1,0 +1,484 @@
+//! Disposable, native drive_tool_calls oracle. See design.md for the two work probes.
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
+    task::{Context, Poll, Wake, Waker},
+};
+
+use crate::{
+    agent::{
+        Agent, AgentBuilder, AgentHook, DispatchAction, DispatchEvent, HookContext, OutcomeAction,
+        OutcomeEvent,
+    },
+    completion::{Message, PromptError, Usage},
+    run::{AgentRun, AgentRunStep, ModelTurn, PendingToolCall, TurnPolicy},
+    test_utils::{MockToolError, MockTurn},
+    tool::{Tool, ToolContext},
+};
+use rig_core::{
+    Model,
+    completion::ToolDefinition,
+    error::{ErrorKind, ErrorReport},
+    message::{
+        AssistantContent, AssistantMessage, ToolCall, ToolFunction, ToolName, ToolResultContent,
+        UserContent,
+    },
+    tool::{Scope, ToolOutput, ToolResult, Touches},
+};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::Notify;
+
+static VISITS: AtomicUsize = AtomicUsize::new(0);
+pub(super) fn visit() {
+    VISITS.fetch_add(1, Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Normal,
+    Resume,
+    Stop,
+    Fail,
+}
+#[derive(Debug, PartialEq)]
+enum Event {
+    Dispatch(usize),
+    Body(usize),
+    End(usize),
+}
+use Event::*;
+
+#[derive(Clone)]
+struct Probe {
+    mode: Mode,
+    slots: Arc<Vec<(Touches, Notify)>>,
+    log: Arc<Mutex<Vec<Event>>>,
+}
+impl Probe {
+    fn record(&self, event: Event) {
+        self.log.lock().expect("trace").push(event);
+    }
+    fn slot(&self, i: usize) -> &(Touches, Notify) {
+        self.slots.get(i).expect("known argument")
+    }
+}
+#[derive(Deserialize)]
+struct Args {
+    i: usize,
+}
+impl Tool for Probe {
+    const NAME: &'static str = "probe";
+    type Args = Args;
+    type Error = MockToolError;
+    type Output = usize;
+    fn description(&self) -> String {
+        "Release a numbered result.".into()
+    }
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type":"object","properties":{"i":{"type":"integer"}},"required":["i"]})
+    }
+    fn footprint(&self, args: &Args) -> Touches {
+        self.slot(args.i).0.clone()
+    }
+    async fn call(&self, _: &mut ToolContext, Args { i }: Args) -> Result<usize, MockToolError> {
+        self.record(Body(i));
+        self.slot(i).1.notified().await;
+        self.record(End(i));
+        Ok(100 + i)
+    }
+}
+impl AgentHook for Probe {
+    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+        if let Some(args) = event.tool_args() {
+            let Args { i } = serde_json::from_str(args).expect("probe args");
+            self.record(Dispatch(i));
+            if self.mode == Mode::Stop && i == 1 {
+                return DispatchAction::stop("halt-one");
+            }
+        }
+        DispatchAction::proceed()
+    }
+    async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        if self.mode == Mode::Fail
+            && let Some(args) = event.tool_args()
+        {
+            let Args { i } = serde_json::from_str(args).expect("probe args");
+            return OutcomeAction::replace(Err(ErrorReport::new(
+                ErrorKind::Divergence,
+                format!("fail-{i}"),
+            )));
+        }
+        OutcomeAction::proceed()
+    }
+}
+
+fn checkpoint(agent: &Agent, tool: &Probe, calls: Vec<AssistantContent>) -> AgentRun {
+    let mut run = AgentRun::from_spec(&agent.run_spec(), Message::user("go"), None).max_turns(2);
+    let Ok(AgentRunStep::CallModel { turn, .. }) = run.next_step() else {
+        panic!("model step")
+    };
+    run.advertise_tools(
+        turn,
+        vec![Arc::new(ToolDefinition {
+            name: ToolName::new(Probe::NAME).expect("tool name"),
+            description: tool.description(),
+            parameters: tool.parameters(),
+            annotations: Default::default(),
+            strict: None,
+            provenance: None,
+        })],
+    );
+    let policy = TurnPolicy::new([Probe::NAME.to_owned()].into(), None, None).expect("policy");
+    run.model_response(ModelTurn::new(
+        AssistantMessage::default(),
+        calls,
+        Usage::default(),
+        policy,
+        json!({}),
+    ))
+    .expect("model reply");
+    let Ok(AgentRunStep::CallTools { calls }) = run.next_step() else {
+        panic!("tools step")
+    };
+    let Some(PendingToolCall::Execute(call)) = calls.into_iter().nth(1) else {
+        panic!("second ticket")
+    };
+    run.answer(call.answer(ToolResult::success(ToolOutput::json(json!(903)))))
+        .expect("host answer");
+    serde_json::from_slice(&serde_json::to_vec(&run).expect("save")).expect("restore")
+}
+
+// All mock I/O is inline. Drain self-wakes, then inspect the entire prefix before
+// releasing another tool. A missing wake or a stuck gate fails without sleeping.
+struct Ready(AtomicBool);
+impl Wake for Ready {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Relaxed);
+    }
+}
+fn exercise(
+    label: &str,
+    footprints: Vec<Touches>,
+    ordered: bool,
+    cap: usize,
+    mode: Mode,
+    waves: Vec<(Vec<usize>, usize)>,
+) {
+    let n = footprints.len();
+    let tool = Probe {
+        mode,
+        slots: Arc::new(footprints.into_iter().map(|f| (f, Notify::new())).collect()),
+        log: Default::default(),
+    };
+    let calls: Vec<_> = (0..n)
+        .map(|i| {
+            AssistantContent::ToolCall(ToolCall::from_wire(
+                format!("tc{i}"),
+                ToolFunction::new(ToolName::new(Probe::NAME).expect("name"), json!({"i":i})),
+            ))
+        })
+        .collect();
+    let mut turns = vec![MockTurn::text("done")];
+    if mode != Mode::Resume {
+        turns.insert(0, MockTurn::from_contents(calls.clone()));
+    }
+    let agent = AgentBuilder::new(Model::from_turns(turns))
+        .tool(tool.clone())
+        .add_hook(tool.clone())
+        .build();
+    let runner = if mode == Mode::Resume {
+        agent.resume(checkpoint(&agent, &tool, calls))
+    } else {
+        agent.prompt("go").max_turns(2)
+    };
+    let mut run = Box::pin(tokio::task::unconstrained(
+        runner
+            .ordered_by_footprint(ordered)
+            .tool_concurrency(cap)
+            .run(),
+    ));
+    let ready = Arc::new(Ready(AtomicBool::new(true)));
+    let waker = Waker::from(ready.clone());
+    let mut expected = Vec::new();
+    let mut waves = waves.into_iter();
+    VISITS.store(0, Relaxed);
+    Touches::study_conflicts().store(0, Relaxed);
+    let mut polls = 0;
+    let result = loop {
+        polls += 1;
+        assert!(
+            polls <= 4096 && ready.0.swap(false, Relaxed),
+            "{label} stalled at {expected:?}"
+        );
+        if let Poll::Ready(result) = run.as_mut().poll(&mut Context::from_waker(&waker)) {
+            break result;
+        }
+        if ready.0.load(Relaxed) {
+            continue;
+        }
+        let Some((starts, release)) = waves.next() else {
+            panic!("{label} extra wait: {:?}", tool.log)
+        };
+        for i in starts {
+            expected.push(Dispatch(i));
+            if mode != Mode::Stop || i != 1 {
+                expected.push(Body(i));
+            }
+        }
+        assert_eq!(
+            *tool.log.lock().expect("trace"),
+            expected,
+            "{label} n={n} cap={cap}"
+        );
+        assert!(expected.contains(&Body(release)) && !expected.contains(&End(release)));
+        expected.push(End(release));
+        tool.slot(release).1.notify_one();
+    };
+    assert!(
+        waves.next().is_none(),
+        "{label} premature completion: {result:?}"
+    );
+    assert_eq!(*tool.log.lock().expect("trace"), expected, "{label}");
+    match mode {
+        Mode::Fail => {
+            let Err(PromptError::Report(report)) = result else {
+                panic!("{label}: {result:?}")
+            };
+            assert_eq!(report.kind, ErrorKind::Divergence);
+            assert_eq!(report.message, "fail-0");
+        }
+        Mode::Stop => {
+            let err = result.expect_err("hook stop");
+            assert!(err.to_string().contains("halt-one"));
+            let PromptError::Cancelled { chat_history, .. } = err else {
+                panic!("not cancelled")
+            };
+            assert_eq!(
+                rig_core::conversation::pairing::validate(&chat_history),
+                Ok(())
+            );
+            check_batch(&chat_history, n, mode);
+        }
+        _ => {
+            let response = result.expect("success");
+            assert_eq!(response.output(), "done");
+            check_batch(response.messages(), n, mode);
+        }
+    }
+    let pairs = Touches::study_conflicts().load(Relaxed);
+    let visits = VISITS.load(Relaxed);
+    if !ordered || n == 1 {
+        assert_eq!(pairs, 0);
+    }
+    println!("BATCH label={label} n={n} cap={cap} ordered={ordered} visits={visits} pairs={pairs}");
+}
+fn check_batch(messages: &[Message], n: usize, mode: Mode) {
+    let mut batches = messages.iter().filter_map(|m| match m {
+        Message::User { content }
+            if content
+                .iter()
+                .any(|p| matches!(p, UserContent::ToolResult(_))) =>
+        {
+            Some(content)
+        }
+        _ => None,
+    });
+    let batch = batches.next().expect("commit");
+    assert!(batches.next().is_none());
+    assert_eq!(batch.len(), n);
+    for (i, part) in batch.iter().enumerate() {
+        let UserContent::ToolResult(r) = part else {
+            panic!("missing answer {i}")
+        };
+        assert_eq!(r.call.to_string(), format!("tc{i}"));
+        assert_eq!(r.is_error, mode == Mode::Stop && i != 0);
+        if !r.is_error {
+            let expected = if mode == Mode::Resume && i == 1 {
+                903
+            } else {
+                100 + i
+            };
+            assert!(
+                matches!(r.content.as_slice(), [ToolResultContent::Json { value }] if *value == json!(expected)),
+                "{r:?}"
+            );
+        }
+    }
+}
+fn paths(path: &str) -> Scope {
+    Scope::Paths(vec![path.into()])
+}
+fn w(path: &str) -> Touches {
+    Touches::Writes(paths(path))
+}
+fn r(path: &str) -> Touches {
+    Touches::Reads(paths(path))
+}
+
+#[tokio::test]
+async fn one_writer_releases_three_readers_ahead_of_unseen_work() {
+    exercise(
+        "fanout",
+        vec![w("/a"), r("/a"), r("/a"), r("/a"), w("/b"), w("/c")],
+        true,
+        2,
+        Mode::Normal,
+        vec![
+            (vec![0, 4], 0),
+            (vec![1], 4),
+            (vec![2], 2),
+            (vec![3], 1),
+            (vec![5], 5),
+            (vec![], 3),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn changing_predecessor() {
+    let calls = vec![r("/p/a"), r("/p/a"), w("/x/../p"), r("/p/b"), w("/peer")];
+    exercise(
+        "blocked",
+        calls.clone(),
+        true,
+        3,
+        Mode::Normal,
+        vec![
+            (vec![0, 1, 4], 0),
+            (vec![], 4),
+            (vec![], 1),
+            (vec![2], 2),
+            (vec![3], 3),
+        ],
+    );
+    exercise(
+        "bypass",
+        calls,
+        false,
+        3,
+        Mode::Normal,
+        vec![
+            (vec![0, 1, 2], 2),
+            (vec![3], 3),
+            (vec![4], 4),
+            (vec![], 1),
+            (vec![], 0),
+        ],
+    );
+}
+#[tokio::test]
+async fn independent_is_a_global_reader() {
+    exercise(
+        "global",
+        vec![
+            w("/a"),
+            r("/b"),
+            Touches::Independent,
+            w("/c"),
+            Touches::default(),
+        ],
+        true,
+        8,
+        Mode::Normal,
+        vec![
+            (vec![0, 1], 0),
+            (vec![2], 2),
+            (vec![3], 3),
+            (vec![], 1),
+            (vec![4], 4),
+        ],
+    );
+}
+#[tokio::test]
+async fn terminal_drains_without_refill() {
+    exercise(
+        "stop",
+        vec![r("/a"); 4],
+        true,
+        3,
+        Mode::Stop,
+        vec![(vec![0, 1], 0)],
+    );
+    exercise(
+        "fail",
+        vec![r("/a"); 4],
+        true,
+        2,
+        Mode::Fail,
+        vec![(vec![0, 1], 1), (vec![], 0)],
+    );
+}
+#[tokio::test]
+async fn resumed_hole() {
+    exercise(
+        "resume",
+        vec![w("/a"), Touches::default(), w("/b"), r("/a")],
+        true,
+        3,
+        Mode::Resume,
+        vec![(vec![0, 2], 2), (vec![], 0), (vec![3], 3)],
+    );
+}
+#[tokio::test]
+async fn work_matrix() {
+    for n in [1usize, 8, 32, 64] {
+        let disjoint: Vec<_> = (0..n).map(|i| w(&format!("/f{i}"))).collect();
+        for cap in [1usize, 4, 64] {
+            let waves: Vec<_> = (0..n)
+                .map(|i| {
+                    (
+                        if i == 0 {
+                            (0..n.min(cap)).collect()
+                        } else if i + cap <= n {
+                            vec![i + cap - 1]
+                        } else {
+                            vec![]
+                        },
+                        i,
+                    )
+                })
+                .collect();
+            for ordered in [false, true] {
+                exercise(
+                    "disjoint",
+                    disjoint.clone(),
+                    ordered,
+                    cap,
+                    Mode::Normal,
+                    waves.clone(),
+                );
+            }
+            exercise(
+                "dense",
+                vec![w("/a"); n],
+                true,
+                cap,
+                Mode::Normal,
+                (0..n).map(|i| (vec![i], i)).collect(),
+            );
+        }
+        // The last active writer blocks the entire suffix. Drain the disjoint prefix first.
+        let k = n.div_ceil(2);
+        let mut calls = disjoint;
+        calls.truncate(k - 1);
+        calls.resize(n, w("/hot"));
+        let waves = (0..n)
+            .map(|i| {
+                (
+                    if i == 0 {
+                        (0..k).collect()
+                    } else if i < k {
+                        vec![]
+                    } else {
+                        vec![i]
+                    },
+                    i,
+                )
+            })
+            .collect();
+        exercise("late", calls, true, 64, Mode::Normal, waves);
+    }
+}

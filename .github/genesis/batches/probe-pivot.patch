@@ -1,0 +1,30 @@
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -668,0 +669,2 @@
++                    #[cfg(test)]
++                    batch::visit();
+@@ -675 +677,7 @@
+-                        if matches!(earlier.get(guard.before), Some(Active(..))) {
++                        if matches!(
++                            earlier.get(guard.before).inspect(|_| {
++                                #[cfg(test)]
++                                batch::visit();
++                            }),
++                            Some(Active(..))
++                        ) {
+@@ -678 +686,7 @@
+-                        while matches!(earlier.get(first), Some(Settled(_))) {
++                        while matches!(
++                            earlier.get(first).inspect(|_| {
++                                #[cfg(test)]
++                                batch::visit();
++                            }),
++                            Some(Settled(_))
++                        ) {
+@@ -683,0 +698,2 @@
++                            #[cfg(test)]
++                            batch::visit();
+@@ -1257,0 +1274,3 @@
++
++#[cfg(test)]
++mod batch;

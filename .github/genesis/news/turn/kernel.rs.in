@@ -1,0 +1,173 @@
+//! One streamed request at a time. A batch owns the continuation until every
+//! call has an outcome. Serialize live states only to trusted, single-use storage.
+
+use std::collections::HashSet;
+
+use futures::StreamExt;
+use rig_core::{
+    DynModel,
+    completion::{AssistantMessage, CompletionRequest, Message, Usage},
+    message::{ToolCall, ToolResult, turn_failure},
+    operation::Completion,
+    streaming::{Item, StreamEvent},
+    tool,
+};
+use serde::{Deserialize, Serialize};
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The only state that can issue a request.
+#[derive(Serialize, Deserialize)]
+pub struct Ready {
+    request: CompletionRequest,
+    bills: Vec<Usage>,
+}
+
+pub enum Turn {
+    Answer(Reply),
+    Calls(Batch),
+}
+
+/// A completed turn. Only a call-free reply can take a new user prompt directly.
+#[derive(Serialize, Deserialize)]
+pub struct Reply {
+    prior: Ready,
+    message: AssistantMessage,
+}
+
+/// One slot per call in the assistant message, in that message's order.
+#[derive(Serialize, Deserialize)]
+pub struct Batch {
+    reply: Reply,
+    slots: Vec<Option<ToolResult>>,
+}
+
+pub enum Next {
+    Waiting(Batch),
+    Ready(Ready),
+}
+
+impl Ready {
+    /// Start from a complete request, including any prior history and settings.
+    pub fn new(request: CompletionRequest) -> Self {
+        Self {
+            request,
+            bills: Vec::new(),
+        }
+    }
+
+    /// Stream once. Only nonempty text deltas reach `show`. A failed stream,
+    /// failed turn, cut-off call or ambiguous call identity returns an error.
+    pub async fn stream(
+        mut self,
+        model: &DynModel<Completion>,
+        mut show: impl FnMut(&str),
+    ) -> Result<Turn, BoxError> {
+        let mut stream = model.stream(self.request.clone())?;
+        while let Some(item) = stream.next().await {
+            if let Item::Event(StreamEvent::Text { text, .. }) = item?
+                && !text.is_empty()
+            {
+                show(&text);
+            }
+        }
+        let response = stream.finish().await?;
+        let head = response.head();
+        if let Some(reason) = turn_failure(
+            &response.choice,
+            head.stop.as_ref(),
+            response.finish_reason().as_ref(),
+        ) {
+            return Err(reason.into());
+        }
+        if response.aborted.is_some() || response.cut_off_calls().next().is_some() {
+            return Err("incomplete turn or tool call".into());
+        }
+        self.bills.push(response.usage);
+        let reply = Reply {
+            prior: self,
+            message: head.with_content(response.choice),
+        };
+        let mut ids = HashSet::new();
+        for call in reply.message.tool_calls() {
+            if !ids.insert(call.id.wire()) {
+                return Err("duplicate call id in turn".into());
+            }
+        }
+        let count = ids.len();
+        drop(ids);
+        if count == 0 {
+            Ok(Turn::Answer(reply))
+        } else {
+            let slots = vec![None; count];
+            Ok(Turn::Calls(Batch { reply, slots }))
+        }
+    }
+}
+
+impl Reply {
+    pub fn message(&self) -> &AssistantMessage {
+        &self.message
+    }
+
+    /// One report per completed request, in order, including this reply.
+    pub fn bills(&self) -> &[Usage] {
+        &self.prior.bills
+    }
+
+    pub fn follow_up(self, prompt: impl Into<String>) -> Ready {
+        self.append(Message::user(prompt))
+    }
+
+    fn append(self, next: Message) -> Ready {
+        let mut ready = self.prior;
+        // CompletionRequest::message inserts *before* the existing prompt.
+        ready
+            .request
+            .chat_history
+            .push(Message::Assistant(self.message).into());
+        ready.request.chat_history.push(next.into());
+        ready
+    }
+}
+
+impl Batch {
+    pub fn message(&self) -> &AssistantMessage {
+        self.reply.message()
+    }
+
+    pub fn bills(&self) -> &[Usage] {
+        self.reply.bills()
+    }
+
+    /// Outstanding calls in provider order. Select one by `call.id.wire()`.
+    pub fn pending(&self) -> impl Iterator<Item = &ToolCall> {
+        self.reply
+            .message
+            .tool_calls()
+            .zip(&self.slots)
+            .filter_map(|(call, slot)| slot.is_none().then_some(call))
+    }
+
+    /// Invoke `handle` once for an outstanding id, never for another id.
+    /// Return a tool outcome to continue, or an error to abandon the run.
+    pub async fn resolve(
+        mut self,
+        id: &str,
+        handle: impl AsyncFnOnce(&ToolCall) -> Result<tool::ToolResult, BoxError>,
+    ) -> Result<Next, BoxError> {
+        let (call, slot) = self
+            .reply
+            .message
+            .tool_calls()
+            .zip(&mut self.slots)
+            .find(|(call, slot)| slot.is_none() && call.id.wire() == id)
+            .ok_or("call id is not outstanding")?;
+        *slot = Some(call.answer(&handle(call).await?));
+        if self.slots.iter().any(Option::is_none) {
+            return Ok(Next::Waiting(self));
+        }
+        let results = Message::tool_results(self.slots.into_iter().flatten().collect());
+        Ok(Next::Ready(self.reply.append(results)))
+    }
+}

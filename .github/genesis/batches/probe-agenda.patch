@@ -1,0 +1,24 @@
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -575,0 +576,2 @@
++            #[cfg(test)]
++            batch::visit();
+@@ -607,0 +610,2 @@
++                    #[cfg(test)]
++                    batch::visit();
+@@ -624,0 +629,2 @@
++            #[cfg(test)]
++            batch::visit();
+@@ -652,0 +659,2 @@
++            #[cfg(test)]
++            batch::visit();
+@@ -655,0 +664,2 @@
++            #[cfg(test)]
++            batch::visit();
+@@ -659,0 +670,2 @@
++            #[cfg(test)]
++            batch::visit();
+@@ -1333,0 +1346,3 @@
++
++#[cfg(test)]
++mod batch;

@@ -1,0 +1,34 @@
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -654 +654,7 @@
+-                while matches!(slots.get(first), Some(Settled(_))) {
++                while matches!(
++                    slots.get(first).inspect(|_| {
++                        #[cfg(test)]
++                        batch::visit();
++                    }),
++                    Some(Settled(_))
++                ) {
+@@ -662,0 +669,2 @@
++                    #[cfg(test)]
++                    batch::visit();
+@@ -665,4 +673,11 @@
+-                        let guards = earlier.iter().skip(first).filter_map(|slot| match slot {
+-                            Active(_, touches) => touches.as_ref(),
+-                            Settled(_) => None,
+-                        });
++                        let guards = earlier
++                            .iter()
++                            .skip(first)
++                            .inspect(|_| {
++                                #[cfg(test)]
++                                batch::visit();
++                            })
++                            .filter_map(|slot| match slot {
++                                Active(_, touches) => touches.as_ref(),
++                                Settled(_) => None,
++                            });
+@@ -1230,0 +1246,3 @@
++
++#[cfg(test)]
++mod batch;

@@ -1,0 +1,128 @@
+#[test]
+fn an_admitted_writer_linked_in_gate_waits_for_the_new_slots_earlier_read() {
+    use crate::tools::{InReply, ToolCalled, ToolOptions};
+    use rig_core::tool::ToolResult;
+
+    #[derive(Resource, Default)]
+    struct History {
+        holds: Option<(Entity, Entity, Entity)>,
+        linked: bool,
+        events: Vec<&'static str>,
+    }
+
+    fn gate(
+        ready: Query<(Entity, &ToolRequest, &Footprint), ReadyToStart>,
+        held: Query<&Footprint, With<Holds>>,
+        mut history: ResMut<History>,
+        mut commands: Commands,
+    ) {
+        let find = |name: &str| {
+            ready
+                .iter()
+                .find(|(_, request, _)| request.call.function.name.as_str() == name)
+        };
+        let Some((peek, _, read)) = find("peek") else {
+            return;
+        };
+        if let Some((look, _, earlier)) = find("look") {
+            assert!(!read.0.conflicts_with(&earlier.0));
+            let first = commands.spawn(HoldOf(look)).id();
+            let second = commands.spawn(HoldOf(peek)).id();
+            history.holds = Some((look, first, second));
+        } else if let Some((writer, _, write)) = find("write")
+            && let Some((look, ..)) = history.holds
+        {
+            assert!(
+                held.get(look)
+                    .is_ok_and(|earlier| write.0.conflicts_with(&earlier.0))
+            );
+            commands.entity(peek).insert(SupersededBy(writer));
+            history.linked = true;
+        }
+    }
+
+    fn write(
+        called: On<ToolCalled<Value>>,
+        mut calls: Query<(&InReply, &mut Decision), (With<Started>, With<Supersedes>)>,
+        held: Query<(), With<Holds>>,
+        mut history: ResMut<History>,
+    ) {
+        let call = calls.get_mut(called.call);
+        assert!(call.is_ok(), "writer must be linked before dispatch");
+        let Ok((at, mut decision)) = call else { return };
+        assert_eq!(at.at().index, 1);
+        let blocked = history.holds.is_some_and(|(look, ..)| held.contains(look));
+        history.events.push(if blocked {
+            "write while look held"
+        } else {
+            "write"
+        });
+        decision.decide(
+            Decider::plugin("write"),
+            ToolResult::success("written".into()),
+        );
+    }
+
+    let model = Model::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("first", "look", serde_json::json!({})),
+            MockStreamEvent::tool_call("second", "peek", serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("done"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let mut app = tools_app(&MemoryStore::default(), &model, |app| {
+        let options = ToolOptions {
+            footprint: Some(Touches::Writes(Scope::Anything)),
+        };
+        app.init_resource::<History>()
+            .add_tool(Peek)
+            .add_open_tool("write", "Write.", options, write)
+            .add_systems(AgentPass, gate.in_set(Stage::Gate))
+            .add_observer(|settled: On<Add<Settled>>, mut history: ResMut<History>| {
+                if history
+                    .holds
+                    .is_some_and(|(look, ..)| look == settled.entity)
+                {
+                    history.events.push("look settled");
+                }
+            });
+    });
+    let agent = first_agent(&mut app);
+    assert!(agent.is_some());
+    let Some(agent) = agent else { return };
+    app.world_mut()
+        .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    assert!(run_until(&mut app, |world| world
+        .resource::<History>()
+        .holds
+        .is_some()));
+    let Some((_, first, second)) = app.world().resource::<History>().holds else {
+        return;
+    };
+
+    // Put an independent plugin call up for admission as the second read
+    // returns to Gate. Neither carries a conflict until Gate links them.
+    let name = ToolName::new("write");
+    assert!(name.is_ok());
+    let Ok(name) = name else { return };
+    let call = ToolCall::from_wire("writer", ToolFunction::new(name, serde_json::json!({})));
+    app.world_mut()
+        .spawn((ToolRequest { call }, ForAgent(agent)));
+    app.world_mut().despawn(second);
+    assert!(run_until(&mut app, |world| world
+        .resource::<History>()
+        .linked));
+    app.world_mut().despawn(first);
+    assert!(run_until(&mut app, |world| !world
+        .resource::<Ended>()
+        .0
+        .is_empty()));
+    assert_eq!(
+        app.world().resource::<History>().events,
+        ["look settled", "write"]
+    );
+}
