@@ -14,7 +14,7 @@ use crate::agent::{
     Agent, AgentBuilder, AgentHook, HookAction, HookContext, ModelTurnFinished, RetryRequest,
     RunStart,
 };
-use crate::completion::PromptError;
+use crate::completion::{PromptError, StructuredOutputError};
 
 /// A store reached asynchronously over a [`MemoryStore`], as one behind a
 /// network is: every call waits one poll. Appends wait for good while
@@ -266,6 +266,55 @@ async fn a_cancelled_run_saves_nothing() {
         "the save waits on the held append, then is dropped"
     );
     assert_eq!(kept(&store.store, "agent"), ["first", "kept"]);
+}
+
+// The schema accepts the string, but deserializing the address checks its format.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct Address {
+    value: std::net::IpAddr,
+}
+
+#[tokio::test]
+async fn a_typed_retry_counts_but_does_not_remember_the_rejected_answer() {
+    let store = MemoryStore::default();
+    let prompt = "return an address";
+    let accepted = r#"{"value":"127.0.0.1"}"#;
+    let model = Model::from_turns([
+        MockTurn::text(r#"{"value":"invalid"}"#).with_usage(Usage::new().output_tokens(2)),
+        MockTurn::text(accepted).with_usage(Usage::new().output_tokens(4)),
+    ]);
+    let response = AgentBuilder::new(model.clone())
+        .memory(store.clone())
+        .build()
+        .prompt_typed::<Address>(prompt)
+        .retries(1)
+        .await
+        .expect("the retry returns an address");
+
+    assert!(response.output.value.is_loopback());
+    assert_eq!(response.usage.output_tokens, Some(6));
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.chat_history, [Arc::new(Message::user(prompt))]);
+    }
+    assert_eq!(kept(&store, "agent"), [prompt, accepted]);
+}
+
+#[tokio::test]
+async fn a_typed_deserialization_failure_leaves_existing_memory_unchanged() {
+    let store = MemoryStore::default();
+    let agent = agent(store.clone(), &["kept", r#"{"value":"invalid"}"#]);
+    agent.prompt("first").await.expect("a saved turn");
+    let failed = agent
+        .prompt_typed::<Address>("return an address")
+        .retries(0)
+        .await;
+    assert!(
+        matches!(failed, Err(StructuredOutputError::Deserialization { .. })),
+        "{failed:?}"
+    );
+    assert_eq!(kept(&store, "agent"), ["first", "kept"]);
 }
 
 #[tokio::test]
