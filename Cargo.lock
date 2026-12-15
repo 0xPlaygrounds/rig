@@ -14533,7 +14533,6 @@ version = "0.48.0-rc.2"
 dependencies = [
  "anyhow",
  "fastembed",
- "futures",
  "rig-core",
  "serde",
  "tokio",

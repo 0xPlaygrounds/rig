@@ -67,11 +67,11 @@ use crate::live::{
     LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
     LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
     Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyStatus, SetupError,
-    Stop, Voice, VoiceId, closed, decode, encode_audio_frame, extra_overrides, merged,
-    parse_object, send, send_mic_frame, text, validate_extra_object, validate_tool_object_schema,
+    Stop, Voice, VoiceId, decode, encode_audio_frame, extra_overrides, merged, parse_object, send,
+    send_mic_frame, validate_extra_object, validate_tool_object_schema,
 };
 #[cfg(test)]
-use crate::live::{ReplyEndReason, encode};
+use crate::live::{ReplyEndReason, encode, text};
 use crate::session::{Input, Machine, MainHandoff, Tx};
 
 /// OpenAI Realtime–specific control commands sent via
@@ -335,7 +335,7 @@ impl Realtime {
         )?;
         let mut machine = Realtime::on_wire(None, heard, "rt");
         let session = machine.session(setup);
-        machine.sync_session_flags(&session);
+        let _ = machine.sync_session_flags(&session);
         Ok((machine, session))
     }
 
@@ -479,24 +479,6 @@ impl<W: LiveWire> Realtime<W> {
         merged(session, setup.extra)
     }
 
-    fn turn_detection_pointer(&self) -> &'static str {
-        match self.dialect {
-            RealtimeDialect::OpenAi => "/audio/input/turn_detection",
-            RealtimeDialect::Xai => "/turn_detection",
-        }
-    }
-
-    /// Read from `session`, the setup as it is sent, who ends the turns
-    /// and whether the provider cancels a reply the person speaks over.
-    fn detects(&mut self, session: &Value) {
-        let detection = session.pointer(self.turn_detection_pointer());
-        let detection = detection.filter(|detection| !detection.is_null());
-        self.manual = detection.is_none();
-        let kept = Some(&Value::Bool(false));
-        self.interrupts = detection.is_some_and(|set| set.get("interrupt_response") != kept);
-        self.interrupting &= self.interrupts;
-    }
-
     /// Queue the setup, if the machine still holds it.
     fn configure(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         let Some(setup) = self.setup.take() else {
@@ -512,33 +494,46 @@ impl<W: LiveWire> Realtime<W> {
         let session = self.session(setup);
         // A sideband's setup says nothing of the turns: they are the call's.
         if W::AUDIO != AudioRoute::Elsewhere {
-            self.sync_session_flags(&session);
+            let _ = self.sync_session_flags(&session);
         }
         send(out, json!({"type": "session.update", "session": session}))
     }
 
-    /// The session is set up, as `session` describes it. A later description
-    /// is read for who ends the turns: an attached socket may change that.
-    /// Read turn-detection and transcription state from `session`.
-    fn sync_session_flags(&mut self, session: &Value) {
-        if session.pointer(self.turn_detection_pointer()).is_some() {
-            self.detects(session);
+    /// Later descriptions may change turn ownership and transcription independently.
+    /// Return the reported language, if any, for receipt matching.
+    fn sync_session_flags<'a>(&mut self, session: &'a Value) -> Option<&'a str> {
+        let input = session.get("audio").and_then(|audio| audio.get("input"));
+        let source = match self.dialect {
+            RealtimeDialect::OpenAi => input,
+            RealtimeDialect::Xai => Some(session),
+        };
+        if let Some(detection) = source.and_then(|s| s.get("turn_detection")) {
+            self.manual = detection.is_null();
+            self.interrupts =
+                !self.manual && detection.get("interrupt_response") != Some(&Value::Bool(false));
+            self.interrupting &= self.interrupts;
         }
-        if let Some(transcription) = session.pointer("/audio/input/transcription") {
-            self.transcription_model = match transcription {
-                Value::Null => None,
-                Value::Object(map) => Some(match self.dialect {
-                    RealtimeDialect::OpenAi => map
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("gpt-4o-mini-transcribe")
-                        .to_owned(),
-                    RealtimeDialect::Xai => String::new(),
-                }),
-                _ => self.transcription_model.clone(),
-            };
+        let transcription = input?.get("transcription")?;
+        if transcription.is_null() {
+            self.transcription_model = None;
         }
+        let map = transcription.as_object()?;
+        let language = match self.dialect {
+            RealtimeDialect::OpenAi => {
+                let model = map
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gpt-4o-mini-transcribe");
+                self.transcription_model = Some(model.to_owned());
+                map.get("language")
+            }
+            RealtimeDialect::Xai => {
+                self.transcription_model = Some(String::new());
+                map.get("language_hint").or_else(|| map.get("language"))
+            }
+        };
+        language?.as_str().filter(|lang| !lang.is_empty())
     }
 
     fn set_up(
@@ -551,21 +546,11 @@ impl<W: LiveWire> Realtime<W> {
         if event_id.is_some_and(|id| repeated(&mut self.updates, id)) {
             return Ok(());
         }
-        let parsed: Option<Value> = session.and_then(|raw| serde_json::from_str(raw.get()).ok());
-        if let Some(session) = parsed.as_ref() {
-            self.sync_session_flags(session);
-        }
+        let parsed = session
+            .and_then(|raw| serde_json::from_str(raw.get()).ok())
+            .unwrap_or(Value::Null);
+        let returned_lang = self.sync_session_flags(&parsed);
         if std::mem::replace(&mut self.ready, true) {
-            let returned_lang = parsed
-                .as_ref()
-                .and_then(|s| match self.dialect {
-                    RealtimeDialect::OpenAi => s.pointer("/audio/input/transcription/language"),
-                    RealtimeDialect::Xai => s
-                        .pointer("/audio/input/transcription/language_hint")
-                        .or_else(|| s.pointer("/audio/input/transcription/language")),
-                })
-                .and_then(Value::as_str)
-                .filter(|lang| !lang.is_empty());
             let pending = &mut self.pending_language_updates;
             if let Some(lang) = returned_lang
                 && let Some((command, _)) = pending.take(|_, (tag, frame)| {
@@ -583,22 +568,15 @@ impl<W: LiveWire> Realtime<W> {
             }
             return Ok(());
         }
-        let session = parsed
-            .as_ref()
-            .map(|s| text(s, "/id").to_owned())
-            .filter(|id| !id.is_empty());
-        let model = parsed
-            .as_ref()
-            .map(|s| text(s, "/model").to_owned())
-            .unwrap_or_default();
+        let field = |key: &str| parsed.get(key).and_then(Value::as_str);
+        let session = field("id").filter(|id| !id.is_empty()).map(str::to_owned);
+        let model = field("model").unwrap_or_default().to_owned();
         // A track's codec and a sideband's call are set up elsewhere: only a socket's echo is read.
-        let echo = |pointer: &str| {
-            let echoed = parsed.as_ref().and_then(|s| s.pointer(pointer));
-            echoed
-                .filter(|_| W::AUDIO == AudioRoute::Events)
-                .and_then(decode_audio_format)
-        };
-        let (input, output) = (echo("/audio/input/format"), echo("/audio/output/format"));
+        let audio = parsed
+            .get("audio")
+            .filter(|_| W::AUDIO == AudioRoute::Events);
+        let echo = |side: &str| decode_audio_format(audio?.get(side)?.get("format")?);
+        let (input, output) = (echo("input"), echo("output"));
         if let Some(format) = input {
             self.input_format = format;
         }
@@ -697,13 +675,14 @@ pub(super) struct ParsedProviderError {
 }
 
 pub(super) fn parse_provider_error(error: Option<&RawValue>) -> ParsedProviderError {
-    let parsed: Option<Value> = error.and_then(|raw| serde_json::from_str(raw.get()).ok());
-    let field = |name: &str| {
-        parsed
-            .as_ref()
-            .and_then(|error| error.get(name)?.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+    let Some(Value::Object(mut parsed)) =
+        error.and_then(|raw| serde_json::from_str(raw.get()).ok())
+    else {
+        return ParsedProviderError::default();
+    };
+    let mut field = |name: &str| match parsed.remove(name) {
+        Some(Value::String(s)) if !s.is_empty() => Some(s),
+        _ => None,
     };
     ParsedProviderError {
         code: field("code"),
@@ -949,18 +928,8 @@ impl<W: LiveWire> Realtime<W> {
             Input::Command(command) => {
                 return command.apply(self.ready, out, |input, out| self.ask(now, input, out));
             }
-            Input::Closed(close) => {
-                let close_err = LiveError::from_close(close.as_ref());
-                self.replies
-                    .close_calls(CallClosed::Session(close_err), out)?;
-                return closed(close, out);
-            }
-            Input::Failed(error) => {
-                let fail_err = LiveError::abnormal("link failed");
-                self.replies
-                    .close_calls(CallClosed::Session(fail_err), out)?;
-                return Err(error);
-            }
+            Input::Closed(close) => return self.replies.link_end(Ok(close), out),
+            Input::Failed(error) => return self.replies.link_end(Err(error), out),
             Input::Opened(_) => {
                 // An attached socket is told of no session: its setup opens it.
                 if W::AUDIO == AudioRoute::Elsewhere {
@@ -1163,10 +1132,9 @@ impl<W: LiveWire> Realtime<W> {
                     .client_event_id
                     .as_deref()
                     .or(parsed.event_id.as_deref())
-                    .and_then(|wire| self.ids.parse_wire_id(wire))
-                    .and_then(|id| {
+                    .and_then(|wire| {
                         self.pending_language_updates
-                            .take(|cmd, (_, frame)| cmd == id && out.handed_over(*frame))
+                            .take_wire(&self.ids, wire, |(_, frame)| out.handed_over(*frame))
                     })
                     .map(|(command, _)| command);
                 let class = self.options.error_policy.classify(

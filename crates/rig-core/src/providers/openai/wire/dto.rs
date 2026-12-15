@@ -26,33 +26,12 @@ fn is_fragment_key(key: &str) -> bool {
 /// A value never replaces a non-null value of another JSON type, a `null` or
 /// empty string never erases a value, and a literal `null` `arguments`
 /// placeholder gives way to the first real fragment.
-pub(crate) fn merge_fields(
+pub(super) fn merge_fields<'a>(
     target: &mut serde_json::Map<String, serde_json::Value>,
-    delta: &serde_json::Map<String, serde_json::Value>,
-) {
-    merge_fields_inner(target, delta, None);
-}
-
-/// [`merge_fields`] while omitting one top-level key (`skip`), avoiding
-/// inserting and immediately removing stream-only fields such as `index`.
-pub(crate) fn merge_fields_excluding(
-    target: &mut serde_json::Map<String, serde_json::Value>,
-    delta: &serde_json::Map<String, serde_json::Value>,
-    skip: &str,
-) {
-    merge_fields_inner(target, delta, Some(skip));
-}
-
-fn merge_fields_inner(
-    target: &mut serde_json::Map<String, serde_json::Value>,
-    delta: &serde_json::Map<String, serde_json::Value>,
-    skip: Option<&str>,
+    delta: impl IntoIterator<Item = (&'a String, &'a serde_json::Value)>,
 ) {
     use serde_json::Value;
     for (key, value) in delta {
-        if skip == Some(key.as_str()) {
-            continue;
-        }
         let fragment = is_fragment_key(key.as_str());
         match (target.get_mut(key), value) {
             (Some(_), Value::Null) => {}
@@ -72,7 +51,7 @@ fn merge_fields_inner(
                 existing.extend(more.iter().cloned());
             }
             (Some(Value::Object(existing)), Value::Object(more)) => {
-                merge_fields_inner(existing, more, None);
+                merge_fields(existing, more);
             }
             (Some(existing), more)
                 if !existing.is_null()

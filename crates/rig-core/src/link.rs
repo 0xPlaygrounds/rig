@@ -461,16 +461,12 @@ impl<Up, Down> Folded<Up, Down> {
                     self.sink(sent)?;
                     fold::Ask::StatusTaken
                 }
-                fold::Do::Shut => {
-                    let shut = ready!(self.up.as_mut().poll_close(cx));
-                    self.sink(shut)?;
-                    fold::Ask::Shut(call)
-                }
-                fold::Do::Push => {
-                    let Poll::Ready(shut) = self.up.as_mut().poll_close(cx) else {
-                        return Poll::Ready(Ok(()));
-                    };
-                    self.sink(shut)?;
+                fold::Do::Shut | fold::Do::Push => {
+                    match self.up.as_mut().poll_close(cx) {
+                        Poll::Pending if act == fold::Do::Push => return Poll::Ready(Ok(())),
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(shut) => self.sink(shut)?,
+                    }
                     fold::Ask::Shut(call)
                 }
                 fold::Do::Drain => break,
@@ -548,19 +544,11 @@ where
         payload: bytes::Bytes,
     ) -> Poll<Result<bool, ProviderError>> {
         let this = self.get_mut();
-        match this.side {
-            fold::Up::Open { unflushed: true } => {
-                ready!(this.drive::<D, U, L>(cx, fold::Call::Flush, None))?;
-            }
-            fold::Up::Open { unflushed: false } => {}
-            fold::Up::Owed { .. }
-            | fold::Up::Finishing
-            | fold::Up::Shutting(_)
-            | fold::Up::Closed(_)
-            | fold::Up::Dropped => return Poll::Ready(Ok(false)),
+        // A ping follows frame readiness, but cannot precede an owed close status.
+        if !matches!(this.side, fold::Up::Open { .. }) {
+            return Poll::Ready(Ok(false));
         }
-        let ready = ready!(this.up.as_mut().poll_ready(cx));
-        this.sink(ready)?;
+        ready!(this.drive::<D, U, L>(cx, fold::Call::Offer, None))?;
         if let fold::Do::Refuse(_) = this.ask(fold::Ask::Frame) {
             return Poll::Ready(Ok(false));
         }

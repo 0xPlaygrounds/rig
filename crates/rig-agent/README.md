@@ -23,7 +23,7 @@ For incremental text and a final response, use `agent.prompt(input).stream_text(
 
 `AgentBuilder::tool` accepts a typed `Tool`, a `DynamicTool` or a `RegisteredTool`. Use `tools` for an iterator. The live server and `ToolSet` accept the same inputs through `add_tool`. A retrievable tool still needs `add_retrieved_tool` to capture its embedding.
 
-`builder.extractor::<T>()` requires the `submit` tool and places the builder's preamble after the extraction instructions. Use `builder.without_preamble().extractor::<T>()` to start with just the extraction instructions.
+`builder.extractor::<T>()` requests the `submit` tool and places the builder's preamble after the extraction instructions. Use `builder.without_preamble().extractor::<T>()` to start with just the extraction instructions. Without a `submit` call, the entire response text must decode as `T`.
 
 ## Reusable settings
 
@@ -38,6 +38,20 @@ fn brief<S>(settings: AgentBuilder<S>) -> AgentBuilder<S> {
 ```
 
 `brief(AgentBuilder::new(model)).build()` sets defaults. `brief(agent.prompt(input)).await?` applies the policy once. Whole option sets still replace defaults on the builder and overlay them on the run.
+
+## Local chat
+
+Use `builder.build_chat()` for a caller-owned transcript. `chat.prompt`, `chat.prompt_typed` and `chat.stream_text` append the canonical exchange only on success. They bypass automatic memory, even for an empty transcript. Replacing `chat.agent` changes tools and routing without discarding prior messages. Only switch to a destination allowed to see that history.
+
+```rust,ignore
+let mut chat = AgentBuilder::new(model).tool(lookup).max_turns(2).build_chat();
+chat.prompt("Find the order").await?;
+let decision: Decision = chat.prompt_typed("Classify the issue").await?.output;
+chat.agent = Agent::new(specialist);
+let answer = chat.stream_text("Explain the next step", |s| eprint!("{s}")).await?;
+```
+
+Use a standalone prompt for per-run overrides and full final content. For a single low-level completion, `model.call(input).await?.text()` reads the text parts directly. Inspect `stop()` on the response when truncation, tool calls or other finish reasons matter.
 
 ## Conversation memory
 

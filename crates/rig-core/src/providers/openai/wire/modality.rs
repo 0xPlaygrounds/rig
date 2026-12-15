@@ -8,6 +8,7 @@
 
 use crate::wire::Flow;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::embeddings;
 use crate::error::EncodeError;
@@ -16,8 +17,8 @@ use crate::model::{ModelInfo, ModelList};
 use crate::operation::{
     Embedding, ModelListing, Rerank as RerankOp, Transcription, Verify as VerifyOp,
 };
-use crate::providers::internal::set_fields;
 use crate::providers::internal::wire::{classify_untyped_line, decode_known};
+use crate::providers::internal::{object, set_fields};
 use crate::providers::openai::embedding::{
     CompatibleEmbeddingResponse, model_dimensions_from_identifier,
 };
@@ -71,6 +72,16 @@ pub enum SpeechBody {
     /// speed}}`, answered with hex-encoded audio under `data.audio` beside a
     /// `base_resp` status that can report a failure under HTTP 200.
     MiniMax,
+}
+
+impl SpeechBody {
+    /// Raw replies can stream chunks and finish only at EOF.
+    fn raw(self) -> bool {
+        match self {
+            Self::OpenAi | Self::Xai => true,
+            Self::MiniMax | Self::Hyperbolic => false,
+        }
+    }
 }
 
 /// Which body a transcription endpoint takes.
@@ -349,7 +360,7 @@ pub(crate) fn json_post(
     provider: &OpenAIConfig,
     path: &str,
     deployment: Option<&str>,
-    body: &serde_json::Value,
+    body: &Value,
 ) -> Result<Encoded, EncodeError> {
     json_post_to(provider, provider.uri(path, deployment), body)
 }
@@ -359,7 +370,7 @@ pub(crate) fn json_post(
 fn json_post_to(
     provider: &OpenAIConfig,
     uri: String,
-    body: &serde_json::Value,
+    body: &Value,
 ) -> Result<Encoded, EncodeError> {
     let bytes = serde_json::to_vec(body)?;
     let builder = http::Request::post(uri).header("Content-Type", "application/json");
@@ -397,13 +408,6 @@ pub(crate) fn encoded(
         .with_request_id_header(provider.dialect.request_id_header))
 }
 
-/// Refuse an embeddings request parameter the dialect does not accept.
-fn unsupported_parameter(provider: &str, parameter: &str) -> EncodeError {
-    EncodeError::request(format!(
-        "{provider} embeddings do not support the `{parameter}` parameter"
-    ))
-}
-
 /// The embeddings wire.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Embeddings {
@@ -426,25 +430,16 @@ impl Embeddings {
         }
     }
 
-    /// This model's width contract on this dialect, or `None` for a model
-    /// the dialect does not document.
-    fn model_width(&self) -> Option<&'static ModelWidth> {
-        self.provider
-            .dialect
-            .quirks
-            .embedding
-            .widths
-            .iter()
-            .find(|width| width.model == self.model)
-    }
-
-    /// Resolve width from the caller, dialect table, then shared model table.
-    /// Return zero when all are absent.
-    fn resolved_ndims(&self) -> usize {
-        self.ndims
-            .or_else(|| self.model_width().and_then(|width| width.default))
+    /// Resolve the width and the contract that governs sending it.
+    fn dimensions(&self) -> (usize, Option<&'static ModelWidth>) {
+        let widths = self.provider.dialect.quirks.embedding.widths;
+        let contract = widths.iter().find(|width| width.model == self.model);
+        let n = self
+            .ndims
+            .or_else(|| contract?.default)
             .or_else(|| model_dimensions_from_identifier(&self.model))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (n, contract)
     }
 
     /// Validate and select a width only for dialects that read one. A fixed
@@ -465,27 +460,31 @@ impl Embeddings {
                 .refuse_zero_width
                 .map_or(Ok(None), |why| Err(invalid(why)));
         }
-        if let Some(width) = self.model_width() {
-            if let Some(n) = self.ndims
-                && width.default != Some(n)
-            {
-                match width.accepted {
-                    AcceptedWidths::Fixed => return Err(unsupported_parameter(provider, field)),
-                    AcceptedWidths::Range {
-                        min,
-                        max,
-                        requirement,
-                    } if !(min..=max).contains(&n) => return Err(invalid(requirement)),
-                    AcceptedWidths::Range { .. } => {}
-                }
-            }
-            if width.accepted == AcceptedWidths::Fixed
-                || (self.ndims.is_none() && width.default.is_some())
-            {
+        let (n, contract) = self.dimensions();
+        if let Some(width) = contract {
+            if self.ndims.is_none() && width.default.is_some() {
                 return Ok(None);
             }
+            match width.accepted {
+                AcceptedWidths::Fixed if self.ndims == width.default => return Ok(None),
+                AcceptedWidths::Fixed => {
+                    return Err(EncodeError::request(format!(
+                        "{provider} embeddings do not support the `{field}` parameter"
+                    )));
+                }
+                AcceptedWidths::Range {
+                    min,
+                    max,
+                    requirement,
+                } if self.ndims.is_some()
+                    && width.default != Some(n)
+                    && !(min..=max).contains(&n) =>
+                {
+                    return Err(invalid(requirement));
+                }
+                AcceptedWidths::Range { .. } => {}
+            }
         }
-        let n = self.resolved_ndims();
         Ok(
             (n != 0 && self.model != crate::providers::openai::embedding::TEXT_EMBEDDING_ADA_002)
                 .then_some((field, n)),
@@ -574,8 +573,8 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
 
 impl Wire for Embeddings {
     type Op = Embedding;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
+    type Payload = Encoded;
+    type Frame = WireFrame;
     type Decoder = EmbeddingsDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
@@ -586,7 +585,7 @@ impl Wire for Embeddings {
             .capabilities(
                 Capabilities::embedding(
                     self.provider.dialect.quirks.embedding.max_documents,
-                    self.resolved_ndims(),
+                    self.ndims.unwrap_or_else(|| self.dimensions().0),
                 )
                 .declaring(self.ndims),
             )
@@ -597,23 +596,21 @@ impl Wire for Embeddings {
         let width = self.requested_width()?;
 
         let mut body = set_fields([
-            ("input", Some(serde_json::Value::from(request))),
+            ("input", Some(request.into())),
             (
                 "model",
-                quirks
-                    .sends_model_field
-                    .then(|| serde_json::json!(self.model)),
+                quirks.sends_model_field.then(|| self.model.clone().into()),
             ),
         ]);
         if let Some((field, ndims)) = width {
-            body.insert(field.to_owned(), serde_json::json!(ndims));
+            body.insert(field.to_owned(), ndims.into());
         }
 
         json_post(
             &self.provider,
             self.provider.dialect.quirks.embeddings_path,
             self.provider.deployment(&self.model),
-            &serde_json::Value::Object(body),
+            &Value::Object(body),
         )
     }
 
@@ -681,7 +678,7 @@ impl Transcriptions {
                     // Arrays go as one `name[]` field per item, the form
                     // encoding these endpoints read for lists such as
                     // `timestamp_granularities`.
-                    serde_json::Value::Array(items) => {
+                    Value::Array(items) => {
                         for item in items {
                             form = form.text(format!("{name}[]"), form_text(item));
                         }
@@ -695,7 +692,7 @@ impl Transcriptions {
 
     /// Encode base64 audio under `input_audio`, inferring format from the filename.
     /// Reject top-level prompts and non-object additional parameters.
-    fn input_audio_body(&self, request: TranscriptionRequest) -> Result<Body, EncodeError> {
+    fn input_audio_body(&self, request: TranscriptionRequest) -> Result<Value, EncodeError> {
         use base64::Engine;
 
         if request.prompt.is_some() {
@@ -712,45 +709,36 @@ impl Transcriptions {
             .as_deref()
             .and_then(audio_format_from_mime)
             .unwrap_or_else(|| audio_format_of(&request.filename));
-        let audio = set_fields([
-            (
-                "data",
-                Some(
-                    base64::engine::general_purpose::STANDARD
-                        .encode(request.data)
-                        .into(),
-                ),
-            ),
-            ("format", Some(format.into())),
-        ]);
+        let audio = object! {
+            "data": base64::engine::general_purpose::STANDARD.encode(request.data),
+            "format": format,
+        };
         let mut body = set_fields([
             ("model", Some(self.model.clone().into())),
-            ("input_audio", Some(audio.into())),
+            ("input_audio", Some(audio)),
             ("language", request.language.map(Into::into)),
             ("temperature", request.temperature.map(Into::into)),
         ]);
         if let Some(params) = request.additional_params {
             body.extend(additional_params_object(params)?);
         }
-        Ok(Body::Bytes(serde_json::to_vec(&body)?))
+        Ok(Value::Object(body))
     }
 }
 
 /// A form field's text: strings as they are, without JSON quotation marks,
 /// and other values as JSON.
-fn form_text(value: serde_json::Value) -> String {
+fn form_text(value: Value) -> String {
     match value {
-        serde_json::Value::String(value) => value,
+        Value::String(value) => value,
         other => other.to_string(),
     }
 }
 
 /// A transcription request's `additional_params`, as an object.
-fn additional_params_object(
-    params: serde_json::Value,
-) -> Result<serde_json::Map<String, serde_json::Value>, EncodeError> {
+fn additional_params_object(params: Value) -> Result<Map<String, Value>, EncodeError> {
     match params {
-        serde_json::Value::Object(fields) => Ok(fields),
+        Value::Object(fields) => Ok(fields),
         _ => Err(EncodeError::request(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "additional transcription parameters must be a JSON object",
@@ -798,8 +786,8 @@ fn audio_format_of(filename: &str) -> &'static str {
 
 impl Wire for Transcriptions {
     type Op = Transcription;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
+    type Payload = Encoded;
+    type Frame = WireFrame;
     type Decoder = DocumentDecoder<Transcription, TranscriptionResponse>;
     type Reassembler = crate::wire::document::Unreassembled;
 
@@ -816,15 +804,16 @@ impl Wire for Transcriptions {
                 &self.model,
             )
             .map_err(EncodeError::request)?;
-        let builder = http::Request::post(uri);
-        let (builder, body) = match self.provider.dialect.quirks.transcription_body {
-            TranscriptionBody::Multipart => (builder, self.multipart_body(request)?),
-            TranscriptionBody::InputAudioJson => (
-                builder.header(http::header::CONTENT_TYPE, "application/json"),
-                self.input_audio_body(request)?,
+        match self.provider.dialect.quirks.transcription_body {
+            TranscriptionBody::Multipart => encoded(
+                &self.provider,
+                http::Request::post(uri),
+                self.multipart_body(request)?,
             ),
-        };
-        encoded(&self.provider, builder, body)
+            TranscriptionBody::InputAudioJson => {
+                json_post_to(&self.provider, uri, &self.input_audio_body(request)?)
+            }
+        }
     }
 
     fn decoder(&self) -> Self::Decoder {
@@ -908,7 +897,7 @@ pub struct ImagesReply {
     /// any field this build does not model), so the raw payload loses
     /// nothing.
     #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    pub extra: Map<String, Value>,
 }
 
 impl ImagesReply {
@@ -981,8 +970,8 @@ impl Decoder<crate::operation::ImageGeneration> for ImagesDecoder {
 
 impl Wire for Images {
     type Op = crate::operation::ImageGeneration;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
+    type Payload = Encoded;
+    type Frame = WireFrame;
     type Decoder = ImagesDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
@@ -1005,42 +994,42 @@ impl Wire for Images {
             // of OpenAI's request schema, which rejects it before it even
             // looks at the model. A compatible endpoint that still takes the
             // field gets it through `additional_params`.
-            ImageBody::OpenAi => serde_json::json!({
-                "model": self.model,
+            ImageBody::OpenAi => object! {
+                "model": self.model.as_str(),
                 "prompt": request.prompt,
                 "size": format!("{}x{}", request.width, request.height),
-            }),
+            },
             // xAI takes no `size` and answers with a URL unless asked for
             // base64, which is the only form this wire decodes.
-            ImageBody::Xai => serde_json::json!({
-                "model": self.model,
+            ImageBody::Xai => object! {
+                "model": self.model.as_str(),
                 "prompt": request.prompt,
                 "response_format": "b64_json",
                 "aspect_ratio": "1:1",
-            }),
-            ImageBody::Hyperbolic => serde_json::json!({
-                "model_name": self.model,
+            },
+            ImageBody::Hyperbolic => object! {
+                "model_name": self.model.as_str(),
                 "prompt": request.prompt,
                 "height": request.height,
                 "width": request.width,
-            }),
-            ImageBody::Venice => serde_json::json!({
-                "model": self.model,
+            },
+            ImageBody::Venice => object! {
+                "model": self.model.as_str(),
                 "prompt": request.prompt,
                 "width": request.width,
                 "height": request.height,
-            }),
+            },
             ImageBody::MiniMax => {
                 crate::providers::minimax::image_generation::request_body(&self.model, &request)?
             }
             // The model is addressed through the URL, not the body.
-            ImageBody::HuggingFace => serde_json::json!({
+            ImageBody::HuggingFace => object! {
                 "inputs": request.prompt,
-                "parameters": {
+                "parameters": object! {
                     "width": request.width,
                     "height": request.height,
                 },
-            }),
+            },
         };
         // Merged last, so a caller can reach the endpoint's other parameters
         // and override what is derived above.
@@ -1146,19 +1135,18 @@ impl Decoder<crate::operation::AudioGeneration> for SpeechDecoder {
         &mut self,
         out: Out<'_, crate::operation::AudioGeneration>,
     ) -> Result<Flow, ProviderError> {
-        match self.body {
-            SpeechBody::OpenAi | SpeechBody::Xai => {
-                Ok(out.end(crate::audio_generation::AudioGenerationResponse::default()))
-            }
-            SpeechBody::MiniMax | SpeechBody::Hyperbolic => Ok(Flow::More),
-        }
+        Ok(if self.body.raw() {
+            out.end(crate::audio_generation::AudioGenerationResponse::default())
+        } else {
+            Flow::More
+        })
     }
 }
 
 impl Wire for Speech {
     type Op = crate::operation::AudioGeneration;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
+    type Payload = Encoded;
+    type Frame = WireFrame;
     type Decoder = SpeechDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
@@ -1171,7 +1159,8 @@ impl Wire for Speech {
         request: crate::audio_generation::AudioGenerationRequest,
         mode: Mode,
     ) -> Result<Encoded, EncodeError> {
-        if !matches!(self.provider.dialect.quirks.speech_body, SpeechBody::OpenAi) {
+        let speech = self.provider.dialect.quirks.speech_body;
+        if speech != SpeechBody::OpenAi {
             if request.format.is_some() {
                 return Err(EncodeError::request(format!(
                     "{} audio generation does not support typed `format`; pass provider-specific options via `additional_params`",
@@ -1185,8 +1174,8 @@ impl Wire for Speech {
                 )));
             }
         }
-        let mut body = match self.provider.dialect.quirks.speech_body {
-            SpeechBody::OpenAi => serde_json::Value::Object(set_fields([
+        let mut body = match speech {
+            SpeechBody::OpenAi => Value::Object(set_fields([
                 ("model", Some(self.model.clone().into())),
                 ("input", Some(request.text.into())),
                 ("voice", Some(request.voice.into())),
@@ -1195,34 +1184,34 @@ impl Wire for Speech {
                 ("instructions", request.instructions.map(Into::into)),
             ])),
             // xAI requires a default voice when the caller leaves it empty.
-            SpeechBody::Xai => serde_json::json!({
+            SpeechBody::Xai => object! {
                 "text": request.text,
-                "voice_id": if request.voice.is_empty() { "eve" } else { request.voice.as_str() },
+                "voice_id": if request.voice.is_empty() { "eve".to_owned() } else { request.voice },
                 "language": "en",
-            }),
+            },
             // Hyperbolic addresses this endpoint by language, so the
             // identifier the caller passes as the model IS the language tag.
-            SpeechBody::Hyperbolic => serde_json::json!({
-                "language": self.model,
+            SpeechBody::Hyperbolic => object! {
+                "language": self.model.as_str(),
                 "speaker": request.voice,
                 "text": request.text,
                 "speed": request.speed,
-            }),
+            },
             // Only the non-streaming reply's hex audio is decoded.
-            SpeechBody::MiniMax => serde_json::json!({
-                "model": self.model,
+            SpeechBody::MiniMax => object! {
+                "model": self.model.as_str(),
                 "text": request.text,
                 "stream": false,
                 "output_format": "hex",
-                "voice_setting": {
+                "voice_setting": object! {
                     "voice_id": request.voice,
                     "speed": request.speed,
                 },
-            }),
+            },
         };
         // Only MiniMax has nested defaults. Setting volume must retain the voice.
-        if let Some(serde_json::Value::Object(params)) = request.additional_params
-            && let serde_json::Value::Object(fields) = &mut body
+        if let Some(Value::Object(params)) = request.additional_params
+            && let Value::Object(fields) = &mut body
         {
             crate::json_utils::deep_merge(fields, params);
         }
@@ -1235,13 +1224,8 @@ impl Wire for Speech {
             self.provider.speech_api_version(),
         );
         let mut encoded = json_post_to(&self.provider, uri, &body)?;
-        if mode == Mode::Streaming
-            && matches!(
-                self.provider.dialect.quirks.speech_body,
-                SpeechBody::OpenAi | SpeechBody::Xai
-            )
-        {
-            encoded.framing = crate::wire::Framing::Chunks;
+        if mode == Mode::Streaming && speech.raw() {
+            encoded.framing = Framing::Chunks;
         }
         Ok(encoded)
     }
@@ -1334,7 +1318,7 @@ pub struct ModelsReply {
 
 /// Reads a listing reply with the dialect's `model_listing` hook, or as
 /// the `{ "data": [...] }` envelope when the dialect has none.
-pub struct ModelsDecoder(Option<fn(serde_json::Value) -> crate::model::ModelList>);
+pub struct ModelsDecoder(Option<fn(Value) -> crate::model::ModelList>);
 
 impl Decoder<ModelListing> for ModelsDecoder {
     type Event = ModelList;
@@ -1360,8 +1344,8 @@ impl Decoder<ModelListing> for ModelsDecoder {
 
 impl Wire for Models {
     type Op = ModelListing;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
+    type Payload = Encoded;
+    type Frame = WireFrame;
     type Decoder = ModelsDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
@@ -1455,8 +1439,8 @@ pub struct RerankReply {
 
 impl Wire for Rerank {
     type Op = RerankOp;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
+    type Payload = Encoded;
+    type Frame = WireFrame;
     type Decoder = DocumentDecoder<RerankOp, RerankReply>;
     type Reassembler = crate::wire::document::Unreassembled;
 
@@ -1486,18 +1470,16 @@ impl Wire for Rerank {
             ("documents", Some(request.documents.into())),
             (
                 "model",
-                quirks
-                    .sends_model_field
-                    .then(|| serde_json::json!(self.model)),
+                quirks.sends_model_field.then(|| self.model.clone().into()),
             ),
-            ("top_n", self.top_n.map(|top_n| serde_json::json!(top_n))),
+            ("top_n", self.top_n.map(Value::from)),
         ]);
 
         json_post(
             &self.provider,
             quirks.path,
             self.provider.deployment(&self.model),
-            &serde_json::Value::Object(body),
+            &Value::Object(body),
         )
     }
 
@@ -1550,8 +1532,8 @@ pub use crate::operation::VerifyDecoder;
 
 impl Wire for Verify {
     type Op = VerifyOp;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
+    type Payload = Encoded;
+    type Frame = WireFrame;
     type Decoder = VerifyDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 

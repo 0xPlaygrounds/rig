@@ -1,5 +1,5 @@
 //! Typed run outputs with optional retries for execution or deserialization failures.
-//! Native prompting parses final text; extractors require an output-tool call.
+//! Only attempts that decode successfully can be saved to conversation memory.
 //!
 //! ```no_run
 //! # async fn example(agent: rig_agent::Agent) -> Result<(), rig_agent::completion::StructuredOutputError> {
@@ -19,7 +19,7 @@ use rig_core::structured_output;
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use tracing_futures::Instrument;
 
-use super::{Agent, AgentBuilder, Running};
+use super::{Agent, AgentBuilder, Running, engine::Accept};
 use crate::{
     completion::{Message, StructuredOutputError, Usage},
     run::response::{CompletionCall, PromptResponse},
@@ -65,14 +65,27 @@ impl<T> TypedPromptResponse<T> {
     }
 }
 
-/// How a typed run recovers `T` from the accepted [`PromptResponse`].
+/// How a typed run recovers `T` from the final [`PromptResponse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputSource {
     /// Parse the model's final text; tolerate prose or fences around the JSON.
     Native,
-    /// The value is the arguments of the run's output tool call; the model not
-    /// calling it is an empty response.
+    /// Prefer output-tool arguments, accepting whole JSON text as a fallback.
     OutputTool,
+}
+
+/// Keep the decoded value or its diagnostic with the caller while the engine settles.
+struct Reader<T> {
+    source: OutputSource,
+    output: Option<Result<T, StructuredOutputError>>,
+}
+
+impl<T: DeserializeOwned + WasmCompatSend> Accept for Reader<T> {
+    fn accept(&mut self, response: &PromptResponse) -> bool {
+        self.output
+            .insert(recover_output(response, self.source))
+            .is_ok()
+    }
 }
 
 /// The typed-output state of an `AgentBuilder<Running>`: how `T` is recovered from the
@@ -126,7 +139,9 @@ where
 
     /// Retry a failed attempt up to `retries` more times. An attempt fails when
     /// the run errors, produces no output, or produces output that does not
-    /// parse as `T`. Usage accumulates across attempts.
+    /// parse as `T`. Usage accumulates across attempts. A decoding failure
+    /// settles as an error without saving to memory. Retrying does not undo
+    /// earlier tool effects.
     pub fn retries(mut self, retries: usize) -> Self {
         self.stage.output.retries = retries;
         self
@@ -148,12 +163,16 @@ where
         loop {
             if retries > 0 {
                 tracing::debug!(
-                    "Attempting to extract structured output. Retries left: {}",
-                    retries - attempt
+                    remaining = retries - attempt,
+                    "Extracting structured output"
                 );
             }
             let next = (attempt < retries).then(|| runner.clone());
-            let result = runner.run_under(ambient.clone()).await;
+            let mut reader = Reader {
+                source,
+                output: None,
+            };
+            let result = runner.run_under(ambient.clone(), Some(&mut reader)).await;
             let attempt_usage = match &result {
                 Ok(response) => response.usage,
                 Err((_, usage)) => *usage,
@@ -162,22 +181,20 @@ where
             if attempt_usage != Usage::default() {
                 usage += attempt_usage;
             }
-            let outcome = match result {
-                Ok(response) => {
-                    recover_output(&response, source).map(|output| TypedPromptResponse {
-                        output,
-                        usage,
-                        completion_calls: response.completion_calls,
-                        messages: response.messages,
-                    })
-                }
-                Err((err, _)) => Err(StructuredOutputError::Prompt(err)),
+            let outcome = match (reader.output, result) {
+                (Some(Err(error)), _) => Err(error),
+                (_, Err((err, _))) => Err(err.into()),
+                (None, Ok(_)) => Err(StructuredOutputError::EmptyResponse),
+                (Some(Ok(output)), Ok(response)) => Ok(TypedPromptResponse {
+                    output,
+                    usage,
+                    completion_calls: response.completion_calls,
+                    messages: response.messages,
+                }),
             };
             match (outcome, next) {
-                (Err(err), Some(next)) => {
-                    tracing::warn!(
-                        "Attempt {attempt} to extract structured output failed: {err:?}. Retrying..."
-                    );
+                (Err(_), Some(next)) => {
+                    tracing::warn!(attempt, "Retrying failed structured output attempt");
                     runner = next;
                     attempt += 1;
                 }
@@ -187,7 +204,7 @@ where
     }
 }
 
-/// Recover `T` from an accepted response according to the run's output mode.
+/// Recover `T` before accepting a response.
 fn recover_output<T: DeserializeOwned>(
     response: &PromptResponse,
     source: OutputSource,
@@ -199,7 +216,7 @@ fn recover_output<T: DeserializeOwned>(
                 return Err(StructuredOutputError::EmptyResponse);
             }
             structured_output::json_in_text(&output)
-                .map_err(|error| deserialization_error(&output, error))
+                .map_err(|error| StructuredOutputError::Deserialization { output, error })
         }
         OutputSource::OutputTool => {
             // A whole JSON answer is the run's output too: the protocol accepts
@@ -219,17 +236,10 @@ fn recover_output<T: DeserializeOwned>(
                         );
                     }
                     serde_json::from_str(&output)
-                        .map_err(|error| deserialization_error(&output, error))
+                        .map_err(|error| StructuredOutputError::Deserialization { output, error })
                 }
             }
         }
-    }
-}
-
-fn deserialization_error(output: &str, error: serde_json::Error) -> StructuredOutputError {
-    StructuredOutputError::Deserialization {
-        output: output.to_string(),
-        error,
     }
 }
 

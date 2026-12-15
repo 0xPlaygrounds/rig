@@ -38,7 +38,7 @@ use crate::live::{
     AudioFormat, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass, HistoryItem,
     InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane,
     LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj,
-    OptStr, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, closed, decode,
+    OptStr, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, decode,
     encode_audio_frame, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
     validate_tool_object_schema,
 };
@@ -351,55 +351,14 @@ impl GeminiLive {
         }
         Ok(())
     }
+}
 
-    fn buffer_pre_roll(&mut self, samples: &[u8]) -> Result<(), LiveError> {
-        if self.pre_roll_cap == 0 || samples.is_empty() {
-            return Ok(());
-        }
-        if !samples.len().is_multiple_of(2) {
-            return Err(LiveError::Invalid(SetupError::new(
-                "audio",
-                format!("{} bytes", samples.len()),
-                "PCM16 pre-roll audio chunk must have an even byte length",
-            )));
-        }
-        // Copy only the retained tail into owned storage bounded by `pre_roll_cap`
-        // so oversized caller buffers are never pinned.
-        let slice = if samples.len() >= self.pre_roll_cap {
-            self.pre_roll_buf.clear();
-            let start = samples.len().saturating_sub(self.pre_roll_cap);
-            samples.get(start..).unwrap_or_default()
-        } else {
-            let total = self.pre_roll_buf.len().saturating_add(samples.len());
-            if total > self.pre_roll_cap {
-                let drop_bytes = total.saturating_sub(self.pre_roll_cap);
-                let _ = self
-                    .pre_roll_buf
-                    .drain(..drop_bytes.min(self.pre_roll_buf.len()));
-            }
-            samples
-        };
-        self.pre_roll_buf.extend(slice.iter().copied());
-        Ok(())
-    }
-
-    fn flush_pre_roll(
-        &mut self,
-        now: Duration,
-        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Result<(), ProviderError> {
-        if self.pre_roll_buf.is_empty() {
-            return Ok(());
-        }
-        let samples = self.pre_roll_buf.make_contiguous();
-        let frame = encode_audio_frame(
-            r#"{"realtimeInput":{"audio":{"data":""#,
-            samples,
-            r#"","mimeType":"audio/pcm;rate=16000"}}}"#,
-        );
-        self.pre_roll_buf.clear();
-        send_mic_frame(out, now, frame)
-    }
+fn mic_frame(samples: &[u8]) -> String {
+    encode_audio_frame(
+        r#"{"realtimeInput":{"audio":{"data":""#,
+        samples,
+        r#"","mimeType":"audio/pcm;rate=16000"}}}"#,
+    )
 }
 
 /// Format a Gemini Live model name, preserving fully qualified Vertex AI
@@ -763,26 +722,19 @@ impl LiveMachine for GeminiLive {
     }
 
     fn is_audio_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
-        let realtime_audio = obj
-            .get("realtimeInput")
-            .and_then(Value::as_object)
-            .is_some_and(|ri| {
-                ri.contains_key("audio")
-                    || ri.contains_key("mediaChunks")
-                    || ri.contains_key("media_chunks")
-            });
-        if realtime_audio {
+        use crate::json_utils::Lenient;
+        if let Some(input) = obj.get("realtimeInput")
+            && ["audio", "mediaChunks", "media_chunks"]
+                .iter()
+                .any(|&key| input.get(key).is_some())
+        {
             return true;
         }
         obj.get("serverContent")
-            .and_then(|sc| sc.get("modelTurn"))
-            .and_then(|mt| mt.get("parts"))
-            .and_then(Value::as_array)
-            .is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    part.as_object().is_some_and(|item| {
-                        item.contains_key("inlineData") || item.contains_key("inline_data")
-                    })
+            .and_then(|content| content.get("modelTurn"))
+            .is_some_and(|turn| {
+                turn.arr("parts").iter().any(|part| {
+                    part.get("inlineData").is_some() || part.get("inline_data").is_some()
                 })
             })
     }
@@ -956,8 +908,19 @@ impl GeminiLive {
             Input::Command(LiveInput::Media(LiveMedia::Audio(samples)))
                 if !self.ready() && self.pre_roll_cap > 0 =>
             {
-                if let Err(error) = self.buffer_pre_roll(&samples) {
-                    out.emit(LiveEvent::Error(error))?;
+                if samples.len().is_multiple_of(2) {
+                    AudioFormat::PCM_16K.enqueue_bounded(
+                        &mut self.pre_roll_buf,
+                        &samples,
+                        self.pre_roll_cap,
+                    );
+                } else {
+                    let error = SetupError::new(
+                        "audio",
+                        format!("{} bytes", samples.len()),
+                        "PCM16 pre-roll audio chunk must have an even byte length",
+                    );
+                    out.emit(LiveEvent::Error(LiveError::Invalid(error)))?;
                 }
                 return Ok(ControlFlow::Continue(()));
             }
@@ -968,17 +931,9 @@ impl GeminiLive {
                 if is_setup_refusal_close(close.as_ref()) {
                     self.recover(None)?;
                 }
-                let close_err = LiveError::from_close(close.as_ref());
-                self.replies
-                    .close_calls(CallClosed::Session(close_err), out)?;
-                return closed(close, out);
+                return self.replies.link_end(Ok(close), out);
             }
-            Input::Failed(error) => {
-                let fail_err = LiveError::abnormal("link failed");
-                self.replies
-                    .close_calls(CallClosed::Session(fail_err), out)?;
-                return Err(error);
-            }
+            Input::Failed(error) => return self.replies.link_end(Err(error), out),
             Input::Tick => {
                 if let Some(limit) = self.silent_timeout
                     && let Some(last) = self.last_activity
@@ -1053,7 +1008,11 @@ impl GeminiLive {
                         },
                     )?;
                 }
-                self.flush_pre_roll(now, out)?;
+                if !self.pre_roll_buf.is_empty() {
+                    let frame = mic_frame(self.pre_roll_buf.make_contiguous());
+                    self.pre_roll_buf.clear();
+                    send_mic_frame(out, now, frame)?;
+                }
                 out.emit(LiveEvent::Ready {
                     session: None,
                     model: self.model.clone(),
@@ -1221,12 +1180,7 @@ impl GeminiLive {
     ) -> Result<(), Stop> {
         match input {
             LiveInput::Media(LiveMedia::Audio(samples)) => {
-                let frame = encode_audio_frame(
-                    r#"{"realtimeInput":{"audio":{"data":""#,
-                    &samples,
-                    r#"","mimeType":"audio/pcm;rate=16000"}}}"#,
-                );
-                send_mic_frame(out, now, frame)?;
+                send_mic_frame(out, now, mic_frame(&samples))?;
             }
             // A socket has no track: the frame was refused; activity marks are unused here.
             LiveInput::Media(LiveMedia::Track(_) | LiveMedia::Activity(_)) => {}

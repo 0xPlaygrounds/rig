@@ -12,10 +12,9 @@
 //! ```
 
 use super::wire::Route;
+use crate::completion;
 use crate::completion::history::Replay;
-use crate::completion::options::{
-    BaseInput, CacheRetention, FinalBody, RawAt, Rewrite, request_params,
-};
+use crate::completion::options::{BaseInput, CacheRetention, FinalBody, RawAt, Rewrite};
 use crate::error::EncodeError;
 use crate::json_utils;
 use crate::json_utils::Lenient;
@@ -25,7 +24,6 @@ use crate::message::{DocumentSourceKind, ToolResultContent};
 use crate::providers::internal::object;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::wire::Mode;
-use crate::{completion, message};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -231,17 +229,17 @@ fn input(
                     };
                     let item = match block {
                         AssistantContent::Text(text) => {
-                            let synthetic = match texts {
+                            let id = id("").unwrap_or_else(|| match texts {
                                 0 => format!("msg_rig_{position}"),
                                 n => format!("msg_rig_{position}_{n}"),
-                            };
+                            });
                             texts += 1;
                             let mut item = json!({
                                 "type": "message",
                                 "role": "assistant",
                                 "content": [{"type": "output_text", "text": text.text, "annotations": []}],
                                 "status": "completed",
-                                "id": id("").unwrap_or(synthetic),
+                                "id": id,
                             });
                             if let Some(phase) =
                                 identity.get("phase").filter(|phase| phase.is_string())
@@ -271,7 +269,7 @@ fn input(
                             custom.record(&item);
                             set(&mut item, key, Value::String(payload));
                             if let Some(id) = id(prefix) {
-                                set(&mut item, "id", json!(id));
+                                set(&mut item, "id", Value::String(id));
                             }
                             item
                         }
@@ -318,28 +316,6 @@ fn input(
     Ok(items)
 }
 
-/// The JSON of a tool choice.
-pub(crate) fn tool_choice(choice: message::ToolChoice) -> Result<Value, EncodeError> {
-    Ok(match choice {
-        message::ToolChoice::Auto => json!("auto"),
-        message::ToolChoice::None => json!("none"),
-        message::ToolChoice::Required => json!("required"),
-        message::ToolChoice::Specific { function_names } => match function_names.as_slice() {
-            [] => {
-                return Err(EncodeError::request(
-                    "ToolChoice::Specific requires at least one function name",
-                ));
-            }
-            [name] => json!({"type": "function", "name": name}),
-            names => json!({
-                "type": "allowed_tools",
-                "mode": "required",
-                "tools": names.iter().map(|name| json!({"type": "function", "name": name})).collect::<Vec<_>>(),
-            }),
-        },
-    })
-}
-
 /// Ask for the reasoning ciphertext, without which reasoning replays only
 /// from stored state.
 pub(crate) fn include_ciphertext(body: &mut Map<String, Value>) {
@@ -365,7 +341,7 @@ pub(crate) enum Delivery {
 impl wire::Responses {
     /// The Responses request body this wire sends: its encoding of the
     /// request, then the mapped options, then the provider options, then
-    /// `additional_params`, merged by [`request_params`], then the post-merge
+    /// `additional_params`, merged by [`crate::completion::options::request_params`], then the post-merge
     /// rewrites. The WebSocket session calls it too, so both transports send
     /// one body.
     pub(crate) fn responses_request(
@@ -396,19 +372,12 @@ impl wire::Responses {
         // of the one before, as the provider reads its prompt.
         rewrites.push(Rewrite::MoveLast("input"));
         rewrites.push(Rewrite::MoveLast("max_output_tokens"));
-        let body = request_params(
+        Route::Responses.request_body(
             self,
             request,
             |layers| self.base(request, codex, layers),
             RawAt::Top,
             &rewrites,
-        )?;
-        crate::providers::openai::options::check_body(
-            self,
-            &self.facts,
-            request,
-            body,
-            crate::providers::openai::options::Endpoint::Responses,
         )
     }
 
@@ -442,7 +411,7 @@ impl wire::Responses {
         };
         let store = self.store.map(Value::Bool);
         let stateless = codex || layers.param("store").or(store.as_ref()) == Some(&json!(false));
-        let caller = match layers.claim("input") {
+        let mut caller = match layers.claim("input") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => items,
             Some(other) => {
@@ -461,7 +430,7 @@ impl wire::Responses {
             } else {
                 &[]
             };
-        let items = input(
+        let mut items = input(
             &request.chat_history,
             self,
             &model,
@@ -477,40 +446,45 @@ impl wire::Responses {
         let keep_prefix = points.iter().any(|point| {
             matches!(point, completion::CachePoint::SystemPrefix(n) if (1..=leading).contains(n))
         });
-        let all = self.system_instructions == SystemInstructionsPlacement::AllInstructions;
-        if all && keep_prefix {
-            return Err(EncodeError::request(
-                "CachePoint::SystemPrefix cannot be placed when \
-                 SystemInstructionsPlacement::AllInstructions lifts all system \
-                 messages out of `input`",
-            ));
-        }
-        // A system-only request must retain some input. A marked system
-        // prefix also needs its parts, which `instructions` cannot carry.
-        let lift_prefix = self.system_instructions == SystemInstructionsPlacement::Instructions
-            && !keep_prefix
-            && (leading < items.len() || !caller.is_empty());
+        // A marked prefix needs its parts, and a system-only request must
+        // retain some input. Never lift caller-supplied items.
+        let end = match self.system_instructions {
+            SystemInstructionsPlacement::AllInstructions if keep_prefix => {
+                return Err(EncodeError::request(
+                    "CachePoint::SystemPrefix cannot be placed when \
+                     SystemInstructionsPlacement::AllInstructions lifts all system \
+                     messages out of `input`",
+                ));
+            }
+            SystemInstructionsPlacement::AllInstructions => items.len(),
+            SystemInstructionsPlacement::Instructions
+                if !keep_prefix && (leading < items.len() || !caller.is_empty()) =>
+            {
+                leading
+            }
+            SystemInstructionsPlacement::Instructions
+            | SystemInstructionsPlacement::InputSystemMessages => 0,
+        };
         let empty = items.is_empty();
         let mut lifted = String::new();
-        let mut sent = caller;
-        for (index, item) in items.into_iter().enumerate() {
-            if (lift_prefix && index < leading) || (all && system(&item)) {
-                let text = item
-                    .at("/content/0/text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim();
-                if !text.is_empty() {
-                    if !lifted.is_empty() {
-                        lifted.push_str("\n\n");
-                    }
-                    lifted.push_str(text);
+        for item in items.extract_if(..end, |item| system(item)) {
+            let text = item
+                .at("/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if !text.is_empty() {
+                if !lifted.is_empty() {
+                    lifted.push_str("\n\n");
                 }
-            } else {
-                sent.push(item);
+                lifted.push_str(text);
             }
         }
-        if sent.is_empty() {
+        if !caller.is_empty() {
+            caller.extend(items);
+            items = caller;
+        }
+        if items.is_empty() {
             return Err(EncodeError::request(if empty {
                 "OpenAI Responses request input must contain at least one item"
             } else {
@@ -554,13 +528,13 @@ impl wire::Responses {
             .filter(|_| !codex)
             .map(|schema| {
                 let (name, schema) = super::structured_output_schema(schema);
-                json!({"format": {"type": "json_schema", "name": name, "schema": schema, "strict": true}})
+                object! {"format": object! {"type": "json_schema", "name": name, "schema": schema, "strict": true}}
             });
 
         Ok(crate::providers::internal::set_fields([
             ("model", Some(Value::String(model))),
             ("store", store),
-            ("input", Some(Value::Array(sent))),
+            ("input", Some(Value::Array(items))),
             ("instructions", instructions.map(Value::from)),
             (
                 "max_output_tokens",
@@ -572,7 +546,11 @@ impl wire::Responses {
             ),
             (
                 "tool_choice",
-                request.tool_choice.clone().map(tool_choice).transpose()?,
+                request
+                    .tool_choice
+                    .as_ref()
+                    .map(|choice| Route::Responses.tool_choice(choice))
+                    .transpose()?,
             ),
             ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
             ("text", text),

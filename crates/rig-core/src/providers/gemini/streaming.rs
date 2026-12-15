@@ -64,8 +64,6 @@ pub struct GenerateContentDecoder {
     /// The text block and byte offset in it of each part of the latest
     /// chunk; `None` for a part that is not answer text.
     placed: Vec<Option<(usize, usize)>>,
-    /// Where the part being written put its text.
-    placement: Option<(usize, usize)>,
     /// The latest `groundingMetadata`'s citations, by block.
     grounding: Vec<(usize, WireCitation)>,
     /// How many chunks carried parts: a reply over more than one counts a
@@ -93,15 +91,9 @@ impl Decoder<Completion> for GenerateContentDecoder {
 
     fn decode(
         &mut self,
-        GenerateContentChunk(data): GenerateContentChunk,
+        GenerateContentChunk(mut data): GenerateContentChunk,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        let mut data = Value::Object(data);
-        // The parts move into their blocks; the rest of the chunk is read
-        // in place.
-        let parts = data
-            .pointer_mut("/candidates/0/content/parts")
-            .map(Value::take);
         // Gemini repeats both on every chunk. Record a value when it changes:
         // every span record counts against the exporter's attribute limit.
         for (field, note, held) in [
@@ -128,7 +120,7 @@ impl Decoder<Completion> for GenerateContentDecoder {
             self.finish.usage = usage_of(usage);
             out.usage(self.finish.usage);
         }
-        if let Some(error) = data.at("/error") {
+        if let Some(error) = data.get("error").filter(|error| !error.is_null()) {
             // An in-band failure is a provider error, not a truncation.
             let body = serde_json::json!({ "error": error }).to_string();
             return Err(ProviderError::from_provider_body(body));
@@ -138,15 +130,13 @@ impl Decoder<Completion> for GenerateContentDecoder {
         }
         // The candidates, their content and its parts hold every block and
         // the finish, so a wrongly typed one fails the reply.
-        let candidate = match data
-            .get("candidates")
-            .map(|candidates| (candidates, candidates.get(0)))
-        {
-            None | Some((Value::Null, _) | (Value::Array(_), None)) => return Ok(Flow::More),
-            Some((Value::Array(_), Some(candidate @ Value::Object(_)))) => candidate,
-            Some((Value::Array(_), Some(_))) => {
-                return Err(malformed("a candidate that is not an object"));
-            }
+        let candidate = match data.get_mut("candidates") {
+            None | Some(Value::Null) => return Ok(Flow::More),
+            Some(Value::Array(candidates)) => match candidates.first_mut() {
+                None => return Ok(Flow::More),
+                Some(Value::Object(candidate)) => candidate,
+                Some(_) => return Err(malformed("a candidate that is not an object")),
+            },
             Some(_) => return Err(malformed("candidates that are not a list")),
         };
         // Last one wins: an intermediate `finishReason` is superseded by the
@@ -161,9 +151,9 @@ impl Decoder<Completion> for GenerateContentDecoder {
             }
             _ => {}
         }
-        let parts = match candidate.get("content") {
+        let parts = match candidate.get_mut("content") {
             None | Some(Value::Null) => None,
-            Some(Value::Object(_)) => parts,
+            Some(Value::Object(content)) => content.get_mut("parts").map(Value::take),
             Some(_) => return Err(malformed("candidate content that is not an object")),
         };
         match parts {
@@ -172,8 +162,8 @@ impl Decoder<Completion> for GenerateContentDecoder {
                 self.chunks += 1;
                 self.placed.clear();
                 for part in parts {
-                    self.part(part, &mut out)?;
-                    self.placed.push(self.placement.take());
+                    let placement = self.part(part, &mut out)?;
+                    self.placed.push(placement);
                 }
             }
             Some(_) => return Err(malformed("candidate parts that are not a list")),
@@ -260,7 +250,7 @@ impl GenerateContentDecoder {
         item: Value,
         text: &str,
         out: &mut Out<'_, Completion>,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<Option<(usize, usize)>, ProviderError> {
         self.close(out)?;
         let index = out.fresh_index();
         let mut item = item;
@@ -271,20 +261,22 @@ impl GenerateContentDecoder {
         }
         self.last = Some(index);
         self.signed = signature(&item).is_some();
-        if matches!(block, Block::Text) {
-            self.answer.push(index);
-            self.offset = text.len();
-            self.placement = Some((index, 0));
-        }
         let run = match &block {
-            Block::Text => Some(false),
-            Block::Reasoning { .. } => Some(true),
+            Block::Text => {
+                self.answer.push(index);
+                self.offset = text.len();
+                Some((index, false))
+            }
+            Block::Reasoning { .. } => Some((index, true)),
             _ => None,
         };
         out.open(index, block, item)?;
         out.push(index, text)?;
-        self.open = run.map(|thought| (index, thought));
-        self.open.map_or_else(|| out.finish(index), |_| Ok(()))
+        self.open = run;
+        if run.is_none() {
+            out.finish(index)?;
+        }
+        Ok(matches!(run, Some((_, false))).then_some((index, 0)))
     }
 
     /// Write one part of the candidate's content. A part this decoder does
@@ -292,7 +284,11 @@ impl GenerateContentDecoder {
     /// is not an object, is kept as one that does not. A signature alone
     /// joins the block before it, as Gemini attaches it to the part before,
     /// or the next block when it comes first.
-    fn part(&mut self, part: Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
+    fn part(
+        &mut self,
+        part: Value,
+        out: &mut Out<'_, Completion>,
+    ) -> Result<Option<(usize, usize)>, ProviderError> {
         let Value::Object(fields) = &part else {
             return self.open(Block::Opaque { replay: false }, part, "", out);
         };
@@ -301,19 +297,20 @@ impl GenerateContentDecoder {
         if let Some(text) = part.str("text") {
             // An empty part without a signature carries nothing.
             if text.is_empty() && signature.is_none() {
-                return Ok(());
+                return Ok(None);
             }
             // A second signed part starts a block of its own, so each
             // signature stays with the part that carried it.
             return match self.open {
                 Some((index, kind)) if kind == thought && !(self.signed && signature.is_some()) => {
                     self.signed |= signature.is_some();
+                    let placement = (!thought).then_some((index, self.offset));
                     if !thought {
-                        self.placement = Some((index, self.offset));
                         self.offset += text.len();
                     }
                     out.push(index, text)?;
-                    out.edit(index, |item| merge_part(item, &part))
+                    out.edit(index, |item| merge_part(item, &part))?;
+                    Ok(placement)
                 }
                 _ => {
                     let block = match thought {
@@ -332,7 +329,7 @@ impl GenerateContentDecoder {
                 out.note(Note::Warn(
                     "Gemini sent a function call without a name; nothing can answer it",
                 ));
-                return Ok(());
+                return Ok(None);
             };
             // Proto3 JSON leaves out an empty `args` Struct.
             let args = call
@@ -342,10 +339,11 @@ impl GenerateContentDecoder {
             return self.open(Block::Call { id, name }, part, &args, out);
         }
         if !thought
-            && let (Some(mime_type), Some(data)) =
-                (part.at("/inlineData/mimeType"), part.at("/inlineData/data"))
-            && let (Some(mime_type), Some(data)) = (mime_type.as_str(), data.as_str())
-            && let Some(media_type) = ImageMediaType::from_mime_type(mime_type)
+            && let Some(blob) = part.get("inlineData")
+            && let Some(data) = blob.str("data")
+            && let Some(media_type) = blob
+                .str("mimeType")
+                .and_then(ImageMediaType::from_mime_type)
         {
             let image = Image {
                 data: DocumentSourceKind::Base64(data.to_owned()),
@@ -357,15 +355,16 @@ impl GenerateContentDecoder {
         }
         let data = !is_bare(fields);
         if !data && let Some(signature) = signature {
-            let Some(index) = self.open.map(|(index, _)| index).or(self.last) else {
+            let Some(index) = self.last else {
                 self.signature = Some(signature.to_owned());
-                return Ok(());
+                return Ok(None);
             };
-            return out.edit(index, |item| {
+            out.edit(index, |item| {
                 if let Some(item) = item.as_object_mut() {
                     item.insert("thoughtSignature".to_owned(), Value::from(signature));
                 }
-            });
+            })?;
+            return Ok(None);
         }
         self.open(Block::Opaque { replay: data }, part, "", out)
     }

@@ -890,8 +890,9 @@ fn incremental_decoder_waits_for_complete_unicode_bytes()
     let mut decoder = IncrementalTextDecoder::new(&tokenizer);
     assert!(decoder.push(1)?.is_none());
     assert_eq!(decoder.push(2)?.as_deref(), Some("é"));
-    assert!(decoder.finish()?.is_none());
-    assert_eq!(decoder.text(), "é");
+    let (text, suffix) = decoder.finish(&[1, 2])?;
+    assert!(suffix.is_none());
+    assert_eq!(text, "é");
     Ok(())
 }
 

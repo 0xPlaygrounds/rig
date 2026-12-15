@@ -226,19 +226,6 @@ impl RequestSnapshots {
         }
     }
 
-    /// How many changes turn interaction `index`'s expected body into
-    /// `sent`: 0 when they are equal, `usize::MAX` for no such interaction.
-    pub(super) fn distance(
-        &self,
-        index: usize,
-        sent: &Value,
-        normalize: impl Fn(&Value) -> Value,
-    ) -> usize {
-        self.expected.get(index).map_or(usize::MAX, |expected| {
-            diff(&normalize(expected), sent).len()
-        })
-    }
-
     /// End the session: in `Check` mode fail when a request differed; in
     /// `Write` mode write the changes replay saw, or remove the snapshot when
     /// every request equalled its recording.
@@ -514,13 +501,7 @@ pub(super) fn describe(expected: &Value, sent: &Value) -> Vec<String> {
 }
 
 fn preview(value: &Value) -> String {
-    let text = value.to_string();
-    if text.chars().count() <= PREVIEW_LIMIT {
-        return text;
-    }
-    let mut cut: String = text.chars().take(PREVIEW_LIMIT).collect();
-    cut.push_str("...");
-    cut
+    super::truncated(value.to_string(), PREVIEW_LIMIT)
 }
 
 fn display_path(path: &str) -> &str {

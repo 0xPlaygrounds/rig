@@ -1,0 +1,37 @@
+use super::Decision;
+use rig_agent::{Agent, AgentBuilder, test_utils::MockAddTool};
+use rig_core::{completion::Usage, message::Message};
+
+pub async fn ask(
+    model: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    input: &str,
+) -> anyhow::Result<String> {
+    Ok(model.call(input).await?.text())
+}
+
+pub async fn desk(
+    model: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    stream: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    display: impl FnMut(&str),
+) -> anyhow::Result<(u32, String, Usage, Vec<Message>)> {
+    let agent = AgentBuilder::new(model)
+        .tool(MockAddTool)
+        .max_turns(2)
+        .build();
+    let mut history = agent.prompt("sum").await?.messages;
+    let decision = agent
+        .prompt_typed::<Decision>("classify")
+        .max_output_retries(0)
+        .history(&history)
+        .await?;
+    history.extend(decision.messages);
+
+    let reply = Agent::new(stream)
+        .prompt("explain")
+        .history(&history)
+        .stream_text(display)
+        .await?;
+    let text = reply.output();
+    history.extend(reply.messages);
+    Ok((decision.output.code, text, reply.usage, history))
+}

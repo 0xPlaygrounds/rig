@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::{Arguments, InteractionsEvent, SseEvent, extends_text};
 use crate::json_utils::Lenient;
@@ -55,21 +55,16 @@ pub struct Interaction {
 }
 
 impl Interaction {
-    /// The step at `index`, opened as the kind `delta` implies when no
-    /// `step.start` stated it.
-    fn step(&mut self, index: usize, delta: &str) -> &mut Value {
-        self.steps
-            .entry(index)
-            .or_insert_with(|| json!({ "type": super::step_kind(delta) }))
-    }
-
     /// Apply one delta to the step at `index`.
     fn delta(&mut self, index: usize, delta: &Map<String, Value>) {
         let kind = delta
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let step = self.step(index, kind);
+        let step = self
+            .steps
+            .entry(index)
+            .or_insert_with(|| super::implied_step(kind));
         match (step.str("type").unwrap_or_default(), kind) {
             ("model_output", _) => {
                 let Some(content) = list(step, "content") else {
@@ -87,14 +82,14 @@ impl Interaction {
                 let Some(summary) = list(step, "summary") else {
                     return;
                 };
-                match (summary.last_mut(), content.as_object()) {
-                    (Some(item), Some(fields))
-                        if item.str("type") == Some("text")
-                            && content.str("type") == Some("text") =>
-                    {
-                        merge(item, fields);
-                    }
-                    _ => summary.push(content.clone()),
+                if let Some(item) = summary.last_mut()
+                    && item.str("type") == Some("text")
+                    && content.str("type") == Some("text")
+                    && let Some(fields) = content.as_object()
+                {
+                    merge(item, fields);
+                } else {
+                    summary.push(content.clone());
                 }
             }
             ("function_call", "arguments_delta") => {
@@ -174,7 +169,7 @@ impl Reassemble<InteractionsEvent> for Interaction {
             return Value::Object(whole);
         }
         if !self.steps.is_empty() && !self.document.contains_key("steps") {
-            let steps = std::mem::take(&mut self.steps).into_values().collect();
+            let steps = self.steps.into_values().collect();
             self.document
                 .insert("steps".to_owned(), Value::Array(steps));
         }

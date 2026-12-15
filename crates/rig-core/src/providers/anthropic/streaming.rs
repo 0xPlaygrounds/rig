@@ -19,10 +19,9 @@ use serde_json::{Map, Value, json};
 use crate::completion::{FinishReason, Usage, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::message::{DocumentRange, Source, SourceLocation, ToolName};
-use crate::operation::{Block, CallFragment, Completion, Finish};
-use crate::providers::internal::set_fields;
-use crate::providers::internal::wire;
+use crate::message::{DocumentRange, Source, SourceLocation};
+use crate::operation::{Block, Completion, Finish};
+use crate::providers::internal::{chat, set_fields, wire};
 use crate::wire::document::list;
 use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 
@@ -144,17 +143,13 @@ impl Counts {
     fn usage(&self) -> Result<Usage, ProviderError> {
         let mut usage = self.reported;
         if let Some(uncached) = self.uncached {
-            let input = token_sum([
+            usage.input_tokens = Some(token_sum([
                 uncached,
                 usage.cached_input_tokens.unwrap_or(0),
                 usage.cache_creation_input_tokens.unwrap_or(0),
-            ])?;
-            usage.input_tokens = Some(input);
-            if let Some(output) = usage.output_tokens {
-                usage.total_tokens = Some(token_sum([input, output])?);
-            }
+            ])?);
         }
-        Ok(usage)
+        chat::with_total(usage)
     }
 
     /// What the cache writes cost at `(input_rate, cache_write_rate)` by their
@@ -276,23 +271,24 @@ enum Open {
 /// A streamed input replaces the initial value. Only client tools default
 /// a missing or null input to an empty object.
 fn settle_input(item: &mut Value, json: &str, call: bool) -> bool {
-    if !json.is_empty() {
-        match crate::json_utils::parse_tool_arguments(json) {
-            Ok(input @ Value::Object(_)) => {
-                crate::operation::completion::merge(item, &set_fields([("input", Some(input))]));
-                return true;
-            }
-            Ok(Value::Null) if call => {}
-            _ => return false,
-        }
-    } else {
+    let input = if json.is_empty() {
         match item.get("input") {
             None if !call => return true,
-            None | Some(Value::Null) if call => {}
+            None | Some(Value::Null) if call => json!({}),
             input => return input.is_some_and(Value::is_object),
         }
+    } else {
+        match crate::json_utils::parse_tool_arguments(json) {
+            Ok(input @ Value::Object(_)) => input,
+            Ok(Value::Null) if call => json!({}),
+            _ => return false,
+        }
+    };
+    if let Value::Object(block) = item {
+        block.insert("input".to_owned(), input);
+    } else {
+        *item = Value::Object(set_fields([("input", Some(input))]));
     }
-    crate::operation::completion::merge(item, &set_fields([("input", Some(json!({})))]));
     true
 }
 
@@ -406,25 +402,10 @@ impl MessagesDecoder {
             },
             "tool_use" => {
                 self.open.insert(index, Open::Call(String::new()));
-                let id = block.str("id").unwrap_or_default();
-                let input = block.get("input").cloned().unwrap_or_default();
-                match ToolName::new(block.str("name").unwrap_or_default()) {
-                    Ok(name) => {
-                        let id = out.call_id(id);
-                        out.open(index, Block::Call { id, name }, item)?;
-                    }
-                    // A nameless call: the writer drops it with a warning.
-                    Err(_) => out.fragment(
-                        Some(index),
-                        CallFragment {
-                            id: Some(id),
-                            ..CallFragment::default()
-                        },
-                    )?,
-                }
+                chat::open_call(out, index, item, |item| item.str("name"))?;
                 // A whole reply states the input on the block; a stream
                 // streams it, and the fragments win.
-                return out.announce(index, input);
+                return out.announce(index, block.get("input").cloned().unwrap_or_default());
             }
             _ => {
                 self.open.insert(index, Open::Opaque(String::new()));
@@ -620,11 +601,7 @@ impl MessagesDecoder {
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         self.metadata(&message);
-        let content = match message.get_mut("content").map(Value::take) {
-            Some(Value::Array(content)) => content,
-            _ => Vec::new(),
-        };
-        for (index, block) in content.into_iter().enumerate() {
+        for (index, block) in chat::take_array(&mut message, "content").enumerate() {
             let block = match block {
                 Value::Object(block) if block.get("type").is_some_and(Value::is_string) => block,
                 _ => {
@@ -665,7 +642,7 @@ impl Decoder<Completion> for MessagesDecoder {
 
     fn decode(
         &mut self,
-        event: MessagesEvent,
+        mut event: MessagesEvent,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event.kind() {
@@ -686,8 +663,10 @@ impl Decoder<Completion> for MessagesDecoder {
                 }
             }
             "content_block_start" => {
-                let (index, block) = event.item("content_block")?;
-                self.start(index, block.clone(), &mut out)?;
+                let (index, _) = event.item("content_block")?;
+                if let Some(Value::Object(block)) = event.fields.get_mut("content_block") {
+                    self.start(index, std::mem::take(block), &mut out)?;
+                }
             }
             "content_block_delta" => {
                 let (index, delta) = event.item("delta")?;

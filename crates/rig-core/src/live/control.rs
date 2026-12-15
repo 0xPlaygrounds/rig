@@ -85,23 +85,16 @@ impl CommandIds {
         let non_zero = NonZeroU64::new(raw).unwrap_or(NonZeroU64::MAX);
         CommandId::new(non_zero)
     }
-
-    pub(crate) fn parse_wire_id(&self, wire: &str) -> Option<CommandId> {
-        parse_prefixed_wire_id(self.prefix, wire)
-    }
 }
 
 /// Parse a canonical `"{prefix}-{n}"` wire identifier back into a [`CommandId`].
 /// Rejects leading zeros, signs, and non-digit characters.
 pub(crate) fn parse_prefixed_wire_id(prefix: &str, wire: &str) -> Option<CommandId> {
     let rest = wire.strip_prefix(prefix)?.strip_prefix('-')?;
-    let bytes = rest.as_bytes();
-    let first = *bytes.first()?;
-    if !first.is_ascii_digit() || first == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+    if !matches!(*rest.as_bytes().first()?, b'1'..=b'9') {
         return None;
     }
-    let raw = rest.parse::<u64>().ok()?;
-    NonZeroU64::new(raw).map(CommandId::new)
+    rest.parse().ok().map(CommandId::new)
 }
 
 /// Provider acknowledgment metadata carried by [`super::LiveEvent::Accepted`].
@@ -142,19 +135,13 @@ impl<M> Receipts<M> {
         now: Duration,
         deadline: Option<Duration>,
     ) -> Result<(String, impl FnOnce(M) + 'a), LiveError> {
+        let invalid =
+            |why| LiveError::Invalid(SetupError::new("client_event_id", command.to_string(), why));
         if self.0.iter().any(|entry| entry.command == command) {
-            return Err(LiveError::Invalid(SetupError::new(
-                "client_event_id",
-                command.to_string(),
-                "duplicate pending command id",
-            )));
+            return Err(invalid("duplicate pending command id"));
         }
         if Some(command) <= ids.last_receipted {
-            return Err(LiveError::Invalid(SetupError::new(
-                "client_event_id",
-                command.to_string(),
-                "receipted command ids must increase",
-            )));
+            return Err(invalid("receipted command ids must increase"));
         }
         let evict = if self.0.len() == MAX_PENDING_RECEIPTS {
             let oldest = self.0.iter().position(|entry| entry.due.is_none());
@@ -198,6 +185,17 @@ impl<M> Receipts<M> {
         let pos = self.0.iter().position(|e| matches(e.command, &e.meta))?;
         let entry = self.0.remove(pos);
         Some((entry.command, entry.meta))
+    }
+
+    /// Correlate an acknowledgment without consuming a mismatched receipt.
+    pub(crate) fn take_wire(
+        &mut self,
+        ids: &CommandIds,
+        wire: &str,
+        matches: impl Fn(&M) -> bool,
+    ) -> Option<(CommandId, M)> {
+        let id = parse_prefixed_wire_id(ids.prefix, wire)?;
+        self.take(|cmd, meta| cmd == id && matches(meta))
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Duration> {

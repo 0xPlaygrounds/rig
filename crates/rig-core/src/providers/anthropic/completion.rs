@@ -33,6 +33,7 @@ use crate::message::{
     self, AssistantContent, Attachment, DocumentSourceKind, ImageMediaType, MediaLink, Message,
     ToolResultContent, UserContent,
 };
+use crate::providers::internal::chat::{nonempty, text};
 use crate::providers::internal::wire_ids::WireIds;
 use crate::providers::internal::{object, set_fields};
 use crate::wire::Mode;
@@ -318,7 +319,6 @@ fn base(
         &mut messages,
         &mut tools,
     )?;
-    let has_tools = !tools.is_empty();
     let output_format = wire.provider.dialect.quirks.supports_output_format;
     if request.output_schema.is_some() && !output_format {
         tracing::warn!(
@@ -345,27 +345,16 @@ fn base(
         ("model", Some(json!(model))),
         ("messages", Some(Value::Array(messages))),
         ("max_tokens", Some(json!(max_tokens))),
-        (
-            "system",
-            (!system.is_empty()).then_some(Value::Array(system)),
-        ),
-        (
-            "temperature",
-            request.temperature.map(|temperature| json!(temperature)),
-        ),
+        ("system", nonempty(system)),
+        ("temperature", request.temperature.map(Value::from)),
         (
             "tool_choice",
             request.tool_choice.clone().map(tool_choice).transpose()?,
         ),
-        ("tools", has_tools.then_some(Value::Array(tools))),
+        ("tools", nonempty(tools)),
         ("output_config", output_config),
         ("container", container.map(Value::String)),
     ]))
-}
-
-/// A text content block.
-fn text(text: &str) -> Value {
-    json!({ "type": "text", "text": text })
 }
 
 /// `message` on the wire, its tool ids spelled by `ids`. `None` when no
@@ -396,12 +385,7 @@ fn message_json(
                 .collect(),
         ),
     };
-    Ok((!content.is_empty()).then(|| {
-        Value::Object(set_fields([
-            ("role", Some(Value::from(role))),
-            ("content", Some(Value::Array(content))),
-        ]))
-    }))
+    Ok((!content.is_empty()).then(|| object! {"role": role, "content": content}))
 }
 
 /// Blank text has no position on the wire.
@@ -422,7 +406,7 @@ fn user_part(
                 content.push(match part {
                     ToolResultContent::Text(part) if part.text.trim().is_empty() => continue,
                     ToolResultContent::Text(part) => text(&part.text),
-                    ToolResultContent::Json { value } => text(&value.to_string()),
+                    ToolResultContent::Json { value } => text(value.to_string()),
                     ToolResultContent::Image(image) if result.is_error => {
                         images.push(image_part(image)?);
                         continue;
@@ -500,13 +484,13 @@ fn assistant_part(block: &AssistantContent, target: &Messages, ids: &WireIds) ->
         AssistantContent::Text(part) => text(&part.text),
         AssistantContent::Reasoning(reasoning) => text(&reasoning.text),
         AssistantContent::ToolCall(call) => {
-            let mut part = set_fields([
-                ("type", Some(json!("tool_use"))),
-                ("id", Some(Value::from(ids.spell(&call.id)))),
-                ("name", Some(json!(call.function.name.as_str()))),
+            let mut part = Map::from_iter([
+                ("type".to_owned(), Value::from("tool_use")),
+                ("id".to_owned(), Value::String(ids.spell(&call.id))),
+                ("name".to_owned(), Value::from(call.function.name.as_str())),
                 (
-                    "input",
-                    Some(Value::Object(call.function.arguments.clone())),
+                    "input".to_owned(),
+                    Value::Object(call.function.arguments.clone()),
                 ),
             ]);
             part.extend(identity);
@@ -722,24 +706,23 @@ fn repoint_moved_references(schema: &mut Map<String, Value>, moved: &[String]) {
             *reference = format!("#/not/not/{pointer}");
         }
     }
-    let mut pending: Vec<&mut Value> = Vec::new();
-    for (key, value) in schema.iter_mut() {
-        if SUBSCHEMA_KEYWORDS.contains(&key.as_str()) {
-            match value {
-                Value::Array(items) => pending.extend(items.iter_mut()),
-                value => pending.push(value),
-            }
-        } else if SUBSCHEMA_MAP_KEYWORDS.contains(&key.as_str())
-            && let Value::Object(subschemas) = value
-        {
-            pending.extend(subschemas.values_mut());
-        }
-    }
-    for value in pending {
+    let visit = |value: &mut Value| {
         if let Value::Object(subschema) = value
             && !subschema.contains_key("$id")
         {
             repoint_moved_references(subschema, moved);
+        }
+    };
+    for (key, value) in schema {
+        if SUBSCHEMA_KEYWORDS.contains(&key.as_str()) {
+            match value {
+                Value::Array(items) => items.iter_mut().for_each(visit),
+                value => visit(value),
+            }
+        } else if SUBSCHEMA_MAP_KEYWORDS.contains(&key.as_str())
+            && let Value::Object(subschemas) = value
+        {
+            subschemas.values_mut().for_each(visit);
         }
     }
 }
@@ -882,12 +865,10 @@ fn validate_cache_control(body: &FinalBody) -> Result<(), EncodeError> {
         .filter_map(|block| block.get("cache_control"))
         .chain(body.get("cache_control"))
         .filter(|marker| !marker.is_null());
-    let mut count = 0;
     let mut short_seen = false;
-    for marker in markers {
+    for (index, marker) in markers.enumerate() {
         let ttl = marker_ttl(marker)?;
-        count += 1;
-        if count > MAX_CACHE_CONTROL_MARKERS {
+        if index >= MAX_CACHE_CONTROL_MARKERS {
             return Err(EncodeError::request(
                 "Too many Anthropic `cache_control` markers: the final request exceeds the budget of four",
             ));

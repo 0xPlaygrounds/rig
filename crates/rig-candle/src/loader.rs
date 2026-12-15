@@ -19,14 +19,14 @@ use crate::artifacts::{GgufModelData, ModelArtifacts, require_nonempty};
 use crate::generation::GenerationConfig;
 use crate::profile::{
     ArtifactFormat, ConversationProtocol, ProfileDefinition, ValidatedProfile, definition_for,
-    validate_identity, validate_tokenizer_requirements,
+    validate_tokenizer_requirements,
 };
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::runtime::TestControl;
 use crate::runtime::{ConcurrencyGate, RuntimeDevice};
 use crate::validation::{
     ModelIdentity, Qwen3Config, detect_model_family, gguf_requirements, metadata_usize,
-    validate_checkpoint, validate_family_config, validate_gguf_metadata, validate_gguf_tensors,
+    validate_checkpoint, validate_gguf_metadata, validate_gguf_tensors, validate_llama_profile,
     validate_model_config, validate_qwen3_config, validate_qwen3_gguf_metadata,
     validate_qwen3_gguf_tensors, validate_tokenizer,
 };
@@ -134,18 +134,13 @@ pub(crate) fn load_model_with_family<'a>(
             .map_err(|error| CandleError::Configuration(error.to_string()))?;
         let definition = select(ConversationProtocol::Qwen3)?;
         validate_qwen3_config(&config, definition)?;
-        let stops = validate_tokenizer_requirements(
+        let profile = validate_tokenizer_requirements(
             definition,
             &tokenizer,
             config.vocab_size,
+            config.max_position_embeddings,
             Some(config.bos_token_id),
             &[config.eos_token_id],
-        )?;
-        let profile = ValidatedProfile::new(
-            definition,
-            config.vocab_size,
-            config.max_position_embeddings,
-            stops,
         )?;
         if cfg!(target_family = "wasm") {
             return Err(CandleError::UnsupportedModelFamily(
@@ -179,19 +174,8 @@ pub(crate) fn load_model_with_family<'a>(
         let config = llama_config.into_config(false);
         validate_model_config(&config)?;
         let definition = select(detect_model_family(&tokenizer)?)?;
-        validate_identity(
-            definition,
-            identity.model_type.as_deref(),
-            &identity.architectures,
-        )?;
-        validate_family_config(&identity, &config, definition)?;
-        let stops = validate_tokenizer(&config, &tokenizer, definition)?;
-        let profile = ValidatedProfile::new(
-            definition,
-            config.vocab_size,
-            config.max_position_embeddings,
-            stops,
-        )?;
+        validate_llama_profile(&identity, &config, definition)?;
+        let profile = validate_tokenizer(&config, &tokenizer, definition)?;
         let load = || -> Result<LoadedWeights, CandleError> {
             match weights {
                 Weights::Safetensors(weights) => {

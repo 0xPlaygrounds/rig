@@ -12,7 +12,7 @@ use rig_core::{
 };
 
 use crate::{
-    agent::engine::{DriveItem, LiveTool, Medium, drive_agent},
+    agent::engine::{Accept, DriveItem, LiveTool, Medium, drive_agent},
     agent::{AgentBuilder, Running},
     streaming::{Item, StreamEvent},
 };
@@ -270,7 +270,7 @@ impl AgentBuilder<Running> {
     /// Keep failure usage until the consumer chooses whether to retain it.
     fn events(
         self,
-        medium: Medium,
+        medium: Medium<'_>,
         ambient: tracing::Span,
     ) -> impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> {
         let driver = future::lazy(move |_| {
@@ -300,8 +300,9 @@ impl AgentBuilder<Running> {
     pub(super) async fn run_under(
         self,
         ambient: tracing::Span,
+        reader: Option<&mut dyn Accept>,
     ) -> Result<PromptResponse, (PromptError, Usage)> {
-        Self::collect_run(Box::pin(self.events(Medium::Unary, ambient)), None).await
+        Self::collect_run(Box::pin(self.events(Medium::Unary(reader), ambient)), None).await
     }
 
     /// Drain through terminal yields so spans and dispatch lineage close before returning.

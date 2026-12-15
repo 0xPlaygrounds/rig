@@ -300,20 +300,17 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
                     Asked::Close(hand) => self.renew(now, hand, Next::Frames(Scan::START)),
                 }
             }
-            Resume::Read(Reading(run, due), read) => match read {
-                Poll::Pending => self.idle(run, due),
-                Poll::Ready(read) => {
-                    let input = match read {
-                        Ok(Recv::Frame(lane, frame)) => Input::Frame(lane, frame),
-                        Ok(Recv::Datagram(frame)) => Input::Datagram(frame),
-                        Ok(Recv::Lane(lane, event)) => Input::Lane(lane, event),
-                        Ok(Recv::Pong(_)) => return self.idle(run, due),
-                        Ok(Recv::Closed(close)) => Input::Closed(close),
-                        Err(error) => Input::Failed(error),
-                    };
-                    self.given(now, run, due, input)
-                }
-            },
+            Resume::Read(Reading(run, due), read) => {
+                let input = match read {
+                    Poll::Pending | Poll::Ready(Ok(Recv::Pong(_))) => return self.idle(run, due),
+                    Poll::Ready(Ok(Recv::Frame(lane, frame))) => Input::Frame(lane, frame),
+                    Poll::Ready(Ok(Recv::Datagram(frame))) => Input::Datagram(frame),
+                    Poll::Ready(Ok(Recv::Lane(lane, event))) => Input::Lane(lane, event),
+                    Poll::Ready(Ok(Recv::Closed(close))) => Input::Closed(close),
+                    Poll::Ready(Err(error)) => Input::Failed(error),
+                };
+                self.given(now, run, due, input)
+            }
             Resume::Ready(Offering(hand, lane, next), ready, held) => {
                 // A session that reads again reads what the edge holds first: the refusal comes back.
                 let refused = matches!(ready, Poll::Ready(Err(_)));
@@ -476,18 +473,16 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
             let waits = self.tx.lanes.waits();
             return self.ended(verdict(How::Plain { status, waits }));
         }
-        let next = match next {
-            Next::Flushed(flushed) => Next::Flushed(flushed.filter(|_| {
-                self.tx.close.asked() && !self.tx.lanes.waits() && self.tx.lanes.refused.is_none()
-            })),
-            other @ (Next::Begin | Next::Frames(_) | Next::Ready(..) | Next::Drain) => other,
-        };
         let (link, scan) = match (self.phase, next) {
-            (phase @ (Phase::Live(_, Wire::Opening(_) | Wire::Plain(_)) | Phase::Gone(_)), _)
-            | (phase, Next::Flushed(None)) => return Self { phase, ..self }.rest(now, hand),
-            (Phase::Live(_, Wire::Full(link)), Next::Flushed(Some(flushed))) => {
+            (Phase::Live(_, Wire::Full(link)), Next::Flushed(Some(flushed)))
+                if self.tx.close.asked()
+                    && !self.tx.lanes.waits()
+                    && self.tx.lanes.refused.is_none() =>
+            {
                 return Act::Shut(link, self.tx.close.status(), Shutting(hand, flushed));
             }
+            (phase @ (Phase::Live(_, Wire::Opening(_) | Wire::Plain(_)) | Phase::Gone(_)), _)
+            | (phase, Next::Flushed(_)) => return Self { phase, ..self }.rest(now, hand),
             (Phase::Live(_, Wire::Full(link)), Next::Begin) => (link, Some(Scan::START)),
             (Phase::Live(_, Wire::Full(link)), Next::Frames(scan)) => (link, Some(scan)),
             (Phase::Live(_, Wire::Full(link)), Next::Ready(lane, scan)) => {

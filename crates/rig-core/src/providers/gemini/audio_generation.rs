@@ -32,12 +32,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::interactions_api::streaming::usage_of;
-use super::interactions_api::{InteractionSpeech, InteractionSpeechConfig};
+use super::interactions_api::{InteractionSpeech, InteractionSpeechConfig, user_input};
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
 use crate::error::{EncodeError, ProviderError};
 use crate::json_utils::Lenient;
 use crate::operation::AudioGeneration;
 use crate::providers::internal::wire::classify_marker_keyed_frame;
+use crate::providers::internal::{chat, set_fields};
 use crate::wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame};
 
 /// `gemini-3.8-flash-tts`: the most expressive speech model.
@@ -173,15 +174,21 @@ impl AudioFormat {
 }
 
 /// `response_format` for audio.
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum ResponseFormat {
-    Audio(AudioFormat),
+fn response_format(format: AudioFormat) -> Value {
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    enum Format {
+        Audio(AudioFormat),
+    }
+    json!(Format::Audio(format))
 }
 
-/// One `user_input` step of `turns`.
-fn input(turns: &[Turn]) -> Value {
-    json!([{ "type": "user_input", "content": turns }])
+fn single_voice(voice: impl Into<String>) -> InteractionSpeechConfig {
+    InteractionSpeechConfig::voice(InteractionSpeech::voice(voice))
+}
+
+fn generation_config(speech: InteractionSpeechConfig) -> Value {
+    json!({ "speech_config": speech })
 }
 
 /// Turns spoken in one voice or one voice per speaker, in a format: a
@@ -197,9 +204,7 @@ pub struct Script {
 impl Script {
     /// A script spoken in `voice`, such as `"Kore"` or a custom voice id.
     pub fn voice(voice: impl Into<String>) -> Self {
-        Self::with(InteractionSpeechConfig::voice(InteractionSpeech::voice(
-            voice,
-        )))
+        Self::with(single_voice(voice))
     }
 
     /// A script whose turns each speaker of the `(speaker, voice)` pairs
@@ -245,17 +250,13 @@ impl Script {
             InteractionSpeechConfig::Voice([voice]) => voice.voice.clone().unwrap_or_default(),
             InteractionSpeechConfig::Speakers { .. } => String::new(),
         };
-        let mut params = json!({
-            "input": input(&self.turns),
-            "generation_config": { "speech_config": self.speech },
-        });
-        if let (Some(format), Some(fields)) = (self.format, params.as_object_mut()) {
-            fields.insert(
-                "response_format".to_owned(),
-                json!(ResponseFormat::Audio(format)),
-            );
-        }
-        crate::audio_generation::AudioGenerationRequest::new(text, voice).additional_params(params)
+        let items = self.turns.iter().map(|turn| json!(turn)).collect();
+        let params = set_fields([
+            ("input", Some(Value::Array(vec![user_input(items)]))),
+            ("generation_config", Some(generation_config(self.speech))),
+            ("response_format", self.format.map(response_format)),
+        ]);
+        AudioGenerationRequest::new(text, voice).additional_params(Value::Object(params))
     }
 }
 
@@ -308,19 +309,24 @@ pub struct Speech {
 /// with `additional_params` merged over it key by key. An `input` there,
 /// such as a [`Script`]'s, takes the place of the text.
 fn create_request_body(model: &str, request: AudioGenerationRequest) -> Value {
-    let mut body = json!({
-        "model": model,
-        "input": input(&[Turn::new(request.text)]),
-        "response_format": ResponseFormat::Audio(AudioFormat::default()),
-    });
-    if let (false, Some(fields)) = (request.voice.is_empty(), body.as_object_mut()) {
-        let speech = InteractionSpeechConfig::voice(InteractionSpeech::voice(request.voice));
-        fields.insert(
-            "generation_config".to_owned(),
-            json!({ "speech_config": speech }),
-        );
-    }
-    super::apply_params(&mut body, request.additional_params);
+    // Keep the input's slot in wire order, but do not build a turn the script replaces.
+    let params = request.additional_params;
+    let input = match params.as_ref().and_then(|params| params.get("input")) {
+        Some(_) => Value::Null,
+        None => Value::Array(vec![user_input(vec![chat::text(request.text)])]),
+    };
+    let voice = request.voice;
+    let config = (!voice.is_empty()).then(|| generation_config(single_voice(voice)));
+    let mut body = Value::Object(set_fields([
+        ("model", Some(Value::from(model))),
+        ("input", Some(input)),
+        (
+            "response_format",
+            Some(response_format(AudioFormat::default())),
+        ),
+        ("generation_config", config),
+    ]));
+    super::apply_params(&mut body, params);
     body
 }
 

@@ -28,7 +28,6 @@ use candle_transformers::object_detection::{Bbox, non_maximum_suppression};
 use rig_core::Model;
 use rig_core::driver::{Exchange, Local, Opened, Opening, Step, Transport};
 use rig_core::error::ProviderError;
-use rig_core::wasm_compat::WasmBoxedStream;
 use rig_core::wire::{Call, Fold, Free, Operation, Reply};
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
@@ -649,67 +648,43 @@ impl Transport<Local<PoseEstimation>> for CandlePoseModel {
         if let Err(error) = self.state.concurrency.check_open() {
             return Opening::failed(error.into());
         }
-        let model = self.clone();
-        Opening::new(async move {
-            Ok(match model.open(request).await {
-                Ok(items) => Opened::new(items),
-                Err(error) => Opened::failed(error),
-            })
-        })
-    }
-}
-
-impl CandlePoseModel {
-    /// Estimate every frame on a blocking worker, delivering each frame's
-    /// event through a bounded channel. Dropping the stream stops the worker
-    /// before its next frame.
-    #[cfg(not(target_family = "wasm"))]
-    async fn open(
-        &self,
-        request: PoseRequest,
-    ) -> Result<WasmBoxedStream<'static, Result<Step<PoseEstimation>, ProviderError>>, ProviderError>
-    {
-        let permit = self.state.concurrency.acquire().await?;
         let state = Arc::clone(&self.state);
-        Ok(Box::pin(spawn_stream(
-            permit,
-            move |cancellation, sender| {
-                let result = state.runtime.device().with_context(|| {
-                    state.estimate_frames(request, cancellation, |event| {
-                        sender
-                            .blocking_send(Ok(Step::Event(event)))
-                            .map_err(|_| CandleError::StreamingChannelClosed)
-                    })
-                });
-                let _ = sender.blocking_send(match result {
-                    Ok(()) => Ok(Step::End(())),
-                    Err(error) => Err(error.into()),
-                });
-            },
-        )))
-    }
-
-    /// Estimate every frame synchronously; the reply is complete when it
-    /// opens.
-    #[cfg(target_family = "wasm")]
-    async fn open(
-        &self,
-        request: PoseRequest,
-    ) -> Result<WasmBoxedStream<'static, Result<Step<PoseEstimation>, ProviderError>>, ProviderError>
-    {
-        let mut items = Vec::new();
-        if let Err(error) = self
-            .state
-            .estimate_frames(request, &CancellationSignal, |event| {
-                items.push(Ok(Step::Event(event)));
-                Ok(())
-            })
-        {
-            items.push(Err(error.into()));
-        } else {
-            items.push(Ok(Step::End(())));
-        }
-        Ok(Box::pin(futures::stream::iter(items)))
+        Opening::new(async move {
+            #[cfg(not(target_family = "wasm"))]
+            let items = {
+                let permit = match state.concurrency.acquire().await {
+                    Ok(permit) => permit,
+                    Err(error) => return Ok(Opened::failed(error.into())),
+                };
+                spawn_stream(permit, move |cancellation, sender| {
+                    let result = state.runtime.device().with_context(|| {
+                        state.estimate_frames(request, cancellation, |event| {
+                            sender
+                                .blocking_send(Ok(Step::Event(event)))
+                                .map_err(|_| CandleError::StreamingChannelClosed)
+                        })
+                    });
+                    let _ = sender.blocking_send(match result {
+                        Ok(()) => Ok(Step::End(())),
+                        Err(error) => Err(error.into()),
+                    });
+                })
+            };
+            #[cfg(target_family = "wasm")]
+            let items = {
+                let mut items = Vec::new();
+                if let Err(error) = state.estimate_frames(request, &CancellationSignal, |event| {
+                    items.push(Ok(Step::Event(event)));
+                    Ok(())
+                }) {
+                    items.push(Err(error.into()));
+                } else {
+                    items.push(Ok(Step::End(())));
+                }
+                futures::stream::iter(items)
+            };
+            Ok(Opened::new(items))
+        })
     }
 }
 

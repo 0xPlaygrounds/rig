@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use futures::TryFutureExt;
 use tracing_futures::Instrument;
 
 use super::{AgentBuilder, completion::Agent, hook::HookContext, telemetry::acquire_agent_span};
@@ -353,8 +354,9 @@ impl AgentBuilder<Running> {
         // Like `stream()`: the run belongs to the span it was started in,
         // not to whichever task first polls the future.
         let ambient = tracing::Span::current();
-        let run_under = ambient.clone();
-        async move { self.run_under(run_under).await.map_err(|(err, _)| err) }.instrument(ambient)
+        self.run_under(ambient.clone(), None)
+            .map_err(|(err, _)| err)
+            .instrument(ambient)
     }
 }
 

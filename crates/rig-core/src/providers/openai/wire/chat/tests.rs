@@ -828,6 +828,17 @@ fn foreign_call_ids_are_normalized_the_way_pi_does() {
         ),
         "call_abcdefghijklmnopqrstuvwxyz_7gi8bx11"
     );
+    let normalize = |id: &str| openai.normalize_tool_call_id(id, openai.model(), None);
+    assert_eq!(normalize("|"), "");
+    assert_eq!(normalize("café|"), "caf_");
+    assert_eq!(normalize("|π|i"), "___i");
+    let prefix = "a".repeat(38);
+    assert_eq!(normalize(&format!("{prefix}|π")), format!("{prefix}__"));
+    let long = format!("{prefix}|πx");
+    let hashed = normalize(&long);
+    assert_eq!(hashed.len(), 40);
+    assert!(hashed.starts_with(&"a".repeat(31)));
+    assert_ne!(hashed, normalize(&format!("{prefix}|πy")));
     // Any other dialect keeps the id.
     let deepseek = OpenAIConfig::new("k")
         .with_dialect(&super::super::DEEPSEEK)
@@ -1012,7 +1023,7 @@ fn chat_forces_one_named_tool_at_most() {
     let choice = crate::message::ToolChoice::Specific {
         function_names: names.to_vec(),
     };
-    assert!(tool_choice_value(choice).is_err());
+    assert!(Route::Chat.tool_choice(&choice).is_err());
 }
 
 /// Mistral's Voxtral models report audio beside `prompt_tokens`, so the

@@ -21,7 +21,7 @@ use crate::message::{
     MimeType, ToolChoice as Choice, ToolResultContent, UserContent,
 };
 use crate::providers::internal::wire_ids::WireIds;
-use crate::providers::internal::{object, set_fields};
+use crate::providers::internal::{chat, object, set_fields};
 use crate::telemetry::GenAiOperation;
 use crate::wire::{Descriptor, Mode};
 
@@ -475,16 +475,13 @@ pub(crate) fn create_request_body(
     request: &CompletionRequest,
     stream: Option<bool>,
 ) -> Result<crate::completion::options::FinalBody, EncodeError> {
-    let rewrites: Vec<_> = stream
-        .map(crate::completion::options::Rewrite::Stream)
-        .into_iter()
-        .collect();
+    let rewrite = stream.map(crate::completion::options::Rewrite::Stream);
     crate::completion::options::request_params(
         wire,
         request,
         |input| create_base(wire, request, input),
         crate::completion::options::RawAt::Top,
-        &rewrites,
+        rewrite.as_slice(),
     )
 }
 
@@ -528,7 +525,7 @@ fn create_base(
             "generation_config",
             (!config.is_empty()).then_some(Value::Object(config)),
         ),
-        ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
+        ("tools", chat::nonempty(tools)),
         (
             "system_instruction",
             (!system.is_empty()).then(|| Value::String(system.join("\n\n"))),
@@ -561,7 +558,7 @@ fn steps(
                             .iter()
                             .map(user_content)
                             .collect::<Result<Vec<_>, _>>()?;
-                        steps.push(object! { "type": "user_input", "content": items });
+                        steps.push(user_input(items));
                         continue;
                     };
                     let value = match result.content.as_slice() {
@@ -582,16 +579,13 @@ fn steps(
                                 .collect::<Result<_, _>>()?,
                         ),
                     };
-                    let mut step = Map::from_iter([
-                        ("type".to_owned(), Value::from("function_result")),
-                        ("name".to_owned(), Value::from(result.name.as_str())),
-                        ("call_id".to_owned(), Value::from(ids.of(&result.call))),
-                        ("result".to_owned(), value),
-                    ]);
-                    if result.is_error {
-                        step.insert("is_error".to_owned(), Value::Bool(true));
-                    }
-                    steps.push(Value::Object(step));
+                    steps.push(Value::Object(set_fields([
+                        ("type", Some(Value::from("function_result"))),
+                        ("name", Some(Value::from(result.name.as_str()))),
+                        ("call_id", Some(Value::from(ids.of(&result.call)))),
+                        ("result", Some(value)),
+                        ("is_error", result.is_error.then_some(Value::Bool(true))),
+                    ])));
                 }
             }
             Message::Assistant(turn) => {
@@ -604,11 +598,15 @@ fn steps(
     Ok(steps)
 }
 
+pub(super) fn user_input(items: Vec<Value>) -> Value {
+    object! { "type": "user_input", "content": items }
+}
+
 /// A block of a tool result as a content item.
 fn result_content(content: &ToolResultContent) -> Result<Value, EncodeError> {
     Ok(match content {
-        ToolResultContent::Text(text) => json!({ "type": "text", "text": text.text }),
-        ToolResultContent::Json { value } => json!({ "type": "text", "text": value.to_string() }),
+        ToolResultContent::Text(text) => chat::text(&text.text),
+        ToolResultContent::Json { value } => chat::text(value.to_string()),
         ToolResultContent::Image(image) => media("image", image.media_type.as_ref(), &image.data)?,
     })
 }
@@ -617,12 +615,12 @@ fn result_content(content: &ToolResultContent) -> Result<Value, EncodeError> {
 /// context reads as prose.
 fn user_content(part: &UserContent) -> Result<Value, EncodeError> {
     match part {
-        UserContent::Text(text) => Ok(json!({ "type": "text", "text": text.text })),
+        UserContent::Text(text) => Ok(chat::text(&text.text)),
         UserContent::Image(image) => media("image", image.media_type.as_ref(), &image.data),
         UserContent::Audio(audio) => media("audio", audio.media_type.as_ref(), &audio.data),
         UserContent::Video(video) => media("video", video.media_type.as_ref(), &video.data),
         UserContent::Document(document) => match &document.data {
-            DocumentData::Text(text) => Ok(json!({ "type": "text", "text": text })),
+            DocumentData::Text(text) => Ok(chat::text(text)),
             DocumentData::File(data) => media("document", document.media_type.as_ref(), data),
         },
         UserContent::ToolResult(_) => {
@@ -669,14 +667,14 @@ fn assistant_step(
     };
     let output = |item: Value| object! { "type": "model_output", "content": vec![item] };
     let mut step = match block {
-        AssistantContent::Text(text) => output(json!({ "type": "text", "text": text.text })),
+        AssistantContent::Text(text) => output(chat::text(&text.text)),
         AssistantContent::Reasoning(reasoning)
             if reasoning.redacted || reasoning.text.trim().is_empty() =>
         {
             return Ok(None);
         }
         AssistantContent::Reasoning(reasoning) => {
-            json!({ "type": "thought", "summary": [{ "type": "text", "text": reasoning.text }] })
+            object! { "type": "thought", "summary": vec![chat::text(&reasoning.text)] }
         }
         AssistantContent::ToolCall(call) => json!({
             "type": "function_call",
@@ -691,7 +689,7 @@ fn assistant_step(
     if let Some(fields) = step.as_object_mut() {
         fields.extend(identity);
         if let AssistantContent::ToolCall(call) = block {
-            fields.insert("id".to_owned(), json!(ids.of(&call.id)));
+            fields.insert("id".to_owned(), Value::from(ids.of(&call.id)));
         }
     }
     Ok(Some(step))

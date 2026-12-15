@@ -70,7 +70,7 @@ jobs:
           printf '%s\0' "$dest/client.rs" | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/validation.tsv"
           cargo test --locked -p rig-agent --features derive,test-utils --test validation 2>&1 | tee "$RUNNER_TEMP/out/validation.log" || fail=1
           if [[ '${{ matrix.revision }}' == head ]]; then
-            for arm in bench conversation model request combined; do
+            for arm in bench conversation model request combined direct turns; do
               dest="crates/rig-agent/tests/screen_$arm"
               mkdir "$dest"
               cp "$src/screen.rs.in" "$dest/main.rs"

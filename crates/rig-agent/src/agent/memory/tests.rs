@@ -1,6 +1,6 @@
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
 
 use rig_core::Model;
@@ -12,9 +12,9 @@ use rig_memory::{AsyncStore, Files, LogWriteError, MemoryStore, SessionError, St
 use crate::agent::stream_to_stdout;
 use crate::agent::{
     Agent, AgentBuilder, AgentHook, HookAction, HookContext, ModelTurnFinished, RetryRequest,
-    RunStart,
+    RunSettled, RunStart, SettledOutcome,
 };
-use crate::completion::PromptError;
+use crate::completion::{PromptError, StructuredOutputError};
 
 /// A store reached asynchronously over a [`MemoryStore`], as one behind a
 /// network is: every call waits one poll. Appends wait for good while
@@ -162,6 +162,110 @@ async fn a_conversation_goes_on_across_runs_and_agents() {
             ]
         );
     }
+}
+
+#[tokio::test]
+async fn a_typed_retry_sees_only_saved_attempts_but_hooks_see_both_replies() {
+    const REJECTED: &str = r#"{"value":"private"}"#;
+    const ACCEPTED: &str = r#"{"value":"ok"}"#;
+    static DECODED: AtomicUsize = AtomicUsize::new(0);
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct Answer {
+        #[serde(deserialize_with = "check")]
+        value: String,
+    }
+    fn check<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+        let value = <String as serde::Deserialize>::deserialize(input)?;
+        if value != "ok" {
+            return Err(serde::de::Error::custom(value));
+        }
+        DECODED.fetch_add(1, Ordering::SeqCst);
+        Ok(value)
+    }
+
+    struct Observe(MemoryStore, Arc<AtomicUsize>);
+    impl AgentHook for Observe {
+        async fn on_run_settled(&self, _: &HookContext, event: RunSettled<'_>) {
+            let messages = event.messages.expect("protocol history");
+            let [_, answer] = messages else {
+                panic!("one exchange per attempt")
+            };
+            let Message::Assistant(turn) = answer.as_ref() else {
+                panic!("assistant reply")
+            };
+            match (self.1.fetch_add(1, Ordering::SeqCst), event.outcome) {
+                (0, SettledOutcome::Error(reason)) => {
+                    assert!(!reason.contains("private"));
+                    assert_eq!(turn.text(), REJECTED);
+                    assert!(kept(&self.0, "agent").is_empty());
+                }
+                (1, SettledOutcome::Response(reply)) => {
+                    assert_eq!(DECODED.load(Ordering::SeqCst), 1);
+                    assert_eq!(reply.output(), ACCEPTED);
+                    assert_eq!(kept(&self.0, "agent"), ["where?", ACCEPTED]);
+                }
+                _ => panic!("expected a rejection followed by a saved reply"),
+            }
+        }
+    }
+
+    let store = MemoryStore::default();
+    let settlements = Arc::new(AtomicUsize::new(0));
+    let model = Model::from_turns([
+        MockTurn::text(REJECTED).with_usage(Usage::new().total_tokens(3)),
+        MockTurn::text(ACCEPTED).with_usage(Usage::new().total_tokens(5)),
+    ]);
+    let reply = AgentBuilder::new(model.clone())
+        .memory(store.clone())
+        .add_hook(Observe(store, settlements.clone()))
+        .build()
+        .prompt_typed::<Answer>("where?")
+        .retries(1)
+        .await
+        .expect("second reply decodes");
+    assert_eq!(reply.output.value, "ok");
+    assert_eq!(DECODED.load(Ordering::SeqCst), 1);
+    assert_eq!(reply.usage.total_tokens, Some(8));
+    assert_eq!(reply.requests(), 1);
+    assert_eq!(settlements.load(Ordering::SeqCst), 2);
+    let requests = model.requests();
+    let [first, retry] = requests.as_slice() else {
+        panic!("two attempts")
+    };
+    assert_eq!(first.chat_history, retry.chat_history);
+}
+
+#[tokio::test]
+async fn an_extractor_rejects_before_save_and_returns_the_response_if_save_fails() {
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    struct Address {
+        value: std::net::IpAddr,
+    }
+
+    let store = Remote::default();
+    store.failing.store(true, Ordering::SeqCst);
+    let model = Model::from_turns(
+        ["private", "127.0.0.1"]
+            .map(|value| MockTurn::tool_call("id", "submit", serde_json::json!({"value":value}))),
+    );
+    let extractor = AgentBuilder::new(model)
+        .memory(store.clone())
+        .extractor::<Address>();
+    let rejected = extractor.extract("where?").await;
+    assert!(
+        matches!(rejected, Err(StructuredOutputError::Deserialization { output, .. }) if output.contains("private"))
+    );
+    let failed = extractor.extract("where?").await;
+    let Err(StructuredOutputError::Prompt(PromptError::Memory {
+        response: Some(response),
+        ..
+    })) = failed
+    else {
+        panic!("expected a failed save: {failed:?}");
+    };
+    let address: Address = serde_json::from_str(&response.output()).expect("valid address");
+    assert!(address.value.is_loopback());
+    assert!(kept(&store.store, "agent").is_empty());
 }
 
 #[tokio::test]

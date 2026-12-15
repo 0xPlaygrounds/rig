@@ -22,7 +22,7 @@ use crate::message::{
 };
 use crate::operation::completion::merge;
 use crate::operation::{Block, CallFragment, Completion, Finish};
-use crate::providers::internal::wire;
+use crate::providers::internal::{chat, object, wire};
 use crate::wire::{Decoder, Flow, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
 
 /// Recognized Interactions SSE tags; unlisted tags classify as unknown.
@@ -71,15 +71,6 @@ impl StreamCursor {
             interaction_id: field("interaction_id"),
             event_id: field("event_id"),
         })
-    }
-
-    /// The unknown payload that carries this cursor.
-    fn payload(&self) -> crate::streaming::UnknownPayload {
-        crate::streaming::UnknownPayload::new(json!({
-            "type": CURSOR_TYPE,
-            "interaction_id": self.interaction_id,
-            "event_id": self.event_id,
-        }))
     }
 }
 
@@ -289,7 +280,7 @@ impl InteractionsDecoder {
             .and_then(Value::as_str)
             .unwrap_or_default();
         if !self.steps.contains_key(&index) {
-            self.start(index, json!({ "type": step_kind(kind) }), out)?;
+            self.start(index, implied_step(kind), out)?;
         }
         let Some(open) = self.steps.get_mut(&index) else {
             return Ok(());
@@ -390,26 +381,33 @@ impl InteractionsDecoder {
     /// End the reply with the interaction resource it completed with.
     fn complete(
         &mut self,
-        interaction: Map<String, Value>,
+        mut interaction: Value,
         out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        let interaction = Value::Object(interaction);
-        let field = |key: &str| interaction.str(key).map(str::to_owned);
-        // An agent interaction names its agent in place of a model.
-        let model = field("model")
-            .or_else(|| field("agent"))
-            .or_else(|| self.model.take());
-        let status = field("status").or_else(|| self.status.take());
+        let model = take_model(&mut interaction).or_else(|| self.model.take());
+        let status = take_string(&mut interaction, "status").or_else(|| self.status.take());
         let (reason, error) = ending(status.as_deref(), interaction.arr("errors"));
         let finish = Finish {
             usage: usage_of(interaction.get("usage").unwrap_or(&Value::Null))?,
             reason,
-            response_id: field("id"),
+            response_id: take_string(&mut interaction, "id"),
             model,
             error,
         };
         Ok(out.end(finish))
     }
+}
+
+fn take_string(value: &mut Value, key: &str) -> Option<String> {
+    match value.get_mut(key)? {
+        Value::String(text) => Some(std::mem::take(text)),
+        _ => None,
+    }
+}
+
+// An agent interaction names its agent in place of a model.
+fn take_model(interaction: &mut Value) -> Option<String> {
+    take_string(interaction, "model").or_else(|| take_string(interaction, "agent"))
 }
 
 /// The finish an interaction's `status` states, and the failure it reports.
@@ -420,21 +418,21 @@ impl InteractionsDecoder {
 /// `queued` are an interaction read before it ended. An unknown status, or
 /// none, is a failure.
 fn ending(status: Option<&str>, errors: &[Value]) -> (Option<FinishReason>, Option<String>) {
-    let messages: Vec<&str> = errors
-        .iter()
-        .filter_map(|error| error.str("message"))
-        .collect();
-    let detail = (!messages.is_empty()).then(|| format!(": {}", messages.join("; ")));
-    let detail = detail.unwrap_or_default();
     let other = |status: &str| Some(FinishReason::Other(status.to_owned()));
     match status {
         Some("completed") => (Some(FinishReason::Stop), None),
         Some("requires_action") => (Some(FinishReason::ToolCalls), None),
         Some("incomplete" | "budget_exceeded") => (Some(FinishReason::Length), None),
-        Some(status @ ("failed" | "cancelled")) => (
-            other(status),
-            Some(format!("The interaction {status}{detail}")),
-        ),
+        Some(status @ ("failed" | "cancelled")) => {
+            let mut message = format!("The interaction {status}");
+            let mut separator = ": ";
+            for detail in errors.iter().filter_map(|error| error.str("message")) {
+                message.push_str(separator);
+                message.push_str(detail);
+                separator = "; ";
+            }
+            (other(status), Some(message))
+        }
         Some(status @ ("in_progress" | "queued")) => (
             other(status),
             Some(format!("The interaction was read while {status}")),
@@ -496,17 +494,17 @@ fn annotation_citation(annotation: &Value) -> Option<WireCitation> {
     Some(WireCitation::new(span, vec![source]))
 }
 
-/// The kind of step a `delta` type belongs to, for a step no `step.start`
-/// opened.
-fn step_kind(delta: &str) -> &str {
-    match delta {
+/// The step a delta opens when a resumed stream missed `step.start`.
+fn implied_step(delta: &str) -> Value {
+    let kind = match delta {
         "text" | "text_annotation_delta" | "image" | "audio" | "document" | "video" => {
             "model_output"
         }
         "thought_summary" | "thought_signature" => "thought",
         "arguments_delta" => "function_call",
         other => other,
-    }
+    };
+    json!({ "type": kind })
 }
 
 fn summary_text(item: &Value) -> Option<&str> {
@@ -594,18 +592,22 @@ impl Decoder<Completion> for InteractionsDecoder {
             fields: event,
         } = match event {
             InteractionsEvent::Sse(event) => event,
-            InteractionsEvent::Whole(mut interaction) => {
-                let steps = match remove_preserving_order(&mut interaction, "steps") {
-                    Some(Value::Array(steps)) => steps,
-                    _ => Vec::new(),
-                };
-                for (index, step) in steps.into_iter().enumerate() {
+            InteractionsEvent::Whole(interaction) => {
+                let mut interaction = Value::Object(interaction);
+                for (index, step) in chat::take_array(&mut interaction, "steps").enumerate() {
                     self.start(index, step, &mut out)?;
                     self.stop(index, &mut out)?;
                 }
                 return self.complete(interaction, out);
             }
         };
+        if event_type == "error" {
+            let mut body = event;
+            body.insert("event_type".to_owned(), Value::from(event_type));
+            return Err(ProviderError::from_provider_body(
+                Value::Object(body).to_string(),
+            ));
+        }
         let mut event = Value::Object(event);
         let index = |event: &Value| {
             event
@@ -622,8 +624,6 @@ impl Decoder<Completion> for InteractionsDecoder {
                 "an Interactions `{event_type}` event carries no `{field}` object"
             ))
         };
-        let event_id = event.str("event_id").map(str::to_owned);
-        let resumable = event_id.is_some() || event_type == "interaction.created";
         match event_type.as_str() {
             "step.start" => match event.get_mut("step").map(Value::take) {
                 // A start that states no step leaves its deltas to open it.
@@ -636,48 +636,34 @@ impl Decoder<Completion> for InteractionsDecoder {
                 _ => return Err(malformed("delta")),
             },
             "step.stop" => self.stop(index(&event)?, &mut out)?,
-            "interaction.created" => {
-                let field = |key: &str| {
-                    event
-                        .at(&format!("/interaction/{key}"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                };
-                self.model = field("model").or_else(|| field("agent"));
-                self.status = field("status");
-                if let Some(id) = field("id") {
+            "interaction.created" | "interaction.completed" => {
+                let mut interaction = event
+                    .get_mut("interaction")
+                    .map(Value::take)
+                    .unwrap_or_default();
+                if event_type == "interaction.completed" {
+                    return self.complete(interaction, out);
+                }
+                self.model = take_model(&mut interaction);
+                self.status = take_string(&mut interaction, "status");
+                if let Some(id) = take_string(&mut interaction, "id") {
                     self.interaction_id = Some(id);
                 }
             }
             "interaction.status_update" => {
-                if let Some(status) = event.str("status") {
-                    self.status = Some(status.to_owned());
+                if let Some(status) = take_string(&mut event, "status") {
+                    self.status = Some(status);
                 }
-            }
-            "interaction.completed" => {
-                let interaction = match event.get_mut("interaction").map(Value::take) {
-                    Some(Value::Object(interaction)) => interaction,
-                    _ => Map::new(),
-                };
-                return self.complete(interaction, out);
-            }
-            "error" => {
-                let Value::Object(mut body) = event else {
-                    return Err(ProviderError::from_provider_body(event_type));
-                };
-                body.insert("event_type".to_owned(), Value::from(event_type));
-                return Err(ProviderError::from_provider_body(
-                    Value::Object(body).to_string(),
-                ));
             }
             _ => {}
         }
-        if resumable {
-            let cursor = StreamCursor {
-                interaction_id: self.interaction_id.clone(),
-                event_id,
-            };
-            out.unknown(cursor.payload());
+        let event_id = take_string(&mut event, "event_id");
+        if event_id.is_some() || event_type == "interaction.created" {
+            out.unknown(crate::streaming::UnknownPayload::new(object! {
+                "type": CURSOR_TYPE,
+                "interaction_id": self.interaction_id.as_deref(),
+                "event_id": event_id,
+            }));
         }
         Ok(Flow::More)
     }
