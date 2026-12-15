@@ -706,6 +706,7 @@ pub fn as_data(record: &EffectRecord) -> serde_json::Value {
         "outcome": record.outcome,
         "tool_output": record.published,
         "events": record.events,
+        "items_after_done": record.items_after_done,
     })
 }
 

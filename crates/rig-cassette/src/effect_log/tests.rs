@@ -107,7 +107,7 @@ fn stream_error_metadata_is_validated_and_released_with_its_records() {
     }
 }
 
-fn done() -> Relayed {
+pub(super) fn done() -> Relayed {
     Relayed::Done(
         CompletionResponse::new(
             vec![AssistantContent::text("ok")],
@@ -119,14 +119,14 @@ fn done() -> Relayed {
     )
 }
 
-fn unknown() -> Relayed {
+pub(super) fn unknown() -> Relayed {
     Relayed::Item(rig_core::streaming::Item::Unknown(
         serde_json::json!({"part": 1}).into(),
     ))
 }
 
-async fn check_kept_stream(frames: Vec<Result<Relayed, ErrorReport>>) {
-    use futures::StreamExt;
+pub(super) async fn check_kept_stream(frames: Vec<Result<Relayed, ErrorReport>>) -> EffectLog {
+    use futures::{Stream, StreamExt};
     use rig_core::{
         completion::{ModelRef, ProviderCapabilities},
         effect::{FamilyDescriptor, HandlerDescriptor},
@@ -187,17 +187,20 @@ async fn check_kept_stream(frames: Vec<Result<Relayed, ErrorReport>>) {
         .await
         .into_outcome()
         .await;
-    let replayed = replay()
-        .serve(kind, dispatch())
-        .await
-        .into_stream()
-        .collect::<Vec<_>>()
-        .await;
+    let mut stream = replay().serve(kind, dispatch()).await.into_stream();
+    let mut replayed = Vec::new();
+    for remaining in (1..=drained.len()).rev() {
+        assert_eq!(stream.size_hint(), (remaining, Some(remaining)));
+        replayed.push(stream.next().await.expect("kept frame"));
+    }
+    assert_eq!(stream.size_hint(), (0, Some(0)));
+    assert!(stream.next().await.is_none());
     assert_eq!(
         serde_json::to_value(folded).unwrap(),
         serde_json::to_value(expected).unwrap()
     );
     assert_eq!(replayed, drained);
+    log
 }
 
 #[tokio::test]
@@ -214,6 +217,193 @@ async fn kept_stream_replay_does_not_promote_a_late_error_to_the_outcome() {
 async fn kept_stream_replay_distinguishes_items_before_and_after_done() {
     check_kept_stream(vec![Ok(unknown()), Ok(done())]).await;
     check_kept_stream(vec![Ok(done()), Ok(unknown())]).await;
+}
+
+#[tokio::test]
+async fn kept_stream_replay_counts_only_successful_items_after_done() {
+    let log = check_kept_stream(vec![
+        Ok(Relayed::Origin(rig_core::message::Origin::new(
+            "test.api", "test", "",
+        ))),
+        Ok(unknown()),
+        Ok(done()),
+        Err(ErrorReport::new(ErrorKind::Response, "first")),
+        Ok(unknown()),
+        Err(ErrorReport::new(ErrorKind::Response, "second")),
+        Ok(unknown()),
+    ])
+    .await;
+    let tail = log.tail(0);
+    let record = tail.first().unwrap();
+    assert_eq!(record.items_after_done.map(|n| n.get()), Some(2));
+    assert_eq!(log.header.stream_errors, tail.header.stream_errors);
+    EffectLogReplayer::check_header(&tail).unwrap();
+    assert!(log.tail(1).header.stream_errors.is_empty());
+
+    check_kept_stream(vec![
+        Ok(done()),
+        Ok(unknown()),
+        Err(ErrorReport::new(ErrorKind::Response, "late")),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn kept_stream_replay_rejects_invalid_completion_positions() {
+    let log = check_kept_stream(vec![
+        Ok(done()),
+        Err(ErrorReport::new(ErrorKind::Response, "late")),
+        Ok(unknown()),
+        Ok(unknown()),
+    ])
+    .await;
+    // In range, but this would put the first error before Done.
+    let mut contradictory = log.clone();
+    contradictory.records.first_mut().unwrap().items_after_done = std::num::NonZeroUsize::new(1);
+    assert_eq!(
+        EffectLogReplayer::check_header(&contradictory)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Divergence
+    );
+
+    let reject = |change: fn(&mut EffectRecord)| {
+        let mut invalid = EffectLog::from_records(log.records.clone());
+        change(invalid.records.first_mut().unwrap());
+        let error = EffectLogReplayer::check_header(&invalid).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Divergence);
+    };
+    reject(|record| record.items_after_done = std::num::NonZeroUsize::new(3));
+    reject(|record| record.outcome = Err(ErrorReport::new(ErrorKind::Response, "failed")));
+    reject(|record| record.events = None);
+    reject(|record| record.kind = custom_kind());
+
+    let mut wrong_family = log;
+    let record = wrong_family.records.first_mut().unwrap();
+    record.kind = custom_kind();
+    record.items_after_done = None;
+    assert_eq!(
+        EffectLogReplayer::check_header(&wrong_family)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Divergence
+    );
+}
+
+#[tokio::test]
+async fn kept_stream_replay_follows_delivery_when_a_layer_patches_the_request() {
+    use futures::StreamExt;
+    use rig_core::{
+        completion::{ModelRef, ProviderCapabilities},
+        effect::{FamilyDescriptor, HandlerDescriptor},
+        serve::{
+            BeforeServe, Dispatch, DispatchContext, ErasedHandler, Intercept, Recorder, Reply,
+            Serve,
+        },
+    };
+    use std::sync::Arc;
+
+    struct Patch;
+    impl Intercept for Patch {
+        fn name(&self) -> String {
+            "change stream flag".into()
+        }
+
+        async fn before(&self, _: EffectId, kind: &EffectKind) -> BeforeServe {
+            let EffectKind::Completion {
+                request,
+                stream: true,
+            } = kind
+            else {
+                panic!("expected the original streaming request");
+            };
+            BeforeServe::Patch(EffectKind::Completion {
+                request: request.clone(),
+                stream: false,
+            })
+        }
+    }
+
+    struct Source;
+    impl Serve for Source {
+        fn descriptor(&self) -> HandlerDescriptor {
+            HandlerDescriptor {
+                key: "model".into(),
+                family: FamilyDescriptor::Completion {
+                    model: ModelRef::new("test"),
+                    capabilities: ProviderCapabilities::new(),
+                },
+                layers: vec![],
+            }
+        }
+
+        async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+            assert!(!kind.streams());
+            assert!(dispatch.is_stream());
+            Reply::Stream(Box::pin(futures::stream::iter(frames())))
+        }
+    }
+    fn frames() -> [Result<Relayed, ErrorReport>; 3] {
+        [
+            Ok(done()),
+            Ok(unknown()),
+            Err(ErrorReport::new(ErrorKind::Response, "late")),
+        ]
+    }
+
+    let source = ErasedHandler::new(Source).layered(Patch);
+    let id = EffectId::from_raw(1);
+    let kind = EffectKind::Completion {
+        request: request().into(),
+        stream: true,
+    };
+    let recorder = Arc::new(EffectLogRecorder::keeping_stream_events());
+    recorder.begin(
+        id,
+        source.key().clone(),
+        kind.clone(),
+        DispatchContext::default(),
+    );
+    let dispatch = || Dispatch::new(id, true);
+    let live = source
+        .handle(kind.clone(), dispatch().recorded_by(recorder.clone()))
+        .await;
+    assert_eq!(live.into_stream().collect::<Vec<_>>().await, frames());
+
+    let log = recorder.take();
+    let record = log.first().unwrap();
+    assert!(!record.kind.streams());
+    assert_eq!(record.items_after_done.map(|n| n.get()), Some(1));
+    let replay = EffectLogReplayer::for_key(&log, source.key()).unwrap();
+    let replay = ErasedHandler::new(replay).layered(Patch);
+    let reply = replay.handle(kind, dispatch()).await;
+    assert_eq!(reply.into_stream().collect::<Vec<_>>().await, frames());
+}
+
+#[tokio::test]
+async fn kept_stream_replay_legacy_success_precedes_the_first_error() {
+    use futures::StreamExt;
+    use rig_core::serve::{Dispatch, Serve};
+
+    let ordinary = check_kept_stream(vec![Ok(unknown()), Ok(done())]).await;
+    let wire = serde_json::to_value(ordinary.first().unwrap()).unwrap();
+    assert!(wire.get("items_after_done").is_none());
+    let frames = vec![
+        Ok(unknown()),
+        Ok(done()),
+        Err(ErrorReport::new(ErrorKind::Response, "late")),
+        Ok(unknown()),
+    ];
+    let mut legacy = check_kept_stream(frames.clone()).await;
+    legacy.records.first_mut().unwrap().items_after_done = None;
+    let legacy: EffectLog = serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let record = legacy.first().unwrap();
+    let replay = EffectLogReplayer::for_key_by_id(&legacy, &record.key).unwrap();
+    let stream = replay
+        .serve(record.kind.clone(), Dispatch::new(record.id, true))
+        .await
+        .into_stream();
+    assert_eq!(stream.collect::<Vec<_>>().await, frames);
 }
 
 #[tokio::test]

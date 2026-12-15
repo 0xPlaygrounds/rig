@@ -742,6 +742,10 @@ pub struct EffectRecord {
     /// boundaries. They read back through [`StreamRecord::parse_prefix`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<StreamRecord>,
+    /// Number of kept items after the successful completion, excluding errors.
+    /// Only present for a streamed completion with a nonempty trailing sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_after_done: Option<std::num::NonZeroUsize>,
     /// Who a streamed dispatch's reply was from, as its relay stated it
     /// before the first item, when the items are kept. A replayer sends it
     /// first, so a replayed stream cut short knows its origin.
@@ -858,6 +862,7 @@ impl EffectRecord {
             kind,
             outcome,
             events: None,
+            items_after_done: None,
             stream_origin: None,
             parent: None,
             scope: None,

@@ -1417,6 +1417,7 @@ fn withhold_record(record: &mut EffectRecord, secrets: &Secrets) {
         kind,
         outcome,
         events,
+        items_after_done,
         stream_origin,
         parent: _,
         scope,
@@ -1439,6 +1440,12 @@ fn withhold_record(record: &mut EffectRecord, secrets: &Secrets) {
     secrets.redact_as(reviewed, || Some(Err(withheld())));
     secrets.redact_as(published, || None);
     secrets.redact_as(events, || None);
+    if events.is_none()
+        || !matches!(kind, EffectKind::Completion { .. })
+        || !matches!(outcome, Ok(Answered::Completion(_)))
+    {
+        *items_after_done = None;
+    }
     secrets.redact_as(stream_origin, || None);
     secrets.redact_as(call, || None);
     secrets.redact_as(scope, || None);

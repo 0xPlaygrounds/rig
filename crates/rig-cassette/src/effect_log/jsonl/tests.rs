@@ -28,6 +28,32 @@ impl AppendLog for Writer {
     }
 }
 
+#[tokio::test]
+async fn kept_stream_replay_jsonl_preserves_the_boundary() {
+    use crate::effect_log::{
+        EffectLogReplayer,
+        tests::{check_kept_stream, done, unknown},
+    };
+    use rig_core::error::{ErrorKind, ErrorReport};
+
+    let log = check_kept_stream(vec![
+        Ok(done()),
+        Err(ErrorReport::new(ErrorKind::Response, "late")),
+        Ok(unknown()),
+    ])
+    .await;
+    let dir = assert_fs::TempDir::new().unwrap();
+    let path = dir.path().join("effects.jsonl");
+    writer_at(&path).append_log(&log).unwrap();
+    let read = read(&path).unwrap();
+    assert_eq!(
+        read.first().unwrap().items_after_done.map(|n| n.get()),
+        Some(1)
+    );
+    assert_eq!(read.header.stream_errors, log.header.stream_errors);
+    EffectLogReplayer::check_header(&read).unwrap();
+}
+
 fn record(id: u64, key: &str) -> EffectRecord {
     EffectRecord {
         scope: Some(Arc::from("agent")),

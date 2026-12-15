@@ -15,8 +15,8 @@ use std::{
 use rig_core::{
     completion::{ModelRef, ProviderCapabilities},
     effect::{
-        EffectFamily, EffectId, EffectKind, EffectRecord, EmbedModality, FamilyDescriptor,
-        HandlerDescriptor, HandlerKey,
+        Answered, EffectFamily, EffectId, EffectKind, EffectRecord, EmbedModality,
+        FamilyDescriptor, HandlerDescriptor, HandlerKey,
     },
     error::{ErrorKind, ErrorReport},
 };
@@ -225,23 +225,28 @@ impl EffectLogReplayer {
             .collect()
     }
 
-    /// Validate stream error positions, consistent key families and
+    /// Validate stream error and completion positions, consistent key families and
     /// descriptors, and that every program's required key is described.
     /// Returns an error for invalid or conflicting metadata.
     pub fn check_header(log: &EffectLog) -> Result<(), ErrorReport> {
+        // A layer can patch the request's stream flag without changing delivery.
+        let kept_len = |record: &EffectRecord| match record.kind {
+            EffectKind::Completion { .. } => record.events.as_ref().map(|events| events.len()),
+            _ => None,
+        };
         for (id, errors) in &log.header.stream_errors {
-            let events = log
+            let count = log
                 .records
                 .iter()
-                .find(|record| record.id == *id && record.kind.streams())
-                .and_then(|record| record.events.as_ref())
+                .filter(|record| record.id == *id)
+                .find_map(kept_len)
                 .ok_or_else(|| {
                     ErrorReport::new(
                         ErrorKind::Divergence,
                         format!("stream errors for {id} require a kept stream record"),
                     )
                 })?;
-            let total = events.len().checked_add(errors.len()).ok_or_else(|| {
+            let total = count.checked_add(errors.len()).ok_or_else(|| {
                 ErrorReport::new(ErrorKind::Divergence, "stream item count overflow")
             })?;
             if errors.iter().any(|error| error.item >= total)
@@ -252,6 +257,25 @@ impl EffectLogReplayer {
                 return Err(ErrorReport::new(
                     ErrorKind::Divergence,
                     format!("invalid stream error positions for {id}"),
+                ));
+            }
+        }
+        for record in &log.records {
+            let Some(trailing) = record.items_after_done else {
+                continue;
+            };
+            let first_error = log
+                .header
+                .stream_errors
+                .get(&record.id)
+                .and_then(|errors| errors.first());
+            let done = kept_len(record).and_then(|count| count.checked_sub(trailing.get()));
+            if !matches!(record.outcome, Ok(Answered::Completion(_)))
+                || done.is_none_or(|at| first_error.is_some_and(|error| error.item < at))
+            {
+                return Err(ErrorReport::new(
+                    ErrorKind::Divergence,
+                    format!("invalid items_after_done ({trailing}) for {}", record.id),
                 ));
             }
         }
@@ -607,21 +631,17 @@ impl Serve for EffectLogReplayer {
                 .unwrap_or_default();
             published.publish(context.with_result_context(output));
         }
-        // Preserve original item positions; the stream then ends with the
-        // recorded response, or with the recorded failure when no kept item
-        // reproduced it.
+        // Error positions count only items and errors, not Origin or Done.
         let (Some(events), true) = (record.events, dispatch.is_stream()) else {
             return Reply::Outcome(record.outcome);
         };
         let errors = self
             .stream_errors
             .get(&record.id)
-            .map(Vec::as_slice)
+            .cloned()
             .unwrap_or_default();
         let mut ending = match record.outcome {
-            Ok(rig_core::effect::Answered::Completion(response)) => {
-                Some(Ok(Relayed::Done(response)))
-            }
+            Ok(Answered::Completion(response)) => Some(Ok(Relayed::Done(response))),
             Err(error) if errors.is_empty() && error != rig_core::serve::stream_truncated() => {
                 Some(Err(error))
             }
@@ -630,32 +650,37 @@ impl Serve for EffectLogReplayer {
         let origin = record
             .stream_origin
             .map(|origin| Ok(Relayed::Origin(origin)));
-        let mut items = events
-            .into_items()
-            .into_iter()
-            .map(|item| Ok(Relayed::Item(item)));
-        if errors.is_empty() {
+        let mut items = events.into_items().into_iter().map(Relayed::Item);
+        if errors.is_empty() && record.items_after_done.is_none() {
             // No merge buffer. All three iterators retain the exact size hint.
-            let replayed = origin.into_iter().chain(items).chain(ending);
+            let replayed = origin.into_iter().chain(items.map(Ok)).chain(ending);
             return Reply::Stream(Box::pin(futures::stream::iter(replayed)));
         }
-        let event_count = items.len();
-        let total = event_count + errors.len();
-        let mut replayed = Vec::with_capacity(total + 2);
-        replayed.extend(origin);
+        // Older logs omit the boundary. The latest possible Done is
+        // just before the first error, or at the end if none occurred.
+        let done_at = match record.items_after_done {
+            Some(trailing) => items.len() - trailing.get(),
+            None => errors.first().map_or(items.len(), |error| error.item),
+        };
+        let total = items.len() + errors.len() + usize::from(ending.is_some());
+        let mut errors = errors.into_iter().peekable();
         let mut position = 0;
-        for error in errors.iter().take_while(|error| error.item < total) {
-            // Header validation guarantees strictly increasing error positions.
-            replayed.extend(items.by_ref().take(error.item - position));
-            // A successful completion precedes any errors it went on to carry.
-            if error.item >= event_count {
-                replayed.extend(ending.take());
+        let frames = (0..total).map(move |at| {
+            if at == done_at
+                && let Some(done) = ending.take()
+            {
+                return done;
             }
-            replayed.push(Err(error.error.clone()));
-            position = error.item + 1;
-        }
-        replayed.extend(items);
-        replayed.extend(ending);
+            let error = errors.next_if(|error| error.item == position);
+            position += 1;
+            if let Some(error) = error {
+                return Err(error.error);
+            }
+            items
+                .next()
+                .ok_or_else(|| ErrorReport::new(ErrorKind::Divergence, "missing kept stream item"))
+        });
+        let replayed = origin.into_iter().chain(frames);
         Reply::Stream(Box::pin(futures::stream::iter(replayed)))
     }
 }
