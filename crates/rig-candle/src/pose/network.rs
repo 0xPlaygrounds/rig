@@ -3,8 +3,10 @@
 //! per anchor. The layout and tensor names follow Candle's YOLOv8 example
 //! (MIT or Apache-2.0), so its safetensors checkpoints load unchanged.
 
-use candle_core::{D, DType, IndexOp, Module, Result, Tensor};
+use candle_core::{IndexOp, Module, Result, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, VarBuilder, batch_norm, conv2d, conv2d_no_bias};
+
+use super::{BodyPart, KEYPOINT_VALUES};
 
 /// First and last channel counts and bottlenecks per short block.
 /// Intermediate widths double, and long blocks repeat twice.
@@ -116,7 +118,7 @@ pub(super) struct YoloV8Pose {
 }
 
 impl YoloV8Pose {
-    pub(super) fn load(vb: VarBuilder, m: Multiples, keypoints: usize) -> Result<Self> {
+    pub(super) fn load(vb: VarBuilder, m: Multiples) -> Result<Self> {
         let Multiples { stem, top, repeats } = m;
         let (base, fine, mid) = (2 * stem, 4 * stem, 8 * stem);
         let net = vb.pp("net");
@@ -155,7 +157,7 @@ impl YoloV8Pose {
                     merge("n6", mid + top, top)?,
                 ),
             ],
-            head: PoseHead::load(vb.pp("head"), [fine, mid, top], keypoints)?,
+            head: PoseHead::load(vb.pp("head"), [fine, mid, top])?,
         })
     }
 
@@ -220,11 +222,10 @@ struct PoseHead {
     boxes: [Branch; 3],
     scores: [Branch; 3],
     keypoints: [Branch; 3],
-    count: usize,
 }
 
 impl PoseHead {
-    fn load(vb: VarBuilder, [fine, mid, top]: [usize; 3], count: usize) -> Result<Self> {
+    fn load(vb: VarBuilder, [fine, mid, top]: [usize; 3]) -> Result<Self> {
         let scales = |name: &str, hidden, out| -> Result<[Branch; 3]> {
             let branch = |index: usize, input| -> Result<Branch> {
                 let layer = vb.pp(format!("{name}.{index}"));
@@ -240,23 +241,14 @@ impl PoseHead {
             dfl: conv2d_no_bias(BINS, 1, 1, Default::default(), vb.pp("dfl.conv"))?,
             boxes: scales("cv2", (fine / 4).max(4 * BINS), 4 * BINS)?,
             scores: scales("cv3", fine, 1)?,
-            keypoints: scales("cv4", (fine / 4).max(count * 3), count * 3)?,
-            count,
+            keypoints: scales("cv4", (fine / 4).max(KEYPOINT_VALUES), KEYPOINT_VALUES)?,
         })
     }
 
     /// `(batch, 4 + 1 + keypoints * 3, anchors)`: box centre and size,
     /// person score, then each keypoint's x, y and visibility.
     fn forward(&self, features: &[Tensor; 3]) -> Result<Tensor> {
-        let mut anchors = Vec::with_capacity(3);
-        let mut strides = Vec::with_capacity(3);
-        for (xs, stride) in features.iter().zip([8, 16, 32]) {
-            let (points, scale) = anchor_grid(xs, stride)?;
-            anchors.push(points);
-            strides.push(scale);
-        }
-        let anchors = Tensor::cat(&anchors, 0)?.t()?.unsqueeze(0)?;
-        let strides = Tensor::cat(&strides, 0)?.unsqueeze(0)?.unsqueeze(1)?;
+        let (anchors, strides) = anchor_grid(features)?;
         let predict = |branches: &[Branch; 3]| {
             let mut outputs = Vec::with_capacity(3);
             for (xs, branch) in features.iter().zip(branches) {
@@ -278,7 +270,7 @@ impl PoseHead {
 
         let keypoints = predict(&self.keypoints)?;
         let (batch, _, count) = keypoints.dims3()?;
-        let keypoints = keypoints.reshape((batch, self.count, 3, count))?;
+        let keypoints = keypoints.reshape((batch, BodyPart::ALL.len(), 3, count))?;
         let positions =
             ((keypoints.i((.., .., 0..2))? * 2.)?.broadcast_add(&anchors.unsqueeze(1)?)? - 0.5)?
                 .broadcast_mul(&strides.unsqueeze(1)?)?;
@@ -288,18 +280,25 @@ impl PoseHead {
     }
 }
 
-/// The cell centres of one feature map, `(h * w, 2)`, and their stride,
-/// `(h * w)`.
-fn anchor_grid(xs: &Tensor, stride: usize) -> Result<(Tensor, Tensor)> {
-    let device = xs.device();
-    let (_, _, h, w) = xs.dims4()?;
-    let sx = (Tensor::arange(0, w as u32, device)?.to_dtype(DType::F32)? + 0.5)?;
-    let sy = (Tensor::arange(0, h as u32, device)?.to_dtype(DType::F32)? + 0.5)?;
-    let sx = sx.reshape((1, w))?.repeat((h, 1))?.flatten_all()?;
-    let sy = sy.reshape((h, 1))?.repeat((1, w))?.flatten_all()?;
-    let points = Tensor::stack(&[&sx, &sy], D::Minus1)?;
-    let scale = (Tensor::ones(h * w, DType::F32, device)? * stride as f64)?;
-    Ok((points, scale))
+/// Cell centres and strides in the same scale and row order as `predict`.
+/// Build the final CPU buffers directly instead of tiling three pairs of tensors.
+pub(super) fn anchor_grid(features: &[Tensor; 3]) -> Result<(Tensor, Tensor)> {
+    let [fine, mid, top] = features;
+    let shapes = [fine.dims4()?, mid.dims4()?, top.dims4()?];
+    let count = shapes.iter().map(|(_, _, h, w)| h * w).sum::<usize>();
+    let mut points = Vec::with_capacity(2 * count);
+    let mut strides = Vec::with_capacity(count);
+    for ((_, _, h, w), stride) in shapes.into_iter().zip([8_f32, 16., 32.]) {
+        for y in 0..h {
+            for x in 0..w {
+                points.extend([x as f32 + 0.5, y as f32 + 0.5]);
+                strides.push(stride);
+            }
+        }
+    }
+    let anchors = Tensor::from_vec(points, (1, count, 2), fine.device())?.transpose(1, 2)?;
+    let strides = Tensor::from_vec(strides, (1, 1, count), fine.device())?;
+    Ok((anchors, strides))
 }
 
 /// Left-top and right-bottom distances from each anchor to its box centre

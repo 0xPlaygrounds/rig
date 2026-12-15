@@ -82,7 +82,6 @@ pub(crate) struct GgufRequirements {
     pub(crate) metadata_strings: &'static [(&'static str, &'static str)],
     pub(crate) chat_template_markers: &'static [&'static str],
     pub(crate) allowed_tensor_dtypes: &'static [GgmlDType],
-    pub(crate) tensors_per_layer: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -155,7 +154,6 @@ const SMOLLM2_PROFILE: ProfileDefinition = ProfileDefinition {
             GgmlDType::Q6K,
             GgmlDType::Q8_0,
         ],
-        tensors_per_layer: None,
     }),
 };
 
@@ -196,7 +194,6 @@ const QWEN3_PROFILE: ProfileDefinition = ProfileDefinition {
             "enable_thinking",
         ],
         allowed_tensor_dtypes: &[GgmlDType::F32, GgmlDType::Q4K, GgmlDType::Q6K],
-        tensors_per_layer: Some(11),
     }),
 };
 
