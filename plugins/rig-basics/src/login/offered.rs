@@ -9,7 +9,7 @@
 //! over, and so does a listing a while later.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use bevy_ecs::prelude::*;
@@ -65,7 +65,7 @@ pub(super) struct Offered {
     /// changed and listings are built again.
     answers: AtomicU64,
     /// Wakes the app's loop when an answer comes.
-    wake: Mutex<Option<Wake>>,
+    wake: OnceLock<Wake>,
     #[cfg(test)]
     pub(super) deadline_secs: AtomicU64,
 }
@@ -109,16 +109,9 @@ impl Offered {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Wakes `wake` when an answer comes.
+    /// The app installs its wake handle at startup.
     pub(super) fn wake_with(&self, wake: Wake) {
-        if let Ok(mut held) = self.wake.lock() {
-            *held = Some(wake);
-        }
-    }
-
-    /// How many answers came so far.
-    pub(super) fn answers(&self) -> u64 {
-        self.answers.load(Ordering::Acquire)
+        let _ = self.wake.set(wake);
     }
 
     /// The answer, if it came, or why the last fetch failed; asking starts
@@ -137,7 +130,7 @@ impl Offered {
             }
             Asking::Running(_) => None,
             Asking::NotYet | Asking::Failed(..) => {
-                self.start(&mut state, (auth, http), Vec::new(), true);
+                self.start(&mut state, auth, http, Vec::new());
                 None
             }
         }
@@ -153,14 +146,10 @@ impl Offered {
     ) -> ModelStatus {
         match self.now(auth, http) {
             None => ModelStatus::Checking,
-            Some(asked) => match refusal(&asked, &spec.id) {
+            Some(Err(failure)) => ModelStatus::Unavailable(unasked(&failure)),
+            Some(Ok(listed)) => match missing(&listed, &spec.id) {
+                Some(why) => ModelStatus::NotOffered(format!("{} is {why}", spec.reference())),
                 None => ModelStatus::Usable,
-                Some(why @ Refusal::NotOffered) => {
-                    ModelStatus::NotOffered(why.text(&spec.reference()))
-                }
-                Some(why @ Refusal::Unasked(_)) => {
-                    ModelStatus::Unavailable(why.text(&spec.reference()))
-                }
             },
         }
     }
@@ -176,16 +165,13 @@ impl Offered {
         http: &DynHttpClient,
     ) -> Option<String> {
         let listed = self.now(auth, http)?.ok()?;
-        let offered = listed.contains(&spec.id);
-        (!offered).then(|| Refusal::NotOffered.reason())
+        missing(&listed, &spec.id)
     }
 
     /// Why the model `slug` is refused, if the answer came and leaves it out.
-    pub(super) fn known_refusal(&self, slug: &str) -> Option<Refusal> {
+    pub(super) fn known_refusal(&self, slug: &str) -> Option<String> {
         match &self.state().asked {
-            Asking::Answered(listed) if !listed.iter().any(|listed| listed == slug) => {
-                Some(Refusal::NotOffered)
-            }
+            Asking::Answered(listed) => missing(listed, slug),
             _ => None,
         }
     }
@@ -200,8 +186,7 @@ impl Offered {
         http: &DynHttpClient,
     ) -> Result<Arc<[String]>, ErrorReport> {
         loop {
-            let (sender, waiting) = async_channel::bounded(1);
-            let left = {
+            let (waiting, left) = {
                 let mut state = self.state();
                 let left = match &state.asked {
                     Asking::Answered(listed) => return Ok(Arc::clone(listed)),
@@ -214,21 +199,22 @@ impl Offered {
                     }
                     Asking::NotYet | Asking::Running(_) => Duration::ZERO,
                 };
-                match &mut state.asked {
-                    Asking::Running(waiting) => waiting.push(sender),
-                    _ if left.is_zero() => {
-                        self.start(&mut state, (auth, http), vec![sender], false)
+                let waiting = left.is_zero().then(|| {
+                    let (sender, receiver) = async_channel::bounded(1);
+                    match &mut state.asked {
+                        Asking::Running(waiters) => waiters.push(sender),
+                        _ => self.start(&mut state, auth, http, vec![sender]),
                     }
-                    _ => {}
-                }
-                left
+                    receiver
+                });
+                (waiting, left)
             };
-            if !left.is_zero() {
+            let Some(waiting) = waiting else {
                 // A second at a time, so a sign-in or sign-out meanwhile,
                 // which forgets the failure, is seen.
                 sleep(left.min(Duration::from_secs(1))).await;
                 continue;
-            }
+            };
             // Dropped by a sign-in or sign-out, which asks anew.
             if let Ok(asked) = waiting.recv().await {
                 return asked;
@@ -244,7 +230,7 @@ impl Offered {
             return;
         }
         state.again = true;
-        self.start(&mut state, (auth, http), Vec::new(), true);
+        self.start(&mut state, auth, http, Vec::new());
     }
 
     /// Forgets the answer, as a sign-in or sign-out may change the account,
@@ -259,15 +245,15 @@ impl Offered {
         self.answers.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Starts the one fetch on the IO pool, which answers `waiting` too:
-    /// retried as the [`Pace`] says when `retries`, since no request does.
+    /// Only a fetch started without a waiting request retries on its own.
     fn start(
         self: &Arc<Self>,
         state: &mut State,
-        (auth, http): (&Authenticator, &DynHttpClient),
+        auth: &Authenticator,
+        http: &DynHttpClient,
         waiting: Vec<async_channel::Sender<Result<Arc<[String]>, ErrorReport>>>,
-        retries: bool,
     ) {
+        let retries = waiting.is_empty();
         state.asked = Asking::Running(waiting);
         let (epoch, offered) = (state.epoch, Arc::clone(self));
         let (auth, http) = (auth.clone(), http.clone());
@@ -324,9 +310,7 @@ impl Offered {
         for waiter in waiting {
             waiter.try_send(asked.clone()).ok();
         }
-        if let Ok(wake) = self.wake.lock()
-            && let Some(wake) = wake.as_ref()
-        {
+        if let Some(wake) = self.wake.get() {
             wake.wake();
         }
     }
@@ -354,53 +338,16 @@ async fn fetch(
     })
 }
 
-/// Why a model is refused by an answer.
-pub(super) enum Refusal {
-    /// The account does not offer it.
-    NotOffered,
-    /// The backend could not be asked, for this reason.
-    Unasked(ErrorReport),
+/// A reason after `Cannot use <model>:` only for a definitive answer.
+fn missing(listed: &[String], slug: &str) -> Option<String> {
+    (!listed.iter().any(|id| id == slug)).then(|| format!("not offered to this {TITLE} account"))
 }
 
-impl Refusal {
-    /// The reason, worded after `Cannot use <model>:`.
-    fn reason(&self) -> String {
-        match self {
-            Self::NotOffered => format!("not offered to this {TITLE} account"),
-            Self::Unasked(failure) => format!(
-                "could not ask {TITLE} which models this account may use ({})",
-                failure.message
-            ),
-        }
-    }
-
-    /// The refusal of the model `reference`, whole.
-    fn text(&self, reference: &str) -> String {
-        match self {
-            Self::NotOffered => format!("{reference} is {}", self.reason()),
-            Self::Unasked(_) => self.reason(),
-        }
-    }
-
-    /// The report of a request refused for this reason: the failure's
-    /// own, with its class and any wait it asked for, when the backend
-    /// could not be asked.
-    fn report(self, reference: &str) -> ErrorReport {
-        let message = self.text(reference);
-        match self {
-            Self::NotOffered => ErrorReport::new(ErrorKind::Provider, message),
-            Self::Unasked(failure) => ErrorReport { message, ..failure },
-        }
-    }
-}
-
-/// Why `asked` refuses the model `slug`, if it does.
-fn refusal(asked: &Result<Arc<[String]>, ErrorReport>, slug: &str) -> Option<Refusal> {
-    match asked {
-        Ok(listed) if listed.iter().any(|listed| listed == slug) => None,
-        Ok(_) => Some(Refusal::NotOffered),
-        Err(failure) => Some(Refusal::Unasked(failure.clone())),
-    }
+fn unasked(failure: &ErrorReport) -> String {
+    format!(
+        "could not ask {TITLE} which models this account may use ({})",
+        failure.message
+    )
 }
 
 /// The layer on each of the plan's models: a request waits for the answer
@@ -421,15 +368,25 @@ impl Intercept for Gate {
     /// Checks the model the request is sent to: one it names itself, as
     /// the ChatGPT wire resolves it, else the connected one.
     async fn before(&self, _: EffectId, kind: &EffectKind) -> BeforeServe {
-        let asked = self.offered.answer(&self.auth, &self.http).await;
+        let listed = match self.offered.answer(&self.auth, &self.http).await {
+            Ok(listed) => listed,
+            Err(mut failure) => {
+                // Keep the failure's class and the wait the backend asked for.
+                failure.message = unasked(&failure);
+                return BeforeServe::Deny(failure);
+            }
+        };
         let named = match kind {
             EffectKind::Completion { request, .. } => chatgpt::requested_model(request),
             _ => None,
         };
         let sent = named.unwrap_or(&self.spec.id);
-        match refusal(&asked, sent) {
+        match missing(&listed, sent) {
             None => BeforeServe::Proceed,
-            Some(why) => BeforeServe::Deny(why.report(&format!("{PROVIDER}/{sent}"))),
+            Some(why) => BeforeServe::Deny(ErrorReport::new(
+                ErrorKind::Provider,
+                format!("{PROVIDER}/{sent} is {why}"),
+            )),
         }
     }
 
@@ -456,7 +413,7 @@ pub(super) fn show_answers(
     mut models: ResMut<Models>,
     mut seen: Local<u64>,
 ) {
-    let answers = session.offered.answers();
+    let answers = session.offered.answers.load(Ordering::Acquire);
     if answers != *seen {
         *seen = answers;
         models.set_changed();
@@ -481,7 +438,7 @@ pub(super) fn refuse_unoffered(
         let Some(why) = session.offered.known_refusal(&spec.id) else {
             continue;
         };
-        let why = Models::cannot_use(&spec.reference(), why.reason());
+        let why = Models::cannot_use(&spec.reference(), why);
         commands
             .entity(agent)
             .remove::<Connection>()

@@ -486,7 +486,10 @@ impl CompletionResponse {
             .finish_reason
             .as_ref()
             .is_some_and(FinishReason::truncated_output);
-        self.unfinished_calls().filter(move |_| truncated)
+        truncated
+            .then(|| self.unfinished_calls())
+            .into_iter()
+            .flatten()
     }
 
     /// The same response, `calls` (ids of calls in [`Self::choice`]) being
@@ -570,12 +573,8 @@ impl CompletionResponse {
     /// order with its origin and stop, or `None` for an
     /// empty choice.
     pub fn message(&self) -> Option<Message> {
-        (!self.choice.is_empty()).then(|| {
-            Message::Assistant(AssistantMessage {
-                content: self.choice.clone(),
-                ..self.head()
-            })
-        })
+        (!self.choice.is_empty())
+            .then(|| Message::Assistant(self.head().with_content(self.choice.clone())))
     }
 
     /// The turn this response began, holding `content`, for a runtime that
@@ -588,11 +587,14 @@ impl CompletionResponse {
     pub fn continued(&self, content: Vec<AssistantContent>) -> AssistantMessage {
         let content = content
             .into_iter()
-            .map(|block| {
-                if self.choice.contains(&block) {
-                    block
-                } else {
+            .enumerate()
+            .map(|(at, block)| {
+                let native =
+                    block.provider_item().is_some() || matches!(block, AssistantContent::Opaque(_));
+                if native && self.choice.get(at) != Some(&block) && !self.choice.contains(&block) {
                     crate::operation::completion::canonical(block)
+                } else {
+                    block
                 }
             })
             .collect();
@@ -618,9 +620,8 @@ impl CompletionResponse {
 
     /// Sets or clears the finish reason, reconciling a present reason with the choice.
     pub fn with_optional_finish_reason(mut self, finish_reason: Option<FinishReason>) -> Self {
-        let has_tool_call = self.tool_calls().next().is_some();
-        self.finish_reason =
-            finish_reason.map(|reason| reason.reconcile_with_output(has_tool_call));
+        self.finish_reason = finish_reason
+            .map(|reason| reason.reconcile_with_output(self.tool_calls().next().is_some()));
         self
     }
 }

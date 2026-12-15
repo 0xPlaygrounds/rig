@@ -7,7 +7,7 @@ use rig_tui::{
     StatusSystems, Tone,
 };
 
-use super::pick::catalog;
+use super::pick::{catalog, contributions};
 use super::{ModelItem, ModelLabel, effort_name};
 
 /// Where the model is: always shown.
@@ -52,18 +52,13 @@ fn complete_models(
         return;
     }
     *current = true;
-    let mut contributed: Vec<&ModelItem> = items.iter().collect();
-    contributed.sort_by(|a, b| a.name.cmp(&b.name));
     let mut completion = CompletionSource::arg("model");
-    for item in contributed {
+    for item in contributions(items.iter()) {
         completion = completion.candidate(item.name.clone(), item.label.clone());
     }
-    for listed in catalog(&models.0) {
-        let detail = listed
-            .line
-            .strip_prefix(&listed.reference)
-            .unwrap_or_default();
-        completion = completion.candidate(listed.reference.clone(), detail.trim_start());
+    for (spec, note) in catalog(&models.0, None) {
+        let detail = format!("{}{note}", spec.display_name);
+        completion = completion.candidate(spec.reference(), detail.trim_start());
     }
     match completions.iter().next() {
         Some(entity) => {

@@ -272,13 +272,17 @@ impl ErrorReport {
         if self.kind == ErrorKind::Cancelled {
             return FailureClass::Cancelled;
         }
-        let code = self.code.as_deref();
-        let named = code.and_then(crate::provider_response::classify_code);
-        let fits = |class: &FailureClass| class.is_transient() == self.retryable;
         let reply = self
             .provider_response
             .as_ref()
-            .map(|response| response.class_and_stamp(code));
+            .map(|response| response.class_and_stamp(self.code.as_deref()));
+        self.class_for_reply(reply)
+    }
+
+    fn class_for_reply(&self, reply: Option<(FailureClass, bool)>) -> FailureClass {
+        let code = self.code.as_deref();
+        let named = code.and_then(crate::provider_response::classify_code);
+        let fits = |class: &FailureClass| class.is_transient() == self.retryable;
         // A final code stamped over a reply outranks even overflow wording.
         if let Some(class) = named.filter(fits)
             && !self.retryable
@@ -292,27 +296,23 @@ impl ErrorReport {
         {
             return FailureClass::ContextOverflow;
         }
-        if let Some((class, _)) = reply
-            && fits(&class)
-        {
-            return class;
-        }
-        let by_status = self
-            .http_status
-            .or_else(|| code?.parse().ok())
-            .and_then(crate::provider_response::classify_status);
-        if let Some(class) = named.filter(fits).or_else(|| by_status.filter(fits)) {
-            return class;
-        }
-        match (self.retryable, self.kind) {
-            (true, ErrorKind::Timeout) => FailureClass::Timeout,
-            (true, _) => FailureClass::Transport,
-            (false, _) => FailureClass::Final,
-        }
+        let by_status = || {
+            self.http_status
+                .or_else(|| code?.parse().ok())
+                .and_then(crate::provider_response::classify_status)
+        };
+        reply
+            .map(|(class, _)| class)
+            .filter(fits)
+            .or_else(|| named.filter(fits))
+            .or_else(|| by_status().filter(fits))
+            .unwrap_or(match (self.retryable, self.kind) {
+                (true, ErrorKind::Timeout) => FailureClass::Timeout,
+                (true, _) => FailureClass::Transport,
+                (false, _) => FailureClass::Final,
+            })
     }
-}
 
-impl ErrorReport {
     /// The provider response body preserved on this report, if any.
     pub fn provider_response_body(&self) -> Option<&str> {
         self.provider_response
@@ -992,7 +992,9 @@ impl From<&ProviderError> for ErrorReport {
         match error {
             ProviderError::InvalidAuthentication(_) => {
                 report.refusal = false;
-                if report.failure_class() != FailureClass::Auth {
+                // The report still carries the reply's own code. Reuse the
+                // verdict from attachment instead of parsing the body again.
+                if report.class_for_reply(Some((class, false))) != FailureClass::Auth {
                     let stamp = match report.code.as_deref() {
                         Some(code) if code.eq_ignore_ascii_case("authentication_error") => {
                             "invalid_api_key"
@@ -1046,9 +1048,7 @@ impl ToolExecutionError {
     pub fn report(&self) -> ErrorReport {
         ErrorReport::from(self)
     }
-}
 
-impl ToolExecutionError {
     /// Whether the tool may reasonably be re-run: the explicit override when
     /// one was set, else the kind's own default
     /// ([`ToolErrorKind::default_retryable`]); a kind that leaves it to the
@@ -1137,26 +1137,20 @@ impl From<&VectorStoreError> for ErrorReport {
                 (ErrorKind::Request, None)
             }
             VectorStoreError::MissingIdError(_) => (ErrorKind::Response, None),
-            VectorStoreError::Http(crate::http_client::Error::InvalidStatusCodeWithDetails {
+            VectorStoreError::Http(http_client::Error::InvalidStatusCodeWithDetails {
                 status,
                 body,
                 headers,
             }) => (
                 ErrorKind::ProviderResponse,
-                Some(
-                    crate::provider_response::ProviderResponseError::new(*status, body.clone())
-                        .with_headers(Some(headers.clone())),
-                ),
+                Some(ProviderResponseError::new(*status, body).with_headers(Some(headers.clone()))),
             ),
             VectorStoreError::Http(_) => (ErrorKind::Http, None),
             // A store's own non-2xx reply: the server answered, so the status
             // classifies it and its retryability, like any provider reply.
             VectorStoreError::ExternalAPIError(status, body) => (
                 ErrorKind::ProviderResponse,
-                Some(crate::provider_response::ProviderResponseError::new(
-                    *status,
-                    body.clone(),
-                )),
+                Some(ProviderResponseError::new(*status, body)),
             ),
         };
         let mut report = Self::of(kind, error);

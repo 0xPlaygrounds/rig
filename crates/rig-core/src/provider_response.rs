@@ -9,6 +9,7 @@
 use std::time::{Duration, SystemTime};
 
 use http::StatusCode;
+use serde_json::Value;
 
 use crate::error::FailureClass;
 
@@ -77,11 +78,7 @@ pub(crate) enum RetryAfter {
 impl ProviderResponseError {
     /// Preserve a provider error response captured with its HTTP status.
     pub fn new(status: StatusCode, body: impl Into<String>) -> Self {
-        let status = Some(status);
-        Self {
-            status,
-            ..Self::without_status(body)
-        }
+        Self::without_status(body).with_status(Some(status))
     }
 
     /// Preserve a provider error body that has no HTTP status (gRPC / SDK
@@ -148,15 +145,13 @@ impl ProviderResponseError {
     /// first preserved without one (an SDK that hands back the raw HTTP
     /// response next to its typed exception). A status already set is kept.
     pub fn with_status(mut self, status: Option<StatusCode>) -> Self {
-        if self.status.is_none() {
-            self.status = status;
-        }
+        self.status = self.status.or(status);
         self
     }
 
     /// Attach the provider's own machine-readable code for the failure.
     pub fn with_code(mut self, code: Option<String>) -> Self {
-        self.code = code.filter(|code| !code.is_empty());
+        self.code = reported(code);
         self
     }
 
@@ -283,14 +278,12 @@ impl ProviderResponseError {
 
     /// The error the body's envelope holds, as `{"error": ...}`, or the
     /// error event itself; `None` when the body carries no envelope.
-    pub fn envelope_json(&self) -> Option<serde_json::Value> {
-        let doc: serde_json::Value = serde_json::from_str(&self.body).ok()?;
-        let envelope = envelope(&doc)?;
-        let error = envelope.error?;
-        Some(match envelope.nested {
-            true => serde_json::json!({ "error": error }),
-            false => doc,
-        })
+    pub fn envelope_json(&self) -> Option<Value> {
+        let doc = serde_json::from_str(&self.body).ok()?;
+        if let Some(error) = nested_error(&doc) {
+            return Some(serde_json::json!({ "error": error }));
+        }
+        is_error_event(&doc).then_some(doc)
     }
 
     /// A missing envelope still leaves the transport fields to classify.
@@ -303,7 +296,7 @@ impl ProviderResponseError {
 
     /// Attach the transport request id the failed response reported.
     pub fn with_provider_request_id(mut self, request_id: Option<String>) -> Self {
-        self.provider_request_id = request_id.filter(|id| !id.is_empty());
+        self.provider_request_id = reported(request_id);
         self
     }
 
@@ -359,7 +352,7 @@ mod status_u16 {
 #[derive(Default)]
 struct Envelope<'a> {
     /// The error value itself: an object, a message string, or the event.
-    error: Option<&'a serde_json::Value>,
+    error: Option<&'a Value>,
     name: Option<&'a str>,
     number: Option<i64>,
     /// The error nests in the document (`error`, `response.error`) rather
@@ -467,54 +460,55 @@ pub(crate) const fn classify_status(status: u16) -> Option<FailureClass> {
     })
 }
 
-/// The one reader of where a provider puts its error. In order: the
-/// Responses `response.failed` nesting (`response.error`); a top-level
-/// `error` object, or a nonempty `error` string (a message, no code); a
-/// document that is itself an `error` event, whose code is its `code`
-/// alone, since its `type` is the event tag. `null`, `{}` and `""` are no
-/// envelope. Whether a frame is an error at all stays its decoder's call.
-fn envelope(doc: &serde_json::Value) -> Option<Envelope<'_>> {
-    use serde_json::Value;
-    const FIELDS: &[&str] = &["code", "status", "type"];
+/// A nonempty `response.error` object outranks a nonempty `error` object
+/// or message. Only the top-level field accepts a string.
+fn nested_error(doc: &Value) -> Option<&Value> {
     let object = |value: &&Value| value.as_object().is_some_and(|fields| !fields.is_empty());
-    if let Some(error) = doc.pointer("/response/error").filter(object) {
-        return Some(Envelope::of(error, FIELDS, true));
-    }
-    match doc.get("error") {
-        Some(error) if object(&error) => Some(Envelope::of(error, FIELDS, true)),
-        Some(error @ Value::String(message)) if !message.is_empty() => {
-            Some(Envelope::of(error, &[], true))
-        }
-        _ => (doc.get("type").and_then(Value::as_str) == Some("error"))
-            .then(|| Envelope::of(doc, &["code"], false)),
-    }
+    doc.get("response")
+        .and_then(|response| response.get("error"))
+        .filter(object)
+        .or_else(|| {
+            doc.get("error")
+                .filter(|value| object(value) || value.as_str().is_some_and(|s| !s.is_empty()))
+        })
+}
+
+fn is_error_event(doc: &Value) -> bool {
+    doc.get("type").and_then(Value::as_str) == Some("error")
 }
 
 /// The error a body already known to be one carries, for its verdict and
-/// code: where [`envelope`] locates it; in a JSON array (Gemini's non-SSE
+/// code: a nested error or error event; in a JSON array (Gemini's non-SSE
 /// stream), the first element that carries one; else the document read as
 /// a bare error object, as a decoder that handed over the inner error
 /// (`{"type":"overloaded_error","message":".."}`) leaves it. A bare error
 /// has a nonempty string `message` and no `error` or `response` of its own,
 /// and its code is its `code`, `status` or `type`.
-fn delivered(doc: &serde_json::Value) -> Option<Envelope<'_>> {
+fn delivered(doc: &Value) -> Option<Envelope<'_>> {
+    const FIELDS: &[&str] = &["code", "status", "type"];
     if let Some(items) = doc.as_array() {
         return items.iter().find_map(delivered);
     }
-    let message = doc.get("message").and_then(serde_json::Value::as_str);
-    let bare = message.is_some_and(|message| !message.is_empty())
+    if let Some(error) = nested_error(doc) {
+        return Some(Envelope::of(error, FIELDS, true));
+    }
+    if is_error_event(doc) {
+        // The type is the event tag, not the provider's code.
+        return Some(Envelope::of(doc, &["code"], false));
+    }
+    let bare = !doc.get("message")?.as_str()?.is_empty()
         && doc.get("error").is_none()
         && doc.get("response").is_none();
-    envelope(doc).or_else(|| bare.then(|| Envelope::of(doc, &["code", "status", "type"], false)))
+    bare.then(|| Envelope::of(doc, FIELDS, false))
 }
 
 impl<'a> Envelope<'a> {
-    fn of(error: &'a serde_json::Value, fields: &[&str], nested: bool) -> Self {
+    fn of(error: &'a Value, fields: &[&str], nested: bool) -> Self {
         let values = || fields.iter().filter_map(|field| error.get(field));
         Self {
             error: Some(error),
             name: values().find_map(|value| value.as_str().filter(|name| !name.is_empty())),
-            number: values().find_map(serde_json::Value::as_i64),
+            number: values().find_map(Value::as_i64),
             nested,
             content_filter: false,
         }
@@ -542,9 +536,10 @@ impl<'a> Envelope<'a> {
         let Some(error) = self.error else {
             return false;
         };
-        let extra_type = ["/error_type", "/metadata/error_type"]
-            .iter()
-            .find_map(|path| error.pointer(path)?.as_str());
+        let extra_type = error
+            .get("error_type")
+            .and_then(Value::as_str)
+            .or_else(|| error.get("metadata")?.get("error_type")?.as_str());
         if extra_type.is_some_and(is_refusal_code) {
             return true;
         }
@@ -563,9 +558,9 @@ impl<'a> Envelope<'a> {
     }
 }
 
-/// An id or model name as a response carries it: an empty one is none.
-pub(crate) fn reported(id: Option<String>) -> Option<String> {
-    id.filter(|id| !id.is_empty())
+/// An empty response identifier, model name or machine code is absent.
+pub(crate) fn reported(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
 }
 
 /// Parses an optional response body as JSON.

@@ -104,8 +104,9 @@ pub struct TurnPolicy {
     /// Whether provider-hosted tools are advertised too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     hosted: bool,
+    /// Only a restricted choice or a synthetic output needs a separate index.
     #[serde(skip_serializing)]
-    allowed: BTreeSet<String>,
+    allowed: Option<BTreeSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -176,8 +177,8 @@ impl TurnPolicy {
                     hint(pre_filter.is_some_and(|pf| !pf.is_empty()))
                 )));
             }
-            None | Some(ToolChoice::Auto | ToolChoice::Required) => executable.clone(),
-            Some(ToolChoice::None) => BTreeSet::new(),
+            None | Some(ToolChoice::Auto | ToolChoice::Required) => None,
+            Some(ToolChoice::None) => Some(BTreeSet::new()),
             Some(ToolChoice::Specific { function_names }) => {
                 if function_names.is_empty() {
                     return Err(ProviderError::request(
@@ -202,13 +203,15 @@ impl TurnPolicy {
                         hint(pre_filter.is_some_and(|pf| missing.iter().any(|n| pf.contains(*n))))
                     )));
                 }
-                function_names.iter().map(ToString::to_string).collect()
+                Some(function_names.iter().map(ToString::to_string).collect())
             }
         };
         // The output tool is allowed, so its call is not invalid, though it
         // never executes.
         if let Some(name) = &output_tool {
-            allowed.insert(name.clone());
+            allowed
+                .get_or_insert_with(|| executable.clone())
+                .insert(name.clone());
         }
 
         Ok(Self {
@@ -242,9 +245,13 @@ impl TurnPolicy {
         matches!(self.tool_choice, Some(ToolChoice::None))
     }
 
+    fn allowed(&self) -> &BTreeSet<String> {
+        self.allowed.as_ref().unwrap_or(&self.executable)
+    }
+
     /// Whether a call to `name` is allowed this turn.
     pub fn allows(&self, name: &str) -> bool {
-        self.allowed.contains(name)
+        self.allowed().contains(name)
     }
 
     /// The run's error for a call to `tool_name` this turn does not allow.
@@ -256,7 +263,7 @@ impl TurnPolicy {
         PromptError::UnknownToolCall {
             tool_name,
             available_tools: self.executable.iter().cloned().collect(),
-            allowed_tools: self.allowed.iter().cloned().collect(),
+            allowed_tools: self.allowed().iter().cloned().collect(),
             chat_history,
         }
     }
@@ -286,7 +293,7 @@ impl TurnPolicy {
             tool_call_id: Some(call.id.clone()),
             args,
             available_tools: self.executable.iter().cloned().collect(),
-            allowed_tools: self.allowed.iter().cloned().collect(),
+            allowed_tools: self.allowed().iter().cloned().collect(),
             tool_choice: self.tool_choice.clone(),
             chat_history,
             is_streaming,

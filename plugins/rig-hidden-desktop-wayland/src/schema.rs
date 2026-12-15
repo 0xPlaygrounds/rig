@@ -241,32 +241,25 @@ fn read_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// The program to launch in a new or existing session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Program {
+    Argv(Vec<String>),
+    Browser {
+        url: String,
+        copy_profile: Option<PathBuf>,
+    },
+}
+
 /// Validated `desktop` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopCmd {
-    /// Launch a program by exact argv.
     Launch {
-        /// Program name and arguments.
-        argv: Vec<String>,
-        /// Optional initial desktop size on first launch.
+        program: Program,
         size: Option<[u32; 2]>,
     },
-    /// Launch Firefox on a disposable profile.
-    Browser {
-        /// Validated URL to open.
-        url: String,
-        /// Optional source profile directory to copy into a disposable profile.
-        copy_profile: Option<PathBuf>,
-        /// Optional initial desktop size on first launch.
-        size: Option<[u32; 2]>,
-    },
-    /// List open windows.
-    Windows,
-    /// Focus a window by container id.
-    Focus {
-        /// Sway container id.
-        window: i64,
-    },
+    /// List open windows, optionally focusing one first.
+    Windows { focus: Option<i64> },
     /// Read the isolated clipboard.
     ClipboardGet,
     /// Write the isolated clipboard.
@@ -431,27 +424,30 @@ impl TryFrom<DesktopArgs> for DesktopCmd {
                         "`argv` must contain a non-empty program name".to_owned(),
                     ));
                 }
-                Ok(Self::Launch { argv, size })
+                Ok(Self::Launch {
+                    program: Program::Argv(argv),
+                    size,
+                })
             }
             DesktopAction::Browser => {
                 let copy_profile = args
                     .copy_profile
                     .map(|path| absolute_path("copy_profile", path))
                     .transpose()?;
-                let raw_url = args.url.unwrap_or_else(|| "about:blank".to_owned());
-                let url = validate_browser_url(&raw_url)?;
-                Ok(Self::Browser {
-                    url,
-                    copy_profile,
+                let url = validate_browser_url(args.url.as_deref().unwrap_or("about:blank"))?;
+                Ok(Self::Launch {
+                    program: Program::Browser { url, copy_profile },
                     size,
                 })
             }
-            DesktopAction::Windows => Ok(Self::Windows),
+            DesktopAction::Windows => Ok(Self::Windows { focus: None }),
             DesktopAction::Focus => {
                 let window = args.window.ok_or_else(|| {
                     DesktopError::InvalidArgs("action `focus` requires `window` id".to_owned())
                 })?;
-                Ok(Self::Focus { window })
+                Ok(Self::Windows {
+                    focus: Some(window),
+                })
             }
             DesktopAction::ClipboardGet => Ok(Self::ClipboardGet),
             DesktopAction::ClipboardSet => {

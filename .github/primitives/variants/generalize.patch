@@ -1,0 +1,168 @@
+diff --git a/crates/rig-agent/src/agent/chat.rs b/crates/rig-agent/src/agent/chat.rs
+index 82e0041a1..d0ce8919c 100644
+--- a/crates/rig-agent/src/agent/chat.rs
++++ b/crates/rig-agent/src/agent/chat.rs
+@@ -7,7 +7,7 @@ use rig_core::{
+     DynModel,
+     completion::{CompletionRequest, CompletionResponse, Usage},
+     error::ProviderError,
+-    message::{Message, StopReason, turn_failure},
++    message::{AssistantMessage, Message, StopReason, turn_failure},
+     operation::Completion,
+     streaming::{Item, StreamEvent},
+     structured_output,
+@@ -47,7 +47,7 @@ pub trait ModelExt: Into<DynModel<Completion>> {
+         async move {
+             let response = model.call(request).await?;
+             let output = final_text(&response)?;
+-            Ok(ChatReply::direct(response, output))
++            Ok(ChatReply::direct(response, output, None))
+         }
+     }
+
+@@ -65,7 +65,7 @@ pub trait ModelExt: Into<DynModel<Completion>> {
+         let prompt = Arc::new(input.into());
+         async move {
+             let (response, output) = typed(&model, &[], &prompt).await?;
+-            Ok(ChatReply::direct(response, output))
++            Ok(ChatReply::direct(response, output, None))
+         }
+     }
+
+@@ -119,8 +119,12 @@ pub struct ChatReply<T> {
+ }
+
+ impl<T> ChatReply<T> {
+-    fn direct(response: CompletionResponse, output: T) -> Self {
+-        Self {
++    fn direct(
++        response: CompletionResponse,
++        output: T,
++        turn: Option<(&mut Chat<DynModel<Completion>>, Arc<Message>)>,
++    ) -> Self {
++        let reply = Self {
+             output,
+             usage: response.usage,
+             completion_calls: vec![CompletionCall {
+@@ -130,11 +134,24 @@ impl<T> ChatReply<T> {
+                 finish_reason: response.finish_reason(),
+                 raw: response.raw,
+             }],
++        };
++        if let Some((chat, prompt)) = turn {
++            // final_text accepted only a normal stop. Move the origin and blocks together.
++            let mut assistant = AssistantMessage::new(response.choice);
++            assistant.origin = Some(response.origin);
++            assistant.stop = Some(StopReason::Stop);
++            chat.commit([prompt, Arc::new(Message::Assistant(assistant))]);
+         }
++        reply
+     }
+ }
+
+ impl<M> Chat<M> {
++    fn commit(&mut self, messages: impl IntoIterator<Item = impl Into<Arc<Message>>>) {
++        self.history
++            .extend(messages.into_iter().map(Into::<Arc<Message>>::into));
++    }
++
+     /// Continue directly on `model` without carrying tools or agent policy forward.
+     pub fn on(self, model: impl Into<DynModel<Completion>>) -> Chat<DynModel<Completion>> {
+         Chat {
+@@ -218,19 +235,6 @@ async fn typed<T: JsonSchema + DeserializeOwned>(
+ }
+
+ impl Chat<DynModel<Completion>> {
+-    fn commit<T>(
+-        &mut self,
+-        prompt: Arc<Message>,
+-        mut response: CompletionResponse,
+-        output: T,
+-    ) -> ChatReply<T> {
+-        let mut assistant = response.head();
+-        assistant.content = std::mem::take(&mut response.choice);
+-        self.history
+-            .extend([prompt, Arc::new(Message::Assistant(assistant))]);
+-        ChatReply::direct(response, output)
+-    }
+-
+     /// Ask once and append only a complete, nonblank text answer and its prompt.
+     pub async fn prompt(
+         &mut self,
+@@ -240,7 +244,7 @@ impl Chat<DynModel<Completion>> {
+         let request = request(&self.history, &prompt);
+         let response = self.destination.call(request).await?;
+         let output = final_text(&response)?;
+-        Ok(self.commit(prompt, response, output))
++        Ok(ChatReply::direct(response, output, Some((self, prompt))))
+     }
+
+     /// Request native structured output once. Validate and decode the answer
+@@ -254,7 +258,7 @@ impl Chat<DynModel<Completion>> {
+     {
+         let prompt = Arc::new(input.into());
+         let (response, output) = typed(&self.destination, &self.history, &prompt).await?;
+-        Ok(self.commit(prompt, response, output))
++        Ok(ChatReply::direct(response, output, Some((self, prompt))))
+     }
+
+     /// Forward provisional text in arrival order. Commit the folded response
+@@ -274,7 +278,7 @@ impl Chat<DynModel<Completion>> {
+         }
+         let response = stream.finish().await?;
+         let output = final_text(&response)?;
+-        Ok(self.commit(prompt, response, output))
++        Ok(ChatReply::direct(response, output, Some((self, prompt))))
+     }
+ }
+
+@@ -295,26 +299,12 @@ impl Chat<Agent> {
+     }
+
+     fn text(&mut self, reply: PromptResponse) -> ChatReply<String> {
+-        self.commit(
+-            reply.output(),
+-            reply.usage,
+-            reply.completion_calls,
+-            reply.messages,
+-        )
+-    }
+-
+-    fn commit<T>(
+-        &mut self,
+-        output: T,
+-        usage: Usage,
+-        completion_calls: Vec<CompletionCall>,
+-        messages: Vec<Message>,
+-    ) -> ChatReply<T> {
+-        self.history.extend(messages.into_iter().map(Arc::new));
++        let output = reply.output();
++        self.commit(reply.messages);
+         ChatReply {
+             output,
+-            usage,
+-            completion_calls,
++            usage: reply.usage,
++            completion_calls: reply.completion_calls,
+         }
+     }
+
+@@ -338,12 +328,12 @@ impl Chat<Agent> {
+         let reply = self
+             .start(self.destination.prompt_typed::<T>(input))
+             .await?;
+-        Ok(self.commit(
+-            reply.output,
+-            reply.usage,
+-            reply.completion_calls,
+-            reply.messages,
+-        ))
++        self.commit(reply.messages);
++        Ok(ChatReply {
++            output: reply.output,
++            usage: reply.usage,
++            completion_calls: reply.completion_calls,
++        })
+     }
+
+     /// Display provisional text, including fragments preceding tools or failures.

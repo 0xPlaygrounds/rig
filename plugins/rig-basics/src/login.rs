@@ -61,13 +61,6 @@ const PROVIDER: &str = chatgpt::PROVIDER_NAME;
 /// How the user knows [`PROVIDER`].
 const TITLE: &str = chatgpt::PLAN_TITLE;
 
-/// The model a usable ChatGPT sign-in starts a run on, by reference: the
-/// plan's default, after a fresh `/login` as at a start with nothing
-/// chosen ([`FirstPick`](crate::models::FirstPick)).
-pub(crate) fn default_model() -> String {
-    format!("{PROVIDER}/{}", chatgpt::DEFAULT_MODEL)
-}
-
 pub(crate) mod keys;
 mod offered;
 
@@ -92,25 +85,19 @@ impl Plugin for LoginPlugin {
             false,
         )
         .with_browser_opener(open_browser);
-        let settings = app.add_setting::<LoginSettings>("login");
-        if let Some(AppName(name)) = settings
-            .world()
-            .resource::<LoginSettings>()
-            .app_name
-            .clone()
-        {
-            auth = auth.with_app_name(name);
+        app.add_setting::<LoginSettings>("login");
+        if let Some(AppName(name)) = &app.world().resource::<LoginSettings>().app_name {
+            auth = auth.with_app_name(name.clone());
         }
-        let offered = Arc::new(Offered::default());
         let session = Session {
             auth,
             file,
-            offered,
+            offered: Arc::default(),
         };
         app.world_mut()
             .get_resource_or_init::<Models>()
             .0
-            .add_sign_in(ChatGptSignIn(session.clone()));
+            .add_sign_in(session.clone());
         app.insert_resource(session);
         crate::models::word_refusals(app);
         keys::add(app);
@@ -144,7 +131,7 @@ struct LoginSettings {
 }
 
 /// An app's name: not empty or blank.
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 #[serde(try_from = "String")]
 struct AppName(String);
 
@@ -177,21 +164,19 @@ fn wake_on_answers(session: Res<Session>, wake: Option<Res<Wake>>) {
 
 /// The plan's models the account may use, connected with the signed-in
 /// credential while it is kept.
-struct ChatGptSignIn(Session);
-
-impl SignIn for ChatGptSignIn {
+impl SignIn for Session {
     fn handler(
         &self,
         spec: &ModelSpec,
         transport: &Transport,
     ) -> Option<Result<ErasedHandler, ConnectError>> {
-        if self.plan(spec).is_none() || !self.0.file.is_file() {
+        if self.plan(spec).is_none() || !self.file.is_file() {
             return None;
         }
         let Some(http) = transport.shared() else {
             return Some(Err(ConnectError::NoHttpClient));
         };
-        let Session { auth, offered, .. } = &self.0;
+        let Session { auth, offered, .. } = self;
         if let Some(why) = offered.refused(spec, auth, &http) {
             return Some(Err(ConnectError::Provider(why)));
         }
@@ -211,7 +196,7 @@ impl SignIn for ChatGptSignIn {
 
     fn offers(&self, spec: &ModelSpec, transport: &Transport) -> ModelStatus {
         match transport.shared() {
-            Some(http) => self.0.offered.status(spec, &self.0.auth, &http),
+            Some(http) => self.offered.status(spec, &self.auth, &http),
             None => ModelStatus::Usable,
         }
     }
@@ -238,7 +223,7 @@ pub(crate) struct SignInEnded(Result<(), String>);
 fn on_login(
     In(args): In<CommandArgs>,
     agents: Query<Has<ActiveTurn>, With<Agent>>,
-    pending: Query<(Entity, &PendingLogin)>,
+    pending: Query<Entity, With<PendingLogin>>,
     (wake, session, keys, models): (Res<Wake>, Res<Session>, Res<keys::Keys>, Res<Models>),
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -252,7 +237,7 @@ fn on_login(
         .split_whitespace()
         .partition(|word| *word == "--device");
     let (device_asked, named) = (!flags.is_empty(), words.join(" "));
-    if let Some((login, _)) = pending.iter().next()
+    if let Some(login) = pending.iter().next()
         && (named.is_empty() || named == PROVIDER)
     {
         commands.entity(login).despawn();
@@ -386,7 +371,7 @@ fn on_signed_in(
     match result {
         Ok(()) => {
             session.offered.forget();
-            let model = default_model();
+            let model = format!("{PROVIDER}/{}", chatgpt::DEFAULT_MODEL);
             notices.write(Notice::info(
                 asked,
                 format!(

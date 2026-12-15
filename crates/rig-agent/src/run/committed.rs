@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use rig_core::completion::Message;
-use rig_core::message::{AssistantContent, ToolCall, ToolResult, UserContent};
+use rig_core::message::{AssistantMessage, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 
 /// The run's history: the prompt and every message a turn commits after it.
@@ -73,17 +73,14 @@ pub enum CommittedItem<'a> {
 /// ```
 pub fn project(committed: &[Arc<Message>]) -> impl Iterator<Item = CommittedItem<'_>> {
     committed.iter().flat_map(|message| {
-        let (calls, results): (&[AssistantContent], &[UserContent]) = match &**message {
-            Message::Assistant(assistant) => (&assistant.content, &[]),
-            Message::User { content } => (&[], content),
-            Message::System { .. } => (&[], &[]),
+        let turn = match &**message {
+            Message::Assistant(turn) => Some(turn),
+            _ => None,
         };
-        let calls = calls
-            .iter()
-            .filter_map(AssistantContent::as_tool_call)
-            .map(CommittedItem::ToolCall);
-        let results = results.iter().filter_map(UserContent::as_tool_result);
-        calls.chain(results.map(CommittedItem::ToolResult))
+        turn.into_iter()
+            .flat_map(AssistantMessage::tool_calls)
+            .map(CommittedItem::ToolCall)
+            .chain(message.results().map(CommittedItem::ToolResult))
     })
 }
 

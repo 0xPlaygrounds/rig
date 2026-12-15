@@ -151,6 +151,7 @@ fn missing_answers_do_not_steal_the_first_occurrence_after_text() {
     let [_, Message::User { content }] = paired.messages.as_slice() else {
         panic!("expected one exchange")
     };
+    assert_eq!(content.len(), 3);
     assert_eq!(
         content.first(),
         Some(&result("x")),
@@ -158,6 +159,31 @@ fn missing_answers_do_not_steal_the_first_occurrence_after_text() {
     );
     assert!(matches!(content.get(1), Some(UserContent::ToolResult(answer)) if answer.is_error));
     assert_eq!(content.last(), Some(&UserContent::text("note")));
+}
+
+#[test]
+fn normalization_keeps_real_answers_in_their_entries_before_repairs() {
+    let history = vec![
+        Entry::new(assistant(vec![call("x"), call("x"), call("y")])),
+        Entry::new(results(&["y"])),
+        Entry::new(results(&["x"])),
+    ];
+    let normalized = normalize(history);
+    let [_, first, second] = normalized.entries.as_slice() else {
+        panic!("normalization must preserve both result entries")
+    };
+    assert_eq!(first.message.as_ref(), &results(&["y"]));
+    let Message::User { content } = second.message.as_ref() else {
+        panic!("expected user results")
+    };
+    assert_eq!(content.first(), Some(&result("x")));
+    assert!(
+        matches!(content.as_slice(), [_, UserContent::ToolResult(answer)] if answer.is_error && answer.call == id("x"))
+    );
+    assert_eq!(
+        normalize(normalized.entries.clone()).entries,
+        normalized.entries
+    );
 }
 
 #[test]
@@ -726,6 +752,17 @@ fn a_call_moved_into_a_deleted_calls_place_keeps_its_own_item() {
     assert_eq!(placed(&[(place(0), &second)], &items), [Some("second's")]);
     let both = [(place(0), &first), (place(1), &second)];
     assert_eq!(placed(&both, &items), [Some("first's"), Some("second's")]);
+
+    let repeated = [(place(0), &first), (place(1), &first), (place(2), &first)];
+    let mixed = [
+        (&first, Some(place(1)), "reserved"),
+        (&first, None, "earliest"),
+        (&first, Some(place(3)), "latest"),
+    ];
+    assert_eq!(
+        placed(&repeated, &mixed),
+        [Some("earliest"), Some("reserved"), Some("latest")]
+    );
 }
 
 #[test]
@@ -771,11 +808,18 @@ fn validate_matches_repair_first_error_across_shapes() {
                 history.push(msg.clone());
             }
         }
-        let expected = repair(history.clone())
-            .repairs
-            .into_iter()
-            .next()
-            .map_or(Ok(()), Err);
+        let paired = repair(history.clone());
+        let expected = paired.repairs.into_iter().next().map_or(Ok(()), Err);
         assert_eq!(validate(&history), expected, "case {case}: {history:?}");
+        assert_eq!(
+            validate(&paired.messages),
+            Ok(()),
+            "case {case}: {history:?}"
+        );
+        assert_eq!(
+            repair(paired.messages.clone()).messages,
+            paired.messages,
+            "repair must be a fixed point, case {case}: {history:?}"
+        );
     }
 }

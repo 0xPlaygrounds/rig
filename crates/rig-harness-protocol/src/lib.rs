@@ -15,7 +15,7 @@ pub mod launch;
 pub mod workflow;
 
 use std::ffi::{OsStr, OsString};
-use std::fmt;
+use std::fmt::{self, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -313,11 +313,11 @@ impl SessionId {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
             .unwrap_or_default();
-        let id = format!("{seconds}-{}", std::process::id());
-        match MADE.fetch_add(1, Ordering::Relaxed) {
-            0 => Self(id),
-            made => Self(format!("{id}-{made}")),
-        }
+        let pid = std::process::id();
+        Self(match MADE.fetch_add(1, Ordering::Relaxed) {
+            0 => format!("{seconds}-{pid}"),
+            made => format!("{seconds}-{pid}-{made}"),
+        })
     }
 
     /// The id in [`env::SESSION`], or `None` when it is unset or empty.
@@ -573,8 +573,8 @@ impl Home {
     pub fn new_session(&self) -> std::io::Result<(SessionId, SessionDir)> {
         fs::create_dir_all(self.sessions())?;
         self.keep_private();
-        let base = SessionId::generate();
-        let mut id = base.clone();
+        let mut id = SessionId::generate();
+        let base = id.as_str().len();
         let mut taken = 0u64;
         loop {
             let dir = self.session(&id);
@@ -586,7 +586,8 @@ impl Home {
                 Ok(()) => return Ok((id, dir)),
                 Err(failure) if failure.kind() == std::io::ErrorKind::AlreadyExists => {
                     taken += 1;
-                    id = SessionId(format!("{base}-{taken}"));
+                    id.0.truncate(base);
+                    let _ = write!(id.0, "-{taken}");
                 }
                 Err(failure) => return Err(failure),
             }
@@ -826,13 +827,13 @@ impl RunDir {
             return Ok(Vec::new());
         };
         let ledger = self.groups();
-        Ok(String::from_utf8_lossy(&listed)
-            .lines()
-            .filter_map(|id| id.trim().parse::<i32>().ok())
+        Ok(listed
+            .split(|&byte| byte == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok()?.trim().parse::<i32>().ok())
             // A group id of 0 or 1 would name the caller's own group or
             // every process.
             .filter(|&id| id > 1)
-            .filter(|&id| members(id).into_iter().any(|pid| marked(pid, &ledger)))
+            .filter(|&id| owned_group(id, &ledger))
             .collect())
     }
 
@@ -921,38 +922,42 @@ fn exists(group: i32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// The processes of the group `group`, its leader first: Linux reads each
-/// process's group in `/proc`, macOS through `ps`; elsewhere only the
-/// leader.
-fn members(group: i32) -> Vec<i32> {
-    let mut members = vec![group];
-    let of_group = |pid: i32, pgid: i32| (pgid == group && pid != group).then_some(pid);
+/// Checks the leader first. Only a group without a marked leader needs a
+/// search for surviving members, through `/proc` on Linux and `ps` on macOS.
+fn owned_group(group: i32, ledger: &Path) -> bool {
+    let mark = format!("{}={}", env::PROCESS_LEDGER, ledger.display());
+    if marked(group, &mark) {
+        return true;
+    }
+    let owned = |(pid, pgid): (i32, i32)| pgid == group && pid != group && marked(pid, &mark);
     if cfg!(target_os = "linux") {
         let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
-        members.extend(entries.filter_map(|entry| {
+        let mut members = entries.filter_map(|entry| {
             let pid = entry.file_name().to_str()?.parse().ok()?;
             let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
             // After the command's closing parenthesis: state, parent, group.
             let (_, fields) = stat.rsplit_once(')')?;
-            of_group(pid, fields.split_whitespace().nth(2)?.parse().ok()?)
-        }));
-    } else if cfg!(target_os = "macos") {
-        let listed = child("ps").args(["-A", "-o", "pid=,pgid="]).output();
-        let listed = listed.map(|listed| String::from_utf8_lossy(&listed.stdout).into_owned());
-        members.extend(listed.unwrap_or_default().lines().filter_map(|line| {
-            let mut ids = line.split_whitespace().map(str::parse::<i32>);
-            of_group(ids.next()?.ok()?, ids.next()?.ok()?)
-        }));
+            Some((pid, fields.split_whitespace().nth(2)?.parse().ok()?))
+        });
+        return members.any(owned);
     }
-    members
+    if cfg!(target_os = "macos")
+        && let Ok(listed) = child("ps").args(["-A", "-o", "pid=,pgid="]).output()
+    {
+        let lines = String::from_utf8_lossy(&listed.stdout);
+        let mut members = lines.lines().filter_map(|line| {
+            let mut ids = line.split_whitespace().map(str::parse::<i32>);
+            Some((ids.next()?.ok()?, ids.next()?.ok()?))
+        });
+        return members.any(owned);
+    }
+    false
 }
 
-/// Whether the process `id` carries [`env::PROCESS_LEDGER`] set to
-/// `ledger`: it is a process the agent started, or one of its children.
+/// Whether the process `id` carries the exact ledger assignment `mark`.
 /// Linux reads its environment in `/proc`, macOS through `ps -E`;
 /// elsewhere no process is.
-fn marked(id: i32, ledger: &Path) -> bool {
-    let mark = format!("{}={}", env::PROCESS_LEDGER, ledger.display());
+fn marked(id: i32, mark: &str) -> bool {
     if cfg!(target_os = "linux") {
         let environ = fs::read(format!("/proc/{id}/environ"));
         environ.is_ok_and(|environ| {
@@ -1147,18 +1152,18 @@ impl SessionDir {
     ///
     /// When the directory has no parent or name, or the rename fails.
     pub fn detach_for_delete(&self) -> std::io::Result<PathBuf> {
-        let parent = self.0.parent().ok_or_else(|| {
+        let missing = |what| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("{} has no parent directory", self.0.display()),
+                format!("{} has no {what}", self.0.display()),
             )
-        })?;
-        let name = self.0.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} has no directory name", self.0.display()),
-            )
-        })?;
+        };
+        let parent = self.0.parent().ok_or_else(|| missing("parent directory"))?;
+        let name = self
+            .0
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| missing("directory name"))?;
         for attempt in 0u32..1024 {
             let candidate = if attempt == 0 {
                 parent.join(format!("{DELETING_PREFIX}{name}"))
@@ -1423,6 +1428,10 @@ impl SessionDir {
     /// When the file cannot be written.
     pub fn set_working_directory(&self, directory: &Path) -> std::io::Result<()> {
         fs::create_dir_all(&self.0)?;
+        self.write_directory(directory)
+    }
+
+    fn write_directory(&self, directory: &Path) -> std::io::Result<()> {
         fs::replace(&self.directory(), directory.to_string_lossy().as_bytes())
     }
 
@@ -1444,8 +1453,7 @@ impl SessionDir {
         if fs::optional(same_lock_file(lock, &self.launcher_lock()))?.flatten() != Some(true) {
             return Ok(false);
         }
-        let written = fs::replace(&self.directory(), directory.to_string_lossy().as_bytes());
-        Ok(fs::optional(written)?.is_some())
+        Ok(fs::optional(self.write_directory(directory))?.is_some())
     }
 
     /// The plain-text file of [`Self::name`].
@@ -1595,33 +1603,30 @@ fn read_args<S: AsRef<str>>(
     let mut prompt = Vec::new();
     let mut args = args.iter().map(AsRef::as_ref);
     while let Some(arg) = args.next() {
-        match arg {
-            "-p" | "--print" => invocation.print = Some(String::new()),
-            "-m" | "--model" => {
-                let model = args.next().ok_or("--model needs a vendor/model")?;
+        let (key, mut value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(key, value)| (key, Some(value)));
+        match (key, value) {
+            ("-p" | "--print", None) => invocation.print = Some(String::new()),
+            ("-m", None) | ("--model", _) => {
+                let model = value
+                    .or_else(|| args.next())
+                    .ok_or("--model needs a vendor/model")?;
                 invocation.model = Some(model.to_owned());
             }
-            "-r" | "--resume" => {
-                let session = args.next().ok_or("--resume needs a session id or name")?;
+            ("-r", None) | ("--resume", _) => {
+                let session = value
+                    .or_else(|| args.next())
+                    .ok_or("--resume needs a session id or name")?;
                 resume = Some(session.to_owned());
             }
-            "--" => break,
-            flag if flag.starts_with("--model=") => {
-                invocation.model = flag.strip_prefix("--model=").map(str::to_owned);
-            }
-            flag if flag.starts_with("--resume=") => {
-                resume = flag.strip_prefix("--resume=").map(str::to_owned);
-            }
-            flag if flag.starts_with("--") => {
-                let option = flag.strip_prefix("--").unwrap_or(flag);
-                let (name, mut value) = match option.split_once('=') {
-                    Some((name, value)) => (name, Some(value)),
-                    None => (option, None),
-                };
+            ("--", None) => break,
+            _ if key.starts_with("--") => {
+                let name = key.strip_prefix("--").unwrap_or(key);
                 if !is_name(name) {
                     return Err(match options {
-                        Options::Validate(report) => report.unknown_option(flag),
-                        _ => format!("unknown option `{flag}`"),
+                        Options::Validate(report) => report.unknown_option(arg),
+                        _ => format!("unknown option `{arg}`"),
                     });
                 }
                 if let Options::Validate(report) | Options::Resume(report) = options {
@@ -1640,7 +1645,7 @@ fn read_args<S: AsRef<str>>(
                         continue;
                     }
                     match (known, takes, value) {
-                        (None, _, _) => return Err(report.unknown_option(flag)),
+                        (None, _, _) => return Err(report.unknown_option(arg)),
                         (_, Some(what), None) => {
                             return Err(format!("--{name} needs a value: --{name} {what}"));
                         }
@@ -1652,12 +1657,12 @@ fn read_args<S: AsRef<str>>(
                     .flags
                     .push((name.to_owned(), value.map(str::to_owned)));
             }
-            flag if flag.starts_with('-') && flag.len() > 1 => {
-                return Err(format!("unknown option `{flag}`"));
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(format!("unknown option `{arg}`"));
             }
-            word if invocation.print.is_some() => prompt.push(word),
-            word => {
-                invocation.command = Some(word.to_owned());
+            _ if invocation.print.is_some() => prompt.push(arg),
+            _ => {
+                invocation.command = Some(arg.to_owned());
                 break;
             }
         }
@@ -1848,8 +1853,11 @@ impl AgentDescription {
             field if is_dash(field) => field.get(1..).map(str::to_owned),
             field => Some(field.to_owned()),
         };
+        let mut fields: Vec<&str> = Vec::new();
         for line in lines {
-            match line.split('\t').collect::<Vec<_>>().as_slice() {
+            fields.clear();
+            fields.extend(line.split('\t').take(6));
+            match fields.as_slice() {
                 ["command", name, usage, run, session, help, ..] => {
                     described.commands.push(DescribedCommand {
                         name: (*name).to_owned(),

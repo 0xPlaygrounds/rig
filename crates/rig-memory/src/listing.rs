@@ -5,8 +5,8 @@ use std::io;
 
 use rig_core::conversation::Conversation;
 
-use crate::format::SESSION;
-use crate::session::{Fold, Folded, conversation_of, log_lines, log_lines_raw, read_header};
+use crate::format::{LogLines, SESSION};
+use crate::session::{Fold, Folded, conversation_of, log_bytes, log_lines, read_header};
 use crate::{CURRENT, SessionError, Store};
 
 /// The conversation of `agent` (the main agent when `None`, found from the
@@ -40,7 +40,7 @@ fn main_log(store: &dyn Store) -> Result<Option<Folded>, SessionError> {
     let current = Fold::Whole
         .lines(
             SESSION,
-            &mut log_lines_raw(store, SESSION)?.unwrap_or_default(),
+            &mut LogLines::split(log_bytes(store.read_log(SESSION))?.unwrap_or_default()),
             None,
         )?
         .and_then(|session| session.state.get(CURRENT)?.as_str().map(str::to_owned));

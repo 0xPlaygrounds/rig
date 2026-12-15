@@ -420,7 +420,7 @@ fn a_failed_start_leaves_the_slot_reusable_and_uncounted() {
     sched.add_systems(
         move |desktops: Query<&LiveDesktop>, mut commands: Commands, mut out: ResMut<SlotCheck>| {
             let launch = crate::schema::DesktopCmd::Launch {
-                argv: vec!["true".to_owned()],
+                program: crate::schema::Program::Argv(vec!["true".to_owned()]),
                 size: None,
             };
             let first = crate::plugin::slot_for(&launch, agent_a, 1, &desktops, &mut commands);

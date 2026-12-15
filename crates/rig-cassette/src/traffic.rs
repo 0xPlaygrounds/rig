@@ -49,14 +49,13 @@
 
 use std::fmt;
 use std::io::{self, Write};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::task::{Context, Poll};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use futures::Stream;
+use futures::StreamExt;
 pub(crate) use rig_core::http_client::RequestBody;
 use rig_core::http_client::{
     self, Bytes, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, Request, Response,
@@ -99,14 +98,6 @@ impl Shared {
         }
         sent
     }
-
-    /// Waits until the writer wrote everything sent before.
-    fn flush(&self) {
-        let (done, wait) = mpsc::channel();
-        if self.send(Message::Flush(done)) {
-            wait.recv().ok();
-        }
-    }
 }
 
 enum Message {
@@ -148,7 +139,10 @@ impl TrafficLog {
     /// Blocks until every exchange that ended before the call is written,
     /// such as before the process exits while a handle is still alive.
     pub fn flush(&self) {
-        self.shared.flush();
+        let (done, wait) = mpsc::channel();
+        if self.shared.send(Message::Flush(done)) {
+            wait.recv().ok();
+        }
     }
 }
 
@@ -291,22 +285,38 @@ struct Recording {
     ledger: Option<crate::http::ledger::ReplyLedger>,
 }
 
-impl Recording {
-    /// Take the request as sent, but open the exchange only on the first
-    /// poll. A losing `select!` branch may never run.
-    fn opening(sink: &Sink, request: &Request<RequestBody>) -> impl FnOnce() -> Self + use<> {
-        let sink = sink.clone();
+/// A transport whose exchanges are recorded.
+struct Recorded {
+    inner: DynHttpClient,
+    sink: Sink,
+}
+
+impl HttpClientExt for Recorded {
+    fn send(
+        &self,
+        mut request: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, http_client::Error>>
+    + WasmCompatSend
+    + 'static {
+        // Ask for an uncompressed reply and capture the headers as sent.
+        request
+            .headers_mut()
+            .insert("accept-encoding", HeaderValue::from_static("identity"));
+        let sink = self.sink.clone();
         let serving = request.extensions().get::<Serving>().cloned();
         let method = request.method().to_string();
         let uri = request.uri().to_string();
         let request_headers = request.headers().clone();
         let request_body = request.body().clone();
-        move || {
+        let streamed = streamed(&request);
+        let sent = self.inner.send(request);
+        // Open only on first poll. A losing `select!` branch may never run.
+        async move {
             #[cfg(feature = "http")]
             if let Sink::Cassette(recorder) = &sink {
                 recorder.exchange_opened();
             }
-            Recording {
+            let mut recording = Recording {
                 started: Instant::now(),
                 exchange: Some(Box::new(Exchange {
                     number: sink.number(),
@@ -327,28 +337,36 @@ impl Recording {
                 sink,
                 #[cfg(feature = "http")]
                 ledger: None,
+            };
+            let response = sent.await.inspect_err(|error| recording.failed(error))?;
+            if let Some(exchange) = recording.exchange.as_deref_mut() {
+                exchange.headers_at = Some(recording.started.elapsed());
+                exchange.status = Some(response.status());
+                exchange.response_headers = Some(response.headers().clone());
+                if streamed {
+                    exchange.reply = Reply::Stream(Vec::new());
+                }
+                #[cfg(feature = "http")]
+                if let Sink::Cassette(recorder) = &recording.sink {
+                    recording.ledger = recorder.reply_ledger(exchange);
+                }
             }
+            Ok(response.map(|mut body| {
+                ResponseBody::stream(futures::stream::poll_fn(move |cx| {
+                    let next = std::task::ready!(body.poll_next_unpin(cx));
+                    match &next {
+                        Some(Ok(chunk)) => recording.chunk(chunk),
+                        Some(Err(error)) => recording.failed(error),
+                        None => recording.end(End::Complete),
+                    }
+                    Poll::Ready(next)
+                }))
+            }))
         }
     }
+}
 
-    /// Records the reply's head. A streamed reply is kept chunk by chunk;
-    /// any other body is kept whole.
-    fn response<B>(&mut self, response: &Response<B>, streamed: bool) {
-        let Some(exchange) = self.exchange.as_deref_mut() else {
-            return;
-        };
-        exchange.headers_at = Some(self.started.elapsed());
-        exchange.status = Some(response.status());
-        exchange.response_headers = Some(response.headers().clone());
-        if streamed {
-            exchange.reply = Reply::Stream(Vec::new());
-        }
-        #[cfg(feature = "http")]
-        if let Sink::Cassette(recorder) = &self.sink {
-            self.ledger = recorder.reply_ledger(exchange);
-        }
-    }
-
+impl Recording {
     /// Records `error`, which ended the exchange before its body did.
     fn failed(&mut self, error: &http_client::Error) {
         if let Some(exchange) = &mut self.exchange {
@@ -397,72 +415,6 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         self.end(End::Stopped);
-    }
-}
-
-/// A transport whose exchanges are recorded.
-struct Recorded {
-    inner: DynHttpClient,
-    sink: Sink,
-}
-
-/// `request` asking for its reply uncompressed, whatever its client asked
-/// for: a recorded reply is read and scrubbed as the provider sent it, and
-/// one that comes compressed all the same is kept by its size only. The
-/// request is recorded with the header as sent.
-fn uncompressed<B>(mut request: Request<B>) -> Request<B> {
-    request
-        .headers_mut()
-        .insert("accept-encoding", HeaderValue::from_static("identity"));
-    request
-}
-
-impl HttpClientExt for Recorded {
-    fn send(
-        &self,
-        req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, http_client::Error>>
-    + WasmCompatSend
-    + 'static {
-        let req = uncompressed(req);
-        let opening = Recording::opening(&self.sink, &req);
-        let streamed = streamed(&req);
-        let sent = self.inner.send(req);
-        async move {
-            let mut recording = opening();
-            match sent.await {
-                Ok(response) => {
-                    recording.response(&response, streamed);
-                    Ok(response.map(|body| ResponseBody::stream(Tapped { body, recording })))
-                }
-                Err(error) => {
-                    recording.failed(&error);
-                    Err(error)
-                }
-            }
-        }
-    }
-}
-
-/// A streamed body whose chunks are recorded as they pass.
-struct Tapped {
-    body: ResponseBody,
-    recording: Recording,
-}
-
-impl Stream for Tapped {
-    type Item = Result<Bytes, http_client::Error>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        let polled = Pin::new(&mut this.body).poll_next(cx);
-        match &polled {
-            Poll::Ready(Some(Ok(chunk))) => this.recording.chunk(chunk),
-            Poll::Ready(Some(Err(error))) => this.recording.failed(error),
-            Poll::Ready(None) => this.recording.end(End::Complete),
-            Poll::Pending => {}
-        }
-        polled
     }
 }
 

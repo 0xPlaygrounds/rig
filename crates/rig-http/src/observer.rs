@@ -148,19 +148,14 @@ thread_local! {
 /// Return the [`Observer`] bound to the current poll frame, if any.
 #[must_use]
 pub fn current_observer() -> Option<Arc<dyn Observer>> {
-    CURRENT_OBSERVER.with(|slot| slot.borrow().clone())
+    CURRENT_OBSERVER.with_borrow(Clone::clone)
 }
 
-struct ScopeReset {
-    previous: Option<Arc<dyn Observer>>,
-}
+struct ScopeReset(Option<Arc<dyn Observer>>);
 
 impl Drop for ScopeReset {
     fn drop(&mut self) {
-        let previous = self.previous.take();
-        CURRENT_OBSERVER.with(|slot| {
-            *slot.borrow_mut() = previous;
-        });
+        CURRENT_OBSERVER.set(self.0.take());
     }
 }
 
@@ -175,17 +170,9 @@ impl<F: Future> Future for Observing<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `observer` is never pinned; `future` is structurally pinned.
-        let (observer, future) = unsafe {
-            let this = self.get_unchecked_mut();
-            (
-                Arc::clone(&this.observer),
-                Pin::new_unchecked(&mut this.future),
-            )
-        };
-        let previous = CURRENT_OBSERVER.with(|slot| slot.borrow_mut().replace(observer));
-        let _reset = ScopeReset { previous };
-        future.poll(cx)
+        let _reset = ScopeReset(CURRENT_OBSERVER.replace(Some(self.observer.clone())));
+        // SAFETY: `future` is structurally pinned and never moved out.
+        unsafe { self.map_unchecked_mut(|this| &mut this.future) }.poll(cx)
     }
 }
 
@@ -382,15 +369,12 @@ where
     }
 }
 
-struct ObservedWsSink {
-    #[cfg(not(target_family = "wasm"))]
-    inner: Pin<Box<dyn Sink<Frame, Error = Error> + Send>>,
-    #[cfg(target_family = "wasm")]
-    inner: Pin<Box<dyn Sink<Frame, Error = Error>>>,
+struct ObservedWsSink<S: ?Sized> {
+    inner: Pin<Box<S>>,
     guard: Arc<ObservationGuard>,
 }
 
-impl Sink<Frame> for ObservedWsSink {
+impl<S: Sink<Frame, Error = Error> + ?Sized> Sink<Frame> for ObservedWsSink<S> {
     type Error = Error;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
@@ -428,7 +412,7 @@ impl Sink<Frame> for ObservedWsSink {
 
 impl<T> WebSocketClientExt for Observed<T>
 where
-    T: WebSocketClientExt + 'static,
+    T: WebSocketClientExt,
 {
     fn connect(
         &self,

@@ -1330,7 +1330,7 @@ fn a_reply_s_context_is_its_last_inference_s_not_the_sum() {
 fn a_reply_with_a_call_open_always_has_a_time_to_be_over_by() {
     let now = tokio::time::Instant::now();
     let (settle, count) = (now + super::SETTLE, now + super::COUNT_SETTLE);
-    let idle = SettleState::Idle { counting: false };
+    let idle = SettleState::default();
     assert_eq!(idle.deadline(), None);
     assert_eq!(idle.began(now).deadline(), None);
     assert_eq!(idle.began(now).counted(), idle);
@@ -1345,6 +1345,9 @@ fn a_reply_with_a_call_open_always_has_a_time_to_be_over_by() {
         assert_eq!(counting.deadline(), Some(count));
         assert_eq!(counting.began(count).called(count), counting);
         assert_eq!(counting.counted(), waiting);
+    }
+    for counting in [idle.began(now).called(count), idle.called(now).began(count)] {
+        assert_eq!(counting.deadline(), Some(count + super::COUNT_SETTLE));
     }
 }
 

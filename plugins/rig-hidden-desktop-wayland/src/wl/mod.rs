@@ -8,15 +8,15 @@
 pub mod keymap;
 mod vkbd_proto;
 
-use std::collections::HashMap;
+use std::ffi::CStr;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,8 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 
 use self::keymap::{KeyStroke, KeymapState};
 use self::vkbd_proto::client::{zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1};
-use crate::error::DesktopError;
+use crate::error::{DesktopError, cancelled, failed};
+use crate::lock;
 use crate::schema::{MAX_CLIPBOARD_BYTES, MAX_TYPE_CHARS, MouseButton, ScrollDir};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -57,14 +58,6 @@ const MIME_UTF8: &str = "text/plain;charset=utf-8";
 const MIME_UTF8_STRING: &str = "UTF8_STRING";
 const MIME_PLAIN: &str = "text/plain";
 
-fn failed(why: impl Into<String>) -> DesktopError {
-    DesktopError::Failed(why.into())
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Explicit private Wayland socket path; prevents accidental connection to the host desktop.
 #[derive(Debug, Clone)]
 pub struct PrivateSocket(pub PathBuf);
@@ -80,15 +73,12 @@ pub struct Screenshot {
     pub png_bytes: Vec<u8>,
 }
 
-struct Envelope {
-    job: Box<dyn FnOnce(Result<&mut Engine, DesktopError>) + Send>,
-    deadline: Instant,
-}
+struct Job(Box<dyn FnOnce(&mut Engine) + Send>);
 
 /// Handle to the running Wayland engine thread. Callers share it without a lock across their
 /// waits, so a slow command never holds up another caller or [`shutdown`](Self::shutdown).
 pub struct EngineHandle {
-    tx: Mutex<Option<Sender<Envelope>>>,
+    tx: Mutex<Option<Sender<Job>>>,
     wake: File,
     done_rx: Mutex<Receiver<()>>,
     join: Mutex<Option<JoinHandle<()>>>,
@@ -102,7 +92,7 @@ impl EngineHandle {
     /// Connects to `socket`, verifies `HEADLESS-*` at `expected_size`, creates persistent
     /// virtual input and clipboard devices, and spawns the engine thread.
     pub fn connect(socket: PrivateSocket, expected_size: [u32; 2]) -> Result<Self, DesktopError> {
-        let (tx, rx) = mpsc::channel::<Envelope>();
+        let (tx, rx) = mpsc::channel::<Job>();
         let (wake_rx, wake_tx) = make_pipe()?;
         set_nonblocking(wake_rx.as_fd())?;
         set_nonblocking(wake_tx.as_fd())?;
@@ -150,32 +140,27 @@ impl EngineHandle {
         cancel: &CancelToken,
         work: impl FnOnce(&mut Engine, &CancelToken) -> Result<T, DesktopError> + Send + 'static,
     ) -> Result<T, DesktopError> {
-        if cancel.is_cancelled() {
-            return Err(DesktopError::Cancelled);
-        }
+        cancelled(cancel)?;
         let (reply_tx, reply_rx) = mpsc::channel();
         let token = cancel.clone();
-        let job = Box::new(move |engine: Result<&mut Engine, DesktopError>| {
-            let result = engine.and_then(|engine| {
-                if token.is_cancelled() {
-                    return Err(DesktopError::Cancelled);
-                }
-                work(engine, &token)
-            });
+        let job = Job(Box::new(move |engine| {
+            let result = if Instant::now() >= deadline {
+                Err(failed("Wayland engine command expired before execution"))
+            } else {
+                cancelled(&token).and_then(|()| work(engine, &token))
+            };
             let _ = reply_tx.send(result);
-        });
+        }));
         let tx = lock(&self.tx)
             .clone()
             .ok_or_else(|| failed("Wayland engine is shut down"))?;
-        tx.send(Envelope { job, deadline })
+        tx.send(job)
             .map_err(|_| failed("Wayland engine thread is no longer running"))?;
         drop(tx);
         signal(&self.wake);
         let end = deadline + Duration::from_secs(1);
         loop {
-            if cancel.is_cancelled() {
-                return Err(DesktopError::Cancelled);
-            }
+            cancelled(cancel)?;
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(failed("Wayland engine command timed out"));
@@ -226,46 +211,36 @@ struct Globals {
 
 #[derive(Default)]
 struct FrameCapture {
-    format: Option<wl_shm::Format>,
-    width: u32,
-    height: u32,
-    stride: u32,
+    buffer: Option<(wl_shm::Format, u32, u32, u32)>,
     y_invert: bool,
     buffer_done: bool,
     ready: bool,
     failed: bool,
 }
 
+/// The bytes and their disclosure policy belong to exactly one source. Its outstanding
+/// transfers stop when the selection is replaced, cancelled or the engine exits.
+struct Selection {
+    source: zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
+    bytes: Arc<[u8]>,
+    secret: bool,
+    gone: Arc<AtomicBool>,
+}
+
+impl Drop for Selection {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::Release);
+        self.source.destroy();
+    }
+}
+
 #[derive(Default)]
 struct WlState {
     globals: Globals,
     capture: Option<FrameCapture>,
-    offers: HashMap<u32, Vec<String>>,
     current_offer: Option<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1>,
-    own_source: Option<zwlr_data_control_source_v1::ZwlrDataControlSourceV1>,
-    own_clipboard: Option<Arc<[u8]>>,
-    own_clipboard_is_secret: bool,
-    /// Set when the current clipboard text is replaced or dropped, so its senders give up.
-    own_clipboard_gone: Arc<AtomicBool>,
-    /// Clipboard transfers running now.
+    selection: Option<Selection>,
     senders: Arc<AtomicUsize>,
-}
-
-impl WlState {
-    /// Forgets the clipboard text this engine offers and stops every transfer of it.
-    fn drop_own_clipboard(&mut self) {
-        self.own_clipboard_gone.store(true, Ordering::Release);
-        self.own_clipboard_gone = Arc::default();
-        self.own_source = None;
-        self.own_clipboard = None;
-        self.own_clipboard_is_secret = false;
-    }
-}
-
-impl Drop for WlState {
-    fn drop(&mut self) {
-        self.drop_own_clipboard();
-    }
 }
 
 delegate_noop!(WlState: ignore wl_shm::WlShm);
@@ -371,11 +346,8 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for WlState {
                 stride,
             } => {
                 if let WEnum::Value(fmt) = format {
-                    cap.format = Some(fmt);
+                    cap.buffer = Some((fmt, width, height, stride));
                 }
-                cap.width = width;
-                cap.height = height;
-                cap.stride = stride;
             }
             zwlr_screencopy_frame_v1::Event::BufferDone => {
                 cap.buffer_done = true;
@@ -406,46 +378,39 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for WlSt
         _: &QueueHandle<Self>,
     ) {
         match event {
-            zwlr_data_control_device_v1::Event::DataOffer { id } => {
-                state.offers.insert(id.id().protocol_id(), Vec::new());
-            }
             zwlr_data_control_device_v1::Event::Selection { id } => {
-                if let Some(old) = state.current_offer.take() {
-                    state.offers.remove(&old.id().protocol_id());
+                if let Some(old) = std::mem::replace(&mut state.current_offer, id) {
                     old.destroy();
                 }
-                state.current_offer = id;
             }
             zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
-                state.offers.remove(&offer.id().protocol_id());
-                offer.destroy();
+                offer.destroy()
             }
             zwlr_data_control_device_v1::Event::Finished => {
                 if let Some(old) = state.current_offer.take() {
                     old.destroy();
                 }
-                state.offers.clear();
             }
             _ => {}
         }
     }
 
     wayland_client::event_created_child!(WlState, zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, [
-        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()),
+        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, Mutex::new(Vec::<String>::new())),
     ]);
 }
 
-impl Dispatch<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()> for WlState {
+impl Dispatch<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, Mutex<Vec<String>>> for WlState {
     fn event(
-        state: &mut Self,
-        offer: &zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
+        _: &mut Self,
+        _: &zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
         event: zwlr_data_control_offer_v1::Event,
-        (): &(),
+        mimes: &Mutex<Vec<String>>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
-            let mimes = state.offers.entry(offer.id().protocol_id()).or_default();
+            let mut mimes = lock(mimes);
             if mimes.len() < MAX_OFFER_MIMES {
                 mimes.push(mime_type);
             }
@@ -462,23 +427,23 @@ impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for WlSt
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // A replaced source must never get the current text, which may be a secret.
+        let Some(selection) = state
+            .selection
+            .as_ref()
+            .filter(|s| s.source.id() == source.id())
+        else {
+            return;
+        };
         match event {
             zwlr_data_control_source_v1::Event::Send { fd, .. } => {
-                // A request for a replaced source must never get the current text, which may
-                // be a secret set since.
-                let is_current = state
-                    .own_source
-                    .as_ref()
-                    .is_some_and(|s| s.id() == source.id());
-                let Some(bytes) = state.own_clipboard.clone().filter(|_| is_current) else {
-                    return;
-                };
                 let senders = state.senders.clone();
                 if senders.fetch_add(1, Ordering::AcqRel) >= MAX_CLIPBOARD_SENDERS {
                     senders.fetch_sub(1, Ordering::AcqRel);
                     return;
                 }
-                let gone = state.own_clipboard_gone.clone();
+                let bytes = selection.bytes.clone();
+                let gone = selection.gone.clone();
                 let spawned = thread::Builder::new()
                     .name("hd-clip-send".to_owned())
                     .spawn({
@@ -492,16 +457,7 @@ impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for WlSt
                     senders.fetch_sub(1, Ordering::AcqRel);
                 }
             }
-            zwlr_data_control_source_v1::Event::Cancelled => {
-                let is_ours = state
-                    .own_source
-                    .as_ref()
-                    .is_some_and(|s| s.id() == source.id());
-                if is_ours {
-                    state.drop_own_clipboard();
-                }
-                source.destroy();
-            }
+            zwlr_data_control_source_v1::Event::Cancelled => state.selection = None,
             _ => {}
         }
     }
@@ -551,27 +507,19 @@ impl Engine {
                 "refusing to drive non-headless output `{output_name}` (expected HEADLESS-*)"
             )));
         }
-        let missing = |name: &str| failed(format!("compositor missing {name}"));
+        fn required<P: Proxy>(global: &Option<P>) -> Result<P, DesktopError> {
+            global
+                .clone()
+                .ok_or_else(|| failed(format!("compositor missing {}", P::interface().name)))
+        }
         let g = &state.globals;
-        let shm = g.shm.clone().ok_or_else(|| missing("wl_shm"))?;
-        let seat = g.seat.clone().ok_or_else(|| missing("wl_seat"))?;
-        let output = g.output.clone().ok_or_else(|| missing("wl_output"))?;
-        let vkbd_mgr = g
-            .vkbd_mgr
-            .clone()
-            .ok_or_else(|| missing("zwp_virtual_keyboard_manager_v1"))?;
-        let vptr_mgr = g
-            .vptr_mgr
-            .clone()
-            .ok_or_else(|| missing("zwlr_virtual_pointer_manager_v1"))?;
-        let screencopy_mgr = g
-            .screencopy_mgr
-            .clone()
-            .ok_or_else(|| missing("zwlr_screencopy_manager_v1"))?;
-        let data_ctrl_mgr = g
-            .data_ctrl_mgr
-            .clone()
-            .ok_or_else(|| missing("zwlr_data_control_manager_v1"))?;
+        let shm = required(&g.shm)?;
+        let seat = required(&g.seat)?;
+        let output = required(&g.output)?;
+        let vkbd_mgr = required(&g.vkbd_mgr)?;
+        let vptr_mgr = required(&g.vptr_mgr)?;
+        let screencopy_mgr = required(&g.screencopy_mgr)?;
+        let data_ctrl_mgr = required(&g.data_ctrl_mgr)?;
         let [width, height] = g.output_size.unwrap_or(expected_size);
 
         let vkbd = vkbd_mgr.create_virtual_keyboard(&seat, &qh, ());
@@ -603,18 +551,13 @@ impl Engine {
     }
 
     /// Runs queued jobs and dispatches Wayland events until the handle drops its sender.
-    fn serve(mut self, rx: &Receiver<Envelope>, wake: &File) {
+    fn serve(mut self, rx: &Receiver<Job>, wake: &File) {
         loop {
             let _ = self.conn.flush();
             let _ = self.queue.dispatch_pending(&mut self.state);
             loop {
                 match rx.try_recv() {
-                    Ok(Envelope { job, deadline }) if Instant::now() >= deadline => {
-                        job(Err(failed(
-                            "Wayland engine command expired before execution",
-                        )));
-                    }
-                    Ok(Envelope { job, .. }) => job(Ok(&mut self)),
+                    Ok(Job(run)) => run(&mut self),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         self.destroy();
@@ -666,10 +609,7 @@ impl Engine {
         self.vkbd.destroy();
         self.vptr.destroy();
         self.data_device.destroy();
-        if let Some(src) = self.state.own_source.take() {
-            src.destroy();
-        }
-        self.state.drop_own_clipboard();
+        self.state.selection = None;
         let _ = self.conn.flush();
     }
 
@@ -687,13 +627,43 @@ impl Engine {
         bounded_roundtrip(&self.conn, &mut self.queue, &mut self.state, deadline, what)
     }
 
-    fn dispatch(&mut self, deadline: Instant, what: &str) -> Result<(), DesktopError> {
-        dispatch_until_event(&self.conn, &mut self.queue, &mut self.state, deadline, what)
+    fn wait_for_frame<T>(
+        &mut self,
+        request: &str,
+        event: &str,
+        failure: &str,
+        read: impl Fn(&FrameCapture) -> Option<T>,
+    ) -> Result<T, DesktopError> {
+        let deadline = Instant::now() + SCREENCOPY_TIMEOUT;
+        self.flush(request)?;
+        loop {
+            dispatch_until_event(
+                &self.conn,
+                &mut self.queue,
+                &mut self.state,
+                deadline,
+                event,
+            )?;
+            let cap = self
+                .state
+                .capture
+                .as_ref()
+                .ok_or_else(|| failed("internal capture state missing"))?;
+            if cap.failed {
+                return Err(failed(failure));
+            }
+            if let Some(value) = read(cap) {
+                return Ok(value);
+            }
+        }
     }
 
     fn upload_keymap(&mut self, deadline: Instant) -> Result<(), DesktopError> {
         let text = self.keymap.render_xkb_keymap();
-        let fd = create_memfd("hd-keymap", text.as_bytes())?;
+        let mut fd = create_memfd(c"hd-keymap", text.len())?;
+        fd.write_all(text.as_bytes())
+            .and_then(|()| fd.rewind())
+            .map_err(|e| failed(format!("memfd `hd-keymap` write failed: {e}")))?;
         let size = u32::try_from(text.len()).map_err(|_| failed("keymap too large"))?;
         self.vkbd
             .keymap(wl_keyboard::KeymapFormat::XkbV1 as u32, fd.as_fd(), size);
@@ -746,9 +716,7 @@ impl Engine {
                 self.upload_keymap(deadline)?;
             }
             for stroke in strokes {
-                if cancel.is_cancelled() {
-                    return Err(DesktopError::Cancelled);
-                }
+                cancelled(cancel)?;
                 if Instant::now() >= deadline {
                     return Err(failed("`type` deadline exceeded; stopping input"));
                 }
@@ -801,9 +769,7 @@ impl Engine {
             if i > 0 {
                 thread::sleep(Duration::from_millis(45));
             }
-            if cancel.is_cancelled() {
-                return Err(DesktopError::Cancelled);
-            }
+            cancelled(cancel)?;
             self.button(code, wl_pointer::ButtonState::Pressed)?;
             thread::sleep(Duration::from_millis(18));
             self.button(code, wl_pointer::ButtonState::Released)?;
@@ -823,9 +789,7 @@ impl Engine {
         self.check_coords(to)?;
         self.move_to(from)?;
         thread::sleep(Duration::from_millis(15));
-        if cancel.is_cancelled() {
-            return Err(DesktopError::Cancelled);
-        }
+        cancelled(cancel)?;
         let code = button.evdev_code();
         self.button(code, wl_pointer::ButtonState::Pressed)?;
         let ([fx, fy], [tx, ty]) = (from, to);
@@ -862,9 +826,7 @@ impl Engine {
             ScrollDir::Right => (wl_pointer::Axis::HorizontalScroll, 1),
         };
         for _ in 0..amount {
-            if cancel.is_cancelled() {
-                return Err(DesktopError::Cancelled);
-            }
+            cancelled(cancel)?;
             self.vptr.axis_source(wl_pointer::AxisSource::Wheel);
             self.vptr
                 .axis_discrete(self.now_ms(), axis, f64::from(sign) * 15.0, sign);
@@ -916,24 +878,12 @@ impl Engine {
         &mut self,
         frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
     ) -> Result<Screenshot, DesktopError> {
-        let deadline = Instant::now() + SCREENCOPY_TIMEOUT;
-        self.flush("screencopy request")?;
-        let (fmt, width, height, stride) = loop {
-            self.dispatch(deadline, "screencopy buffer info")?;
-            let cap = self
-                .state
-                .capture
-                .as_ref()
-                .ok_or_else(|| failed("internal capture state missing"))?;
-            if cap.failed {
-                return Err(failed("compositor failed screencopy frame"));
-            }
-            if let Some(fmt) = cap.format
-                && (cap.buffer_done || frame.version() < 3)
-            {
-                break (fmt, cap.width, cap.height, cap.stride);
-            }
-        };
+        let (fmt, width, height, stride) = self.wait_for_frame(
+            "screencopy request",
+            "screencopy buffer info",
+            "compositor failed screencopy frame",
+            |cap| (cap.buffer_done || frame.version() < 3).then_some(cap.buffer?),
+        )?;
 
         let buf_len = usize::try_from(stride)
             .ok()
@@ -941,7 +891,7 @@ impl Engine {
             .ok_or_else(|| failed("screencopy buffer dimensions overflow"))?;
         let int = |v: usize| i32::try_from(v).map_err(|_| failed("screencopy size overflow"));
         let pool_size = int(buf_len)?;
-        let memfd = create_sized_memfd("hd-screencopy", buf_len)?;
+        let mut memfd = create_memfd(c"hd-screencopy", buf_len)?;
         let pool = self.shm.create_pool(memfd.as_fd(), pool_size, &self.qh, ());
         let buffer = pool.create_buffer(
             0,
@@ -953,29 +903,20 @@ impl Engine {
             (),
         );
         frame.copy(&buffer);
-        let deadline = Instant::now() + SCREENCOPY_TIMEOUT;
-        let wait_res = self.flush("screencopy copy").and_then(|()| {
-            loop {
-                self.dispatch(deadline, "screencopy ready")?;
-                match self.state.capture.as_ref() {
-                    None => break Err(failed("internal capture state missing")),
-                    Some(cap) if cap.failed => {
-                        break Err(failed("compositor reported screencopy failure"));
-                    }
-                    Some(cap) if cap.ready => break Ok(()),
-                    Some(_) => {}
-                }
-            }
-        });
-        let y_invert = self.state.capture.as_ref().is_some_and(|c| c.y_invert);
+        let ready = self.wait_for_frame(
+            "screencopy copy",
+            "screencopy ready",
+            "compositor reported screencopy failure",
+            |cap| cap.ready.then_some(cap.y_invert),
+        );
         buffer.destroy();
         pool.destroy();
-        wait_res?;
+        let y_invert = ready?;
 
         let mut raw = vec![0u8; buf_len];
-        let mut file = File::from(memfd);
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| file.read_exact(&mut raw))
+        memfd
+            .rewind()
+            .and_then(|()| memfd.read_exact(&mut raw))
             .map_err(|e| failed(format!("failed reading screencopy shm buffer: {e}")))?;
         let rgb = convert_shm_to_rgb(&raw, fmt, width, height, stride, y_invert)?;
         let png_bytes = encode_png_rgb(&rgb, width, height)?;
@@ -993,18 +934,18 @@ impl Engine {
                 "clipboard text exceeds maximum {MAX_CLIPBOARD_BYTES} bytes"
             )));
         }
-        if let Some(old) = self.state.own_source.take() {
-            old.destroy();
-        }
-        self.state.drop_own_clipboard();
+        self.state.selection = None;
         let source = self.data_ctrl_mgr.create_data_source(&self.qh, ());
         for mime in [MIME_UTF8, MIME_UTF8_STRING, MIME_PLAIN] {
             source.offer(mime.to_owned());
         }
-        self.state.own_clipboard = Some(Arc::from(text.into_bytes()));
-        self.state.own_clipboard_is_secret = secret;
-        self.state.own_source = Some(source.clone());
         self.data_device.set_selection(Some(&source));
+        self.state.selection = Some(Selection {
+            source,
+            bytes: Arc::from(text.into_bytes()),
+            secret,
+            gone: Arc::default(),
+        });
         self.flush("clipboard set")
     }
 
@@ -1016,29 +957,26 @@ impl Engine {
             String::from_utf8(bytes)
                 .map_err(|e| failed(format!("clipboard did not contain valid UTF-8: {e}")))
         };
-        if let Some(bytes) = &self.state.own_clipboard {
-            if self.state.own_clipboard_is_secret {
+        if let Some(selection) = &self.state.selection {
+            if selection.secret {
                 return Err(failed(
                     "clipboard currently holds an injected secret; refusing to echo it back",
                 ));
             }
-            return utf8(bytes.to_vec());
+            return utf8(selection.bytes.to_vec());
         }
 
-        let Some(offer) = self.state.current_offer.clone() else {
+        let Some(offer) = &self.state.current_offer else {
             return Ok(String::new());
         };
-        let mimes = self
-            .state
-            .offers
-            .get(&offer.id().protocol_id())
-            .cloned()
-            .unwrap_or_default();
-        let chosen = [MIME_UTF8, MIME_UTF8_STRING, MIME_PLAIN]
-            .into_iter()
-            .find(|wanted| mimes.iter().any(|m| m == wanted))
-            .map(str::to_owned)
-            .or_else(|| mimes.into_iter().find(|m| m.starts_with("text/plain")));
+        let chosen = offer.data::<Mutex<Vec<String>>>().and_then(|mimes| {
+            let mimes = lock(mimes);
+            [MIME_UTF8, MIME_UTF8_STRING, MIME_PLAIN]
+                .into_iter()
+                .find(|wanted| mimes.iter().any(|m| m == wanted))
+                .map(str::to_owned)
+                .or_else(|| mimes.iter().find(|m| m.starts_with("text/plain")).cloned())
+        });
         let Some(mime) = chosen else {
             return Ok(String::new());
         };
@@ -1207,19 +1145,10 @@ fn encode_png_rgb(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Deskto
     Ok(out)
 }
 
-fn create_memfd(name: &str, contents: &[u8]) -> Result<OwnedFd, DesktopError> {
-    let fd = create_sized_memfd(name, contents.len())?;
-    let mut file = File::from(fd);
-    file.write_all(contents)
-        .and_then(|()| file.seek(SeekFrom::Start(0)))
-        .map_err(|e| failed(format!("memfd `{name}` write failed: {e}")))?;
-    Ok(OwnedFd::from(file))
-}
-
-fn create_sized_memfd(name: &str, size: usize) -> Result<OwnedFd, DesktopError> {
-    let c_name = std::ffi::CString::new(name).map_err(|_| failed("memfd name contained NUL"))?;
-    // SAFETY: `memfd_create` with a valid NUL-terminated name and `MFD_CLOEXEC`.
-    let raw = unsafe { libc::memfd_create(c_name.as_ptr(), libc::MFD_CLOEXEC) };
+fn create_memfd(name: &CStr, size: usize) -> Result<File, DesktopError> {
+    // SAFETY: `name` is NUL-terminated and `MFD_CLOEXEC` is valid.
+    let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    let name = name.to_string_lossy();
     if raw < 0 {
         return Err(failed(format!(
             "memfd_create `{name}` failed: {}",
@@ -1227,11 +1156,11 @@ fn create_sized_memfd(name: &str, size: usize) -> Result<OwnedFd, DesktopError> 
         )));
     }
     // SAFETY: `raw` is a newly created valid fd owned by us.
-    let file = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    let file = unsafe { File::from_raw_fd(raw) };
     let len = u64::try_from(size).map_err(|_| failed("memfd size overflow"))?;
     file.set_len(len)
         .map_err(|e| failed(format!("ftruncate memfd `{name}` failed: {e}")))?;
-    Ok(OwnedFd::from(file))
+    Ok(file)
 }
 
 fn make_pipe() -> Result<(OwnedFd, OwnedFd), DesktopError> {

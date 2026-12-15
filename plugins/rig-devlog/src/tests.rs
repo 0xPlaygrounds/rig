@@ -373,7 +373,7 @@ fn settings_toml_populates_devlog_settings_and_custom_ref_prefix() {
     let _agent = spawn_root(world, AgentId("main".to_owned())).id();
     app.update();
 
-    assert!(app.world().resource::<DevlogRuntime>().active);
+    assert!(app.world().resource::<DevlogRuntime>().persistence.active());
     app.world_mut().write_message(AppExit::Success);
     app.update();
 
@@ -398,7 +398,7 @@ fn stays_inert_without_issue_ref_or_session_target() {
         ..Default::default()
     };
     let (mut app, _) = build_app(settings, None);
-    assert!(!app.world().resource::<DevlogRuntime>().active);
+    assert!(!app.world().resource::<DevlogRuntime>().persistence.active());
     assert!(
         app.world_mut()
             .query::<&ToolDef>()
@@ -525,10 +525,16 @@ fn corrupt_state_json_fails_closed_without_overwriting_ref_on_exit() {
     );
 
     assert!(
-        !app.world().resource::<DevlogRuntime>().active,
+        !app.world().resource::<DevlogRuntime>().persistence.active(),
         "corrupt remote ref must fail closed and deactivate devlog"
     );
-    assert!(app.world().resource::<DevlogRuntime>().store.is_none());
+    assert!(
+        app.world()
+            .resource::<DevlogRuntime>()
+            .persistence
+            .store()
+            .is_none()
+    );
 
     let result = call_devlog_tool(
         &mut app,
@@ -1414,11 +1420,20 @@ fn deferred_session_issue_loads_once_external_session_populates_issue() {
     app.finish();
     let agent = spawn_root(app.world_mut(), AgentId("main".into())).id();
     app.update();
-    assert!(!app.world().resource::<DevlogRuntime>().loaded);
+    assert!(matches!(
+        app.world().resource::<DevlogRuntime>().persistence,
+        crate::Persistence::Pending(_)
+    ));
 
     app.world_mut().resource_mut::<ExternalSession>().issue = Some("ENG-4000".into());
     app.update();
-    assert!(app.world().resource::<DevlogRuntime>().loaded);
+    assert!(
+        app.world()
+            .resource::<DevlogRuntime>()
+            .persistence
+            .store()
+            .is_some()
+    );
     assert_eq!(app.world().resource::<SessionPlan>().0.len(), 1);
     let has_section = app
         .world_mut()

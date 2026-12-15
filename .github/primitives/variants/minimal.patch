@@ -1,0 +1,1148 @@
+diff --git a/README.md b/README.md
+index 6e60a8420..6b18df03a 100644
+--- a/README.md
++++ b/README.md
+@@ -84,7 +84,7 @@ rig --model claude-code/claude-opus-5-5
+ ## The library
+
+ Start with a model. Ask one question directly, keep a transcript with
+-`model.chat()`, or grant a Rust function as a tool with `model.with_tool`.
++`Chat::default()`, or grant a Rust function as a tool with `model.with_tool`.
+ Switch providers by changing the model line.
+
+ ```bash
+@@ -142,7 +142,7 @@ and the tool stay as they are.
+ - A dozen vector stores behind one interface. Pass `rig::vector_store::VectorSearchRequest::new("guide", 5)` to `top_n_ids` for the five nearest matches.
+ - `.tool(...)` registers typed tools, runtime callbacks or existing registrations. [`DynamicTool::typed`](examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
+ - Import `rig::ModelExt` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Use `model.with_tool(tool)` to configure an agent and `agent.prompt(input).stream()` for tool events and retry boundaries.
+-- Use `model.chat()` or `builder.build_chat()` for [local chat](crates/rig-agent/README.md#local-chat) across text, typed and streamed prompts. Explicit history takes precedence over automatic memory.
++- For [local chat](crates/rig-agent/README.md#local-chat), pass `chat.next(input)` to `ask`, `extract` or `stream_text` on a model or an agent. Explicit history takes precedence over automatic memory.
+ - Use `.max_turns(n)` on either the builder or a prompt. [Shared settings](crates/rig-agent/README.md#reusable-settings) let one policy configure either stage.
+ - Agents with tools, streaming and typed hooks. `rig::tool::Review` lets a supervisor answer once before a deadline, even when the agent is paused.
+ - Completion, embedding, transcription, audio and image models. Build media requests directly, for example `rig::image_generation::ImageGenerationRequest::new("A lake").width(512).height(512)`.
+diff --git a/crates/rig-agent/README.md b/crates/rig-agent/README.md
+index 9879d0fc7..da9bd758b 100644
+--- a/crates/rig-agent/README.md
++++ b/crates/rig-agent/README.md
+@@ -42,17 +42,17 @@ fn brief<S>(settings: AgentBuilder<S>) -> AgentBuilder<S> {
+
+ ## Local chat
+
+-Use `model.chat()` for a direct conversation or `builder.build_chat()` to use a configured agent. `chat.prompt`, `chat.prompt_typed` and `chat.stream_text` append the canonical exchange only on success. A failed or dropped turn can still have displayed text or caused external effects. Explicit history bypasses automatic memory, even when empty.
++Keep one `Chat` per transcript. Pass `chat.next(input)` instead of `input` to `ask`, `extract` or `stream_text` on either a model or an agent. The question borrows the transcript until completion or drop. Only success appends messages. Failures can still leave visible text or external effects. Explicit history bypasses automatic memory, even when empty.
+
+ ```rust,ignore
+-let mut chat = model.with_tool(lookup).max_turns(2).build_chat();
+-chat.prompt("Find the order").await?;
+-let decision: Decision = chat.prompt_typed("Classify the issue").await?.output;
+-let mut chat = chat.on(specialist);
+-let answer = chat.stream_text("Explain the next step", |s| eprint!("{s}")).await?;
++let agent = model.with_tool(lookup).max_turns(2).build();
++let mut chat = Chat::default();
++agent.ask(chat.next("Find the order")).await?;
++let decision: Decision = agent.extract(chat.next("Classify the issue")).await?.output;
++let answer = specialist.stream_text(chat.next("Explain the next step"), |s| eprint!("{s}")).await?;
+ ```
+
+-`chat.on(model)` switches to direct requests. `chat.delegate(agent)` uses that agent's tools, hooks and budgets. Both move the transcript, **including prior tool calls and results**, without transferring registrations. Only switch to a destination authorized to see that history. Use `agent.prompt` for per-run overrides and full final content.
++The receiver selects the destination and grants for each question. Only send the transcript to a destination authorized to see **prior tool calls and results**. Reuse `model.erase()` for repeated direct calls to share one model allocation. `agent.extract` uses native structured output, not the `submit` tool. Use `agent.prompt` or `agent.prompt_typed` for per-run overrides and full messages.
+
+ ## Conversation memory
+
+diff --git a/crates/rig-agent/src/agent/chat.rs b/crates/rig-agent/src/agent/chat.rs
+index 82e0041a1..7faef7e95 100644
+--- a/crates/rig-agent/src/agent/chat.rs
++++ b/crates/rig-agent/src/agent/chat.rs
+@@ -1,4 +1,4 @@
+-//! Caller-owned exchanges with a completion model or a configured agent.
++//! A question can borrow a transcript for one exchange with a model or agent.
+
+ use std::sync::Arc;
+
+@@ -20,60 +20,159 @@ use serde::de::DeserializeOwned;
+ use super::{Agent, AgentBuilder, CompletionCall, PromptResponse, Running};
+ use crate::completion::{PromptError, StructuredOutputError};
+
+-/// Direct prompts and explicit tool grants for concrete and erased completion models.
+-/// Only [`Self::with_tool`] installs an agent runtime.
++/// Caller-owned history. A question borrows it exclusively until completion or drop.
++/// Failures and dropped futures append nothing. External effects cannot be undone.
+ ///
+ /// ```no_run
+-/// use rig_agent::ModelExt;
+-/// # async fn example(model: rig_core::DynModel<rig_core::operation::Completion>) -> Result<(), rig_agent::completion::PromptError> {
+-/// let answer = model.ask("What is a fixed point?").await?;
+-/// let mut chat = model.chat();
+-/// chat.prompt("Give an example of recursion.").await?;
+-/// chat.stream_text("Explain it.", |s| eprint!("{s}")).await?;
++/// use rig_agent::{Chat, ModelExt};
++/// # async fn example(agent: rig_agent::Agent, model: rig_core::DynModel<rig_core::operation::Completion>) -> Result<(), rig_agent::completion::PromptError> {
++/// let mut chat = Chat::default();
++/// agent.ask(chat.next("Find an available bakery name.")).await?;
++/// model.stream_text(chat.next("Why?"), |s| eprint!("{s}")).await?;
+ /// # Ok(())
+ /// # }
+ /// ```
++#[derive(Default)]
++pub struct Chat {
++    /// Canonical messages including tool calls and results. Choose only destinations
++    /// authorized to receive the entire transcript.
++    pub history: Vec<Arc<Message>>,
++}
++
++impl Chat {
++    /// Prepare a question without appending it. Explicit history bypasses agent memory.
++    ///
++    /// ```compile_fail
++    /// use rig_agent::Chat;
++    /// let mut chat = Chat::default();
++    /// let first = chat.next("one");
++    /// let second = chat.next("two");
++    /// drop((first, second));
++    /// ```
++    pub fn next(&mut self, input: impl Into<Message>) -> Question<'_> {
++        Question {
++            prompt: input.into(),
++            chat: Some(self),
++        }
++    }
++
++    /// Consume the transcript, copying only messages still shared with another owner.
++    pub fn into_messages(self) -> Vec<Message> {
++        self.history.into_iter().map(Arc::unwrap_or_clone).collect()
++    }
++}
++
++/// A message, optionally bound to a transcript by [`Chat::next`].
++pub struct Question<'a> {
++    prompt: Message,
++    chat: Option<&'a mut Chat>,
++}
++
++impl<I: Into<Message>> From<I> for Question<'_> {
++    fn from(input: I) -> Self {
++        Self {
++            prompt: input.into(),
++            chat: None,
++        }
++    }
++}
++
++/// The answer and accounting for one exchange. Use [`Agent::prompt`] for a
++/// standalone response with structured assistant content and all messages.
++#[derive(Debug)]
++pub struct ChatReply<T> {
++    /// Final text or decoded value.
++    pub output: T,
++    /// Aggregate usage across the run.
++    pub usage: Usage,
++    /// Completed requests of the accepted attempt, in order.
++    pub completion_calls: Vec<CompletionCall>,
++}
++
++/// Direct text and native structured output. Only [`Self::with_tool`] installs
++/// an agent runtime. Pass a message for a standalone call or [`Chat::next`] to
++/// commit a successful exchange to a transcript.
+ pub trait ModelExt: Into<DynModel<Completion>> {
+-    /// Ask once, without history. Reject incomplete, failed or blank text answers.
+-    fn ask(
++    /// Ask once. Reject incomplete, failed or blank text answers.
++    fn ask<'a>(
+         &self,
+-        input: impl Into<Message>,
+-    ) -> impl Future<Output = Result<ChatReply<String>, PromptError>> + WasmCompatSend + 'static
++        input: impl Into<Question<'a>>,
++    ) -> impl Future<Output = Result<ChatReply<String>, PromptError>> + WasmCompatSend + 'a
+     where
+         Self: Clone,
+     {
+         let model = self.clone().into();
+-        let request = CompletionRequest::new(input);
++        let question = input.into();
+         async move {
++            let (request, prompt, chat) = question.direct();
+             let response = model.call(request).await?;
+             let output = final_text(&response)?;
+-            Ok(ChatReply::direct(response, output))
++            Ok(ChatReply::direct(chat, prompt, response, output))
+         }
+     }
+
+-    /// Ask once for native structured output, checking the schema and decoding locally.
+-    /// No tool is installed and a rejected answer is not retried.
+-    fn extract<T>(
++    /// Request a native schema once. Validate and deserialize before committing
++    /// the original assistant message. No tools or automatic correction.
++    fn extract<'a, T>(
+         &self,
+-        input: impl Into<Message>,
+-    ) -> impl Future<Output = Result<ChatReply<T>, StructuredOutputError>> + WasmCompatSend + 'static
++        input: impl Into<Question<'a>>,
++    ) -> impl Future<Output = Result<ChatReply<T>, StructuredOutputError>> + WasmCompatSend + 'a
+     where
+         Self: Clone,
+         T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static,
+     {
+         let model = self.clone().into();
+-        let prompt = Arc::new(input.into());
++        let question = input.into();
+         async move {
+-            let (response, output) = typed(&model, &[], &prompt).await?;
+-            Ok(ChatReply::direct(response, output))
++            let (request, prompt, chat) = question.direct();
++            let schema = schema_for!(T);
++            let response = model
++                .call(request.output_schema(schema.clone()))
++                .await
++                .map_err(PromptError::from)?;
++            let text = final_text(&response)?;
++            if let Err(problems) = structured_output::validate_text(Some(schema.as_value()), &text)
++            {
++                return Err(PromptError::OutputSchemaMismatch {
++                    output: text,
++                    output_tool: None,
++                    problems,
++                    chat_history: history(&chat)
++                        .iter()
++                        .chain([&prompt])
++                        .map(|m| m.as_ref().clone())
++                        .collect(),
++                }
++                .into());
++            }
++            let output = super::typed::decode_text(text)?;
++            Ok(ChatReply::direct(chat, prompt, response, output))
+         }
+     }
+
+-    /// Start a new transcript. Each prompt sends one logical model request.
+-    fn chat(self) -> Chat<DynModel<Completion>> {
+-        Chat {
+-            destination: self.into(),
+-            history: Vec::new(),
++    /// Forward provisional text in arrival order. Commit only after the stream
++    /// finishes successfully with a complete text answer.
++    fn stream_text<'a>(
++        &self,
++        input: impl Into<Question<'a>>,
++        mut display: impl FnMut(&str) + 'a,
++    ) -> impl Future<Output = Result<ChatReply<String>, PromptError>> + 'a
++    where
++        Self: Clone,
++    {
++        let model = self.clone().into();
++        let question = input.into();
++        async move {
++            let (request, prompt, chat) = question.direct();
++            let mut stream = model.stream(request)?;
++            while let Some(item) = stream.next().await {
++                if let Item::Event(StreamEvent::Text { text, .. }) = item? {
++                    display(&text);
++                }
++            }
++            let response = stream.finish().await?;
++            let output = final_text(&response)?;
++            Ok(ChatReply::direct(chat, prompt, response, output))
+         }
+     }
+
+@@ -86,75 +185,25 @@ pub trait ModelExt: Into<DynModel<Completion>> {
+
+ impl<M: Into<DynModel<Completion>>> ModelExt for M {}
+
+-/// A destination and an explicit transcript. Each turn borrows the chat exclusively.
+-/// Only a successful result appends messages. Dropping a turn cannot undo external effects.
+-///
+-/// ```no_run
+-/// # async fn example(builder: rig_agent::AgentBuilder, model: rig_core::DynModel<rig_core::operation::Completion>) -> Result<(), rig_agent::completion::PromptError> {
+-/// let mut chat = builder.build_chat();
+-/// chat.prompt("Find an available bakery name.").await?;
+-/// let mut chat = chat.on(model);
+-/// let reply = chat.stream_text("Why?", |s| eprint!("{s}")).await?;
+-/// # Ok(())
+-/// # }
+-/// ```
+-pub struct Chat<M> {
+-    /// The model or agent handling this conversation.
+-    pub destination: M,
+-    /// Canonical messages, including tool calls and results. Switch only to a
+-    /// destination authorized to receive the entire transcript.
+-    pub history: Vec<Arc<Message>>,
+-}
+-
+-/// The answer and accounting for one exchange. Its messages belong to the chat.
+-/// Use [`Agent::prompt`] for a standalone response with structured assistant content.
+-#[derive(Debug)]
+-pub struct ChatReply<T> {
+-    /// Final text or decoded value.
+-    pub output: T,
+-    /// Aggregate usage across the run.
+-    pub usage: Usage,
+-    /// Completed requests of the accepted attempt, in order.
+-    pub completion_calls: Vec<CompletionCall>,
+-}
+-
+-impl<T> ChatReply<T> {
+-    fn direct(response: CompletionResponse, output: T) -> Self {
+-        Self {
+-            output,
+-            usage: response.usage,
+-            completion_calls: vec![CompletionCall {
+-                call_index: 0,
+-                usage: response.usage,
+-                identity: response.identity(),
+-                finish_reason: response.finish_reason(),
+-                raw: response.raw,
+-            }],
+-        }
+-    }
++fn history<'a>(chat: &'a Option<&mut Chat>) -> &'a [Arc<Message>] {
++    chat.as_ref().map_or(&[], |chat| chat.history.as_slice())
+ }
+
+-impl<M> Chat<M> {
+-    /// Continue directly on `model` without carrying tools or agent policy forward.
+-    pub fn on(self, model: impl Into<DynModel<Completion>>) -> Chat<DynModel<Completion>> {
+-        Chat {
+-            destination: model.into(),
+-            history: self.history,
+-        }
++impl<'a> Question<'a> {
++    fn direct(self) -> (CompletionRequest, Arc<Message>, Option<&'a mut Chat>) {
++        let prompt = Arc::new(self.prompt);
++        let request = CompletionRequest::from(Vec::<Message>::new())
++            .messages(history(&self.chat).iter().chain([&prompt]).cloned());
++        (request, prompt, self.chat)
+     }
+
+-    /// Continue with this agent's tools and policy. Explicit history bypasses
+-    /// the memory store, even when empty.
+-    pub fn delegate(self, agent: Agent) -> Chat<Agent> {
+-        Chat {
+-            destination: agent,
+-            history: self.history,
+-        }
+-    }
+-
+-    /// Consume the transcript, copying only messages still shared with another owner.
+-    pub fn into_messages(self) -> Vec<Message> {
+-        self.history.into_iter().map(Arc::unwrap_or_clone).collect()
++    fn start<O>(
++        self,
++        run: impl FnOnce(Message) -> AgentBuilder<Running<O>>,
++    ) -> (AgentBuilder<Running<O>>, Option<&'a mut Chat>) {
++        let mut run = run(self.prompt);
++        run.stage.chat_history = self.chat.as_ref().map(|chat| chat.history.clone());
++        (run, self.chat)
+     }
+ }
+
+@@ -179,185 +228,104 @@ fn final_text(response: &CompletionResponse) -> Result<String, PromptError> {
+     Ok(text)
+ }
+
+-fn request(history: &[Arc<Message>], prompt: &Arc<Message>) -> CompletionRequest {
+-    CompletionRequest::from(Vec::<Message>::new()).messages(history.iter().chain([prompt]).cloned())
+-}
+-
+-async fn typed<T: JsonSchema + DeserializeOwned>(
+-    model: &DynModel<Completion>,
+-    history: &[Arc<Message>],
+-    prompt: &Arc<Message>,
+-) -> Result<(CompletionResponse, T), StructuredOutputError> {
+-    let request = request(history, prompt);
+-    let schema = schema_for!(T);
+-    let response = model
+-        .call(request.output_schema(schema.clone()))
+-        .await
+-        .map_err(PromptError::from)?;
+-    let text = final_text(&response)?;
+-    if let Err(problems) = structured_output::validate_text(Some(schema.as_value()), &text) {
+-        return Err(PromptError::OutputSchemaMismatch {
+-            output: text,
+-            output_tool: None,
+-            problems,
+-            chat_history: history
+-                .iter()
+-                .chain([prompt])
+-                .map(|m| m.as_ref().clone())
+-                .collect(),
+-        }
+-        .into());
+-    }
+-    let output = structured_output::json_in_text(&text).map_err(|error| {
+-        StructuredOutputError::Deserialization {
+-            output: text,
+-            error,
+-        }
+-    })?;
+-    Ok((response, output))
+-}
+-
+-impl Chat<DynModel<Completion>> {
+-    fn commit<T>(
+-        &mut self,
++impl<T> ChatReply<T> {
++    fn direct(
++        chat: Option<&mut Chat>,
+         prompt: Arc<Message>,
+         mut response: CompletionResponse,
+         output: T,
+-    ) -> ChatReply<T> {
+-        let mut assistant = response.head();
+-        assistant.content = std::mem::take(&mut response.choice);
+-        self.history
+-            .extend([prompt, Arc::new(Message::Assistant(assistant))]);
+-        ChatReply::direct(response, output)
+-    }
+-
+-    /// Ask once and append only a complete, nonblank text answer and its prompt.
+-    pub async fn prompt(
+-        &mut self,
+-        input: impl Into<Message>,
+-    ) -> Result<ChatReply<String>, PromptError> {
+-        let prompt = Arc::new(input.into());
+-        let request = request(&self.history, &prompt);
+-        let response = self.destination.call(request).await?;
+-        let output = final_text(&response)?;
+-        Ok(self.commit(prompt, response, output))
+-    }
+-
+-    /// Request native structured output once. Validate and decode the answer
+-    /// before committing the original assistant message, not a reserialization.
+-    pub async fn prompt_typed<T>(
+-        &mut self,
+-        input: impl Into<Message>,
+-    ) -> Result<ChatReply<T>, StructuredOutputError>
+-    where
+-        T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static,
+-    {
+-        let prompt = Arc::new(input.into());
+-        let (response, output) = typed(&self.destination, &self.history, &prompt).await?;
+-        Ok(self.commit(prompt, response, output))
+-    }
+-
+-    /// Forward provisional text in arrival order. Commit the folded response
+-    /// only after the stream ends successfully with a complete text answer.
+-    pub async fn stream_text(
+-        &mut self,
+-        input: impl Into<Message>,
+-        mut display: impl FnMut(&str),
+-    ) -> Result<ChatReply<String>, PromptError> {
+-        let prompt = Arc::new(input.into());
+-        let request = request(&self.history, &prompt);
+-        let mut stream = self.destination.stream(request)?;
+-        while let Some(item) = stream.next().await {
+-            if let Item::Event(StreamEvent::Text { text, .. }) = item? {
+-                display(&text);
+-            }
++    ) -> Self {
++        if let Some(chat) = chat {
++            let mut assistant = response.head();
++            assistant.content = std::mem::take(&mut response.choice);
++            chat.history
++                .extend([prompt, Arc::new(Message::Assistant(assistant))]);
+         }
+-        let response = stream.finish().await?;
+-        let output = final_text(&response)?;
+-        Ok(self.commit(prompt, response, output))
+-    }
+-}
+-
+-impl AgentBuilder {
+-    /// Build an agent with an empty caller-owned transcript instead of using a store.
+-    pub fn build_chat(self) -> Chat<Agent> {
+-        Chat {
+-            destination: self.build(),
+-            history: Vec::new(),
++        Self {
++            output,
++            usage: response.usage,
++            completion_calls: vec![CompletionCall {
++                call_index: 0,
++                usage: response.usage,
++                identity: response.identity(),
++                finish_reason: response.finish_reason(),
++                raw: response.raw,
++            }],
+         }
+     }
+-}
+-
+-impl Chat<Agent> {
+-    fn start<O>(&self, mut run: AgentBuilder<Running<O>>) -> AgentBuilder<Running<O>> {
+-        run.stage.chat_history = Some(self.history.clone());
+-        run
+-    }
+
+-    fn text(&mut self, reply: PromptResponse) -> ChatReply<String> {
+-        self.commit(
+-            reply.output(),
+-            reply.usage,
+-            reply.completion_calls,
+-            reply.messages,
+-        )
+-    }
+-
+-    fn commit<T>(
+-        &mut self,
++    fn commit(
++        chat: Option<&mut Chat>,
+         output: T,
+         usage: Usage,
+         completion_calls: Vec<CompletionCall>,
+         messages: Vec<Message>,
+-    ) -> ChatReply<T> {
+-        self.history.extend(messages.into_iter().map(Arc::new));
+-        ChatReply {
++    ) -> Self {
++        if let Some(chat) = chat {
++            chat.history.extend(messages.into_iter().map(Arc::new));
++        }
++        Self {
+             output,
+             usage,
+             completion_calls,
+         }
+     }
++}
+
+-    /// Run a prompt with the current agent's defaults.
+-    pub async fn prompt(
+-        &mut self,
+-        input: impl Into<Message>,
+-    ) -> Result<ChatReply<String>, PromptError> {
+-        let reply = self.start(self.destination.prompt(input)).await?;
+-        Ok(self.text(reply))
++impl ChatReply<String> {
++    fn text(chat: Option<&mut Chat>, reply: PromptResponse) -> Self {
++        Self::commit(
++            chat,
++            reply.output(),
++            reply.usage,
++            reply.completion_calls,
++            reply.messages,
++        )
+     }
++}
+
+-    /// Run a structured prompt. Append only after deserialization succeeds.
+-    pub async fn prompt_typed<T>(
+-        &mut self,
+-        input: impl Into<Message>,
+-    ) -> Result<ChatReply<T>, StructuredOutputError>
++impl Agent {
++    /// Run with the agent's grants and defaults. Without [`Chat::next`], use
++    /// any configured memory store.
++    pub fn ask<'a>(
++        &self,
++        input: impl Into<Question<'a>>,
++    ) -> impl Future<Output = Result<ChatReply<String>, PromptError>> + WasmCompatSend + 'a {
++        let (run, chat) = input.into().start(|prompt| self.prompt(prompt));
++        async move { Ok(ChatReply::text(chat, run.await?)) }
++    }
++
++    /// Run [`Self::prompt_typed`] in native mode, not the `submit` tool protocol.
++    /// Commit only after decoding and settlement.
++    pub fn extract<'a, T>(
++        &self,
++        input: impl Into<Question<'a>>,
++    ) -> impl Future<Output = Result<ChatReply<T>, StructuredOutputError>> + WasmCompatSend + 'a
+     where
+         T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static,
+     {
+-        let reply = self
+-            .start(self.destination.prompt_typed::<T>(input))
+-            .await?;
+-        Ok(self.commit(
+-            reply.output,
+-            reply.usage,
+-            reply.completion_calls,
+-            reply.messages,
+-        ))
++        let (run, chat) = input.into().start(|prompt| self.prompt_typed::<T>(prompt));
++        async move {
++            let reply = run.await?;
++            Ok(ChatReply::commit(
++                chat,
++                reply.output,
++                reply.usage,
++                reply.completion_calls,
++                reply.messages,
++            ))
++        }
+     }
+
+     /// Display provisional text, including fragments preceding tools or failures.
+     /// Commit only once [`AgentBuilder::stream_text`] returns successfully.
+-    pub async fn stream_text(
+-        &mut self,
+-        input: impl Into<Message>,
+-        display: impl FnMut(&str),
+-    ) -> Result<ChatReply<String>, PromptError> {
+-        let reply = self
+-            .start(self.destination.prompt(input))
+-            .stream_text(display)
+-            .await?;
+-        Ok(self.text(reply))
++    pub fn stream_text<'a>(
++        &self,
++        input: impl Into<Question<'a>>,
++        display: impl FnMut(&str) + 'a,
++    ) -> impl Future<Output = Result<ChatReply<String>, PromptError>> + 'a {
++        let (run, chat) = input.into().start(|prompt| self.prompt(prompt));
++        async move { Ok(ChatReply::text(chat, run.stream_text(display).await?)) }
+     }
+ }
+
+diff --git a/crates/rig-agent/src/agent/chat/tests.rs b/crates/rig-agent/src/agent/chat/tests.rs
+index 71be16df9..0e76f6c7f 100644
+--- a/crates/rig-agent/src/agent/chat/tests.rs
++++ b/crates/rig-agent/src/agent/chat/tests.rs
+@@ -10,7 +10,7 @@ use rig_memory::{MemoryStore, Store};
+ use tokio::sync::Notify;
+
+ use crate::{
+-    Agent, AgentBuilder, AgentHook, HookContext,
++    Agent, AgentBuilder, AgentHook, Chat, HookContext, ModelExt,
+     agent::{HookAction, RunSettled, RunStart},
+     completion::StructuredOutputError,
+ };
+@@ -29,24 +29,26 @@ async fn only_decoded_exchanges_survive_and_the_store_is_not_used() {
+         MockTurn::text(r#"{"value":"127.0.0.1"}"#).with_usage(usage),
+         MockTurn::error("offline"),
+     ]);
+-    let mut chat = AgentBuilder::new(model.clone())
++    let agent = AgentBuilder::new(model.clone())
+         .max_output_retries(0)
+         .memory(store.clone())
+         // A read of this invalid log would fail before reaching the model.
+         .conversation("invalid/log")
+-        .build_chat();
+-    drop(chat.prompt("unpolled"));
++        .build();
++    let mut chat = Chat::default();
++    drop(agent.ask(chat.next("unpolled")));
+     assert_eq!(model.request_count(), 0);
++    assert!(chat.history.is_empty());
+     assert!(matches!(
+-        chat.prompt_typed::<Address>("first").await,
++        agent.extract::<Address>(chat.next("first")).await,
+         Err(StructuredOutputError::Deserialization { .. })
+     ));
+     assert!(chat.history.is_empty());
+-    let typed = chat
+-        .prompt_typed::<Address>("second")
++    let typed = agent
++        .extract::<Address>(chat.next("second"))
+         .await
+         .expect("a valid address");
+-    assert!(chat.prompt("third").await.is_err());
++    assert!(agent.ask(chat.next("third")).await.is_err());
+     assert!(typed.output.value.is_loopback());
+     assert_eq!(typed.usage, usage);
+     assert_eq!(typed.completion_calls.len(), 1);
+@@ -64,6 +66,11 @@ async fn only_decoded_exchanges_survive_and_the_store_is_not_used() {
+         [1, 1, 3]
+     );
+     assert!(store.logs().expect("logs").is_empty());
++    assert!(matches!(
++        agent.ask("no explicit history").await,
++        Err(crate::completion::PromptError::Memory { .. })
++    ));
++    assert_eq!(model.request_count(), 3);
+ }
+
+ struct SharedPrompt(Arc<OnceLock<Arc<Message>>>);
+@@ -85,17 +92,18 @@ impl AgentHook for SharedPrompt {
+ #[tokio::test]
+ async fn shares_committed_messages_and_switches_agents_without_losing_the_receipt() {
+     let first = Arc::default();
+-    let mut chat = AgentBuilder::new(Model::from_turns([
++    let agent = AgentBuilder::new(Model::from_turns([
+         MockTurn::text("one"),
+         MockTurn::text("two"),
+     ]))
+     .add_hook(SharedPrompt(Arc::clone(&first)))
+-    .build_chat();
+-    let reply = chat.prompt("original").await.expect("first turn");
++    .build();
++    let mut chat = Chat::default();
++    let reply = agent.ask(chat.next("original")).await.expect("first turn");
+     first
+         .set(chat.history.first().expect("prompt").clone())
+         .expect("first turn");
+-    chat.prompt("more").await.expect("second turn");
++    agent.ask(chat.next("more")).await.expect("second turn");
+     let stream = Model::from_stream_turns([
+         [
+             MockStreamEvent::text("discard"),
+@@ -106,15 +114,16 @@ async fn shares_committed_messages_and_switches_agents_without_losing_the_receip
+             MockStreamEvent::final_response_with_total_tokens(7),
+         ],
+     ]);
+-    let mut chat = chat.delegate(Agent::new(stream.clone()));
++    let agent = Agent::new(stream.clone());
+     let mut seen = String::new();
+     assert!(
+-        chat.stream_text("failed", |s| seen.push_str(s))
++        agent
++            .stream_text(chat.next("failed"), |s| seen.push_str(s))
+             .await
+             .is_err()
+     );
+-    let last = chat
+-        .stream_text("last", |s| seen.push_str(s))
++    let last = agent
++        .stream_text(chat.next("last"), |s| seen.push_str(s))
+         .await
+         .expect("complete");
+     assert_eq!(seen, "discardkeep");
+@@ -148,14 +157,31 @@ async fn dropping_during_settlement_does_not_commit_visible_text() {
+         MockStreamEvent::final_response_with_default_usage(),
+     ]]);
+     let gate = Arc::new(Notify::new());
+-    let mut chat = AgentBuilder::new(model)
++    let agent = AgentBuilder::new(model)
+         .add_hook(HoldSettlement(gate.clone()))
+-        .build_chat();
++        .build();
++    let mut chat = Chat::default();
+     let mut seen = String::new();
+     tokio::select! {
+         _ = gate.notified() => {},
+-        _ = chat.stream_text("drop", |s| seen.push_str(s)) => panic!("settlement was not held"),
++        _ = agent.stream_text(chat.next("drop"), |s| seen.push_str(s)) => panic!("settlement was not held"),
+     }
+     assert_eq!(seen, "visible");
+     assert!(chat.history.is_empty());
+ }
++
++#[test]
++fn standalone_futures_own_the_question_and_destination() {
++    fn owned(_: impl Future + rig_core::wasm_compat::WasmCompatSend + 'static) {}
++    let input = String::from("temporary");
++    let model = Model::text("unused");
++    let mut chat = Chat::default();
++    drop(model.ask(chat.next(input.as_str())));
++    assert!(chat.history.is_empty());
++    owned(model.ask(input.as_str()));
++    owned(model.extract::<Address>(input.as_str()));
++    let agent = Agent::new(model.clone());
++    owned(agent.ask(input.as_str()));
++    owned(agent.extract::<Address>(input.as_str()));
++    assert_eq!(model.request_count(), 0);
++}
+diff --git a/crates/rig-agent/src/agent/completion.rs b/crates/rig-agent/src/agent/completion.rs
+index 18b4ba8c9..75441a3f7 100644
+--- a/crates/rig-agent/src/agent/completion.rs
++++ b/crates/rig-agent/src/agent/completion.rs
+@@ -576,7 +576,13 @@ impl Agent {
+     where
+         T: JsonSchema + DeserializeOwned + WasmCompatSend,
+     {
+-        AgentBuilder::<Running<TypedOutput<T>>>::native(self, prompt)
++        let mut run = self.prompt(prompt);
++        let spec = run.config.spec_mut();
++        spec.output_schema = Some(rig_core::completion::OutputSchema::new(
++            schemars::schema_for!(T),
++        ));
++        spec.output_mode = super::OutputMode::Native;
++        run.typed()
+     }
+ }
+
+diff --git a/crates/rig-agent/src/agent/engine.rs b/crates/rig-agent/src/agent/engine.rs
+index 7d82e4839..777ae2a09 100644
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -39,7 +39,7 @@ use super::{
+     telemetry::{build_chat_span, new_execute_tool_span},
+ };
+ use crate::run::{
+-    AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall,
++    AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, OutputMode, PendingToolCall,
+     response::{CompletionCall, PromptResponse, output_content},
+     streamed::{StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent},
+ };
+@@ -67,7 +67,7 @@ pub(crate) enum DriveItem {
+
+ /// Keep the driver independent of the Rust type the caller wants back.
+ pub(super) trait Accept: WasmCompatSend {
+-    fn accept(&mut self, response: &PromptResponse) -> bool;
++    fn accept(&mut self, response: &PromptResponse, mode: &OutputMode) -> bool;
+ }
+
+ pub(super) enum Medium<'a> {
+@@ -528,7 +528,9 @@ pub(super) fn drive_agent(
+                 }
+                 AgentRunStep::Done(response) => {
+                     flush_entries!();
+-                    if let Medium::Unary(Some(reader)) = medium && !reader.accept(&response) {
++                    if let Medium::Unary(Some(reader)) = medium
++                        && !reader.accept(&response, &runner.config.spec.output_mode)
++                    {
+                         // A custom deserializer can include model content in its error.
+                         fail!(PromptError::Provider(ProviderError::Response(
+                             "structured output rejected".to_owned(),
+diff --git a/crates/rig-agent/src/agent/mod.rs b/crates/rig-agent/src/agent/mod.rs
+index 32faacdc9..bc45404cc 100644
+--- a/crates/rig-agent/src/agent/mod.rs
++++ b/crates/rig-agent/src/agent/mod.rs
+@@ -36,7 +36,7 @@ pub use crate::run::{
+     AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, OutputMode, PendingToolCall, TurnTools,
+ };
+ pub use builder::Building;
+-pub use chat::{Chat, ChatReply, ModelExt};
++pub use chat::{Chat, ChatReply, ModelExt, Question};
+ pub use completion::Agent;
+ pub(crate) use completion::register_generated;
+ pub use hook::{
+diff --git a/crates/rig-agent/src/agent/typed.rs b/crates/rig-agent/src/agent/typed.rs
+index ca9cd84d1..e585139ec 100644
+--- a/crates/rig-agent/src/agent/typed.rs
++++ b/crates/rig-agent/src/agent/typed.rs
+@@ -11,7 +11,7 @@
+
+ use std::{future::IntoFuture, marker::PhantomData};
+
+-use schemars::{JsonSchema, schema_for};
++use schemars::JsonSchema;
+ use serde::de::DeserializeOwned;
+ use serde::{Deserialize, Serialize};
+
+@@ -19,11 +19,11 @@ use rig_core::structured_output;
+ use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
+ use tracing_futures::Instrument;
+
+-use super::{Agent, AgentBuilder, Running, engine::Accept};
++use super::{AgentBuilder, Running, engine::Accept};
+ use crate::{
+     completion::{Message, StructuredOutputError, Usage},
++    run::OutputMode,
+     run::response::{CompletionCall, PromptResponse},
+-    run::{OutputMode, spec::UnhandledInvalidToolCall},
+ };
+
+ /// A typed run's response: the deserialized value plus the accepted attempt's
+@@ -65,78 +65,40 @@ impl<T> TypedPromptResponse<T> {
+     }
+ }
+
+-/// How a typed run recovers `T` from the final [`PromptResponse`].
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-enum OutputSource {
+-    /// Parse the model's final text; tolerate prose or fences around the JSON.
+-    Native,
+-    /// Prefer output-tool arguments, accepting whole JSON text as a fallback.
+-    OutputTool,
+-}
+-
+ /// Keep the decoded value or its diagnostic with the caller while the engine settles.
+-struct Reader<T> {
+-    source: OutputSource,
+-    output: Option<Result<T, StructuredOutputError>>,
+-}
+-
+-impl<T: DeserializeOwned + WasmCompatSend> Accept for Reader<T> {
+-    fn accept(&mut self, response: &PromptResponse) -> bool {
+-        self.output
+-            .insert(recover_output(response, self.source))
+-            .is_ok()
++impl<T: DeserializeOwned + WasmCompatSend> Accept for Option<Result<T, StructuredOutputError>> {
++    fn accept(&mut self, response: &PromptResponse, mode: &OutputMode) -> bool {
++        let result = if *mode == OutputMode::Tool {
++            decode_submission(response)
++        } else {
++            decode_text(response.output())
++        };
++        self.insert(result).is_ok()
+     }
+ }
+
+-/// The typed-output state of an `AgentBuilder<Running>`: how `T` is recovered from the
+-/// accepted response and how many failed attempts are retried.
++/// Retry budget for a run that decodes the accepted response as `T`.
+ #[derive(Debug)]
+ pub struct TypedOutput<T> {
+-    source: OutputSource,
+     retries: usize,
+     _t: PhantomData<fn() -> T>,
+ }
+
+-/// A run that deserializes its accepted output as `T`.
+-///
+-/// Configure it with the same setters as `AgentBuilder<Running>`, then `.await` it for
+-/// a [`TypedPromptResponse<T>`]. With a [`retries`](AgentBuilder::retries) budget, a
+-/// failed attempt (run error, empty output, unparseable output) is retried
+-/// from scratch; usage accumulates across attempts.
+-impl<T> AgentBuilder<Running<TypedOutput<T>>>
+-where
+-    T: JsonSchema + DeserializeOwned + WasmCompatSend,
+-{
+-    /// A native-mode typed run: the schema for `T` is the run's structured
+-    /// output schema and the model's final text is parsed as `T`.
+-    pub(crate) fn native(agent: &Agent, prompt: impl Into<Message>) -> Self {
+-        let mut runner = AgentBuilder::from_agent(agent, prompt);
+-        runner.config.spec_mut().output_schema =
+-            Some(rig_core::completion::OutputSchema::new(schema_for!(T)));
+-        // Native typed prompting parses final text rather than requiring an output call.
+-        runner.config.spec_mut().output_mode = OutputMode::Native;
+-        Self::from_runner(runner, OutputSource::Native)
+-    }
+-
+-    /// An output-tool typed run over an already configured runner: the value
+-    /// is the arguments of the run's output tool call. Unhandled invalid tool
+-    /// calls are ignored rather than failing the run.
+-    pub(crate) fn output_tool(runner: AgentBuilder<Running>) -> Self {
+-        Self::from_runner(
+-            runner.unhandled_invalid_tool_call(UnhandledInvalidToolCall::Ignore),
+-            OutputSource::OutputTool,
+-        )
+-    }
+-
+-    fn from_runner(runner: AgentBuilder<Running>, source: OutputSource) -> Self {
+-        let output = TypedOutput {
+-            source,
++impl AgentBuilder<Running> {
++    /// Decode using the configured output mode, before the driver saves to memory.
++    pub(crate) fn typed<T>(self) -> AgentBuilder<Running<TypedOutput<T>>> {
++        self.replace_output(TypedOutput {
+             retries: 0,
+             _t: PhantomData,
+-        };
+-        runner.replace_output(output).0
++        })
++        .0
+     }
++}
+
++impl<T> AgentBuilder<Running<TypedOutput<T>>>
++where
++    T: JsonSchema + DeserializeOwned + WasmCompatSend,
++{
+     /// Retry a failed attempt up to `retries` more times. An attempt fails when
+     /// the run errors, produces no output, or produces output that does not
+     /// parse as `T`. Usage accumulates across attempts. A decoding failure
+@@ -151,12 +113,7 @@ where
+         self,
+         ambient: tracing::Span,
+     ) -> Result<TypedPromptResponse<T>, StructuredOutputError> {
+-        let (
+-            mut runner,
+-            TypedOutput {
+-                source, retries, ..
+-            },
+-        ) = self.replace_output(());
++        let (mut runner, TypedOutput { retries, .. }) = self.replace_output(());
+         let mut usage = Usage::default();
+         let mut attempt = 0;
+
+@@ -168,10 +125,7 @@ where
+                 );
+             }
+             let next = (attempt < retries).then(|| runner.clone());
+-            let mut reader = Reader {
+-                source,
+-                output: None,
+-            };
++            let mut reader: Option<Result<T, StructuredOutputError>> = None;
+             let result = runner.run_under(ambient.clone(), Some(&mut reader)).await;
+             let attempt_usage = match &result {
+                 Ok(response) => response.usage,
+@@ -181,7 +135,7 @@ where
+             if attempt_usage != Usage::default() {
+                 usage += attempt_usage;
+             }
+-            let outcome = match (reader.output, result) {
++            let outcome = match (reader, result) {
+                 (Some(Err(error)), _) => Err(error),
+                 (_, Err((err, _))) => Err(err.into()),
+                 (None, Ok(_)) => Err(StructuredOutputError::EmptyResponse),
+@@ -204,42 +158,38 @@ where
+     }
+ }
+
+-/// Recover `T` before accepting a response.
+-fn recover_output<T: DeserializeOwned>(
++/// Decode native text, tolerating prose and fences around the value.
++pub(super) fn decode_text<T: DeserializeOwned>(output: String) -> Result<T, StructuredOutputError> {
++    if output.is_empty() {
++        return Err(StructuredOutputError::EmptyResponse);
++    }
++    structured_output::json_in_text(&output)
++        .map_err(|error| StructuredOutputError::Deserialization { output, error })
++}
++
++fn decode_submission<T: DeserializeOwned>(
+     response: &PromptResponse,
+-    source: OutputSource,
+ ) -> Result<T, StructuredOutputError> {
+     let output = response.output();
+-    match source {
+-        OutputSource::Native => {
+-            if output.is_empty() {
+-                return Err(StructuredOutputError::EmptyResponse);
++    // A whole JSON answer is the run's output too: the protocol accepts
++    // schema-valid text, and a model that rejects forced tool choice
++    // answers in native structured output instead of calling the tool.
++    match response.output_tool_calls() {
++        0 => serde_json::from_str(output.trim()).map_err(|_| {
++            tracing::warn!(
++                "The submit tool was not called. If this happens more than once, please ensure the model you are using is powerful enough to reliably call tools."
++            );
++            StructuredOutputError::EmptyResponse
++        }),
++        submissions => {
++            if submissions > 1 {
++                tracing::warn!(
++                    "Multiple submit calls detected, using the first one. Providers / agents should only ensure one submit call."
++                );
+             }
+-            structured_output::json_in_text(&output)
++            serde_json::from_str(&output)
+                 .map_err(|error| StructuredOutputError::Deserialization { output, error })
+         }
+-        OutputSource::OutputTool => {
+-            // A whole JSON answer is the run's output too: the protocol accepts
+-            // schema-valid text, and a model that rejects forced tool choice
+-            // answers in native structured output instead of calling the tool.
+-            match response.output_tool_calls() {
+-                0 => serde_json::from_str(output.trim()).map_err(|_| {
+-                    tracing::warn!(
+-                        "The submit tool was not called. If this happens more than once, please ensure the model you are using is powerful enough to reliably call tools."
+-                    );
+-                    StructuredOutputError::EmptyResponse
+-                }),
+-                submissions => {
+-                    if submissions > 1 {
+-                        tracing::warn!(
+-                            "Multiple submit calls detected, using the first one. Providers / agents should only ensure one submit call."
+-                        );
+-                    }
+-                    serde_json::from_str(&output)
+-                        .map_err(|error| StructuredOutputError::Deserialization { output, error })
+-                }
+-            }
+-        }
+     }
+ }
+
+diff --git a/crates/rig-agent/src/extractor.rs b/crates/rig-agent/src/extractor.rs
+index fecc7ee1e..0b8f0d971 100644
+--- a/crates/rig-agent/src/extractor.rs
++++ b/crates/rig-agent/src/extractor.rs
+@@ -59,7 +59,10 @@ where
+             "Submit the structured data you extracted from the provided text.",
+             false,
+         );
+-        AgentBuilder::<Running<TypedOutput<T>>>::output_tool(runner).retries(self.retries)
++        runner
++            .unhandled_invalid_tool_call(crate::run::spec::UnhandledInvalidToolCall::Ignore)
++            .typed::<T>()
++            .retries(self.retries)
+     }
+
+     /// Append instructions to the extractor's preamble. The extraction
+diff --git a/crates/rig-agent/src/prelude.rs b/crates/rig-agent/src/prelude.rs
+index 3e7057093..43abf32e2 100644
+--- a/crates/rig-agent/src/prelude.rs
++++ b/crates/rig-agent/src/prelude.rs
+@@ -10,8 +10,8 @@
+ //! ```
+
+ pub use crate::agent::{
+-    Agent, AgentBuilder, AgentHook, HookAction, HookContext, ModelExt, ModelRef, ModelSelection,
+-    MultiTurnStreamItem, RunEvents,
++    Agent, AgentBuilder, AgentHook, Chat, HookAction, HookContext, ModelExt, ModelRef,
++    ModelSelection, MultiTurnStreamItem, RunEvents,
+ };
+ pub use crate::completion::{Message, PromptError, StructuredOutputError};
+ pub use crate::tool::{Tool, ToolSet};
+diff --git a/crates/rig-agent/tests/integration/model_chat.rs b/crates/rig-agent/tests/integration/model_chat.rs
+index d6bdb2387..f65daaeec 100644
+--- a/crates/rig-agent/tests/integration/model_chat.rs
++++ b/crates/rig-agent/tests/integration/model_chat.rs
+@@ -71,21 +71,20 @@ async fn switching_moves_history_not_tool_grants_or_schema() -> Result<()> {
+         Ok(d.code)
+     })?;
+     let agent = delegated.clone().with_tool(lookup).max_turns(2).build();
+-    let mut chat = direct.clone().chat();
+-    chat.prompt("first").await?;
++    let mut chat = Chat::default();
++    direct.ask(chat.next("first")).await?;
+     let first = chat.history.first().context("first prompt")?.clone();
+-    let mut chat = chat.delegate(agent);
+-    let receipt = chat.prompt("lookup").await?;
++    let receipt = agent.ask(chat.next("lookup")).await?;
+     ensure!(receipt.completion_calls.len() == 2 && chat.history.len() == 6);
+-    let mut chat = chat.on(direct.clone().erase());
++    let specialist = direct.clone().erase();
+     ensure!(matches!(
+-        chat.prompt_typed::<Decision>("reject").await,
++        specialist.extract::<Decision>(chat.next("reject")).await,
+         Err(StructuredOutputError::Prompt(
+             PromptError::OutputSchemaMismatch { .. }
+         ))
+     ));
+     ensure!(chat.history.len() == 6 && direct.request_count() == 2);
+-    let decision = chat.prompt_typed::<Decision>("retry").await?;
++    let decision = specialist.extract::<Decision>(chat.next("retry")).await?;
+     ensure!(decision.output.code == 9);
+     let requests = direct.requests();
+     let last = requests.last().context("retry request")?;
+@@ -101,16 +100,16 @@ async fn switching_moves_history_not_tool_grants_or_schema() -> Result<()> {
+             Event::final_response_with_total_tokens(5),
+         ],
+     ]);
+-    let mut chat = chat.on(streamed.clone());
+     let mut seen = Vec::new();
+     ensure!(
+-        chat.stream_text("failed", |s| seen.push(s.to_owned()))
++        streamed
++            .stream_text(chat.next("failed"), |s| seen.push(s.to_owned()))
+             .await
+             .is_err()
+     );
+     ensure!(chat.history.len() == 8);
+-    let answer = chat
+-        .stream_text("last", |s| seen.push(s.to_owned()))
++    let answer = streamed
++        .stream_text(chat.next("last"), |s| seen.push(s.to_owned()))
+         .await?;
+     ensure!(seen == ["prefix", "é", "é"] && answer.output == "éé");
+     ensure!(answer.usage.total_tokens == Some(5));
+@@ -147,16 +146,17 @@ impl Transport<MockScript> for HoldsTail {
+
+ #[tokio::test]
+ async fn dropping_a_live_direct_stream_commits_neither_side() -> Result<()> {
+-    let mut chat = Model::new(MockScript::default(), HoldsTail).chat();
++    let streamed = Model::new(MockScript::default(), HoldsTail);
++    let mut chat = Chat::default();
+     let gate = tokio::sync::Notify::new();
+     tokio::select! {
+         _ = gate.notified() => {},
+-        _ = chat.stream_text("interrupt", |_| gate.notify_one()) => anyhow::bail!("stream completed without a terminal"),
++        _ = streamed.stream_text(chat.next("interrupt"), |_| gate.notify_one()) => anyhow::bail!("stream completed without a terminal"),
+         _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => anyhow::bail!("display blocked on the tail"),
+     }
+     ensure!(chat.history.is_empty());
+     let next = Model::text("answer");
+-    chat.on(next.clone()).prompt("next").await?;
++    next.ask(chat.next("next")).await?;
+     let requests = next.requests();
+     let sent = requests.first().context("new request")?;
+     ensure!(
+diff --git a/src/lib.rs b/src/lib.rs
+index 02a4eec46..75834182a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -134,7 +134,7 @@ pub mod prelude {
+     pub use crate::tool::{Tool, ToolContext};
+     #[cfg(feature = "agent")]
+     pub use rig_agent::prelude::{
+-        Agent, AgentBuilder, ModelExt, MultiTurnStreamItem, PromptError, RunEvents,
++        Agent, AgentBuilder, Chat, ModelExt, MultiTurnStreamItem, PromptError, RunEvents,
+         StructuredOutputError, ToolSet,
+     };
+     pub use rig_core::prelude::*;

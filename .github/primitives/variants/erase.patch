@@ -1,0 +1,398 @@
+diff --git a/crates/rig-agent/src/agent/chat.rs b/crates/rig-agent/src/agent/chat.rs
+index 82e0041a1..267a17f0f 100644
+--- a/crates/rig-agent/src/agent/chat.rs
++++ b/crates/rig-agent/src/agent/chat.rs
+@@ -6,6 +6,7 @@ use futures::StreamExt;
+ use rig_core::{
+     DynModel,
+     completion::{CompletionRequest, CompletionResponse, Usage},
++    driver::Execute,
+     error::ProviderError,
+     message::{Message, StopReason, turn_failure},
+     operation::Completion,
+@@ -17,7 +18,7 @@ use rig_core::{
+ use schemars::{JsonSchema, schema_for};
+ use serde::de::DeserializeOwned;
+
+-use super::{Agent, AgentBuilder, CompletionCall, PromptResponse, Running};
++use super::{Agent, AgentBuilder, CompletionCall, PromptResponse, Running, TypedPromptResponse};
+ use crate::completion::{PromptError, StructuredOutputError};
+
+ /// Direct prompts and explicit tool grants for concrete and erased completion models.
+@@ -33,19 +34,16 @@ use crate::completion::{PromptError, StructuredOutputError};
+ /// # Ok(())
+ /// # }
+ /// ```
+-pub trait ModelExt: Into<DynModel<Completion>> {
++pub trait ModelExt: Execute<Completion> + Into<DynModel<Completion>> {
+     /// Ask once, without history. Reject incomplete, failed or blank text answers.
+     fn ask(
+         &self,
+         input: impl Into<Message>,
+     ) -> impl Future<Output = Result<ChatReply<String>, PromptError>> + WasmCompatSend + 'static
+-    where
+-        Self: Clone,
+     {
+-        let model = self.clone().into();
+-        let request = CompletionRequest::new(input);
++        let call = self.clone().execute(CompletionRequest::new(input));
+         async move {
+-            let response = model.call(request).await?;
++            let response = call.await?;
+             let output = final_text(&response)?;
+             Ok(ChatReply::direct(response, output))
+         }
+@@ -58,21 +56,20 @@ pub trait ModelExt: Into<DynModel<Completion>> {
+         input: impl Into<Message>,
+     ) -> impl Future<Output = Result<ChatReply<T>, StructuredOutputError>> + WasmCompatSend + 'static
+     where
+-        Self: Clone,
+         T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static,
+     {
+-        let model = self.clone().into();
++        let model = self.clone();
+         let prompt = Arc::new(input.into());
+         async move {
+-            let (response, output) = typed(&model, &[], &prompt).await?;
++            let (response, output) = typed(model, &[], &prompt).await?;
+             Ok(ChatReply::direct(response, output))
+         }
+     }
+
+     /// Start a new transcript. Each prompt sends one logical model request.
+-    fn chat(self) -> Chat<DynModel<Completion>> {
++    fn chat(self) -> Chat<Self> {
+         Chat {
+-            destination: self.into(),
++            destination: self,
+             history: Vec::new(),
+         }
+     }
+@@ -84,7 +81,7 @@ pub trait ModelExt: Into<DynModel<Completion>> {
+     }
+ }
+
+-impl<M: Into<DynModel<Completion>>> ModelExt for M {}
++impl<M: Execute<Completion> + Into<DynModel<Completion>>> ModelExt for M {}
+
+ /// A destination and an explicit transcript. Each turn borrows the chat exclusively.
+ /// Only a successful result appends messages. Dropping a turn cannot undo external effects.
+@@ -136,9 +133,9 @@ impl<T> ChatReply<T> {
+
+ impl<M> Chat<M> {
+     /// Continue directly on `model` without carrying tools or agent policy forward.
+-    pub fn on(self, model: impl Into<DynModel<Completion>>) -> Chat<DynModel<Completion>> {
++    pub fn on<N: ModelExt>(self, model: N) -> Chat<N> {
+         Chat {
+-            destination: model.into(),
++            destination: model,
+             history: self.history,
+         }
+     }
+@@ -184,20 +181,20 @@ fn request(history: &[Arc<Message>], prompt: &Arc<Message>) -> CompletionRequest
+ }
+
+ async fn typed<T: JsonSchema + DeserializeOwned>(
+-    model: &DynModel<Completion>,
++    model: impl ModelExt,
+     history: &[Arc<Message>],
+     prompt: &Arc<Message>,
+ ) -> Result<(CompletionResponse, T), StructuredOutputError> {
+     let request = request(history, prompt);
+     let schema = schema_for!(T);
+     let response = model
+-        .call(request.output_schema(schema.clone()))
++        .execute(request.output_schema(schema.clone()))
+         .await
+         .map_err(PromptError::from)?;
+-    let text = final_text(&response)?;
+-    if let Err(problems) = structured_output::validate_text(Some(schema.as_value()), &text) {
++    let output = final_text(&response)?;
++    if let Err(problems) = structured_output::validate_text(Some(schema.as_value()), &output) {
+         return Err(PromptError::OutputSchemaMismatch {
+-            output: text,
++            output,
+             output_tool: None,
+             problems,
+             chat_history: history
+@@ -208,16 +205,12 @@ async fn typed<T: JsonSchema + DeserializeOwned>(
+         }
+         .into());
+     }
+-    let output = structured_output::json_in_text(&text).map_err(|error| {
+-        StructuredOutputError::Deserialization {
+-            output: text,
+-            error,
+-        }
+-    })?;
++    let output = structured_output::json_in_text(&output)
++        .map_err(|error| StructuredOutputError::Deserialization { output, error })?;
+     Ok((response, output))
+ }
+
+-impl Chat<DynModel<Completion>> {
++impl<M: ModelExt> Chat<M> {
+     fn commit<T>(
+         &mut self,
+         prompt: Arc<Message>,
+@@ -238,7 +231,7 @@ impl Chat<DynModel<Completion>> {
+     ) -> Result<ChatReply<String>, PromptError> {
+         let prompt = Arc::new(input.into());
+         let request = request(&self.history, &prompt);
+-        let response = self.destination.call(request).await?;
++        let response = self.destination.clone().execute(request).await?;
+         let output = final_text(&response)?;
+         Ok(self.commit(prompt, response, output))
+     }
+@@ -253,7 +246,7 @@ impl Chat<DynModel<Completion>> {
+         T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static,
+     {
+         let prompt = Arc::new(input.into());
+-        let (response, output) = typed(&self.destination, &self.history, &prompt).await?;
++        let (response, output) = typed(self.destination.clone(), &self.history, &prompt).await?;
+         Ok(self.commit(prompt, response, output))
+     }
+
+@@ -295,26 +288,21 @@ impl Chat<Agent> {
+     }
+
+     fn text(&mut self, reply: PromptResponse) -> ChatReply<String> {
+-        self.commit(
+-            reply.output(),
+-            reply.usage,
+-            reply.completion_calls,
+-            reply.messages,
+-        )
++        self.commit(TypedPromptResponse {
++            output: reply.output(),
++            usage: reply.usage,
++            completion_calls: reply.completion_calls,
++            messages: reply.messages,
++        })
+     }
+
+-    fn commit<T>(
+-        &mut self,
+-        output: T,
+-        usage: Usage,
+-        completion_calls: Vec<CompletionCall>,
+-        messages: Vec<Message>,
+-    ) -> ChatReply<T> {
+-        self.history.extend(messages.into_iter().map(Arc::new));
++    fn commit<T>(&mut self, reply: TypedPromptResponse<T>) -> ChatReply<T> {
++        self.history
++            .extend(reply.messages.into_iter().map(Arc::new));
+         ChatReply {
+-            output,
+-            usage,
+-            completion_calls,
++            output: reply.output,
++            usage: reply.usage,
++            completion_calls: reply.completion_calls,
+         }
+     }
+
+@@ -338,12 +326,7 @@ impl Chat<Agent> {
+         let reply = self
+             .start(self.destination.prompt_typed::<T>(input))
+             .await?;
+-        Ok(self.commit(
+-            reply.output,
+-            reply.usage,
+-            reply.completion_calls,
+-            reply.messages,
+-        ))
++        Ok(self.commit(reply))
+     }
+
+     /// Display provisional text, including fragments preceding tools or failures.
+diff --git a/crates/rig-core/src/driver.rs b/crates/rig-core/src/driver.rs
+index da8606e83..51901eb58 100644
+--- a/crates/rig-core/src/driver.rs
++++ b/crates/rig-core/src/driver.rs
+@@ -17,6 +17,7 @@
+ //! # }
+ //! ```
+
++use std::borrow::Cow;
+ use std::collections::VecDeque;
+ use std::convert::Infallible;
+ use std::future::Future;
+@@ -609,6 +610,33 @@ impl<F: WasmCompatSend + 'static, U: WasmCompatSend + 'static, L: Lane, M: LinkM
+     }
+ }
+
++/// Run an operation without erasing a concrete model.
++pub trait Execute<Op: Operation>: Clone + WasmCompatSend + 'static {
++    /// Prepare and encode now. The driver keeps the model for retries.
++    fn open(
++        model: Cow<'_, Self>,
++        request: Op::Request,
++        exchange: Exchange,
++    ) -> Result<Streamed<Op>, ProviderError>;
++
++    /// Open under the caller's span on first poll and fold the unary reply.
++    fn execute(
++        self,
++        request: Op::Request,
++    ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
++        async move {
++            Self::open(Cow::Owned(self), request, Exchange::new(Mode::Unary))?
++                .finish()
++                .await
++        }
++    }
++
++    /// Encode now and send on first poll.
++    fn stream(&self, request: Op::Request) -> Result<Streamed<Op>, ProviderError> {
++        Self::open(Cow::Borrowed(self), request, Exchange::new(Mode::Streaming))
++    }
++}
++
+ impl<W, T> Model<W, T>
+ where
+     W: Wire,
+@@ -640,11 +668,7 @@ where
+     ) -> impl Future<Output = Result<<W::Op as Operation>::Response, ProviderError>>
+     + WasmCompatSend
+     + 'static {
+-        let request = request.into();
+-        let model = self.clone();
+-        // Open under the caller's span when the future is first polled.
+-        let exchange = Exchange::new(Mode::Unary);
+-        async move { model.open(request, exchange)?.finish().await }
++        self.clone().execute(request.into())
+     }
+
+     /// Open a streamed reply. Encoding errors return here; every later
+@@ -654,7 +678,7 @@ where
+         &self,
+         request: impl Into<<W::Op as Operation>::Request>,
+     ) -> Result<Streamed<W::Op>, ProviderError> {
+-        self.open(request.into(), Exchange::new(Mode::Streaming))
++        Execute::stream(self, request.into())
+     }
+
+     /// [`Self::call`], with a failure paired with the request path of the
+@@ -663,7 +687,7 @@ where
+         &self,
+         request: <W::Op as Operation>::Request,
+     ) -> Result<<W::Op as Operation>::Response, (ProviderError, String)> {
+-        self.open(request, Exchange::new(Mode::Unary))
++        Self::open(Cow::Borrowed(self), request, Exchange::new(Mode::Unary))
+             .map_err(|error| (error, String::new()))?
+             .finish_routed()
+             .await
+diff --git a/crates/rig-core/src/driver/dyn_model.rs b/crates/rig-core/src/driver/dyn_model.rs
+index 141f28b80..784ebffea 100644
+--- a/crates/rig-core/src/driver/dyn_model.rs
++++ b/crates/rig-core/src/driver/dyn_model.rs
+@@ -2,14 +2,15 @@
+ //! any model of one operation without naming its wire and transport. A
+ //! [`DynModel`] runs the same driver as the [`Model`] it was made from.
+
++use std::borrow::Cow;
+ use std::fmt;
+ use std::sync::Arc;
+
+-use super::{Exchange, Model, Transport};
++use super::{Exchange, Execute, Model, Transport};
+ use crate::error::ProviderError;
+ use crate::streaming::Streamed;
+ use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
+-use crate::wire::{Capabilities, Descriptor, Mode, Operation, Wire};
++use crate::wire::{Capabilities, Descriptor, Operation, Wire};
+
+ /// Object-safe mirror of the calls a [`Model`] answers, with the wire and
+ /// transport fixed. Private: the only way to reach it is through
+@@ -37,7 +38,7 @@ where
+         request: <W::Op as Operation>::Request,
+         exchange: Exchange,
+     ) -> Result<Streamed<W::Op>, ProviderError> {
+-        Model::open(self, request, exchange)
++        Execute::open(Cow::Borrowed(self), request, exchange)
+     }
+
+     fn dry_run(&self, request: <W::Op as Operation>::Request) -> Result<(), ProviderError> {
+@@ -114,6 +115,16 @@ impl<Op: Operation> fmt::Debug for DynModel<Op> {
+     }
+ }
+
++impl<Op: Operation> Execute<Op> for DynModel<Op> {
++    fn open(
++        model: Cow<'_, Self>,
++        request: Op::Request,
++        exchange: Exchange,
++    ) -> Result<Streamed<Op>, ProviderError> {
++        model.open(request, exchange)
++    }
++}
++
+ impl<Op: Operation> DynModel<Op> {
+     /// The wire's provider descriptor name (`"anthropic"`).
+     pub fn name(&self) -> &str {
+@@ -145,15 +156,12 @@ impl<Op: Operation> DynModel<Op> {
+         &self,
+         request: impl Into<Op::Request>,
+     ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
+-        let request = request.into();
+-        let model = self.clone();
+-        let exchange = Exchange::new(Mode::Unary);
+-        async move { model.open(request, exchange)?.finish().await }
++        self.clone().execute(request.into())
+     }
+
+     /// Open a streamed reply; [`Model::stream`] with the model erased.
+     pub fn stream(&self, request: impl Into<Op::Request>) -> Result<Streamed<Op>, ProviderError> {
+-        self.open(request.into(), Exchange::new(Mode::Streaming))
++        Execute::stream(self, request.into())
+     }
+
+     pub(crate) fn open(
+diff --git a/crates/rig-core/src/driver/policy.rs b/crates/rig-core/src/driver/policy.rs
+index 38a420b33..6c0f81551 100644
+--- a/crates/rig-core/src/driver/policy.rs
++++ b/crates/rig-core/src/driver/policy.rs
+@@ -924,16 +924,15 @@ struct Dispatch<W: Wire, T: Transport<W>> {
+     deadline: Option<Timer>,
+ }
+
+-impl<W: Wire, T: Transport<W>> Model<W, T> {
+-    /// Prepare and encode the first attempt now. Sending waits for the first poll.
+-    pub(super) fn open(
+-        &self,
++impl<W: Wire, T: Transport<W>> super::Execute<W::Op> for Model<W, T> {
++    fn open(
++        model: std::borrow::Cow<'_, Self>,
+         request: <W::Op as Operation>::Request,
+         exchange: Exchange,
+     ) -> Result<Streamed<W::Op>, ProviderError> {
+         let mode = exchange.mode;
+-        let describe = self.descriptor(&self.wire);
+-        let raw_request = if self.plan.fallback.is_some() {
++        let describe = model.descriptor(&model.wire);
++        let raw_request = if model.plan.fallback.is_some() {
+             <W::Op as Operation>::clone_request(&request)
+         } else {
+             None
+@@ -945,7 +944,7 @@ impl<W: Wire, T: Transport<W>> Model<W, T> {
+             .unwrap_or_default()
+             .to_owned();
+         let request_telemetry = <W::Op as Operation>::request_telemetry(&request);
+-        let prepared_request = if self.plan.needs_request_clone() {
++        let prepared_request = if model.plan.needs_request_clone() {
+             <W::Op as Operation>::clone_request(&request)
+         } else {
+             None
+@@ -957,9 +956,9 @@ impl<W: Wire, T: Transport<W>> Model<W, T> {
+         // attempt consumes its own fold to produce the response.
+         let mut placeholder_call = Call::with_span(&describe, mode, span.clone());
+         let placeholder_fold = <W::Op as Operation>::fold(&request, &mut placeholder_call);
+-        let payload = self.wire.encode(request, mode)?;
++        let payload = model.wire.encode(request, mode)?;
+         let dispatch = Dispatch {
+-            model: self.clone(),
++            model: model.into_owned(),
+             exchange,
+             call_span: span.clone(),
+             call_id: CallId::next(),

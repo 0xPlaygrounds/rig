@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use crate::SessionLink;
 use crate::activity::{Activity, Redactor, head};
 use crate::api::{
-    Api, ApiError, Credentials, IssueDetails, Mutation, Seen, Session, Started, authorization,
+    Api, ApiError, Credentials, Mutation, Seen, Session, Started, Workflow, authorization,
 };
 use crate::webhook::Prompted;
 
@@ -447,11 +447,11 @@ async fn start<'a>(
             let details = pacer
                 .request(|| api.issue(issue, config.prefetch_issue))
                 .await?;
-            let identifier = (!details.identifier.is_empty()).then(|| details.identifier.clone());
+            let issue_id = details.id.as_deref().unwrap_or_default();
             let mut created = pacer
-                .request(|| api.create_session_on_issue(&details.id, identifier.clone()))
+                .request(|| api.create_session_on_issue(issue_id))
                 .await?;
-            created.started.issue_details = Some(details);
+            created.issue = Some(details);
             created
         }
         Target::Session(id) | Target::Saved(id) => {
@@ -465,18 +465,12 @@ async fn start<'a>(
     pacer.deadline = None;
     let catch_up = matches!(config.target, Target::Session(_));
     let (inbox, unanswered) = Inbox::attach(&mut session, catch_up, config.skip_creation_prompt);
-    let mut started = session.started;
+    let (mut started, issue_id, workflow) = session.open(config.prefetch_issue, &redactor);
     started.exchanged_token = exchanged_token;
-    // Only these two fields survive a refresh. The prompt snapshot belongs to the app.
-    let mut workflow = IssueDetails::default();
-    if let Some(details) = &mut started.issue_details {
-        workflow.viewer_id = details.viewer_id.take();
-        workflow.team_states = std::mem::take(&mut details.team_states);
-    }
     let connected = Connected {
         api,
         config,
-        issue_id: session.issue_id,
+        issue_id,
         workflow,
         keep_existing_plan: catch_up && started.has_plan,
         redactor,
@@ -581,7 +575,7 @@ struct Connected<'a> {
     api: Api,
     config: &'a Config,
     issue_id: Option<String>,
-    workflow: IssueDetails,
+    workflow: Workflow,
     /// Whether static `[linear] plan` updates must not overwrite an
     /// existing remote plan on the attached session.
     keep_existing_plan: bool,
@@ -683,17 +677,19 @@ impl Connected<'_> {
     /// not evidence of the issue's state at the next transition.
     async fn refresh_issue_state(&mut self, issue_id: &str) -> Result<(), ApiError> {
         let details = &mut self.workflow;
-        if details.viewer_id.is_none() || details.team_states.is_empty() {
-            *details = self
+        let mut issue = if details.viewer_id.is_none() || details.team_states.is_empty() {
+            let mut issue = self
                 .pacer
                 .request(|| self.api.issue(issue_id, false))
                 .await?;
+            *details = issue.take_team();
+            issue
         } else {
             self.pacer
                 .request(|| self.api.issue_current_state(issue_id))
                 .await?
-                .take_state(details);
-        }
+        };
+        issue.take_state(details);
         Ok(())
     }
 
@@ -786,8 +782,8 @@ impl Connected<'_> {
             }
             Job::Links(mut links) => {
                 for link in &mut links {
-                    link.label = self.redactor.text(&link.label);
-                    link.url = self.redactor.text(&link.url);
+                    self.redactor.scrub(&mut link.label);
+                    self.redactor.scrub(&mut link.url);
                 }
                 (Mutation::links(session, &links), None)
             }

@@ -90,46 +90,26 @@ fn on_devlog_call(
     let Ok(mut call) = calls.get_mut(called.call) else {
         return;
     };
-    if main_agent(&agents) != Some(called.agent) {
-        call.decide(
-            Decider::plugin("devlog"),
-            ToolResult::failed(ToolExecutionError::refused(
-                "only the main agent may update the devlog",
-            )),
-        );
-        return;
-    }
-
-    if !runtime.active || runtime.store.is_none() {
-        call.decide(
-            Decider::plugin("devlog"),
-            ToolResult::failed(ToolExecutionError::refused(
-                "devlog persistence is unavailable for this run",
-            )),
-        );
-        return;
-    }
-
-    match apply_tool_action(&mut runtime, called.args.clone()) {
-        Ok((message, plan_changed)) => {
-            if plan_changed {
-                let items = runtime.state.to_plan_items();
-                commands.queue(move |world: &mut World| {
-                    sync_session_plan(world, items);
-                });
+    let result = if main_agent(&agents) != Some(called.agent) {
+        ToolResult::failed(ToolExecutionError::refused(
+            "only the main agent may update the devlog",
+        ))
+    } else if runtime.persistence.store().is_none() {
+        ToolResult::failed(ToolExecutionError::refused(
+            "devlog persistence is unavailable for this run",
+        ))
+    } else {
+        match apply_tool_action(&mut runtime, called.args.clone()) {
+            Ok((message, plan_changed)) => {
+                if plan_changed {
+                    sync_session_plan(&mut commands, &runtime.state);
+                }
+                ToolResult::success(ToolOutput::text(message))
             }
-            call.decide(
-                Decider::plugin("devlog"),
-                ToolResult::success(ToolOutput::text(message)),
-            );
+            Err(err) => ToolResult::failed(ToolExecutionError::invalid_args(err.to_string())),
         }
-        Err(err) => {
-            call.decide(
-                Decider::plugin("devlog"),
-                ToolResult::failed(ToolExecutionError::invalid_args(err.to_string())),
-            );
-        }
-    }
+    };
+    call.decide(Decider::plugin("devlog"), result);
 }
 
 fn apply_tool_action(

@@ -6,12 +6,13 @@
 //! context windows onto active agent [`Connection`]s.
 
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::http::{HeaderValue, Method, Request, StatusCode, header};
+use axum::http::{HeaderValue, Request, StatusCode, header};
 use bevy_ecs::message::Messages;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::ModelSpec;
@@ -37,9 +38,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) enum BridgeSignal {
     /// A notice for Rig's UI feed, optionally releasing a [`KeepRunning`] entity.
     Notice {
-        agent: Option<Entity>,
-        warn: bool,
-        text: String,
+        notice: Notice,
         release: Option<Entity>,
     },
     /// An authoritative runtime context window reported by a harness.
@@ -54,9 +53,7 @@ pub(crate) enum BridgeSignal {
 #[derive(Resource, Clone)]
 pub(crate) struct BridgeHandle {
     pub bridge: Arc<Bridge>,
-    pub processes: Processes,
     pub installed: Vec<HarnessEntry>,
-    pub signals: mpsc::UnboundedSender<BridgeSignal>,
 }
 
 /// One configured harness and its resolved executable path, if installed.
@@ -86,9 +83,12 @@ impl SignalInbox {
     }
 }
 
-fn set_window(spec: &mut ModelSpec, limit: u32) {
-    spec.context_window = Some(limit);
-    spec.max_input_tokens = Some(limit);
+fn with_window(spec: &ModelSpec, limit: u32) -> Option<ModelSpec> {
+    (spec.input_limit() != Some(limit)).then(|| {
+        spec.clone()
+            .with_context_window(limit)
+            .with_max_input_tokens(limit)
+    })
 }
 
 /// Drains queued bridge signals into notices, the model catalog, and active
@@ -114,18 +114,8 @@ pub(crate) fn drain_signals(
     }
     while let Ok(signal) = inbox.rx.try_recv() {
         match signal {
-            BridgeSignal::Notice {
-                agent,
-                warn,
-                text,
-                release,
-            } => {
+            BridgeSignal::Notice { notice, release } => {
                 if let Some(notices) = notices.as_mut() {
-                    let notice = if warn {
-                        Notice::warn(agent, text)
-                    } else {
-                        Notice::info(agent, text)
-                    };
                     notices.write(notice);
                 }
                 if let Some(holder) = release {
@@ -142,19 +132,16 @@ pub(crate) fn drain_signals(
             } => {
                 if let Some(models) = models.as_deref_mut()
                     && let Ok(pid) = ProviderId::declare(vendor.as_str())
-                    && let Some(mut spec) = models.0.catalog().get_exact(pid, &model).cloned()
-                    && spec.input_limit() != Some(limit)
+                    && let Some(spec) = models.0.catalog().get_exact(pid, &model)
+                    && let Some(spec) = with_window(spec, limit)
                 {
-                    set_window(&mut spec, limit);
                     models.0.catalog_mut().insert(spec);
                 }
                 for (entity, conn) in &agents {
                     if conn.spec.provider.vendor() == vendor.as_str()
                         && conn.spec.id == model
-                        && conn.spec.input_limit() != Some(limit)
+                        && let Some(spec) = with_window(&conn.spec, limit)
                     {
-                        let mut spec = (*conn.spec).clone();
-                        set_window(&mut spec, limit);
                         commands.entity(entity).insert(Connection {
                             spec: Arc::new(spec),
                             handler: conn.handler.clone(),
@@ -209,10 +196,8 @@ pub(crate) fn command(
                         n => format!("Pruned {n} saved bridge sessions."),
                     }
                 };
-                let _ = handle.signals.send(BridgeSignal::Notice {
-                    agent: Some(args.agent),
-                    warn: false,
-                    text,
+                handle.bridge.signal(BridgeSignal::Notice {
+                    notice: Notice::info(args.agent, text),
                     release: Some(holder),
                 });
                 if let Some(wake) = wake {
@@ -249,108 +234,100 @@ pub(crate) fn register(
     }
 }
 
-fn format_ctx(tokens: Option<u64>, limit: Option<u32>) -> String {
-    tokens
-        .map(|tokens| format!(", ctx {}", ContextUse { tokens, limit }))
-        .unwrap_or_default()
+fn write_ctx(out: &mut String, tokens: Option<u64>, limit: Option<u32>) {
+    if let Some(tokens) = tokens {
+        let _ = write!(out, ", ctx {}", ContextUse { tokens, limit });
+    }
 }
 
 fn format_status(handle: &BridgeHandle) -> String {
     let snap = handle.bridge.snapshot();
-    let mut lines = vec![
-        format!(
-            "Bridge status ({} warm session(s), saved sessions: {})",
-            snap.warm.len(),
-            snap.kept_root.display()
-        ),
-        String::new(),
-    ];
-    lines.extend(handle.installed.iter().map(|entry| {
-        let state = match &entry.program {
-            Some(path) => format!("{} ({} model(s))", path.display(), entry.model_count),
-            None => "not installed".to_owned(),
-        };
-        let mut line = format!("- {}: {state}", entry.vendor);
+    let mut out = format!(
+        "Bridge status ({} warm session(s), saved sessions: {})\n\n",
+        snap.warm.len(),
+        snap.kept_root.display()
+    );
+    for entry in &handle.installed {
+        let _ = write!(out, "- {}: ", entry.vendor);
+        if let Some(path) = &entry.program {
+            let _ = write!(out, "{} ({} model(s))", path.display(), entry.model_count);
+        } else {
+            out.push_str("not installed");
+        }
         if let Some(stats) = snap.vendors.get(&entry.vendor) {
-            line.push_str(&format!(" | {}", format_session_stats(stats)));
+            out.push_str(" | ");
+            write_session_stats(&mut out, stats);
             if let Some(note) = &stats.last_note {
-                line.push_str(&format!(" | note: {note}"));
+                let _ = write!(out, " | note: {note}");
             }
         }
-        line
-    }));
-    if !snap.warm.is_empty() {
-        lines.extend([String::new(), "Warm sessions:".to_owned()]);
-        lines.extend(snap.warm.iter().map(|warm| {
-            let relist = if warm.relists {
-                "relists"
-            } else {
-                "fixed-tools"
-            };
-            let effort = warm
-                .effort
-                .map(|effort| format!(" [{}]", effort.as_str()))
-                .unwrap_or_default();
-            let ctx = format_ctx(warm.context_tokens, warm.context_limit);
-            format!(
-                "- {}/{}{effort} ({} turn(s){ctx}, {relist})",
-                warm.vendor, warm.model, warm.turns
-            )
-        }));
+        out.push('\n');
     }
-    lines.extend([
-        String::new(),
-        "Subcommands: `/bridge status`, `/bridge usage`, `/bridge reset`, `/bridge prune`."
-            .to_owned(),
-    ]);
-    lines.join("\n")
+    if !snap.warm.is_empty() {
+        out.push_str("\nWarm sessions:\n");
+        for warm in snap.warm {
+            let _ = write!(out, "- {}/{}", warm.vendor, warm.model);
+            if let Some(effort) = warm.effort {
+                let _ = write!(out, " [{}]", effort.as_str());
+            }
+            let _ = write!(out, " ({} turn(s)", warm.turns);
+            write_ctx(&mut out, warm.context_tokens, warm.context_limit);
+            out.push_str(if warm.relists {
+                ", relists)\n"
+            } else {
+                ", fixed-tools)\n"
+            });
+        }
+    }
+    out.push_str(
+        "\nSubcommands: `/bridge status`, `/bridge usage`, `/bridge reset`, `/bridge prune`.",
+    );
+    out
 }
 
-fn format_session_stats(stats: &VendorStats) -> String {
-    let cache_pct = stats
+fn write_session_stats(out: &mut String, stats: &VendorStats) {
+    let _ = write!(out, "{} call(s), {} in", stats.calls, stats.input_tokens);
+    if let Some(pct) = stats
         .cached_input_tokens
         .saturating_mul(100)
         .checked_div(stats.input_tokens)
-        .map(|pct| format!(" ({pct}% cached)"))
-        .unwrap_or_default();
-    let ctx = format_ctx(stats.last_context_tokens, stats.last_context_limit);
-    format!(
-        "{} call(s), {} in{cache_pct} / {} out{ctx}",
-        stats.calls, stats.input_tokens, stats.output_tokens
-    )
+    {
+        let _ = write!(out, " ({pct}% cached)");
+    }
+    let _ = write!(out, " / {} out", stats.output_tokens);
+    write_ctx(out, stats.last_context_tokens, stats.last_context_limit);
 }
 
 fn collect_usage(handle: &BridgeHandle, http: Option<DynHttpClient>) -> String {
-    let snap = handle.bridge.snapshot();
-    let mut lines = vec![
-        "Bridge subscription usage & session totals:".to_owned(),
-        String::new(),
-    ];
+    let stats = handle.bridge.vendor_stats();
+    let mut out = String::from("Bridge subscription usage & session totals:\n");
     std::thread::scope(|scope| {
+        let http = http.as_ref();
         let jobs: Vec<_> = handle
             .installed
             .iter()
             .map(|entry| {
-                let http = http.as_ref();
-                let snap = &snap;
-                scope.spawn(move || {
-                    let vendor = entry.vendor;
-                    let plan = probe_vendor_usage(handle, entry, http);
-                    let session = snap
-                        .vendors
-                        .get(&vendor)
-                        .map(format_session_stats)
-                        .unwrap_or_else(|| "0 calls this session".to_owned());
-                    format!(
-                        "- {} (`{vendor}`): {plan} | session: {session}",
-                        vendor.label()
-                    )
-                })
+                (
+                    entry.vendor,
+                    scope.spawn(move || probe_vendor_usage(handle, entry, http)),
+                )
             })
             .collect();
-        lines.extend(jobs.into_iter().filter_map(|job| job.join().ok()));
+        for (vendor, job) in jobs {
+            let Ok(plan) = job.join() else { continue };
+            let _ = write!(
+                out,
+                "\n- {} (`{vendor}`): {plan} | session: ",
+                vendor.label()
+            );
+            if let Some(stats) = stats.get(&vendor) {
+                write_session_stats(&mut out, stats);
+            } else {
+                out.push_str("0 calls this session");
+            }
+        }
     });
-    lines.join("\n")
+    out
 }
 
 fn probe_vendor_usage(
@@ -361,11 +338,11 @@ fn probe_vendor_usage(
     let Some(program) = &entry.program else {
         return "not installed".to_owned();
     };
-    let processes = &handle.processes;
-    let runtime = handle.bridge.runtime();
+    let processes = &handle.bridge.processes;
+    let runtime = &handle.bridge.runtime;
     match entry.vendor {
         Vendor::ClaudeCode => probe_claude_usage(processes, program),
-        Vendor::Codex => probe_codex_usage(processes, program, handle.bridge.scratch_root()),
+        Vendor::Codex => probe_codex_usage(processes, program, &handle.bridge.scratch_root),
         Vendor::Muse => probe_muse_usage(processes, program),
         Vendor::GrokBuild => probe_grok_usage(processes, runtime, http, program),
         Vendor::Antigravity => probe_antigravity_usage(runtime, http),
@@ -427,12 +404,15 @@ fn format_quota(
     windows: impl IntoIterator<Item = String>,
     empty: &str,
 ) -> String {
-    let parts: Vec<String> = header.into_iter().chain(windows).collect();
-    if parts.is_empty() {
-        empty.to_owned()
-    } else {
-        parts.join(", ")
+    let mut parts = header.into_iter().chain(windows);
+    let Some(mut text) = parts.next() else {
+        return empty.to_owned();
+    };
+    for part in parts {
+        text.push_str(", ");
+        text.push_str(&part);
     }
+    text
 }
 
 fn plan_label(value: &Value, key: &str) -> Option<String> {
@@ -537,20 +517,18 @@ pub(crate) fn parse_codex_usage(msg: &Value) -> String {
     else {
         return "unavailable (not signed in or no limits reported)".to_owned();
     };
-    let windows = [("primary", "primary"), ("secondary", "secondary")]
-        .into_iter()
-        .filter_map(|(key, fallback)| {
-            let win = limits.get(key)?;
-            let pct = win.get("usedPercent")?.as_f64()?;
-            let label = match win.get("windowDurationMins").and_then(Value::as_u64) {
-                Some(10080) => "weekly".to_owned(),
-                Some(mins) if mins >= 60 && mins % 60 == 0 => format!("{}h", mins / 60),
-                Some(mins) => format!("{mins}m"),
-                None => fallback.to_owned(),
-            };
-            let reset = reset_rel(win.get("resetsAt").and_then(Value::as_u64));
-            Some(format!("{label} {pct:.0}% used{reset}"))
-        });
+    let windows = ["primary", "secondary"].into_iter().filter_map(|key| {
+        let win = limits.get(key)?;
+        let pct = win.get("usedPercent")?.as_f64()?;
+        let label = match win.get("windowDurationMins").and_then(Value::as_u64) {
+            Some(10080) => "weekly".to_owned(),
+            Some(mins) if mins >= 60 && mins % 60 == 0 => format!("{}h", mins / 60),
+            Some(mins) => format!("{mins}m"),
+            None => key.to_owned(),
+        };
+        let reset = reset_rel(win.get("resetsAt").and_then(Value::as_u64));
+        Some(format!("{label} {pct:.0}% used{reset}"))
+    });
     format_quota(plan_label(limits, "planType"), windows, "unavailable")
 }
 
@@ -592,18 +570,16 @@ pub(crate) fn parse_muse_usage(value: &Value) -> String {
         };
         return format!("unavailable ({reason})");
     };
-    let windows = [("window", "window"), ("weekly", "weekly")]
-        .into_iter()
-        .filter_map(|(key, label)| {
-            let win = allowance.get(key)?;
-            let pct = win.get("usedPercent")?.as_f64()?;
-            let reset = reset_rel(
-                win.get("resetsAtMs")
-                    .and_then(Value::as_u64)
-                    .map(|ms| ms / 1000),
-            );
-            Some(format!("{label} {pct:.0}% used{reset}"))
-        });
+    let windows = ["window", "weekly"].into_iter().filter_map(|label| {
+        let win = allowance.get(label)?;
+        let pct = win.get("usedPercent")?.as_f64()?;
+        let reset = reset_rel(
+            win.get("resetsAtMs")
+                .and_then(Value::as_u64)
+                .map(|ms| ms / 1000),
+        );
+        Some(format!("{label} {pct:.0}% used{reset}"))
+    });
     format_quota(
         allowance
             .get("tier")
@@ -619,16 +595,18 @@ enum FetchError {
     Failed,
 }
 
+enum QuotaEndpoint<'a> {
+    Grok,
+    Antigravity { url: &'a str, user_agent: &'a str },
+}
+
 /// Sends one HTTP JSON request over Rig's shared HTTP transport within a
 /// single end-to-end `deadline`.
 fn fetch_json(
     runtime: &tokio::runtime::Handle,
     http: &DynHttpClient,
-    method: Method,
-    url: &str,
+    endpoint: QuotaEndpoint<'_>,
     bearer: &str,
-    user_agent: Option<&str>,
-    body: Option<&'static [u8]>,
     deadline: Instant,
 ) -> Result<Value, FetchError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -638,25 +616,28 @@ fn fetch_json(
     let mut auth =
         HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|_| FetchError::Failed)?;
     auth.set_sensitive(true);
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(url)
-        .header(header::AUTHORIZATION, auth)
-        .header(header::ACCEPT, "application/json");
-    if let Some(ua) = user_agent {
-        builder = builder.header(header::USER_AGENT, ua);
-    }
-    let payload = match body {
-        Some(bytes) => {
-            builder = builder.header(header::CONTENT_TYPE, "application/json");
-            Bytes::from_static(bytes)
-        }
-        None => Bytes::new(),
+    let authorized = |builder: axum::http::request::Builder| {
+        builder
+            .header(header::AUTHORIZATION, auth)
+            .header(header::ACCEPT, "application/json")
+    };
+    let (builder, payload) = match endpoint {
+        QuotaEndpoint::Grok => (
+            authorized(Request::get(
+                "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
+            )),
+            Bytes::new(),
+        ),
+        QuotaEndpoint::Antigravity { url, user_agent } => (
+            authorized(Request::post(url))
+                .header(header::USER_AGENT, user_agent)
+                .header(header::CONTENT_TYPE, "application/json"),
+            Bytes::from_static(b"{}"),
+        ),
     };
     let request = builder
         .body(http_client::RequestBody::Bytes(payload))
         .map_err(|_| FetchError::Failed)?;
-    let http = http.clone();
     runtime.block_on(async move {
         tokio::time::timeout(remaining, async move {
             let response = http.send(request).await.map_err(|_| FetchError::Failed)?;
@@ -687,20 +668,10 @@ fn probe_grok_usage(
     http: Option<&DynHttpClient>,
     program: &Path,
 ) -> String {
-    const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
     let deadline = Instant::now() + PROBE_TIMEOUT;
     if let Some(http) = http
         && let Some(token) = read_json(crate::grok::signed_in()).and_then(|v| grok_token(&v))
-        && let Ok(value) = fetch_json(
-            runtime,
-            http,
-            Method::GET,
-            GROK_BILLING_URL,
-            &token,
-            None,
-            None,
-            deadline,
-        )
+        && let Ok(value) = fetch_json(runtime, http, QuotaEndpoint::Grok, &token, deadline)
         && let Some(formatted) = parse_grok_billing(&value)
     {
         return formatted;
@@ -784,17 +755,13 @@ fn probe_antigravity_usage(
     else {
         return "unavailable (not signed in: run `agy`)".to_owned();
     };
-    let hosts = if business {
-        [
-            "https://cloudcode-pa.googleapis.com",
-            "https://daily-cloudcode-pa.googleapis.com",
-        ]
-    } else {
-        [
-            "https://daily-cloudcode-pa.googleapis.com",
-            "https://cloudcode-pa.googleapis.com",
-        ]
-    };
+    let mut hosts = [
+        "https://daily-cloudcode-pa.googleapis.com",
+        "https://cloudcode-pa.googleapis.com",
+    ];
+    if business {
+        hosts.reverse();
+    }
     let ua = format!(
         "antigravity/hub/2.24.0 (aidev_client; os_type={}; arch={}; cl=963137146)",
         std::env::consts::OS,
@@ -803,16 +770,11 @@ fn probe_antigravity_usage(
     let deadline = Instant::now() + PROBE_TIMEOUT;
     for host in hosts {
         let url = format!("{host}/v1internal:fetchAvailableModels");
-        match fetch_json(
-            runtime,
-            http,
-            Method::POST,
-            &url,
-            &token,
-            Some(&ua),
-            Some(b"{}"),
-            deadline,
-        ) {
+        let endpoint = QuotaEndpoint::Antigravity {
+            url: &url,
+            user_agent: &ua,
+        };
+        match fetch_json(runtime, http, endpoint, &token, deadline) {
             Ok(value) => {
                 if let Some(formatted) = parse_antigravity_usage(&value) {
                     return formatted;
@@ -845,7 +807,7 @@ pub(crate) fn antigravity_token(value: &Value) -> Option<(String, bool)> {
 /// model family (tightest remaining fraction per family).
 pub(crate) fn parse_antigravity_usage(value: &Value) -> Option<String> {
     let models = value.get("models")?.as_object()?;
-    let parts: Vec<String> = [("Gemini", "gemini-"), ("Claude", "claude-")]
+    let windows = [("Gemini", "gemini-"), ("Claude", "claude-")]
         .into_iter()
         .filter_map(|(label, prefix)| {
             let (rem, reset) = models
@@ -871,9 +833,9 @@ pub(crate) fn parse_antigravity_usage(value: &Value) -> Option<String> {
                 })?;
             let used = ((1.0 - rem.clamp(0.0, 1.0)) * 100.0).round();
             Some(format!("{label} {used:.0}% used{}", reset_iso(reset)))
-        })
-        .collect();
-    (!parts.is_empty()).then(|| parts.join(", "))
+        });
+    let report = format_quota(None, windows, "");
+    (!report.is_empty()).then_some(report)
 }
 
 /// Queries GitHub Copilot's subscription quota via `gh api --hostname github.com /copilot_internal/user`.
@@ -944,23 +906,19 @@ pub(crate) fn parse_grok_usage(value: &Value) -> String {
     {
         return format!("{pct:.0}% used");
     }
-    if let Some(obj) = value.as_object() {
-        let parts: Vec<String> = obj
-            .iter()
-            .filter_map(|(key, val)| {
-                let pct = val
-                    .get("usedPercent")
-                    .or_else(|| val.get("used_percent"))
-                    .or_else(|| val.get("utilization"))
-                    .and_then(Value::as_f64)?;
-                Some(format!("{key} {pct:.0}% used"))
-            })
-            .collect();
-        if !parts.is_empty() {
-            return parts.join(", ");
-        }
-    }
-    "available (run `grok usage` for details)".to_owned()
+    let windows = value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, val)| {
+            let pct = val
+                .get("usedPercent")
+                .or_else(|| val.get("used_percent"))
+                .or_else(|| val.get("utilization"))
+                .and_then(Value::as_f64)?;
+            Some(format!("{key} {pct:.0}% used"))
+        });
+    format_quota(None, windows, "available (run `grok usage` for details)")
 }
 
 fn short_iso(ts: &str) -> &str {

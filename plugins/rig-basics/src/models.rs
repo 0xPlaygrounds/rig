@@ -25,7 +25,10 @@ use bevy_ecs::name::Name;
 use rig_ecs::commands::SlashCommand;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::{Connector, ReasoningSupport};
-use rig_harness::rig_core::providers::{chatgpt::PROVIDER_NAME, registry::ConnectError};
+use rig_harness::rig_core::providers::{
+    chatgpt::{DEFAULT_MODEL, PROVIDER_NAME},
+    registry::ConnectError,
+};
 use rig_harness::run::{RunStart, RunStartSystems};
 
 pub mod defaults;
@@ -157,20 +160,14 @@ impl FirstPick {
         {
             return Self::Checking;
         }
-        let signed_in = crate::login::default_model();
-        let mut first = None;
-        for (spec, status) in &statuses {
-            if *status != ModelStatus::Usable {
-                continue;
-            }
-            let model = spec.reference();
-            if model == signed_in {
-                return Self::Model(model);
-            }
-            first.get_or_insert(model);
-        }
-        first
-            .map(Self::Model)
+        let usable = statuses
+            .iter()
+            .filter(|(_, status)| *status == ModelStatus::Usable);
+        usable
+            .min_by_key(|(spec, _)| {
+                spec.provider.vendor() != PROVIDER_NAME || spec.id != DEFAULT_MODEL
+            })
+            .map(|(spec, _)| Self::Model(spec.reference()))
             .unwrap_or_else(|| Self::Nothing(pick::unusable_reason_in(models, &statuses)))
     }
 }

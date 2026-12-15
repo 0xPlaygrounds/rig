@@ -24,6 +24,8 @@
 //! `rig plugin enable` and `rig plugin disable` change the same file from a
 //! shell, with the same rules.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use rig_harness::harness_protocol::config::{
@@ -95,11 +97,8 @@ struct Part {
 /// A row of the tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Node {
-    /// A branch, by its name in `[plugins] off`, shown as `label`.
-    Branch {
-        name: String,
-        label: String,
-    },
+    /// A crate or `crate/area`, as named in `[plugins] off`.
+    Branch(String),
     /// A plugin with its own tick.
     Plugin(Row),
     /// The branch of the status line's parts.
@@ -124,7 +123,7 @@ struct Trial<'a> {
     /// The changes to write: a plugin or a branch and whether it is on.
     changes: Vec<(&'a str, bool)>,
     /// What the file turns on with them, or why it would not read.
-    after: Result<Plugins, config::Error>,
+    after: Result<Cow<'a, Plugins>, config::Error>,
     /// The plugins ticked on that do not build here, which stay off.
     unbuilt: Vec<&'a Row>,
 }
@@ -165,7 +164,7 @@ impl Tree {
     /// Each plugin's own choice, each branch out of `[plugins] off`.
     fn on(&self, node: &Node) -> bool {
         match node {
-            Node::Branch { name, .. } => !self.before.off.contains(name),
+            Node::Branch(name) => !self.before.off.contains(name),
             Node::Plugin(row) => row.on,
             Node::Parts => true,
             Node::Part(part) => part.shown,
@@ -202,13 +201,19 @@ impl Tree {
         for (node, now) in self.changed(on) {
             match node {
                 Node::Parts | Node::Part(_) => {}
-                Node::Branch { name, .. } => changes.push((name.as_str(), now)),
+                Node::Branch(name) => changes.push((name.as_str(), now)),
                 Node::Plugin(row) if now && row.unbuilt.is_some() => unbuilt.push(row),
                 Node::Plugin(row) => changes.push((row.plugin.as_str(), now)),
             }
         }
-        let mut file = self.file.clone();
-        let after = config::turn(&mut file, &changes).and_then(|_| config::plugins(&file));
+        let after = if changes.is_empty() {
+            Ok(Cow::Borrowed(&self.before))
+        } else {
+            let mut file = self.file.clone();
+            config::turn(&mut file, &changes)
+                .and_then(|_| config::plugins(&file))
+                .map(Cow::Owned)
+        };
         Trial {
             changes,
             after,
@@ -219,7 +224,7 @@ impl Tree {
     /// What the preview says of node `node` while `on` is ticked.
     fn about(&self, node: usize, on: &[bool]) -> String {
         match self.nodes.get(node) {
-            Some((Node::Branch { name, .. }, _)) => self.branch_about(name, node, on),
+            Some((Node::Branch(name), _)) => self.branch_about(name, node, on),
             Some((Node::Parts, _)) => PARTS_ABOUT.to_owned(),
             Some((Node::Part(part), _)) => part.about(),
             Some((Node::Plugin(row), _)) => row.about.clone(),
@@ -251,7 +256,7 @@ impl Tree {
         let above = std::iter::successors(parent(node), |at| parent(*at))
             .find(|at| !ticked.contains(at))
             .and_then(|at| match self.nodes.get(at) {
-                Some((Node::Branch { name, .. }, _)) => Some(name.as_str()),
+                Some((Node::Branch(name), _)) => Some(name.as_str()),
                 _ => None,
             });
         let named = self.before.off.iter().any(|off| off == name);
@@ -312,7 +317,7 @@ impl Trial<'_> {
 
     /// What the file turns on with the changes, when it reads.
     fn after(&self) -> Option<&Plugins> {
-        self.after.as_ref().ok()
+        self.after.as_deref().ok()
     }
 }
 
@@ -330,14 +335,12 @@ struct PluginsPicker {
 }
 
 /// The question asked on leaving the list with changes: the list's tree,
-/// which nodes are ticked, the node highlighted, whether a reload can run
-/// and the answers offered.
+/// which nodes are ticked, the node highlighted and the answers offered.
 #[derive(Component)]
 struct LeaveQuestion {
     list: PluginsPicker,
     on: Vec<bool>,
     at: usize,
-    reload: Reload,
     answers: &'static [Leave],
 }
 
@@ -485,8 +488,7 @@ fn plugins(
         if unchanged {
             return;
         }
-        let reload = Reload::here(&slash_commands);
-        ask(&mut commands, list, on, 0, reload);
+        ask(&mut commands, list, on, 0, &slash_commands);
         return;
     }
     if !interactive {
@@ -511,17 +513,18 @@ fn plugins(
 /// Opens the list with `on` ticked and node `at` selected.
 fn open_list(commands: &mut Commands, list: PluginsPicker, on: &[bool], at: usize) {
     let tree = &list.tree;
-    let trial = tree.trial(on);
-    let mut picker = Picker::new("Plugins")
-        .for_agent(list.agent)
-        .body(body(&trial))
-        .multiple();
+    let mut picker = Picker::new("Plugins").for_agent(list.agent).multiple();
     picker.selected = at;
-    let details = details(tree, on, &trial);
-    picker.items = (tree.nodes.iter().zip(on).zip(details))
-        .map(|(((node, parent), ticked), detail)| {
+    picker.items = tree
+        .nodes
+        .iter()
+        .zip(on)
+        .map(|((node, parent), ticked)| {
             let (label, more) = match node {
-                Node::Branch { name, label } => (label.as_str(), name.clone()),
+                Node::Branch(name) => (
+                    name.split_once('/').map_or(name.as_str(), |(_, area)| area),
+                    name.clone(),
+                ),
                 Node::Parts => (PARTS, "[status] hide".to_owned()),
                 Node::Part(part) => (part.label, format!("[status] hide: {}", part.name)),
                 // Typing a type path finds its plugin.
@@ -531,11 +534,11 @@ fn open_list(commands: &mut Commands, list: PluginsPicker, on: &[bool], at: usiz
                 checked: *ticked,
                 more: Some(more),
                 parent: *parent,
-                ..PickItem::new(label, "").detail(detail)
+                ..PickItem::new(label, "")
             }
         })
         .collect();
-    drop(trial);
+    annotate(&mut picker, tree, on);
     // The terminal view gives the preview its half of the screen from the
     // first frame only when the picker comes with one.
     let shown = tree.about(at, on);
@@ -548,29 +551,27 @@ fn open_list(commands: &mut Commands, list: PluginsPicker, on: &[bool], at: usiz
     list.observe(leave);
 }
 
-/// The list's keys and count of changed rows.
-fn body(trial: &Trial) -> String {
+/// Project the same trial onto a new list or one already on screen.
+fn annotate(picker: &mut Picker, tree: &Tree, on: &[bool]) {
+    let trial = tree.trial(on);
     let keys = "Enter ticks or unticks a plugin or a branch, → and ← open and close branches, \
                 Esc leaves, type to find. Status line parts apply at once.";
-    match trial.count() {
+    picker.body = match trial.count() {
         0 => format!("{keys} Nothing is written until you leave."),
         1 => format!("{keys} 1 change: leaving asks whether to reload now or later."),
         changes => {
             format!("{keys} {changes} changes: leaving asks whether to reload now or later.")
         }
+    };
+    for (item, ((node, parent), &now)) in picker.items.iter_mut().zip(tree.nodes.iter().zip(on)) {
+        item.detail = Some(match node {
+            Node::Parts => parts_detail(tree, on),
+            Node::Part(_) if now && ticked(on, *parent) => "shown".to_owned(),
+            Node::Part(_) => "hidden".to_owned(),
+            Node::Branch(name) => branch_detail(tree, name, (tree.on(node), now), &trial),
+            Node::Plugin(row) => detail(tree, row, now, &trial),
+        });
     }
-}
-
-/// What the list shows beside each node while `on` is ticked: its state,
-/// or how the ticks change it.
-fn details(tree: &Tree, on: &[bool], trial: &Trial) -> impl Iterator<Item = String> {
-    (tree.nodes.iter().zip(on)).map(move |((node, parent), &now)| match node {
-        Node::Parts => parts_detail(tree, on),
-        Node::Part(_) if now && ticked(on, *parent) => "shown".to_owned(),
-        Node::Part(_) => "hidden".to_owned(),
-        Node::Branch { name, .. } => branch_detail(tree, name, (tree.on(node), now), trial),
-        Node::Plugin(row) => detail(tree, row, now, trial),
-    })
 }
 
 /// The names `[status] hide` in the settings file at `path` hides; none
@@ -719,7 +720,13 @@ fn detail(tree: &Tree, row: &Row, now: bool, trial: &Trial) -> String {
 
 /// Which of `count` nodes `positions` ticks.
 fn ticks(count: usize, positions: &[usize]) -> Vec<bool> {
-    (0..count).map(|index| positions.contains(&index)).collect()
+    let mut on = vec![false; count];
+    for &index in positions {
+        if let Some(tick) = on.get_mut(index) {
+            *tick = true;
+        }
+    }
+    on
 }
 
 /// Every plugin, rig's and then the extras, in the tree's order
@@ -736,31 +743,60 @@ fn rows(chosen: &Plugins, running: &[(&str, Option<&str>)]) -> Vec<Row> {
         let runs_on = on && branch_off.is_none() || by.is_some();
         let essential = builtin.and_then(|it| it.essential);
         let unbuilt = builtin.filter(|it| !it.available()).map(|it| it.targets);
-        let mut state = match unbuilt {
-            Some(targets) => format!("off here: {} only", targets.join("/")),
-            None => state(on, branch_off, (runs, by)),
-        };
+        let word = |on: bool| if on { "on" } else { "off" };
         let prefix = if builtin.is_some() {
             ""
         } else {
             "Your plugins · "
         };
-        let mut about = format!(
-            "{name}\n{prefix}{}\n{plugin}\n\n{}\n",
-            place(krate, plugin),
-            states(builtin.map(|it| it.on), (on, branch_off), (runs, by))
-        );
-        if let Some(it) = builtin.filter(|it| !it.targets.is_empty()) {
-            about.push_str(&format!("Builds on {} only.\n", it.targets.join(" and ")));
+        let mut about = format!("{name}\n{prefix}{}\n{plugin}\n\n", place(krate, plugin));
+        if let Some(it) = builtin {
+            let _ = write!(about, "default {} · ", word(it.on));
         }
-        about.push_str(&branch(branch_off.filter(|_| by.is_none())));
-        about.push_str(reload(runs_on, runs));
+        let _ = write!(about, "{} in settings · ", word(on));
+        let mut state = if let Some(branch) = branch_off {
+            let held = format!("off with its branch {branch}");
+            let _ = write!(about, "{held} · ");
+            held
+        } else {
+            word(on).to_owned()
+        };
+        if let Some(by) = by {
+            state = format!("on, added by {by}");
+            let _ = writeln!(about, "running now, added by {by}");
+        } else if runs {
+            about.push_str("running now\n");
+        } else {
+            about.push_str("not running\n");
+        }
+        if let Some(it) = builtin.filter(|it| !it.targets.is_empty()) {
+            let _ = writeln!(about, "Builds on {} only.", it.targets.join(" and "));
+        }
+        if let Some(branch) = branch_off.filter(|_| by.is_none()) {
+            let _ = writeln!(
+                about,
+                "Its branch {branch} is off ([plugins] off), which keeps it off whatever its own \
+                 choice. Enter changes only its own choice; Enter on {branch} turns the branch \
+                 back on."
+            );
+        }
+        if runs_on != runs {
+            state.push_str(" · next reload");
+            about.push_str(if runs_on {
+                "Takes effect at the next reload.\n"
+            } else {
+                "Runs until the next reload.\n"
+            });
+        }
+        if let Some(targets) = unbuilt {
+            state = format!("off here: {} only", targets.join("/"));
+        }
         if let Some(what) = essential {
             if runs_on {
-                about.push_str(&format!("Essential: turning it off takes away {what}.\n"));
+                let _ = writeln!(about, "Essential: turning it off takes away {what}.");
             } else {
-                state.push_str(&format!(" [warning: takes away {what}]"));
-                about.push_str(&format!("Warning: off, which takes away {what}.\n"));
+                let _ = write!(state, " [warning: takes away {what}]");
+                let _ = writeln!(about, "Warning: off, which takes away {what}.");
             }
         }
         about.push('\n');
@@ -785,7 +821,7 @@ fn rows(chosen: &Plugins, running: &[(&str, Option<&str>)]) -> Vec<Row> {
     let extras = chosen.extra.iter().map(|extra| {
         let name = extra_name(extra, &chosen.extra);
         let mut row = row(&extra.krate, &extra.plugin, name, None);
-        row.about.push_str(&format!("From {}.", extra.source));
+        let _ = write!(row.about, "From {}.", extra.source);
         row
     });
     // Every extra's crate is after rig's.
@@ -807,10 +843,9 @@ fn nodes(rows: Vec<Row>, off: &[String]) -> Vec<(Node, Option<usize>)> {
     // tree_order makes each crate and area contiguous. One look ahead
     // distinguishes singleton branches without counting their leaves.
     while let Some(row) = rows.next() {
-        let mut branch = |name: String, label: &str, parent, multiple| {
+        let mut branch = |name: String, parent, multiple| {
             if multiple || off.contains(&name) {
-                let label = label.to_owned();
-                nodes.push((Node::Branch { name, label }, parent));
+                nodes.push((Node::Branch(name), parent));
                 Some(nodes.len() - 1)
             } else {
                 parent
@@ -820,11 +855,11 @@ fn nodes(rows: Vec<Row>, off: &[String]) -> Vec<(Node, Option<usize>)> {
         let next = rows.peek().filter(|next| next.krate == row.krate);
         let same_area = next.is_some_and(|next| config::area(&next.plugin) == area);
         if new_crate {
-            krate = branch(row.krate.clone(), &row.krate, None, next.is_some());
+            krate = branch(row.krate.clone(), None, next.is_some());
         }
         if new_area {
             parent = match area {
-                Some(name) => branch(format!("{}/{name}", row.krate), name, krate, same_area),
+                Some(name) => branch(format!("{}/{name}", row.krate), krate, same_area),
                 None => krate,
             };
         }
@@ -833,53 +868,6 @@ fn nodes(rows: Vec<Row>, off: &[String]) -> Vec<(Node, Option<usize>)> {
         nodes.push((Node::Plugin(row), parent));
     }
     nodes
-}
-
-/// Whether "Reload now" can run here, else why not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reload {
-    /// `/reload` is a command and the launcher started rig.
-    Can,
-    /// `/reload` is not a command: `ReloadPlugin` is off.
-    NoPlugin,
-    /// The launcher did not start rig.
-    NoLauncher,
-}
-
-impl Reload {
-    /// Whether a reload can run, with `/reload` among `slash_commands` or
-    /// not.
-    fn here(slash_commands: &Query<&Name, With<SlashCommand>>) -> Self {
-        let plugin = slash_commands.iter().any(|name| name.as_str() == "/reload");
-        match (plugin, harness_protocol::launcher().is_some()) {
-            (false, _) => Reload::NoPlugin,
-            (true, false) => Reload::NoLauncher,
-            (true, true) => Reload::Can,
-        }
-    }
-
-    /// Why "Reload now" is not offered, when it is not.
-    fn why_not(self) -> Option<&'static str> {
-        match self {
-            Reload::Can => None,
-            Reload::NoPlugin => Some(
-                "Reloading now needs the Reload plugin, which is off; the changes apply when \
-                 rig starts again.",
-            ),
-            Reload::NoLauncher => Some(
-                "Reloading now needs rig started with `rig`; the changes apply when it starts \
-                 again.",
-            ),
-        }
-    }
-
-    /// When changes written for later apply.
-    fn later(self) -> &'static str {
-        match self {
-            Reload::Can => "They apply when rig starts again, or at /reload.",
-            Reload::NoPlugin | Reload::NoLauncher => "They apply when rig starts again.",
-        }
-    }
 }
 
 /// Where a plugin of `krate` sits in the tree, for its preview: the crate,
@@ -922,72 +910,6 @@ fn extra_name(extra: &Extra, extras: &[Extra]) -> String {
     } else {
         extra.plugin.clone()
     }
-}
-
-/// A plugin's short state: on or off in settings.toml, off with the
-/// branch `branch_off` whatever its own choice `on`, and whether that
-/// waits for the next reload because this build runs it or not. One
-/// another plugin added is on whatever settings.toml says.
-fn state(on: bool, branch_off: Option<&str>, (runs, by): (bool, Option<&str>)) -> String {
-    if let Some(by) = by {
-        return format!("on, added by {by}");
-    }
-    let word = match branch_off {
-        Some(branch) => format!("off with its branch {branch}"),
-        None if on => "on".to_owned(),
-        None => "off".to_owned(),
-    };
-    if (on && branch_off.is_none()) == runs {
-        word
-    } else {
-        format!("{word} · next reload")
-    }
-}
-
-/// What the preview says of the branch `branch_off` that keeps a plugin
-/// off, if one does.
-fn branch(branch_off: Option<&str>) -> String {
-    branch_off.map_or_else(String::new, |branch| {
-        format!(
-            "Its branch {branch} is off ([plugins] off), which keeps it off whatever its own \
-             choice. Enter changes only its own choice; Enter on {branch} turns the branch \
-             back on.\n"
-        )
-    })
-}
-
-/// What the next reload changes for a plugin, as a line, or nothing.
-fn reload(on: bool, runs: bool) -> &'static str {
-    match (on, runs) {
-        (true, false) => "Takes effect at the next reload.\n",
-        (false, true) => "Runs until the next reload.\n",
-        _ => "",
-    }
-}
-
-/// A plugin's default, when it has one, its own choice in settings.toml
-/// and the branch keeping it off, and whether this build runs it and which
-/// plugin added it.
-fn states(
-    default: Option<bool>,
-    (on, branch_off): (bool, Option<&str>),
-    (runs, by): (bool, Option<&str>),
-) -> String {
-    let word = |on: bool| if on { "on" } else { "off" };
-    let mut parts = Vec::new();
-    if let Some(default) = default {
-        parts.push(format!("default {}", word(default)));
-    }
-    parts.push(format!("{} in settings", word(on)));
-    if let Some(branch) = branch_off {
-        parts.push(format!("off with its branch {branch}"));
-    }
-    parts.push(match by {
-        Some(by) => format!("running now, added by {by}"),
-        None if runs => "running now".to_owned(),
-        None => "not running".to_owned(),
-    });
-    parts.join(" · ")
 }
 
 /// Shows the highlighted row's detail beside each `/plugins` picker, as
@@ -1074,12 +996,7 @@ fn mark(
             }
         }
         let mut picker = shown.clone();
-        let trial = list.tree.trial(&on);
-        picker.body = body(&trial);
-        let details = details(&list.tree, &on, &trial);
-        for (item, detail) in picker.items.iter_mut().zip(details) {
-            item.detail = Some(detail);
-        }
+        annotate(&mut picker, &list.tree, &on);
         if picker != *shown {
             commands.entity(entity).insert(picker);
         }
@@ -1122,13 +1039,7 @@ fn leave(
         return;
     }
     let at = highlighted.map_or(shown.selected, |h| h.0);
-    ask(
-        &mut commands,
-        list.clone(),
-        on,
-        at,
-        Reload::here(&slash_commands),
-    );
+    ask(&mut commands, list.clone(), on, at, &slash_commands);
 }
 
 /// The changes for the question and receipt. Name the branch when
@@ -1234,32 +1145,45 @@ fn sum(tree: &Tree, on: &[bool], trial: &Trial, after: &Plugins) -> Vec<String> 
     lines
 }
 
-/// Asks whether to reload now with what `on` changes in `tree`, at the
-/// next start, to go back to the list at node `at`, or to leave without
-/// writing. It offers to reload now only where `reload` says one can run,
-/// and else says why; changes that leave the file unreadable offer only to
-/// keep editing or leave.
-fn ask(commands: &mut Commands, list: PluginsPicker, on: Vec<bool>, at: usize, reload: Reload) {
+/// Offer only choices that can be applied: an unreadable trial cannot be
+/// written, and a reload needs both the command and the launcher.
+fn ask(
+    commands: &mut Commands,
+    list: PluginsPicker,
+    on: Vec<bool>,
+    at: usize,
+    slash: &Query<&Name, With<SlashCommand>>,
+) {
     let tree = &list.tree;
     let trial = tree.trial(&on);
     let mut lines = turned_lines(tree, &trial, "Turn", ": ");
-    let answers: &[Leave] = match (&trial.after, reload) {
-        (Err(why), _) => {
+    let answers: &[Leave] = match &trial.after {
+        Err(why) => {
             lines.push(format!(
                 "\nWith these changes, settings.toml would not read: {why}"
             ));
             &[Leave::Edit, Leave::Discard]
         }
-        (Ok(after), reload) => {
+        Ok(after) => {
             lines.extend(sum(tree, &on, &trial, after));
-            if let Some(why) = reload.why_not() {
+            let blocked = if !slash.iter().any(|name| name.as_str() == "/reload") {
+                Some(
+                    "Reloading now needs the Reload plugin, which is off; the changes apply when \
+                      rig starts again.",
+                )
+            } else if harness_protocol::launcher().is_none() {
+                Some(
+                    "Reloading now needs rig started with `rig`; the changes apply when it starts \
+                      again.",
+                )
+            } else {
+                None
+            };
+            if let Some(why) = blocked {
                 lines.push(format!("\n{why}"));
-            }
-            match reload {
-                Reload::Can => &[Leave::Reload, Leave::Later, Leave::Edit, Leave::Discard],
-                Reload::NoPlugin | Reload::NoLauncher => {
-                    &[Leave::Later, Leave::Edit, Leave::Discard]
-                }
+                &[Leave::Later, Leave::Edit, Leave::Discard]
+            } else {
+                &[Leave::Reload, Leave::Later, Leave::Edit, Leave::Discard]
             }
         }
     };
@@ -1279,7 +1203,6 @@ fn ask(commands: &mut Commands, list: PluginsPicker, on: Vec<bool>, at: usize, r
         list,
         on,
         at,
-        reload,
         answers,
     };
     commands.spawn((picker, question)).observe(answer);
@@ -1341,7 +1264,10 @@ fn answer(
             Ok(()) => "Reloading once no turn runs.",
             Err(why) => why,
         },
-        _ => question.reload.later(),
+        _ if question.answers.contains(&Leave::Reload) => {
+            "They apply when rig starts again, or at /reload."
+        }
+        _ => "They apply when rig starts again.",
     };
     notices.write(Notice::info(
         list.agent,

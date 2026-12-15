@@ -1,0 +1,27 @@
+use super::Decision;
+use rig_agent::{Chat, ModelExt, test_utils::MockAddTool};
+use rig_core::{completion::Usage, message::Message};
+
+pub async fn ask(
+    model: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    input: &str,
+) -> anyhow::Result<String> {
+    Ok(model.ask(input).await?.output)
+}
+
+pub async fn desk(
+    model: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    stream: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    display: impl FnMut(&str),
+) -> anyhow::Result<(u32, String, Usage, Vec<Message>)> {
+    let agent = model
+        .with_tool(MockAddTool)
+        .max_turns(2)
+        .max_output_retries(0)
+        .build();
+    let mut chat = Chat::default();
+    agent.ask(chat.next("sum")).await?;
+    let Decision { code } = agent.extract(chat.next("classify")).await?.output;
+    let reply = stream.stream_text(chat.next("explain"), display).await?;
+    Ok((code, reply.output, reply.usage, chat.into_messages()))
+}

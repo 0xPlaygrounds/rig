@@ -74,7 +74,7 @@ mod plugin {
 
     use crate::BridgePlugin;
     use crate::acp::Acp;
-    use crate::commands::{BridgeHandle, BridgeSignal, HarnessEntry};
+    use crate::commands::{BridgeHandle, HarnessEntry};
     use crate::harness::{Harness, Listed, Vendor, listed_reasoning, run_cli_probe};
     use crate::session::{Bridge, Model, reap_stale_dirs};
 
@@ -125,7 +125,7 @@ mod plugin {
         /// Files the models once every plugin's `build` ran, so the process
         /// launcher and tokio runtime the harnesses run with exist.
         fn finish(&self, app: &mut App) {
-            let (bridge, processes, entries, signal_tx, signal_rx) = {
+            let (handle, signal_rx) = {
                 let world = app.world_mut();
                 let settings = world.get_resource_or_init::<BridgeSettings>().clone();
                 let Some(runtime) = world.get_resource::<TokioRuntime>().cloned() else {
@@ -143,21 +143,23 @@ mod plugin {
                 let kept_root = home.root().join("bridge");
                 crate::saved::reap(&kept_root);
 
-                let (signal_tx, signal_rx) = mpsc::unbounded_channel::<BridgeSignal>();
+                let (signal_tx, signal_rx) = mpsc::unbounded_channel();
                 let bridge = Arc::new(
                     Bridge::new(
                         runtime.0,
-                        processes.clone(),
+                        processes,
                         settings.sessions,
                         project,
-                        scratch_root.clone(),
+                        scratch_root,
                         kept_root,
                     )
-                    .with_signals(signal_tx.clone()),
+                    .with_signals(signal_tx),
                 );
 
                 // Discover installed harness model catalogs in parallel so startup
                 // stays bounded by a single `LISTING` timeout.
+                let processes = &bridge.processes;
+                let scratch_root = &bridge.scratch_root;
                 let cli_probes: [(&Path, &[&str]); 4] = [
                     (&settings.grok, &["models"]),
                     (&settings.antigravity, &["models"]),
@@ -167,15 +169,15 @@ mod plugin {
                 let ([grok_out, agy_out, codex_out, muse_out], copilot_models) =
                     std::thread::scope(|scope| {
                         let handles = cli_probes.map(|(program, args)| {
-                            scope.spawn(|| listing(&processes, program, args, &scratch_root))
+                            scope.spawn(|| listing(processes, program, args, scratch_root))
                         });
                         let copilot_h = scope.spawn(|| {
                             installed(&settings.copilot)
                                 .map(|program| {
                                     crate::copilot::discover_models(
-                                        &processes,
+                                        processes,
                                         &program,
-                                        &scratch_root,
+                                        scratch_root,
                                         LISTING,
                                     )
                                 })
@@ -196,118 +198,107 @@ mod plugin {
                         ..Listed::id(id)
                     })
                     .collect();
-                let specs_for =
-                    |catalog: &Catalog, vendor: Vendor, items: Vec<Listed>| -> Vec<ModelSpec> {
-                        let Ok(pid) = ProviderId::declare(vendor.as_str()) else {
-                            return Vec::new();
-                        };
-                        items
+                let catalog = models.0.catalog();
+                // Declare the program listings before Claude, but register Claude
+                // first. All enrichment reads the same unmodified catalog.
+                let prepare = |vendor: Vendor,
+                               program: PathBuf,
+                               harness: Arc<dyn Harness>,
+                               items: Vec<Listed>| {
+                    let built = ProviderId::declare(vendor.as_str()).ok().map(|pid| {
+                        let specs = items
                             .into_iter()
                             .map(|item| spec(catalog, vendor, pid, item))
-                            .collect()
-                    };
-                let catalog = models.0.catalog();
-                let claude_ready: Vec<ModelSpec> = catalog
-                    .iter()
-                    .filter(|spec| spec.provider.vendor() == anthropic::PROVIDER_NAME)
-                    .cloned()
-                    .map(|mut spec| {
-                        spec.pricing = None;
-                        spec.reasoning =
-                            enrich_reasoning(Vendor::ClaudeCode, &spec.id, spec.reasoning);
-                        spec
-                    })
-                    .collect();
-                let grok_specs = specs_for(
-                    catalog,
-                    Vendor::GrokBuild,
-                    listed(crate::grok::models(&grok_out)),
-                );
-                let agy_specs = specs_for(catalog, Vendor::Antigravity, agy_models);
-                let codex_built = crate::codex::Codex::new(&codex_out).map(|(codex, list)| {
-                    let specs = specs_for(catalog, Vendor::Codex, list);
-                    (Arc::new(codex) as Arc<dyn Harness>, specs)
-                });
-                let muse_specs = specs_for(
-                    catalog,
-                    Vendor::Muse,
-                    listed(crate::muse::models(&muse_out)),
-                );
-                let copilot_specs = specs_for(catalog, Vendor::Copilot, copilot_models);
-                let vendors: [(Vendor, &Path, Option<(Arc<dyn Harness>, Vec<ModelSpec>)>); 6] = [
-                    (
-                        Vendor::ClaudeCode,
-                        &settings.claude,
-                        Some((Arc::new(crate::claude::Claude), claude_ready)),
-                    ),
-                    (
+                            .collect::<Vec<_>>();
+                        (pid, harness, specs)
+                    });
+                    (vendor, program, built)
+                };
+                let listings = [
+                    prepare(
                         Vendor::GrokBuild,
-                        &settings.grok,
-                        Some((Arc::new(Acp(Arc::new(crate::grok::Grok))), grok_specs)),
+                        settings.grok,
+                        Arc::new(Acp(Arc::new(crate::grok::Grok))),
+                        listed(crate::grok::models(&grok_out)),
                     ),
-                    (
+                    prepare(
                         Vendor::Antigravity,
-                        &settings.antigravity,
-                        Some((
-                            Arc::new(Acp(Arc::new(crate::antigravity::Antigravity))),
-                            agy_specs,
-                        )),
+                        settings.antigravity,
+                        Arc::new(Acp(Arc::new(crate::antigravity::Antigravity))),
+                        agy_models,
                     ),
-                    (Vendor::Codex, &settings.codex, codex_built),
-                    (
+                    match crate::codex::Codex::new(&codex_out) {
+                        Some((codex, list)) => {
+                            prepare(Vendor::Codex, settings.codex, Arc::new(codex), list)
+                        }
+                        None => (Vendor::Codex, settings.codex, None),
+                    },
+                    prepare(
                         Vendor::Muse,
-                        &settings.muse,
-                        Some((Arc::new(crate::muse::Muse), muse_specs)),
+                        settings.muse,
+                        Arc::new(crate::muse::Muse),
+                        listed(crate::muse::models(&muse_out)),
                     ),
-                    (
+                    prepare(
                         Vendor::Copilot,
-                        &settings.copilot,
-                        Some((
-                            Arc::new(Acp(Arc::new(crate::copilot::Copilot))),
-                            copilot_specs,
-                        )),
+                        settings.copilot,
+                        Arc::new(Acp(Arc::new(crate::copilot::Copilot))),
+                        copilot_models,
                     ),
                 ];
-                let entries: Vec<HarnessEntry> = vendors
-                    .into_iter()
-                    .map(|(vendor, program, built)| {
-                        let model_count = built
-                            .and_then(|(harness, specs)| {
-                                let pid = ProviderId::declare(vendor.as_str()).ok()?;
-                                let count = specs.len();
-                                if count > 0 {
-                                    for mut spec in specs {
-                                        spec.provider = pid;
-                                        models.0.catalog_mut().insert(spec);
-                                    }
-                                    models.0.provide(
-                                        pid,
-                                        Provider {
-                                            bridge: bridge.clone(),
-                                            harness,
-                                            program: program.to_path_buf(),
-                                            vendor,
-                                        },
-                                    );
-                                }
-                                Some(count)
+                let claude = ProviderId::declare(Vendor::ClaudeCode.as_str())
+                    .ok()
+                    .map(|pid| {
+                        let specs = catalog
+                            .iter()
+                            .filter(|spec| spec.provider.vendor() == anthropic::PROVIDER_NAME)
+                            .cloned()
+                            .map(|mut spec| {
+                                spec.provider = pid;
+                                spec.pricing = None;
+                                spec.reasoning =
+                                    enrich_reasoning(Vendor::ClaudeCode, &spec.id, spec.reasoning);
+                                spec
                             })
-                            .unwrap_or(0);
-                        HarnessEntry {
-                            vendor,
-                            program: installed(program),
-                            model_count,
+                            .collect::<Vec<_>>();
+                        (
+                            pid,
+                            Arc::new(crate::claude::Claude) as Arc<dyn Harness>,
+                            specs,
+                        )
+                    });
+                let first = (Vendor::ClaudeCode, settings.claude, claude);
+                let mut entries = Vec::with_capacity(listings.len() + 1);
+                for (vendor, program, built) in std::iter::once(first).chain(listings) {
+                    let mut model_count = 0;
+                    if let Some((pid, harness, specs)) = built
+                        && !specs.is_empty()
+                    {
+                        model_count = specs.len();
+                        for spec in specs {
+                            models.0.catalog_mut().insert(spec);
                         }
-                    })
-                    .collect();
-                (bridge, processes, entries, signal_tx, signal_rx)
-            };
-
-            let handle = BridgeHandle {
-                bridge,
-                processes,
-                installed: entries,
-                signals: signal_tx,
+                        models.0.provide(
+                            pid,
+                            Provider {
+                                bridge: bridge.clone(),
+                                harness,
+                                program: program.clone(),
+                                vendor,
+                            },
+                        );
+                    }
+                    entries.push(HarnessEntry {
+                        vendor,
+                        program: installed(&program),
+                        model_count,
+                    });
+                }
+                let handle = BridgeHandle {
+                    bridge,
+                    installed: entries,
+                };
+                (handle, signal_rx)
             };
             crate::commands::register(app, handle, signal_rx);
         }
@@ -392,53 +383,36 @@ mod plugin {
         id: &str,
         current: ReasoningSupport,
     ) -> ReasoningSupport {
+        use Effort::{High, Low, Max, Medium, Minimal, XHigh};
         match vendor {
             Vendor::ClaudeCode => {
                 // `claude --effort` accepts effort levels only (no budgets or `off`).
                 let default = current.default_effort();
                 let levels = match current {
                     ReasoningSupport::Listed { levels, .. } if !levels.is_empty() => levels,
-                    _ => vec![
-                        Effort::Low,
-                        Effort::Medium,
-                        Effort::High,
-                        Effort::XHigh,
-                        Effort::Max,
-                    ],
+                    _ => vec![Low, Medium, High, XHigh, Max],
                 };
                 listed_reasoning(levels, default)
             }
             Vendor::Codex | Vendor::Copilot => current,
-            Vendor::GrokBuild => {
-                let mut levels = vec![Effort::Low, Effort::Medium, Effort::High];
-                if id != "grok-4.5" {
-                    levels.push(Effort::XHigh);
-                }
-                listed_reasoning(levels, Some(Effort::High))
+            Vendor::GrokBuild if id == "grok-4.5" => {
+                listed_reasoning(vec![Low, Medium, High], Some(High))
             }
-            Vendor::Muse => listed_reasoning(
-                vec![
-                    Effort::Minimal,
-                    Effort::Low,
-                    Effort::Medium,
-                    Effort::High,
-                    Effort::XHigh,
-                    Effort::Max,
-                ],
-                Some(Effort::High),
-            ),
-            Vendor::Antigravity => {
-                // Antigravity encodes effort in the model id itself (`-low`, `-high`, ...).
-                let default = [
-                    ("-xhigh", Effort::XHigh),
-                    ("-high", Effort::High),
-                    ("-medium", Effort::Medium),
-                    ("-low", Effort::Low),
-                ]
-                .into_iter()
-                .find_map(|(suffix, effort)| id.ends_with(suffix).then_some(effort));
-                listed_reasoning(Vec::new(), default)
+            Vendor::GrokBuild => listed_reasoning(vec![Low, Medium, High, XHigh], Some(High)),
+            Vendor::Muse => {
+                listed_reasoning(vec![Minimal, Low, Medium, High, XHigh, Max], Some(High))
             }
+            Vendor::Antigravity => listed_reasoning(Vec::new(), antigravity_effort(id).1),
+        }
+    }
+
+    /// Antigravity encodes effort in its model id. Use the base for catalog lookups.
+    fn antigravity_effort(id: &str) -> (&str, Option<Effort>) {
+        match id.rsplit_once('-') {
+            Some((base, level @ ("low" | "medium" | "high" | "xhigh"))) => {
+                (base, crate::harness::parse_effort(level))
+            }
+            _ => (id, None),
         }
     }
 
@@ -454,74 +428,47 @@ mod plugin {
         if spec.input_limit().is_some() {
             return spec;
         }
-        if let Some((window, max_in, max_out)) = lookup_limits(catalog, vendor, &spec.id) {
-            spec.context_window = spec.context_window.or(window);
-            spec.max_input_tokens = spec.max_input_tokens.or(max_in);
-            spec.max_output_tokens = spec.max_output_tokens.or(max_out);
-        }
-        spec
-    }
-
-    fn catalog_limits(
-        catalog: &Catalog,
-        vendor: &str,
-        id: &str,
-    ) -> Option<(Option<u32>, Option<u32>, Option<u32>)> {
-        let found = catalog
-            .iter()
-            .find(|spec| spec.provider.vendor() == vendor && spec.id == id)?;
-        (found.context_window.is_some() || found.max_input_tokens.is_some()).then_some((
-            found.context_window,
-            found.max_input_tokens,
-            found.max_output_tokens,
-        ))
-    }
-
-    fn lookup_limits(
-        catalog: &Catalog,
-        vendor: Vendor,
-        id: &str,
-    ) -> Option<(Option<u32>, Option<u32>, Option<u32>)> {
-        match vendor {
+        let source = |vendor: &str, id: &str| {
+            catalog
+                .get_exact(ProviderId::catalog(vendor)?, id)
+                .filter(|item| item.input_limit().is_some())
+        };
+        let id = spec.id.as_str();
+        let found = match vendor {
             Vendor::ClaudeCode | Vendor::Codex => None,
-            Vendor::Copilot => catalog_limits(catalog, "copilot", id),
-            Vendor::GrokBuild => {
-                let mut prefix = id;
-                loop {
-                    if let Some(limits) = catalog_limits(catalog, "xai", prefix) {
-                        return Some(limits);
-                    }
-                    prefix = prefix.rsplit_once('-')?.0;
-                }
-            }
+            Vendor::Copilot => source("copilot", id),
+            Vendor::GrokBuild => std::iter::successors(Some(id), |&prefix| {
+                prefix.rsplit_once('-').map(|(base, _)| base)
+            })
+            .find_map(|prefix| source("xai", prefix)),
             Vendor::Antigravity => {
-                let base = ["-xhigh", "-high", "-medium", "-low"]
+                let base = antigravity_effort(id).0;
+                let found = ["gcp.gemini", "anthropic", "openai", "openrouter"]
                     .into_iter()
-                    .find_map(|suffix| id.strip_suffix(suffix))
-                    .unwrap_or(id);
-                ["gcp.gemini", "anthropic", "openai", "openrouter"]
-                    .into_iter()
-                    .find_map(|source| catalog_limits(catalog, source, base))
-                    .or_else(|| catalog_limits(catalog, "openrouter", &format!("openai/{base}")))
-                    .or_else(|| {
-                        base.starts_with("gemini-pro-orchestrator").then_some((
-                            Some(1_048_576),
-                            None,
-                            None,
-                        ))
-                    })
+                    .find_map(|vendor| source(vendor, base))
+                    .or_else(|| source("openrouter", &format!("openai/{base}")));
+                if found.is_none() && base.starts_with("gemini-pro-orchestrator") {
+                    spec.context_window = Some(1_048_576);
+                }
+                found
             }
             Vendor::Muse => ["opencode", "venice", "ollama"]
                 .into_iter()
-                .find_map(|source| catalog_limits(catalog, source, id))
+                .find_map(|vendor| source(vendor, id))
                 .or_else(|| {
                     let base = ["-full-1.0", "-full", "-1.0"]
                         .into_iter()
                         .find_map(|suffix| id.strip_suffix(suffix))
                         .unwrap_or(id);
-                    catalog_limits(catalog, "openrouter", &format!("meta/{base}"))
+                    source("openrouter", &format!("meta/{base}"))
                 }),
+        };
+        if let Some(found) = found {
+            spec.context_window = found.context_window;
+            spec.max_input_tokens = found.max_input_tokens;
+            spec.max_output_tokens = spec.max_output_tokens.or(found.max_output_tokens);
         }
+        spec
     }
 
     /// Expands a leading `~/` against `HOME` when present.
