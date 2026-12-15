@@ -97,13 +97,14 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
     app.finish();
     app.update();
 
-    // A body, with `?`, a crates.io dependency, a tool call and a thread.
+    // A fallible main with `?`, a crates.io dependency, a tool call and a thread.
     let (ok, text) = ran(
         &mut app,
         &wake,
         agent,
         json!({
             "code": r#"
+            fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Four calls at once, each from a thread of its own.
                 let calls: Vec<_> = (0..4)
                     .map(|n| std::thread::spawn(move || {
@@ -118,6 +119,8 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
                 println!("{} {}", texts.join(","), buffer.format(42));
                 let refused = rig_host::call_tool("run_js", rig_host::json!({}));
                 eprintln!("{}", refused.map_err(|error| error.to_string()).unwrap_err());
+                Ok(())
+            }
             "#,
             "dependencies": {"itoa": "1"},
         }),
@@ -148,7 +151,7 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         &mut app,
         &wake,
         agent,
-        json!({"code": "let x: usize = \"no\";"}),
+        json!({"code": "fn main() { let x: usize = \"no\"; }"}),
     );
     assert!(
         !ok && text.contains("did not build") && text.contains("mismatched types"),
@@ -169,7 +172,7 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         &mut app,
         &wake,
         agent,
-        json!({"code": "std::thread::sleep(std::time::Duration::from_secs(60));", "timeout_secs": 1}),
+        json!({"code": "fn main() { std::thread::sleep(std::time::Duration::from_secs(60)); }", "timeout_secs": 1}),
     );
     assert!(!ok && text.contains("timed out after 1s"), "{text}");
 
@@ -193,7 +196,7 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         &mut app,
         &wake,
         agent,
-        json!({"code": "if cfg!(rig_run_rust_test) { println!(\"built with the user's flags\"); }"}),
+        json!({"code": "fn main() { if cfg!(rig_run_rust_test) { println!(\"built with the user's flags\"); } }"}),
     );
     assert!(ok && text.contains("built with the user's flags"), "{text}");
     let _ = std::fs::remove_dir_all(root);
@@ -204,9 +207,12 @@ fn stop_turn_ends_the_program_and_its_waiting_tool_call() {
     let root = scratch_dir("rust-codemode-stop");
     let pid_file = root.join("pid");
     let code = format!(
-        r#"std::fs::write({:?}, std::process::id().to_string())?;
-        let _ = rig_host::call_tool("echo", rig_host::json!({{"text": "wait"}}));
-        std::thread::sleep(std::time::Duration::from_secs(60));"#,
+        r#"fn main() -> std::io::Result<()> {{
+            std::fs::write({:?}, std::process::id().to_string())?;
+            let _ = rig_host::call_tool("echo", rig_host::json!({{"text": "wait"}}));
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            Ok(())
+        }}"#,
         pid_file.to_string_lossy()
     );
     let model = Model::from_stream_turns([calls("rust", RUN_RUST, json!({"code": code}))]);

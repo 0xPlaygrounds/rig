@@ -44,8 +44,8 @@ const RUN_RUST: &str = "run_rust";
 
 const DESCRIPTION: &str = "Build and run a Rust program natively with cargo, in the working \
      directory, as `shell` runs a command: it can do anything Rust can (files, network, \
-     processes, threads, `unsafe`, FFI). `code` is a program with `fn main()`, or the body of \
-     one, in which `?` works. `dependencies` adds crates.io crates as Cargo.toml does: \
+     processes, threads, `unsafe`, FFI). `code` is the complete source of `src/main.rs`, \
+     compiled unchanged. `dependencies` adds crates.io crates as Cargo.toml does: \
      `{\"regex\": \"1\", \"tokio\": {\"version\": \"1\", \"features\": [\"full\"]}}`; builds \
      are cached, so a crate builds once. Call a Rig tool with \
      `rig_host::call_tool(name, rig_host::json!({...}))`, which blocks and returns its text or a \
@@ -53,11 +53,8 @@ const DESCRIPTION: &str = "Build and run a Rust program natively with cargo, in 
      for a new subagent's final report. Use `rig_host::delegate_on(model, description, prompt)` \
      for a specific vendor/model. `let [a, b] = rig_host::delegate_all([(title1, prompt1), \
      (title2, prompt2)]);` runs tasks in parallel. Each result is a `Result<String, rig_host::ToolError>`. \
-     Give full instructions in each prompt, not the title. The body returns Result<(), Box<dyn \
-     std::error::Error>>: use `?` directly (e.g. `let x: i64 = a?.trim().parse()?;`). Omit the \
-     trailing `Ok(())`. Return early with `return Ok(())`. Returns build errors or the program's \
-     interleaved stdout and \
-     stderr and its exit code.";
+     Give full instructions in each prompt, not the title. Returns build errors or the program's \
+     interleaved stdout and stderr and its exit code.";
 
 /// How long a run waits before it looks for a free slot again.
 const SLOT_POLL: Duration = Duration::from_millis(50);
@@ -89,7 +86,7 @@ impl Plugin for RustCodeModePlugin {
 #[derive(Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RustArgs {
-    /// A Rust program with `fn main()`, or the body of one.
+    /// Complete Rust source for `src/main.rs`, including the entry point.
     code: String,
     /// Crates.io dependencies, as in Cargo.toml's `[dependencies]`: a crate
     /// name to a version (`"1"`) or a table (`{"version": "1", "features":

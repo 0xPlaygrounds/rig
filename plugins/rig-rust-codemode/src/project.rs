@@ -11,7 +11,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use proc_macro2::{TokenStream, TokenTree};
 use serde_json::Value;
 use toml::{Table, Value as Toml};
 
@@ -215,7 +214,7 @@ impl Slot {
         let manifest =
             manifest(&self.name, &self.guest, dependencies).map_err(WriteError::Invalid)?;
         write_if_changed(&self.dir.join("Cargo.toml"), &manifest)?;
-        write_if_changed(&self.dir.join("src/main.rs"), &main_rs(code))?;
+        write_if_changed(&self.dir.join("src/main.rs"), code)?;
         Ok(())
     }
 }
@@ -261,41 +260,6 @@ fn manifest(
     // Its own workspace, whatever directory the cache is under.
     manifest.insert("workspace".to_owned(), Toml::Table(Table::new()));
     toml::to_string(&manifest).map_err(|error| error.to_string())
-}
-
-/// `code` as `src/main.rs`: as it is when it declares `fn main` at its top
-/// level, else as the body of one, in which `?` works. A `main` a macro
-/// makes is not seen: such a program is taken as a body.
-fn main_rs(code: &str) -> String {
-    if has_main(code) {
-        code.to_owned()
-    } else {
-        // The wrapper's own `;` and `Ok(())` warn nothing, also under a
-        // user's `-D warnings`.
-        format!(
-            "#[allow(redundant_semicolons, unreachable_code)]\n\
-             fn main() -> ::std::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error>> \
-             {{\n{code}\n;\nOk(())\n}}\n"
-        )
-    }
-}
-
-/// Whether `code` declares `fn main` at its top level.
-fn has_main(code: &str) -> bool {
-    let Ok(tokens) = code.parse::<TokenStream>() else {
-        return false;
-    };
-    let mut fn_before = false;
-    for token in tokens {
-        match token {
-            TokenTree::Ident(ident) if fn_before && (ident == "main" || ident == "r#main") => {
-                return true;
-            }
-            TokenTree::Ident(ident) => fn_before = ident == "fn",
-            _ => fn_before = false,
-        }
-    }
-    false
 }
 
 /// The 64-bit FNV-1a hash of `parts`, the same in every build of rig.

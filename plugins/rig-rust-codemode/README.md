@@ -11,13 +11,14 @@ and is off by default:
 rig plugin enable rig_rust_codemode::RustCodeModePlugin
 ```
 
-`code` is a whole program with `fn main()`, or the body of one, in which `?`
-works. `dependencies` names crates as Cargo.toml's `[dependencies]` does, and
+Rig writes `code` unchanged to `src/main.rs`. Supply a complete program.
+For `?`, give `main` a compatible return type and return `Ok(())` on success.
+`dependencies` names crates as Cargo.toml's `[dependencies]` does, and
 `timeout_secs` stops a program that runs too long:
 
 ```json
 {
-  "code": "let re = regex::Regex::new(r\"\\d+\")?; println!(\"{}\", re.is_match(\"a1\"));",
+  "code": "fn main() -> Result<(), regex::Error> { let re = regex::Regex::new(r\"\\d+\")?; println!(\"{}\", re.is_match(\"a1\")); Ok(()) }",
   "dependencies": {"regex": "1"}
 }
 ```
@@ -28,14 +29,16 @@ the `run_rust` call ends. Calls from several threads run at once. Recursive
 calls to `run_rust`, `run_steel` and `run_js` are refused.
 
 ```rust,ignore
-let text = rig_host::call_tool("read", rig_host::json!({"path": "Cargo.toml"}))?;
-println!("{}", text.lines().count());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let text = rig_host::call_tool("read", rig_host::json!({"path": "Cargo.toml"}))?;
+    println!("{}", text.lines().count());
+    Ok(())
+}
 ```
 
 `call_tool` blocks until the tool answers; in async code, call it from
 `spawn_blocking`. Its error says whether the tool failed
 (`ToolError::Failed`) or the call could not be made (`ToolError::Unreachable`).
-In a body, return early with `return Ok(())`.
 
 The tool returns cargo's errors when the program does not build, else its
 stdout and stderr, interleaved, and its exit code. The output is cut and
@@ -56,11 +59,14 @@ Enable `rig_basics::subagents::SubagentsPlugin` as well, and allow `task`
 for the calling agent. A program can hand out work through the ordinary
 `task` gates. `delegate` uses the worker defaults; `delegate_on` chooses a
 `vendor/model` from the catalog. Both wait for the accepted final report,
-not just a turn ending. For example, in the body of a `run_rust` program:
+not just a turn ending. For example:
 
 ```rust,ignore
-let review = rig_host::delegate("Review reasoning", "Check whether 91 is prime. Explain.")?;
-println!("{review}");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let review = rig_host::delegate("Review reasoning", "Check whether 91 is prime. Explain.")?;
+    println!("{review}");
+    Ok(())
+}
 ```
 
 For a small batch, use one `(description, prompt)` per worker. The array
@@ -68,11 +74,14 @@ of results has the same length and order as the input, regardless of
 completion order. One worker failing does not cancel its peers.
 
 ```rust,ignore
-let [a, b] = rig_host::delegate_all([
-    ("Find factors", "Find the prime factors of 91."),
-    ("Check arithmetic", "Compute 7 times 13."),
-]);
-println!("{}; {}", a?, b?);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let [a, b] = rig_host::delegate_all([
+        ("Find factors", "Find the prime factors of 91."),
+        ("Check arithmetic", "Compute 7 times 13."),
+    ]);
+    println!("{}; {}", a?, b?);
+    Ok(())
+}
 ```
 
 These calls use `task` with `join: true`. The worker has its own conversation.

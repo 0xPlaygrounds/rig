@@ -3,24 +3,23 @@ use serde_json::json;
 use super::*;
 
 #[test]
-fn a_program_with_main_is_kept_and_a_body_is_wrapped() {
+fn a_slot_writes_the_source_verbatim() {
+    let root = rig_harness_test_support::scratch_dir("rust-codemode-source");
+    let project = Project::new(root.clone());
+    let slot = project.try_slot();
+    assert!(matches!(slot, Ok(Some(_))));
+    let Ok(Some(slot)) = slot else { return };
     for code in [
-        "fn main() {}",
-        "use std::io;\nfn main() -> io::Result<()> { Ok(()) }",
-        "#[tokio::main]\nasync fn main() {}",
+        r#"println!("hi");"#,
+        "macro_rules! entry { () => { fn main() {} } }\nentry!();\n",
+        "#![deny(warnings)]\nfn main() {}",
     ] {
-        assert!(has_main(code), "{code}");
-        assert_eq!(main_rs(code), code);
+        assert!(slot.write(code, &BTreeMap::new()).is_ok());
+        let source = fs::read_to_string(slot.dir().join("src/main.rs"));
+        assert_eq!(source.as_deref().ok(), Some(code));
     }
-    for code in [
-        "println!(\"hi\");",
-        "fn main_helper() {}\nmain_helper();",
-        "let f = || { fn main() {} };",
-    ] {
-        assert!(!has_main(code), "{code}");
-        assert!(main_rs(code).contains("\nfn main()"), "{code}");
-        assert!(main_rs(code).contains(code), "{code}");
-    }
+    drop(slot);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
