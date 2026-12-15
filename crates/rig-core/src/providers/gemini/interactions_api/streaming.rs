@@ -9,10 +9,11 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use serde_json::{Map, Value, json};
 
+use super::super::take_string;
 use crate::completion::{FinishReason, Usage, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
@@ -151,22 +152,12 @@ pub fn usage_of(usage: &Value) -> Result<Usage, ProviderError> {
             .map(|count| token_sum([count, more.unwrap_or(0)]))
             .transpose()
     };
-    let (input_tokens, output_tokens) = (
-        add("total_input_tokens", tool_use)?,
-        add("total_output_tokens", thoughts)?,
-    );
-    let total_tokens = input_tokens
-        .zip(output_tokens)
-        .map(|(input, output)| token_sum([input, output]))
-        .transpose()?;
-    Ok(Usage {
-        input_tokens,
-        output_tokens,
+    chat::with_total(Usage {
+        input_tokens: add("total_input_tokens", tool_use)?,
+        output_tokens: add("total_output_tokens", thoughts)?,
         cached_input_tokens: usage.u64("total_cached_tokens"),
         reasoning_tokens: thoughts,
         tool_use_prompt_tokens: tool_use,
-        total_tokens,
-        cache_creation_input_tokens: None,
         ..Usage::default()
     })
 }
@@ -207,24 +198,15 @@ fn open_content(
     Ok((index, content))
 }
 
-impl InteractionsDecoder {
-    /// The decoder of a stream that reads the interaction `interaction_id`.
-    pub fn resuming(interaction_id: impl Into<String>) -> Self {
-        Self {
-            interaction_id: Some(interaction_id.into()),
-            ..Self::default()
-        }
-    }
-
+impl Open {
     /// Open the step at `index` as it starts, writing the content it
     /// already states.
     fn start(
-        &mut self,
         index: usize,
         step: Value,
         out: &mut Out<'_, Completion>,
-    ) -> Result<(), ProviderError> {
-        let open = match step.str("type") {
+    ) -> Result<Self, ProviderError> {
+        Ok(match step.str("type") {
             Some("thought") => {
                 out.open(index, Block::Reasoning { redacted: false }, Value::Null)?;
                 for item in step.arr("summary") {
@@ -237,15 +219,13 @@ impl InteractionsDecoder {
             }
             Some("model_output") => {
                 let mut step = step;
-                let content = step
-                    .as_object_mut()
-                    .and_then(|step| step.insert("content".to_owned(), Value::Array(Vec::new())));
-                let items = match content {
-                    Some(Value::Array(items)) => items,
-                    _ => Vec::new(),
-                };
-                let items = items.into_iter().map(|content| open_content(content, out));
-                Open::Output(step, items.collect::<Result<_, _>>()?)
+                let items = crate::wire::document::list(&mut step, "content")
+                    .map(std::mem::take)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|content| open_content(content, out))
+                    .collect::<Result<_, _>>()?;
+                Open::Output(step, items)
             }
             Some("function_call") => {
                 if let Some(fields) = step.as_object() {
@@ -261,9 +241,56 @@ impl InteractionsDecoder {
                 out.open(index, Block::Opaque { replay }, step)?;
                 Open::Opaque
             }
-        };
-        self.steps.insert(index, open);
-        Ok(())
+        })
+    }
+
+    /// Finish the step at `index`: the API states it complete.
+    fn stop(self, index: usize, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
+        match self {
+            Open::Call(arguments) => {
+                if !arguments.0.is_empty() {
+                    out.edit(index, |item| arguments.finish(item))?;
+                }
+                out.finish(index)
+            }
+            // An output with no content is one empty text block holding it.
+            Open::Output(step, items) if items.is_empty() => {
+                let block = out.fresh_index();
+                out.whole(block, Block::Text, step, "")
+            }
+            Open::Output(mut step, items) => {
+                let mut items = items.into_iter();
+                while let Some((block, item)) = items.next() {
+                    for annotation in item.arr("annotations") {
+                        if let Some(citation) = annotation_citation(annotation) {
+                            out.cite(block, citation);
+                        }
+                    }
+                    let mut step = if items.len() == 0 {
+                        step.take()
+                    } else {
+                        step.clone()
+                    };
+                    if let Some(content) = step.get_mut("content") {
+                        *content = Value::Array(vec![item]);
+                    }
+                    out.edit(block, |slot| *slot = step)?;
+                    out.finish(block)?;
+                }
+                Ok(())
+            }
+            Open::Thought | Open::Opaque => out.finish(index),
+        }
+    }
+}
+
+impl InteractionsDecoder {
+    /// The decoder of a stream that reads the interaction `interaction_id`.
+    pub fn resuming(interaction_id: impl Into<String>) -> Self {
+        Self {
+            interaction_id: Some(interaction_id.into()),
+            ..Self::default()
+        }
     }
 
     /// Apply one delta to the step at `index`. A delta for a step that
@@ -279,11 +306,9 @@ impl InteractionsDecoder {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if !self.steps.contains_key(&index) {
-            self.start(index, implied_step(kind), out)?;
-        }
-        let Some(open) = self.steps.get_mut(&index) else {
-            return Ok(());
+        let open = match self.steps.entry(index) {
+            Entry::Occupied(step) => step.into_mut(),
+            Entry::Vacant(step) => step.insert(Open::start(index, implied_step(kind), out)?),
         };
         match (open, kind) {
             // Text and its annotations extend the last text item and its
@@ -304,7 +329,7 @@ impl InteractionsDecoder {
                 }
             },
             (Open::Thought, "thought_summary") => {
-                let content = remove_preserving_order(&mut delta, "content").unwrap_or_default();
+                let content = delta.remove("content").unwrap_or_default();
                 if let Some(text) = summary_text(&content) {
                     out.push(index, text)?;
                 }
@@ -339,45 +364,6 @@ impl InteractionsDecoder {
         }
     }
 
-    /// Finish the step at `index`: the API states it complete.
-    fn stop(&mut self, index: usize, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-        match self.steps.remove(&index) {
-            None => Ok(()),
-            Some(Open::Call(arguments)) => {
-                out.edit(index, |item| arguments.finish(item))?;
-                out.finish(index)
-            }
-            // An output with no content is one empty text block holding it.
-            Some(Open::Output(step, items)) if items.is_empty() => {
-                let block = out.fresh_index();
-                out.open(block, Block::Text, step)?;
-                out.finish(block)
-            }
-            Some(Open::Output(mut step, items)) => {
-                let mut items = items.into_iter();
-                while let Some((block, item)) = items.next() {
-                    for annotation in item.arr("annotations") {
-                        if let Some(citation) = annotation_citation(annotation) {
-                            out.cite(block, citation);
-                        }
-                    }
-                    let mut step = if items.len() == 0 {
-                        step.take()
-                    } else {
-                        step.clone()
-                    };
-                    if let Some(step) = step.as_object_mut() {
-                        step.insert("content".to_owned(), Value::Array(vec![item]));
-                    }
-                    out.edit(block, |slot| *slot = step)?;
-                    out.finish(block)?;
-                }
-                Ok(())
-            }
-            Some(Open::Thought | Open::Opaque) => out.finish(index),
-        }
-    }
-
     /// End the reply with the interaction resource it completed with.
     fn complete(
         &mut self,
@@ -395,13 +381,6 @@ impl InteractionsDecoder {
             error,
         };
         Ok(out.end(finish))
-    }
-}
-
-fn take_string(value: &mut Value, key: &str) -> Option<String> {
-    match value.get_mut(key)? {
-        Value::String(text) => Some(std::mem::take(text)),
-        _ => None,
     }
 }
 
@@ -523,11 +502,11 @@ struct Arguments(String);
 
 impl Arguments {
     fn push<'a>(&mut self, delta: &'a Map<String, Value>) -> Cow<'a, str> {
-        let fragment = match delta.get("arguments") {
-            Some(Value::String(text)) => Cow::Borrowed(text.as_str()),
-            Some(Value::Null) | None => Cow::Borrowed(""),
-            Some(other) => Cow::Owned(other.to_string()),
-        };
+        let fragment = delta
+            .get("arguments")
+            .filter(|value| !value.is_null())
+            .map(crate::json_utils::value_to_json_cow)
+            .unwrap_or_default();
         self.0.push_str(&fragment);
         fragment
     }
@@ -576,7 +555,7 @@ impl Decoder<Completion> for InteractionsDecoder {
             |tag| KNOWN_EVENT_TYPES.contains(&tag),
             InteractionsEvent::Sse,
             |data| {
-                wire::classify_marker_keyed_frame(data, INTERACTION_MARKER_KEYS)
+                wire::classify_marker_keyed_map(data, INTERACTION_MARKER_KEYS, 0)
                     .map(InteractionsEvent::Whole)
             },
         )
@@ -595,8 +574,7 @@ impl Decoder<Completion> for InteractionsDecoder {
             InteractionsEvent::Whole(interaction) => {
                 let mut interaction = Value::Object(interaction);
                 for (index, step) in chat::take_array(&mut interaction, "steps").enumerate() {
-                    self.start(index, step, &mut out)?;
-                    self.stop(index, &mut out)?;
+                    Open::start(index, step, &mut out)?.stop(index, &mut out)?;
                 }
                 return self.complete(interaction, out);
             }
@@ -628,14 +606,23 @@ impl Decoder<Completion> for InteractionsDecoder {
             "step.start" => match event.get_mut("step").map(Value::take) {
                 // A start that states no step leaves its deltas to open it.
                 None => {}
-                Some(step @ Value::Object(_)) => self.start(index(&event)?, step, &mut out)?,
+                Some(step @ Value::Object(_)) => {
+                    let index = index(&event)?;
+                    self.steps
+                        .insert(index, Open::start(index, step, &mut out)?);
+                }
                 Some(_) => return Err(malformed("step")),
             },
             "step.delta" => match event.get_mut("delta").map(Value::take) {
                 Some(Value::Object(delta)) => self.delta(index(&event)?, delta, &mut out)?,
                 _ => return Err(malformed("delta")),
             },
-            "step.stop" => self.stop(index(&event)?, &mut out)?,
+            "step.stop" => {
+                let index = index(&event)?;
+                if let Some(step) = self.steps.remove(&index) {
+                    step.stop(index, &mut out)?;
+                }
+            }
             "interaction.created" | "interaction.completed" => {
                 let mut interaction = event
                     .get_mut("interaction")

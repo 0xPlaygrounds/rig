@@ -182,7 +182,7 @@ fn chunk_source(chunk: &Value) -> Option<Source> {
 pub(super) fn recitations(
     metadata: &Value,
     answer: &AnswerText<'_, '_>,
-) -> Vec<(usize, WireCitation)> {
+) -> impl Iterator<Item = (usize, WireCitation)> {
     let source = |citation: &Value| {
         let mut source = Source::new(SourceLocation::Url {
             url: citation.str("uri")?.to_owned(),
@@ -195,7 +195,7 @@ pub(super) fn recitations(
     let gemini = metadata
         .arr("citationSources")
         .iter()
-        .filter_map(|citation| {
+        .filter_map(move |citation| {
             let start = usize::try_from(citation.u64("startIndex").unwrap_or(0)).ok()?;
             let end = usize::try_from(citation.u64("endIndex")?).ok()?;
             let len = end.checked_sub(start)?;
@@ -210,8 +210,10 @@ pub(super) fn recitations(
     let vertex = metadata
         .arr("citations")
         .iter()
-        .filter_map(|citation| Some((first?, WireCitation::new(None, vec![source(citation)?]))));
-    gemini.chain(vertex).collect()
+        .filter_map(move |citation| {
+            Some((first?, WireCitation::new(None, vec![source(citation)?])))
+        });
+    gemini.chain(vertex)
 }
 
 #[cfg(test)]

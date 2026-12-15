@@ -386,10 +386,7 @@ impl crate::wire::Wire for InteractionResume {
                 (path, crate::wire::Framing::Sse)
             }
         };
-        let request = self
-            .provider
-            .request(http::Method::GET, &path)
-            .body(crate::wire::Body::empty())?;
+        let request = self.provider.get(&path)?;
         Ok(crate::wire::Encoded::new(request, framing))
     }
 

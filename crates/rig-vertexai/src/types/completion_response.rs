@@ -67,18 +67,17 @@ pub fn rest_chunk(
             }
         }
         // Any negative count must invalidate the sum, even if the other counts offset it.
-        let (invalid, total) = usage.tool_use_prompt_tokens_details.iter().fold(
-            (false, 0_i64),
-            |(invalid, sum), detail| {
-                let count = i64::from(detail.token_count);
-                (invalid || count < 0, sum + count)
-            },
-        );
-        if (invalid || total > 0)
+        let total = usage
+            .tool_use_prompt_tokens_details
+            .iter()
+            .try_fold(0_i64, |sum, detail| {
+                (detail.token_count >= 0).then(|| sum + i64::from(detail.token_count))
+            });
+        if total != Some(0)
             && let Some(json) = json.as_object_mut()
         {
             json.entry("toolUsePromptTokenCount")
-                .or_insert_with(|| Value::from(if invalid { -1 } else { total }));
+                .or_insert_with(|| Value::from(total.unwrap_or(-1)));
         }
     }
     Ok(GenerateContentChunk(chunk))

@@ -542,6 +542,39 @@ fn two_signed_thought_parts_keep_both_signatures() {
     assert_eq!(signatures, ["b25l", "dHdv"], "{:?}", response.choice);
 }
 
+#[test]
+fn signed_runs_keep_their_boundaries_across_whole_parts() {
+    let response = decoded(json!({
+        "candidates": [{"content": {"role": "model", "parts": [
+            {"thoughtSignature": "YQ=="}, {"text": "a"}, {"text": "b"},
+            {"text": "c", "thoughtSignature": "Yw=="},
+            {"executableCode": {"code": "pass"}},
+            {"text": "d"}, {"text": "e", "thoughtSignature": "ZQ=="}
+        ]}, "finishReason": "STOP"}]
+    }))
+    .expect("the reply decodes");
+    let runs: Vec<_> = response
+        .choice
+        .iter()
+        .filter_map(|block| {
+            let native = block.native_item()?;
+            Some((
+                block.as_text()?,
+                native.str("text"),
+                native.str("thoughtSignature"),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            ("ab", Some("ab"), Some("YQ==")),
+            ("c", Some("c"), Some("Yw==")),
+            ("de", Some("de"), Some("ZQ==")),
+        ]
+    );
+}
+
 /// A reply cut short still relays the usage its chunks reported, the
 /// latest replacing the first.
 #[cfg(not(target_family = "wasm"))]

@@ -311,6 +311,23 @@ fn a_whole_interaction_and_its_stream_agree() {
     );
 }
 
+#[test]
+fn a_delta_populates_a_missing_or_malformed_content_list() {
+    let text = json!({"type": "text", "text": "answer"});
+    for step in [
+        json!({"type": "model_output", "id": "step"}),
+        json!({"type": "model_output", "id": "step", "content": false}),
+    ] {
+        assert_restated_agrees(
+            &wire(),
+            [whole(vec![
+                json!({"type": "model_output", "id": "step", "content": [text]}),
+            ])],
+            [start(0, step), delta(0, text.clone()), stop(0), completed()],
+        );
+    }
+}
+
 /// A thought `step.start` that already states its summary writes it, as a
 /// whole reply does.
 #[test]

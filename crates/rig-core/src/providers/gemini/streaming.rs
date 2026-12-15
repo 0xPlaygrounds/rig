@@ -48,9 +48,6 @@ pub struct GenerateContentChunk(pub Map<String, Value>);
 pub struct GenerateContentDecoder {
     /// Last reported metadata, including intermediate hosted-tool stops.
     finish: Finish,
-    /// The text or thought run later parts continue, and whether it is
-    /// thought.
-    open: Option<(usize, bool)>,
     /// Whether the open run holds a signature.
     signed: bool,
     /// The index of the block written last.
@@ -177,8 +174,8 @@ impl Decoder<Completion> for GenerateContentDecoder {
             self.grounding = grounding::grounding(metadata, &self.placed, &answer, self.chunks > 1);
         }
         if let Some(metadata) = candidate.get("citationMetadata") {
-            let recitations = grounding::recitations(metadata, &answer);
-            self.recitations.extend(recitations);
+            self.recitations
+                .extend(grounding::recitations(metadata, &answer));
         }
         // A failure is final: nothing after it is read.
         use crate::completion::FinishReason::{Length, Stop};
@@ -224,7 +221,7 @@ impl GenerateContentDecoder {
         if self.finish.reason.is_none() {
             return Err(ProviderError::Truncated);
         }
-        self.close(&mut out)?;
+        out.end_run()?;
         let citations = std::mem::take(&mut self.grounding)
             .into_iter()
             .chain(std::mem::take(&mut self.recitations));
@@ -234,49 +231,29 @@ impl GenerateContentDecoder {
         Ok(out.end(std::mem::take(&mut self.finish)))
     }
 
-    /// Finish the open text or thought run: Gemini states each part whole.
-    fn close(&mut self, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-        self.open
-            .take()
-            .map_or(Ok(()), |(index, _)| out.finish(index))
-    }
-
-    /// Write a block at a fresh index, closing the run before it. A text or
-    /// thought block stays open as the run later parts continue; any other
-    /// is whole.
-    fn open(
+    /// A non-text part closes the run and is itself complete.
+    fn whole(
         &mut self,
         block: Block,
-        item: Value,
+        mut item: Value,
         text: &str,
         out: &mut Out<'_, Completion>,
     ) -> Result<Option<(usize, usize)>, ProviderError> {
-        self.close(out)?;
+        out.end_run()?;
         let index = out.fresh_index();
-        let mut item = item;
+        self.last = Some(index);
+        self.signed = false;
+        self.sign(&mut item);
+        out.whole(index, block, item, text)?;
+        Ok(None)
+    }
+
+    fn sign(&mut self, item: &mut Value) {
         if let (Some(signature), Some(fields)) = (self.signature.take(), item.as_object_mut()) {
             fields
                 .entry("thoughtSignature")
                 .or_insert(Value::String(signature));
         }
-        self.last = Some(index);
-        self.signed = signature(&item).is_some();
-        let run = match &block {
-            Block::Text => {
-                self.answer.push(index);
-                self.offset = text.len();
-                Some((index, false))
-            }
-            Block::Reasoning { .. } => Some((index, true)),
-            _ => None,
-        };
-        out.open(index, block, item)?;
-        out.push(index, text)?;
-        self.open = run;
-        if run.is_none() {
-            out.finish(index)?;
-        }
-        Ok(matches!(run, Some((_, false))).then_some((index, 0)))
     }
 
     /// Write one part of the candidate's content. A part this decoder does
@@ -286,41 +263,50 @@ impl GenerateContentDecoder {
     /// or the next block when it comes first.
     fn part(
         &mut self,
-        part: Value,
+        mut part: Value,
         out: &mut Out<'_, Completion>,
     ) -> Result<Option<(usize, usize)>, ProviderError> {
         let Value::Object(fields) = &part else {
-            return self.open(Block::Opaque { replay: false }, part, "", out);
+            return self.whole(Block::Opaque { replay: false }, part, "", out);
         };
         let thought = part.bool("thought") == Some(true);
-        let signature = signature(&part);
         if let Some(text) = part.str("text") {
+            let signed = signature(&part).is_some();
             // An empty part without a signature carries nothing.
-            if text.is_empty() && signature.is_none() {
+            if text.is_empty() && !signed {
                 return Ok(None);
             }
             // A second signed part starts a block of its own, so each
             // signature stays with the part that carried it.
-            return match self.open {
-                Some((index, kind)) if kind == thought && !(self.signed && signature.is_some()) => {
-                    self.signed |= signature.is_some();
-                    let placement = (!thought).then_some((index, self.offset));
-                    if !thought {
-                        self.offset += text.len();
-                    }
-                    out.push(index, text)?;
-                    out.edit(index, |item| merge_part(item, &part))?;
-                    Ok(placement)
-                }
-                _ => {
-                    let block = match thought {
-                        true => Block::Reasoning { redacted: false },
-                        false => Block::Text,
-                    };
-                    let text = text.to_owned();
-                    self.open(block, part, &text, out)
-                }
+            if self.signed && signed {
+                out.end_run()?;
+            }
+            let block = if thought {
+                Block::Reasoning { redacted: false }
+            } else {
+                Block::Text
             };
+            let index = out.run(block, text)?;
+            let len = text.len();
+            if self.last == Some(index) {
+                self.signed |= signed;
+                out.edit(index, |item| merge_part(item, &part))?;
+            } else {
+                let mut item = part;
+                self.sign(&mut item);
+                self.signed = signature(&item).is_some();
+                out.edit(index, |slot| *slot = item)?;
+                self.last = Some(index);
+                self.offset = 0;
+                if !thought {
+                    self.answer.push(index);
+                }
+            }
+            return Ok((!thought).then(|| {
+                let start = self.offset;
+                self.offset += len;
+                (index, start)
+            }));
         }
         if let Some(call) = part.obj("functionCall") {
             let Ok(name) =
@@ -336,7 +322,7 @@ impl GenerateContentDecoder {
                 .get("args")
                 .map_or_else(|| "{}".to_owned(), Value::to_string);
             let id = out.call_id(call.get("id").and_then(Value::as_str).unwrap_or_default());
-            return self.open(Block::Call { id, name }, part, &args, out);
+            return self.whole(Block::Call { id, name }, part, &args, out);
         }
         if !thought
             && let Some(blob) = part.get("inlineData")
@@ -351,12 +337,16 @@ impl GenerateContentDecoder {
                 detail: None,
                 native: None,
             };
-            return self.open(Block::Image(image), part, "", out);
+            return self.whole(Block::Image(image), part, "", out);
         }
         let data = !is_bare(fields);
-        if !data && let Some(signature) = signature {
+        if !data
+            && let Some(Value::String(signature)) = part.get_mut("thoughtSignature")
+            && !signature.is_empty()
+        {
+            let signature = std::mem::take(signature);
             let Some(index) = self.last else {
-                self.signature = Some(signature.to_owned());
+                self.signature = Some(signature);
                 return Ok(None);
             };
             out.edit(index, |item| {
@@ -366,7 +356,7 @@ impl GenerateContentDecoder {
             })?;
             return Ok(None);
         }
-        self.open(Block::Opaque { replay: data }, part, "", out)
+        self.whole(Block::Opaque { replay: data }, part, "", out)
     }
 
     /// Whether `frame` carries a response id and nothing else, a repeated

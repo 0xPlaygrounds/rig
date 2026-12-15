@@ -96,15 +96,7 @@ macro_rules! rest_messages {
 
             fn descriptor() -> Result<MessageDescriptor, TranscodeError> {
                 static DESCRIPTOR: LazyLock<Option<MessageDescriptor>> = LazyLock::new(|| {
-                    DESCRIPTORS
-                        .as_ref()
-                        .ok()
-                        .and_then(|pool| {
-                            pool.get_message_by_name(concat!(
-                                "google.ai.generativelanguage.v1beta.",
-                                stringify!($message)
-                            ))
-                        })
+                    DESCRIPTORS.as_ref().ok()?.get_message_by_name(<proto::$message as Rest>::NAME)
                 });
                 DESCRIPTOR
                     .as_ref()
@@ -146,18 +138,6 @@ pub(crate) fn to_rest_dynamic<M: Rest>(message: &M) -> Result<Value, TranscodeEr
     let mut json = serde_json::to_value(&dynamic)?;
     integral_numbers(&mut json);
     Ok(json)
-}
-
-/// `response` as its REST JSON object map, using the direct serializer for
-/// standard streaming/unary payloads and falling back to descriptor-driven
-/// transcoding when rare fields are present.
-pub(crate) fn response_to_rest_map(
-    response: &proto::GenerateContentResponse,
-) -> Result<Map<String, Value>, TranscodeError> {
-    Ok(match to_rest(response)? {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    })
 }
 
 /// Proto3 omits defaults for implicit fields, but keeps explicit optional

@@ -73,9 +73,7 @@ impl GeminiConfig {
     /// The handshake request of a Gemini Live WebSocket, with the key in its
     /// header. The model is named in the session's setup.
     pub fn live_socket(&self) -> Result<Request<NoBody>, EncodeError> {
-        let url =
-            crate::ws_client::websocket_url(&self.base_url, PATH).map_err(EncodeError::request)?;
-        let request = Request::builder().method(http::Method::GET).uri(url);
+        let request = self.live_handshake()?;
         let key = self.api_key.expose();
         let request =
             crate::providers::internal::credential_header(request, Self::API_KEY_HEADER, key);
@@ -86,10 +84,13 @@ impl GeminiConfig {
     /// header, intended for transports wrapped in [`crate::driver::Signed`]
     /// with an [`crate::driver::HttpCredentialSource`] (such as Google ADC).
     pub fn live_socket_unsigned(&self) -> Result<Request<NoBody>, EncodeError> {
+        Ok(self.live_handshake()?.body(NoBody)?)
+    }
+
+    fn live_handshake(&self) -> Result<http::request::Builder, EncodeError> {
         let url =
             crate::ws_client::websocket_url(&self.base_url, PATH).map_err(EncodeError::request)?;
-        let request = Request::builder().method(http::Method::GET).uri(url);
-        Ok(request.body(NoBody)?)
+        Ok(Request::builder().method(http::Method::GET).uri(url))
     }
 }
 
@@ -180,10 +181,8 @@ impl GeminiLive {
         let mut parsed = url::Url::parse(url)
             .map_err(|err| EncodeError::request(format!("invalid Gemini Live URL: {err}")))?;
         let new_scheme = match parsed.scheme() {
-            "ws" => "ws",
-            "wss" => "wss",
-            "http" => "ws",
-            "https" => "wss",
+            "ws" | "http" => "ws",
+            "wss" | "https" => "wss",
             other => {
                 return Err(EncodeError::request(format!(
                     "unsupported Gemini Live URL scheme `{other}`"
@@ -303,9 +302,9 @@ impl GeminiLive {
             options: self.options.clone(),
             resumption: self.resumption,
             resume: self
-                .last_resumption_handle
-                .clone()
-                .or_else(|| self.resume.clone()),
+                .resumption_handle()
+                .or(self.configured_resume())
+                .map(str::to_owned),
             context_compression: self.context_compression,
             pre_roll_cap: self.pre_roll_cap,
             silent_timeout: self.silent_timeout,
@@ -321,36 +320,6 @@ impl GeminiLive {
     #[must_use]
     pub fn held(&self) -> u64 {
         self.replies.held()
-    }
-
-    fn validate_all(&self) -> Result<(), SetupError> {
-        validate_gemini_live_setup(&self.setup)?;
-        if let Some(recovery) = self.phase.pending_recovery() {
-            validate_gemini_live_setup(recovery)?;
-        }
-        if let Some(ref handle) = self.resume
-            && handle.trim().is_empty()
-        {
-            return Err(SetupError::new(
-                "resume",
-                "empty",
-                "session resumption handle must not be empty",
-            ));
-        }
-        if let Some(compression) = self.context_compression
-            && (compression.target_tokens == 0
-                || compression.trigger_tokens < compression.target_tokens)
-        {
-            return Err(SetupError::new(
-                "context_compression",
-                format!(
-                    "trigger={} target={}",
-                    compression.trigger_tokens, compression.target_tokens
-                ),
-                "context window compression requires target_tokens > 0 and trigger_tokens >= target_tokens",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -383,10 +352,15 @@ fn send_setup(
     model: &mut String,
     out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
 ) -> Result<(), ProviderError> {
-    let voice = setup.voice.as_ref().and_then(VoiceId::as_named).map(|voice| {
-        json!({"speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}})
-    });
-    let generation = merged(json!({"responseModalities": ["AUDIO"]}), voice);
+    let speech = setup
+        .voice
+        .as_ref()
+        .and_then(VoiceId::as_named)
+        .map(|voice| json!({"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}));
+    let generation = set_fields([
+        ("responseModalities", Some(json!(["AUDIO"]))),
+        ("speechConfig", speech),
+    ]);
     let tools = (!setup.tools.is_empty()).then(|| {
         let declared: Vec<_> = setup.tools.iter().map(|tool| {
             json!({"name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
@@ -411,7 +385,7 @@ fn send_setup(
             "model",
             Some(Value::String(format_gemini_model_name(&setup.model))),
         ),
-        ("generationConfig", Some(generation)),
+        ("generationConfig", Some(Value::Object(generation))),
         (
             "systemInstruction",
             Some(json!({"parts": [{"text": setup.instructions}]})),
@@ -701,7 +675,33 @@ impl LiveMachine for GeminiLive {
     }
 
     fn validate_setup(&self) -> Result<(), SetupError> {
-        self.validate_all()
+        validate_gemini_live_setup(&self.setup)?;
+        if let Some(recovery) = self.phase.pending_recovery() {
+            validate_gemini_live_setup(recovery)?;
+        }
+        if let Some(ref handle) = self.resume
+            && handle.trim().is_empty()
+        {
+            return Err(SetupError::new(
+                "resume",
+                "empty",
+                "session resumption handle must not be empty",
+            ));
+        }
+        if let Some(compression) = self.context_compression
+            && (compression.target_tokens == 0
+                || compression.trigger_tokens < compression.target_tokens)
+        {
+            return Err(SetupError::new(
+                "context_compression",
+                format!(
+                    "trigger={} target={}",
+                    compression.trigger_tokens, compression.target_tokens
+                ),
+                "context window compression requires target_tokens > 0 and trigger_tokens >= target_tokens",
+            ));
+        }
+        Ok(())
     }
 
     fn is_audio_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
@@ -865,7 +865,7 @@ impl GeminiLive {
             Input::Opened(_) => {
                 self.last_activity = Some(now);
                 if matches!(self.phase, SetupPhase::Initial(_)) {
-                    self.validate_all()
+                    self.validate_setup()
                         .map_err(|err| ProviderError::request(err.to_string()))?;
                     send_setup(
                         &self.setup,
@@ -991,7 +991,7 @@ impl GeminiLive {
                 }
                 out.emit(LiveEvent::Ready {
                     session: None,
-                    model: self.model.clone(),
+                    model: std::mem::take(&mut self.model),
                     input: None,
                     output: None,
                 })?;
@@ -1091,15 +1091,12 @@ impl GeminiLive {
             })?;
         }
         if let Some(turn) = content.model_turn.0 {
-            for part in turn.parts.as_slice() {
-                let Some(data) = part
-                    .0
-                    .as_ref()
-                    .and_then(|part| part.inline_data.0.as_ref())
-                    .and_then(|inline| inline.data.as_option())
-                else {
-                    continue;
-                };
+            let audio = turn
+                .parts
+                .as_slice()
+                .iter()
+                .filter_map(|part| part.0.as_ref()?.inline_data.0.as_ref()?.data.as_option());
+            for data in audio {
                 let (data, reply) = (decode(data)?, self.replies.current(out)?);
                 if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
                     out.emit(LiveEvent::Audio(chunk))?;

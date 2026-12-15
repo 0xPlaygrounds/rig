@@ -160,16 +160,14 @@ impl Transport<GenerateContent> for GeminiGrpc {
                 Mode::Streaming => match client.stream_generate_content(request).await {
                     // Each message is transcoded as it arrives; the first
                     // failure ends the stream.
-                    Ok(response) => Opened::new(futures::stream::unfold(
-                        Some(response.into_inner()),
-                        |chunks| async move {
-                            let mut chunks = chunks?;
-                            let chunk = match chunks.next().await? {
-                                Ok(response) => rest_chunk(&response),
-                                Err(status) => Err(rpc_error(&status)),
+                    Ok(response) => Opened::new(futures::stream::try_unfold(
+                        response.into_inner(),
+                        |mut chunks| async move {
+                            let Some(response) = chunks.next().await else {
+                                return Ok(None);
                             };
-                            let rest = chunk.is_ok().then_some(chunks);
-                            Some((chunk, rest))
+                            let response = response.map_err(|error| rpc_error(&error))?;
+                            Ok(Some((rest_chunk(&response)?, chunks)))
                         },
                     )),
                     Err(status) => Opened::failed(rpc_error(&status)),
@@ -185,9 +183,10 @@ impl Transport<GenerateContent> for GeminiGrpc {
 pub fn rest_chunk(
     response: &GenerateContentResponse,
 ) -> Result<GenerateContentChunk, ProviderError> {
-    Ok(GenerateContentChunk(crate::rest::response_to_rest_map(
-        response,
-    )?))
+    Ok(match crate::rest::to_rest(response)? {
+        Value::Object(map) => GenerateContentChunk(map),
+        _ => GenerateContentChunk::default(),
+    })
 }
 
 /// A unary reply: its one message, whose REST JSON is the response's `raw`.
