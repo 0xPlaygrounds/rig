@@ -20,10 +20,10 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_channel::{Receiver, Sender};
-use bevy_ecs::entity::{EntityHashSet, EntityIndexMap};
+use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
-use bevy_ecs::query::QueryData;
+use bevy_ecs::query::{QueryData, QueryFilter};
 use bevy_ecs::system::SystemParam;
 use bevy_ecs::world::DeferredWorld;
 use bevy_log::{info, warn};
@@ -69,8 +69,8 @@ use super::session_log::{SessionLog, save_conversation};
 use super::stage::Stage;
 use super::stage::{
     Admitted, CallCancel, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome,
-    PendingDecision, Published, ReadyToSettle, Settled, Started, SupersededBy, Supersedes, Waiting,
-    apply_decision, cancel, release, stop_running,
+    PendingDecision, Published, ReadyToSettle, ReplyWait, Settled, Started, SupersededBy,
+    Supersedes, Waiting, apply_decision, cancel, release, stop_running,
 };
 use super::tasks::{Draining, Leaving, Running, Wake, arrived};
 use super::tools::{
@@ -1997,84 +1997,106 @@ fn reply_slots<'a>(
     })
 }
 
-/// Index only changing replacements. A winner need not belong to the turn
-/// or even to the agent whose reply it answers.
-pub(crate) fn replacement_slots<'a>(
-    replacements: impl Iterator<Item = Entity>,
-    turns: &Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
-    replies: &'a Query<ReplyCall, With<Decision>>,
-) -> HashMap<Entity, Vec<(Entity, &'a OriginalCall)>> {
-    let mut owners: HashMap<_, Vec<_>> = replacements.map(|entity| (entity, Vec::new())).collect();
-    if !owners.is_empty() {
-        for (&TurnOf(agent), state, calls, _) in turns {
-            let Some(reply) = state.reply else { continue };
-            for slot in reply_slots(reply, calls, replies) {
-                if let Some(slots) = owners.get_mut(&slot.call.entity) {
-                    slots.push((agent, slot.original));
-                }
-            }
-        }
-    }
-    owners
+/// The calls blocked by any reply, and the original positions a changing
+/// replacement must mark. A winner can answer replies across agents.
+#[derive(Default)]
+pub(crate) struct ReplyOrder<'a> {
+    blocked: EntityHashSet,
+    steered: EntityHashSet,
+    pub(crate) replacements: HashMap<Entity, Vec<(Entity, &'a OriginalCall)>>,
 }
 
-/// Whether `entity` is an active call of `reply` (following [`SupersededBy`])
-/// among `calls`.
-pub(crate) fn is_reply_call(
-    entity: Entity,
-    reply: EffectId,
-    calls: &Calls,
-    replies: &Query<ReplyCall, With<Decision>>,
-) -> bool {
-    reply_slots(reply, calls, replies).any(|slot| slot.call.entity == entity)
+impl ReplyOrder<'_> {
+    pub(crate) fn defers(&self, entity: Entity) -> bool {
+        self.blocked.contains(&entity) || self.steered.contains(&entity)
+    }
+}
+
+/// Resolves the replies needed for this boundary. Each winner contributes its
+/// footprint at its first position per reply, but owes every original a mark.
+pub(crate) fn reply_order<'a>(
+    turns: &Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
+    replies: &'a Query<ReplyCall, With<Decision>>,
+    conflicts: bool,
+    inboxes: Option<&Inboxes>,
+    replacements: impl Iterator<Item = Entity>,
+    commands: &mut Commands,
+) -> ReplyOrder<'a> {
+    let anything = Touches::default();
+    let mut order = ReplyOrder {
+        replacements: replacements.map(|entity| (entity, Vec::new())).collect(),
+        ..Default::default()
+    };
+    for (&TurnOf(agent), state, calls, ending) in turns {
+        let Some(reply) = state.reply else { continue };
+        let steered = !ending.is_some_and(TurnOutcome::is_stopping)
+            && inboxes.is_some_and(|inboxes| inboxes.user_steering(agent));
+        if !conflicts && !steered && order.replacements.is_empty() {
+            continue;
+        }
+        let mut earlier = Vec::new();
+        let mut seen = EntityHashSet::new();
+        for ReplySlot { call, original, .. } in reply_slots(reply, calls, replies) {
+            if let Some(slots) = order.replacements.get_mut(&call.entity) {
+                slots.push((agent, original));
+            }
+            if steered {
+                order.steered.insert(call.entity);
+            }
+            if !conflicts || call.settled || !seen.insert(call.entity) {
+                continue;
+            }
+            let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
+            if !call.started
+                && call.outcome.is_none()
+                && footprint.must_wait(earlier.iter().copied())
+                && order.blocked.insert(call.entity)
+                && !call.waiting
+            {
+                commands
+                    .entity(call.entity)
+                    .try_insert((Waiting, ReplyWait));
+            }
+            earlier.push(footprint);
+        }
+    }
+    order
 }
 
 /// Why an unstarted tool call is skipped when a user steering message arrives.
 const STEERED_SKIP: &str = "Skipped because a steering message arrived before this call started.";
 
-/// Marks each call of a running reply [`Waiting`] while an earlier call
-/// whose [`Footprint`] conflicts with its own is not settled, and takes
-/// the mark off once none is, when [`Stage::Gate`](super::stage::Stage::Gate)
-/// opens. A held call holds back the calls after it that conflict with it;
-/// a refused one, once it settled, does not. A call not yet admitted may
-/// change anything.
+/// Includes previous winners no longer answering any reply. A `Waiting`
+/// inserted by a plugin alone is not a kernel wait.
+#[derive(QueryFilter)]
+pub(crate) struct WaitingCall {
+    _waiting: With<Waiting>,
+    _owned: With<ReplyWait>,
+    _tool: With<ToolRequest>,
+    _unstarted: Without<Started>,
+    _unsettled: Without<Settled>,
+    _unanswered: Without<Outcome>,
+    _active: Without<SupersededBy>,
+}
+
+/// Only Gate can release a waiting call, so gates see it before dispatch.
 pub(crate) fn wait_in_order(
-    turns: Query<(&Turn, &Calls)>,
+    turns: Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
     replies: Query<ReplyCall, With<Decision>>,
+    waiting: Query<Entity, WaitingCall>,
     mut commands: Commands,
 ) {
-    let anything = Touches::default();
-    let mut waits = EntityIndexMap::new();
-    for (state, calls) in &turns {
-        let Some(reply) = state.reply else {
-            continue;
-        };
-        let mut earlier = Vec::new();
-        let mut seen = HashSet::new();
-        for ReplySlot { call, .. } in reply_slots(reply, calls, &replies) {
-            // A winner answering multiple positions must never conflict with itself.
-            if call.settled || !seen.insert(call.entity) {
-                continue;
-            }
-            let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
-            if !call.started && call.outcome.is_none() {
-                // A shared writer is eligible only when every reply releases it.
-                let blocked = footprint.must_wait(earlier.iter().copied());
-                if call.waiting || blocked {
-                    let (_, required) = waits.entry(call.entity).or_insert((call.waiting, false));
-                    *required |= blocked;
-                }
-            }
-            earlier.push(footprint);
-        }
-    }
-    for (entity, (waiting, required)) in waits {
-        if waiting != required {
-            if required {
-                commands.entity(entity).try_insert(Waiting);
-            } else {
-                commands.entity(entity).try_remove::<Waiting>();
-            }
+    let order = reply_order(
+        &turns,
+        &replies,
+        true,
+        None,
+        std::iter::empty(),
+        &mut commands,
+    );
+    for entity in &waiting {
+        if !order.blocked.contains(&entity) {
+            commands.entity(entity).try_remove::<Waiting>();
         }
     }
 }

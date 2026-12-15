@@ -1675,6 +1675,74 @@ fn a_shared_writer_waits_for_every_turn_even_through_detached_replacements() {
     assert!(world.get::<Waiting>(writer).is_none());
 }
 
+#[test]
+fn a_writer_linked_in_gate_waits_while_an_earlier_read_is_held() {
+    #[derive(Resource, Default)]
+    struct ReadHolds(Option<(Entity, Entity)>);
+
+    fn link(
+        ready: Query<(Entity, &ToolRequest), ReadyToStart>,
+        mut holds: ResMut<ReadHolds>,
+        mut commands: Commands,
+    ) {
+        let find = |name: &str| {
+            ready
+                .iter()
+                .find_map(|(id, tool)| (tool.call.function.name.as_str() == name).then_some(id))
+        };
+        let Some(peek) = find("peek") else { return };
+        if let Some(look) = find("look") {
+            holds.0 = Some((
+                commands.spawn(HoldOf(look)).id(),
+                commands.spawn(HoldOf(peek)).id(),
+            ));
+        } else if let Some(writer) = find("wait") {
+            commands.entity(peek).insert(SupersededBy(writer));
+        }
+    }
+
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::tool_call("first", "look", serde_json::json!({})),
+        MockStreamEvent::tool_call("second", "peek", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let mut app = tools_app(&MemoryStore::default(), &model, |app| {
+        app.add_tool(Peek)
+            .add_tool(Wait)
+            .init_resource::<ReadHolds>()
+            .add_systems(AgentPass, link.in_set(Stage::Gate));
+    });
+    let agent = first_agent(&mut app);
+    assert!(agent.is_some());
+    let Some(agent) = agent else { return };
+    app.world_mut()
+        .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    let held = |world: &World| world.resource::<ReadHolds>().0.is_some();
+    assert!(run_until(&mut app, held));
+    let Some((first, second)) = app.world().resource::<ReadHolds>().0 else {
+        return;
+    };
+
+    // Both calls are eligible when Gate opens. The new link must block
+    // the writer before Start in the same pass.
+    let name = ToolName::new("wait");
+    assert!(name.is_ok());
+    let Ok(name) = name else { return };
+    let call = ToolCall::from_wire("writer", ToolFunction::new(name, serde_json::json!({})));
+    let writer = app
+        .world_mut()
+        .spawn((ToolRequest { call }, ForAgent(agent)))
+        .id();
+    app.world_mut().despawn(second);
+    app.update();
+    let started = |world: &World| world.get::<Started>(writer).is_some();
+    assert!(app.world().get::<Supersedes>(writer).is_some());
+    assert!(!started(app.world()));
+    assert!(!aside_kinds(&mut app).iter().any(|kind| kind == "rig.call"));
+    app.world_mut().despawn(first);
+    assert!(run_until(&mut app, started));
+}
+
 /// Restarts from just the log visible to the writer when it was invoked.
 fn check_writer_restart(asked: &[(&str, &str)], resume: bool, configure: impl FnOnce(&mut App)) {
     use crate::stage::Admitted;

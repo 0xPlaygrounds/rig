@@ -78,10 +78,10 @@ use super::tools::{
     compute_footprints, refuse_calls,
 };
 use super::turn::{
-    Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, back_off, build_requests,
-    carry_on_called, commit_replies, commit_turn_calls, end_turns, feed, is_reply_call,
-    judge_failures, keeps_settled, model_pool, replacement_slots, route_calls, skip_steered,
-    stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
+    Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall, back_off,
+    build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
+    judge_failures, keeps_settled, model_pool, reply_order, route_calls, skip_steered, stop_calls,
+    stream_partials, stream_reply, wait_in_order, write_unstreamed,
 };
 
 /// One pass over the stages. Plugins add their systems to it in a
@@ -661,12 +661,27 @@ pub struct EffectRecorded(pub EffectRecord);
 
 /// On a call of a model's reply that waits for an earlier call of that
 /// reply it must not run beside ([`Footprint`]) to settle. The kernel sets
-/// and clears it when [`Stage::Gate`] opens, from the calls as they stand
-/// then, so Gate sees each call when it is about to run.
+/// and clears its waits when [`Stage::Gate`] opens. Link changes can add
+/// waits at [`Stage::Start`], but only Gate can release a waiting call.
 #[derive(Component, Reflect, Debug, Default)]
-#[component(storage = "SparseSet", on_remove = moved::<Waiting>)]
+#[component(storage = "SparseSet", on_discard = released_wait, on_remove = moved::<Waiting>)]
 #[reflect(Component, Default)]
 pub struct Waiting;
+
+/// Identifies waits the kernel can release even after a replacement loses
+/// its last reply position. A plugin can put `Waiting` on its own effect.
+#[derive(Component)]
+#[component(storage = "SparseSet")]
+pub(crate) struct ReplyWait;
+
+fn released_wait(mut world: DeferredWorld, context: HookContext) {
+    if world.get::<ReplyWait>(context.entity).is_some() {
+        world
+            .commands()
+            .entity(context.entity)
+            .try_remove::<ReplyWait>();
+    }
+}
 
 /// Calls eligible for a gate decision, including the kernel's fallbacks
 /// for interrupted and waiting calls.
@@ -1303,6 +1318,20 @@ fn start(
         Query<ReplyCall, With<Decision>>,
         Inboxes,
     ),
+    (changed, mut removed, waiting): (
+        Query<(), Changed<SupersededBy>>,
+        RemovedComponents<SupersededBy>,
+        Query<
+            (Entity, &Decision, Option<&CallOf>),
+            (
+                WaitingCall,
+                With<Admitted>,
+                Without<Holds>,
+                Without<Interrupted>,
+                Without<Incoming>,
+            ),
+        >,
+    ),
     tools: ToolStarts,
     effects: Res<Effects>,
     wake: Res<Wake>,
@@ -1319,6 +1348,10 @@ fn start(
         }
         return;
     }
+    let stopping = |of: Option<&CallOf>| {
+        of.and_then(|of| turns.get(of.0).ok())
+            .is_some_and(|(_, _, _, ending)| ending.is_some_and(TurnOutcome::is_stopping))
+    };
     let at = SystemTime::now();
     // In the order they were spawned, such as a reply's calls in call order.
     // Messages are accepted before. An effect decided since the decisions
@@ -1326,23 +1359,38 @@ fn start(
     // answered by the next pass's.
     let mut ready: Vec<_> = ready
         .iter_mut()
-        .filter(|item| {
-            if item.message || item.decision.is_decided() {
-                return false;
-            }
-            let Some((&TurnOf(agent), state, calls, ending)) =
-                item.of.and_then(|of| turns.get(of.0).ok())
-            else {
-                return true;
-            };
-            let steered = item.tool.is_some()
-                && state.reply.is_some_and(|reply| {
-                    inboxes.user_steering(agent)
-                        && is_reply_call(item.entity, reply, calls, &replies)
-                });
-            !steered && !ending.is_some_and(TurnOutcome::is_stopping)
-        })
+        .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item.of))
         .collect();
+    // A changed link can block even an unrelated later position. Commands
+    // are deferred, so filter this batch before writing any start marks.
+    let recheck = removed.read().count() != 0 || !changed.is_empty();
+    let order = if recheck || ready.iter().any(|item| item.tool.is_some()) {
+        let replacements = ready
+            .iter()
+            .filter(|item| item.supersedes && item.tool.is_some() && changes(true, item.footprint))
+            .map(|item| item.entity);
+        let order = reply_order(
+            &turns,
+            &replies,
+            recheck,
+            Some(&inboxes),
+            replacements,
+            &mut commands,
+        );
+        ready.retain(|item| !order.defers(item.entity));
+        order
+    } else {
+        Default::default()
+    };
+    // Replacing a link need not fire its add hook. Give a newly free
+    // call a Gate pass instead of starting it unseen.
+    if recheck
+        && let Some((entity, ..)) = waiting.iter().find(|(entity, decision, of)| {
+            !decision.is_decided() && !stopping(*of) && !order.defers(*entity)
+        })
+    {
+        passes.moved::<Waiting>(entity);
+    }
     ready.sort_unstable_by_key(|item| item.effect.id());
     // Before an effect that may change something starts, the reply and
     // a mark for each original call this effect answers are written
@@ -1356,15 +1404,6 @@ fn start(
         .peekable();
     let mut unsaved = None;
     if changing.peek().is_some() {
-        let tools = changing.filter(|item| item.tool.is_some());
-        let replacements = replacement_slots(
-            tools
-                .clone()
-                .filter(|item| item.supersedes)
-                .map(|item| item.entity),
-            &turns,
-            &replies,
-        );
         let mut conversations = saving.p1();
         let mut mark = |agent, original: &OriginalCall| {
             if let Ok(mut conversation) = conversations.get_mut(agent) {
@@ -1372,8 +1411,8 @@ fn start(
             }
         };
         // Keep effect order even when one winner answers several slots.
-        for item in tools {
-            if let Some(slots) = replacements.get(&item.entity) {
+        for item in changing.filter(|item| item.tool.is_some()) {
+            if let Some(slots) = order.replacements.get(&item.entity) {
                 for &(agent, original) in slots {
                     mark(agent, original);
                 }
