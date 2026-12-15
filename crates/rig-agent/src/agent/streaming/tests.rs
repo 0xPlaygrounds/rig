@@ -1756,6 +1756,15 @@ async fn invalid_completed_tool_call_skip_preserves_streaming_reasoning_history(
 
 #[tokio::test]
 async fn repeated_id_read_ahead_keeps_the_invalid_end_in_place_for_diagnostics_and_retry() {
+    replay_repeated_id(false).await;
+}
+
+#[tokio::test]
+async fn a_second_rejection_still_reserves_ends_buffered_by_the_first() {
+    replay_repeated_id(true).await;
+}
+
+async fn replay_repeated_id(earlier_rejection: bool) {
     use rig_core::completion::CompletionResponse;
     use rig_core::effect::{EffectKind, HandlerDescriptor, model_key};
     use rig_core::message::{Origin, ToolCall, ToolFunction, ToolName};
@@ -1773,18 +1782,18 @@ async fn repeated_id_read_ahead_keeps_the_invalid_end_in_place_for_diagnostics_a
         ))
     }
 
-    fn assert_prefix(message: &Message) {
+    fn assert_prefix(message: &Message, name: &str) {
         let Message::Assistant(turn) = message else {
             panic!("expected the rejected turn, got {message:?}");
         };
         assert_eq!(
             turn.content,
-            [AssistantContent::text("between"), call("typo")]
+            [AssistantContent::text("between"), call(name)]
         );
     }
 
     #[derive(Clone)]
-    struct RetryTypo;
+    struct RetryTypo(Arc<AtomicU32>);
 
     impl AgentHook for RetryTypo {
         async fn on_invalid_tool_call(
@@ -1792,15 +1801,20 @@ async fn repeated_id_read_ahead_keeps_the_invalid_end_in_place_for_diagnostics_a
             _: &HookContext,
             context: &InvalidToolCallContext,
         ) -> Option<InvalidToolCallAction> {
+            let message = context.chat_history.last().expect("diagnostic turn");
+            if context.tool_name == "discard" {
+                assert_prefix(message, "discard");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                return None;
+            }
             assert_eq!(context.tool_name, "typo");
-            assert_prefix(context.chat_history.last().expect("diagnostic turn"));
+            assert_prefix(message, "typo");
             Some(InvalidToolCallAction::retry("retry typo"))
         }
     }
 
-    // The wire issues distinct ids. Relay the first turn directly so two
-    // calls can share an id and both ends and Done are immediately ready.
-    struct Replay(MockRelay);
+    // Relay directly so all calls share an id and all ends and Done are ready.
+    struct Replay(MockRelay, bool);
 
     impl Serve for Replay {
         fn descriptor(&self) -> HandlerDescriptor {
@@ -1819,7 +1833,7 @@ async fn repeated_id_read_ahead_keeps_the_invalid_end_in_place_for_diagnostics_a
                 let history = &request.chat_history;
                 assert_eq!(history.len(), 3);
                 let assistant = history.get(1).expect("rollback turn");
-                assert_prefix(assistant);
+                assert_prefix(assistant, "typo");
                 let results = history.last().expect("feedback");
                 assert_retry_transcript_ids_pair(assistant, results);
                 let Message::User { content } = results.as_ref() else {
@@ -1842,10 +1856,19 @@ async fn repeated_id_read_ahead_keeps_the_invalid_end_in_place_for_diagnostics_a
             let add_end = events.pop().expect("add end");
             events.extend(StreamEvent::whole(Part::new(1), &text));
             events.extend(StreamEvent::whole(Part::new(2), &typo));
+            let mut choice = vec![add, text, typo];
+            if self.1 {
+                // The first rejected end buffers both remaining ends and Done.
+                let typo_end = events.pop().expect("typo end");
+                let discard = call("discard");
+                events.extend(StreamEvent::whole(Part::new(3), &discard));
+                events.push(typo_end);
+                choice.push(discard);
+            }
             events.push(add_end);
             let origin = Origin::new("test.api", "mock", "relay");
             let response = CompletionResponse::new(
-                vec![add, text, typo],
+                choice,
                 Usage::default(),
                 origin.clone(),
                 serde_json::json!({}),
@@ -1870,21 +1893,26 @@ async fn repeated_id_read_ahead_keeps_the_invalid_end_in_place_for_diagnostics_a
         ]],
     );
     handlers
-        .register("model:relay", Replay(retry))
+        .register("model:relay", Replay(retry, earlier_rejection))
         .expect("register");
     let add_calls = Arc::new(AtomicU32::new(0));
     let agent = AgentBuilder::over_handlers(handlers, "relay", model_key("relay"))
         .tool(Counted(MockAddTool, add_calls.clone()))
         .build();
-    let response = drive_to_final_response(
-        agent
-            .prompt("go")
-            .add_hook(RetryTypo)
-            .max_invalid_tool_call_retries(1)
-            .max_turns(3)
-            .stream(),
-    )
-    .await;
+    let discards = Arc::new(AtomicU32::new(0));
+    let mut run = agent
+        .prompt("go")
+        .add_hook(RetryTypo(discards.clone()))
+        .max_invalid_tool_call_retries(1)
+        .max_turns(3);
+    if earlier_rejection {
+        run = run.unhandled_invalid_tool_call(crate::run::UnhandledInvalidToolCall::Ignore);
+    }
+    let response = drive_to_final_response(run.stream()).await;
+    assert_eq!(
+        discards.load(Ordering::SeqCst),
+        u32::from(earlier_rejection)
+    );
     assert_eq!(response.output(), "retried");
     assert_eq!(add_calls.load(Ordering::SeqCst), 0);
 }

@@ -336,6 +336,68 @@ fn ignoring_the_first_to_end_keeps_the_first_to_start_even_for_identical_calls()
 }
 
 #[test]
+fn an_invalid_end_in_read_ahead_still_reserves_its_earlier_peer() {
+    let typo = AssistantContent::ToolCall(tool_call("dup", "typo"));
+    let middle = AssistantContent::text("between");
+    let end = |index| {
+        Item::Event(StreamEvent::End {
+            part: Part::new(index),
+            content: typo.clone(),
+        })
+    };
+    let later = AssistantContent::text("later");
+    let reply = response(vec![
+        typo.clone(),
+        middle.clone(),
+        typo.clone(),
+        later.clone(),
+        typo.clone(),
+    ]);
+    let mut asm = assembler();
+    let mut ahead = VecDeque::from([end(5), end(1)]);
+    assert!(asm.ingest(end(u32::MAX)).expect("last end").is_break());
+    let first = asm.partial_with_buffered(&reply, ahead.iter());
+    assert_eq!(first.content, [middle.clone(), later.clone(), typo.clone()]);
+    ignore_pending(&mut asm);
+    assert!(
+        asm.ingest(ahead.pop_front().expect("next"))
+            .expect("second end")
+            .is_break()
+    );
+    let second = asm.partial_with_buffered(&reply, ahead.iter());
+    assert_eq!(second.head, reply.continued(Vec::new()));
+    assert_eq!(second.content, [middle, typo, later]);
+    assert!(second.pending_tool_calls.is_empty());
+}
+
+#[test]
+fn a_partial_literal_can_rename_a_singleton_and_append_missing_calls() {
+    let repaired = tool_call("one", "add");
+    let other = tool_call("two", "add");
+    let invalid = tool_call("three", "typo");
+    let text = AssistantContent::text("after");
+    let partial = PartialStreamedTurn {
+        head: AssistantMessage::default(),
+        content: vec![
+            AssistantContent::ToolCall(tool_call("one", "typo")),
+            text.clone(),
+        ],
+        pending_tool_calls: vec![other.clone(), repaired.clone()],
+    };
+    let (content, current) = partial.content_with(Some(invalid.clone()));
+    assert_eq!(
+        content,
+        [
+            AssistantContent::ToolCall(repaired),
+            text,
+            AssistantContent::ToolCall(other),
+            AssistantContent::ToolCall(invalid),
+        ]
+    );
+    assert_eq!(current, Some(3));
+}
+
+#[test]
 fn ignoring_a_reordered_wire_call_follows_its_id_not_its_part() {
     let ignored = tool_call("ignored", "typo");
     let kept = tool_call("kept", "add");
