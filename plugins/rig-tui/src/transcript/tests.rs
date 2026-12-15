@@ -1680,7 +1680,16 @@ fn incremental_layout_tracks_the_calls_source_and_only_finishes_custom_rows() {
         assert_eq!(visible(&warm, &mut held.0), visible(&cold, &mut held.1));
         held.0.up(1);
         held.1.up(1);
-        drawn(&warm)
+        let saved = warm.messages.first().and_then(|row| {
+            let (_, facts) = row.adjacent.as_ref()?;
+            facts
+                .of([(at, &first.id)])
+                .into_iter()
+                .next()
+                .flatten()
+                .map(std::ptr::from_ref)
+        });
+        (drawn(&warm), saved)
     };
     compare(&mut app, &view, true, WIDTH, 2, 4);
     compare(&mut app, &view, false, WIDTH, 0, 0);
@@ -1693,7 +1702,7 @@ fn incremental_layout_tracks_the_calls_source_and_only_finishes_custom_rows() {
     compare(&mut app, &view, false, WIDTH, 1, 4);
     app.world_mut().write_message(records("after"));
     app.update();
-    let updated = compare(&mut app, &view, false, WIDTH, 1, 4);
+    let (updated, _) = compare(&mut app, &view, false, WIDTH, 1, 4);
     assert!(updated.rows().iter().any(|row| row.text.contains("after")));
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
         conversation.edit_each(Author::plugin("test"), |entry| {
@@ -1715,7 +1724,8 @@ fn incremental_layout_tracks_the_calls_source_and_only_finishes_custom_rows() {
             .collect();
         conversation.splice(1..2, [answer], Author::plugin("test"));
     }
-    compare(&mut app, &view, true, WIDTH, 1, 4);
+    let (_, saved) = compare(&mut app, &view, true, WIDTH, 1, 4);
+    assert!(saved.is_some());
     view.marks.push(TextMark {
         r#in: MarkIn::Message {
             id: reply,
@@ -1725,14 +1735,15 @@ fn incremental_layout_tracks_the_calls_source_and_only_finishes_custom_rows() {
         label: "!".into(),
         style: Style::new(),
     });
-    compare(&mut app, &view, false, WIDTH, 1, 4);
+    let (_, redrawn) = compare(&mut app, &view, false, WIDTH, 1, 4);
+    assert_eq!(saved, redrawn, "a mark should reuse the result facts");
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
         conversation.open_turn();
     }
     stop(&mut app, agent, &[0]);
     compare(&mut app, &view, true, WIDTH, 1, 3);
     assert!(compact(&mut app, agent, 2, "summary").is_some());
-    let archived = compare(&mut app, &view, true, WIDTH, 2, 5);
+    let (archived, _) = compare(&mut app, &view, true, WIDTH, 2, 5);
     assert!(archived.rows_of(&TranscriptItem::Message(reply)).is_none());
     let turn = app.world_mut().spawn(TurnOf(agent)).id();
     let partial = Partial {
@@ -1748,7 +1759,7 @@ fn incremental_layout_tracks_the_calls_source_and_only_finishes_custom_rows() {
         label: "!".into(),
         style: Style::new(),
     });
-    let streaming = compare(&mut app, &view, false, WIDTH, 0, 0);
+    let (streaming, _) = compare(&mut app, &view, false, WIDTH, 0, 0);
     assert!(
         streaming
             .rows()
