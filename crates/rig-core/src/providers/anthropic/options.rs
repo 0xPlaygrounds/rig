@@ -200,11 +200,11 @@ pub(super) static GATEWAY: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| 
 /// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).
 fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
     let model = request.model.as_deref().unwrap_or(&wire.model);
-    let spec = super::completion::spec(&wire.facts, model);
+    let spec = std::cell::LazyCell::new(|| super::completion::spec(&wire.facts, model));
     let places = wire.prompt_caching || wire.static_prefix_cache_ttl.is_some();
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| {
-            claude_reasoning(spec, reasoning, wire.max_tokens(request, model))
+            claude_reasoning(*spec, reasoning, wire.max_tokens(request, model))
         }),
         cache: Mapping::of(fields.cache, |cache| match cache {
             CacheRetention::None if places => Mapping::unsupported(
@@ -235,7 +235,12 @@ fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<
             parallel_tool_calls(request, parallel)
         }),
         top_p: Mapping::of(fields.top_p, |top_p| {
-            claude_top_p(spec, fields.reasoning, top_p, request.temperature.is_some())
+            claude_top_p(
+                *spec,
+                fields.reasoning,
+                top_p,
+                request.temperature.is_some(),
+            )
         }),
         seed: Mapping::refuse(fields.seed, "Anthropic has no seed parameter"),
         stop: Mapping::of_stop(fields.stop, stop_sequences),

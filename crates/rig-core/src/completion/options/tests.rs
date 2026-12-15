@@ -454,27 +454,21 @@ fn move_last_keeps_the_last_rewrite_and_survives_catalog_refusals() -> anyhow::R
             == r#"{"alpha":"stable","zzz":"raw","max_output_tokens":9,"input":["turn"]}"#,
         "duplicate MoveLast must emit a key once, at its last position"
     );
-    let body = catalog_refusals(
+    let body = body.catalog_refusal(
         &target,
         &request,
-        body,
-        vec![BodyRefusal {
-            field: "alpha",
-            reason: "unsupported stable field".to_owned(),
-        }],
+        "alpha",
+        "unsupported stable field".to_owned(),
     )?;
     anyhow::ensure!(
         serde_json::to_string(&body)? == r#"{"zzz":"raw","max_output_tokens":9,"input":["turn"]}"#,
         "catalog refusals must preserve trailing-key metadata"
     );
-    let body = catalog_refusals(
+    let body = body.catalog_refusal(
         &target,
         &request,
-        body,
-        vec![BodyRefusal {
-            field: "max_output_tokens",
-            reason: "unsupported cap".to_owned(),
-        }],
+        "max_output_tokens",
+        "unsupported cap".to_owned(),
     )?;
     anyhow::ensure!(
         serde_json::to_string(&body)? == r#"{"zzz":"raw","input":["turn"]}"#,

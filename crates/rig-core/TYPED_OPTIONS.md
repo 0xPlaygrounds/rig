@@ -106,8 +106,10 @@ listed with what covers it.
   that is an opaque call, and the guard does not see it. On the SDK-backed
   wires and Candle the copy can be sent directly. In both cases nothing but
   review stops it.
-- **Guarantee 2.** Code reads raw keys through `options::param` and
-  `BaseInput::param`. Reading cannot change rank,
+- **Guarantee 2.** Code reads raw keys through `options::param`,
+  `options::any_param` and `BaseInput::param`. `any_param` checks whether
+  any named key has a non-null value in the same layers as `param`.
+  Reading cannot change rank,
   `BaseInput::raw_tools` can take out only `tools`, which every wire
   appends, and `BaseInput::claim` takes a field out of the provider
   layer only, for the base to place itself (Responses `input`).
