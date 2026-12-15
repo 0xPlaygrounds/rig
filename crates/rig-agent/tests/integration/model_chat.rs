@@ -244,6 +244,63 @@ async fn driving_a_run_needs_no_executor_or_repeated_inference() -> Result<()> {
 }
 
 #[tokio::test]
+async fn incomplete_unary_proposal_is_not_executable() -> Result<()> {
+    use rig_agent::run::{AgentRun, RunSpec};
+    use rig_core::{
+        completion::ToolDefinition,
+        message::ToolName,
+        providers::openai::OpenAIConfig,
+        test_utils::RecordingHttpClient,
+        tool::{ToolOutput, ToolResult},
+    };
+    use std::ops::ControlFlow::Continue;
+
+    // Both argument objects parse. Only the provider knows which call finished.
+    let body = json!({
+        "id": "resp_1", "object": "response", "model": "gpt-5.4",
+        "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+        "usage": {"input_tokens": 5, "output_tokens": 8, "total_tokens": 13},
+        "output": [
+            {"type": "function_call", "id": "fc_1", "call_id": "ready",
+             "name": "print", "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "id": "fc_2", "call_id": "cut",
+             "name": "print", "arguments": "{}", "status": "incomplete"}
+        ]
+    });
+    let http = RecordingHttpClient::new(body.to_string());
+    let model = OpenAIConfig::new("sk-test")
+        .connect(http.clone())
+        .responses("gpt-5.4");
+    let tools = [Arc::new(ToolDefinition::new(
+        ToolName::new("print")?,
+        "Print a page",
+        json!({"type": "object"}),
+    ))];
+    let spec = RunSpec::new();
+    let mut run = AgentRun::from_spec(&spec, "print", None);
+    let Continue(calls) = model.drive(&mut run, &spec, &tools).await? else {
+        anyhow::bail!("missing completed proposal")
+    };
+    ensure!(http.requests().len() == 1 && run.usage().total_tokens == Some(13));
+    let [receipt] = run.completion_calls() else {
+        anyhow::bail!("expected one billed turn")
+    };
+    ensure!(receipt.finish_reason == Some(FinishReason::Length));
+    let ids: Vec<_> = calls.iter().map(|call| call.id().to_string()).collect();
+    ensure!(ids == ["ready"], "executable proposals: {ids:?}");
+    let ready = calls.into_iter().next().context("completed call")?;
+    run.answer(ready.answer(ToolResult::success(ToolOutput::text("printed"))))?;
+    let results = run.messages().last().context("paired results")?;
+    let mut results = results.results();
+    let first = results.next().context("completed result")?;
+    let second = results.next().context("cut-off feedback")?;
+    ensure!(first.call.to_string() == "ready" && !first.is_error);
+    ensure!(second.call.to_string() == "cut" && second.is_error);
+    ensure!(results.next().is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_drive_reissues_the_same_turn_to_the_next_model() -> Result<()> {
     use futures::FutureExt;
     use rig_agent::run::{AgentRun, RunSpec};

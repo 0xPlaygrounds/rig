@@ -291,6 +291,46 @@ async fn kept_stream_replay_rejects_invalid_completion_positions() {
 }
 
 #[tokio::test]
+async fn kept_stream_replay_never_applies_another_keys_late_error() {
+    use futures::StreamExt;
+    use rig_core::serve::{Dispatch, Serve};
+
+    let mut log = check_kept_stream(vec![
+        Ok(unknown()),
+        Ok(unknown()),
+        Ok(done()),
+        Err(ErrorReport::new(ErrorKind::Response, "late")),
+    ])
+    .await;
+    let other = check_kept_stream(vec![Ok(done())]).await;
+    let [mut second]: [_; 1] = other
+        .records
+        .try_into()
+        .unwrap_or_else(|_| panic!("one stream"));
+    assert!(log.iter().any(|record| record.id == second.id));
+    second.key = "other".into();
+    let key = second.key.clone();
+    let id = second.id;
+    let kind = second.kind.clone();
+    log.header.sign(&second);
+    log.records.push(second);
+
+    // Without ID-indexed errors the two keys are independently replayable.
+    let mut control = log.clone();
+    control.header.stream_errors.clear();
+    assert!(EffectLogReplayer::for_log_by_id(&control).is_ok());
+    // A malformed concatenation can be refused, but accepting it must not
+    // change the second successful completion to a synthetic error.
+    match EffectLogReplayer::for_key_by_id(&log, &key) {
+        Err(report) => assert_eq!(report.kind, ErrorKind::Divergence),
+        Ok(replay) => {
+            let reply = replay.serve(kind, Dispatch::new(id, true)).await;
+            assert_eq!(reply.into_stream().collect::<Vec<_>>().await, [Ok(done())]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn kept_stream_replay_follows_delivery_when_a_layer_patches_the_request() {
     use futures::StreamExt;
     use rig_core::{

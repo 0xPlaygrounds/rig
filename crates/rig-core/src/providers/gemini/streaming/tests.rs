@@ -542,6 +542,38 @@ fn an_attached_signature_closes_a_run_before_another_signed_fragment() {
     assert_eq!(signed, [("first", "YQ=="), ("second", "Yg==")]);
 }
 
+#[test]
+fn signed_run_split_preserves_a_cross_block_citation() {
+    use crate::message::{Source, SourceLocation};
+
+    let uri = "https://example.org/report";
+    let response = decoded(json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [
+                {"text": "xé"}, {"thoughtSignature": "YQ=="},
+                {"text": "βy", "thoughtSignature": "Yg=="}
+            ]},
+            "citationMetadata": {"citationSources": [
+                {"startIndex": 1, "endIndex": 5, "uri": uri}
+            ]},
+            "finishReason": "STOP"
+        }]
+    }))
+    .expect("the reply decodes");
+    let [AssistantContent::Text(first), AssistantContent::Text(second)] = response.choice.as_slice()
+    else {
+        panic!("expected two signed text blocks");
+    };
+    let source = Source::new(SourceLocation::Url { url: uri.into() });
+    for (text, quoted) in [(first, "é"), (second, "β")] {
+        let [citation] = text.citations() else {
+            panic!("expected one citation on {text:?}");
+        };
+        assert_eq!(text.cited(citation), Some(quoted));
+        assert_eq!(citation.sources, std::slice::from_ref(&source));
+    }
+}
+
 /// Two thought parts with their own signatures stay two blocks, each with
 /// its signature: merged, the first signature would be lost.
 #[test]

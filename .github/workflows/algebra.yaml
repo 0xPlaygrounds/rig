@@ -59,14 +59,14 @@ jobs:
           printf '%s\0' crates/rig-agent/tests/application.rs | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/application.tsv"
           fail=0
           if [[ '${{ matrix.revision }}' == head ]]; then
-            cargo test --locked -p rig-core --features kit,test-utils --lib an_attached_signature_closes_a_run 2>&1 | tee "$RUNNER_TEMP/out/signature.log" || fail=1
-            grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/signature.log" || fail=1
+            cargo test --locked -p rig-core --features kit,test-utils --lib -- an_attached_signature_closes_a_run signed_run_split_preserves_a_cross_block_citation 2>&1 | tee "$RUNNER_TEMP/out/signature.log" || fail=1
+            grep -Eq '^test result: ok\. 2 passed' "$RUNNER_TEMP/out/signature.log" || fail=1
           cargo test --locked -p rig-core --features kit,test-utils --lib a_queued_trailing_part 2>&1 | tee "$RUNNER_TEMP/out/partial.log" || fail=1
             grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/partial.log" || fail=1
             cp "$src/native-prefix.rs.in" crates/rig-core/tests/native_prefix.rs
             cargo test --locked -p rig-core --features kit,test-utils --test native_prefix 2>&1 | tee "$RUNNER_TEMP/out/native-prefix.log" || fail=1
             cargo test --locked --no-fail-fast -p rig-cassette -p rig-memory -p rig-agent --features rig-agent/derive,rig-agent/test-utils --lib -- kept_stream_replay_ a_fork_of_a_retired_agent ignoring_the_first_to_end a_checkpoint_keeps_held_arguments repeated_id_read_ahead_keeps 2>&1 | tee "$RUNNER_TEMP/out/obligations.log" || fail=1
-            for probe in kept_stream_replay_does_not kept_stream_replay_distinguishes a_fork_of_a_retired_agent ignoring_the_first_to_end a_checkpoint_keeps_held_arguments repeated_id_read_ahead_keeps; do
+            for probe in kept_stream_replay_never_applies kept_stream_replay_does_not kept_stream_replay_distinguishes a_fork_of_a_retired_agent ignoring_the_first_to_end a_checkpoint_keeps_held_arguments repeated_id_read_ahead_keeps; do
               grep -E "^test .*${probe}.* \.\.\. ok$" "$RUNNER_TEMP/out/obligations.log" || fail=1
             done
           fi
@@ -116,6 +116,7 @@ jobs:
           done
           if [[ '${{ matrix.revision }}' == head ]]; then
             out="$RUNNER_TEMP/out"
+            grep -E '^test .*incomplete_unary_proposal_is_not_executable .*ok$' "$out/model-chat.log" || fail=1
             cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --lib -- run::streamed:: agent::streaming:: portable_embedding_tool_ 2>&1 | tee "$out/parts.log" || fail=1
             for probe in a_second_rejection_still an_invalid_end_in_read_ahead a_partial_literal_can_rename portable_embedding_tool_; do
               grep -E "^test .*${probe}.* \.\.\. ok$" "$out/parts.log" || fail=1
