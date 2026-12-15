@@ -377,7 +377,7 @@ version = "0.48.0-rc.2"
 dependencies = [
  "anyhow",
  "rig",
- "schemars",
+ "schemars 1.2.1",
  "serde",
  "tokio",
 ]
