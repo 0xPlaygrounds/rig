@@ -51,7 +51,7 @@ use rig_core::conversation::{Aside, AsideId, Author, CallRef, Entry, StopCause};
 use rig_core::effect::Decider;
 use rig_core::message::{CallId, ToolCall};
 use rig_core::tool::{ToolResult, ToolResultContext};
-use rig_memory::Session;
+use rig_memory::{SavedAgent, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use web_time::SystemTime;
@@ -341,7 +341,7 @@ pub(crate) fn restore_session(world: &mut World) {
             return;
         }
     }
-    let Some(Opened(session)) = world.remove_resource::<Opened>() else {
+    let Some(Opened(mut session)) = world.remove_resource::<Opened>() else {
         return;
     };
     let Some(SessionLog(log)) = world.get_resource::<SessionLog>().cloned() else {
@@ -352,7 +352,12 @@ pub(crate) fn restore_session(world: &mut World) {
         .iter()
         .map(|repair| Notice::warn(None, format!("While resuming the session: {repair}.")))
         .collect();
-    let agents = populate_world(world, &session, &mut notices);
+    // Writer::open already removed retired agents and their descendants.
+    let active = session.agents.iter_mut().map(|agent| {
+        let conversation = std::mem::take(&mut agent.conversation);
+        (&*agent, Conversation(conversation))
+    });
+    let agents = populate_world(world, &session.saved, active, &mut notices);
     let mut parents = world.query::<&SpawnedBy>();
     let parents = parents.query(world);
     let bound = agents.len();
@@ -391,14 +396,22 @@ pub(crate) fn restore_session(world: &mut World) {
 /// ```
 pub fn project_session(world: &mut World, session: &Session) -> Vec<Entity> {
     let mut notices = Vec::new();
-    let agents = populate_world(world, session, &mut notices);
+    let active = session
+        .active_agents()
+        .map(|a| (a, Conversation(a.conversation.clone())));
+    let agents = populate_world(world, &session.saved, active, &mut notices);
     for notice in notices {
         warn!("{}", notice.text);
     }
     agents
 }
 
-fn populate_world(world: &mut World, session: &Session, notices: &mut Vec<Notice>) -> Vec<Entity> {
+fn populate_world<'a>(
+    world: &mut World,
+    saved: &BTreeMap<String, Value>,
+    agents: impl Iterator<Item = (&'a SavedAgent, Conversation)>,
+    notices: &mut Vec<Notice>,
+) -> Vec<Entity> {
     let registry = world.get_resource::<AppTypeRegistry>().cloned();
     let registry = registry.unwrap_or_default();
     let registry = registry.read();
@@ -414,7 +427,7 @@ fn populate_world(world: &mut World, session: &Session, notices: &mut Vec<Notice
             format!("Skipped saved {what} `{key}`: {failure}; its next save replaces it."),
         )),
     };
-    for (key, value) in &session.saved {
+    for (key, value) in saved {
         let restored = read_saved(&keys, &registry, key, value).and_then(|(component, value)| {
             let mut resource = resource_entity(world, component).map_err(Unread::Failed)?;
             component.insert(&mut resource, value.as_partial_reflect(), &registry);
@@ -426,8 +439,7 @@ fn populate_world(world: &mut World, session: &Session, notices: &mut Vec<Notice
     }
     let mut entities = HashMap::new();
     let mut links = Vec::new();
-    for agent in session.active_agents() {
-        let conversation = Conversation(agent.conversation.clone());
+    for (agent, conversation) in agents {
         let mut read = Vec::new();
         for (key, value) in &agent.saved {
             match read_saved(&keys, &registry, key, value) {

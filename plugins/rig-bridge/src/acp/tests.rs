@@ -150,7 +150,7 @@ async fn run_acp_on(
         let _ = prompts_tx.send(prompt);
     }
     drop(prompts_tx);
-    let mut peer = crate::rpc::Wire::with_codec(reader, writer, events_tx, Peer::new(agent), None);
+    let mut peer = crate::rpc::Wire::new(reader, writer, events_tx, Peer::new(agent));
     let ended = converse(
         &mut peer,
         Opening {
@@ -188,7 +188,7 @@ async fn conversation() -> (Vec<Event>, Vec<Value>) {
     let mut signed_in = false;
     let mut asked = 100u64;
     let prompt = |text: &str| Prompt {
-        parts: vec![Part::Text(text.to_owned())],
+        parts: vec![Part::text(text)],
         effort: None,
     };
     run_acp(
@@ -405,7 +405,7 @@ async fn usage_update_session_window_and_max_tokens_are_emitted_cleanly() {
         Arc::new(Plain::basic()),
         "",
         vec![Prompt {
-            parts: vec![Part::Text("go".to_owned())],
+            parts: vec![Part::text("go")],
             effort: None,
         }],
         |message| {
@@ -489,7 +489,7 @@ async fn usage_update_session_window_and_max_tokens_are_emitted_cleanly() {
 #[tokio::test]
 async fn acp_updates_reasoning_effort_mid_session_and_restores_default() {
     let prompt = |text: &str, effort: Option<Effort>| Prompt {
-        parts: vec![Part::Text(text.to_owned())],
+        parts: vec![Part::text(text)],
         effort,
     };
     let (_, received) = run_acp(
@@ -538,7 +538,7 @@ async fn acp_updates_reasoning_effort_mid_session_and_restores_default() {
 #[tokio::test]
 async fn cumulative_usage_agent_emits_per_turn_deltas_and_handles_resets() {
     let prompt = |text: &str| Prompt {
-        parts: vec![Part::Text(text.to_owned())],
+        parts: vec![Part::text(text)],
         effort: None,
     };
     let mut turn = 0usize;
@@ -620,7 +620,7 @@ async fn steered(takes_over: bool) -> (Vec<Event>, Vec<Value>, Option<Result<(),
     let (steers, steered) = mpsc::unbounded_channel();
     let (taken, mut held) = oneshot::channel();
     let mut steer = Some(Steer {
-        parts: vec![Part::Text("and b".to_owned())],
+        parts: vec![Part::text("and b")],
         taken,
     });
     let mut first = Value::Null;
@@ -633,7 +633,7 @@ async fn steered(takes_over: bool) -> (Vec<Event>, Vec<Value>, Option<Result<(),
         ..Plain::basic()
     };
     let prompt = Prompt {
-        parts: vec![Part::Text("one".to_owned())],
+        parts: vec![Part::text("one")],
         effort: None,
     };
     let (events, received) =
@@ -721,7 +721,7 @@ async fn a_saved_session_is_resumed_or_loaded_and_what_it_reports_again_is_no_an
     ];
     for (able, opens) in able {
         let prompt = Prompt {
-            parts: vec![Part::Text("two".to_owned())],
+            parts: vec![Part::text("two")],
             effort: None,
         };
         let (events, received) = run_acp_on(
@@ -781,7 +781,7 @@ async fn a_stop_cancels_the_prompt_being_answered() {
     let (stops, stopped) = mpsc::unbounded_channel();
     let mut asked = Value::Null;
     let prompt = Prompt {
-        parts: vec![Part::Text("one".to_owned())],
+        parts: vec![Part::text("one")],
         effort: None,
     };
     let (events, received) = run_acp_on(
@@ -826,7 +826,7 @@ async fn a_stop_for_the_next_prompt_that_comes_during_this_one_cancels_the_next(
     let (stops, stopped) = mpsc::unbounded_channel();
     let mut first = Value::Null;
     let prompt = |text: &str| Prompt {
-        parts: vec![Part::Text(text.to_owned())],
+        parts: vec![Part::text(text)],
         effort: None,
     };
     let (_, received) = run_acp_on(
@@ -864,7 +864,7 @@ async fn a_stop_for_the_next_prompt_that_comes_during_this_one_cancels_the_next(
 #[tokio::test]
 async fn a_cumulative_counter_left_out_of_one_result_keeps_its_total() {
     let prompt = |text: &str| Prompt {
-        parts: vec![Part::Text(text.to_owned())],
+        parts: vec![Part::text(text)],
         effort: None,
     };
     let agent = Plain {
@@ -965,7 +965,7 @@ fn an_error_response_is_rejected_credentials_only_when_it_asks_for_a_sign_in() {
 async fn an_agent_left_signed_out_fails_to_start_with_rejected_credentials() {
     use rig_harness::rig_core::error::FailureClass;
     let prompt = Prompt {
-        parts: vec![Part::Text("one".to_owned())],
+        parts: vec![Part::text("one")],
         effort: None,
     };
     let (events, _) = run_acp(Arc::new(Plain::basic()), "", vec![prompt], move |message| {
@@ -992,7 +992,7 @@ async fn an_agent_left_signed_out_fails_to_start_with_rejected_credentials() {
 async fn an_agent_still_signed_out_after_authenticate_fails_with_rejected_credentials() {
     use rig_harness::rig_core::error::FailureClass;
     let prompt = Prompt {
-        parts: vec![Part::Text("one".to_owned())],
+        parts: vec![Part::text("one")],
         effort: None,
     };
     let (events, _) = run_acp(Arc::new(Plain::basic()), "", vec![prompt], move |message| {

@@ -75,9 +75,8 @@ fn draw_sticky_prompts(
         }
         let conversation = match &pane.source {
             TranscriptSource::Value(conversation) => Some(conversation),
-            TranscriptSource::Agent(agent) => conversations.get(*agent).ok().map(|c| &**c),
-            TranscriptSource::Shown => shown
-                .0
+            source => source
+                .agent(shown.0)
                 .and_then(|agent| conversations.get(agent).ok())
                 .map(|c| &**c),
         };
@@ -116,18 +115,14 @@ fn sticky_prompt(conversation: &Conversation, state: &PaneState) -> Option<Strin
     if prompts.is_empty() {
         return None;
     }
-    let (entry, rows) = state
+    let marks = state
         .transcript
         .marks_in()
-        .take_while(|(_, rows)| rows.start <= top)
-        .filter_map(|(item, rows)| {
-            let TranscriptItem::Message(id) = item else {
-                return None;
-            };
-            if rows.is_empty() {
-                return None;
-            }
-            Some((*prompts.get(id)?, rows))
+        .take_while(|(_, rows)| rows.start <= top);
+    let (entry, rows) = marks
+        .filter_map(|(item, rows)| match item {
+            TranscriptItem::Message(id) if !rows.is_empty() => Some((*prompts.get(id)?, rows)),
+            _ => None,
         })
         .last()?;
     (rows.end <= top).then(|| prompt_text(entry))?
@@ -161,39 +156,35 @@ fn prompt_text(entry: EntryRef<'_>) -> Option<String> {
     let mut lines = Vec::new();
     let mut attachment = None;
     for item in content {
-        match item {
+        let label = match item {
             UserContent::Text(text) => {
                 if let Some((label, _)) = attached_file(&text.text) {
-                    attachment.get_or_insert_with(|| format!("[{label}]"));
+                    label
+                } else {
+                    if unattached(&text.text).is_none() {
+                        lines.extend(
+                            text.text
+                                .lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty()),
+                        );
+                    }
                     continue;
                 }
-                if unattached(&text.text).is_some() {
-                    continue;
-                }
-                lines.extend(
-                    text.text
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(|line| line.replace('\t', " ")),
-                );
             }
-            UserContent::Image(_) => {
-                attachment.get_or_insert_with(|| "[image]".to_owned());
-            }
-            UserContent::Document(_) => {
-                attachment.get_or_insert_with(|| "[document]".to_owned());
-            }
-            UserContent::Audio(_) => {
-                attachment.get_or_insert_with(|| "[audio]".to_owned());
-            }
-            UserContent::Video(_) => {
-                attachment.get_or_insert_with(|| "[video]".to_owned());
-            }
-            UserContent::ToolResult(_) => {}
-        }
+            UserContent::Image(_) => "image",
+            UserContent::Document(_) => "document",
+            UserContent::Audio(_) => "audio",
+            UserContent::Video(_) => "video",
+            UserContent::ToolResult(_) => continue,
+        };
+        attachment.get_or_insert(label);
     }
-    (!lines.is_empty()).then(|| lines.join(" ")).or(attachment)
+    if lines.is_empty() {
+        attachment.map(|label| format!("[{label}]"))
+    } else {
+        Some(lines.join(" ").replace('\t', " "))
+    }
 }
 
 #[cfg(test)]

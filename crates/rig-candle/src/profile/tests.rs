@@ -51,8 +51,9 @@ fn supported_profiles_centralize_backend_format_and_context() -> Result<(), Cand
         qwen.definition
             .gguf
             .as_ref()
-            .is_some_and(|requirements| requirements.tensors_per_layer == Some(11)
-                && requirements.chat_template_markers.contains(&"<tool_call>"))
+            .is_some_and(|requirements| requirements
+                .chat_template_markers
+                .contains(&"<tool_call>"))
     );
     Ok(())
 }

@@ -56,6 +56,11 @@ pub mod transcription;
 pub use completion::*;
 pub use embedding::*;
 
+/// The nonempty string `item` states under `key`, without trimming it.
+fn stated<'a>(item: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    item.get(key)?.as_str().filter(|s| !s.is_empty())
+}
+
 /// Sanitize nested schema definitions, properties, items, and combinators.
 /// Require all properties, supply missing object properties and
 /// `additionalProperties: false`, remove `$ref` siblings, and merge `oneOf`

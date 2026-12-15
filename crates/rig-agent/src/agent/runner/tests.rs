@@ -74,6 +74,115 @@ impl AgentHook for Results {
 }
 
 #[test]
+fn one_shot_prompt_registers_and_shares_history_without_sending() {
+    use crate::{ModelExt, completion::Message, test_utils::MockAddTool, tool::server::ToolServer};
+
+    let model = Model::text("unused");
+    let shared = ToolServer::new().run();
+    let builder = model
+        .clone()
+        .instruct("brief")
+        .tool(MockAddTool)
+        .tool_server_handle(shared.clone());
+    let prior = [Arc::new(Message::user("previous"))];
+    assert_eq!(shared.snapshot().names().count(), 0);
+    let runner = builder.prompt("next").shared_history(prior.as_slice());
+    assert_eq!(shared.snapshot().names().collect::<Vec<_>>(), ["add"]);
+    assert_eq!(runner.config.spec.preamble.as_deref(), Some("brief"));
+    let (_, run) = runner.into_driver();
+    let [history] = run.input_chat_history() else {
+        panic!("one prior message")
+    };
+    let [original] = prior;
+    assert!(Arc::ptr_eq(history, &original));
+    assert_eq!(shared.snapshot().names().collect::<Vec<_>>(), ["add"]);
+    assert_eq!(model.request_count(), 0);
+}
+
+#[tokio::test]
+async fn one_shot_and_reusable_prompts_send_the_same_request_in_hook_order() {
+    use crate::{
+        ModelExt,
+        agent::{CompletionCallEvent, RequestPatch},
+        test_utils::MockAddTool,
+        tool::server::ToolServer,
+    };
+
+    struct Mark(&'static str);
+
+    impl AgentHook for Mark {
+        async fn on_completion_call(
+            &self,
+            _ctx: &HookContext,
+            _event: CompletionCallEvent<'_>,
+        ) -> HookAction<RequestPatch> {
+            HookAction::Apply(RequestPatch::new().context(Document {
+                id: self.0.into(),
+                text: self.0.into(),
+                additional_props: Default::default(),
+            }))
+        }
+    }
+
+    let model = Model::from_turns([MockTurn::text("ok"), MockTurn::text("ok")]);
+    let shared = ToolServer::new().run();
+    let agent = AgentBuilder::new(model.clone())
+        .preamble("brief")
+        .tool(MockAddTool)
+        .add_hook(Mark("default"))
+        .tool_server_handle(shared.clone())
+        .build();
+    let key = || {
+        shared
+            .snapshot()
+            .get("add")
+            .expect("registered")
+            .key()
+            .clone()
+    };
+    let registered = key();
+    let once = model
+        .clone()
+        .instruct("brief")
+        .tool(MockAddTool)
+        .add_hook(Mark("default"))
+        .prompt("next")
+        .shared_history([Arc::new(crate::completion::Message::user("previous"))]);
+    let reused = agent.prompt("next").history(["previous"]);
+    for run in [once, reused] {
+        let reply = run.add_hook(Mark("local")).await.expect("reply");
+        assert_eq!(reply.output(), "ok");
+    }
+    assert_eq!(registered, key());
+    let sent = model.requests();
+    let [once, reused] = sent.as_slice() else {
+        panic!("two requests")
+    };
+    assert_eq!(once, reused);
+    assert_eq!(once.tools.len(), 1);
+    assert_eq!(
+        rig_core::test_utils::sent_documents(once),
+        [
+            ("default".to_owned(), "default".to_owned()),
+            ("local".to_owned(), "local".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn resuming_transfers_the_saved_history_allocation_to_the_driver() {
+    use crate::completion::Message;
+    use crate::run::AgentRun;
+
+    let saved = AgentRun::new("continue").with_history([Message::user("saved")]);
+    let allocation = saved.input_chat_history().as_ptr();
+    let agent = AgentBuilder::new(Model::text("unused")).build();
+    let (_, resumed) = agent.resume(saved).history(["ignored"]).into_driver();
+    assert_eq!(resumed.input_chat_history().as_ptr(), allocation);
+    assert_eq!(resumed.input_chat_history().len(), 1);
+}
+
+#[test]
 fn agent_exposes_read_only_name_and_description() {
     let named = AgentBuilder::new(Model::text("done"))
         .name("researcher")
@@ -872,6 +981,21 @@ async fn the_connected_model_checks_every_call_including_a_switched_one() {
         "{error:?}"
     );
     assert!(snapshot_http.requests().is_empty());
+}
+
+#[tokio::test]
+async fn selecting_the_default_label_keeps_its_key_even_when_a_route_shares_the_label() {
+    use rig_core::{operation::Completion, serve::adapters::ModelAdapter};
+
+    let default = ModelAdapter::<Completion>::new("opus", Model::text("default"));
+    let reply = AgentBuilder::new(Model::text("unused"))
+        .model_route_handler("alias", default)
+        .model_route("opus", Model::text("route"))
+        .add_hook(SelectOpus)
+        .prompt("go")
+        .using_model("alias")
+        .await;
+    assert!(matches!(reply, Ok(response) if response.output() == "default"));
 }
 
 /// A selection hook that sends every call to the model labelled `opus`.

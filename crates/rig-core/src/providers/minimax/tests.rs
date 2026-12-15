@@ -1,4 +1,4 @@
-//! MiniMax's image, speech and voice-cloning wires. These are unit tests
+//! MiniMax's model families, image, speech and voice-cloning wires. These are unit tests
 //! because no MiniMax recording exists: each reply is built here in the shape
 //! MiniMax's API reference documents.
 
@@ -15,6 +15,16 @@ use crate::{
     providers::openai::wire::OPENAI,
     wire::Body,
 };
+
+#[test]
+fn the_longer_family_prefix_wins_in_any_ascii_case() {
+    use super::{Family, family};
+
+    assert!(matches!(family("mINimAx-M3.1-Flash"), Family::M31Flash));
+    assert!(matches!(family("MINIMAX-m3.2"), Family::M3));
+    assert!(matches!(family("MiniMax-M"), Family::Other));
+    assert!(matches!(family("MiniMax-M３"), Family::Other));
+}
 
 /// The image body asks for base64 at the width and height the caller set,
 /// leaves the size out for an `aspect_ratio` or a model that reads none, and

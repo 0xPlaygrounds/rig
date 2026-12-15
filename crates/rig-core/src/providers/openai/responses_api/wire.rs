@@ -276,12 +276,11 @@ impl crate::completion::ReplayTarget for Responses {
     /// `input` items state the caller holds. Either holds the calls its
     /// first results answer.
     fn continues_stored(&self, request: &completion::CompletionRequest) -> bool {
-        ["previous_response_id", "conversation", "input"]
-            .iter()
-            .any(|key| {
-                crate::completion::options::param(self, request, key)
-                    .is_some_and(|value| !value.is_null())
-            })
+        crate::completion::options::any_param(
+            self,
+            request,
+            ["previous_response_id", "conversation", "input"],
+        )
     }
 
     /// Characters outside `[a-zA-Z0-9_-]` become `_`, and the id is cut to

@@ -27,7 +27,7 @@ use rig_ecs::restore::project_session;
 use rig_harness::harness_protocol::end::FailCode;
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::prelude::{AppCliExt, Exit, ExitReason, Front, Invoked, RigHome, StoreOpener};
-use rig_memory::{Files, MemoryStore, Session, SessionError, Store, excerpt};
+use rig_memory::{BLOBS, Files, MemoryStore, Session, SessionError, Store, check_name, excerpt};
 use serde::{Deserialize, Serialize};
 
 /// The command that users invoke.
@@ -365,7 +365,8 @@ pub fn replay(
     }
     for file in store.files()? {
         match store.read_file(&file) {
-            Ok(bytes) => copy.write_file(&file, &bytes)?,
+            Ok(bytes) if file.starts_with(BLOBS) => copy.write_file(&file, &bytes)?,
+            Ok(_) => check_name(&file)?,
             Err(failure) if failure.kind() == io::ErrorKind::NotFound => {}
             Err(failure) => return Err(failure.into()),
         }

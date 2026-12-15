@@ -1112,7 +1112,7 @@ fn a_reload_after_the_launcher_was_replaced_restarts_on_the_new_one() {
 /// Runs the launcher `next`'s re-exec starts, past its build, as its
 /// command carries it ([`Launch::from_parts`]): it resumes the session
 /// its command line names, and its first start goes on with what the
-/// launcher before it handed on ([`carry_on`]).
+/// launcher before it handed on.
 #[cfg(unix)]
 fn as_reexecuted(home: &Home, next: &Launch, run: &RunDir) -> Result<Ended, Box<dyn Error>> {
     let command = next.reexec();
@@ -1128,9 +1128,10 @@ fn as_reexecuted(home: &Home, next: &Launch, run: &RunDir) -> Result<Ended, Box<
         .collect();
     let (safe, args) = safe_flag(args);
     let start = start_of(home, AgentDescription::default().resume(&args).as_deref())?;
-    let carried = std::mem::take(&mut launch.carry);
     let (claimed, notice) = claim(home, start, launch.here.as_deref())?;
-    launch.carry = carry_on(carried, notice);
+    if launch.carry.reason.is_none() {
+        launch.carry.notice = notice;
+    }
     let running = if safe {
         select_safe(&launch, &claimed.id, run)?
     } else {
@@ -1660,8 +1661,7 @@ fn two_launchers_starting_after_rig_build_both_run_the_new_build() {
         script(&artifact, &describing("new"))?;
         build::stage(
             &at(&home, Path::new(NO_LAUNCHER))?,
-            &home.staged(),
-            Staging::Always,
+            Staging::Always(&home.staged()),
         )?;
         let mut ran = Vec::new();
         for name in ["a", "b"] {
@@ -1670,8 +1670,7 @@ fn two_launchers_starting_after_rig_build_both_run_the_new_build() {
             let _lock = locks::hold_build_lock(&home, BuildOutput::LogOnly)?;
             build::stage(
                 &at(&home, Path::new(NO_LAUNCHER))?,
-                &home.staged_for(&session),
-                Staging::OnlyNew,
+                Staging::OnlyNew(&home.staged_for(&session)),
             )?;
             let running = select(&at(&home, Path::new(NO_LAUNCHER))?, &session, &run, None)?;
             let new = running.current.description.command("new").is_some();
@@ -1996,8 +1995,9 @@ fn each_end_decides_the_next_step() {
     let resume = ended(AgentEnd::Switch(Some(id.clone())));
     let refused = ended(AgentEnd::Refused("too old.".to_owned()));
     let failed = ended(AgentEnd::Failed(FailCode::or_failure(3)));
-    let end = |said, restore| Next::End(Closing { said, restore });
+    let end = |said, restore| (Next::End(said), restore);
     let stopped = |hidden| end(Said::Stopped { hidden }, hidden);
+    let restart = |to, reexec| (Next::Restart { to, reexec }, false);
     let replaced = |left: &Left| Left {
         replaced: true,
         ..left.clone()
@@ -2018,7 +2018,7 @@ fn each_end_decides_the_next_step() {
         back: Some(id.clone()),
         ..runs.clone()
     };
-    let rows: Vec<(&str, Runs, Left, Next)> = vec![
+    let rows = vec![
         // A quit offers the resume of a saved session the agent started.
         ("quit", view.clone(), quit.clone(), end(Said::Resume, false)),
         (
@@ -2077,50 +2077,30 @@ fn each_end_decides_the_next_step() {
         ),
         // A reload or switch restarts a view, on the new launcher once the
         // launcher's file was replaced.
-        (
-            "reload",
-            view.clone(),
-            reload.clone(),
-            Next::Restart {
-                reexec: false,
-                to: None,
-            },
-        ),
+        ("reload", view.clone(), reload.clone(), restart(None, false)),
         (
             "new",
             view.clone(),
             new.clone(),
-            Next::Restart {
-                reexec: false,
-                to: Some(Start::New),
-            },
+            restart(Some(Start::New), false),
         ),
         (
             "resume",
             view.clone(),
             resume.clone(),
-            Next::Restart {
-                reexec: false,
-                to: Some(Start::Resume(id.clone())),
-            },
+            restart(Some(Start::Resume(id.clone())), false),
         ),
         (
             "reload replaced",
             view.clone(),
             replaced(&reload),
-            Next::Restart {
-                reexec: true,
-                to: None,
-            },
+            restart(None, true),
         ),
         (
             "resume replaced",
             view.clone(),
             replaced(&resume),
-            Next::Restart {
-                reexec: true,
-                to: Some(Start::Resume(id.clone())),
-            },
+            restart(Some(Start::Resume(id.clone())), true),
         ),
         ("reload heard", view.clone(), heard(&reload), stopped(false)),
         // A headless run follows only a reload, of a prompt, under this
@@ -2129,10 +2109,7 @@ fn each_end_decides_the_next_step() {
             "reload headless replaced",
             prompt.clone(),
             replaced(&reload),
-            Next::Restart {
-                reexec: false,
-                to: None,
-            },
+            restart(None, false),
         ),
         (
             "new headless",
@@ -2151,14 +2128,14 @@ fn each_end_decides_the_next_step() {
             "refused after a switch",
             back(&view),
             refused.clone(),
-            Next::GoBack {
-                to: id.clone(),
-                why: "too old.".to_owned(),
-                otherwise: Closing {
-                    said: Said::Stopped { hidden: false },
-                    restore: false,
+            (
+                Next::GoBack {
+                    to: id.clone(),
+                    why: "too old.".to_owned(),
+                    otherwise: Said::Stopped { hidden: false },
                 },
-            },
+                false,
+            ),
         ),
         (
             "refused after a switch, heard",
@@ -2173,13 +2150,22 @@ fn each_end_decides_the_next_step() {
             end(Said::Nothing, false),
         ),
         ("refused", view.clone(), refused.clone(), stopped(false)),
+        (
+            "a kept view hides the refusal even without a screen claim",
+            Runs {
+                kept_screen: true,
+                ..view.clone()
+            },
+            refused.clone(),
+            end(Said::Stopped { hidden: true }, false),
+        ),
         // A trial that stops during startup is rolled back, and run again
         // for a view or a prompt's reload.
         (
             "trial stopped",
             trial.clone(),
             unready(&failed),
-            Next::RollBack,
+            (Next::RollBack, false),
         ),
         (
             "trial stopped headless",
@@ -2198,7 +2184,7 @@ fn each_end_decides_the_next_step() {
                 ..trial.clone()
             },
             unready(&failed),
-            Next::RollBack,
+            (Next::RollBack, false),
         ),
         (
             "trial stopped, no previous",
@@ -2222,20 +2208,24 @@ fn each_end_decides_the_next_step() {
             "trial reloaded unready",
             trial.clone(),
             unready(&reload),
-            Next::Restart {
-                reexec: false,
-                to: None,
-            },
+            restart(None, false),
         ),
         (
             "trial refused after a switch",
             back(&trial),
             unready(&refused),
-            Next::RollBack,
+            (Next::RollBack, false),
         ),
     ];
-    for (row, runs, left, step) in rows {
+    for (row, runs, left, (step, restore)) in rows {
         assert_eq!(next(&runs, &left), step, "{row}");
+        if let Next::End(said)
+        | Next::GoBack {
+            otherwise: said, ..
+        } = step
+        {
+            assert_eq!(said.restore(left.screen), restore, "{row}");
+        }
     }
     let rejected = |runs: &Runs, left: &Left| runs.rejected(left);
     assert!(rejected(&trial, &unready(&failed)));

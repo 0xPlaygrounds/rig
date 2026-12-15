@@ -874,7 +874,6 @@ impl Plan {
         under: Option<usize>,
     ) -> io::Result<Option<Self>> {
         let keep = shared(&base.history, history);
-        let mut reused = keep > 0;
         let mut then = Vec::new();
         let mut cost = 0;
         let mut at = keep;
@@ -897,28 +896,27 @@ impl Plan {
                     Some(Piece::Base(_, to)) if *to == from => *to += len,
                     _ => then.push(Piece::Base(from, from + len)),
                 }
-                reused = true;
                 at += len;
                 continue;
             }
             let (piece, size) = sent.outside_base(known)?;
             cost += size;
-            reused |= !matches!(piece, Piece::New(_));
             match (then.last_mut(), piece) {
                 (Some(Piece::New(count)), Piece::New(_)) => *count += 1,
                 (_, piece) => then.push(piece),
             }
             at += 1;
         }
-        if !reused {
-            return Ok(None);
+        // Adjacent new pieces coalesce, so an all-new tail is implicit.
+        if matches!(then.as_slice(), [] | [Piece::New(_)]) {
+            if keep == 0 {
+                return Ok(None);
+            }
+            then.clear();
         }
         let same_tools = base.tools.as_ref() == Some(tools);
         if !same_tools {
             cost += tools.len();
-        }
-        if then.iter().all(|piece| matches!(piece, Piece::New(_))) {
-            then.clear();
         }
         // About the bytes of a piece.
         cost += then.len() * 16;
@@ -1045,13 +1043,20 @@ pub fn read_outcomes_from(lines: impl BufRead) -> io::Result<Vec<EffectRecord>> 
 /// Folds a later header into the merged one.
 fn merge(into: &mut LogHeader, header: LogHeader) {
     into.describe(header.handlers);
-    for (key, family) in header.signature.iter() {
-        into.signature.insert_if_absent(key.clone(), *family);
+    for (key, family) in header.signature {
+        into.signature.insert_if_absent(key, family);
     }
-    for (key, family) in header.required.iter() {
-        into.required.insert_if_absent(key.clone(), *family);
+    for (key, family) in header.required {
+        into.required.insert_if_absent(key, family);
     }
-    into.stream_errors.extend(header.stream_errors);
+    // A header with no errors cannot revoke an earlier record's error frames.
+    for (id, errors) in header.stream_errors {
+        if errors.is_empty() {
+            into.stream_errors.entry(id).or_default();
+        } else {
+            into.stream_errors.insert(id, errors);
+        }
+    }
     if !header.hooks.is_empty() {
         into.hooks = header.hooks;
     }

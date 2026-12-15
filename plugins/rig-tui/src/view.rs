@@ -537,22 +537,21 @@ impl TranscriptSlot {
         let Some(after) = aside.after else {
             return Self::Top;
         };
-        if let Some(index) = shown.and_then(|shown| shown.of_archived(after)) {
-            return Self::After(index);
-        }
-        let live = |index| {
-            shown
-                .and_then(|shown| shown.of_live(index))
-                .unwrap_or(index)
+        let index = match shown {
+            Some(entries) => entries.of_id(after),
+            None => conversation.index_of(after),
         };
-        if let Some(index) = conversation.index_of(after) {
-            return Self::After(live(index));
+        if let Some(index) = index {
+            return Self::After(index);
         }
         let Some(last) = conversation.messages().len().checked_sub(1) else {
             return Self::Top;
         };
         let standing = conversation.start_of(after).min(last);
-        Self::after_items(live(standing), 1, items(conversation, standing))
+        let index = shown
+            .and_then(|entries| entries.of_live(standing))
+            .unwrap_or(standing);
+        Self::after_items(index, 1, items(conversation, standing))
     }
 
     fn after_items(index: usize, at: usize, total: usize) -> Self {
@@ -584,10 +583,7 @@ impl ShownNotice {
         if &at.agent != id {
             return None;
         }
-        let index = shown
-            .of_archived(at.message)
-            .or_else(|| shown.of_live(conversation.index_of(at.message)?));
-        if let Some(index) = index {
+        if let Some(index) = shown.of_id(at.message) {
             let total = message_items(shown.ordered.get(index)?.message);
             return Some(TranscriptSlot::after_items(index, at.items, total));
         }

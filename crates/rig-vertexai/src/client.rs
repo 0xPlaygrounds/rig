@@ -536,11 +536,12 @@ impl VertexAi {
     where
         W: Wire<Payload = Encoded, Frame = WireFrame>,
     {
-        let client = self.clone();
+        let Some(credentials) = self.credentials().cloned() else {
+            return Opening::failed(ProviderError::request(VertexAiClientError::NoCredentials));
+        };
+        let http = self.http.clone();
+        let headers = self.headers.clone();
         Opening::new(async move {
-            let credentials = client
-                .credentials()
-                .ok_or_else(|| ProviderError::request(VertexAiClientError::NoCredentials))?;
             let host = signed_host(payload.request.uri()).map_err(ProviderError::request)?;
             if is_google_api_host(host)
                 && let Some(domain) = credentials.universe_domain().await
@@ -550,10 +551,10 @@ impl VertexAi {
                     VertexAiClientError::UniverseDomainMismatch { found: domain },
                 ));
             }
-            let auth = resolve_headers(credentials).await?;
-            payload.request.headers_mut().extend(client.headers);
+            let auth = resolve_headers(&credentials).await?;
+            payload.request.headers_mut().extend(headers);
             payload.request.headers_mut().extend(auth);
-            <_ as Transport<W>>::send(&client.http, payload, exchange).await
+            <_ as Transport<W>>::send(&http, payload, exchange).await
         })
     }
 

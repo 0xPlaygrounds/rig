@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::error::ProviderError;
 use crate::http_client::{
-    self, Error, HeaderMap, HttpClientExt, NoBody, Request, RequestBody, Response, ResponseBody,
+    Error, HeaderMap, HttpClientExt, NoBody, Request, RequestBody, Response, ResponseBody,
 };
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::Secret;
@@ -88,11 +88,7 @@ impl<H, C: HttpCredentialSource> Signed<H, C> {
     /// Wrap `inner` with `credentials`.
     #[must_use]
     pub fn new(inner: H, credentials: C) -> Self {
-        Self {
-            inner,
-            credentials: Arc::new(credentials),
-            extra_headers: HeaderMap::new(),
-        }
+        Self::shared(inner, Arc::new(credentials))
     }
 
     /// Wrap `inner` with a shared `Arc<C>` credential source.
@@ -118,13 +114,18 @@ impl<H, C: HttpCredentialSource> Signed<H, C> {
     pub fn inner(&self) -> &H {
         &self.inner
     }
-}
 
-fn credential_error_to_http(error: ProviderError) -> http_client::Error {
-    if error.is_retryable() {
-        http_client::Error::transient(error)
-    } else {
-        http_client::Error::permanent(error)
+    async fn sign(&mut self, headers: &mut HeaderMap) -> Result<(), Error> {
+        let auth = self.credentials.auth_headers().await.map_err(|error| {
+            if error.is_retryable() {
+                Error::transient(error)
+            } else {
+                Error::permanent(error)
+            }
+        })?;
+        headers.extend(std::mem::take(&mut self.extra_headers));
+        headers.extend(auth);
+        Ok(())
     }
 }
 
@@ -138,17 +139,10 @@ where
         mut req: Request<RequestBody>,
     ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
-        let inner = self.inner.clone();
-        let credentials = Arc::clone(&self.credentials);
-        let extra = self.extra_headers.clone();
+        let mut signer = self.clone();
         async move {
-            let auth = credentials
-                .auth_headers()
-                .await
-                .map_err(credential_error_to_http)?;
-            req.headers_mut().extend(extra);
-            req.headers_mut().extend(auth);
-            inner.send(req).await
+            signer.sign(req.headers_mut()).await?;
+            signer.inner.send(req).await
         }
     }
 }
@@ -163,17 +157,10 @@ where
         mut request: Request<NoBody>,
         options: ConnectOptions,
     ) -> impl Future<Output = Result<WebSocket, Error>> + WasmCompatSend {
-        let inner = self.inner.clone();
-        let credentials = Arc::clone(&self.credentials);
-        let extra = self.extra_headers.clone();
+        let mut signer = self.clone();
         async move {
-            let auth = credentials
-                .auth_headers()
-                .await
-                .map_err(credential_error_to_http)?;
-            request.headers_mut().extend(extra);
-            request.headers_mut().extend(auth);
-            inner.connect(request, options).await
+            signer.sign(request.headers_mut()).await?;
+            signer.inner.connect(request, options).await
         }
     }
 }

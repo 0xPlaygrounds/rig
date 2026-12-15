@@ -18,7 +18,7 @@
 
 use crate::scrub::{
     HeaderText, MultipartPart, OpaqueBody, PreparedBody, PreparedExchange, REDACTED, Scrubber,
-    VOLATILE_JSON_KEYS, canonical_json, contains_case_insensitive, header_pairs,
+    VOLATILE_JSON_KEYS, canonical_json, contains_case_insensitive, decode_json, header_pairs,
     multipart_boundary, parse_multipart_parts, recordable_pairs,
 };
 use crate::traffic::{self, Exchange, RequestBody};
@@ -302,16 +302,16 @@ impl DirectRecorder {
     ) {
         let number = self.next_number();
         // The ledger sees the exchange before its reply reaches the caller.
-        ledger::record_created(
-            &self.ledger,
-            ledger::Sent {
-                method: request.method,
-                uri: request.uri,
-                body: request.body,
-            },
-            response.status,
-            response.body,
-        );
+        let sent = ledger::Sent {
+            method: request.method,
+            uri: request.uri,
+            body: request.body,
+        };
+        if let Some(ledger) =
+            ledger::ReplyLedger::start(self.ledger.clone(), sent, response.status, None)
+        {
+            ledger.finish(|| response.body);
+        }
         fn borrowed<N: AsRef<str>, V: AsRef<str>>(
             headers: &[(N, V)],
         ) -> impl Iterator<Item = (&str, HeaderText<'_>)> {
@@ -409,10 +409,10 @@ impl DirectRecorder {
     /// Finish the ledger before refusing incomplete replies. Multipart
     /// requests are only in the ledger, never in the replay fixture.
     pub(crate) fn record_exchange(&self, exchange: &Exchange, ledger: Option<ledger::ReplyLedger>) {
-        // A failed stream with no ledger needs no contiguous copy to refuse it.
+        // Only a whole-body ledger or inspection needs a contiguous copy.
         let body = std::cell::LazyCell::new(|| exchange.response_bytes().unwrap_or_default());
         if let Some(ledger) = ledger {
-            ledger.finish(&body);
+            ledger.finish(|| body.as_ref());
         }
         if let Some(why) = exchange.incomplete(|| body.as_ref()) {
             let method = &exchange.method;
@@ -1381,8 +1381,6 @@ struct ReplayInteraction {
     decoded: Option<Vec<u8>>,
     /// Taking the reply consumes this occurrence, leaving its request for diagnostics.
     reply: Option<ReplayReply>,
-    /// The link the request dialled: only a dial matches this interaction.
-    link: Option<link::Link>,
 }
 
 /// A recorded response as valid HTTP.
@@ -1391,20 +1389,13 @@ struct ReplayReply {
     headers: axum::http::HeaderMap,
     body: Bytes,
     sse: bool,
-    /// A body recording withheld; replay refuses the exchange.
-    withheld: Option<OpaqueBody>,
+    /// Only a dial matches a recorded link.
+    dial: Option<link::Dial>,
+    /// The first withheld body prevents serving this exchange.
+    withheld: Option<(&'static str, OpaqueBody)>,
 }
 
 impl ReplayInteraction {
-    fn withheld(&self) -> Option<(&'static str, &OpaqueBody)> {
-        let reply = self.reply.as_ref()?;
-        self.when
-            .withheld
-            .as_ref()
-            .map(|body| ("request", body))
-            .or_else(|| reply.withheld.as_ref().map(|body| ("reply", body)))
-    }
-
     fn request_body(&self) -> Option<&[u8]> {
         self.decoded
             .as_deref()
@@ -1414,7 +1405,7 @@ impl ReplayInteraction {
     /// Decode `interaction`, or say why the replay server could not serve it:
     /// a recorded body that does not decode, or a response that is not valid HTTP.
     fn parse(interaction: CassetteInteraction) -> Result<Self, String> {
-        let CassetteInteraction { when, mut then } = interaction;
+        let CassetteInteraction { mut when, mut then } = interaction;
         let decoded = when
             .body
             .as_deref()
@@ -1453,6 +1444,11 @@ impl ReplayInteraction {
             .take(&mut then.body)
             .map_err(|error| format!("response body does not decode: {error}"))?
             .unwrap_or_default();
+        let withheld = when
+            .withheld
+            .take()
+            .map(|body| ("request", body))
+            .or_else(|| then.withheld.map(|body| ("reply", body)));
         Ok(Self {
             when,
             decoded,
@@ -1461,9 +1457,9 @@ impl ReplayInteraction {
                 headers,
                 body,
                 sse,
-                withheld: then.withheld,
+                dial: then.link.map(|link| link.dial),
+                withheld,
             }),
-            link: then.link,
         })
     }
 }
@@ -1581,29 +1577,24 @@ async fn replay_request(
         headers,
         body,
         context: std::sync::OnceLock::new(),
+        normalized: Default::default(),
     };
     let policy = state.policy;
     // An unordered replay prefers any readable match. Only search for
     // withheld bodies after it fails, or before inspection in ordered mode.
     let refuse_withheld = |interactions: &mut [ReplayInteraction], misses: &mut Vec<String>| {
-        let index = unplayed_matching_index(
-            policy,
-            interactions,
-            |_, interaction| {
-                interaction.withheld().is_some()
-                    && interaction.link.is_none()
-                    && request_line_matches(policy, &request, &interaction.when)
-            },
-            |_| 0,
-        )?;
+        let index = candidates(policy, interactions, &request, |reply| {
+            reply.dial.is_none() && reply.withheld.is_some()
+        })
+        .next()?
+        .0;
         let interaction = interactions.get_mut(index)?;
-        let (side, body) = interaction.withheld()?;
+        let (side, body) = interaction.reply.take()?.withheld?;
         let message = format!(
             "interaction {index} ({} {}) was recorded without its {side} body, a {body}, so replay \
              cannot serve it; record it again with a body the recorder can read and scrub",
             interaction.when.method, interaction.when.path
         );
-        interaction.reply = None;
         misses.push(message.clone());
         Some(
             (
@@ -1677,7 +1668,7 @@ async fn replay_request(
                 .and_then(|shapes| shapes.views.get(index))
                 .map(Cow::Borrowed),
         };
-        expected.map_or(usize::MAX, |view| snapshot::diff(&view, sent).len())
+        expected.map_or(usize::MAX, |view| snapshot::compare(&view, sent, 0).0)
     };
 
     let Some(index) =
@@ -1722,7 +1713,7 @@ async fn replay_request(
             .into_response();
     };
 
-    if let (Some(snapshots), Some(sent)) = (state.snapshots.as_mut(), sent) {
+    if let (Some(snapshots), Some(sent)) = (&mut state.snapshots, &sent) {
         snapshots.observe(index, sent, normalize);
     }
     if let Some(reply) = state
@@ -1783,16 +1774,11 @@ fn recorded_body_view(interaction: &ReplayInteraction) -> Value {
 }
 
 /// An incoming request's body as request snapshots compare it.
-fn incoming_body_view(request: &IncomingRequest) -> Result<Value, OpaqueBody> {
+fn incoming_body_view(request: &IncomingRequest) -> Result<Value, &OpaqueBody> {
     let content_type = axum_header(&request.headers, axum::http::header::CONTENT_TYPE);
-    let body = request.context().clone().request_body(
-        content_type,
-        axum_header(&request.headers, axum::http::header::CONTENT_ENCODING),
-        &request.body,
-    )?;
     Ok(normalize_request_view(
         request,
-        snapshot::body_view(content_type, &body),
+        snapshot::body_view(content_type, request.normalized_body()?),
     ))
 }
 
@@ -1821,40 +1807,43 @@ fn matching_interaction_index(
     shapes: Option<ShapeKeys<'_>>,
     distance: impl Fn(usize) -> usize,
 ) -> Option<usize> {
-    let matches = |index: usize, interaction: &ReplayInteraction| {
-        interaction.link.is_none()
-            && interaction.withheld().is_none()
-            && request_line_matches(policy, request, &interaction.when)
-            && match shapes {
-                Some(keys) => body_shape_matches(request, &interaction.when, keys, index),
-                None => recorded_body_matches(request, interaction),
-            }
-    };
-    unplayed_matching_index(policy, interactions, matches, |index| {
-        if shapes.is_some() { distance(index) } else { 0 }
+    let mut matches = candidates(policy, interactions, request, |reply| {
+        reply.dial.is_none() && reply.withheld.is_none()
     })
+    .filter_map(|(index, interaction)| {
+        let matched = match shapes {
+            Some(keys) => body_shape_matches(request, &interaction.when, keys, index),
+            None => recorded_body_matches(request, interaction),
+        };
+        matched.then_some(index)
+    });
+    if shapes.is_some() && policy.replay_matching == ReplayMatching::Unordered {
+        matches.min_by_key(|index| distance(*index))
+    } else {
+        matches.next()
+    }
 }
 
-fn unplayed_matching_index(
+/// Ordered replay limits the search before filtering, even across HTTP and dials.
+fn candidates<'a>(
     policy: CassettePolicy,
-    interactions: &[ReplayInteraction],
-    matches: impl Fn(usize, &ReplayInteraction) -> bool,
-    distance: impl Fn(usize) -> usize,
-) -> Option<usize> {
-    let mut unplayed = interactions
+    interactions: &'a [ReplayInteraction],
+    request: &'a IncomingRequest,
+    accepts: impl Fn(&ReplayReply) -> bool,
+) -> impl Iterator<Item = (usize, &'a ReplayInteraction)> {
+    let limit = match policy.replay_matching {
+        ReplayMatching::Ordered => 1,
+        ReplayMatching::Unordered => interactions.len(),
+    };
+    interactions
         .iter()
         .enumerate()
-        .filter(|(_, interaction)| interaction.reply.is_some());
-    match policy.replay_matching {
-        ReplayMatching::Ordered => {
-            let (index, interaction) = unplayed.next()?;
-            matches(index, interaction).then_some(index)
-        }
-        ReplayMatching::Unordered => unplayed
-            .filter(|(index, interaction)| matches(*index, interaction))
-            .map(|(index, _)| index)
-            .min_by_key(|index| distance(*index)),
-    }
+        .filter_map(|(index, item)| Some((index, item, item.reply.as_ref()?)))
+        .take(limit)
+        .filter_map(move |(index, item, reply)| {
+            (accepts(reply) && request_line_matches(policy, request, &item.when))
+                .then_some((index, item))
+        })
 }
 
 fn replay_miss_message(
@@ -1917,9 +1906,23 @@ struct IncomingRequest {
     headers: axum::http::HeaderMap,
     body: Bytes,
     context: std::sync::OnceLock<Scrubber>,
+    normalized: std::sync::OnceLock<Result<Bytes, OpaqueBody>>,
 }
 
 impl IncomingRequest {
+    /// The same inspection serves snapshots, exact candidates and miss diagnostics.
+    fn normalized_body(&self) -> Result<&[u8], &OpaqueBody> {
+        self.normalized
+            .get_or_init(|| {
+                self.context().clone().request_body(
+                    axum_header(&self.headers, axum::http::header::CONTENT_TYPE),
+                    axum_header(&self.headers, axum::http::header::CONTENT_ENCODING),
+                    &self.body,
+                )
+            })
+            .as_deref()
+    }
+
     fn context(&self) -> &Scrubber {
         self.context
             .get_or_init(|| Scrubber::for_request(&self.uri.to_string(), &self.headers))
@@ -1961,18 +1964,6 @@ fn body_shape_matches(
         return request.body.is_empty() || is_multipart_request(&request.headers, &expected.header);
     }
     keys.recorded.get(index) == Some(keys.sent)
-}
-
-/// Whether the request's body matches the one `expected` recorded.
-fn recorded_body_matches(request: &IncomingRequest, expected: &ReplayInteraction) -> bool {
-    body_matches(
-        request.context(),
-        &request.headers,
-        &expected.when.header,
-        &request.body,
-        expected.request_body(),
-        expected.when.body_encoding,
-    )
 }
 
 fn recorded_request(
@@ -2109,28 +2100,20 @@ fn missing_required_headers(
         .collect()
 }
 
-fn body_matches(
-    context: &Scrubber,
-    actual_headers: &axum::http::HeaderMap,
-    expected_headers: &[NameValue],
-    actual: &[u8],
-    expected: Option<&[u8]>,
-    expected_encoding: BodyEncoding,
-) -> bool {
-    let Ok(actual) = context.clone().request_body(
-        axum_header(actual_headers, axum::http::header::CONTENT_TYPE),
-        axum_header(actual_headers, axum::http::header::CONTENT_ENCODING),
-        actual,
-    ) else {
+/// Whether the request's body matches the one `expected` recorded.
+fn recorded_body_matches(request: &IncomingRequest, expected: &ReplayInteraction) -> bool {
+    let Ok(actual) = request.normalized_body() else {
         return false;
     };
-    let actual = actual.as_ref();
-    let Some(expected_bytes) = expected else {
+    let actual_headers = &request.headers;
+    let expected_headers = &expected.when.header;
+    let expected_encoding = expected.when.body_encoding;
+    let Some(expected_bytes) = expected.request_body() else {
         // Older fixtures may omit binary multipart bytes, so those bodies
         // cannot be compared; every other absent body must be empty.
         return actual.is_empty() || is_multipart_request(actual_headers, expected_headers);
     };
-    let Ok(expected) = context.clone().request_body(
+    let Ok(expected) = request.context().clone().request_body(
         name_value(expected_headers, "content-type"),
         name_value(expected_headers, "content-encoding"),
         expected_bytes,
@@ -2159,13 +2142,9 @@ fn body_matches(
         return false;
     };
 
-    if let (Some(actual_json), Some(expected_json)) =
-        (canonical_json(actual), canonical_json(expected))
-    {
-        return actual_json == expected_json;
-    }
-
+    // JSON equality ignores object order. Only a rendered view needs sorting.
     actual == expected
+        || matches!((decode_json(actual), decode_json(expected)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn decode_body(body: &str, encoding: BodyEncoding) -> Result<Cow<'_, [u8]>, base64::DecodeError> {
@@ -2470,31 +2449,25 @@ pub fn scrub_cassette_contents(yaml: &str) -> String {
 /// Panics if the cassette cannot be parsed.
 pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<String> {
     let mut failures = Vec::new();
-    let parsed = parse_cassette_interactions(cassette_path, contents);
-    let mut scrubbed = parsed.clone();
-    Scrubber::default().scrub_interactions(&mut scrubbed);
-
-    if serialize_cassette_interactions(&scrubbed) != contents {
-        failures.push(format!(
-            "{} is not in scrubbed cassette form",
-            cassette_path.display()
-        ));
-    }
-
-    // The text the reader yields, in which a YAML escape of the file is the character it names.
-    // It is the file's own text for a fixture this crate wrote, and is then judged once.
+    let mut parsed = parse_cassette_interactions(cassette_path, contents);
+    // YAML escapes may hide text. Search the reader's spelling too if it differs.
     let read = serialize_cassette_interactions(&parsed);
-    let read = Some(read.as_str()).filter(|read| *read != contents);
-    let read = read.unwrap_or_default();
-    let lower = format!("{contents}\n{read}").to_ascii_lowercase();
+    let read = if read == contents {
+        String::new()
+    } else {
+        read
+    };
     let links = (parsed.iter().enumerate())
         .filter_map(|(index, interaction)| Some((index, interaction.then.link.as_ref()?)));
     let linked = links.clone().next().is_some();
-    if linked && (lower.contains("sec-websocket-key") || lower.contains("sec-websocket-accept")) {
-        failures.push(format!(
-            "{} holds a link and a websocket handshake header",
-            cassette_path.display()
-        ));
+    if linked {
+        let lower = format!("{contents}\n{read}").to_ascii_lowercase();
+        if lower.contains("sec-websocket-key") || lower.contains("sec-websocket-accept") {
+            failures.push(format!(
+                "{} holds a link and a websocket handshake header",
+                cassette_path.display()
+            ));
+        }
     }
     for (index, link) in links {
         if let Err(why) = link.check() {
@@ -2513,9 +2486,23 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
         ));
     }
 
-    let decoded = decoded_base64_body_texts(&parsed);
-    let with_decoded = format!("{contents}\n{read}\n{}", decoded.join("\n"));
-    failures.extend(artifact_safety_failures(cassette_path, &with_decoded));
+    let decoded = decoded_base64_body_texts(&parsed).join("\n");
+    failures.extend(artifact_safety_failures(
+        cassette_path,
+        &format!("{contents}\n{read}\n{decoded}"),
+    ));
+    drop((read, decoded));
+    // All checks of the original are done. Reuse it for the canonical form.
+    Scrubber::default().scrub_interactions(&mut parsed);
+    if serialize_cassette_interactions(&parsed) != contents {
+        failures.insert(
+            0,
+            format!(
+                "{} is not in scrubbed cassette form",
+                cassette_path.display()
+            ),
+        );
+    }
     failures
 }
 
@@ -2588,7 +2575,8 @@ fn plain_views(text: &str) -> (Vec<String>, bool) {
                 let byte = byte.and_then(|byte| byte.ok().filter(u8::is_ascii));
                 let decoded = byte.map(char::from).zip(part.get(2..));
                 let (decoded, rest) = decoded.unwrap_or(('%', part));
-                coded.push_str(&format!("{decoded}{rest}"));
+                coded.push(decoded);
+                coded.push_str(rest);
             }
             for next in [
                 crate::scrub::unescaped(view),

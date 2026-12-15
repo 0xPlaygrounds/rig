@@ -1,6 +1,5 @@
-use rig::AgentBuilder;
+use rig::prelude::*;
 use rig::providers::gemini::{self, Gemini};
-use rig::{Embed, embeddings::EmbeddingBatch, vector_store::in_memory_store::InMemoryVectorStore};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::vec;
@@ -61,10 +60,9 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // Create the Gemini provider
     let gemini_client = Gemini::from_env()?;
-    let embedding_model = gemini_client.embedding(gemini::EMBEDDING_001, None).erase();
+    let embedding_model = gemini_client.embedding(gemini::EMBEDDING_001, None);
 
-    // Generate embeddings for the definitions of all the documents using the specified embedding model.
-    let embeddings = EmbeddingBatch::new(vec![
+    let index = EmbeddingBatch::new(vec![
         Question {
             id: "question_1".to_string(),
             text: "Complete name".to_string(),
@@ -83,13 +81,8 @@ async fn main() -> Result<(), anyhow::Error> {
             answer_options: "Open question. Examples are: Python, SQL, Excel, Git, CI, PLC/HMI troubleshooting (Siemens/Allen-Bradley basics)".to_string(),
         },
     ])?
-        .embed(embedding_model.clone())
+        .in_memory_index(embedding_model)
         .await?;
-
-    // Create vector store with the embeddings
-    let vector_store = InMemoryVectorStore::from_documents(embeddings);
-    // Create vector store index
-    let index = vector_store.index(embedding_model);
     let rag_extractor = AgentBuilder::new(gemini_client.completion("gemini-2.5-flash"))
         .dynamic_context(3, index) // Samples should match the number of questions
         .extractor::<QuestionnaireResponses>()

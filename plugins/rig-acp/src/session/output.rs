@@ -150,11 +150,7 @@ pub(super) fn notices(
         .read()
         .filter(|notice| notice.agent.is_none() || notice.agent == agent)
         .map(|notice| (notice.text.clone(), notice.level));
-    let cancelled = out
-        .session
-        .prompt
-        .as_ref()
-        .is_some_and(|prompt| prompt.cancelled);
+    let cancelled = out.session.cancellation().is_some();
     let refused = recalled
         .read()
         .filter(|recalled| Some(recalled.agent) == agent && !cancelled)

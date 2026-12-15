@@ -2,8 +2,8 @@
 //!
 //! Drivers ingest a completion stream's items, resolve invalid calls before
 //! continuing, and finish with the response the stream folded into. The
-//! assembler performs no I/O and returns forwarding instructions as
-//! [`StreamedTurnEvent`].
+//! assembler performs no I/O. Forward items returned directly by ingestion,
+//! repair or cut-off retention.
 //!
 //! ```
 //! use rig_agent::run::streamed::StreamedTurnAssembler;
@@ -11,16 +11,21 @@
 //! assert_eq!(assembler.excluded_assistant_content(), 0);
 //! ```
 
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    cell::LazyCell,
+    collections::{BTreeMap, VecDeque},
+    ops::ControlFlow,
+};
 
 use serde::{Deserialize, Serialize};
 
-use rig_core::completion::Message;
+use rig_core::completion::{CompletionResponse, Message};
 use rig_core::error::ProviderError;
 use rig_core::message::{AssistantContent, AssistantMessage, ToolCall, ToolName};
-use rig_core::streaming::{Item, PartKind, StreamEvent};
+use rig_core::streaming::{Item, Part, PartKind, StreamEvent};
 
-use super::policy::TurnPolicy;
+use super::{AgentRun, InvalidToolCallAction, PromptError, Recovery, RunState, TurnPolicy};
 
 /// Detect unknown payloads containing assistant content that assembly would lose:
 /// tagged assistant blocks or text with a malformed provider item.
@@ -58,15 +63,15 @@ pub struct PartialStreamedTurn {
     /// keeps no provider item, so the rolled back turn replays canonically.
     #[serde(default)]
     pub head: AssistantMessage,
-    /// The parts that arrived so far, in the order they started, text still
+    /// The parts that arrived so far, in response order, text still
     /// streaming included.
     pub content: Vec<AssistantContent>,
-    /// Tool calls already validated (or repaired) this turn.
+    /// Tool calls already validated (or repaired) this turn, in end order.
     pub pending_tool_calls: Vec<ToolCall>,
 }
 
 impl PartialStreamedTurn {
-    /// The assistant message representing this partial turn, in arrival
+    /// The assistant message representing this partial turn, in response
     /// order: each validated call as validated, `current_tool_call` in its
     /// own place, and any other call left out. A call keeps a provider item
     /// only where the partial reply kept it, which a reply cut before its
@@ -81,46 +86,56 @@ impl PartialStreamedTurn {
     }
 
     /// The content of [`Self::assistant_message`], and the position in it
-    /// of `current_tool_call`. Each call part takes the first call still
-    /// unmatched with its id, so calls sharing an id pair in arrival order.
+    /// of `current_tool_call`. In the resolved content, validated names
+    /// are allowed and the current invalid name is not.
     fn content_with(
         &self,
         current_tool_call: Option<ToolCall>,
     ) -> (Vec<AssistantContent>, Option<usize>) {
-        let current_slot = self.pending_tool_calls.len();
-        let mut calls: Vec<(usize, ToolCall)> = self
+        // Only the response can supply a replayable provider item.
+        let mut calls: VecDeque<_> = self
             .pending_tool_calls
             .iter()
-            .cloned()
+            .map(|c| ToolCall::new(c.id.clone(), c.function.clone()))
             .chain(current_tool_call)
             .enumerate()
             .collect();
         let mut content = Vec::new();
         let mut current = None;
-        let mut push_call = |content: &mut Vec<AssistantContent>,
-                             (slot, call): (usize, ToolCall)| {
-            if slot == current_slot {
-                current = Some(content.len());
-            }
-            content.push(AssistantContent::ToolCall(call));
-        };
-        for part in &self.content {
-            match part {
-                AssistantContent::ToolCall(call) => {
-                    let Some(at) = calls.iter().position(|(_, kept)| kept.id == call.id) else {
-                        continue;
-                    };
-                    let (slot, mut kept) = calls.remove(at);
-                    kept.native.clone_from(&call.native);
-                    push_call(&mut content, (slot, kept));
+        let mut push =
+            |content: &mut Vec<AssistantContent>, (slot, mut call): (usize, ToolCall), native| {
+                if slot == self.pending_tool_calls.len() {
+                    current = Some(content.len());
                 }
-                part if !part.is_blank() => content.push(part.clone()),
-                _ => {}
+                call.native = native;
+                content.push(AssistantContent::ToolCall(call));
+            };
+        for part in &self.content {
+            let AssistantContent::ToolCall(call) = part else {
+                if !part.is_blank() {
+                    content.push(part.clone());
+                }
+                continue;
+            };
+            // A unique id can match across a repair. With repeated ids,
+            // only the resolved function can distinguish reordered peers.
+            let unique = LazyCell::new(|| {
+                self.content
+                    .iter()
+                    .filter_map(AssistantContent::as_tool_call)
+                    .filter(|c| c.id == call.id)
+                    .nth(1)
+                    .is_none()
+            });
+            let at = calls.iter().position(|(_, peer)| {
+                peer.id == call.id && (peer.function == call.function || *unique)
+            });
+            if let Some(kept) = at.and_then(|i| calls.remove(i)) {
+                push(&mut content, kept, call.native.clone());
             }
         }
-        for (slot, mut call) in calls {
-            call.native = None;
-            push_call(&mut content, (slot, call));
+        for kept in calls {
+            push(&mut content, kept, None);
         }
         (content, current)
     }
@@ -146,8 +161,8 @@ impl PartialStreamedTurn {
 pub struct StreamedTurn {
     /// The turn's origin, stop and provider message, without content.
     pub head: AssistantMessage,
-    /// The assistant content to record in history, in the order its parts
-    /// started, with ignored calls left out and repaired calls renamed.
+    /// The assistant content to record in history, in response order,
+    /// with ignored calls left out and repaired calls renamed.
     pub choice: Vec<AssistantContent>,
     /// The tool policy the turn was prepared with.
     pub policy: TurnPolicy,
@@ -158,15 +173,47 @@ pub struct StreamedTurn {
     pub cut_off: Vec<usize>,
 }
 
-/// Resolution a driver must apply to a mid-stream invalid tool call.
+/// Provisional items released together with their tool name, when known.
+/// Items are owned. The name borrows the turn, so consume or drop the
+/// iterator before feeding the next item. No driver-side name table is needed.
 #[derive(Debug)]
-pub enum StreamedResolution {
-    /// The tool name was repaired. Apply it via
-    /// [`StreamedTurnAssembler::resolve_pending_invalid`] and keep consuming
-    /// the provider stream.
+pub struct Forwarded<'a> {
+    prefix: std::vec::IntoIter<Item<StreamEvent>>,
+    last: Option<Item<StreamEvent>>,
+    name: Option<&'a ToolName>,
+}
+
+impl<'a> Iterator for Forwarded<'a> {
+    type Item = (Item<StreamEvent>, Option<&'a ToolName>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.prefix.next().or_else(|| self.last.take())?;
+        Some((item, self.name))
+    }
+}
+
+fn forward(
+    prefix: Vec<Item<StreamEvent>>,
+    item: Option<Item<StreamEvent>>,
+    name: Option<&ToolName>,
+) -> Forwarded<'_> {
+    Forwarded {
+        prefix: prefix.into_iter(),
+        last: item,
+        name,
+    }
+}
+
+/// Result of resolving a mid-stream invalid tool call.
+#[derive(Debug)]
+#[must_use]
+pub enum StreamedResolution<'a> {
+    /// The tool name was repaired and held fragments released.
     Repaired {
         /// The validated replacement tool name.
         tool_name: String,
+        /// The released provisional items, in order.
+        items: Forwarded<'a>,
     },
     /// The turn was rolled back (retry) or the call skipped; corrective
     /// messages, the skip's tool results among them, are already in the
@@ -174,51 +221,23 @@ pub enum StreamedResolution {
     /// provider stream for usage, record the completion call, then call
     /// `AgentRun::next_step`.
     TurnAbandoned,
-    /// The invalid call is dropped and the turn goes on without it: the
-    /// run's `UnhandledInvalidToolCall::Ignore` on the streaming
-    /// surface. Apply it via
-    /// [`StreamedTurnAssembler::resolve_pending_invalid`] and keep consuming
-    /// the provider stream; nothing of the call enters the run.
+    /// Nothing of the invalid call enters the run. Keep consuming the stream.
     Ignored,
 }
 
-/// Required driver action after ingesting a stream item.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum StreamedTurnEvent {
-    /// Forward the ingested item to the consumer as-is.
-    EmitIngested,
-    /// Forward the ingested argument fragment of a call to an allowed tool,
-    /// once the tool-call delta hooks let it through. The call is not
-    /// executable until its end.
-    EmitToolCallDelta,
-    /// Hold the ingested item back: it belongs to a call naming a tool the
-    /// turn does not allow, which is resolved at its end.
-    HoldToolCall,
-    /// Forward the held items of the call that just ended, then its end
-    /// carrying `call` (the call as validated, with a repaired name).
-    EmitToolCall {
-        /// The validated call.
-        call: ToolCall,
-    },
-    /// The model emitted an unknown or disallowed tool call. Resolve it via
-    /// `AgentRun::resolve_streamed_invalid_tool_call`, then apply the
-    /// outcome with [`StreamedTurnAssembler::resolve_pending_invalid`].
-    InvalidToolCall(StreamedInvalidToolCall),
-}
-
-/// A tool call still streaming: the tool it named as it started, and
-/// whether its items stream live.
+/// A live call needs only its name. A held call owns the prefix that a
+/// repair will release, including the start that will need renaming.
 #[derive(Clone, Serialize, Deserialize)]
-struct OpenCall {
-    name: Option<ToolName>,
-    live: bool,
+enum OpenCall {
+    Live(ToolName),
+    Held(Vec<Item<StreamEvent>>),
 }
 
 /// A tool call that ended this turn and was settled without abandoning it.
 #[derive(Clone, Serialize, Deserialize)]
 struct EndedCall {
-    /// The call as validated, with a repaired name.
+    part: Part,
+    /// The call with any repair applied.
     call: ToolCall,
     /// Whether a [`StreamedResolution::Ignored`] dropped it.
     ignored: bool,
@@ -234,12 +253,10 @@ pub struct StreamedTurnAssembler {
     /// Tool calls still streaming, by the part's position.
     #[serde(default)]
     open_calls: BTreeMap<usize, OpenCall>,
-    /// The calls that ended, in the order they ended. The stream's
-    /// response still carries ignored calls and original names;
-    /// [`Self::resolved`] applies these to it.
+    /// Settled calls in end order, including ignored calls.
     ended_calls: Vec<EndedCall>,
     /// A complete tool call with a disallowed name, awaiting resolution.
-    pending_invalid: Option<ToolCall>,
+    pending_invalid: Option<(Part, ToolCall)>,
     /// Replayed assistant blocks excluded from assembly this turn (see
     /// [`unknown_payload_loses_assistant_content`]): counted per item,
     /// surfaced as one warning when the guard drops.
@@ -287,29 +304,33 @@ impl StreamedTurnAssembler {
         self.excluded_assistant_content.0
     }
 
-    /// The tool the streaming call at part `index` named as it started.
+    /// The tool the open call named as it started.
     pub fn streaming_tool_name(&self, index: usize) -> Option<&ToolName> {
-        self.open_calls
-            .get(&index)
-            .and_then(|call| call.name.as_ref())
+        match self.open_calls.get(&index)? {
+            OpenCall::Live(name) => Some(name),
+            OpenCall::Held(prefix) => match prefix.first()? {
+                Item::Event(StreamEvent::Start { name, .. }) => name.as_ref(),
+                _ => None,
+            },
+        }
     }
 
-    /// Ingest one provider stream item and return what the driver must do.
+    /// Ingest one item. `Continue` releases zero or more provisional items.
+    /// `Break` requires resolving the pending invalid call before continuing.
     ///
     /// # Errors
-    /// Returns an error when an invalid tool call is still awaiting
-    /// resolution.
-    pub fn ingest(&mut self, item: &Item<StreamEvent>) -> Result<StreamedTurnEvent, ProviderError> {
+    /// Returns an error when an invalid tool call is still awaiting resolution.
+    pub fn ingest(
+        &mut self,
+        item: Item<StreamEvent>,
+    ) -> Result<ControlFlow<StreamedInvalidToolCall, Forwarded<'_>>, ProviderError> {
         if self.pending_invalid.is_some() {
             return Err(ProviderError::Response(
                 "streamed turn ingested while an invalid tool call awaits resolution".to_string(),
             ));
         }
-        let event = match item {
-            Item::Event(event) => event,
-            Item::Unknown(payload) => {
-                // Unknown items have no assistant-content representation. Count lost
-                // assistant blocks for one warning without exposing payloads or flooding logs.
+        match item {
+            Item::Unknown(ref payload) => {
                 if unknown_payload_loses_assistant_content(payload.value()) {
                     self.excluded_assistant_content.0 += 1;
                     tracing::debug!(
@@ -318,119 +339,134 @@ impl StreamedTurnAssembler {
                          stream-item shape; excluded from assembly"
                     );
                 }
-                return Ok(StreamedTurnEvent::EmitIngested);
             }
-        };
-        match event {
-            StreamEvent::Text { .. } | StreamEvent::Reasoning { .. } => {
-                Ok(StreamedTurnEvent::EmitIngested)
-            }
-            StreamEvent::Start {
-                part,
-                kind: PartKind::ToolCall,
-                name,
-            } => {
-                let live = name
-                    .as_ref()
-                    .is_some_and(|name| self.policy.allows(name.as_str()));
-                let name = name.clone();
-                self.open_calls
-                    .insert(part.index(), OpenCall { name, live });
-                Ok(if live {
-                    StreamedTurnEvent::EmitIngested
-                } else {
-                    StreamedTurnEvent::HoldToolCall
-                })
-            }
-            StreamEvent::Arguments { part, .. } => {
-                let live = self
+            Item::Event(
+                event @ (StreamEvent::Start {
+                    kind: PartKind::ToolCall,
+                    ..
+                }
+                | StreamEvent::Arguments { .. }),
+            ) => {
+                let call = self
                     .open_calls
-                    .get(&part.index())
-                    .is_some_and(|call| call.live);
-                Ok(if live {
-                    StreamedTurnEvent::EmitToolCallDelta
-                } else {
-                    StreamedTurnEvent::HoldToolCall
-                })
-            }
-            StreamEvent::End {
-                part,
-                content: AssistantContent::ToolCall(tool_call),
-            } => {
-                self.open_calls.remove(&part.index());
-                if !self.policy.allows(tool_call.function.name.as_str()) {
-                    let invalid = StreamedInvalidToolCall {
-                        tool_call: tool_call.clone(),
-                        args: Some(tool_call.function.arguments_json()),
-                        policy: self.policy.clone(),
+                    .entry(event.part().index())
+                    .or_insert_with(|| OpenCall::Held(Vec::new()));
+                if let StreamEvent::Start { name, .. } = &event {
+                    *call = match name {
+                        Some(name) if self.policy.allows(name.as_str()) => {
+                            OpenCall::Live(name.clone())
+                        }
+                        _ => OpenCall::Held(Vec::new()),
                     };
-                    self.pending_invalid = Some(tool_call.clone());
-                    return Ok(StreamedTurnEvent::InvalidToolCall(invalid));
                 }
-                Ok(self.end_call(tool_call.clone()))
+                return Ok(ControlFlow::Continue(match call {
+                    OpenCall::Live(name) => {
+                        forward(Vec::new(), Some(Item::Event(event)), Some(name))
+                    }
+                    OpenCall::Held(prefix) => {
+                        prefix.push(Item::Event(event));
+                        forward(Vec::new(), None, None)
+                    }
+                }));
             }
-            StreamEvent::Start { .. } | StreamEvent::End { .. } => {
-                Ok(StreamedTurnEvent::EmitIngested)
+            Item::Event(StreamEvent::End {
+                part,
+                content: AssistantContent::ToolCall(call),
+            }) => {
+                if !self.policy.allows(call.function.name.as_str()) {
+                    self.pending_invalid = Some((part, call.clone()));
+                    return Ok(ControlFlow::Break(self.invalid(call)));
+                }
+                return Ok(ControlFlow::Continue(self.end_call(part, call)));
             }
+            Item::Event(_) => {}
+        }
+        Ok(ControlFlow::Continue(forward(Vec::new(), Some(item), None)))
+    }
+
+    fn invalid(&self, call: ToolCall) -> StreamedInvalidToolCall {
+        StreamedInvalidToolCall {
+            args: Some(call.function.arguments_json()),
+            tool_call: call,
+            policy: self.policy.clone(),
         }
     }
 
-    /// Apply the machine's resolution for the invalid tool call surfaced by
-    /// the last [`StreamedTurnEvent::InvalidToolCall`]. A repaired call is
-    /// returned to forward under its new name.
-    pub fn resolve_pending_invalid(
-        &mut self,
-        resolution: &StreamedResolution,
-    ) -> Option<StreamedTurnEvent> {
-        let mut tool_call = self.pending_invalid.take()?;
-        match resolution {
-            StreamedResolution::Repaired { tool_name } => {
-                if let Ok(tool_name) = ToolName::new(tool_name.clone()) {
-                    tool_call.function.name = tool_name;
-                }
-                Some(self.end_call(tool_call))
-            }
-            StreamedResolution::TurnAbandoned => None,
-            StreamedResolution::Ignored => {
-                self.ended_calls.push(EndedCall {
-                    call: tool_call,
-                    ignored: true,
-                });
-                None
-            }
+    /// Recover the unresolved call after restoring a checkpoint.
+    pub fn pending_invalid(&self) -> Option<StreamedInvalidToolCall> {
+        self.pending_invalid
+            .as_ref()
+            .map(|(_, call)| self.invalid(call.clone()))
+    }
+
+    fn take_invalid(&mut self, run: &AgentRun) -> Result<(Part, ToolCall), PromptError> {
+        self.pending_invalid
+            .take()
+            .ok_or_else(|| run.protocol_violation("no streamed call awaits resolution"))
+    }
+
+    /// Release a cut-off call unchanged. The run answers it as cut off
+    /// rather than resolving it as invalid.
+    pub fn keep_pending_cut_off(&mut self) -> Forwarded<'_> {
+        match self.pending_invalid.take() {
+            Some((part, call)) => self.end_call(part, call),
+            None => forward(Vec::new(), None, None),
         }
     }
 
-    /// Keep the invalid tool call surfaced by the last
-    /// [`StreamedTurnEvent::InvalidToolCall`] in the turn as it is, for a
-    /// call the reply was cut off in (one of its response's
-    /// [`cut_off_calls`](rig_core::completion::CompletionResponse::cut_off_calls)).
-    /// The run answers it as cut off, so it is not resolved as invalid. The
-    /// call is returned to forward like any ended call.
-    pub fn keep_pending_cut_off(&mut self) -> Option<StreamedTurnEvent> {
-        let tool_call = self.pending_invalid.take()?;
-        Some(self.end_call(tool_call))
-    }
-
-    /// Records `call` as ended and returns the event that forwards it.
-    fn end_call(&mut self, call: ToolCall) -> StreamedTurnEvent {
-        self.ended_calls.push(EndedCall {
-            call: call.clone(),
+    fn end_call(&mut self, part: Part, call: ToolCall) -> Forwarded<'_> {
+        let mut prefix = match self.open_calls.remove(&part.index()) {
+            Some(OpenCall::Held(prefix)) => prefix,
+            _ => Vec::new(),
+        };
+        if let Some(Item::Event(StreamEvent::Start { name, .. })) = prefix.first_mut() {
+            *name = Some(call.function.name.clone());
+        }
+        let end = StreamEvent::End {
+            part,
+            content: AssistantContent::ToolCall(call.clone()),
+        };
+        let ended = self.ended_calls.push_mut(EndedCall {
+            part,
+            call,
             ignored: false,
         });
-        StreamedTurnEvent::EmitToolCall { call }
+        forward(
+            prefix,
+            Some(Item::Event(end)),
+            Some(&ended.call.function.name),
+        )
     }
 
     /// Snapshot of the turn so far, for diagnostics and rollback messages:
     /// `partial` is what the stream folded so far
     /// ([`Streamed::partial`](rig_core::streaming::Streamed::partial)).
-    pub fn partial_turn(
-        &self,
-        partial: &rig_core::completion::CompletionResponse,
+    /// For a replay with repeated ids, include exactly the calls ingested
+    /// through this end, in part order within each id.
+    pub fn partial_turn(&self, partial: &CompletionResponse) -> PartialStreamedTurn {
+        self.partial_with_buffered(Cow::Borrowed(partial), std::iter::empty())
+    }
+
+    pub(crate) fn partial_with_buffered<'a>(
+        &'a self,
+        partial: Cow<'_, CompletionResponse>,
+        buffered: impl Iterator<Item = &'a Item<StreamEvent>>,
     ) -> PartialStreamedTurn {
+        // Read-ahead has already folded these ends. Reserve their places
+        // like ignored calls without publishing them in the rejected turn.
+        let unseen = buffered.filter_map(|item| match item {
+            Item::Event(StreamEvent::End {
+                part,
+                content: AssistantContent::ToolCall(call),
+            }) => Some((*part, call, true)),
+            _ => None,
+        });
         PartialStreamedTurn {
             head: partial.continued(Vec::new()),
-            content: self.resolved(&partial.choice),
+            content: match partial {
+                Cow::Borrowed(p) => self.resolved(p.choice.iter().map(Cow::Borrowed), unseen),
+                Cow::Owned(p) => self.resolved(p.choice.into_iter().map(Cow::Owned), unseen),
+            },
             pending_tool_calls: self
                 .ended_calls
                 .iter()
@@ -441,20 +477,16 @@ impl StreamedTurnAssembler {
     }
 
     /// Assemble the completed turn from the response the stream folded
-    /// into: its choice in start order, with the calls this turn ignored
-    /// left out and the ones it repaired renamed.
-    pub fn finish(self, response: &rig_core::completion::CompletionResponse) -> StreamedTurn {
-        let choice = self.resolved(&response.choice);
-        // An ignored call shifts positions, so mark them in the resolved choice.
-        let cuts: Vec<_> = response.cut_off_calls().collect();
-        let cut_off = choice
-            .iter()
-            .enumerate()
-            .filter_map(|(at, content)| {
-                let call = content.as_tool_call()?;
-                cuts.iter().any(|cut| cut.id == call.id).then_some(at)
-            })
-            .collect();
+    /// into: its choice in response order, with the calls this turn ignored
+    /// left out and the ones it repaired renamed. Calls sharing an id must
+    /// occur in part order within that id.
+    pub fn finish(self, response: &CompletionResponse) -> StreamedTurn {
+        let choice = self.resolved(
+            response.choice.iter().map(Cow::Borrowed),
+            std::iter::empty(),
+        );
+        let cuts: Vec<_> = response.cut_off_calls().map(|call| &call.id).collect();
+        let cut_off = super::cut_positions(&choice, &cuts);
         StreamedTurn {
             head: response.head(),
             choice,
@@ -463,29 +495,107 @@ impl StreamedTurnAssembler {
         }
     }
 
-    /// `choice` with the calls this turn ignored left out and the ones it
-    /// repaired renamed. Each call part takes the first ended call still
-    /// unmatched with its id, so calls sharing an id pair in the order they
-    /// ended, which is the order a reply restated whole lists them in.
-    fn resolved(&self, choice: &[AssistantContent]) -> Vec<AssistantContent> {
-        let mut ended: Vec<&EndedCall> = self.ended_calls.iter().collect();
-        choice
+    /// A wire can reorder the choice, but issues distinct ids. A replay
+    /// may repeat an id, in which case its occurrences follow part order.
+    fn resolved<'a, 'b>(
+        &'a self,
+        choice: impl Iterator<Item = Cow<'b, AssistantContent>>,
+        unseen: impl Iterator<Item = (Part, &'a ToolCall, bool)>,
+    ) -> Vec<AssistantContent> {
+        let pending = self
+            .pending_invalid
+            .as_ref()
+            .map(|(part, call)| (*part, call, false));
+        let mut ended: VecDeque<_> = self
+            .ended_calls
             .iter()
-            .filter_map(|content| {
-                let AssistantContent::ToolCall(call) = content else {
-                    return Some(content.clone());
-                };
-                let Some(at) = ended.iter().position(|ended| ended.call.id == call.id) else {
-                    return Some(content.clone());
-                };
-                let ended = ended.remove(at);
-                (!ended.ignored).then(|| {
-                    let mut call = call.clone();
-                    call.function.name.clone_from(&ended.call.function.name);
-                    AssistantContent::ToolCall(call)
-                })
+            .map(|ended| (ended.part, &ended.call, ended.ignored))
+            .chain(pending)
+            .chain(unseen)
+            .collect();
+        ended
+            .make_contiguous()
+            .sort_unstable_by_key(|(part, ..)| *part);
+        choice
+            .filter_map(|mut content| {
+                if let Some(call) = content.as_tool_call()
+                    && let Some(at) = ended.iter().position(|(_, c, _)| c.id == call.id)
+                    && let Some((_, end, ignored)) = ended.remove(at)
+                {
+                    if ignored {
+                        return None;
+                    }
+                    if call.function.name != end.function.name
+                        && let AssistantContent::ToolCall(call) = content.to_mut()
+                    {
+                        call.function.name.clone_from(&end.function.name);
+                    }
+                }
+                Some(content.into_owned())
             })
             .collect()
+    }
+}
+
+impl AgentRun {
+    /// Resolve the assembler's pending call, applying the run's unhandled-call
+    /// policy if no hook decided. A repair releases the call for forwarding.
+    /// `partial` must describe this attempt at the invalid call's end.
+    /// Errors without a pending attempt and invalid call, or on rejected recovery.
+    pub fn resolve_streamed_invalid_tool_call<'a>(
+        &mut self,
+        assembler: &'a mut StreamedTurnAssembler,
+        partial: &PartialStreamedTurn,
+        action: Option<InvalidToolCallAction>,
+    ) -> Result<StreamedResolution<'a>, PromptError> {
+        let Some(action) = action.or_else(|| self.unhandled_action()) else {
+            return self.ignore_streamed_invalid_tool_call(assembler);
+        };
+        let recorded = self.pending_attempt("resolve_streamed_invalid_tool_call")?;
+        let (part, invalid) = assembler.take_invalid(self)?;
+        // Rollback bypasses `streamed_turn`, which normally pins the output tool.
+        self.pin_output_tool(&assembler.policy);
+        match self.validate_invalid_tool_call_action(
+            action,
+            &invalid,
+            &assembler.policy,
+            |run| run.streamed_diagnostic_history(partial, &invalid),
+        )? {
+            Recovery::Retry(feedback) | Recovery::Skip(feedback) => {
+                assembler.open_calls.remove(&part.index());
+                self.history
+                    .commit(partial.rollback_messages(invalid, feedback));
+                self.state = RunState::PreparingRequest {
+                    rollback_owed: !recorded,
+                };
+                Ok(StreamedResolution::TurnAbandoned)
+            }
+            Recovery::Repair(tool_name) => {
+                let mut call = invalid;
+                call.function.name = tool_name.clone();
+                Ok(StreamedResolution::Repaired {
+                    tool_name: tool_name.into(),
+                    items: assembler.end_call(part, call),
+                })
+            }
+        }
+    }
+
+    /// Drop the pending call without abandoning its peers. Errors without
+    /// a pending attempt and invalid call.
+    pub fn ignore_streamed_invalid_tool_call<'a>(
+        &mut self,
+        assembler: &'a mut StreamedTurnAssembler,
+    ) -> Result<StreamedResolution<'a>, PromptError> {
+        self.pending_attempt("ignore_streamed_invalid_tool_call")?;
+        let (part, invalid) = assembler.take_invalid(self)?;
+        assembler.open_calls.remove(&part.index());
+        assembler.ended_calls.push(EndedCall {
+            part,
+            call: invalid,
+            ignored: true,
+        });
+        Ok(StreamedResolution::Ignored)
     }
 }
 

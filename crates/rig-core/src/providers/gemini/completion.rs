@@ -570,17 +570,17 @@ fn declaration(tool: &crate::completion::ToolDefinition) -> Value {
 }
 
 /// Proto3 JSON accepts both lowerCamelCase and original proto field names.
-pub(super) const SYSTEM_INSTRUCTION: [&str; 2] = ["systemInstruction", "system_instruction"];
-pub(super) const TOOL_CONFIG: [&str; 2] = ["toolConfig", "tool_config"];
+const SYSTEM_INSTRUCTION: [&str; 2] = ["systemInstruction", "system_instruction"];
+const TOOL_CONFIG: [&str; 2] = ["toolConfig", "tool_config"];
 pub(super) const CACHED_CONTENT: [&str; 2] = ["cachedContent", "cached_content"];
 
-/// The first of `spellings` set to a value other than `null` in `body`.
-pub(super) fn present<'a>(body: &Map<String, Value>, spellings: &[&'a str]) -> Option<&'a str> {
-    spellings
-        .iter()
-        .copied()
-        .find(|key| body.get(*key).is_some_and(|value| !value.is_null()))
-}
+/// Prefix fields in cache digest order, with the create spelling first.
+/// An explicit handle precludes every spelling of the same fields.
+pub(super) const CACHE_PREFIX: [(&[&str], &str); 3] = [
+    (&SYSTEM_INSTRUCTION, "a system instruction (preamble)"),
+    (&["tools"], "tools"),
+    (&TOOL_CONFIG, "a tool choice"),
+];
 
 /// The `functionCallingConfig` of `choice`.
 fn calling_config(choice: &ToolChoice) -> Value {

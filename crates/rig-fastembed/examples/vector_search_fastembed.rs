@@ -1,9 +1,7 @@
 use rig_core::{
     Embed,
     embeddings::EmbeddingBatch,
-    vector_store::{
-        VectorStoreIndex, in_memory_store::InMemoryVectorStore, request::VectorSearchRequest,
-    },
+    vector_store::{VectorStoreIndex, request::VectorSearchRequest},
 };
 use rig_fastembed::FastembedModel;
 use serde::{Deserialize, Serialize};
@@ -22,10 +20,9 @@ struct WordDefinition {
 async fn main() -> Result<(), anyhow::Error> {
     // Load the local Fastembed model and pair it with its embedding wire
     let embedding_model = rig_fastembed::Fastembed::load(&FastembedModel::AllMiniLML6V2Q)?
-        .embedding(&FastembedModel::AllMiniLML6V2Q, None)?
-        .erase();
+        .embedding(&FastembedModel::AllMiniLML6V2Q, None)?;
 
-    let embeddings = EmbeddingBatch::new(vec![
+    let index = EmbeddingBatch::new(vec![
         WordDefinition {
             id: "doc0".to_string(),
             word: "flurbo".to_string(),
@@ -51,15 +48,8 @@ async fn main() -> Result<(), anyhow::Error> {
             ]
         },
     ])?
-        .embed(embedding_model.clone())
+        .in_memory_index_with_id(embedding_model, |doc| doc.id.clone())
         .await?;
-
-    // Create vector store with the embeddings
-    let vector_store =
-        InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| doc.id.clone());
-
-    // Create vector store index
-    let index = vector_store.index(embedding_model);
 
     let query =
         "I need to buy something in a fictional universe. What type of money can I use for this?";

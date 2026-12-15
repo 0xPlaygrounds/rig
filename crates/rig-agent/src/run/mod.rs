@@ -30,6 +30,7 @@ pub use patch::RequestPatch;
 pub use prepare::{PreparedRequest, prepare_request};
 pub use spec::RunSpec;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -40,7 +41,7 @@ use rig_core::error::ProviderError;
 
 use rig_core::conversation::Aside;
 use rig_core::message::{
-    AssistantContent, AssistantMessage, StopReason, ToolCall, ToolName, UserContent,
+    AssistantContent, AssistantMessage, CallId, StopReason, ToolCall, ToolName, UserContent,
 };
 use rig_core::tool::feedback::{
     invalid_arguments_feedback, invalid_call_feedback, not_executed, output_limit_feedback,
@@ -64,9 +65,20 @@ use rig_core::tool::validate::Problem;
 use transcript::{assistant_message, assistant_turn};
 
 pub use streamed::{
-    PartialStreamedTurn, StreamedInvalidToolCall, StreamedResolution, StreamedTurn,
-    StreamedTurnAssembler, StreamedTurnEvent,
+    Forwarded, PartialStreamedTurn, StreamedInvalidToolCall, StreamedResolution, StreamedTurn,
+    StreamedTurnAssembler,
 };
+
+/// Who still needs protocol state once the answer leaves the driver.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settlement {
+    /// A caller can step again or save the finished run.
+    Checkpoint,
+    /// A memory store or hook still needs the committed messages.
+    Observe,
+    /// The returned receipt is the only reader.
+    Consume,
+}
 
 enum Recovery {
     Retry(String),
@@ -111,6 +123,10 @@ pub struct ModelTurn {
     pub identity: ResponseIdentity,
     /// The assistant content returned by the model.
     pub choice: Vec<AssistantContent>,
+    /// IDs of [`CompletionResponse::cut_off_calls`]. Every occurrence is
+    /// non-executable, even if [`Self::choice`] is reordered before admission.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_off_ids: Vec<CallId>,
     /// Token usage reported by the provider for this completion request.
     pub usage: Usage,
     /// The tool policy this attempt was prepared with.
@@ -128,20 +144,41 @@ impl ModelTurn {
     /// attempt: it alone carries the turn's tool choice to the Skip gate and
     /// the invalid-call context.
     pub fn from_policy(resp: &CompletionResponse, policy: TurnPolicy) -> Self {
+        Self::project(Cow::Borrowed(resp), policy)
+    }
+
+    /// Like [`Self::from_policy`], moving the response content and raw document.
+    pub fn from_response(response: CompletionResponse, policy: TurnPolicy) -> Self {
+        Self::project(Cow::Owned(response), policy)
+    }
+
+    fn project(response: Cow<'_, CompletionResponse>, policy: TurnPolicy) -> Self {
+        let head = response.head();
+        let identity = response.identity();
+        let finish_reason = response.finish_reason();
+        let cut_off_ids = response
+            .cut_off_calls()
+            .map(|call| call.id.clone())
+            .collect();
+        let usage = response.usage;
+        let (choice, raw) = match response {
+            Cow::Borrowed(resp) => (resp.choice.clone(), resp.raw.clone()),
+            Cow::Owned(resp) => (resp.choice, resp.raw),
+        };
         Self {
-            head: resp.head(),
-            identity: resp.identity(),
-            choice: resp.choice.clone(),
-            usage: resp.usage,
+            head,
+            identity,
+            choice,
+            cut_off_ids,
+            usage,
             policy,
-            finish_reason: resp.finish_reason(),
-            raw: resp.raw.clone(),
+            finish_reason,
+            raw,
         }
     }
 
-    /// Create a model turn from response parts, the policy the turn was
-    /// prepared with, and the provider's own response `raw` (see
-    /// [`Self::raw`]).
+    /// Build a turn from parts with no cut-off calls, response IDs or finish
+    /// reason. For a provider reply use [`Self::from_response`] instead.
     pub fn new(
         head: AssistantMessage,
         choice: Vec<AssistantContent>,
@@ -153,6 +190,7 @@ impl ModelTurn {
             head,
             identity: ResponseIdentity::default(),
             choice,
+            cut_off_ids: Vec::new(),
             usage,
             policy,
             finish_reason: None,
@@ -245,7 +283,50 @@ struct TurnState {
     cut_off: Vec<usize>,
 }
 
+/// Mark every occurrence of a cut ID in the choice actually being admitted.
+fn cut_positions(
+    choice: &[AssistantContent],
+    ids: &[impl std::borrow::Borrow<CallId>],
+) -> Vec<usize> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    choice
+        .iter()
+        .enumerate()
+        .filter_map(|(at, item)| {
+            let call = item.as_tool_call()?;
+            ids.iter().any(|id| id.borrow() == &call.id).then_some(at)
+        })
+        .collect()
+}
+
 impl TurnState {
+    fn new(
+        head: AssistantMessage,
+        items: Vec<AssistantContent>,
+        policy: TurnPolicy,
+        cut_off: Vec<usize>,
+    ) -> Self {
+        Self {
+            head,
+            items,
+            policy,
+            cut_off,
+            skipped: BTreeMap::new(),
+        }
+    }
+
+    /// Only a non-cut invalid call can be ignored. All skips precede it.
+    fn ignore_invalid(&mut self, at: usize) {
+        self.items.remove(at);
+        for position in &mut self.cut_off {
+            if *position > at {
+                *position -= 1;
+            }
+        }
+    }
+
     /// Only the first submission decides the answer. Count its peers for the receipt.
     fn submission(&self) -> Option<(usize, &ToolCall, usize)> {
         let name = self.policy.output_tool()?;
@@ -713,7 +794,7 @@ impl AgentRun {
     }
 
     /// The fallback when no hook resolves the call. `None` drops it.
-    pub(crate) fn unhandled_action(&self) -> Option<InvalidToolCallAction> {
+    fn unhandled_action(&self) -> Option<InvalidToolCallAction> {
         match self.unhandled_invalid_tool_call {
             UnhandledInvalidToolCall::Fail => Some(InvalidToolCallAction::fail()),
             UnhandledInvalidToolCall::Ignore => None,
@@ -937,6 +1018,12 @@ impl AgentRun {
     ///   protocol (for example, calling this while an invalid tool-call
     ///   resolution is pending).
     pub fn next_step(&mut self) -> Result<AgentRunStep, PromptError> {
+        self.advance(Settlement::Checkpoint)
+    }
+
+    /// A one-shot driver must drop the run after `Done`. Only `Checkpoint`
+    /// keeps a repeatable step and the two original protocol logs.
+    pub(crate) fn advance(&mut self, settlement: Settlement) -> Result<AgentRunStep, PromptError> {
         match &self.state {
             // Re-issuing a pending attempt consumes no turn; the interrupted
             // attempt stays recorded and billed if it was.
@@ -999,7 +1086,7 @@ impl AgentRun {
                     history.push(AssistantContent::text(output.clone()));
                     self.history.commit(assistant_message(turn.head, history));
                     let content = response::output_content(turn.items, output);
-                    return Ok(self.finish(content, output_tool_calls));
+                    return Ok(self.finish(settlement, content, output_tool_calls));
                 }
 
                 // A turn past the malformed-call limit never enters history.
@@ -1012,7 +1099,7 @@ impl AgentRun {
                     self.state = RunState::ExecutingTools(batch, turn.policy);
                     // A whole-turn skip may have answered the entire batch.
                     self.answer_all([])?;
-                    return self.next_step();
+                    return self.advance(settlement);
                 }
 
                 if let Some((text, problems, feedback)) = turn.text_refusal(self.output_schema.as_ref())
@@ -1020,7 +1107,7 @@ impl AgentRun {
                     return self.reprompt_for_output(turn, None, text, problems, feedback);
                 }
                 self.history.commit(assistant_turn(turn.head, turn.items.clone()));
-                Ok(self.finish(turn.items, 0))
+                Ok(self.finish(settlement, turn.items, 0))
             }
             RunState::ExecutingTools(batch, _) => Ok(AgentRunStep::CallTools {
                 calls: batch.pending(self.current_turn),
@@ -1048,13 +1135,8 @@ impl AgentRun {
         }
 
         self.record_completion(turn.usage, turn.identity, turn.finish_reason, turn.raw);
-        let turn = TurnState {
-            head: turn.head,
-            items: turn.choice,
-            skipped: BTreeMap::new(),
-            policy: turn.policy,
-            cut_off: Vec::new(),
-        };
+        let cut_off = cut_positions(&turn.choice, &turn.cut_off_ids);
+        let turn = TurnState::new(turn.head, turn.choice, turn.policy, cut_off);
         Ok(self.advance_resolution(turn, 0, None, false))
     }
 
@@ -1078,18 +1160,28 @@ impl AgentRun {
         })
     }
 
-    /// Build the run's final [`PromptResponse`], park it in
-    /// [`RunState::Done`], and return the `Done` step. Shared by the
-    /// output-tool and plain-text finalization paths in `next_step`.
-    fn finish(&mut self, content: Vec<AssistantContent>, output_tool_calls: usize) -> AgentRunStep {
+    fn finish(
+        &mut self,
+        settlement: Settlement,
+        content: Vec<AssistantContent>,
+        output_tool_calls: usize,
+    ) -> AgentRunStep {
         let response = PromptResponse {
             usage: self.usage,
-            completion_calls: self.completion_calls.clone(),
-            messages: self.history.iter().map(|m| Message::clone(m)).collect(),
+            completion_calls: match settlement {
+                Settlement::Checkpoint => self.completion_calls.clone(),
+                _ => std::mem::take(&mut self.completion_calls),
+            },
+            messages: match settlement {
+                Settlement::Consume => self.history.take_messages(),
+                _ => self.history.iter().map(|m| Message::clone(m)).collect(),
+            },
             content,
             output_tool_calls,
         };
-        self.state = RunState::Done(response.clone());
+        if settlement == Settlement::Checkpoint {
+            self.state = RunState::Done(response.clone());
+        }
         AgentRunStep::Done(response)
     }
 
@@ -1280,7 +1372,7 @@ impl AgentRun {
             resolving.recovered = true;
             resolving.next_index += 1;
         } else {
-            resolving.turn.items.remove(at);
+            resolving.turn.ignore_invalid(at);
         }
         Ok(self.advance_resolution(
             resolving.turn,
@@ -1302,7 +1394,8 @@ impl AgentRun {
     ///
     /// # Errors
     /// A protocol violation, storing nothing, for an answer whose call is not
-    /// open. A malformed call's `Stop`, `Fail` or `Repair` ends the run once
+    /// open with the same turn, position, kind, id, name and arguments.
+    /// A malformed call's `Stop`, `Fail` or `Repair` ends the run once
     /// every answer is checked; the run keeps the other answers, and the
     /// first such answer in call order wins.
     pub fn answer_all(
@@ -1317,13 +1410,10 @@ impl AgentRun {
         // but submission order decides which protocol violation to report.
         let mut staged = BTreeMap::new();
         let mut any_executed = false;
-        for ToolAnswer {
-            turn: issued,
-            index,
-            call,
-            kind,
-        } in answers
-        {
+        for ToolAnswer { ticket, kind } in answers {
+            let issued = ticket.turn;
+            let index = ticket.index;
+            let call = &ticket.tool_call.id;
             let content = match (batch.slots.get(index), kind) {
                 _ if issued != turn => {
                     return Err(self.protocol_violation(format_args!(
@@ -1339,13 +1429,13 @@ impl AgentRun {
                     )));
                 }
                 (Some(ToolSlot::Execute(tool_call)), AnswerKind::Executed(result))
-                    if tool_call.id == call =>
+                    if ticket.matches(tool_call) =>
                 {
                     any_executed |= !result.is_skipped();
                     Ok(UserContent::ToolResult(tool_call.answer(&result)))
                 }
                 (Some(ToolSlot::Malformed(tool_call)), AnswerKind::Malformed(action))
-                    if tool_call.id == call =>
+                    if ticket.matches(tool_call) =>
                 {
                     malformed_answer(tool_call, action)
                 }
@@ -1469,54 +1559,10 @@ impl AgentRun {
         invalid.policy.invalid_call_context(
             &invalid.tool_call,
             invalid.args.clone(),
-            self.streamed_diagnostic_history(partial, invalid),
+            self.streamed_diagnostic_history(partial, &invalid.tool_call),
             true,
             invalid.policy.name_reason(&invalid.tool_call),
         )
-    }
-
-    /// Resolve an invalid tool call surfaced mid-stream.
-    ///
-    /// Uses buffered-turn recovery policy with rollback messages from the partial
-    /// turn. Retry and skip abandon the stream; repair changes only the name and
-    /// rejects malformed arguments. Errors without a pending model step.
-    pub fn resolve_streamed_invalid_tool_call(
-        &mut self,
-        partial: &PartialStreamedTurn,
-        invalid: &StreamedInvalidToolCall,
-        action: InvalidToolCallAction,
-    ) -> Result<StreamedResolution, PromptError> {
-        let recorded = self.pending_attempt("resolve_streamed_invalid_tool_call")?;
-
-        // A streamed turn abandoned here never reaches `streamed_turn`, so
-        // it pins like a buffered turn that is later retried.
-        self.pin_output_tool(&invalid.policy);
-        match self.validate_invalid_tool_call_action(
-            action,
-            &invalid.tool_call,
-            &invalid.policy,
-            |run| run.streamed_diagnostic_history(partial, invalid),
-        )? {
-            Recovery::Retry(feedback) | Recovery::Skip(feedback) => {
-                self.history
-                    .commit(partial.rollback_messages(invalid.tool_call.clone(), feedback));
-                self.state = RunState::PreparingRequest {
-                    rollback_owed: !recorded,
-                };
-                Ok(StreamedResolution::TurnAbandoned)
-            }
-            Recovery::Repair(tool_name) => Ok(StreamedResolution::Repaired {
-                tool_name: tool_name.into(),
-            }),
-        }
-    }
-
-    /// Resolve a streamed call as ignored. The driver must apply the returned
-    /// resolution to the assembler so the call does not enter the turn.
-    /// Errors without a pending model step.
-    pub fn ignore_streamed_invalid_tool_call(&mut self) -> Result<StreamedResolution, PromptError> {
-        self.pending_attempt("ignore_streamed_invalid_tool_call")?;
-        Ok(StreamedResolution::Ignored)
     }
 
     /// Feed the assembled streamed turn for the pending
@@ -1533,13 +1579,7 @@ impl AgentRun {
             ));
         }
 
-        let turn = TurnState {
-            head: turn.head,
-            items: turn.choice,
-            skipped: BTreeMap::new(),
-            policy: turn.policy,
-            cut_off: turn.cut_off,
-        };
+        let turn = TurnState::new(turn.head, turn.choice, turn.policy, turn.cut_off);
         if let Some((_, call)) = turn.next_invalid(0) {
             let name = call.function.name.to_string();
             let history = self.owned_history(assistant_turn(turn.head, turn.items));
@@ -1555,9 +1595,9 @@ impl AgentRun {
     fn streamed_diagnostic_history(
         &self,
         partial: &PartialStreamedTurn,
-        invalid: &StreamedInvalidToolCall,
+        invalid: &ToolCall,
     ) -> Vec<Message> {
-        self.owned_history(partial.assistant_message(Some(invalid.tool_call.clone())))
+        self.owned_history(partial.assistant_message(Some(invalid.clone())))
     }
 
     /// History used for invalid tool-call diagnostics: the run's messages plus
@@ -1589,7 +1629,7 @@ impl AgentRun {
     /// prepares each model call. `spec.tool_choice` reaches invalid-call
     /// validation only through the turn's [`TurnPolicy`]: pass
     /// `prepared.policy` from [`prepare_request`] to
-    /// [`ModelTurn::from_policy`] or [`ModelTurn::new`].
+    /// [`ModelTurn::from_response`] or [`ModelTurn::from_policy`].
     pub fn from_spec(
         spec: &RunSpec,
         prompt: impl Into<Message>,

@@ -23,6 +23,20 @@ fn argument_feedback_obeys_the_schema_and_reports_bounded_problems() {
             None,
         ),
         (
+            serde_json::json!({"properties": {}}),
+            r#"{"a":1,"z":2}"#,
+            Some(
+                "`add` has no argument `a`, `z`. Its arguments are: none. Call it again with only those.",
+            ),
+        ),
+        (
+            serde_json::json!({"properties": {"a/b": {"items": {"additionalProperties": false}}}}),
+            r#"{"a/b":[{"~":1}]}"#,
+            Some(
+                "`add`'s arguments do not fit its schema: /a~1b/0/~0: not allowed: no keys are. Call it again with arguments that fit.",
+            ),
+        ),
+        (
             serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}),
             r#"{"limit":"ten"}"#,
             Some(typed),

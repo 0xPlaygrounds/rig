@@ -140,30 +140,28 @@ pub fn closest_name<'a>(word: &str, names: impl IntoIterator<Item = &'a str>) ->
 /// deletions, substitutions and swaps of two adjacent characters each count
 /// one (optimal string alignment), so `inptu` is one edit from `input`.
 pub fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let at = |row: &[usize], k: usize| row.get(k).copied().unwrap_or(usize::MAX);
     let mut before: Vec<usize> = Vec::new();
     let mut previous: Vec<usize> = (0..=b.len()).collect();
-    for (i, left) in a.iter().enumerate() {
-        let mut current = Vec::with_capacity(b.len() + 1);
+    let mut last = None;
+    let mut current = Vec::new();
+    for (i, left) in a.chars().enumerate() {
+        current.clear();
+        current.reserve(b.len() + 1);
         current.push(i + 1);
-        for (j, right) in b.iter().enumerate() {
+        for (j, &right) in b.iter().enumerate() {
             let substitute = at(&previous, j).saturating_add(usize::from(left != right));
             let delete = at(&previous, j + 1).saturating_add(1);
             let insert = at(&current, j).saturating_add(1);
             let mut best = substitute.min(delete).min(insert);
-            let swapped = i > 0
-                && j > 0
-                && a.get(i - 1) == Some(right)
-                && b.get(j - 1) == Some(left)
-                && left != right;
-            if swapped {
+            if last == Some(right) && j > 0 && b.get(j - 1) == Some(&left) && left != right {
                 best = best.min(at(&before, j - 1).saturating_add(1));
             }
             current.push(best);
         }
-        before = std::mem::replace(&mut previous, current);
+        last = Some(left);
+        (before, previous, current) = (previous, current, before);
     }
     previous.last().copied().unwrap_or(0)
 }

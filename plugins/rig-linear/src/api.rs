@@ -88,11 +88,18 @@ pub(crate) struct TeamState {
     pub(crate) position: f64,
 }
 
-/// Only workflow evidence survives startup. State and delegate are refreshed before each write.
+/// Only the viewer and team catalog survive between decisions.
 #[derive(Default)]
-pub(crate) struct Workflow {
+pub(crate) struct Team {
     pub(crate) viewer_id: Option<String>,
-    pub(crate) team_states: Vec<TeamState>,
+    pub(crate) states: Vec<TeamState>,
+}
+
+/// One fresh read, borrowing the team's catalog for this decision only.
+#[derive(Default)]
+pub(crate) struct Workflow<'a> {
+    pub(crate) viewer_id: Option<&'a str>,
+    pub(crate) team_states: &'a [TeamState],
     pub(crate) delegate_id: Option<String>,
     pub(crate) state_id: Option<String>,
     pub(crate) state_name: Option<String>,
@@ -123,9 +130,9 @@ fn is_terminal_or_protected(
     terminal_type || protected_name
 }
 
-impl Workflow {
+impl Workflow<'_> {
     pub(crate) fn delegated_elsewhere(&self) -> bool {
-        matches!((&self.viewer_id, &self.delegate_id), (Some(viewer), Some(delegate)) if delegate != viewer)
+        matches!((self.viewer_id, self.delegate_id.as_deref()), (Some(viewer), Some(delegate)) if delegate != viewer)
     }
 
     pub(crate) fn protected(&self, names: &[String]) -> bool {
@@ -186,7 +193,7 @@ impl Workflow {
         started_state: Option<&str>,
         protected_states: &[String],
     ) -> Option<Value> {
-        let viewer = self.viewer_id.as_deref()?;
+        let viewer = self.viewer_id?;
         if self.delegated_elsewhere() {
             return None;
         }
@@ -247,21 +254,21 @@ impl Session {
         mut self,
         prefetch: bool,
         redactor: &Redactor,
-    ) -> (Started, Option<String>, Workflow) {
+    ) -> (Started, Option<String>, Team) {
         let Some(mut issue) = self.issue else {
-            return (self.started, None, Workflow::default());
+            return (self.started, None, Team::default());
         };
         self.started.issue = non_empty(issue.identifier.clone());
         let id = issue.id.clone();
-        let mut workflow = Workflow::default();
+        let mut team = Team::default();
         if id.as_deref().is_some_and(|id| !id.is_empty()) {
-            workflow = issue.take_team();
+            team = issue.take_team();
             if prefetch {
                 self.started.issue_section =
                     issue.render_issue_section(self.source_comment, redactor);
             }
         }
-        (self.started, id, workflow)
+        (self.started, id, team)
     }
 }
 
@@ -820,18 +827,22 @@ impl WireSession {
 }
 
 impl WireIssue {
-    pub(crate) fn take_state(&mut self, workflow: &mut Workflow) {
-        let state = self.state.take().unwrap_or_default();
-        workflow.state_id = non_empty(state.id);
-        workflow.state_name = non_empty(state.name);
-        workflow.state_type = non_empty(state.kind);
-        workflow.delegate_id = self.delegate.take().and_then(|d| non_empty(d.id));
+    pub(crate) fn workflow(self, team: &Team) -> Workflow<'_> {
+        let state = self.state.unwrap_or_default();
+        Workflow {
+            viewer_id: team.viewer_id.as_deref(),
+            team_states: &team.states,
+            state_id: non_empty(state.id),
+            state_name: non_empty(state.name),
+            state_type: non_empty(state.kind),
+            delegate_id: self.delegate.and_then(|d| non_empty(d.id)),
+        }
     }
 
-    pub(crate) fn take_team(&mut self) -> Workflow {
-        Workflow {
+    pub(crate) fn take_team(&mut self) -> Team {
+        Team {
             viewer_id: self.viewer_id.take(),
-            team_states: nodes(self.team.take().and_then(|team| team.states))
+            states: nodes(self.team.take().and_then(|team| team.states))
                 .filter_map(|state| {
                     Some(TeamState {
                         id: state.id?,
@@ -841,7 +852,6 @@ impl WireIssue {
                     })
                 })
                 .collect(),
-            ..Default::default()
         }
     }
 

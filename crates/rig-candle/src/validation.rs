@@ -51,30 +51,27 @@ pub(crate) fn validate_model_config(config: &Config) -> Result<(), CandleError> 
             });
         }
     }
-    if !config
-        .hidden_size
-        .is_multiple_of(config.num_attention_heads)
-    {
-        return Err(CandleError::InvalidConfigurationValue {
-            field: "hidden_size",
-            reason: format!(
-                "value {} must be divisible by num_attention_heads {}",
-                config.hidden_size, config.num_attention_heads
-            ),
-        });
-    }
-    if !config
-        .num_attention_heads
-        .is_multiple_of(config.num_key_value_heads)
-    {
-        return Err(CandleError::InvalidConfigurationValue {
-            field: "num_attention_heads",
-            reason: format!(
-                "value {} must be divisible by num_key_value_heads {}",
-                config.num_attention_heads, config.num_key_value_heads
-            ),
-        });
-    }
+    let divides = |field, value: usize, divisor_name: &str, divisor| {
+        if !value.is_multiple_of(divisor) {
+            return Err(CandleError::InvalidConfigurationValue {
+                field,
+                reason: format!("value {value} must be divisible by {divisor_name} {divisor}"),
+            });
+        }
+        Ok(())
+    };
+    divides(
+        "hidden_size",
+        config.hidden_size,
+        "num_attention_heads",
+        config.num_attention_heads,
+    )?;
+    divides(
+        "num_attention_heads",
+        config.num_attention_heads,
+        "num_key_value_heads",
+        config.num_key_value_heads,
+    )?;
     let head_dim = config.hidden_size / config.num_attention_heads;
     if !head_dim.is_multiple_of(2) {
         return Err(CandleError::InvalidConfigurationValue {
@@ -701,39 +698,6 @@ pub(crate) fn validate_qwen3_gguf_tensors(
         "Qwen3 ",
         "; pinned Q4_K_M permits F32, Q4_K, and Q6_K",
     )?;
-    let tensors_per_layer = requirements.tensors_per_layer.ok_or_else(|| {
-        CandleError::Configuration(format!(
-            "{} does not define an exact GGUF tensor layout",
-            definition.name
-        ))
-    })?;
-    let expected_count = config
-        .num_hidden_layers
-        .checked_mul(tensors_per_layer)
-        .and_then(|count| count.checked_add(2))
-        .ok_or_else(|| {
-            CandleError::InvalidQuantizedCheckpoint(
-                "Qwen3 expected tensor count overflowed usize".to_string(),
-            )
-        })?;
-    if content.tensor_infos.len() != expected_count {
-        return Err(CandleError::InvalidQuantizedCheckpoint(format!(
-            "Qwen3-4B Q4_K_M contains {} tensors, expected exactly {expected_count}",
-            content.tensor_infos.len()
-        )));
-    }
-    validate_gguf_tensor_dtype(
-        content,
-        "token_embd.weight",
-        &[config.vocab_size, config.hidden_size],
-        &[GgmlDType::Q6K],
-    )?;
-    validate_gguf_tensor_dtype(
-        content,
-        "output_norm.weight",
-        &[config.hidden_size],
-        &[GgmlDType::F32],
-    )?;
     let (hidden, intermediate) = (config.hidden_size, config.intermediate_size);
     let query_size = config.num_attention_heads * config.head_dim;
     let kv_size = config.num_key_value_heads * config.head_dim;
@@ -742,6 +706,14 @@ pub(crate) fn validate_qwen3_gguf_tensors(
         &[GgmlDType::Q4K, GgmlDType::Q6K],
         &[GgmlDType::F32],
     );
+    let global: [(&str, &[usize], &[GgmlDType]); 2] = [
+        (
+            "token_embd.weight",
+            &[config.vocab_size, hidden],
+            &[GgmlDType::Q6K],
+        ),
+        ("output_norm.weight", &[hidden], norm),
+    ];
     let layers: [(&str, &[usize], &[GgmlDType]); 11] = [
         ("attn_q.weight", &[query_size, hidden], matrix),
         ("attn_k.weight", &[kv_size, hidden], matrix),
@@ -755,30 +727,42 @@ pub(crate) fn validate_qwen3_gguf_tensors(
         ("attn_norm.weight", &[hidden], norm),
         ("ffn_norm.weight", &[hidden], norm),
     ];
+    let expected_count = config
+        .num_hidden_layers
+        .checked_mul(layers.len())
+        .and_then(|count| count.checked_add(global.len()))
+        .ok_or_else(|| {
+            CandleError::InvalidQuantizedCheckpoint(
+                "Qwen3 expected tensor count overflowed usize".to_string(),
+            )
+        })?;
+    if content.tensor_infos.len() != expected_count {
+        return Err(CandleError::InvalidQuantizedCheckpoint(format!(
+            "Qwen3-4B Q4_K_M contains {} tensors, expected exactly {expected_count}",
+            content.tensor_infos.len()
+        )));
+    }
+    let check = |name: &str, shape: &[usize], allowed: &[GgmlDType]| {
+        let dtype = validate_gguf_tensor(content, name, shape)?;
+        if !allowed.contains(&dtype) {
+            return Err(CandleError::UnsupportedQuantization(format!(
+                "tensor `{name}` uses {dtype:?}, expected one of {allowed:?}"
+            )));
+        }
+        Ok(())
+    };
+    for (name, shape, dtypes) in global {
+        check(name, shape, dtypes)?;
+    }
     for layer in 0..config.num_hidden_layers {
         for &(suffix, shape, dtypes) in &layers {
-            validate_gguf_tensor_dtype(content, &format!("blk.{layer}.{suffix}"), shape, dtypes)?;
+            check(&format!("blk.{layer}.{suffix}"), shape, dtypes)?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn validate_gguf_tensor_dtype(
-    content: &gguf_file::Content,
-    name: &str,
-    expected_shape: &[usize],
-    allowed_dtypes: &[GgmlDType],
-) -> Result<(), CandleError> {
-    let dtype = validate_gguf_tensor(content, name, expected_shape)?;
-    if !allowed_dtypes.contains(&dtype) {
-        return Err(CandleError::UnsupportedQuantization(format!(
-            "tensor `{name}` uses {dtype:?}, expected one of {allowed_dtypes:?}"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_gguf_tensor(
+fn validate_gguf_tensor(
     content: &gguf_file::Content,
     name: &str,
     expected: &[usize],

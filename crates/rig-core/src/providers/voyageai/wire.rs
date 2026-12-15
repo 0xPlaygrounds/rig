@@ -281,11 +281,10 @@ impl Wire for Rerank {
 /// Voyage reports one count, and every token of an embedding or a rerank
 /// is input.
 fn input_usage(total_tokens: usize) -> crate::completion::Usage {
-    crate::completion::Usage {
-        input_tokens: Some(total_tokens as u64),
-        total_tokens: Some(total_tokens as u64),
-        ..Default::default()
-    }
+    let tokens = total_tokens as u64;
+    crate::completion::Usage::new()
+        .input_tokens(tokens)
+        .total_tokens(tokens)
 }
 
 #[cfg(test)]

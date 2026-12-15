@@ -377,6 +377,29 @@ impl SseFramer {
         false
     }
 
+    /// Visit one block of a UTF-8 recording at a time, including blocks with
+    /// no dispatch and an unterminated tail. Ranges refer to `text`. Like
+    /// [`Self::push_recording`], this does not enforce the live frame limit.
+    pub fn visit_recording(text: &str, mut visit: impl FnMut(&[SseLine], Option<&SseEvent>)) {
+        let mut framer = Self::new();
+        let mut rest = framer.strip_bom(text.as_bytes());
+        let mut batch = SseBatch::default();
+        while !rest.is_empty() {
+            let (line, tail) = terminated_line(rest, 0).unwrap_or((rest, &[]));
+            let mut mode = SseMode::Recording(&mut batch);
+            framer.consume_line(line, rest.len() - tail.len(), &mut mode);
+            rest = tail;
+            if line.is_empty() || rest.is_empty() {
+                if !line.is_empty() {
+                    framer.dispatch(&mut mode);
+                }
+                visit(&batch.lines, batch.events.first().map(|(event, _)| event));
+                batch.lines.clear();
+                batch.events.clear();
+            }
+        }
+    }
+
     /// Feed a chunk and retain parsed events with source ranges for recording.
     pub fn push_recording(&mut self, chunk: &[u8]) -> SseBatch {
         if self.refused {
@@ -651,32 +674,35 @@ impl NdjsonFramer {
     }
 
     /// Takes the lines `chunk` completes, keeping its unterminated end.
-    fn lines(&mut self, chunk: &[u8]) {
-        let buffer = std::mem::take(&mut self.buffer);
-        self.buffer = scan_lines(buffer, chunk, |mut rest, mut scanned| {
-            while let Some((line, end)) = split_lf(rest, scanned) {
-                scanned = 0;
+    fn lines(&mut self, mut chunk: &[u8]) {
+        while let Some(lf) = memchr::memchr(b'\n', chunk) {
+            let (line, rest) = chunk.split_at(lf);
+            chunk = rest.get(1..).unwrap_or_default();
+            if self.buffer.is_empty() {
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
-                // A CR that was not the line's end counts after all.
                 if !line.is_empty() {
-                    self.ready
-                        .push(check_size(self.limit, line.len()).map(|()| line.to_vec()));
+                    self.ready.push(Ok(line.to_vec()));
                 }
-                rest = end.get(1..).unwrap_or_default();
+            } else {
+                self.buffer.extend_from_slice(line);
+                // A CR at the previous chunk boundary may now count as data.
+                if let Some(line) = self.finish() {
+                    self.ready
+                        .push(check_size(self.limit, line.len()).map(|()| line));
+                }
             }
-            rest
-        });
+        }
+        self.buffer.extend_from_slice(chunk);
     }
 
     /// The unterminated last line, if the stream ended with a nonempty one,
     /// none after a refused one. A CR ending it is part of the line end, as
     /// in [`Self::push`].
     pub fn finish(&mut self) -> Option<Vec<u8>> {
-        let mut line = std::mem::take(&mut self.buffer);
-        if line.last() == Some(&b'\r') {
-            line.pop();
+        if self.buffer.last() == Some(&b'\r') {
+            self.buffer.pop();
         }
-        (!line.is_empty()).then_some(line)
+        (!self.buffer.is_empty()).then(|| std::mem::take(&mut self.buffer))
     }
 
     /// Bytes of an unterminated trailing line, for truncation diagnostics.
@@ -729,13 +755,6 @@ fn terminated_line(buffer: &[u8], scanned: usize) -> Option<(&[u8], &[u8])> {
     let (line, end) = buffer.split_at_checked(scanned + offset)?;
     let rest = end.strip_prefix(b"\r\n").or_else(|| end.get(1..));
     Some((line, rest.unwrap_or_default()))
-}
-
-/// `buffer` split before its first LF byte; the first `scanned` bytes hold none.
-fn split_lf(buffer: &[u8], scanned: usize) -> Option<(&[u8], &[u8])> {
-    let tail = buffer.get(scanned..)?;
-    let offset = memchr::memchr(b'\n', tail)?;
-    buffer.split_at_checked(scanned + offset)
 }
 
 #[cfg(test)]

@@ -218,8 +218,7 @@ impl Editor {
     /// Takes a question's answer out when the question closes and restores
     /// the person's draft.
     pub(crate) fn take_answer(&mut self) -> String {
-        let answer = std::mem::take(&mut self.text);
-        self.cursor = 0;
+        let answer = self.take();
         self.drop_question();
         answer
     }
@@ -301,14 +300,19 @@ impl Editor {
         }
     }
 
+    /// The text before the cursor.
+    pub(crate) fn before(&self) -> &str {
+        self.text.get(..self.cursor).unwrap_or_default()
+    }
+
+    fn after(&self) -> &str {
+        self.text.get(self.cursor..).unwrap_or_default()
+    }
+
     /// Enter with a `\` before the cursor: the `\` becomes a newline.
     /// Returns whether it did.
     pub(crate) fn continue_line(&mut self) -> bool {
-        if self
-            .text
-            .get(..self.cursor)
-            .is_some_and(|before| before.ends_with('\\'))
-        {
+        if self.before().ends_with('\\') {
             self.replace(self.cursor - 1..self.cursor, "\n");
             return true;
         }
@@ -318,27 +322,25 @@ impl Editor {
     /// A grapheme back.
     pub fn left(&mut self) {
         self.cursor = self
-            .text
-            .get(..self.cursor)
-            .and_then(|before| before.grapheme_indices(true).next_back())
+            .before()
+            .grapheme_indices(true)
+            .next_back()
             .map_or(0, |(index, _)| index);
     }
 
     /// A grapheme forward.
     pub fn right(&mut self) {
         self.cursor = self
-            .text
-            .get(self.cursor..)
-            .and_then(|after| after.graphemes(true).next())
+            .after()
+            .graphemes(true)
+            .next()
             .map_or(self.text.len(), |grapheme| self.cursor + grapheme.len());
     }
 
     /// The start of the word before the cursor.
     pub fn word_left(&mut self) {
         self.cursor = self
-            .text
-            .get(..self.cursor)
-            .unwrap_or("")
+            .before()
             .grapheme_indices(true)
             .rev()
             .skip_while(|(_, g)| !word_grapheme(g))
@@ -350,9 +352,7 @@ impl Editor {
     /// The end of the word after the cursor.
     pub fn word_right(&mut self) {
         self.cursor = self
-            .text
-            .get(self.cursor..)
-            .unwrap_or("")
+            .after()
             .grapheme_indices(true)
             .skip_while(|(_, g)| !word_grapheme(g))
             .take_while(|(_, g)| word_grapheme(g))
@@ -362,17 +362,13 @@ impl Editor {
 
     /// The start of the cursor's line.
     fn line_start(&self) -> usize {
-        self.text
-            .get(..self.cursor)
-            .and_then(|before| before.rfind('\n'))
-            .map_or(0, |index| index + 1)
+        self.before().rfind('\n').map_or(0, |index| index + 1)
     }
 
     /// The end of the cursor's line.
     fn line_end(&self) -> usize {
-        self.text
-            .get(self.cursor..)
-            .and_then(|after| after.find('\n'))
+        self.after()
+            .find('\n')
             .map_or(self.text.len(), |index| self.cursor + index)
     }
 
@@ -549,13 +545,14 @@ impl Editor {
         let mut cursor = (0, 0);
         let mut start = 0;
         for line in self.text.split('\n') {
-            let shown: String = line
-                .chars()
-                .map(|character| match character.is_control() {
-                    true => " ".repeat(character.len_utf8()),
-                    false => character.to_string(),
-                })
-                .collect();
+            let mut shown = String::with_capacity(line.len());
+            for ch in line.chars() {
+                if ch.is_control() {
+                    shown.extend(std::iter::repeat_n(' ', ch.len_utf8()));
+                } else {
+                    shown.push(ch);
+                }
+            }
             let at = self
                 .cursor
                 .checked_sub(start)
@@ -616,11 +613,8 @@ fn newlines(text: String) -> String {
 
 /// Whether `grapheme` is part of a word: it starts with a letter, a digit
 /// or `_`.
-fn word_grapheme(grapheme: &str) -> bool {
-    grapheme
-        .chars()
-        .next()
-        .is_some_and(|first| first.is_alphanumeric() || first == '_')
+pub(crate) fn word_grapheme(grapheme: &str) -> bool {
+    grapheme.starts_with(|c: char| c.is_alphanumeric() || c == '_')
 }
 
 /// Where the history entry `(index, text)` is now: at its index while it is

@@ -58,8 +58,7 @@ pub(crate) fn expand_derive_embedding(input: &mut syn::DeriveInput) -> syn::Resu
         #(#custom_targets)*;
     };
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-
-    let r#gen = quote! {
+    Ok(quote! {
         impl #impl_generics #embed_trait for #name #ty_generics #where_clause {
             fn embed(&self, embedder: &mut #core::embeddings::embed::TextEmbedder) -> Result<(), #core::embeddings::embed::EmbedError> {
                 #target_stream;
@@ -67,9 +66,7 @@ pub(crate) fn expand_derive_embedding(input: &mut syn::DeriveInput) -> syn::Resu
                 Ok(())
             }
         }
-    };
-
-    Ok(r#gen)
+    })
 }
 
 /// Whether `attr` is a bare `#[embed]`.
@@ -129,11 +126,11 @@ fn custom_function_path(field: &syn::Field) -> syn::Result<Option<syn::ExprPath>
     })?;
 
     // Every key is checked before any value, as the key errors take precedence.
-    let mut paths = values
-        .iter()
-        .map(function_path)
-        .collect::<syn::Result<Vec<_>>>()?;
-    paths.pop().map(Some).ok_or_else(|| {
+    let mut last = None;
+    for value in values {
+        last = Some(function_path(&value)?);
+    }
+    last.map(Some).ok_or_else(|| {
         syn::Error::new_spanned(
             attr,
             format!("expected {EMBED_WITH} attribute: `{EMBED_WITH} = \"...\"`"),
@@ -147,11 +144,7 @@ fn function_path(expr: &syn::Expr) -> syn::Result<syn::ExprPath> {
     while let syn::Expr::Group(e) = value {
         value = &e.expr;
     }
-    let syn::Expr::Lit(syn::ExprLit {
-        lit: syn::Lit::Str(lit_str),
-        ..
-    }) = value
-    else {
+    let Some(lit_str) = crate::string_literal(value) else {
         return Err(syn::Error::new_spanned(
             value,
             format!("expected {EMBED_WITH} attribute to be a string: `{EMBED_WITH} = \"...\"`"),

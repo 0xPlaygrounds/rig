@@ -231,23 +231,16 @@ impl ToolRender {
     /// ([`rig_core::tool::OutputCut`]), naming the file with all of it, stays where the tool put it.
     /// Before the result, a running call's progress.
     pub fn result_lines(&self) -> Vec<LookLine> {
-        let Some(text) = self.result_text() else {
-            return self
-                .progress_lines()
-                .into_iter()
-                .map(LookLine::from)
-                .collect();
+        let lines = if let Some(text) = self.result_text() {
+            let failed = self.failed();
+            if !failed && let Some(lines) = diff::unified_lines(&text, &self.theme) {
+                return lines;
+            }
+            text_rows(&text, result_style(failed && !self.stopped()))
+        } else {
+            self.progress_lines()
         };
-        if !self.failed()
-            && let Some(lines) = diff::unified_lines(&text, &self.theme)
-        {
-            return lines;
-        }
-        let failed = self.failed() && !self.stopped();
-        text_rows(&text, result_style(failed))
-            .into_iter()
-            .map(LookLine::from)
-            .collect()
+        lines.into_iter().map(LookLine::from).collect()
     }
 
     /// A running call's progress, indented under the header, where its
@@ -551,7 +544,7 @@ pub(crate) fn user_lines(text: &str) -> Vec<LookLine> {
     let lines = text.lines().enumerate();
     let rows = lines.map(|(index, line)| {
         let prefix = if index == 0 { "› " } else { "  " };
-        let text = line.replace('\t', "    ");
+        let text = rig_markdown::code::untabbed(line);
         Line::from(vec![Span::from(prefix).dim(), Span::from(text).bold()]).into()
     });
     rows.collect()
@@ -782,10 +775,9 @@ pub(crate) struct Renderers {
 
 /// Where a request was drawn and what the first pass displayed. A cache
 /// hit outside messages has no defaults to compare against.
-#[derive(Default)]
-struct Collected {
-    message: Option<usize>,
-    defaults: Option<Vec<LookLine>>,
+enum Collected {
+    Cached,
+    Requested(Option<usize>, Vec<LookLine>),
 }
 
 impl Renderers {
@@ -814,9 +806,10 @@ impl Renderers {
     pub(crate) fn run(&mut self, world: &mut World) -> bool {
         let collected = std::mem::take(self.collected.get_mut());
         self.cached.retain(|key, _| {
-            collected
-                .get(key)
-                .is_some_and(|item| item.message.is_none())
+            matches!(
+                collected.get(key),
+                Some(Collected::Cached | Collected::Requested(None, _))
+            )
         });
         let messages = self.finish.insert(HashSet::new());
         let batch = std::mem::take(self.batch.get_mut());
@@ -833,14 +826,13 @@ impl Renderers {
         let mut changed = false;
         // Move transient requests into the cache. Finish reads both stores.
         let transient = batch.requests.extract_if(|key, request| {
-            let item = collected.get(key);
-            let message = item.and_then(|item| item.message);
-            let defaults = item.and_then(|item| item.defaults.as_ref());
-            if defaults != Some(&request.output.lines) || !request.output.decorations.is_empty() {
+            let Some(Collected::Requested(message, defaults)) = collected.get(key) else {
                 changed = true;
-                if let Some(index) = message {
-                    messages.insert(index);
-                }
+                return true;
+            };
+            if *defaults != request.output.lines || !request.output.decorations.is_empty() {
+                changed = true;
+                messages.extend(message.iter().copied());
             }
             message.is_none()
         });
@@ -888,17 +880,11 @@ impl Renderers {
         if message.is_none()
             && let Some(previous) = self.cached.get(&key).filter(|r| r.input == input)
         {
-            collected.insert(key, Collected::default());
+            collected.insert(key, Collected::Cached);
             return previous.output.drawn();
         }
         let lines = input.default_lines();
-        collected.insert(
-            key.clone(),
-            Collected {
-                message,
-                defaults: Some(lines.clone()),
-            },
-        );
+        collected.insert(key.clone(), Collected::Requested(message, lines.clone()));
         let output = RenderOutput {
             lines: lines.clone(),
             decorations: Vec::new(),

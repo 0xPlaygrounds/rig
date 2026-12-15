@@ -2,7 +2,7 @@
 //!
 //! `LoggingHook` reads the run's [`HookContext`] and is registered first so a later
 //! stop cannot hide events from it. `ContextHook` adds a context document with
-//! `RequestPatch::extra_context`, `SamplingHook` lowers the temperature with
+//! `RequestPatch::context`, `SamplingHook` lowers the temperature with
 //! `RequestPatch::temperature`, and `TurnCounterHook` counts completion calls in
 //! the `HookContext` scratchpad. The two patches merge in registration order into
 //! one patch for the turn. A stop action would end the stack early.
@@ -10,20 +10,16 @@
 //! Requires `OPENAI_API_KEY`.
 
 use anyhow::Result;
+use rig::ModelExt;
 use rig::agent::{
     AgentHook, CompletionCallEvent, HookAction, HookContext, OutcomeAction, OutcomeEvent,
     RequestPatch,
 };
 use rig::completion::{Document, Message};
 use rig::message::UserContent;
-use rig::prelude::*;
-use rig::providers::openai::{self, OpenAI};
+use rig::providers::openai::{GPT_4O, OpenAI};
 
-// ---------------------------------------------------------------------------
-// Hook 1: LoggingHook — observe-only. Reads run-scoped identity from the context.
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
+// Hook 1: LoggingHook: observe-only. Reads run-scoped identity from the context.
 struct LoggingHook;
 
 impl AgentHook for LoggingHook {
@@ -35,10 +31,7 @@ impl AgentHook for LoggingHook {
         if let Message::User { content } = event.prompt {
             let prompt_text = content
                 .iter()
-                .filter_map(|c| match c {
-                    UserContent::Text(text) => Some(text.text.clone()),
-                    _ => None,
-                })
+                .filter_map(UserContent::as_text)
                 .collect::<Vec<_>>()
                 .join("\n");
             if !prompt_text.is_empty() {
@@ -68,11 +61,7 @@ impl AgentHook for LoggingHook {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Hook 2: ContextHook — injects an extra context document for the turn.
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
+// Hook 2: ContextHook: injects an extra context document for the turn.
 struct ContextHook;
 
 impl AgentHook for ContextHook {
@@ -90,12 +79,8 @@ impl AgentHook for ContextHook {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Hook 3: SamplingHook — lowers the temperature for the turn. Its patch MERGES
+// Hook 3: SamplingHook: lowers the temperature for the turn. Its patch merges
 // with ContextHook's rather than replacing it.
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
 struct SamplingHook;
 
 impl AgentHook for SamplingHook {
@@ -108,14 +93,11 @@ impl AgentHook for SamplingHook {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Hook 4: TurnCounterHook — counts completion calls via the shared scratchpad.
-// ---------------------------------------------------------------------------
+// Hook 4: TurnCounterHook: counts completion calls via the shared scratchpad.
 
 #[derive(Clone, Default)]
 struct TurnCount(usize);
 
-#[derive(Clone)]
 struct TurnCounterHook;
 
 impl AgentHook for TurnCounterHook {
@@ -133,28 +115,17 @@ impl AgentHook for TurnCounterHook {
     }
 }
 
-// ---------------------------------------------------------------------------
-// main
-// ---------------------------------------------------------------------------
-
 #[tokio::main]
 async fn main() -> Result<()> {
-    let agent = AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_4O))
-        .preamble("You are a comedian here to entertain the user using humour and jokes.")
-        .build();
-
-    // Attach four hooks. They run in registration order on every event; the two
-    // request-patch hooks (ContextHook, SamplingHook) both contribute to the
-    // same turn because CompletionCall patches accumulate and merge — neither
-    // short-circuits the other, and TurnCounterHook still runs after them.
-    let response = agent
+    let response = OpenAI::from_env()?
+        .completion(GPT_4O)
+        .instruct("You are a comedian here to entertain the user using humour and jokes.")
         .prompt("Entertain me!")
         .add_hook(LoggingHook)
         .add_hook(ContextHook)
         .add_hook(SamplingHook)
         .add_hook(TurnCounterHook)
-        .await?
-        .output();
+        .await?;
 
     println!("\nFinal response:\n{response}");
 

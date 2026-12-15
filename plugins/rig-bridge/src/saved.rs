@@ -14,8 +14,8 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use rig_harness::rig_core::tool::content_hash;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::session::process_alive;
 
@@ -165,17 +165,16 @@ pub(crate) enum Reply<T = String> {
     Cut(String),
 }
 
-/// The kept directory under `root` whose record `goes_on` accepts, as the
-/// directory of a session of this process. One a session works in, of this
-/// Rig process or another, is passed over.
-pub(crate) fn find(
+/// The first idle directory whose record `goes_on` accepts and the
+/// continuation it built under the session lock.
+pub(crate) fn find<T>(
     root: &Path,
-    goes_on: impl Fn(&Record, &Stand) -> bool,
-) -> Option<(SessionDir, Record)> {
+    goes_on: impl Fn(&Record, &Stand) -> Option<T>,
+) -> Option<(SessionDir, String, T)> {
     let stands = |path: &Path| {
         let record = read(path)?;
-        let stands = record.stands.as_ref()?;
-        goes_on(&record, stands).then_some(record)
+        let next = goes_on(&record, record.stands.as_ref()?)?;
+        Some((record.session, next))
     };
     for entry in std::fs::read_dir(root).ok()?.flatten() {
         let path = entry.path();
@@ -187,13 +186,13 @@ pub(crate) fn find(
         };
         // What was read before the lock was taken may be of a session that
         // has since gone on: only what is read under it holds.
-        if let Some(record) = stands(&path) {
+        if let Some((name, next)) = stands(&path) {
             let dir = SessionDir {
                 path,
                 kept: true,
                 _lock: lock,
             };
-            return Some((dir, record));
+            return Some((dir, name, next));
         }
     }
     None
@@ -282,11 +281,10 @@ fn prune_with(root: &Path, now: SystemTime, max_age: Option<Duration>, max_kept:
         kept.push((modified.unwrap_or(SystemTime::UNIX_EPOCH), path));
     }
 
-    if let Some(excess) = kept.len().checked_sub(max_kept).filter(|&n| n > 0) {
+    if kept.len() > max_kept {
         // Newest first; everything past `max_kept` is removed.
         kept.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        let start = kept.len() - excess;
-        for (recorded_time, path) in kept.get(start..).unwrap_or_default() {
+        for (recorded_time, path) in kept.iter().skip(max_kept) {
             let record_path = path.join(RECORD);
             let ok = remove_if_locked(path, || {
                 modified_time(&record_path).unwrap_or(SystemTime::UNIX_EPOCH) == *recorded_time
@@ -300,10 +298,7 @@ fn prune_with(root: &Path, now: SystemTime, max_age: Option<Duration>, max_kept:
 
 /// The digest of `text`.
 pub(crate) fn digest(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    content_hash(text.as_bytes()).0
 }
 
 /// The digest of each prefix of `texts`: the one at `n` is of the first

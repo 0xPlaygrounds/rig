@@ -1144,6 +1144,43 @@ fn tree() -> (Picker, ChoiceKeys) {
     )
 }
 
+#[test]
+fn search_reveals_ancestors_without_opening_their_other_branches() {
+    let (mut app, _) = view_app();
+    app.insert_resource(crate::TuiTestScreen::new(80, 24));
+    let (mut picker, _) = tree();
+    picker.items.insert(
+        2,
+        PickItem {
+            parent: Some(1),
+            ..PickItem::new("gala", "")
+        },
+    );
+    picker.items.insert(
+        3,
+        PickItem {
+            parent: Some(2),
+            ..PickItem::new("crimson", "")
+        },
+    );
+    let entity = app.world_mut().spawn(picker).id();
+    app.update();
+    // Finding the open apple branch reveals fruit and its own open subtree,
+    // not pear, even though fruit too is open.
+    press(&mut app, "right down right down right");
+    type_text(&mut app, "apple");
+    let rows = screen_rows(&app).join("\n");
+    assert!(
+        rows.contains("fruit") && rows.contains("gala") && rows.contains("crimson"),
+        "{rows}"
+    );
+    assert!(!rows.contains("pear"), "{rows}");
+    assert_eq!(
+        app.world().get::<Highlighted>(entity),
+        Some(&Highlighted(1))
+    );
+}
+
 /// The rows of the screen.
 fn screen_rows(app: &App) -> Vec<String> {
     app.world()

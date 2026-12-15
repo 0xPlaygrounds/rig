@@ -418,7 +418,7 @@ const STEM_TENSOR: &str = "net.b1.0.conv.weight";
 const KEYPOINT_TENSOR: &str = "head.cv4.0.2.weight";
 /// The class head's last convolution: one class, a person.
 const CLASS_TENSOR: &str = "head.cv3.0.2.weight";
-const KEYPOINT_VALUES: usize = 17 * 3;
+const KEYPOINT_VALUES: usize = BodyPart::ALL.len() * 3;
 /// Box, one class score, then the keypoint values.
 const PREDICTION_ROWS: usize = 4 + 1 + KEYPOINT_VALUES;
 /// The network's coarsest stride; input sides are multiples of it.
@@ -576,7 +576,7 @@ impl CandlePoseModelBuilder {
         let runtime = RuntimeDevice::cpu();
         let vb = VarBuilder::from_slice_safetensors(&self.weights, DType::F32, runtime.device())
             .map_err(|error| CandleError::InvalidCheckpoint(error.to_string()))?;
-        let network = YoloV8Pose::load(vb, size.multiples(), 17)
+        let network = YoloV8Pose::load(vb, size.multiples())
             .map_err(|error| CandleError::ModelLoading(error.to_string()))?;
         Ok(CandlePoseModel {
             state: Arc::new(LoadedPose {
@@ -656,31 +656,21 @@ impl Transport<Local<PoseEstimation>> for CandlePoseModel {
                     Ok(permit) => permit,
                     Err(error) => return Ok(Opened::failed(error.into())),
                 };
-                spawn_stream(permit, move |cancellation, sender| {
-                    let result = state.runtime.device().with_context(|| {
-                        state.estimate_frames(request, cancellation, |event| {
-                            sender
-                                .blocking_send(Ok(Step::Event(event)))
-                                .map_err(|_| CandleError::StreamingChannelClosed)
-                        })
-                    });
-                    let _ = sender.blocking_send(match result {
-                        Ok(()) => Ok(Step::End(())),
-                        Err(error) => Err(error.into()),
-                    });
+                spawn_stream(permit, move |cancellation, emit| {
+                    state
+                        .runtime
+                        .device()
+                        .with_context(|| state.estimate_frames(request, cancellation, emit))
                 })
             };
             #[cfg(target_family = "wasm")]
             let items = {
                 let mut items = Vec::new();
-                if let Err(error) = state.estimate_frames(request, &CancellationSignal, |event| {
-                    items.push(Ok(Step::Event(event)));
+                let result = state.estimate_frames(request, &CancellationSignal, |event| {
+                    items.push(Ok(event));
                     Ok(())
-                }) {
-                    items.push(Err(error.into()));
-                } else {
-                    items.push(Ok(Step::End(())));
-                }
+                });
+                items.push(result.map_err(ProviderError::from));
                 futures::stream::iter(items)
             };
             Ok(Opened::new(items))
@@ -695,8 +685,8 @@ impl LoadedPose {
         &self,
         request: PoseRequest,
         cancellation: &CancellationSignal,
-        mut emit: impl FnMut(FramePoses) -> Result<(), CandleError>,
-    ) -> Result<(), CandleError> {
+        mut emit: impl FnMut(Step<PoseEstimation>) -> Result<(), CandleError>,
+    ) -> Result<Step<PoseEstimation>, CandleError> {
         let frames = request.frames.len();
         for (frame, image) in request.frames.into_iter().enumerate() {
             check_cancellation(cancellation)?;
@@ -704,16 +694,16 @@ impl LoadedPose {
             let people = self
                 .estimate(&image)
                 .map_err(|error| CandleError::Inference(error.to_string()))?;
-            emit(FramePoses {
+            emit(Step::Event(FramePoses {
                 frame,
                 frames,
                 width: image.width,
                 height: image.height,
                 people,
                 elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            })?;
+            }))?;
         }
-        Ok(())
+        Ok(Step::End(()))
     }
 
     fn estimate(&self, image: &ImageFrame) -> candle_core::Result<Vec<PersonPose>> {

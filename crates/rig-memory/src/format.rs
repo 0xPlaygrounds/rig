@@ -9,7 +9,9 @@
 //! started, so a conversation saved to it can be told from one that only
 //! has as many changes. Its `rewrites` say who rewrote the log in place
 //! ([`rewrite`](crate::rewrite)) and when; each rewrite gives the log a
-//! fresh lineage.
+//! fresh lineage. A fork whose prefix includes retirement marks its last
+//! copied `seq` as `copied_through`. Earlier or equal retirements belong to
+//! the source history, not the new log.
 //!
 //! A record keeps when each entry was made: a new entry was made when its
 //! record says (`t`), an entry put back as it was says so itself (`made`),
@@ -172,6 +174,8 @@ pub(crate) struct Header {
     /// The log of the agent that spawned this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_through: Option<u64>,
     /// The log's own lineage, which every conversation loaded from it or
     /// saved to it carries.
     #[serde(default)]
@@ -198,6 +202,7 @@ impl Header {
             format: Some(FORMAT.to_owned()),
             log: log.to_owned(),
             parent: parent.map(str::to_owned),
+            copied_through: None,
             lineage: Lineage::fresh(),
             rewrites: Vec::new(),
         }

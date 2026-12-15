@@ -520,6 +520,59 @@ fn a_part_that_is_not_an_object_never_replays() {
     }
 }
 
+#[test]
+fn an_attached_signature_closes_a_run_before_another_signed_fragment() {
+    let response = decoded(json!({
+        "candidates": [{"content": {"role": "model", "parts": [
+            {"text": "first"}, {"thoughtSignature": "YQ=="},
+            {"text": "second", "thoughtSignature": "Yg=="}
+        ]}, "finishReason": "STOP"}]
+    }))
+    .expect("the reply decodes");
+    let signed: Vec<_> = response
+        .choice
+        .iter()
+        .filter_map(|part| {
+            Some((
+                part.as_text()?,
+                part.native_item()?.str("thoughtSignature")?,
+            ))
+        })
+        .collect();
+    assert_eq!(signed, [("first", "YQ=="), ("second", "Yg==")]);
+}
+
+#[test]
+fn signed_run_split_preserves_a_cross_block_citation() {
+    use crate::message::{AssistantContent::Text, Source, SourceLocation};
+
+    let uri = "https://example.org/report";
+    let response = decoded(json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [
+                {"text": "xé"}, {"thoughtSignature": "YQ=="},
+                {"text": "βy", "thoughtSignature": "Yg=="}
+            ]},
+            "citationMetadata": {"citationSources": [
+                {"startIndex": 1, "endIndex": 5, "uri": uri}
+            ]},
+            "finishReason": "STOP"
+        }]
+    }))
+    .unwrap_or_else(|error| panic!("signed reply failed to decode: {error}"));
+    let [Text(first), Text(second)] = response.choice.as_slice() else {
+        panic!("expected two signed text blocks");
+    };
+    let source = Source::new(SourceLocation::Url { url: uri.into() });
+    for (text, quoted) in [(first, "é"), (second, "β")] {
+        let [citation] = text.citations() else {
+            panic!("expected one citation on {text:?}");
+        };
+        assert_eq!(text.cited(citation), Some(quoted));
+        assert_eq!(citation.sources, std::slice::from_ref(&source));
+    }
+}
+
 /// Two thought parts with their own signatures stay two blocks, each with
 /// its signature: merged, the first signature would be lost.
 #[test]
@@ -540,6 +593,39 @@ fn two_signed_thought_parts_keep_both_signatures() {
         .filter_map(|item| item["thoughtSignature"].as_str())
         .collect();
     assert_eq!(signatures, ["b25l", "dHdv"], "{:?}", response.choice);
+}
+
+#[test]
+fn signed_runs_keep_their_boundaries_across_whole_parts() {
+    let response = decoded(json!({
+        "candidates": [{"content": {"role": "model", "parts": [
+            {"thoughtSignature": "YQ=="}, {"text": "a"}, {"text": "b"},
+            {"text": "c", "thoughtSignature": "Yw=="},
+            {"executableCode": {"code": "pass"}},
+            {"text": "d"}, {"text": "e", "thoughtSignature": "ZQ=="}
+        ]}, "finishReason": "STOP"}]
+    }))
+    .expect("the reply decodes");
+    let runs: Vec<_> = response
+        .choice
+        .iter()
+        .filter_map(|block| {
+            let native = block.native_item()?;
+            Some((
+                block.as_text()?,
+                native.str("text"),
+                native.str("thoughtSignature"),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            ("ab", Some("ab"), Some("YQ==")),
+            ("c", Some("c"), Some("Yw==")),
+            ("de", Some("de"), Some("ZQ==")),
+        ]
+    );
 }
 
 /// A reply cut short still relays the usage its chunks reported, the

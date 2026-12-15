@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use rig_harness::rig_core::completion::{Effort, FinishReason, Usage};
+use rig_harness::rig_core::completion::{Effort, Usage};
 use rig_harness::rig_core::error::ErrorReport;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 
 use crate::harness::{
     ContextSnapshot, Controls, Event, Harness, Launch, Part, Running, ToolChannel, failure,
-    mcp_blocks, parse_effort, parse_usage, refusal, signed_out, spawn_driver, sum_io,
+    parse_effort, parse_usage, signed_out, spawn_driver, stop_reason, sum_io,
 };
 use crate::rpc::{
     RpcCodec, RpcError, Wire, method_not_found, parse_response, positive_u32, startup,
@@ -221,8 +221,7 @@ impl<A: Agent> Harness for Acp<A> {
         let agent = self.0.clone();
         let tools = ToolChannel::mcp(entry, calls, agent.relists());
         spawn_driver(Some(agent.name()), command, tools, |ends| async move {
-            let mut wire =
-                Wire::with_codec(ends.stdout, ends.stdin, ends.events, Peer::new(agent), None);
+            let mut wire = Wire::new(ends.stdout, ends.stdin, ends.events, Peer::new(agent));
             converse(&mut wire, opening, ends.controls).await
         })
     }
@@ -334,7 +333,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W, Peer> {
                 Some(steer) = controls.steers.recv(), if steering.is_none() => {
                     let (method, params, prompt) = match self.codec.agent.steer(&self.codec.started, session, &steer.parts) {
                         Some(Steering::Request(method, params)) => (method, params, false),
-                        Some(Steering::Prompt) => ("session/prompt", json!({ "sessionId": session, "prompt": mcp_blocks(&steer.parts) }), true),
+                        Some(Steering::Prompt) => ("session/prompt", json!({ "sessionId": session, "prompt": steer.parts }), true),
                         None => {
                             let _ = steer.taken.send(Err(format!("{} takes none", self.codec.agent.name())));
                             continue;
@@ -391,22 +390,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W, Peer> {
             return;
         }
         let cache_apart = self.codec.agent.input_leaves_out_cache();
-        let counted = result
+        let Some(mut usage) = result
             .get("usage")
-            .or_else(|| result.get("_meta").and_then(|meta| meta.get("usage")));
-        let Some(reported) = counted.and_then(|counted| parse_usage(counted, cache_apart)) else {
+            .or_else(|| result.pointer("/_meta/usage"))
+            .and_then(|counts| parse_usage(counts, cache_apart))
+        else {
             return;
         };
-        let counted = if self.codec.agent.cumulative_usage() {
-            let (totals, since) = step_cumulative(self.codec.totals, reported);
-            self.codec.totals = totals;
-            since
-        } else {
-            reported
-        };
-        if counted.is_reported() {
-            let _ = self.events.send(Event::Usage(counted));
+        if self.codec.agent.cumulative_usage() {
+            (self.codec.totals, usage) = step_cumulative(self.codec.totals, usage);
         }
+        let _ = self.events.send(Event::Usage(usage));
     }
 }
 
@@ -542,7 +536,7 @@ where
     let mut current_effort = opening.effort;
     let (session, needs_system, effort_config) = startup(handshake(peer, &opening)).await?;
     let mut system = needs_system.then_some(opening.system);
-    while let Some((prompt, cancelled)) = peer
+    while let Some((mut prompt, cancelled)) = peer
         .prompt(&mut controls, "no prompt is being answered")
         .await?
     {
@@ -563,16 +557,12 @@ where
                 }
             }
         }
-        let mut blocks: Vec<Value> = Vec::new();
         if let Some(system) = system.take().filter(|system| !system.is_empty()) {
-            blocks.push(json!({
-                "type": "text",
-                "text": format!("<instructions>\n{system}\n</instructions>\n"),
-            }));
+            let text = format!("<instructions>\n{system}\n</instructions>\n");
+            prompt.parts.insert(0, Part::Text { text });
         }
-        blocks.extend(mcp_blocks(&prompt.parts));
         let named = uuid::Uuid::new_v4().to_string();
-        let mut asked = json!({ "sessionId": session, "prompt": blocks });
+        let mut asked = json!({ "sessionId": session, "prompt": prompt.parts });
         if let (Some(meta), Some(asked)) = (agent.prompt_meta(&named), asked.as_object_mut()) {
             asked.insert("_meta".to_owned(), meta);
         }
@@ -586,10 +576,8 @@ where
             Ok(result) => {
                 peer.count(&result);
                 match result.get("stopReason").and_then(Value::as_str) {
-                    Some("max_tokens") => Event::Done(Ok(FinishReason::Length)),
-                    Some("refusal") => Event::Done(Err(refusal())),
                     Some("cancelled") => Event::Stopped,
-                    _ => Event::Done(Ok(FinishReason::Stop)),
+                    reason => Event::Done(stop_reason(reason)),
                 }
             }
             Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
@@ -715,7 +703,16 @@ where
         .to_owned();
     let _ = peer.events.send(Event::Saved(session.clone()));
     agent.opened(opening).map_err(failure)?;
-    if let Some(window) = model_context_window(&opened, &opening.model) {
+    let metadata = opened
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+        .and_then(|models| {
+            models.iter().find(|entry| {
+                entry.get("modelId").and_then(Value::as_str) == Some(opening.model.as_str())
+            })
+        })
+        .and_then(|model| model.get("_meta"));
+    if let Some(window) = positive_u32(metadata.and_then(|meta| meta.get("totalContextTokens"))) {
         let _ = peer.events.send(Event::Context(ContextSnapshot {
             used: None,
             window: Some(window),
@@ -726,99 +723,81 @@ where
             .await
             .map_err(failed(&format!("it refused the model `{}`", opening.model)))?;
     }
-    let effort_config = session_effort_config(&opened, &opening.model);
+    let effort_config = session_effort_config(&opened, metadata);
     Ok((session, needs_system, effort_config))
 }
 
-/// Looks up one `configOptions` entry by `id` in a `session/new` response.
-pub(crate) fn config_option<'a>(opened: &'a Value, id: &str) -> Option<&'a Value> {
-    opened
-        .get("configOptions")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|opt| opt.get("id").and_then(Value::as_str) == Some(id))
+/// An absent list leaves effort available but unadvertised. A list with
+/// no effort entry rules out both startup and live updates.
+#[derive(Default)]
+pub(crate) struct EffortOption<'a> {
+    pub current: Option<Effort>,
+    pub levels: Option<&'a Vec<Value>>,
 }
 
-/// Finds `model` in `session/new`'s `models.availableModels`.
-fn available_model<'a>(opened: &'a Value, model: &str) -> Option<&'a Value> {
-    opened
-        .pointer("/models/availableModels")
-        .and_then(Value::as_array)?
+pub(crate) fn effort_option(opened: &Value) -> Option<EffortOption<'_>> {
+    let Some(options) = opened.get("configOptions").and_then(Value::as_array) else {
+        return Some(EffortOption::default());
+    };
+    let option = options
         .iter()
-        .find(|entry| entry.get("modelId").and_then(Value::as_str) == Some(model))
+        .find(|opt| opt.get("id").and_then(Value::as_str) == Some("reasoning_effort"))?;
+    Some(EffortOption {
+        current: option
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .and_then(parse_effort),
+        levels: option.get("options").and_then(Value::as_array),
+    })
 }
 
-/// Inspects `session/new` metadata for whether the session supports runtime
-/// `reasoning_effort` configuration and what its unmodified default effort is.
-fn session_effort_config(opened: &Value, model: &str) -> EffortConfig {
-    let model_default = available_model(opened, model)
-        .and_then(|entry| entry.pointer("/_meta/reasoningEfforts"))
-        .and_then(Value::as_array)
-        .and_then(|efforts| {
-            efforts.iter().find_map(|item| {
-                (item.get("default").and_then(Value::as_bool) == Some(true))
-                    .then(|| item.get("value").and_then(Value::as_str))
-                    .flatten()
-                    .and_then(parse_effort)
-            })
-        });
-    if opened
-        .get("configOptions")
-        .and_then(Value::as_array)
-        .is_none()
-    {
-        return EffortConfig::Supported(model_default);
-    }
-    let Some(option) = config_option(opened, "reasoning_effort") else {
+/// A model-specific default takes precedence over the session's current value.
+fn session_effort_config(opened: &Value, metadata: Option<&Value>) -> EffortConfig {
+    let Some(option) = effort_option(opened) else {
         return EffortConfig::Unsupported;
     };
-    let current = option
-        .get("currentValue")
-        .and_then(Value::as_str)
-        .and_then(parse_effort);
-    EffortConfig::Supported(model_default.or(current))
+    let model_default = metadata
+        .and_then(|meta| meta.get("reasoningEfforts"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("default").and_then(Value::as_bool) == Some(true))
+        .find_map(|item| parse_effort(item.get("value")?.as_str()?));
+    EffortConfig::Supported(model_default.or(option.current))
 }
 
-/// Extracts a model's declared context window from `session/new` metadata
-/// (`models.availableModels[*]._meta.totalContextTokens`), when present.
-fn model_context_window(opened: &Value, model: &str) -> Option<u32> {
-    positive_u32(available_model(opened, model)?.pointer("/_meta/totalContextTokens"))
-}
-
-/// One step of counters that count a whole session: the totals to keep, and
+/// One step of normalized counters from [`parse_usage`]: the totals to keep, and
 /// what `current` adds to `prev`. A counter `current` leaves out keeps its
 /// total. Primary counters that went down (a backend reset, or a change to
 /// per-turn reporting), or the total where `current` has neither, start the
 /// totals over at `current`, which is the step.
-fn step_cumulative(prev: Usage, mut current: Usage) -> (Usage, Usage) {
+fn step_cumulative(prev: Usage, current: Usage) -> (Usage, Usage) {
     let decreased = |cur, old| matches!((cur, old), (Some(c), Some(o)) if c < o);
     let primary = current.input_tokens.or(current.output_tokens).is_some();
-    current.total_tokens = current
-        .total_tokens
-        .or_else(|| sum_io(current.input_tokens, current.output_tokens));
     if decreased(current.input_tokens, prev.input_tokens)
         || decreased(current.output_tokens, prev.output_tokens)
         || (!primary && decreased(current.total_tokens, prev.total_tokens))
     {
         return (current, current);
     }
-    let step = |cur: Option<u64>, old: Option<u64>| {
-        (cur.or(old), cur.map(|c| c.saturating_sub(old.unwrap_or(0))))
+    let step = |total: &mut Option<u64>, old: Option<u64>| {
+        let reported = *total;
+        *total = reported.or(old);
+        reported.map(|count| count.saturating_sub(old.unwrap_or(0)))
     };
-    let (mut totals, mut delta) = (current, Usage::new());
-    (totals.input_tokens, delta.input_tokens) = step(current.input_tokens, prev.input_tokens);
-    (totals.output_tokens, delta.output_tokens) = step(current.output_tokens, prev.output_tokens);
-    (totals.cached_input_tokens, delta.cached_input_tokens) =
-        step(current.cached_input_tokens, prev.cached_input_tokens);
-    (
-        totals.cache_creation_input_tokens,
-        delta.cache_creation_input_tokens,
-    ) = step(
-        current.cache_creation_input_tokens,
-        prev.cache_creation_input_tokens,
-    );
-    (totals.reasoning_tokens, delta.reasoning_tokens) =
-        step(current.reasoning_tokens, prev.reasoning_tokens);
+    let mut totals = current;
+    let mut delta = Usage::new()
+        .input_tokens(step(&mut totals.input_tokens, prev.input_tokens))
+        .output_tokens(step(&mut totals.output_tokens, prev.output_tokens))
+        .cached_input_tokens(step(
+            &mut totals.cached_input_tokens,
+            prev.cached_input_tokens,
+        ))
+        .cache_creation_input_tokens(step(
+            &mut totals.cache_creation_input_tokens,
+            prev.cache_creation_input_tokens,
+        ))
+        .reasoning_tokens(step(&mut totals.reasoning_tokens, prev.reasoning_tokens));
     totals.total_tokens = current.total_tokens.or(prev.total_tokens);
     delta.total_tokens = match (current.total_tokens, prev.total_tokens) {
         (Some(cur), Some(old)) => Some(cur.saturating_sub(old)),

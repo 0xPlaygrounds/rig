@@ -28,6 +28,7 @@ use crate::completion::CompletionResponse;
 use crate::driver::record_request_id;
 use crate::error::{ErrorReport, ProviderError};
 pub use crate::json_utils::parse_partial_arguments;
+pub use crate::operation::completion::delivered;
 use crate::operation::{Completion, ReplyFold};
 use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use crate::wire::{Operation, State};
@@ -54,7 +55,7 @@ impl UnknownPayload {
 impl std::fmt::Debug for UnknownPayload {
     /// Reports serialized size without exposing payload content.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let bytes = serde_json::to_vec(&self.0).map_or(0, |json| json.len());
+        let bytes = crate::json_utils::json_len(&self.0);
         write!(f, "UnknownPayload({bytes} bytes redacted)")
     }
 }
@@ -266,23 +267,6 @@ impl<Op: Operation> Streamed<Op> {
     }
 }
 
-/// The assistant content a stream's `items` delivered, as its partial reply
-/// holds it: every part that ended, in start order, and the text of a text
-/// or reasoning part still open. The items hold no provider end, so no
-/// block keeps its provider item and the content replays canonically.
-pub fn delivered(items: &[Item<StreamEvent>]) -> Vec<crate::message::AssistantContent> {
-    use crate::wire::Fold;
-    let mut turn = ReplyFold::relayed("delivered");
-    for item in items {
-        if let Item::Event(event) = item
-            && turn.absorb(event).is_err()
-        {
-            break;
-        }
-    }
-    turn.partial_choice(None)
-}
-
 impl Streamed<Completion> {
     /// A stream relayed under `label`: its events, then the response the
     /// origin folded. A relay that ends without one was cut short. Send
@@ -386,28 +370,25 @@ impl Reading<Completion> for RelayedReading {
         let Some(events) = self.events.as_mut() else {
             return Poll::Ready(Ok(ControlFlow::Break(())));
         };
-        let ended = match ready!(events.as_mut().poll_next(cx)) {
-            Some(Ok(Relayed::Origin(origin))) => {
-                self.state.fold.set_origin(origin);
-                return Poll::Ready(Ok(ControlFlow::Continue(())));
-            }
-            Some(Ok(Relayed::Usage(usage))) => {
-                self.state.usage = Some(usage);
-                return Poll::Ready(Ok(ControlFlow::Continue(())));
-            }
-            Some(Ok(Relayed::Item(item))) => {
-                self.item = Some(item);
-                return Poll::Ready(Ok(ControlFlow::Continue(())));
-            }
+        match ready!(events.as_mut().poll_next(cx)) {
+            Some(Ok(Relayed::Origin(origin))) => self.state.fold.set_origin(origin),
+            Some(Ok(Relayed::Usage(usage))) => self.state.usage = Some(usage),
+            Some(Ok(Relayed::Item(item))) => self.item = Some(item),
             Some(Ok(Relayed::Done(response))) => {
                 self.state.response = Some(Arc::unwrap_or_clone(response));
-                Ok(ControlFlow::Break(()))
+                self.events = None;
             }
-            Some(Err(why)) => Err(ProviderError::Relayed(Box::new(why))),
-            None => Ok(ControlFlow::Break(())),
-        };
-        self.events = None;
-        Poll::Ready(ended)
+            Some(Err(why)) => {
+                self.events = None;
+                return Poll::Ready(Err(ProviderError::Relayed(Box::new(why))));
+            }
+            None => self.events = None,
+        }
+        Poll::Ready(Ok(if self.events.is_some() {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }))
     }
 
     fn take(&mut self, usage: bool) -> Option<Taken<StreamEvent>> {

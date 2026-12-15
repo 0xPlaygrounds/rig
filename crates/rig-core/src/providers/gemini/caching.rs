@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-use super::completion::{CACHED_CONTENT, SYSTEM_INSTRUCTION, TOOL_CONFIG};
+use super::completion::{CACHE_PREFIX, CACHED_CONTENT};
 
 /// Seconds since the Unix epoch, also on the web.
 fn system_now() -> u64 {
@@ -535,10 +535,6 @@ pub(crate) fn short_digest(digest: &str) -> &str {
 // ---------------------------------------------------------------------------
 // Request bodies: parsing, digests, stripping and cache bodies.
 
-/// The prefix fields, each by its spellings: the camelCase one, which a
-/// cache is created with, first.
-const PREFIX_KEYS: [&[&str]; 3] = [&SYSTEM_INSTRUCTION, &["tools"], &TOOL_CONFIG];
-
 /// A `generateContent` body, its contents kept as their exact bytes.
 #[derive(Default)]
 pub(crate) struct Parsed<'a> {
@@ -546,7 +542,7 @@ pub(crate) struct Parsed<'a> {
     pub(crate) rest: Vec<(String, &'a RawValue)>,
     /// `systemInstruction`, `tools` and `toolConfig`, when present and not
     /// null, in either spelling.
-    pub(crate) prefix: [Option<&'a RawValue>; PREFIX_KEYS.len()],
+    pub(crate) prefix: [Option<&'a RawValue>; CACHE_PREFIX.len()],
     pub(crate) contents: Vec<&'a RawValue>,
     pub(crate) has_cached_content: bool,
 }
@@ -562,9 +558,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed<'_>> {
     for (key, value) in members {
         if key == "contents" {
             parsed.contents = serde_json::from_str(value.get()).ok()?;
-        } else if let Some(slot) = PREFIX_KEYS
+        } else if let Some(slot) = CACHE_PREFIX
             .iter()
-            .position(|spellings| spellings.contains(&key.as_str()))
+            .position(|(spellings, _)| spellings.contains(&key.as_str()))
         {
             if value.get() != "null"
                 && let Some(field) = parsed.prefix.get_mut(slot)
@@ -743,7 +739,7 @@ pub(crate) fn cache_body(
         .ok()?;
     out.serialize_entry("displayName", display_name).ok()?;
     out.serialize_entry("ttl", &format!("{ttl_secs}s")).ok()?;
-    for (spellings, value) in PREFIX_KEYS.iter().zip(&parsed.prefix) {
+    for ((spellings, _), value) in CACHE_PREFIX.iter().zip(&parsed.prefix) {
         if let (Some(key), Some(value)) = (spellings.first(), value) {
             out.serialize_entry(key, value).ok()?;
         }

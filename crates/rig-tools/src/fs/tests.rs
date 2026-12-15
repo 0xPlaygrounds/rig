@@ -346,6 +346,22 @@ fn a_new_file_is_created_where_links_fail() {
 }
 
 #[test]
+fn binary_before_is_diffed_lossily_but_hashed_as_read() {
+    use super::{FileState, Previous};
+    let before = b"a\xff\n";
+    let change = Previous::change(Some(Previous::Read(before.to_vec())), "file", Some(b"b\n"));
+    assert_eq!(change.before, Some(FileState::of(before)));
+    assert_eq!(change.before_text, None);
+    assert_eq!((change.added, change.removed), (1, 1));
+    assert!(change.unified().contains("-a\u{fffd}\n+b\n"));
+    for unknown in [Previous::Unknown, Previous::Large(123)] {
+        let change = Previous::change(Some(unknown), "file", Some(b"b\n"));
+        assert_eq!(change.kind, rig_core::tool::ChangeKind::Modified);
+        assert_eq!(change.before_text, None);
+    }
+}
+
+#[test]
 fn trimmed_diff_matches_untrimmed_similar_across_positions() {
     let base: String = (1..=50).map(|n| format!("line {n}\n")).collect();
     let base_crlf: String = (1..=50).map(|n| format!("line {n}\r\n")).collect();
@@ -373,11 +389,7 @@ fn trimmed_diff_matches_untrimmed_similar_across_positions() {
     for (before, after) in cases {
         let got = super::diff("f.rs", Some(&before), Some(&after));
         let raw = similar::TextDiff::from_lines(before.as_str(), after.as_str());
-        let expected_hunks: Vec<_> = raw
-            .grouped_ops(3)
-            .iter()
-            .filter_map(|ops| super::hunk(&raw, ops, 0).map(|(h, _, _)| h))
-            .collect();
-        assert_eq!(got.hunks, expected_hunks);
+        let expected = super::hunks(super::FileChange::modified("f.rs", 0, 0), &raw, 0);
+        assert_eq!(got, expected);
     }
 }

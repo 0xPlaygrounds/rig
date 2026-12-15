@@ -154,6 +154,11 @@ impl Incoming {
         texts(&self.parts).next().unwrap_or_default()
     }
 
+    /// All text parts in order, separated by newlines, without attachments.
+    pub fn joined_text(&self) -> String {
+        texts(&self.parts).collect::<Vec<_>>().join("\n")
+    }
+
     /// Its first text part, added after the other parts when it has none.
     pub fn text_mut(&mut self) -> &mut String {
         let first = self
@@ -409,18 +414,16 @@ pub(crate) fn accept(
                 .try_insert_if_new(Outcome::custom("empty"));
             continue;
         }
-        let joins = starting.get(&agent).copied();
-        if busy && joins.is_none() {
+        if busy {
             let mark = mark(&mut conversation, message);
             commands.entity(entity).try_insert((Started { at }, mark));
             continue;
         }
-        // An `Inform` message to an idle agent waits for the next turn.
-        let turn = match joins {
-            None if message.mode == DeliveryMode::Inform => None,
-            None => Some(commands.spawn(TurnOf(agent)).id()),
-            joins => joins,
-        };
+        // An `Inform` message alone cannot start a turn.
+        let joins = starting.get(&agent).copied();
+        let turn = joins.or_else(|| {
+            (message.mode != DeliveryMode::Inform).then(|| commands.spawn(TurnOf(agent)).id())
+        });
         commands.entity(entity).try_insert(Started { at });
         deliver(
             agent,
@@ -513,7 +516,7 @@ pub(crate) struct Inboxes<'w, 's> {
 
 impl Inboxes<'_, '_> {
     fn pending(&self, agent: Entity) -> impl Iterator<Item = (Entity, &Effect, &Incoming)> {
-        let work = self.work.get(agent).into_iter().flat_map(AgentWork::iter);
+        let work = self.work.relationship_sources::<AgentWork>(agent);
         self.accepted
             .iter_many(work)
             .flatten()
@@ -523,19 +526,16 @@ impl Inboxes<'_, '_> {
     }
 
     /// What `agent` accepted and was not given yet, oldest first.
-    pub(crate) fn of(&self, agent: Entity) -> Vec<(Entity, &Incoming)> {
+    pub(crate) fn of(&self, agent: Entity) -> Vec<(Entity, &Effect, &Incoming)> {
         let mut waiting: Vec<_> = self.pending(agent).collect();
         waiting.sort_unstable_by_key(|(_, effect, ..)| effect.id());
         waiting
-            .into_iter()
-            .map(|(entity, _, message)| (entity, message))
-            .collect()
     }
 
     /// Whether a Steer or Queue message to `agent` is on its way: spawned,
     /// not accepted, not decided.
     pub(crate) fn coming(&self, agent: Entity) -> bool {
-        let work = self.work.get(agent).into_iter().flat_map(AgentWork::iter);
+        let work = self.work.relationship_sources::<AgentWork>(agent);
         self.on_the_way
             .iter_many(work)
             .flatten()
@@ -554,15 +554,19 @@ impl Inboxes<'_, '_> {
 
     /// A steer carries the turn on before anything queued. Inform messages
     /// accompany either but never carry a turn on alone.
-    pub(crate) fn carry_on(&self, agent: Entity) -> Option<Vec<(Entity, &Incoming)>> {
-        let mut waiting = self.of(agent);
-        let has = |mode| waiting.iter().any(|(_, message)| message.mode == mode);
-        if has(DeliveryMode::Steer) {
-            waiting.retain(|(_, message)| message.mode != DeliveryMode::Queue);
-        } else if !has(DeliveryMode::Queue) {
+    pub(crate) fn carry_on(
+        &self,
+        agent: Entity,
+    ) -> Option<impl Iterator<Item = (Entity, &Incoming)>> {
+        let waiting = self.of(agent);
+        let has = |mode| waiting.iter().any(|(_, _, message)| message.mode == mode);
+        let steer = has(DeliveryMode::Steer);
+        if !steer && !has(DeliveryMode::Queue) {
             return None;
         }
-        Some(waiting)
+        Some(waiting.into_iter().filter_map(move |(entity, _, message)| {
+            (!steer || message.mode != DeliveryMode::Queue).then_some((entity, message))
+        }))
     }
 }
 
@@ -581,7 +585,7 @@ pub(crate) fn unsent_on_turn_end(
     if exiting.is_some() {
         return;
     }
-    for (message, _) in inboxes.of(agent) {
+    for (message, ..) in inboxes.of(agent) {
         let ended = ended.cloned();
         commands.entity(message).try_insert(Unsent { ended });
     }
@@ -696,7 +700,7 @@ impl MessageRecord {
 /// The record's handler key and kind of a message.
 pub(crate) fn message_kind(message: &Incoming) -> (HandlerKey, EffectKind) {
     let record = MessageRecord {
-        text: texts(&message.parts).collect::<Vec<_>>().join("\n"),
+        text: message.joined_text(),
         author: message.author.clone(),
         mode: message.mode,
     };

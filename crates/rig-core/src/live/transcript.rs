@@ -23,66 +23,58 @@ pub enum TranscriptFilter {
     },
 }
 
-/// Output of filtering one transcript fragment.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct FilteredFragment<'a> {
-    /// Filtered fragment text (empty when the fragment held only sound tags).
+/// Filtered text and privacy-safe counts of complete bracket spans.
+#[derive(Default)]
+pub(crate) struct FilteredFragment {
     pub(crate) text: String,
-    /// Inner text of each removed sound tag (for optional observer reporting).
-    pub(crate) removed_sounds: Vec<&'a str>,
-    /// Count of complete `[...]` bracket spans left untouched (e.g. digits or
-    /// over `max_len`).
+    pub(crate) removed_sounds: usize,
     pub(crate) other_tags: usize,
-    /// Whether the remaining text contains at least one spoken letter or digit
-    /// (pure punctuation or sound tags cannot interrupt a reply).
-    pub(crate) has_spoken_words: bool,
 }
 
-/// Apply `filter` to a single transcript `fragment` without buffering across
-/// fragments.
+impl FilteredFragment {
+    /// Punctuation and stripped sounds cannot interrupt a reply.
+    pub(crate) fn has_spoken_words(&self) -> bool {
+        self.text.chars().any(char::is_alphanumeric)
+    }
+}
+
+/// Apply `filter` within one fragment, reusing decoded text on pass-through.
 #[must_use]
-pub(crate) fn filter_fragment(filter: TranscriptFilter, fragment: &str) -> FilteredFragment<'_> {
+pub(crate) fn filter_fragment<'a>(
+    filter: TranscriptFilter,
+    fragment: impl Into<std::borrow::Cow<'a, str>>,
+) -> FilteredFragment {
+    let fragment = fragment.into();
     let TranscriptFilter::SoundTags { max_len, .. } = filter else {
         return FilteredFragment {
-            text: fragment.to_owned(),
-            removed_sounds: Vec::new(),
-            other_tags: 0,
-            has_spoken_words: fragment.chars().any(char::is_alphanumeric),
+            text: fragment.into_owned(),
+            ..Default::default()
         };
     };
-
-    let mut out = String::with_capacity(fragment.len());
-    let mut removed_sounds = Vec::new();
-    let mut other_tags = 0_usize;
+    let mut out = FilteredFragment {
+        text: String::with_capacity(fragment.len()),
+        ..Default::default()
+    };
     // Each opening bracket supersedes the last unclosed one. A stray
     // closing bracket belongs to the text, not to the next tag.
     let mut parts = fragment.split('[');
-    out.push_str(parts.next().unwrap_or_default());
+    out.text.push_str(parts.next().unwrap_or_default());
     for part in parts {
         if let Some((inner, tail)) = part.split_once(']') {
             if is_sound_tag(inner, max_len) {
-                removed_sounds.push(inner.trim());
-                push_after_tag(&mut out, tail);
+                out.removed_sounds += 1;
+                push_after_tag(&mut out.text, tail);
                 continue;
             }
-            other_tags = other_tags.saturating_add(1);
+            out.other_tags += 1;
         }
-        out.push('[');
-        out.push_str(part);
+        out.text.push('[');
+        out.text.push_str(part);
     }
-
-    // If sound tags were removed and only whitespace remains, treat as empty.
-    if !removed_sounds.is_empty() && out.trim().is_empty() {
-        out.clear();
+    if out.removed_sounds > 0 && out.text.trim().is_empty() {
+        out.text.clear();
     }
-
-    let has_spoken_words = out.chars().any(char::is_alphanumeric);
-    FilteredFragment {
-        text: out,
-        removed_sounds,
-        other_tags,
-        has_spoken_words,
-    }
+    out
 }
 
 fn push_after_tag(out: &mut String, segment: &str) {
@@ -103,21 +95,12 @@ fn push_after_tag(out: &mut String, segment: &str) {
 }
 
 fn is_sound_tag(inner: &str, max_len: usize) -> bool {
-    if max_len == 0 || inner.is_empty() {
-        return false;
-    }
-    let mut len = 0_usize;
     let mut has_letter = false;
-    for ch in inner.chars() {
-        len = len.saturating_add(1);
-        if len > max_len {
+    for (index, ch) in inner.chars().enumerate() {
+        if index >= max_len || (ch != ' ' && !ch.is_alphabetic()) {
             return false;
         }
-        if ch.is_alphabetic() {
-            has_letter = true;
-        } else if ch != ' ' {
-            return false;
-        }
+        has_letter |= ch != ' ';
     }
     has_letter
 }

@@ -196,21 +196,15 @@ fn hold_unapproved(
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
-    let Ok((
-        McpServer {
-            name,
-            scope: Scope::Project,
-            written,
-        },
-        status,
-    )) = servers.get(added.entity)
-    else {
+    let Ok((server, status)) = servers.get(added.entity) else {
         return;
     };
-    // A disabled or invalid entry never starts anyway.
-    if matches!(status.state, McpState::Disabled | McpState::Invalid) {
+    if server.scope != Scope::Project
+        || matches!(status.state, McpState::Disabled | McpState::Invalid)
+    {
         return;
     }
+    let McpServer { name, written, .. } = server;
     let answer = approvals.and_then(|approvals| approvals.answer(name, written));
     if answer == Some(true) {
         return;

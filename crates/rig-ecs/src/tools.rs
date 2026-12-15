@@ -549,20 +549,17 @@ pub(crate) fn compute_footprints(
     }
 }
 
-/// The tools a model working for an agent with `access` is offered: every
-/// allowed definition in name order, excluding program hosts when required.
+/// Every allowed definition, excluding program hosts when required.
+/// Requests and refusal feedback each sort their own projection by name.
 pub(crate) fn offered<'a>(
     tools: impl Iterator<Item = (&'a ToolDef, bool)>,
-    access: &ToolAccess,
+    access: &'a ToolAccess,
     no_program_tools: bool,
-) -> Vec<&'a ToolDef> {
-    let mut offered: Vec<_> = tools
-        .filter(|&(_, hosts_program)| !(no_program_tools && hosts_program))
+) -> impl Iterator<Item = &'a ToolDef> {
+    tools
+        .filter(move |&(_, hosts_program)| !(no_program_tools && hosts_program))
         .map(|(def, _)| def)
-        .filter(|def| access.allows(def.0.name.as_str()))
-        .collect();
-    offered.sort_by(|a, b| a.0.name.as_str().cmp(b.0.name.as_str()));
-    offered
+        .filter(move |def| access.allows(def.0.name.as_str()))
 }
 
 /// Keeps each agent's access within this run's tools ([`RunTools`]) and
@@ -586,31 +583,22 @@ pub(crate) fn keep_within_parents(
     if !changed && !removed && !run.as_ref().is_some_and(Res::is_changed) {
         return;
     }
-    // Every agent above is taken within this run's tools too, as its own
-    // access is only set when this pass's commands apply.
-    let above: HashMap<Entity, (ToolAccess, Option<Entity>)> = (agents.iter())
-        .map(|(agent, access, parent)| {
-            let access = access.for_run(run.as_deref());
-            (agent, (access, parent.map(|it| it.parent())))
-        })
-        .collect();
+    // Writes are deferred, so the query itself is the snapshot for every walk.
+    let limit = agents.iter().len();
     let run_changed = run
         .as_ref()
         .is_some_and(|run| run.is_changed() && !run.is_added());
     let names: Vec<&str> = tools.iter().map(|def| def.0.name.as_str()).collect();
-    for (agent, access, _) in &agents {
-        let Some((in_run, parent)) = above.get(&agent) else {
-            continue;
-        };
-        let mut next = *parent;
-        let mut within = in_run.clone();
+    for (agent, access, parent) in &agents {
+        let mut within = access.for_run(run.as_deref());
+        let mut next = parent;
         // A cycle of parents ends once every agent was passed.
-        for _ in 0..above.len() {
-            let Some((upper, parent)) = next.and_then(|up| above.get(&up)) else {
+        for _ in 0..limit {
+            let Some((_, upper, parent)) = next.and_then(|up| agents.get(up.parent()).ok()) else {
                 break;
             };
-            within = within.within(upper);
-            next = *parent;
+            within.inherit(&upper);
+            next = parent;
         }
         // Inserted, so what follows an agent's access sees it change.
         if within != *access {
@@ -629,15 +617,16 @@ pub(crate) fn keep_within_parents(
                 }
             };
             // The run's tools as it started were the user's to give.
+            let in_run = access.for_run(run.as_deref());
             if run_changed {
                 warn(
-                    lost(&access, in_run),
+                    lost(&access, &in_run),
                     "this run's tools leave it out",
                     "this run's tools leave them out",
                 );
             }
             warn(
-                lost(in_run, &within),
+                lost(&in_run, &within),
                 "an agent above it does not have it",
                 "an agent above it does not have them",
             );
@@ -676,15 +665,14 @@ impl ToolStarts<'_, '_> {
             return Err((tool_error(ToolErrorKind::NotFound, why), false));
         };
         let missing = |kind| {
-            let offered = access
-                .map(|access| offered(self.defs.iter(), access, no_program_tools))
-                .unwrap_or_default();
-            let named = offered.iter().any(|def| def.0.name.as_str() == name);
-            let names = offered.iter().map(|def| def.0.name.as_str());
-            (
-                ErrorReport::new(kind, unknown_tool_feedback(name, names)),
-                named,
-            )
+            let names: Vec<_> = access
+                .into_iter()
+                .flat_map(|access| offered(self.defs.iter(), access, no_program_tools))
+                .map(|def| def.0.name.as_str())
+                .collect();
+            let named = names.contains(&name);
+            let why = unknown_tool_feedback(name, names);
+            (ErrorReport::new(kind, why), named)
         };
         let Some((tool, def, serves, hosts_program)) = self
             .tools

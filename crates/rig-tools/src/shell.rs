@@ -140,7 +140,7 @@ impl Shell {
         }
         let timeout = args.timeout_secs.map(Duration::from_secs);
         let shell = self.clone();
-        blocking(move || shell.finish(shell.start(&args)?, timeout)).await
+        blocking(move || shell.run_blocking(args, timeout)).await
     }
 }
 
@@ -187,49 +187,43 @@ impl Tool for Shell {
 }
 
 impl Shell {
-    /// Starts the command `args` names in the workspace, as this shell's
-    /// launcher starts processes, its stdout and stderr in pipes of their
-    /// own.
-    fn start(&self, args: &ShellArgs) -> Result<Process, ToolExecutionError> {
-        let base = self.launcher.cwd.as_deref();
-        let dir = match &args.cwd {
-            Some(dir) => {
-                if self.confine {
-                    self.workspace.place(base, true, dir)?;
-                }
-                Some(
-                    self.workspace
-                        .join(base.unwrap_or(Path::new("")), Path::new(dir)),
-                )
-            }
-            None => base.map(Path::to_path_buf),
-        };
-        let how = Spawn::default();
-        let line = [OsString::from("-c"), OsString::from(&args.command)];
-        self.workspace
-            .spawn(&self.launcher, dir.as_deref(), OsStr::new("sh"), &line, how)
-            .map_err(|error| ToolExecutionError::other(format!("could not run sh: {error}")))
-    }
-
-    /// Waits for `process` to end, at most `timeout`, keeping its output as
-    /// the cut says.
-    fn finish(
-        &self,
-        mut process: Process,
+    /// Starts the command in the workspace with separate output pipes and
+    /// waits at most `timeout`, keeping the output as the cut says.
+    fn run_blocking(
+        self,
+        args: ShellArgs,
         timeout: Option<Duration>,
     ) -> Result<(ShellRun, Option<OutputCut>), ToolExecutionError> {
+        let base = self.launcher.cwd.as_deref();
+        if self.confine
+            && let Some(dir) = &args.cwd
+        {
+            self.workspace.place(base, true, dir)?;
+        }
+        let joined = args.cwd.as_deref().map(|dir| {
+            self.workspace
+                .join(base.unwrap_or(Path::new("")), Path::new(dir))
+        });
+        let dir = joined.as_deref().or(base);
+        let line = [OsString::from("-c"), OsString::from(args.command)];
+        let how = Spawn::default();
+        let mut process = self
+            .workspace
+            .spawn(&self.launcher, dir, OsStr::new("sh"), &line, how)
+            .map_err(|error| ToolExecutionError::other(format!("could not run sh: {error}")))?;
+        drop(line);
         let mut kept = Kept {
-            spill: self.spill.clone(),
+            spill: self.spill,
             cut: self.cut,
-            live: self.live.clone(),
-            filter: self.filter.clone(),
+            live: self.live,
+            filter: self.filter,
             local: process.remote().is_none(),
             ..Kept::default()
         };
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let end = process
             .run(deadline, |line| {
-                kept.push(&line);
+                kept.push(line);
                 true
             })
             .map_err(|error| {
@@ -588,15 +582,19 @@ impl Kept {
     /// Takes `piece` of the output: a whole line goes in at once, one
     /// still being written waits for its end, so a line of one stream is
     /// never split by the other's.
-    fn push(&mut self, piece: &OutputLine) {
-        let text = piece.text();
-        self.written |= !text.is_empty();
+    fn push(&mut self, piece: OutputLine) {
         let [stdout, stderr] = &mut self.held;
-        let line = match piece {
-            OutputLine::Out(_) => stdout,
-            OutputLine::Err(_) => stderr,
+        let (line, bytes) = match piece {
+            OutputLine::Out(bytes) => (stdout, bytes),
+            OutputLine::Err(bytes) => (stderr, bytes),
         };
-        line.push_str(&text);
+        self.written |= !bytes.is_empty();
+        if line.is_empty() {
+            *line = String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        } else {
+            line.push_str(&String::from_utf8_lossy(&bytes));
+        }
         if line.ends_with('\n') || line.len() >= MAX_HELD {
             let line = std::mem::take(line);
             self.line(line);
@@ -773,6 +771,7 @@ impl Kept {
                 ));
             }
             let what = what.join(", and ");
+            let mut spill = None;
             match &self.spilled {
                 Some(Ok((path, _))) => {
                     // The first line cut, from 1, and how many follow it.
@@ -799,6 +798,7 @@ impl Kept {
                          than running the command again]\n",
                         path.display(),
                     ));
+                    spill = Some(path.to_string_lossy().into_owned());
                 }
                 Some(Err(why)) => text.push_str(&format!(
                     "[{what}; the whole output could not be kept, as {why}]\n"
@@ -809,9 +809,7 @@ impl Kept {
                 kept: KeptEnd::Ends,
                 kept_lines,
                 total_lines: self.lines,
-                spill: (self.spilled.as_ref())
-                    .and_then(|spilled| spilled.as_ref().ok())
-                    .map(|(path, _)| path.to_string_lossy().into_owned()),
+                spill,
             });
         }
         let mut next = 0;

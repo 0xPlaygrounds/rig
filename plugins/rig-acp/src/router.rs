@@ -38,7 +38,7 @@ use rig_harness::run::TOOLS;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{oneshot, watch};
 
-use crate::{Pending, Reply, session};
+use crate::{Reply, session};
 
 /// How long a session process may take to end once asked, before it is
 /// killed.
@@ -70,10 +70,10 @@ struct Router {
     sessions: Mutex<HashMap<String, SessionSlot>>,
     /// The saved sessions a load or resume is opening, each done once that
     /// request was answered.
-    opening: Mutex<HashMap<String, Pending>>,
-    /// The client's requests that open or close a session, while their
-    /// task runs.
-    tasks: Pending,
+    opening: Mutex<HashMap<String, watch::Sender<()>>>,
+    /// Each open or close task holds a subscription until it answers.
+    /// Like `opening` and `Child::pending`, only receiver lifetime matters.
+    tasks: watch::Sender<()>,
     /// Set once the router stops: no session opens any more.
     stopping: AtomicBool,
     /// The writer of stdout: a session's output is read only while it
@@ -170,7 +170,7 @@ struct Child {
     /// Done once the process ended and was cleaned up, for every waiter.
     gone: Shared<BoxFuture<'static, ()>>,
     /// The client's requests forwarded to it and not answered yet.
-    pending: Pending,
+    pending: watch::Sender<()>,
 }
 
 /// Locks `mutex`, whatever a panicking holder left.
@@ -309,7 +309,7 @@ impl Router {
         let (stop, stopping) = watch::channel(false);
         let (router, key, session_id) = (self.clone(), id.as_str().to_owned(), id.clone());
         let cleanup_unsaved = reason == StartReason::New;
-        let pending = Pending::new();
+        let pending = watch::Sender::new(());
         let (transport, input) = lines(input, output, self.writer.clone(), self.limit);
         let owed = pending.clone();
         reserve_session(&self.sessions, key.clone(), number);
@@ -492,12 +492,12 @@ impl Router {
                 .cloned()
                 .collect();
             futures::future::join_all(children.iter().map(|child| child.end())).await;
-            if locked(&self.sessions).is_empty() && self.tasks.is_none() {
+            if locked(&self.sessions).is_empty() && self.tasks.is_closed() {
                 return;
             }
             // A session that opened meanwhile, or a task still running.
             tokio::select! {
-                () = self.tasks.none() => {}
+                () = self.tasks.closed() => {}
                 () = tokio::time::sleep(LOOK) => {}
             }
         }
@@ -519,7 +519,7 @@ async fn forward(
     ready: oneshot::Sender<ConnectionTo<Agent>>,
     stopping: watch::Receiver<bool>,
     input: Input,
-    owed: Pending,
+    owed: watch::Sender<()>,
 ) -> Result<(), Error> {
     Client
         .builder()
@@ -549,7 +549,7 @@ async fn forward(
                 }
                 () = cx.incoming_closed() => {}
             }
-            owed.none().await;
+            owed.closed().await;
             Ok(())
         })
         .await
@@ -710,14 +710,14 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
         .on_receive_request(
             async |request: acp::CloseSessionRequest, responder, cx| {
                 let router = router.clone();
-                let held = Some(router.tasks.hold());
-                let reply = Reply::owed(responder, Ok(acp::CloseSessionResponse::new()), held);
+                let held = router.tasks.subscribe();
+                let reply = Reply::close(responder).hold(held);
                 cx.spawn(async move {
                     // A stopped process may never finish opening or acknowledge close.
                     let key = request.session_id.0.as_ref();
                     let opening = locked(&router.opening).get(key).cloned();
                     if let Some(opening) = opening {
-                        tokio::time::timeout(router.grace, opening.none())
+                        tokio::time::timeout(router.grace, opening.closed())
                             .await
                             .ok();
                     }
@@ -765,10 +765,10 @@ fn forward_request<Request>(
 where
     Request: agent_client_protocol::JsonRpcRequest + Send + 'static,
 {
-    let held = Some(child.pending.hold());
+    let held = child.pending.subscribe();
     // The client's cancel of its request reaches the session.
     let cancelled = responder.cancellation();
-    let owed = Reply::owed(responder, Err(crate::ended()), held);
+    let owed = Reply::new(responder).hold(held);
     child
         .cx
         .prepare_request(request)
@@ -804,14 +804,16 @@ where
     if router.stopping.load(Ordering::SeqCst) {
         return responder.respond_with_error(internal("rig acp is stopping: it opens no session"));
     }
-    let held = router.tasks.hold();
+    let held = router.tasks.subscribe();
     let opening = if let Some(key) = &saved {
         let mut opening = locked(&router.opening);
         let std::collections::hash_map::Entry::Vacant(slot) = opening.entry(key.to_string()) else {
             return responder
                 .respond_with_error(invalid(format!("session {key} is already being opened")));
         };
-        Some(slot.insert(Pending::new()).hold())
+        let (pending, held) = watch::channel(());
+        slot.insert(pending);
+        Some(held)
     } else {
         None
     };
@@ -962,7 +964,7 @@ pub(crate) fn install(app: &mut App) {
         client: Mutex::new(None),
         sessions: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
-        tasks: Pending::new(),
+        tasks: watch::Sender::new(()),
         stopping: AtomicBool::new(false),
         writer: writer.clone(),
         limit: crate::LineLimit::of(app.world()),

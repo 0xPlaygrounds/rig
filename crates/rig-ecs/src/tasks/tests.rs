@@ -5,7 +5,7 @@ use bevy_ecs::prelude::*;
 use bevy_tasks::TaskPool;
 use rig_core::tool::CancelScope;
 
-use super::{Draining, Running, STREAM_ITEMS, Wake, poll_drains};
+use super::{Done, Draining, Running, STREAM_ITEMS, Wake, finish, poll_drains};
 
 /// The warnings logged, such as a command's on an entity gone.
 struct Warnings(Mutex<Vec<String>>);
@@ -26,6 +26,47 @@ impl log::Log for Warnings {
     }
 
     fn flush(&self) {}
+}
+
+#[test]
+fn stream_items_precede_removal_but_a_task_output_follows_it() {
+    #[derive(Resource, Default)]
+    struct Seen(Vec<(u8, bool)>);
+    let mut world = World::new();
+    world.init_resource::<Seen>();
+    world.add_observer(
+        |item: On<Insert<Done<u8>>>,
+         jobs: Query<(&Done<u8>, Has<Running>)>,
+         mut seen: ResMut<Seen>| {
+            if let Ok((done, running)) = jobs.get(item.entity) {
+                seen.0.push((done.0, running));
+            }
+        },
+    );
+    let pool = TaskPool::new();
+    let wake = Wake::default();
+    let task = world
+        .spawn(Running::spawn(&pool, &wake, async { 1_u8 }))
+        .id();
+    let stream = world
+        .spawn(Running::stream(
+            &pool,
+            &wake,
+            futures::stream::iter([2_u8, 3]),
+        ))
+        .id();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while [task, stream]
+        .iter()
+        .any(|&id| world.get::<Running>(id).is_some())
+    {
+        assert!(Instant::now() < deadline);
+        assert!(world.run_system_cached(finish::<()>).is_ok());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut seen = world.resource_mut::<Seen>();
+    seen.0.sort_unstable();
+    assert_eq!(seen.0, [(1, false), (2, true), (3, true)]);
 }
 
 #[test]

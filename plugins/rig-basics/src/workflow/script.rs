@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_channel::Sender;
 use serde_json::json;
 
-use super::{Delivery, JoinError, Limits, Port, Reply, Request, Workflow, live, lock};
+use super::{Evidence, JoinError, Limits, Port, Reply, Request, Workflow, live, lock};
 
 pub(super) fn scripted(limits: Limits) -> (Workflow, Script) {
     let script = Script::default();
@@ -57,9 +57,9 @@ impl Script {
         Ok(role)
     }
 
-    pub(super) async fn deliver(&self, request: Request) -> Result<Delivery, JoinError> {
+    pub(super) async fn deliver(&self, request: Request) -> Result<Evidence, JoinError> {
         let (answer, answered) = async_channel::bounded(1);
-        let handle = format!("script:{}", request.role);
+        let role = request.role.clone();
         {
             let mut driver = lock(&self.0);
             driver.pending.insert(request.role.clone(), answer);
@@ -69,6 +69,7 @@ impl Script {
             .recv()
             .await
             .map_err(|_| JoinError::InvalidReport)??;
-        live::decode(&json!({"handle":handle,"text":text}).to_string())
+        let handle = format!("script:{role}");
+        live::decode(role, &json!({"handle":handle,"text":text}).to_string())
     }
 }

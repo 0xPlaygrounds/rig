@@ -39,18 +39,23 @@ fn a_saved_session_is_one_session_s_at_a_time_and_not_found_while_it_answers() {
 
     // One whose program is answering.
     let answering = kept(&root, &record(false));
-    assert!(find(&root, |_, _| true).is_none());
+    assert!(find(&root, |_, _| Some(())).is_none());
 
     let stands = kept(&root, &record(true));
     let found = find(&root, |record, stands| {
-        record.session == "s1" && stands.seen == 1
+        (record.session == "s1" && stands.seen == 1).then_some(stands.seen)
     });
-    assert_eq!(found.as_ref().map(|(dir, _)| dir.path()), Some(&*stands));
+    assert_eq!(
+        found
+            .as_ref()
+            .map(|(dir, name, seen)| (dir.path(), name.as_str(), *seen)),
+        Some((stands.as_path(), "s1", 1))
+    );
     // A session works in it now: no other goes on from it.
-    assert!(find(&root, |_, _| true).is_none());
+    assert!(find(&root, |_, _| Some(())).is_none());
     drop(found);
-    assert!(find(&root, |_, _| false).is_none());
-    assert!(find(&root, |_, _| true).is_some());
+    assert!(find(&root, |_, _| None::<()>).is_none());
+    assert!(find(&root, |_, _| Some(())).is_some());
 
     // What a process that is gone left unkept, an unreadable/outdated record,
     // and any unlocked unresumable record are removed; a resumable kept

@@ -291,7 +291,7 @@ fn split_turn_start(messages: &[Arc<Message>], start: usize, first_kept: usize) 
 }
 
 /// A compaction ready to summarize ([`prepare_compaction`]).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompactionPreparation {
     /// Every message the summary replaces, as the conversation holds them now: all before the
     /// first one kept, earlier summaries included.

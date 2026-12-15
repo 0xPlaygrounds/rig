@@ -25,9 +25,11 @@ use crate::message::{
     ToolResult, UserContent,
 };
 use crate::operation::{Block, CallFragment, Completion, Finish};
+use crate::providers::internal::chat::{nonempty, take_array};
 use crate::providers::internal::wire::classify_chat_completions_value;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::providers::internal::{object, set_fields};
+use crate::providers::openai::stated;
 use crate::wire::reply::Note;
 use crate::wire::{Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame};
 use finish::{envelope_message, finish_reason, native_finish_reason, provider_error_envelope};
@@ -273,7 +275,7 @@ impl Chat {
         Ok(set_fields([
             ("model", Some(Value::String(model))),
             ("messages", Some(Value::Array(messages))),
-            ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
+            ("tools", nonempty(tools)),
             ("tool_choice", tool_choice),
             ("temperature", request.temperature.map(Value::from)),
             ("max_tokens", request.max_tokens.map(Value::from)),
@@ -559,25 +561,22 @@ fn call_item(call: &ToolCall, replay: Replay<'_>, ids: &WireIds, custom: &[&str]
             declared
         }
     };
-    let id = ids.spell(&call.id);
-    item.insert("id".to_owned(), Value::String(id));
-    let (slot, key, value) = if custom {
+    if !custom {
+        let arguments = Value::String(call.function.arguments_json());
+        return crate::providers::internal::chat::call_item(item, call, ids, arguments);
+    }
+    item.insert("id".to_owned(), Value::String(ids.spell(&call.id)));
+    if let Some(Value::Object(fields)) =
+        crate::wire::document::slot(&mut item, "custom", Value::Object)
+    {
         let input = call
             .function
             .arguments
             .get("input")
-            .map(value_to_json_cow)
-            .unwrap_or_default()
-            .into_owned();
-        ("custom", "input", input)
-    } else {
-        let arguments = serde_json::to_string(&call.function.arguments).unwrap_or_default();
-        ("function", "arguments", arguments)
-    };
-    if let Some(Value::Object(fields)) = crate::wire::document::slot(&mut item, slot, Value::Object)
-    {
+            .map(crate::json_utils::value_to_json_string)
+            .unwrap_or_default();
         fields.insert("name".to_owned(), Value::from(name));
-        fields.insert(key.to_owned(), Value::String(value));
+        fields.insert("input".to_owned(), Value::String(input));
     }
     Value::Object(item)
 }
@@ -664,17 +663,24 @@ fn finalize_mistral(map: &mut Map<String, Value>) {
 /// and an image keeps only its `image_url`, for every chunk forbids unknown
 /// keys. A part the conversion does not emit stays as it is.
 fn mistral_chunk(part: &mut Value) {
-    let field = |pointer: &str| part.at(pointer).and_then(Value::as_str);
+    let field = |part: &mut Value, path: &str| {
+        part.pointer_mut(path)
+            .filter(|field| field.is_string())
+            .map(Value::take)
+            .unwrap_or_default()
+    };
     *part = match part.str("type") {
-        Some("image_url") => {
-            json!({"type": "image_url", "image_url": part.get("image_url")})
+        Some("image_url") => object! {
+            "type": "image_url", "image_url": part.get_mut("image_url").map(Value::take).unwrap_or_default()
+        },
+        Some("input_audio") => {
+            object! {"type": "input_audio", "input_audio": field(part, "/input_audio/data")}
         }
-        Some("input_audio") => json!({"type": "input_audio",
-            "input_audio": field("/input_audio/data")}),
-        Some("file") => match field("/file/file_data") {
-            Some(data) => json!({"type": "document_url", "document_url": data,
-                "document_name": field("/file/filename")}),
-            None => json!({"type": "file", "file_id": field("/file/file_id")}),
+        Some("file") => match field(part, "/file/file_data") {
+            Value::Null => object! {"type": "file", "file_id": field(part, "/file/file_id")},
+            data => {
+                object! {"type": "document_url", "document_url": data, "document_name": field(part, "/file/filename")}
+            }
         },
         _ => return,
     };
@@ -1039,7 +1045,7 @@ fn opaque_call(call: &Value) -> bool {
 }
 
 fn thinking_part(text: String) -> Value {
-    let part = object! {"type": "text", "text": text};
+    let part = Route::Chat.text_part(text);
     object! {"type": "thinking", "thinking": Value::Array(vec![part])}
 }
 
@@ -1120,44 +1126,36 @@ impl ChatDecoder {
 
     /// Absorb the metadata every frame carries, and take its primary choice.
     /// Usage is the frame's, or its choice's where Moonshot reports it.
-    fn absorb<'f>(&mut self, frame: &'f Value) -> Option<&'f Value> {
+    fn absorb(&mut self, mut frame: Value) -> Option<Value> {
         // Every chunk restates these; each is stored only when it changes.
         keep_text(&mut self.response_id, frame.str("id"));
         keep_text(&mut self.response_model, frame.str("model"));
         // `n > 1` streams interleave candidates told apart only by
         // `choices[].index`; candidate 0 is the turn, as in a whole reply.
-        let choice = frame
-            .arr("choices")
-            .iter()
+        let choice = take_array(&mut frame, "choices")
             .find(|choice| wire_index(choice).unwrap_or_default() == 0);
-        if let Some(usage) = frame.at("/usage").or_else(|| choice?.at("/usage")) {
+        if let Some(usage) = frame.at("/usage").or_else(|| choice.as_ref()?.at("/usage")) {
             self.usage = Some(normalized_usage(usage, &self.quirks));
         }
         if frame.at("/cost").is_some() {
-            self.reply_cost = reported::reply_cost(frame);
+            self.reply_cost = reported::reply_cost(&frame);
         }
         for key in reported::REPLY_FIELDS {
-            if let Some(value) = frame.get(key).filter(|value| !value.is_null())
-                && self.reply_fields.get(key) != Some(value)
+            if let Some(value) = frame.get_mut(key).filter(|value| !value.is_null())
+                && self.reply_fields.get(key) != Some(&*value)
             {
-                self.reply_fields.insert(key.to_owned(), value.clone());
+                self.reply_fields.insert(key.to_owned(), value.take());
             }
         }
         let choice = choice?;
         // A gateway's upstream-native reason is consulted only when the
         // normalized field is absent or empty (OpenRouter's precedence).
-        let reason = match choice
-            .str("finish_reason")
-            .filter(|reason| !reason.is_empty())
+        if let Some(reason) = stated(&choice, "finish_reason") {
+            self.finish = Some(finish_reason(reason, &self.quirks));
+        } else if self.quirks.native_finish_reason
+            && let Some(reason) = stated(&choice, "native_finish_reason")
         {
-            Some(reason) => Some(finish_reason(reason, &self.quirks)),
-            None => choice
-                .str("native_finish_reason")
-                .filter(|reason| self.quirks.native_finish_reason && !reason.is_empty())
-                .map(native_finish_reason),
-        };
-        if let Some(reason) = reason {
-            self.finish = Some(reason);
+            self.finish = Some(native_finish_reason(reason));
         }
         Some(choice)
     }
@@ -1167,14 +1165,13 @@ impl ChatDecoder {
     /// images and calls.
     fn delta(
         &mut self,
-        delta: &Value,
+        delta: &mut Value,
         whole: bool,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        let text = |key| delta.str(key).filter(|text| !text.is_empty());
         if let Some((key, text)) = REASONING_TEXT_KEYS
             .into_iter()
-            .find_map(|key| Some((key, text(key)?)))
+            .find_map(|key| Some((key, stated(delta, key)?)))
         {
             self.reason(text, out)?;
             self.reasoning_field.get_or_insert(key);
@@ -1189,36 +1186,30 @@ impl ChatDecoder {
         if let Some(id) = delta.at("/audio/id") {
             self.audio_id = Some(id.clone());
         }
-        match delta.get("content") {
+        match delta.get_mut("content").map(Value::take) {
             Some(Value::Array(parts)) => {
                 for part in parts {
                     self.part(part, out)?;
                 }
             }
             Some(part @ Value::Object(_)) => self.part(part, out)?,
-            _ => {
-                if let Some(text) = text("content").or_else(|| text("refusal")).or_else(|| {
-                    delta
-                        .get("audio")?
-                        .str("transcript")
-                        .filter(|text| !text.is_empty())
-                }) {
+            content => {
+                let text = content
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| stated(delta, "refusal"))
+                    .or_else(|| stated(delta.get("audio")?, "transcript"));
+                if let Some(text) = text {
                     self.write(Writing::Text, text, out)?;
                 }
             }
         }
-        for image in delta.arr("images") {
+        for image in take_array(delta, "images") {
             self.image(image, out)?;
         }
-        // Only the stream names a call's position. In a whole message it
-        // is the array position, irrespective of any index stated on it.
-        for (position, call) in delta.arr("tool_calls").iter().enumerate() {
-            let index = if whole && call.is_object() {
-                Some(position)
-            } else {
-                wire_index(call).and_then(|index| usize::try_from(index).ok())
-            };
-            self.call(call, index, out)?;
+        for (position, call) in take_array(delta, "tool_calls").enumerate() {
+            self.call(call, whole.then_some(position), out)?;
         }
         self.turn_citations.extend(
             delta
@@ -1319,7 +1310,7 @@ impl ChatDecoder {
     }
 
     /// Untagged text is text. Unknown parts survive as replayable items.
-    fn part(&mut self, part: &Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
+    fn part(&mut self, part: Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
         let text = |key| part.str(key).unwrap_or_default();
         match part.str("type") {
             Some("text") => self.write(Writing::Text, text("text"), out),
@@ -1338,21 +1329,21 @@ impl ChatDecoder {
             Some("image_url") => self.image(part, out),
             _ => {
                 self.close_writing(out)?;
-                if let Some(citation) = reported::reference(part) {
+                if let Some(citation) = reported::reference(&part) {
                     match self.last_text {
                         Some(text) => out.cite(text, citation),
                         None => self.turn_citations.push(citation),
                     }
                 }
                 let index = out.fresh_index();
-                out.whole(index, Block::Opaque { replay: true }, part.clone(), "")
+                out.whole(index, Block::Opaque { replay: true }, part, "")
             }
         }
     }
 
     /// One image the model produced, an `image_url` part, whole: a data URL
     /// becomes base64 data, any other URL stays a URL.
-    fn image(&mut self, part: &Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
+    fn image(&mut self, part: Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
         use crate::message::{Image, ImageMediaType};
         let url = part
             .at("/image_url/url")
@@ -1363,20 +1354,15 @@ impl ChatDecoder {
             .strip_prefix("data:")
             .and_then(|rest| rest.split_once(";base64,"));
         let mut image = Image::default();
-        let data = match inline {
-            Some((mime, data)) => {
-                image.data = Source::Base64(String::new());
-                image.media_type = ImageMediaType::from_mime_type(mime);
-                data
-            }
-            None => {
-                image.data = Source::Url(url.to_owned());
-                ""
-            }
-        };
+        if let Some((mime, data)) = inline {
+            image.data = Source::Base64(data.to_owned());
+            image.media_type = ImageMediaType::from_mime_type(mime);
+        } else {
+            image.data = Source::Url(url.to_owned());
+        }
         self.close_writing(out)?;
         let index = out.fresh_index();
-        out.whole(index, Block::Image(image), part.clone(), data)
+        out.whole(index, Block::Image(image), part, "")
     }
 
     /// One tool-call fragment. It goes to the call at its wire index, where
@@ -1388,12 +1374,18 @@ impl ChatDecoder {
     /// item.
     fn call(
         &mut self,
-        call: &Value,
-        index: Option<usize>,
+        call: Value,
+        position: Option<usize>,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
         self.close_writing(out)?;
-        let delta = CallDelta::read(call).normalized();
+        // Only a stream names its indices. A whole message uses array order.
+        let index = if position.is_some() {
+            position.filter(|_| call.is_object())
+        } else {
+            wire_index(&call).and_then(|i| usize::try_from(i).ok())
+        };
+        let delta = CallDelta::read(&call).normalized();
         let id = delta.id.as_deref();
         let at = match index {
             Some(index) => index,
@@ -1411,7 +1403,7 @@ impl ChatDecoder {
         let open = match self.calls.iter_mut().find(|open| open.at == at) {
             Some(open) => open,
             None => {
-                let opaque = opaque_call(call);
+                let opaque = opaque_call(&call);
                 if opaque {
                     out.open(at, Block::Opaque { replay: false }, Value::Null)?;
                 }
@@ -1423,12 +1415,15 @@ impl ChatDecoder {
             }
         };
         keep_text(&mut open.id, id);
-        let arguments = delta.arguments.map(value_to_json_cow);
-        if let Some(fragment) = arguments.as_deref() {
-            open.arguments.push_str(fragment);
-            open.completeness.push(fragment);
-        }
         if !open.opaque {
+            let arguments = delta.arguments.map(value_to_json_cow);
+            // Whole calls never need the anonymous continuation probe.
+            if position.is_none()
+                && let Some(fragment) = arguments.as_deref()
+            {
+                open.arguments.push_str(fragment);
+                open.completeness.push(fragment);
+            }
             out.fragment(
                 Some(at),
                 CallFragment {
@@ -1439,12 +1434,16 @@ impl ChatDecoder {
             )?;
         }
         out.edit(at, |item| {
-            if !item.is_object() {
-                *item = Value::Object(Map::new());
-            }
-            if let (Value::Object(item), Some(fields)) = (item, call.as_object()) {
-                // The index orders the stream; the call it assembles has none.
+            // The first fragment is already the native, except for its stream index.
+            let mut fields = match call {
+                Value::Object(fields) => fields,
+                _ => Map::new(),
+            };
+            if let Value::Object(item) = item {
                 merge_fields(item, fields.iter().filter(|(key, _)| *key != "index"));
+            } else {
+                remove_preserving_order(&mut fields, "index");
+                *item = Value::Object(fields);
             }
         })
     }
@@ -1473,14 +1472,16 @@ impl ChatDecoder {
                     let custom = item.at("/custom/input").cloned();
                     input = Some(custom.unwrap_or_else(|| Value::from("")));
                 }
-                complete = match item.at("/function/arguments") {
-                    // Blank text reads as `{}`, but under the limit it is a
-                    // call cut before its arguments.
-                    Some(Value::String(text)) if cut && text.trim().is_empty() => false,
-                    Some(Value::String(text)) => is_whole_object(text),
-                    Some(arguments) => arguments.is_object(),
-                    None => input.is_some(),
-                };
+                // At a normal end even malformed arguments are final. The
+                // writer parses them when closing, so don't parse them twice.
+                complete = (all && !cut)
+                    || match item.at("/function/arguments") {
+                        Some(Value::String(text)) => {
+                            (!cut || !text.trim().is_empty()) && is_whole_object(text)
+                        }
+                        Some(arguments) => arguments.is_object(),
+                        None => input.is_some(),
+                    };
             })?;
             if !all && !complete {
                 waiting.push(call);
@@ -1630,12 +1631,12 @@ impl Decoder<Completion> for ChatDecoder {
         match event {
             ChatEvent::Chunk(frame) => {
                 self.chunked = true;
-                let choice = self.absorb(&frame);
+                let choice = self.absorb(frame);
                 if self.usage.is_some() {
                     out.usage(self.reported_usage());
                 }
-                if let Some(choice) = choice {
-                    if let Some(delta) = choice.get("delta").filter(|delta| delta.is_object()) {
+                if let Some(mut choice) = choice {
+                    if let Some(delta) = choice.get_mut("delta").filter(|delta| delta.is_object()) {
                         self.delta(delta, false, &mut out)?;
                     }
                     // Text, reasoning and incomplete calls may continue after a finish reason.
@@ -1646,12 +1647,14 @@ impl Decoder<Completion> for ChatDecoder {
                 Ok(Flow::More)
             }
             ChatEvent::Whole(frame) => {
-                let Some(choice) = self.absorb(&frame) else {
+                let Some(mut choice) = self.absorb(frame) else {
                     return Err(ProviderError::Response(
                         "Response contained no choices".to_owned(),
                     ));
                 };
-                let Some(message) = choice.get("message").filter(|message| message.is_object())
+                let Some(message) = choice
+                    .get_mut("message")
+                    .filter(|message| message.is_object())
                 else {
                     return Err(ProviderError::Response(
                         "Response did not contain a valid message or tool call".to_owned(),

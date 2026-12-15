@@ -221,13 +221,7 @@ pub(crate) async fn call_model(
         .call(agent.request(prompt, history))
         .await
         .expect("gemini completion should succeed");
-    ModelTurn::new(
-        response.head(),
-        response.choice.clone(),
-        response.usage,
-        policy.clone(),
-        response.raw.clone(),
-    )
+    ModelTurn::from_response(response, policy.clone())
 }
 
 pub(crate) fn assistant_tool_call_names(message: &Message) -> Vec<String> {

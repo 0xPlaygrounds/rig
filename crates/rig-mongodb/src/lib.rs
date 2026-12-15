@@ -448,9 +448,7 @@ where
 
         results
             .into_iter()
-            .map(|(score, id, doc)| {
-                P::project(score, id, || Ok(rig_core::json_utils::from_value(&doc)?))
-            })
+            .map(|(score, id, doc)| P::project_json(score, id, || Ok(doc)))
             .collect()
     }
 }

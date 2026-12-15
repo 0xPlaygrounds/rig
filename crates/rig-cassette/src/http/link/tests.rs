@@ -2397,7 +2397,7 @@ fn the_player_reads_a_burst_in_linear_work() {
         };
         let read = (0..burst).filter(read).count();
         let closed = player.send(&Frame::Close(None)).is_ok();
-        assert!(asked && closed && read == burst && player.unplayed().is_empty());
+        assert!(asked && closed && read == burst && player.unplayed().next().is_none());
         player::STEPS.get()
     };
     let (short, long) = (work(500), work(2_000));
@@ -2480,10 +2480,6 @@ fn cancelled_player_stops_delivering_and_keeps_unplayed_entries() {
     player.cancel();
     assert_eq!(player.due(), Due::Done);
     assert_eq!(player.take(), Err(()));
-    let unplayed: Vec<_> = player
-        .unplayed()
-        .into_iter()
-        .map(|place| place.entry)
-        .collect();
+    let unplayed: Vec<_> = player.unplayed().map(|place| place.entry).collect();
     assert_eq!(unplayed, vec![1, 2]);
 }

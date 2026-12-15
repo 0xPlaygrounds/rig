@@ -663,6 +663,15 @@ fn a_mapping_cannot_defer_to_a_raw_key() {
     );
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].contains("options::param"), "{findings:?}");
+    let findings = guarded(
+        "use crate::completion::options::{any_param as has, OptionFields};
+         fn map(request: &CompletionRequest, fields: OptionFields<'_>) {
+             let OptionFields { reasoning, stop } = fields;
+             let raw = has(self, request, [\"input\"]);
+         }",
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("options::any_param"), "{findings:?}");
     assert!(
         guarded(
             "use crate::completion::options;

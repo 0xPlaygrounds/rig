@@ -58,8 +58,7 @@ the minimal library and the agent adapter.
 ## Effect logs and runtime integration
 
 `rig_cassette::effect_log` owns `EffectLog`, `EffectLogRecorder`,
-`EffectLogReplayer`, `RequestCheck`, header validation and stable hashing. The
-log wire format and fingerprint inputs are unchanged.
+`EffectLogReplayer`, `RequestCheck`, header validation and stable hashing.
 The recorder implements `rig_core::serve::Recorder`; the replayer implements
 the ordinary core handler interface.
 
@@ -79,11 +78,14 @@ Conflicting declarations are rejected. Callers reapply executable middleware.
 Inferred descriptors for logs without declarations cannot establish verified
 program compatibility.
 
-The shared replayer supplies exchanges and event sequences. Without retained
-stream items, replay cannot prove exact partial state. Stream error positions
-preserve ordering even around a final event; a folded outcome cannot
-reconstruct that order. Empty metadata is omitted, and logs without error
-positions cannot prove the original error-item sequence.
+Drain the stream before taking a recording. With stream events retained,
+`items_after_done` counts successful items after the first successful `Done`.
+It is omitted when there are none. Error positions count items and errors,
+not `Done` or the origin. Older logs with no boundary replay a successful
+`Done` just before the first error, or after the last item if there was no
+error. The exact boundary cannot be recovered from those logs. Use an updated
+reader for recordings with a tail. An event log is not a transport recording:
+extra terminal frames and intermediate usage updates are not captured.
 
 For a classic agent, enable `agent`, retain an `EffectLogRecorder`, and pass a
 clone to `AgentBuilder::record_to`. Use `keeping_stream_events()` instead of

@@ -448,7 +448,7 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
     fn hand_over(self, now: At, run: Run, why: Why, next: Next<P::Lane>) -> Act<'a, P, E> {
         if let Phase::Gone(gone) = *self.phase {
             // Nothing can take what a link that is gone was owed.
-            let owed = self.tx.lanes.pending(true) > 0 || self.tx.close.owes_status();
+            let owed = self.tx.lanes.holds_reliable() || self.tx.close.owes_status();
             return self.ended(verdict(How::Gone { gone, owed }));
         }
         // A close past its bound is over before anything more is handed over, opened or shut down.

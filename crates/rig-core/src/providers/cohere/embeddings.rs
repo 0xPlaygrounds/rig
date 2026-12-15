@@ -10,8 +10,8 @@
 
 use crate::error::{EncodeError, ProviderError};
 use crate::operation::{Embedding, ImageEmbedding};
-use crate::providers::internal::credential_header;
 use crate::providers::internal::wire::classify_reply_or_message_envelope;
+use crate::providers::internal::{credential_header, object};
 use crate::wire::{Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -128,7 +128,7 @@ impl Wire for Embeddings {
     }
 
     fn encode(&self, texts: Vec<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
-        let body = crate::providers::internal::object! {
+        let body = object! {
             "model": self.model.as_str(),
             "texts": texts,
             "input_type": self.input_type.as_str(),
@@ -145,7 +145,7 @@ impl Wire for Embeddings {
                 // Cohere's `/v1/embed` reply names no model.
                 Ok(crate::embeddings::EmbeddingResponse {
                     response_id: Some(reply.id),
-                    usage: usage_of(reply.meta.as_ref()),
+                    usage: usage_of(reply.meta),
                     ..crate::embeddings::EmbeddingResponse::from_vectors(reply.embeddings)
                 })
             },
@@ -186,12 +186,13 @@ impl Wire for ImageEmbeddings {
             )));
         };
         let media_type = validate_image(image)?;
-        let body = serde_json::json!({
+        let body = object! {
             "model": EMBED_ENGLISH_V3,
-            "images": [image_data_url(image, media_type)],
+            "images": vec![image_data_url(image, media_type)],
             "input_type": "image",
-            "embedding_types": ["float"],
-        });
+            "embedding_types": vec!["float"],
+        };
+        drop(images);
         self.provider.embed(body)
     }
 
@@ -211,7 +212,7 @@ impl Wire for ImageEmbeddings {
                 // The fold names the input: an image has no text, and its bytes
                 // must never travel back in a response.
                 Ok(crate::embeddings::EmbeddingResponse {
-                    usage: usage_of(reply.meta.as_ref()),
+                    usage: usage_of(reply.meta),
                     response_id: reply.id,
                     ..crate::embeddings::EmbeddingResponse::from_vectors(reply.embeddings.values)
                 })
@@ -221,12 +222,6 @@ impl Wire for ImageEmbeddings {
 }
 
 const MAX_IMAGE_BYTES: usize = 5_000_000;
-
-/// The usage a reply's `meta` bills, or none.
-fn usage_of(meta: Option<&Meta>) -> crate::completion::Usage {
-    meta.map(|meta| meta.billed_units.to_usage())
-        .unwrap_or_default()
-}
 
 /// One `/v1/embed` reply, as far as rig reads it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -275,24 +270,20 @@ pub struct FloatEmbeddings {
     pub values: Vec<Vec<f64>>,
 }
 
-impl BilledUnits {
-    /// Maps the billed token counters straight through; `total_tokens` is
-    /// the sum of whichever counters Cohere sent (an embed bills input only,
-    /// so it reports `input_tokens` and `total_tokens`, no `output_tokens`).
-    pub(super) fn to_usage(&self) -> crate::completion::Usage {
-        let input_tokens = self.input_tokens.map(u64::from);
-        let output_tokens = self.output_tokens.map(u64::from);
-        let total_tokens = match (input_tokens, output_tokens) {
-            (None, None) => None,
-            (input, output) => Some(input.unwrap_or(0) + output.unwrap_or(0)),
-        };
-        crate::completion::Usage {
-            input_tokens,
-            output_tokens,
-            total_tokens,
-            ..Default::default()
-        }
-    }
+/// Sum whichever billed counters `meta` reports. An embed normally bills
+/// only input. Without either counter the total is unknown, not zero.
+fn usage_of(meta: Option<Meta>) -> crate::completion::Usage {
+    let billed = meta.map(|meta| meta.billed_units).unwrap_or_default();
+    let input = billed.input_tokens.map(u64::from);
+    let output = billed.output_tokens.map(u64::from);
+    let total = match (input, output) {
+        (None, None) => None,
+        _ => Some(input.unwrap_or_default() + output.unwrap_or_default()),
+    };
+    crate::completion::Usage::new()
+        .input_tokens(input)
+        .output_tokens(output)
+        .total_tokens(total)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -317,7 +308,10 @@ pub(super) fn validate_image(bytes: &[u8]) -> Result<&'static str, EncodeError> 
 }
 
 pub(super) fn image_data_url(bytes: &[u8], media_type: &str) -> String {
-    format!("data:{media_type};base64,{}", STANDARD.encode(bytes))
+    let mut url = format!("data:{media_type};base64,");
+    url.reserve_exact(base64::encoded_len(bytes.len(), true).unwrap_or_default());
+    STANDARD.encode_string(bytes, &mut url);
+    url
 }
 
 #[cfg(test)]

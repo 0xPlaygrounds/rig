@@ -158,11 +158,7 @@ impl Peer {
                 self.stack.tick(now)?;
             }
             let mut cx = Context::from_waker(&self.fan_waker);
-            if let Poll::Ready(read) = self.stack.receive(&mut cx, now) {
-                read?;
-                continue;
-            }
-            if due {
+            if self.stack.receive(&mut cx, now)?.is_ready() || due {
                 continue;
             }
             if !self.stack.alive() {

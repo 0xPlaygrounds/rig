@@ -13,7 +13,10 @@ use rig_core::{
     vector_store::{
         Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
         VectorSearchResult, VectorStoreError,
-        request::{DynamicSearchFilter, Filter, FilterError, SearchFilter, VectorSearchRequest},
+        request::{
+            DynamicSearchFilter, Filter, FilterError, InfixFilter, SearchFilter,
+            VectorSearchRequest,
+        },
     },
     wasm_compat::WasmCompatSend,
 };
@@ -156,27 +159,15 @@ impl std::fmt::Display for SurrealSearchFilter {
     }
 }
 
-impl SearchFilter for SurrealSearchFilter {
-    type Value = Value;
+impl InfixFilter for SurrealSearchFilter {
+    type Operand = Value;
 
-    fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("{} = {}", key.as_ref(), value.to_sql()))
+    fn compare(key: impl AsRef<str>, op: &'static str, value: Self::Operand) -> Self {
+        Self(format!("{} {op} {}", key.as_ref(), value.to_sql()))
     }
 
-    fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("{} > {}", key.as_ref(), value.to_sql()))
-    }
-
-    fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("{} < {}", key.as_ref(), value.to_sql()))
-    }
-
-    fn and(self, rhs: Self) -> Self {
-        Self(format!("({self}) AND ({rhs})"))
-    }
-
-    fn or(self, rhs: Self) -> Self {
-        Self(format!("({self}) OR ({rhs})"))
+    fn join(self, op: &'static str, rhs: Self) -> Self {
+        Self(format!("({self}) {op} ({rhs})"))
     }
 }
 

@@ -62,13 +62,15 @@ use crate::http_client::{NoBody, Request};
 use crate::live::encode;
 use crate::live::{
     Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
-    ErrorMatch, ErrorPolicy, InputTrack, InputTrackState, LiveCapabilities, LiveChannel,
-    LiveControl, LiveError, LiveEvent, LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia,
-    LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, RawFrame, Receipt, Receipts,
-    Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError, SilenceLevel, Stop, TrackAt,
-    TranscriptFilter, UtteranceTracker, Utterances, Voice, closed, contains_token, decode,
-    encode_audio_frame, filter_fragment, parse_object, send, send_mic_frame_until, text,
+    ErrorMatch, ErrorPolicy, FilteredFragment, InputTrack, InputTrackState, LiveCapabilities,
+    LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane, LiveLimits, LiveMachine,
+    LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, RawFrame,
+    Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError,
+    SilenceLevel, Stop, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, closed,
+    contains_token, decode, encode_audio_frame, filter_fragment, parse_object, send,
+    send_mic_frame_until, text,
 };
+use crate::providers::internal::object;
 use crate::session::{Input, Machine, Tx};
 
 mod types;
@@ -426,7 +428,7 @@ impl GptLive {
             )
         })?;
         let (session, backend_history) =
-            start_with_history::<LiveChannel>(&setup, &self.config, DEFAULT_FORMAT)?;
+            start_with_history::<LiveChannel>(setup, &self.config, DEFAULT_FORMAT)?;
         let mut machine = GptLive::on_wire(
             None,
             self.config,
@@ -777,7 +779,7 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
 
 impl Voice for GptLive {
     fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
-        validate_setup(setup, &GptConfig::default())
+        GptLive::validate(setup)
     }
 
     fn input_format(&self) -> AudioFormat {
@@ -873,10 +875,10 @@ impl<W: LiveWire> GptLive<W> {
                 // request before the session started is refused.
                 if let Some(setup) = self.setup.take() {
                     let (session, backend_history) =
-                        start_with_history::<W>(&setup, &self.config, self.input_track.format())
+                        start_with_history::<W>(setup, &self.config, self.input_track.format())
                             .map_err(|err| ProviderError::request(err.to_string()))?;
                     self.backend_history = backend_history;
-                    send(out, json!({"type": "session.start", "session": session}))?;
+                    send(out, object! {"type": "session.start", "session": session})?;
                 }
                 return Ok(ControlFlow::Continue(()));
             }
@@ -921,6 +923,7 @@ impl<W: LiveWire> GptLive<W> {
         else {
             return Ok(ControlFlow::Continue(()));
         };
+        let mut raw = false;
         match event.kind.as_str() {
             "session.started" if !std::mem::replace(&mut self.ready, true) => {
                 self.input_track.on_ready(now);
@@ -957,14 +960,13 @@ impl<W: LiveWire> GptLive<W> {
             // assistant output audio.
             "session.input_audio.append" => {}
             "session.input_transcript.delta" => {
-                let Some((text, has_spoken_words)) =
-                    Self::caption(self.input_filter, "input", event.delta.as_str(), out)
+                let Some(caption) = Self::caption(self.input_filter, "input", event.delta, out)
                 else {
                     return Ok(ControlFlow::Continue(()));
                 };
                 if let Some(tracker) = self.utterances.as_mut() {
                     let track_at = self.input_track.position();
-                    let outcome = tracker.on_caption(now, track_at, &text);
+                    let outcome = tracker.on_caption(now, track_at, &caption.text);
                     if let Some((text, why)) = outcome.closed_before {
                         out.emit(LiveEvent::PersonSaid { text, why })?;
                     }
@@ -979,7 +981,9 @@ impl<W: LiveWire> GptLive<W> {
                         return Ok(ControlFlow::Continue(()));
                     }
                 }
-                if has_spoken_words && let Some(open) = self.replies.open() {
+                if let Some(open) = self.replies.open()
+                    && caption.has_spoken_words()
+                {
                     // Only a later caption can start a reply after this cut.
                     if self.replies.is_cut(open) {
                         self.heard = true;
@@ -990,13 +994,12 @@ impl<W: LiveWire> GptLive<W> {
                 out.emit(LiveEvent::Heard {
                     item: None,
                     content_index: None,
-                    text,
+                    text: caption.text,
                     done: false,
                 })?;
             }
             "session.output_transcript.delta" => {
-                let Some((text, _)) =
-                    Self::caption(self.output_filter, "output", event.delta.as_str(), out)
+                let Some(caption) = Self::caption(self.output_filter, "output", event.delta, out)
                 else {
                     return Ok(ControlFlow::Continue(()));
                 };
@@ -1005,7 +1008,7 @@ impl<W: LiveWire> GptLive<W> {
                     reply,
                     item: None,
                     content_index: None,
-                    text,
+                    text: caption.text,
                     done: false,
                 })?;
             }
@@ -1041,16 +1044,14 @@ impl<W: LiveWire> GptLive<W> {
                             return Ok(ControlFlow::Continue(()));
                         }
                         let evicted = if self.pending_decisions.len() == MAX_PENDING_DECISIONS {
-                            let id = self
-                                .pending_decisions
-                                .shift_remove_index(0)
-                                .map(|(id, _)| id);
-                            let terminal = DecisionId {
-                                delegation: id.clone(),
-                                event: None,
-                            };
-                            remember(&mut self.settled_decisions, terminal);
-                            id
+                            self.pending_decisions.shift_remove_index(0).map(|(id, _)| {
+                                let terminal = DecisionId {
+                                    delegation: Some(id.clone()),
+                                    event: None,
+                                };
+                                remember(&mut self.settled_decisions, terminal);
+                                id
+                            })
                         } else {
                             None
                         };
@@ -1112,11 +1113,13 @@ impl<W: LiveWire> GptLive<W> {
                 }
             }
             "response.event" => {
-                let delegation = nonempty(event.delegation_id.as_option());
-                let top_response = nonempty(event.response_id.as_option());
+                let delegation = event.delegation_id.as_option().filter(|id| !id.is_empty());
                 if let Some(raw_event) = event.event
-                    && let Some(decoded) =
-                        decode_backend_response_event(delegation, top_response, raw_event)
+                    && let Some(decoded) = decode_backend_response_event(
+                        delegation.map(str::to_owned),
+                        nonempty(event.response_id.as_option()),
+                        raw_event,
+                    )
                 {
                     let (backend_call, run) = match &decoded.event {
                         BackendEvent::ToolCall {
@@ -1132,7 +1135,6 @@ impl<W: LiveWire> GptLive<W> {
                         _ => (None, None),
                     };
                     let response_id = decoded.response.clone();
-                    let delegation = decoded.delegation.clone();
                     let terminal = decoded.terminal;
                     out.emit(LiveEvent::Native(GptLiveEvent::Backend {
                         delegation: decoded.delegation,
@@ -1151,20 +1153,14 @@ impl<W: LiveWire> GptLive<W> {
                         tools: backend_call.is_some(),
                         terminal,
                     };
-                    let target = self.backend_event(
-                        delegation.as_deref(),
-                        response_id.as_deref(),
-                        round,
-                        run,
-                        out,
-                    )?;
+                    let target =
+                        self.backend_event(delegation, response_id.as_deref(), round, run, out)?;
                     if let Some((call, name, arguments)) = backend_call
                         && !matches!(target, BackendTarget::Ignore)
                     {
                         let reply = self.speaking(true, out)?;
                         if let Some(called) =
-                            self.replies
-                                .backend_call(reply, (&call, &name), arguments)?
+                            self.replies.backend_call(reply, (&call, name), arguments)?
                         {
                             self.record_backend_call(target, response_id, call, out)?;
                             out.emit(called)?;
@@ -1224,19 +1220,8 @@ impl<W: LiveWire> GptLive<W> {
                             self.finish_delegation(id.delegation.as_deref(), out)?;
                         }
                     }
-                    DecodedDecision::Failed {
-                        id,
-                        code,
-                        message,
-                        param,
-                    } => {
-                        let error = ParsedProviderError {
-                            code,
-                            message,
-                            param,
-                            ..Default::default()
-                        };
-                        self.handle_error(&event, Some(id), error, out)?;
+                    DecodedDecision::Failed { id, error } => {
+                        self.handle_error(&event, Some(id), error, out)?
                     }
                     DecodedDecision::Ignore => {}
                 }
@@ -1290,11 +1275,8 @@ impl<W: LiveWire> GptLive<W> {
                         }
                         _ => GptLiveEvent::DecisionItemAdded { command, item },
                     }))?;
-                } else if self.options.raw_events {
-                    out.emit(LiveEvent::Raw(RawFrame {
-                        kind: event.kind.into_owned(),
-                        body: frame,
-                    }))?;
+                } else {
+                    raw = true;
                 }
             }
             "session.commentary.appended"
@@ -1335,37 +1317,40 @@ impl<W: LiveWire> GptLive<W> {
             _ => {
                 if let Some(transport) = decode_transport_event(&event) {
                     out.emit(LiveEvent::Native(GptLiveEvent::Transport(transport)))?;
-                } else if self.options.raw_events {
-                    out.emit(LiveEvent::Raw(RawFrame {
-                        kind: event.kind.into_owned(),
-                        body: frame,
-                    }))?;
+                } else {
+                    raw = true;
                 }
             }
+        }
+        if raw && self.options.raw_events {
+            out.emit(LiveEvent::Raw(RawFrame {
+                kind: event.kind.into_owned(),
+                body: frame,
+            }))?;
         }
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Report sound tag counts and return nonempty text and whether it contains speech.
+    /// Report sound tag counts and return nonempty text.
     fn caption(
         filter: TranscriptFilter,
         channel: &str,
-        delta: &str,
+        delta: crate::live::OptStr<'_>,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-    ) -> Option<(String, bool)> {
-        let filtered = filter_fragment(filter, delta);
+    ) -> Option<FilteredFragment> {
+        let filtered = filter_fragment(filter, delta.0.unwrap_or_default());
         if let TranscriptFilter::SoundTags { report: true, .. } = filter
-            && (!filtered.removed_sounds.is_empty() || filtered.other_tags > 0)
+            && (filtered.removed_sounds > 0 || filtered.other_tags > 0)
         {
             out.note_with("sound_tags", || {
                 json!({
                     "channel": channel,
-                    "removed_sounds": filtered.removed_sounds.len(),
+                    "removed_sounds": filtered.removed_sounds,
                     "other_tags": filtered.other_tags,
                 })
             });
         }
-        (!filtered.text.is_empty()).then_some((filtered.text, filtered.has_spoken_words))
+        (!filtered.text.is_empty()).then_some(filtered)
     }
 
     /// Take a matching receipt and emit acceptance before any provider event.
@@ -1498,7 +1483,7 @@ impl<W: LiveWire> GptLive<W> {
         Ok(round)
     }
 
-    fn pending_runs(&self) -> impl Iterator<Item = (CommandId, Option<&str>)> {
+    fn pending_runs(&self) -> impl DoubleEndedIterator<Item = (CommandId, Option<&str>)> {
         self.receipts
             .pending()
             .filter_map(|(cmd, kind)| match kind {
@@ -1599,7 +1584,7 @@ impl<W: LiveWire> GptLive<W> {
                 } else {
                     let through = match self.response_ends.get(id) {
                         Some(ResponseEnd::Provisional { through, .. }) => *through,
-                        _ => self.pending_runs().map(|(cmd, _)| cmd).max(),
+                        _ => self.pending_runs().next_back().map(|(cmd, _)| cmd),
                     };
                     ResponseEnd::Provisional {
                         through,
@@ -2108,11 +2093,7 @@ impl<W: LiveWire> GptLive<W> {
                 if self.closing.is_some() {
                     return Ok(());
                 }
-                let pushed = self.input_track.push(now, samples);
-                for queued in pushed.backlogs {
-                    out.emit(LiveEvent::InputBacklog { queued })?;
-                }
-                if let Some(frame) = pushed.send_now {
+                if let Some(frame) = self.input_track.push(now, samples, out)? {
                     Self::append_audio(frame, out)?;
                 }
             }
@@ -2245,8 +2226,7 @@ impl<W: LiveWire> GptLive<W> {
                 call,
                 output,
             } => {
-                self.replies.name(reply, &call)?;
-                let kind = if self.replies.awaits_backend(&call) {
+                let kind = if self.replies.backend_result(reply, &call)? {
                     let item = ResponseItem::FunctionCallOutput {
                         call_id: &call,
                         output: &output,
@@ -2271,13 +2251,12 @@ impl<W: LiveWire> GptLive<W> {
                 kind
             }
             Native(AddDecisionItem(item)) => {
-                send(out, encode_decision_item(client_event_id, &item)?)?;
+                send(out, encode_decision_item(client_event_id, item)?)?;
                 PendingKind::AddDecisionItem
             }
             Native(RemoveDecisionItem(item_id)) => {
                 let delete = DecisionItemDelete {
                     client_event_id,
-                    kind: "decision.item.delete",
                     item_id: &item_id,
                 };
                 send(out, delete)?;
@@ -2298,11 +2277,11 @@ impl<W: LiveWire> GptLive<W> {
                 } else {
                     json!({})
                 };
-                let update = json!({
+                let update = object! {
                     "type": "session.update",
-                    "client_event_id": client_event_id,
+                    "client_event_id": client_event_id.as_str(),
                     "session": session,
-                });
+                };
                 send(out, update)?;
                 PendingKind::Update
             }
@@ -2322,9 +2301,10 @@ impl<W: LiveWire> GptLive<W> {
             }
             Cut { .. } | Close => return Ok(()),
         };
+        let backend = pending == PendingKind::BackendItem;
         register(pending);
         if let Some(call) = queued {
-            if self.replies.awaits_backend(&call) {
+            if backend {
                 self.take_pending_backend_call(&call);
             }
             self.replies.queued(&call, out)?;
