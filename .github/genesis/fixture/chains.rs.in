@@ -1,0 +1,162 @@
+#[test]
+fn a_writer_beyond_the_turns_call_count_marks_the_original_read_before_a_crash() {
+    use crate::agent::Calls;
+    use crate::tools::InReply;
+
+    const HOPS: usize = 12;
+
+    fn replace_read(
+        calls: Query<(Entity, &ToolRequest, &ForAgent), (ReadyToStart, With<CallOf>)>,
+        mut commands: Commands,
+    ) {
+        for (root, request, &ForAgent(agent)) in &calls {
+            if request.call.function.name.as_str() == "look" {
+                // Keep the reply open even if a superseded intermediate settles.
+                commands.spawn(HoldOf(root));
+                continue;
+            }
+            let Ok(name) = ToolName::new("edit") else {
+                continue;
+            };
+            let function = ToolFunction::new(name, serde_json::json!({"path": "/work/b.rs"}));
+            let writer = ToolRequest {
+                call: ToolCall::from_wire("writer", function),
+            };
+            let mut next = commands.spawn((writer, ForAgent(agent))).id();
+            for _ in 1..HOPS {
+                next = commands
+                    .spawn((request.clone(), ForAgent(agent), SupersededBy(next)))
+                    .id();
+            }
+            commands.entity(root).insert(SupersededBy(next));
+        }
+    }
+
+    let store = MemoryStore::default();
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let mut app = tools_app(&store, &model, |app| {
+        let asked = [
+            ("peek", serde_json::json!({})),
+            ("look", serde_json::json!({})),
+        ];
+        app.add_tool(Peek).add_tool(Edit).add_systems(
+            AgentPass,
+            (answer_twice(asked), replace_read).in_set(Stage::Gate),
+        );
+    });
+    if let Some(agent) = first_agent(&mut app) {
+        app.world_mut()
+            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    }
+    assert!(run_until(&mut app, |world| {
+        world.iter_entities().any(|it| {
+            it.contains::<Started>()
+                && it
+                    .get::<ToolRequest>()
+                    .is_some_and(|request| request.call.function.name.as_str() == "edit")
+        })
+    }));
+    let world = app.world();
+    let root = world.iter_entities().find(|it| {
+        it.contains::<CallOf>()
+            && it
+                .get::<ToolRequest>()
+                .is_some_and(|request| request.call.function.name.as_str() == "peek")
+    });
+    assert!(root.is_some(), "missing original read");
+    let Some(root) = root else { return };
+    let turn = root.get::<CallOf>().map(|of| of.0);
+    let calls = turn.and_then(|turn| world.get::<Calls>(turn));
+    assert!(calls.is_some_and(|calls| calls.len() < HOPS));
+    assert!(calls.is_some_and(|calls| calls.iter().any(|id| world.get::<Holds>(id).is_some())));
+    let mut active = root.id();
+    for _ in 0..HOPS {
+        let by = world.get::<SupersededBy>(active);
+        assert!(by.is_some(), "short chain");
+        let Some(by) = by else { return };
+        active = by.successor();
+        assert!(world.get::<CallOf>(active).is_none());
+    }
+    assert!(world.get::<Started>(active).is_some());
+    assert!(
+        world
+            .get::<Footprint>(active)
+            .is_some_and(|fp| !fp.0.reads_only())
+    );
+    let original = root.get::<InReply>().map(InReply::at);
+    assert!(original.is_some());
+    assert_eq!(world.get::<InReply>(active).map(InReply::at), original);
+    let saved = rig_memory::Session::read(&store);
+    let marked = saved.is_ok_and(|session| {
+        session.agents.iter().any(|agent| {
+            super::marks(&agent.conversation).any(
+                |(_, mark)| matches!(mark, super::CallMark::Started { at, .. } if at == original),
+            )
+        })
+    });
+    drop(app);
+    let (_, said, _) = restart_after(store, |app| {
+        app.add_tool(Peek).add_tool(Edit);
+    });
+    assert!(
+        marked && said.contains(&interrupted()),
+        "marked: {marked}, {said}"
+    );
+}
+
+#[test]
+fn a_shared_writer_waits_while_either_turn_has_an_earlier_conflicting_call() {
+    use crate::stage::{Admitted, Waiting};
+    use rig_core::effect::EffectId;
+
+    let mut world = World::new();
+    let name = ToolName::new("touch");
+    assert!(name.is_ok());
+    let Ok(name) = name else { return };
+    let mut reply = |id| {
+        let agent = world.spawn(Agent::new()).id();
+        let reply = EffectId::from_raw(id);
+        let state = Turn {
+            reply: Some(reply),
+            ..Turn::default()
+        };
+        let turn = world.spawn((TurnOf(agent), state)).id();
+        (reply, turn, agent)
+    };
+    let first = reply(1);
+    let second = reply(2);
+    let mut slot = |(reply, turn, agent), index, id: &'static str| {
+        let at = CallRef {
+            reply: MessageId::default(),
+            index,
+        };
+        let function = ToolFunction::new(name.clone(), serde_json::json!({}));
+        let request = ToolRequest {
+            call: ToolCall::from_wire(id, function),
+        };
+        world
+            .spawn((
+                request.in_reply(at, reply, turn, agent),
+                Admitted,
+                Footprint::default(),
+            ))
+            .id()
+    };
+    let blocker = slot(first, 0, "blocker");
+    let loser = slot(first, 1, "loser");
+    let winner = slot(second, 0, "winner");
+    world.spawn(HoldOf(blocker));
+    world.entity_mut(loser).insert(SupersededBy(winner));
+
+    // No change in either turn between gates. The other reply's first
+    // slot cannot clear the first reply's still-live conflict.
+    let mut gate = Schedule::default();
+    gate.add_systems(crate::turn::wait_in_order);
+    gate.run(&mut world);
+    assert!(world.get::<Waiting>(winner).is_some());
+    gate.run(&mut world);
+    assert!(
+        world.get::<Waiting>(winner).is_some(),
+        "an unchanged conflict lost its wait on the next gate"
+    );
+}

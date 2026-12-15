@@ -156,45 +156,23 @@ jobs:
           mkdir -p corpus/rf-07/tests
           test ! -e corpus/rf-07/tests/process.rs
           cp "$src/fixture/process.rs.in" corpus/rf-07/tests/process.rs
-          for arm in base tight outcome resolved; do
-            patch="$src/trials/$arm.patch"
-            if [[ $arm != base ]]; then git apply --index --unidiff-zero "$patch"; fi
-            printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/$arm.tsv"
-            run=(cargo test --locked -p rig-agent)
-            if [[ $arm == base ]]; then
-              if "${run[@]}" --test resume > "$out/$arm-resume.log" 2>&1; then fail=1; fi
-              grep -Fq 'resumed stream returned "", unary returned "done"' "$out/$arm-resume.log" || fail=1
-            else
-              "${run[@]}" --test resume > "$out/$arm-resume.log" 2>&1 || fail=1
-              grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/$arm-resume.log" || fail=1
-            fi
-            "${run[@]}" --test presentation > "$out/$arm-presentation.log" 2>&1 || fail=1
-            grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored' "$out/$arm-presentation.log" || fail=1
-            "${run[@]}" --test receipt-cost -- --nocapture > "$out/$arm-cost.log" 2>&1 || fail=1
-            test "$(grep -c '^receipt ' "$out/$arm-cost.log")" -eq 32 || fail=1
-            "${run[@]}" --lib --test integration > "$out/$arm-suite.log" 2>&1 || fail=1
-            test "$(grep -Ec 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/$arm-suite.log")" -eq 2 || fail=1
-            git apply --index --unidiff-zero "$src/trials/customer.patch"
-            replay=(cargo test --locked -p corpus-rf-07 --lib a_recorded_run_replays_forks_and_refuses_from_its_files)
-            if [[ $arm == base ]]; then
-              if "${replay[@]}" > "$out/$arm-customer.log" 2>&1; then fail=1; fi
-              grep -Fq 'the ending changed: recorded answer' "$out/$arm-customer.log" || fail=1
-            else
-              "${replay[@]}" > "$out/$arm-customer.log" 2>&1 || fail=1
-              grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/$arm-customer.log" || fail=1
-            fi
-            git apply -R --index --unidiff-zero "$src/trials/customer.patch"
-            live=(timeout 180s cargo test --locked -p corpus-rf-07 --test process)
-            if [[ $arm == base ]]; then
-              if "${live[@]}" > "$out/$arm-process.log" 2>&1; then fail=1; fi
-              grep -Fq 'terminal replay lost the recorded answer' "$out/$arm-process.log" || fail=1
-            else
-              "${live[@]}" > "$out/$arm-process.log" 2>&1 || fail=1
-              grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/$arm-process.log" || fail=1
-            fi
-            if [[ $arm != base ]]; then git apply -R --index --unidiff-zero "$patch"; fi
-            git diff HEAD --exit-code
-          done
+          printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/head.tsv"
+          run=(cargo test --locked -p rig-agent)
+          "${run[@]}" --test resume > "$out/head-resume.log" 2>&1 || fail=1
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-resume.log" || fail=1
+          "${run[@]}" --test presentation > "$out/head-presentation.log" 2>&1 || fail=1
+          grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored' "$out/head-presentation.log" || fail=1
+          "${run[@]}" --test receipt-cost -- --nocapture > "$out/head-cost.log" 2>&1 || fail=1
+          test "$(grep -c '^receipt ' "$out/head-cost.log")" -eq 32 || fail=1
+          "${run[@]}" --lib --test integration > "$out/head-suite.log" 2>&1 || fail=1
+          test "$(grep -Ec 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/head-suite.log")" -eq 2 || fail=1
+          replay=(cargo test --locked -p corpus-rf-07 --lib a_recorded_run_replays_forks_and_refuses_from_its_files)
+          "${replay[@]}" > "$out/head-customer.log" 2>&1 || fail=1
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-customer.log" || fail=1
+          live=(timeout 180s cargo test --locked -p corpus-rf-07 --test process)
+          "${live[@]}" > "$out/head-process.log" 2>&1 || fail=1
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-process.log" || fail=1
+          git diff HEAD --exit-code
           exit "$fail"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -254,7 +232,7 @@ jobs:
           meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
           files=(crates/rig-core/src/{driver.rs,driver/policy.rs,operation/completion.rs,serve/writer.rs,streaming/mod.rs,wire.rs,providers/openai/responses_api/websocket.rs,test_utils/history_conformance.rs})
           fail=0
-          for arm in base gap thin demand lookup; do
+          for arm in base composed; do
             patch="$src/trials/$arm.patch"
             if [[ $arm != base ]]; then git apply --index --unidiff-zero "$patch"; fi
             printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/$arm.tsv"
@@ -263,7 +241,7 @@ jobs:
             timeout 240s "${check[@]}" --test cuts -- --skip baseline_gap > "$out/$arm-cuts.log" 2>&1 || fail=1
             grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$out/$arm-cuts.log" || fail=1
             gap=(timeout 60s "${check[@]}" --test cuts -- --exact baseline_gap_drained_native_matches_finish)
-            if [[ $arm == gap ]]; then
+            if [[ $arm == composed ]]; then
               "${gap[@]}" > "$out/$arm-gap.log" 2>&1 || fail=1
               grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/$arm-gap.log" || fail=1
             else
@@ -319,40 +297,35 @@ jobs:
           files=(crates/rig-ecs/src/{restore,stage,tools,turn}.rs crates/rig-core/src/conversation/mod.rs)
           suite=crates/rig-ecs/src/restore/tests.rs
           fail=0
-          for arm in base product joint; do
-            patch="$src/trials/$arm.patch"
-            if [[ $arm != base ]]; then git apply --index --unidiff-zero "$patch"; fi
-            printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/$arm.tsv"
-            cp "$suite" "$RUNNER_TEMP/suite.rs"
+          printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/head.tsv"
+          cp "$suite" "$RUNNER_TEMP/suite.rs"
+          printf '\n' >> "$suite"
+          cat "$src/fixture/ledger.rs.in" >> "$suite"
+          timeout 600s cargo test --locked -p rig-ecs --lib -- restore::tests::ledger_staggered_open_reply --exact --nocapture --test-threads=1 > "$out/head.log" 2>&1 || fail=1
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head.log" || fail=1
+          test "$(grep -c 'ledger n=' "$out/head.log")" -eq 5 || fail=1
+          cp "$RUNNER_TEMP/suite.rs" "$suite"
+          for probe in startcut identity; do
             printf '\n' >> "$suite"
-            cat "$src/fixture/ledger.rs.in" >> "$suite"
-            timeout 600s cargo test --locked -p rig-ecs --lib -- restore::tests::ledger_staggered_open_reply --exact --nocapture --test-threads=1 > "$out/$arm.log" 2>&1 || fail=1
-            grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/$arm.log" || fail=1
-            test "$(grep -c 'ledger n=' "$out/$arm.log")" -eq 5 || fail=1
-            cp "$RUNNER_TEMP/suite.rs" "$suite"
-            for probe in startcut identity; do
-              printf '\n' >> "$suite"
-              cat "$src/fixture/$probe.rs.in" >> "$suite"
-            done
-            cuts=(timeout 240s cargo test --locked -p rig-ecs --lib -- restore::tests::startcut_ restore::tests::identity_ --test-threads=1)
-            log="$out/$arm-starts.log"
-            if [[ $arm == base ]]; then
-              if "${cuts[@]}" > "$log" 2>&1; then fail=1; fi
-              grep -Fq 'test result: FAILED. 3 passed; 5 failed; 0 ignored' "$log" || fail=1
-              test "$(grep -c 'invoked writer=' "$log")" -eq 2 || fail=1
-              test "$(grep -c ': durable starts=' "$log")" -eq 2 || fail=1
-              grep -Fq 'replaced by an admitted writer: default=' "$log" || fail=1
-            else
-              "${cuts[@]}" > "$log" 2>&1 || fail=1
-              grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$log" || fail=1
-            fi
-            cp "$RUNNER_TEMP/suite.rs" "$suite"
-            git update-index --refresh -- "$suite"
-            timeout 300s cargo test --locked -p rig-ecs --lib > "$out/$arm-suite.log" 2>&1 || fail=1
-            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/$arm-suite.log" || fail=1
-            if [[ $arm != base ]]; then git apply -R --index --unidiff-zero "$patch"; fi
-            git diff HEAD --exit-code
+            cat "$src/fixture/$probe.rs.in" >> "$suite"
           done
+          cuts=(timeout 240s cargo test --locked -p rig-ecs --lib -- restore::tests::startcut_ restore::tests::identity_ --test-threads=1)
+          log="$out/head-starts.log"
+          "${cuts[@]}" > "$log" 2>&1 || fail=1
+          grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$log" || fail=1
+          cp "$RUNNER_TEMP/suite.rs" "$suite"
+          printf '\n' >> "$suite"
+          cat "$src/fixture/chains.rs.in" >> "$suite"
+          log="$out/chains.log"
+          if timeout 240s cargo test --locked -p rig-ecs --lib -- a_writer_beyond_the_turns_call_count a_shared_writer_waits_while_either_turn --test-threads=1 > "$log" 2>&1; then fail=1; fi
+          grep -Fq 'test result: FAILED. 0 passed; 2 failed; 0 ignored' "$log" || fail=1
+          grep -Fq 'marked: false' "$log" || fail=1
+          grep -Fq 'an unchanged conflict lost its wait on the next gate' "$log" || fail=1
+          cp "$RUNNER_TEMP/suite.rs" "$suite"
+          git update-index --refresh -- "$suite"
+          timeout 300s cargo test --locked -p rig-ecs --lib > "$out/head-suite.log" 2>&1 || fail=1
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/head-suite.log" || fail=1
+          git diff HEAD --exit-code
           exit "$fail"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

@@ -129,7 +129,7 @@ index 1e02920873af5dd2b4ea7c7c59b8d841e3a26171..b61eedf62d35d522a9ad4f0dca624466
 @@ -658 +657,0 @@ fn a_fed_error_keeps_the_request_id_and_outranks_the_end() {
 -        serde_json::Value::Null,
 diff --git a/crates/rig-core/src/operation/completion.rs b/crates/rig-core/src/operation/completion.rs
-index 8fcf440be83657c734566649b4a3fdf45081904c..ee5ce385fbc6e927ad226ad6bc885d8aaf23cba4 100644
+index 8fcf440be83657c734566649b4a3fdf45081904c..00b92832556c49d3ee907632801fc5ce9bfe5e7a 100644
 --- a/crates/rig-core/src/operation/completion.rs
 +++ b/crates/rig-core/src/operation/completion.rs
 @@ -33 +33 @@ use crate::telemetry::{GenAiOperation, SpanCombinator};
@@ -154,6 +154,14 @@ index 8fcf440be83657c734566649b4a3fdf45081904c..ee5ce385fbc6e927ad226ad6bc885d8a
 +        Ok(Some(event))
 +    }
 +
+@@ -308,2 +326,2 @@ pub struct ReplyFold {
+-    /// Ends written, excluding drafts suppressed at close.
+-    emitted: usize,
++    /// Reserved positions closed without emitting any event.
++    silent: usize,
+@@ -547 +565 @@ impl ReplyFold {
+-            emitted: 0,
++            silent: 0,
 @@ -672 +690 @@ impl ReplyFold {
 -        fragment: &str,
 +        fragment: impl AsRef<str> + Into<String>,
@@ -176,9 +184,25 @@ index 8fcf440be83657c734566649b4a3fdf45081904c..ee5ce385fbc6e927ad226ad6bc885d8a
 @@ -697 +715 @@ impl ReplyFold {
 -                    data.push_str(fragment);
 +                    data.push_str(fragment.as_ref());
-@@ -915 +933 @@ impl ReplyFold {
+@@ -784,0 +803,2 @@ impl ReplyFold {
++        // Text restated to empty can leave a visible prefix without an end.
++        let mut suppress = || self.silent += usize::from(!started);
+@@ -796 +816 @@ impl ReplyFold {
+-                    return;
++                    return suppress();
+@@ -810 +830 @@ impl ReplyFold {
+-                    return;
++                    return suppress();
+@@ -827 +847 @@ impl ReplyFold {
+-                    return;
++                    return suppress();
+@@ -850 +869,0 @@ impl ReplyFold {
+-        self.emitted += 1;
+@@ -915 +934 @@ impl ReplyFold {
 -        fragment: &str,
 +        fragment: impl AsRef<str> + Into<String>,
+@@ -966 +984,0 @@ impl ReplyFold {
+-        self.emitted += 1;
 @@ -1016,0 +1035,7 @@ impl ReplyFold {
 +    /// A writer also sending the event needs only its finalized block.
 +    pub(crate) fn retain_end(&mut self, event: &StreamEvent) {
@@ -187,6 +211,11 @@ index 8fcf440be83657c734566649b4a3fdf45081904c..ee5ce385fbc6e927ad226ad6bc885d8a
 +        }
 +    }
 +
+@@ -1038,2 +1063,2 @@ impl ReplyFold {
+-            || self.delivery.choice.len() < self.emitted
+-            || self.delivery.choice.iter().any(Option::is_none)
++            || self.delivery.choice.iter().flatten().count() + self.silent
++                != self.next_part as usize
 @@ -1209,0 +1235,14 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
 +    fn reserve_part(&mut self, index: usize) {
 +        if self.choice.len() <= index {
@@ -217,21 +246,55 @@ index 8fcf440be83657c734566649b4a3fdf45081904c..ee5ce385fbc6e927ad226ad6bc885d8a
 +            StreamEvent::Start { .. } => self.reserve_part(index),
 +            StreamEvent::End { content, .. } => self.end(index, keep(content)),
 diff --git a/crates/rig-core/src/operation/completion/tests.rs b/crates/rig-core/src/operation/completion/tests.rs
-index 985a5cc8d69184a60b84a712c1378f697b13d42f..a3d7d8e9fa98ca181e7a54460a7c359b0c693080 100644
+index 985a5cc8d69184a60b84a712c1378f697b13d42f..5a7ef286a3d2da644ed1f636f311c1bb13c4f64e 100644
 --- a/crates/rig-core/src/operation/completion/tests.rs
 +++ b/crates/rig-core/src/operation/completion/tests.rs
 @@ -10 +10,2 @@ use crate::message::{
 -use crate::streaming::{Item, StreamEvent, StreamRecord};
 +use crate::streaming::{Item, StreamEvent, StreamRecord, Taken};
 +use crate::wire::reply::Disposition;
-@@ -195 +196,5 @@ fn only_an_emitted_empty_tail_delays_native_replay() {
+@@ -185,0 +187,33 @@ fn empty_text_survives_only_with_a_provider_item() {
++#[test]
++fn native_replay_distinguishes_silent_holes_from_unanswered_starts() {
++    for announced in [false, true] {
++        let mut state = crate::wire::State::<Completion>::new(wire_fold());
++        let mut items = std::collections::VecDeque::new();
++        let mut out = Out::new(&mut state, &mut items);
++        out.open(0, Block::Text, Value::Null).expect("open");
++        if announced {
++            out.push(0, "draft").expect("publish");
++            out.restate(0, "").expect("retract");
++        }
++        out.finish(0).expect("suppress");
++        out.whole(1, Block::Text, json!({"signature":"s"}), "answer")
++            .expect("signed sibling");
++        let _ = out.end(Finish {
++            reason: Some(crate::completion::FinishReason::Stop),
++            ..Finish::default()
++        });
++        while let Some(Taken::Item(item)) =
++            state.take_next(Disposition::Observe, || items.pop_front())
++        {
++            item.expect("take all");
++        }
++        let prefix = state.fold.partial(state.end.as_ref(), reply(), None);
++        let last = prefix.choice.last().expect("answer");
++        assert_eq!(last.native_item().is_none(), announced);
++        assert_eq!(
++            prefix.text(),
++            if announced { "draftanswer" } else { "answer" }
++        );
++    }
++}
++
+@@ -195 +229,5 @@ fn only_an_emitted_empty_tail_delays_native_replay() {
 -        state.drain(&mut items, |_| {}).expect("take answer");
 +        while let Some(Taken::Item(item)) =
 +            state.take_next(Disposition::Observe, || items.pop_front())
 +        {
 +            item.expect("take answer");
 +        }
-@@ -208 +213,5 @@ fn only_an_emitted_empty_tail_delays_native_replay() {
+@@ -208 +246,5 @@ fn only_an_emitted_empty_tail_delays_native_replay() {
 -        state.drain(&mut items, |_| {}).expect("take tail");
 +        while let Some(Taken::Item(item)) =
 +            state.take_next(Disposition::Observe, || items.pop_front())
