@@ -39,7 +39,7 @@ use super::{
     telemetry::{build_chat_span, new_execute_tool_span},
 };
 use crate::run::{
-    AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall,
+    AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall, Settlement,
     response::{CompletionCall, PromptResponse, output_content},
     streamed::{StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent},
 };
@@ -191,13 +191,19 @@ pub(super) fn drive_agent(
             }
         }
 
+        // A hook's interests can change while the run is in flight.
+        let settlement = if has_hooks || memory.is_some() {
+            Settlement::Observe
+        } else {
+            Settlement::Consume
+        };
         let mut turn_retries_used: u32 = 0;
 
         'outer: loop {
             flush_entries!();
             // A failed step is not projected: a failed turn may have committed
             // calls it never answers, and the error carries that history.
-            let step = match run.next_step() {
+            let step = match run.advance(settlement) {
                 Ok(step) => step,
                 Err(err) => fail!(err, break 'outer),
             };
@@ -626,23 +632,23 @@ where
     F: Fn(tracing::Span) -> tracing::Span + WasmCompatSend + 'a,
 {
     Box::pin(async move {
-        let mut queued: Vec<_> = calls
+        // Starting consumes the proposal. Only settlement releases its footprint.
+        enum Slot<T> {
+            Active(Option<(PendingToolCall, tracing::Span)>, Option<Touches>),
+            Settled(T),
+        }
+        use Slot::{Active, Settled};
+        let mut slots: Vec<_> = calls
             .into_iter()
-            .map(|call| Some((call, chain_tool_span(new_execute_tool_span()))))
+            .map(|call| Active(Some((call, chain_tool_span(new_execute_tool_span()))), None))
             .collect();
-        // Only unsettled calls block later calls. Keep their footprints even
-        // after the scheduler has taken them out of the queue.
-        let mut footprints: Vec<_> = queued
-            .iter()
-            .map(|entry| match entry {
-                Some((PendingToolCall::Execute(call), _)) if runner.stage.ordered => {
-                    Some(footprint(&tool_snapshot, call.tool_call()))
+        if runner.stage.ordered {
+            for slot in &mut slots {
+                if let Active(Some((PendingToolCall::Execute(call), _)), touches) = slot {
+                    *touches = Some(footprint(&tool_snapshot, call.tool_call()));
                 }
-                _ => None,
-            })
-            .collect();
-        let mut collected = Vec::with_capacity(queued.len());
-        collected.resize_with(queued.len(), || None);
+            }
+        }
         let tool_body_ran = AtomicBool::new(false);
         {
             // A scheduled future may not have been polled when a sibling
@@ -686,15 +692,22 @@ where
             };
             let mut running = stream::FuturesUnordered::new();
             loop {
-                for (index, slot) in queued.iter_mut().enumerate() {
+                for index in 0..slots.len() {
                     if terminating.load(Ordering::SeqCst)
                         || running.len() >= runner.stage.concurrency.max(1)
                     {
                         break;
                     }
-                    if slot.is_some()
-                        && !waits(&footprints, index)
-                        && let Some((call, span)) = slot.take()
+                    let (earlier, rest) = slots.split_at_mut(index);
+                    let Some(Active(queued @ Some(_), touches)) = rest.first_mut() else {
+                        continue;
+                    };
+                    let pending = earlier.iter().filter_map(|slot| match slot {
+                        Active(_, touches) => touches.as_ref(),
+                        Settled(_) => None,
+                    });
+                    if !touches.as_ref().is_some_and(|t| t.must_wait(pending))
+                        && let Some((call, span)) = queued.take()
                     {
                         running.push(start(index, call).instrument(span));
                     }
@@ -702,15 +715,12 @@ where
                 let Some((index, outcome)) = running.next().await else {
                     break;
                 };
-                if let Some(footprint) = footprints.get_mut(index) {
-                    *footprint = None;
-                }
                 if let Some(outcome) = outcome {
                     if !matches!(&outcome, Ok((answer, _)) if !answer.ends_run()) {
                         terminating.store(true, Ordering::SeqCst);
                     }
-                    if let Some(slot) = collected.get_mut(index) {
-                        *slot = Some(outcome);
+                    if let Some(slot) = slots.get_mut(index) {
+                        *slot = Settled(outcome);
                     }
                 }
             }
@@ -722,24 +732,20 @@ where
         // before the first dispatch error. Always submit settled results.
         let mut first_error = None;
         let mut ran = Vec::new();
-        run.answer_all(
-            collected
-                .into_iter()
-                .flatten()
-                .filter_map(|outcome| match outcome {
-                    Err(report) => {
-                        first_error.get_or_insert(report);
-                        None
-                    }
-                    Ok((answer, _)) if first_error.is_some() && answer.ends_run() => None,
-                    Ok((answer, executed)) => {
-                        if let Some(call) = executed {
-                            ran.push((answer.index, call));
-                        }
-                        Some(answer)
-                    }
-                }),
-        )?;
+        run.answer_all(slots.into_iter().filter_map(|slot| match slot {
+            Active(..) => None,
+            Settled(Err(report)) => {
+                first_error.get_or_insert(report);
+                None
+            }
+            Settled(Ok((answer, executed))) => {
+                if first_error.is_some() && answer.ends_run() {
+                    return None;
+                }
+                ran.extend(executed.map(|call| (answer.index, call)));
+                Some(answer)
+            }
+        }))?;
         if let Some(report) = first_error {
             return Err(match report.kind {
                 ErrorKind::Cancelled => run.cancel_error(report.message),
@@ -754,7 +760,7 @@ where
             Some(Message::User { content }) => content.len(),
             _ => 0,
         };
-        let mut executed: Vec<Option<ToolCall>> = vec![None; committed];
+        let mut executed = vec![None; committed];
         for (index, call) in ran {
             if let Some(slot) = executed.get_mut(index) {
                 *slot = Some(call);
@@ -814,17 +820,6 @@ async fn report_output(
     } else {
         send(call.answer(result), 0, 1).await;
     }
-}
-
-/// Whether call `index` waits for an earlier unsettled call of its batch,
-/// started or not, that it conflicts with. A call without a footprint waits
-/// for nothing and holds nothing back.
-fn waits(footprints: &[Option<Touches>], index: usize) -> bool {
-    let earlier = footprints.iter().take(index).flatten();
-    footprints
-        .get(index)
-        .and_then(Option::as_ref)
-        .is_some_and(|footprint| footprint.must_wait(earlier))
 }
 
 /// What `call` may read and change: what its tool says of the arguments the

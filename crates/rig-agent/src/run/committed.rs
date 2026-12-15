@@ -22,6 +22,12 @@ impl CommittedLog {
         self.0.extend(messages.into_iter().map(Arc::new));
     }
 
+    /// Move the transcript to its last reader. A retained request may still
+    /// share some messages.
+    pub(crate) fn take_messages(&mut self) -> Vec<Message> {
+        self.0.drain(..).map(Message::from).collect()
+    }
+
     /// The prompt while it is the only message, before any turn committed
     /// anything after it.
     pub(crate) fn unstarted_prompt(&mut self) -> Option<&mut Arc<Message>> {

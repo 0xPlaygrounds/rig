@@ -68,6 +68,17 @@ pub use streamed::{
     StreamedTurnAssembler, StreamedTurnEvent,
 };
 
+/// Who still needs protocol state once the answer leaves the driver.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settlement {
+    /// A caller can step again or save the finished run.
+    Checkpoint,
+    /// A memory store or hook still needs the committed messages.
+    Observe,
+    /// The returned receipt is the only reader.
+    Consume,
+}
+
 enum Recovery {
     Retry(String),
     Repair(ToolName),
@@ -937,6 +948,12 @@ impl AgentRun {
     ///   protocol (for example, calling this while an invalid tool-call
     ///   resolution is pending).
     pub fn next_step(&mut self) -> Result<AgentRunStep, PromptError> {
+        self.advance(Settlement::Checkpoint)
+    }
+
+    /// A one-shot driver must drop the run after `Done`. Only `Checkpoint`
+    /// keeps a repeatable step and the two original protocol logs.
+    pub(crate) fn advance(&mut self, settlement: Settlement) -> Result<AgentRunStep, PromptError> {
         match &self.state {
             // Re-issuing a pending attempt consumes no turn; the interrupted
             // attempt stays recorded and billed if it was.
@@ -999,7 +1016,7 @@ impl AgentRun {
                     history.push(AssistantContent::text(output.clone()));
                     self.history.commit(assistant_message(turn.head, history));
                     let content = response::output_content(turn.items, output);
-                    return Ok(self.finish(content, output_tool_calls));
+                    return Ok(self.finish(settlement, content, output_tool_calls));
                 }
 
                 // A turn past the malformed-call limit never enters history.
@@ -1012,7 +1029,7 @@ impl AgentRun {
                     self.state = RunState::ExecutingTools(batch, turn.policy);
                     // A whole-turn skip may have answered the entire batch.
                     self.answer_all([])?;
-                    return self.next_step();
+                    return self.advance(settlement);
                 }
 
                 if let Some((text, problems, feedback)) = turn.text_refusal(self.output_schema.as_ref())
@@ -1020,7 +1037,7 @@ impl AgentRun {
                     return self.reprompt_for_output(turn, None, text, problems, feedback);
                 }
                 self.history.commit(assistant_turn(turn.head, turn.items.clone()));
-                Ok(self.finish(turn.items, 0))
+                Ok(self.finish(settlement, turn.items, 0))
             }
             RunState::ExecutingTools(batch, _) => Ok(AgentRunStep::CallTools {
                 calls: batch.pending(self.current_turn),
@@ -1078,18 +1095,28 @@ impl AgentRun {
         })
     }
 
-    /// Build the run's final [`PromptResponse`], park it in
-    /// [`RunState::Done`], and return the `Done` step. Shared by the
-    /// output-tool and plain-text finalization paths in `next_step`.
-    fn finish(&mut self, content: Vec<AssistantContent>, output_tool_calls: usize) -> AgentRunStep {
+    fn finish(
+        &mut self,
+        settlement: Settlement,
+        content: Vec<AssistantContent>,
+        output_tool_calls: usize,
+    ) -> AgentRunStep {
         let response = PromptResponse {
             usage: self.usage,
-            completion_calls: self.completion_calls.clone(),
-            messages: self.history.iter().map(|m| Message::clone(m)).collect(),
+            completion_calls: match settlement {
+                Settlement::Checkpoint => self.completion_calls.clone(),
+                _ => std::mem::take(&mut self.completion_calls),
+            },
+            messages: match settlement {
+                Settlement::Consume => self.history.take_messages(),
+                _ => self.history.iter().map(|m| Message::clone(m)).collect(),
+            },
             content,
             output_tool_calls,
         };
-        self.state = RunState::Done(response.clone());
+        if settlement == Settlement::Checkpoint {
+            self.state = RunState::Done(response.clone());
+        }
         AgentRunStep::Done(response)
     }
 

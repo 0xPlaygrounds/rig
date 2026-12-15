@@ -259,6 +259,68 @@ fn expect_needs_resolution(outcome: ModelTurnOutcome) -> InvalidToolCallContext 
 }
 
 #[test]
+fn terminal_ownership_does_not_change_the_receipt_or_checkpoint() {
+    let mut ready = AgentRun::new("question").max_turns(2);
+    expect_call_model(&mut ready);
+    expect_continue(
+        ready
+            .model_response(tool_call_turn("q", "add"))
+            .expect("call"),
+    );
+    answer_calls(&mut ready, "five").expect("result");
+    expect_call_model(&mut ready);
+    expect_continue(
+        ready
+            .model_response(text_turn("accepted").with_usage_for_test(usage(3, 4)))
+            .expect("answer"),
+    );
+
+    let mut checkpoint = ready.clone();
+    let expected = expect_done(&mut checkpoint);
+    let saved = serde_json::to_value(&checkpoint).expect("save");
+    let receipt = serde_json::to_value(&expected).expect("receipt");
+    assert_eq!(
+        saved.get("state").and_then(|state| state.get("Done")),
+        Some(&receipt)
+    );
+    let mut restored: AgentRun = serde_json::from_value(saved).expect("reload");
+    for run in [&mut checkpoint, &mut restored] {
+        assert!(run.is_done());
+        assert_eq!(run.completion_calls(), expected.completion_calls());
+        assert_eq!(run.full_history(), expected.messages);
+        assert_eq!(
+            serde_json::to_value(expect_done(run)).expect("repeat"),
+            receipt
+        );
+    }
+
+    for settlement in [Settlement::Consume, Settlement::Observe] {
+        // Clone through serde so no other run shares this one's prompt.
+        let mut run: AgentRun =
+            serde_json::from_value(serde_json::to_value(&ready).expect("save ready"))
+                .expect("reload ready");
+        let calls = run.completion_calls().as_ptr();
+        let Message::User { content } = run.messages().first().expect("prompt").as_ref() else {
+            panic!("expected user prompt");
+        };
+        let prompt = content.as_ptr();
+        let AgentRunStep::Done(answer) = run.advance(settlement).expect("terminal step") else {
+            panic!("expected completion");
+        };
+        assert_eq!(serde_json::to_value(&answer).expect("one-shot"), receipt);
+        assert_eq!(answer.completion_calls.as_ptr(), calls);
+        if settlement == Settlement::Observe {
+            assert_eq!(run.full_history(), expected.messages);
+        } else {
+            let Some(Message::User { content }) = answer.messages.first() else {
+                panic!("missing prompt");
+            };
+            assert_eq!(content.as_ptr(), prompt);
+        }
+    }
+}
+
+#[test]
 fn repeated_model_turn_reuses_prompt_without_recording_rejected_response() {
     let first_usage = usage(10, 3);
     let second_usage = usage(7, 2);
