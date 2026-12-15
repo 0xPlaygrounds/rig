@@ -281,7 +281,11 @@ impl OpenAIConfig {
         if !self.dialect.quirks.model_is_modality_path {
             return Ok(self.uri(fixed, self.deployment(model)));
         }
-        let route = self.route();
+        // An unconfigured Hugging Face router uses HF Inference.
+        let route = self
+            .sub_route
+            .as_ref()
+            .unwrap_or(&super::SubRoute::HFInference);
         if !route.serves_model_routed_endpoints() {
             return Err(format!(
                 "{endpoint} endpoint is not supported yet for {route}"
@@ -363,7 +367,7 @@ pub(crate) fn json_post(
 
 /// [`json_post`] against an already-resolved URL, for the endpoints whose
 /// URL is derived rather than a fixed path under the base.
-fn json_post_to(
+pub(in crate::providers::openai) fn json_post_to(
     provider: &OpenAIConfig,
     uri: String,
     body: &Value,
@@ -543,16 +547,19 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
             )));
         }
         let usage = event.usage.as_ref().map(Into::into).unwrap_or_default();
-        // Placing n vectors into n distinct slots proves every input is covered.
-        let mut ordered = vec![None; event.data.len()];
-        for datum in event.data {
-            let Some(slot) = ordered.get_mut(datum.index).filter(|slot| slot.is_none()) else {
-                return Err(ProviderError::Response(format!(
-                    "{} embedding response has a missing, repeated or out-of-range index",
-                    self.provider
-                )));
-            };
-            *slot = Some(datum.embedding);
+        // Each swap settles one more position. A destination already settled
+        // by another entry proves a duplicate, even for an empty vector.
+        let mut data = event.data;
+        for at in 0..data.len() {
+            while let Some(index) = data.get(at).map(|datum| datum.index).filter(|&i| i != at) {
+                if data.get(index).is_none_or(|datum| datum.index == index) {
+                    return Err(ProviderError::Response(format!(
+                        "{} embedding response has a missing, repeated or out-of-range index",
+                        self.provider
+                    )));
+                }
+                data.swap(at, index);
+            }
         }
         let model = if event.model.is_empty() {
             self.model.clone()
@@ -562,7 +569,9 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
         Ok(out.end(embeddings::EmbeddingResponse {
             model: Some(model),
             usage,
-            ..embeddings::EmbeddingResponse::from_vectors(ordered.into_iter().flatten())
+            ..embeddings::EmbeddingResponse::from_vectors(
+                data.into_iter().map(|datum| datum.embedding),
+            )
         }))
     }
 }

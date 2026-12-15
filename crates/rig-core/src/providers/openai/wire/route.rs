@@ -314,19 +314,16 @@ impl OpenAiWire {
         facts: &ModelFacts,
     ) -> Self {
         let model = model.into();
-        let hook = provider
-            .dialect
-            .quirks
-            .hooks
-            .and_then(|hooks| hooks.model_route);
+        let quirks = &provider.dialect.quirks;
+        let hook = quirks.hooks.and_then(|hooks| hooks.model_route);
         let route = provider
             .route
-            .or_else(|| match provider.dialect.quirks.routes_by_catalog {
+            .or_else(|| match quirks.routes_by_catalog {
                 true => catalog_route(facts.for_model(provider.dialect.name, &model)?),
                 false => None,
             })
             .or_else(|| hook.map(|route| route(&model)))
-            .unwrap_or_else(|| provider.completion_route());
+            .unwrap_or(quirks.completion_route);
         match route {
             Route::Chat => Self::Chat(Chat::new(provider, model)),
             Route::Responses => Self::Responses(Responses::new(provider, model)),
@@ -341,15 +338,17 @@ impl OpenAiWire {
     /// Sanitize tool schemas for OpenAI's strict mode on whichever route
     /// this is.
     pub fn with_strict_tools(self) -> Self {
-        self.on_chat(Chat::with_strict_tools)
-            .on_responses(Responses::with_strict_tools)
+        on_route!(self, wire => wire.with_strict_tools().into())
     }
 
     /// Serialize tool-result content as arrays: a chat-completions shape,
     /// so a no-op on the Responses route, whose request has one content
     /// encoding.
     pub fn with_tool_result_array_content(self) -> Self {
-        self.on_chat(Chat::with_tool_result_array_content)
+        match self {
+            Self::Chat(wire) => Self::Chat(wire.with_tool_result_array_content()),
+            responses => responses,
+        }
     }
 
     /// Add a provider-side tool to every request: a Responses shape, so a
@@ -387,18 +386,7 @@ impl OpenAiWire {
     /// The same wire, encoding with `facts` and pricing its replies by
     /// them, on whichever route this is.
     pub fn with_facts(self, facts: ModelFacts) -> Self {
-        match self {
-            Self::Chat(wire) => Self::Chat(wire.with_facts(facts)),
-            Self::Responses(wire) => Self::Responses(wire.with_facts(facts)),
-        }
-    }
-
-    /// Apply a chat-route option; the Responses route is left as it is.
-    fn on_chat(self, option: impl FnOnce(Chat) -> Chat) -> Self {
-        match self {
-            Self::Chat(wire) => Self::Chat(option(wire)),
-            responses => responses,
-        }
+        on_route!(self, wire => wire.with_facts(facts).into())
     }
 
     /// Apply a Responses-route option; the chat route is left as it is.

@@ -21,8 +21,9 @@ use crate::json_utils::Lenient;
 use crate::message::{AssistantContent, Message, UserContent};
 #[cfg(test)]
 use crate::message::{DocumentSourceKind, ToolResultContent};
-use crate::providers::internal::object;
+use crate::providers::internal::chat::nonempty;
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{object, set_fields};
 use crate::wire::Mode;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -37,6 +38,15 @@ fn set(value: &mut Value, key: &str, field: Value) {
     if let Some(fields) = value.as_object_mut() {
         fields.insert(key.to_owned(), field);
     }
+}
+
+/// A replayed output part needs an annotations list even when it cites nothing.
+fn output_text(text: String) -> Value {
+    object! {"type": "output_text", "text": text, "annotations": Value::Array(Vec::new())}
+}
+
+fn summary_text(text: String) -> Value {
+    object! {"type": "summary_text", "text": text}
 }
 
 /// The refusal for a part a request was not prepared to carry.
@@ -189,29 +199,27 @@ fn input(
                 let mut unpaired = false;
                 for (index, block) in turn.content.iter().enumerate() {
                     before(index, &mut items);
-                    let mut replay = block.replay(target, &ids);
-                    if unpaired && !matches!(block, AssistantContent::Reasoning(_)) {
+                    let reasoning = matches!(block, AssistantContent::Reasoning(_));
+                    let replay = if unpaired && !reasoning {
                         unpaired = false;
-                        replay = Replay::Rebuild;
-                    }
-                    let ciphertext = |item: &Map<String, Value>| {
-                        item.get("encrypted_content")
-                            .and_then(Value::as_str)
-                            .is_some_and(|cipher| !cipher.is_empty())
+                        Replay::Rebuild
+                    } else {
+                        block.replay(target, &ids)
                     };
-                    let unresolvable = stateless
-                        && responses.reasoning_ciphertext
-                        && matches!(block, AssistantContent::Reasoning(_))
-                        && match &replay {
-                            Replay::Item(item) => !item.as_object().is_some_and(ciphertext),
-                            Replay::Identity(identity) => !ciphertext(identity),
-                            Replay::Rebuild => false,
+                    if stateless && responses.reasoning_ciphertext && reasoning {
+                        let cipher = match &replay {
+                            Replay::Item(item) => item.str("encrypted_content"),
+                            Replay::Identity(fields) => {
+                                fields.get("encrypted_content").and_then(Value::as_str)
+                            }
+                            Replay::Rebuild => continue,
                         };
-                    if unresolvable {
-                        unpaired = true;
-                        continue;
+                        if cipher.is_none_or(str::is_empty) {
+                            unpaired = true;
+                            continue;
+                        }
                     }
-                    let identity = match replay {
+                    let mut identity = match replay {
                         Replay::Item(item) => {
                             custom.record(&item);
                             items.push(item.into_owned());
@@ -220,41 +228,34 @@ fn input(
                         Replay::Identity(identity) => identity,
                         Replay::Rebuild => Map::new(),
                     };
-                    let id = |prefix: &str| {
-                        identity
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty() && id.starts_with(prefix) && id.len() <= 64)
-                            .map(str::to_owned)
-                    };
+                    let mut take = |key: &str| identity.get_mut(key).map(Value::take);
+                    let id = take("id").and_then(|id| match id {
+                        Value::String(id) if !id.is_empty() && id.len() <= 64 => Some(id),
+                        _ => None,
+                    });
                     let item = match block {
                         AssistantContent::Text(text) => {
-                            let id = id("").unwrap_or_else(|| match texts {
+                            let id = id.unwrap_or_else(|| match texts {
                                 0 => format!("msg_rig_{position}"),
                                 n => format!("msg_rig_{position}_{n}"),
                             });
                             texts += 1;
-                            let mut item = json!({
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [{"type": "output_text", "text": text.text, "annotations": []}],
-                                "status": "completed",
-                                "id": id,
-                            });
-                            if let Some(phase) =
-                                identity.get("phase").filter(|phase| phase.is_string())
-                            {
-                                set(&mut item, "phase", phase.clone());
-                            }
-                            item
+                            let part = output_text(text.text.clone());
+                            Value::Object(set_fields([
+                                ("type", Some("message".into())),
+                                ("role", Some("assistant".into())),
+                                ("content", Some(Value::Array(vec![part]))),
+                                ("status", Some("completed".into())),
+                                ("id", Some(id.into())),
+                                ("phase", take("phase").filter(Value::is_string)),
+                            ]))
                         }
                         AssistantContent::ToolCall(call) => {
                             let call_id = ids.spell(&call.id);
                             let name = call.function.name.as_str();
-                            let kind = identity.get("type").and_then(Value::as_str);
-                            let arguments = || {
-                                serde_json::to_string(&call.function.arguments).unwrap_or_default()
-                            };
+                            let kind = take("type");
+                            let kind = kind.as_ref().and_then(Value::as_str);
+                            let arguments = || call.function.arguments_json();
                             let (kind, key, payload, prefix) = if kind == Some("custom_tool_call")
                                 || (kind.is_none() && custom.tools.contains(name))
                             {
@@ -268,7 +269,7 @@ fn input(
                             let mut item = object! {"type": kind, "call_id": call_id, "name": name};
                             custom.record(&item);
                             set(&mut item, key, Value::String(payload));
-                            if let Some(id) = id(prefix) {
+                            if let Some(id) = id.filter(|id| id.starts_with(prefix)) {
                                 set(&mut item, "id", Value::String(id));
                             }
                             item
@@ -276,19 +277,15 @@ fn input(
                         // An edited reasoning block keeps its item's id and
                         // ciphertext, so the items after it stay paired.
                         AssistantContent::Reasoning(reasoning) => {
-                            let Some(rs) = id("") else {
-                                continue;
-                            };
-                            let summary: Vec<Value> = (!reasoning.text.is_empty())
-                                .then(|| json!({"type": "summary_text", "text": reasoning.text}))
-                                .into_iter()
-                                .collect();
-                            let mut item =
-                                object! {"type": "reasoning", "id": rs, "summary": summary};
-                            if let Some(ciphertext) = identity.get("encrypted_content") {
-                                set(&mut item, "encrypted_content", ciphertext.clone());
-                            }
-                            item
+                            let Some(rs) = id else { continue };
+                            let summary = (!reasoning.text.is_empty())
+                                .then(|| summary_text(reasoning.text.clone()));
+                            Value::Object(set_fields([
+                                ("type", Some("reasoning".into())),
+                                ("id", Some(rs.into())),
+                                ("summary", Some(Value::Array(summary.into_iter().collect()))),
+                                ("encrypted_content", take("encrypted_content")),
+                            ]))
                         }
                         AssistantContent::Opaque(opaque) if opaque.replay => opaque.item.clone(),
                         AssistantContent::Opaque(_) => continue,
@@ -299,17 +296,10 @@ fn input(
                 Some(turn.content.len())
             }
         };
-        let previous = turns;
-        if count.is_some() {
-            turns += 1;
-        }
-        if cuts.contains(&(turns, 0))
-            || count.is_some_and(|len| {
-                cuts.range((previous, len.max(1))..(turns, 0))
-                    .next()
-                    .is_some()
-            })
-        {
+        // A cut past the last part and the next turn's zero cut coincide.
+        let from = (turns, count.map_or(0, |len| len.max(1)));
+        turns += usize::from(count.is_some());
+        if cuts.range(from..=(turns, 0)).next().is_some() {
             mark_prefix(&mut items);
         }
     }
@@ -531,7 +521,7 @@ impl wire::Responses {
                 object! {"format": object! {"type": "json_schema", "name": name, "schema": schema, "strict": true}}
             });
 
-        Ok(crate::providers::internal::set_fields([
+        Ok(set_fields([
             ("model", Some(Value::String(model))),
             ("store", store),
             ("input", Some(Value::Array(items))),
@@ -552,7 +542,7 @@ impl wire::Responses {
                     .map(|choice| Route::Responses.tool_choice(choice))
                     .transpose()?,
             ),
-            ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
+            ("tools", nonempty(tools)),
             ("text", text),
         ]))
     }

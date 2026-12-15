@@ -41,6 +41,7 @@ pub use modality::{
 };
 pub use route::{OpenAiDecoder, OpenAiEvent, OpenAiReassembler, OpenAiWire, Route};
 
+pub(super) use modality::json_post_to;
 pub(crate) use modality::{encoded, json_post};
 
 /// Backend selected through the Hugging Face router.
@@ -885,15 +886,6 @@ impl OpenAIConfig {
             return base.strip_suffix("/v1").unwrap_or(base);
         }
         base
-    }
-
-    /// The sub-provider the Hugging Face router's model-addressed endpoints
-    /// use. `None` on the configuration means HF Inference.
-    pub(crate) fn route(&self) -> std::borrow::Cow<'_, SubRoute> {
-        match &self.sub_route {
-            Some(route) => std::borrow::Cow::Borrowed(route),
-            None => std::borrow::Cow::Owned(SubRoute::default()),
-        }
     }
 
     /// Return `model` for Azure deployment routing, otherwise `None`.
