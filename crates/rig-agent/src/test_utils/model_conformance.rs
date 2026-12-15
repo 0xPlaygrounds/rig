@@ -963,7 +963,7 @@ where
         .preamble(FORCE_TOOLS_PREAMBLE)
         .tool(CountingAdd(add_calls.clone()))
         .tool(CountingSubtract(subtract_calls.clone()))
-        .default_max_turns(3)
+        .max_turns(3)
         .build();
     let request = agent.prompt(PARALLEL_PROMPT).max_turns(3);
     let response = match tool_concurrency {
@@ -1050,7 +1050,7 @@ where
     let agent = configure(AgentBuilder::new(model).temperature(0.0))
         .preamble("You must use the provided tools. Report tool outputs exactly as returned.")
         .tool(PingTool(calls.clone()))
-        .default_max_turns(2)
+        .max_turns(2)
         .build();
     let response = agent
         .prompt("Call the ping tool, then report the exact marker it returns.")
@@ -1094,7 +1094,7 @@ where
         .preamble("You must use the provided tools before answering.")
         .tool(MottoTool(motto_calls.clone()))
         .tool(ConfigTool(config_calls.clone()))
-        .default_max_turns(3)
+        .max_turns(3)
         .build();
     let response = agent
         .prompt("Call fetch_motto and fetch_config, then summarize both outputs in one sentence.")
@@ -1182,7 +1182,7 @@ where
             calls: calls.clone(),
             captured: captured.clone(),
         })
-        .default_max_turns(3)
+        .max_turns(3)
         .build();
     let response = agent.prompt(prompt).max_turns(3).await?;
     let observed = crate::lock(&captured).clone();
@@ -1595,7 +1595,7 @@ where
     let agent = configure(AgentBuilder::new(model).temperature(0.0))
         .preamble("Use add for arithmetic and report only the tool result.")
         .tool(CountingAdd(calls.clone()))
-        .default_max_turns(3)
+        .max_turns(3)
         .build();
     let response = agent
         .prompt("Use add once for x=1 and y=1, then report what the tool returns.")
@@ -1747,7 +1747,7 @@ where
         .tool(RepeatTool {
             calls: calls.clone(),
         })
-        .default_max_turns(4)
+        .max_turns(4)
         .build();
     let result = agent
         .prompt(
@@ -1787,7 +1787,7 @@ where
         )
         .tool(AddTool(add_calls.clone()))
         .tool(MultiplyTool(multiply_calls.clone()))
-        .default_max_turns(6)
+        .max_turns(6)
         .build();
     let result = agent
         .prompt(
@@ -1825,7 +1825,7 @@ where
     let agent = configure(AgentBuilder::new(model))
         .preamble("Use the add tool for arithmetic; do not calculate by hand.")
         .tool(AddTool(calls.clone()))
-        .default_max_turns(4)
+        .max_turns(4)
         .build();
     let mut stream = agent
         .prompt("Use add to calculate 17 + 25, then state the final number.")
@@ -1918,7 +1918,7 @@ where
         .output_schema::<ArithmeticResult>()
         .output_mode(OutputMode::Tool)
         .tool(AddTool(calls.clone()))
-        .default_max_turns(5)
+        .max_turns(5)
         .build();
     let result = agent
         .prompt("Use add to calculate 19 + 23. Return answer=42 and a short optional explanation.")
@@ -2069,7 +2069,7 @@ where
         .output_schema::<ArithmeticResult>()
         .output_mode(OutputMode::Tool)
         .tool(AddTool(calls.clone()))
-        .default_max_turns(5)
+        .max_turns(5)
         .build();
     let mut stream = agent
         .prompt("Use add to calculate 19 + 23. Return answer=42 and a short optional explanation.")

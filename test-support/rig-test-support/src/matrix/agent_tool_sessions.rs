@@ -577,7 +577,7 @@ macro_rules! agent_tool_sessions_case {
                 let agent = COMPLEX_SESSION
                     .equip($crate::matrix::session_agent!(client), &log)
                     .parallel_tool_calls(false)
-                    .default_max_turns(10)
+                    .max_turns(10)
                     .build();
                 $crate::matrix::agent_tool_sessions::chat_complex_session(&agent, &COMPLEX_SESSION, &log).await
             })
@@ -607,7 +607,7 @@ macro_rules! agent_tool_sessions_case {
                     .tool(AlphaSignal)
                     .tool(BetaSignal)
                     .parallel_tool_calls(true)
-                    .default_max_turns(5)
+                    .max_turns(5)
                     .build();
                 $crate::matrix::agent_tool_sessions::chat_parallel_signals(&agent).await
             })

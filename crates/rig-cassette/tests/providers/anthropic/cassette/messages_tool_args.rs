@@ -158,7 +158,7 @@ async fn nested_arguments_roundtrip_nonstreaming() {
                     .preamble(NESTED_ARGS_PREAMBLE)
                     .max_tokens(2048)
                     .tool(PlanTrip)
-                    .default_max_turns(4)
+                    .max_turns(4)
                     .build();
             let mut history = Vec::<Message>::new();
 

@@ -54,7 +54,7 @@ fn agent(model: &Model<MockScript, MockRuntime>, preamble: &str) -> Agent {
     AgentBuilder::new(model.clone())
         .preamble(preamble)
         .tool(LookupOrder)
-        .default_max_turns(4)
+        .max_turns(4)
         .build()
 }
 

@@ -141,7 +141,7 @@ fn configure(
         builder = builder.output_mode(mode.mode());
     }
     if let Some(default_max_turns) = program.default_max_turns {
-        builder = builder.default_max_turns(default_max_turns);
+        builder = builder.max_turns(default_max_turns);
     }
     if let Some(capture) = settlement {
         assert_eq!(program.hooks, &[corpus::Hook::RecordSettled]);

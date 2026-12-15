@@ -145,7 +145,7 @@ async fn run_agent(client: OpenAiCassette, cell: Cell) -> Observation {
         })
         .additional_params(json!({ "tool_choice": "required" }))
         .max_tokens(max_tokens(cell.budget))
-        .default_max_turns(1)
+        .max_turns(1)
         .build();
     let errors = match cell.transport {
         Transport::Streaming => {

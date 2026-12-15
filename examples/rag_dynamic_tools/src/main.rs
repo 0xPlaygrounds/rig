@@ -144,7 +144,7 @@ async fn main() -> Result<(), anyhow::Error> {
         // Add a dynamic tool source with a sample rate of 2 (i.e.: only
         // 2 additional tools will be added to prompts)
         .retrieved_tools(2, index, toolset)
-        .default_max_turns(2)
+        .max_turns(2)
         .build();
 
     // Prompt the agent and print the response

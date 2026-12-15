@@ -194,7 +194,7 @@ async fn nested_arguments_roundtrip_nonstreaming() {
             let agent = rig::AgentBuilder::new(client.completion(GPT_5_4))
                 .preamble(NESTED_ARGS_PREAMBLE)
                 .tool(PlanTrip)
-                .default_max_turns(4)
+                .max_turns(4)
                 .build();
             let mut history = Vec::<Message>::new();
 

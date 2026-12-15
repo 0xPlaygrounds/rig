@@ -21,6 +21,20 @@ let answer = agent.prompt("Explain ownership briefly.").await?;
 
 `AgentBuilder::tool` accepts a typed `Tool`, a `DynamicTool` or a `RegisteredTool`. Use `tools` for an iterator. The live server and `ToolSet` accept the same inputs through `add_tool`. A retrievable tool still needs `add_retrieved_tool` to capture its embedding.
 
+## Reusable settings
+
+Use the same function for a builder and an individual prompt. The type of the input keeps the operations available at that stage. A run changes only its own copy.
+
+```rust
+use rig_agent::agent::AgentSettings;
+
+fn brief<S>(settings: AgentSettings<S>) -> AgentSettings<S> {
+    settings.max_turns(1).max_tokens(128).without_temperature()
+}
+```
+
+`brief(AgentBuilder::new(model)).build()` sets defaults. `brief(agent.prompt(input)).await?` applies the policy once. Whole option sets still replace defaults on the builder and overlay them on the run.
+
 ## Conversation memory
 
 `AgentBuilder::memory` keeps an agent's conversation in a rig-memory

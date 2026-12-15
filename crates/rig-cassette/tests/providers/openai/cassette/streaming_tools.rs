@@ -19,7 +19,7 @@ async fn streaming_tools_smoke() {
                 .preamble(STREAMING_TOOLS_PREAMBLE)
                 .tool(Adder)
                 .tool(Subtract)
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
 
             let mut stream = agent.prompt(STREAMING_TOOLS_PROMPT).stream();

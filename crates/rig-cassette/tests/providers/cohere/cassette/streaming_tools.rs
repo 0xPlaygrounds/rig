@@ -18,7 +18,7 @@ async fn streaming_tool_call_roundtrip() {
                 .preamble(STREAMING_TOOLS_PREAMBLE)
                 .tool(IntegerAdder)
                 .tool(IntegerSubtract)
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
 
             let mut stream = agent.prompt(STREAMING_TOOLS_PROMPT).stream();

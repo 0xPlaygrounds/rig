@@ -274,7 +274,7 @@ impl Gem {
                  user's notes before answering questions about them.",
             )
             .options(options)
-            .default_max_turns(8)
+            .max_turns(8)
             .memory(store)
             .conversation(settings.conversation)
             .tool(SearchNotes { notes });

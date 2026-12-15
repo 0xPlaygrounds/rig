@@ -355,7 +355,7 @@ async fn blocking_image_with_a_tool_configured() -> Result<()> {
                 .preamble("Call record_colour with the dominant colour of the attached image.")
                 .tool(RecordColour)
                 .temperature(0.0)
-                .default_max_turns(3)
+                .max_turns(3)
                 .build();
             let response = agent
                 .prompt(user_message(vec![
@@ -391,7 +391,7 @@ async fn streaming_image_with_a_tool_configured() -> Result<()> {
                 .preamble("Call record_colour with the dominant colour of the attached image.")
                 .tool(RecordColour)
                 .temperature(0.0)
-                .default_max_turns(3)
+                .max_turns(3)
                 .build();
             let mut stream = agent
                 .prompt(user_message(vec![

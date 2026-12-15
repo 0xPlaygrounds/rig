@@ -23,7 +23,7 @@ async fn nonstreaming() {
                 .tool(WeatherTool::new(call_count.clone()))
                 .reasoning(rig::completion::Effort::High)
                 .provider_options(stateless())
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
 
             let result = agent

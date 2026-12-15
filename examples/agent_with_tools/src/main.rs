@@ -31,7 +31,7 @@ async fn main() -> Result<()> {
             )?,
         ])
         .max_tokens(1024)
-        .default_max_turns(2)
+        .max_turns(2)
         .build();
 
     let response = agent.prompt("Calculate 2 - 5.").await?.output();

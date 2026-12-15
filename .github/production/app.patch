@@ -48,7 +48,7 @@
 +    })?;
      Ok(AgentBuilder::new(model).preamble("Desk only").max_tokens(117)
 -        .default_max_turns(2).tool(convert).dynamic_tool(price).build())
-+        .default_max_turns(2).tool(convert).tool(price).build())
++        .max_turns(2).tool(convert).tool(price).build())
  }
 
  #[tokio::test]

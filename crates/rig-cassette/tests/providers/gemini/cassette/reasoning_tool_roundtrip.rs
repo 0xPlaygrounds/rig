@@ -23,7 +23,7 @@ async fn nonstreaming() {
                 .tool(WeatherTool::new(call_count.clone()))
                 .reasoning(Reasoning::Budget { tokens: 4096 })
                 .opt(gemini::INCLUDE_THOUGHTS, true)
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
 
             let result = agent

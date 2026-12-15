@@ -76,7 +76,7 @@ async fn prompt_response_display_shows_output() {
 async fn chat_appends_tool_roundtrip_to_history() {
     let agent = AgentBuilder::new(tool_then_text_model())
         .tool(MockAddTool)
-        .default_max_turns(2)
+        .max_turns(2)
         .build();
     let mut history = Vec::<Message>::new();
 

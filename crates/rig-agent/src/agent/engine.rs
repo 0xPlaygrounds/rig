@@ -163,7 +163,7 @@ pub(crate) fn drive_agent(
         if let Some((store, log)) = runner.memory_log() {
             match store.load(&log).await {
                 Ok(conversation) => {
-                    if matches!(runner.origin, super::runner::RunOrigin::Prompt(_)) {
+                    if matches!(runner.stage.origin, super::runner::RunOrigin::Prompt(_)) {
                         run = run.with_history(conversation.messages().iter().cloned());
                     }
                     memory = Some((store, log, conversation));
@@ -482,7 +482,7 @@ pub(crate) fn drive_agent(
                             .map(|definition| definition.name.to_string())
                             .collect();
                         pending_tool_snapshot = Some(Arc::new(
-                            runner.tool_server_handle.snapshot_with_dynamic(&names),
+                            runner.stage.tool_server_handle.snapshot_with_dynamic(&names),
                         ));
                     }
                     let Some(tool_snapshot) = pending_tool_snapshot.take() else {
@@ -628,7 +628,7 @@ where
         let mut footprints: Vec<_> = queued
             .iter()
             .map(|entry| match entry {
-                Some((PendingToolCall::Execute(call), _)) if runner.ordered => {
+                Some((PendingToolCall::Execute(call), _)) if runner.stage.ordered => {
                     Some(footprint(&tool_snapshot, call.tool_call()))
                 }
                 _ => None,
@@ -681,7 +681,7 @@ where
             loop {
                 for (index, slot) in queued.iter_mut().enumerate() {
                     if terminating.load(Ordering::SeqCst)
-                        || running.len() >= runner.concurrency.max(1)
+                        || running.len() >= runner.stage.concurrency.max(1)
                     {
                         break;
                     }
@@ -1107,7 +1107,7 @@ pub(crate) async fn run_single_tool(
     // The context the tool runs with travels beside the effect, never in it
     // (format 5): the hooks see it on the event, the dispatch carries it to the
     // tool's sink, and what the tool published comes back the same way.
-    let inbound = runner.tool_context.for_dispatch();
+    let inbound = runner.stage.tool_context.for_dispatch();
     let (scope, denied) = match DispatchScope::open(runner, ctx, kind, Some((call_id, &inbound)))
         .await
     {
@@ -1169,7 +1169,7 @@ pub(crate) async fn run_single_tool(
             }),
         },
     };
-    let context = published.unwrap_or_else(|| runner.tool_context.for_dispatch());
+    let context = published.unwrap_or_else(|| runner.stage.tool_context.for_dispatch());
     let definition = tool_entry.map(|tool| tool.definition().as_ref());
     let outcome = match scope
         .close(runner, ctx, &outcome, Some((call_id, &context)), definition)

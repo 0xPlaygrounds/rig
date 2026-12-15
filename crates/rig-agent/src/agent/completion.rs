@@ -49,7 +49,7 @@ pub(crate) async fn build_prepared_completion_request(
     committed_output_tool: Option<&str>,
     request_patch: Option<&RequestPatch>,
 ) -> Result<(crate::run::PreparedRequest, Arc<ToolCatalog>), ProviderError> {
-    let tool_server_handle = &runner.tool_server_handle;
+    let tool_server_handle = &runner.stage.tool_server_handle;
 
     let retrieval_query = retrieval_query(&prompt, chat_history);
 
@@ -567,7 +567,7 @@ impl Agent {
     where
         T: JsonSchema + DeserializeOwned + WasmCompatSend,
     {
-        AgentRunner::native(self, prompt)
+        AgentRunner::<TypedOutput<T>>::native(self, prompt)
     }
 }
 

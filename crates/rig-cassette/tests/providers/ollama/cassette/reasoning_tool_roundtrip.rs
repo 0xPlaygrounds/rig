@@ -28,7 +28,7 @@ async fn nonstreaming() {
             let agent = rig::AgentBuilder::new(client.completion(MODEL))
                 .preamble(reasoning::TOOL_SYSTEM_PROMPT)
                 .tool(WeatherTool::new(call_count.clone()))
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
 
             let mut chat_history = Vec::<Message>::new();

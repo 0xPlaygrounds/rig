@@ -16,10 +16,7 @@ use crate::handlers::Handlers;
 use rig_core::serve::adapters::{ModelAdapter, RetrieveAdapter};
 use rig_core::serve::{ErasedHandler, Recorder};
 use rig_core::{
-    completion::{
-        Document, IntoOpt, KeyTarget, MapOptionKey, ModelRef, OptionKey, ProviderOptions,
-        ProviderToolDefinition,
-    },
+    completion::{Document, ModelRef, ProviderOptions, ProviderToolDefinition},
     effect::{HandlerKey, Key, RetrieveQuery},
     vector_store::{VectorSearchRequest, VectorStoreIndex, request::DynamicSearchFilter},
     wasm_compat::{WasmCompatSend, WasmCompatSync},
@@ -28,7 +25,6 @@ use schemars::{JsonSchema, Schema, schema_for};
 
 use crate::{
     agent::{AgentHook, CompletionCallEvent, HookAction, HookContext, RequestPatch},
-    completion::message::ToolChoice,
     tool::{
         RegisteredTool, ToolSet,
         server::{ToolServer, ToolServerHandle},
@@ -36,7 +32,7 @@ use crate::{
 };
 
 use super::{
-    Agent, OutputMode,
+    Agent, AgentSettings, OutputMode,
     completion::{AgentConfig, default_owner, register_generated},
 };
 
@@ -94,15 +90,19 @@ enum Binding {
     Context(Arc<OnceLock<Key<RetrieveQuery>>>),
 }
 
-/// Builds an [`Agent`].
+/// Builds an [`Agent`]: [`AgentSettings`] at the [`Building`] stage.
 ///
 /// Every handler the builder registers (the default model, model routes,
 /// dynamic-context indexes) is minted a key under the agent's owner label at
 /// build: `<owner>/model:<label>` and `<owner>/retrieve:context#<n>`. Hosts sharing a table must choose distinct
 /// owners to avoid replacing each other's bindings. The explicit owner takes
 /// precedence over the agent name, then a generated `agent#<n>` label.
-pub struct AgentBuilder {
-    config: AgentConfig,
+pub type AgentBuilder = AgentSettings<Building>;
+
+/// What only an [`AgentBuilder`] holds: what [`build`](AgentBuilder::build)
+/// registers, under the owner it settles. Not `Clone`: the tools and
+/// pending handlers are registered once.
+pub struct Building {
     /// The tools added through the builder.
     tools: ToolServer,
     /// The shared registry, if any; the builder's tools join it at build.
@@ -122,18 +122,6 @@ impl AgentBuilder {
     /// Describe the agent.
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.config.description = Some(description.into());
-        self
-    }
-
-    /// Set the system prompt.
-    pub fn preamble(mut self, preamble: impl Into<String>) -> Self {
-        self.config.spec_mut().preamble = Some(preamble.into());
-        self
-    }
-
-    /// Clear the system prompt.
-    pub fn without_preamble(mut self) -> Self {
-        self.config.spec_mut().preamble = None;
         self
     }
 
@@ -173,41 +161,10 @@ impl AgentBuilder {
         handler: impl rig_core::serve::Serve + 'static,
     ) -> Self {
         let key = Arc::new(OnceLock::new());
-        self.pending
+        self.stage
+            .pending
             .push((Binding::Context(key.clone()), ErasedHandler::new(handler)));
         self.add_hook(DynamicContext { samples, key })
-    }
-
-    /// Set the tool choice.
-    pub fn tool_choice(mut self, tool_choice: ToolChoice) -> Self {
-        self.config.spec_mut().tool_choice = Some(tool_choice);
-        self
-    }
-
-    /// Set the default maximum number of turns.
-    pub fn default_max_turns(mut self, default_max_turns: usize) -> Self {
-        self.config.spec_mut().max_turns = Some(default_max_turns);
-        self
-    }
-
-    /// Set the sampling temperature.
-    pub fn temperature(mut self, temperature: f64) -> Self {
-        self.config.spec_mut().temperature = Some(temperature);
-        self
-    }
-
-    /// Remove the sampling temperature, for test scenarios run against
-    /// models that reject it.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn clear_temperature(mut self) -> Self {
-        self.config.spec_mut().temperature = None;
-        self
-    }
-
-    /// Set the output-token cap.
-    pub fn max_tokens(mut self, max_tokens: u64) -> Self {
-        self.config.spec_mut().max_tokens = Some(max_tokens);
-        self
     }
 
     /// Set provider passthrough parameters.
@@ -220,7 +177,8 @@ impl AgentBuilder {
     /// to every request, after the agent's function tools. The provider runs
     /// it; the agent never dispatches it. Calls accumulate. A
     /// [`RequestPatch`]'s `active_tools` does not filter it; a turn's
-    /// [`ToolChoice::None`] keeps the model off it.
+    /// [`ToolChoice::None`](crate::completion::message::ToolChoice::None)
+    /// keeps the model off it.
     pub fn provider_tool(self, tool: ProviderToolDefinition) -> Self {
         self.provider_tools([tool])
     }
@@ -243,8 +201,6 @@ impl AgentBuilder {
         self.config.spec_mut().options = options;
         self
     }
-
-    generation_option_setters!("the agent's");
 
     /// Set the stop sequences in the agent's generation options, as
     /// [`GenerationOptions::stop`](rig_core::completion::GenerationOptions::stop) does,
@@ -269,63 +225,6 @@ impl AgentBuilder {
         self
     }
 
-    /// Set the typed provider option `key` to `value` on every request of
-    /// this agent ([`ProviderOptions::set`]). A value that does not
-    /// serialize fails each request's encode.
-    pub fn opt<V>(mut self, key: OptionKey<impl KeyTarget, V>, value: impl IntoOpt<V>) -> Self {
-        let spec = self.config.spec_mut();
-        spec.provider_options = std::mem::take(&mut spec.provider_options).set(key, value);
-        self
-    }
-
-    /// Append `item` to the typed list option `key` on every request of
-    /// this agent ([`ProviderOptions::push`]).
-    pub fn push_opt<T>(
-        mut self,
-        key: OptionKey<impl KeyTarget, Vec<T>>,
-        item: impl IntoOpt<T>,
-    ) -> Self {
-        let spec = self.config.spec_mut();
-        spec.provider_options = std::mem::take(&mut spec.provider_options).push(key, item);
-        self
-    }
-
-    /// Set entry `name` of the typed map option `key` on every request of
-    /// this agent ([`ProviderOptions::insert`]).
-    pub fn insert_opt<K: ToString, V: serde::Serialize>(
-        mut self,
-        key: MapOptionKey<impl KeyTarget, K, V>,
-        name: impl IntoOpt<K>,
-        value: impl IntoOpt<V>,
-    ) -> Self {
-        let spec = self.config.spec_mut();
-        spec.provider_options = std::mem::take(&mut spec.provider_options).insert(key, name, value);
-        self
-    }
-
-    /// Enable or disable sensitive message content on telemetry spans.
-    /// Disabled by default; enabling may expose prompts, responses, tool data,
-    /// and the tool definitions sent with each completion.
-    pub fn record_content_telemetry(mut self, enabled: bool) -> Self {
-        self.config.record_telemetry_content = enabled;
-        self
-    }
-
-    /// Accept finish reasons outside the normalized vocabulary
-    /// ([`FinishReason::Other`](rig_core::completion::FinishReason::Other))
-    /// as a normal stop. Off by default: such a turn fails the run,
-    /// and history replay leaves it out. When on, the turn succeeds, its
-    /// tool calls run, and it replays.
-    ///
-    /// `Other` also holds genuine failures, such as Gemini's
-    /// `MALFORMED_FUNCTION_CALL` and `RECITATION` or Bedrock's
-    /// `malformed_tool_use`, so tool calls from a malformed reply may run.
-    /// Filtered content still fails the turn.
-    pub fn accept_unknown_finish_reasons(mut self, accept: bool) -> Self {
-        self.config.spec_mut().accept_unknown_finish_reasons = accept;
-        self
-    }
-
     /// Constrain the output to `T`'s JSON schema.
     pub fn output_schema<T: JsonSchema>(self) -> Self {
         self.output_schema_raw(schema_for!(T))
@@ -341,20 +240,6 @@ impl AgentBuilder {
     /// name or sanitization override).
     pub fn with_output_schema(mut self, schema: rig_core::completion::OutputSchema) -> Self {
         self.config.spec_mut().output_schema = Some(schema);
-        self
-    }
-
-    /// Set how many times a final answer that fails [`Self::output_schema`] may
-    /// be reprompted before failing the run.
-    pub fn max_output_retries(mut self, retries: usize) -> Self {
-        self.config.spec_mut().max_output_retries = retries;
-        self
-    }
-
-    /// Retry failed model turns according to `retry` while no tool body has run
-    /// and no answer text has been forwarded to the caller.
-    pub fn turn_retry(mut self, retry: impl Into<rig_core::driver::RetryPolicy>) -> Self {
-        self.config.turn_retry = Some(retry.into());
         self
     }
 
@@ -383,7 +268,8 @@ impl AgentBuilder {
         label: impl Into<ModelRef>,
         handler: impl rig_core::serve::Serve + 'static,
     ) -> Self {
-        self.pending
+        self.stage
+            .pending
             .push((Binding::Route(label.into()), ErasedHandler::new(handler)));
         self
     }
@@ -393,56 +279,7 @@ impl AgentBuilder {
     /// Defaults to the agent's name, or a process-local `agent#<n>` counter.
     /// Use stable, distinct owners for replay and agents sharing a table.
     pub fn owner(mut self, label: impl Into<String>) -> Self {
-        self.owner = Some(label.into());
-        self
-    }
-
-    /// Keep each run's conversation in `store`: a run loads it before its
-    /// first model call and saves its messages there once it finished, so
-    /// the next run goes on from them. A run that fails or is cancelled
-    /// saves nothing; a failed load or save fails the run with
-    /// [`PromptError::Memory`](crate::completion::PromptError::Memory). Of
-    /// two runs that loaded the same log, even at once, the second to save
-    /// fails with [`SessionError::Changed`](rig_memory::SessionError::Changed)
-    /// and adds nothing to it. Any rig-memory store will do, a host's
-    /// `Arc<dyn Store>` among them. See the
-    /// [`conversation`](Self::conversation) it keeps.
-    ///
-    /// ```
-    /// use rig_agent::AgentBuilder;
-    /// use rig_core::Model;
-    /// use rig_core::test_utils::MockTurn;
-    /// use rig_memory::{MemoryStore, load};
-    ///
-    /// # tokio_test::block_on(async {
-    /// let store = MemoryStore::default();
-    /// let model = Model::from_turns([MockTurn::text("Hi Alice!")]);
-    /// let agent = AgentBuilder::new(model).memory(store.clone()).build();
-    /// agent.prompt("I am Alice.").conversation("alice").await?;
-    /// assert_eq!(load(&store, "alice")?.messages().len(), 2);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// # }).unwrap();
-    /// ```
-    pub fn memory(
-        mut self,
-        store: impl rig_memory::AsyncStore
-        + rig_core::wasm_compat::WasmCompatSend
-        + rig_core::wasm_compat::WasmCompatSync
-        + 'static,
-    ) -> Self {
-        self.config.memory = Some(Arc::new(store));
-        self
-    }
-
-    /// The log of the [`memory`](Self::memory) store that runs load and
-    /// save, one conversation per log: by default the agent's
-    /// [`name`](Self::name), or `agent`, so agents sharing a store keep
-    /// apart; renaming the agent then starts a new conversation, so name
-    /// the log for one that must outlive a rename. A log name is one part
-    /// of a [`check_name`](rig_memory::check_name) name; a run on one that
-    /// is not fails before its first model call.
-    pub fn conversation(mut self, log: impl Into<String>) -> Self {
-        self.config.conversation = Some(log.into());
+        self.stage.owner = Some(label.into());
         self
     }
 
@@ -453,29 +290,21 @@ impl AgentBuilder {
     /// Agents that each own a table must not share one recorder, since each
     /// table numbers its dispatches from 1: build them over one table.
     pub fn record_to(mut self, recorder: impl Recorder + Send + Sync) -> Self {
-        self.recorder = Some(Arc::new(recorder));
-        self
-    }
-
-    /// Add a hook.
-    pub fn add_hook<H>(mut self, hook: H) -> Self
-    where
-        H: AgentHook + 'static,
-    {
-        self.config.hooks.push(hook);
+        self.stage.recorder = Some(Arc::new(recorder));
         self
     }
 
     /// Build the agent.
     pub fn build(self) -> Agent {
-        let mut config = self.config;
+        let Self { mut config, stage } = self;
         // Named agents need stable keys across processes for replay.
         config.owner = Arc::from(
-            self.owner
+            stage
+                .owner
                 .or_else(|| config.name.clone())
                 .unwrap_or_else(default_owner),
         );
-        for (binding, handler) in self.pending {
+        for (binding, handler) in stage.pending {
             let key = match binding {
                 Binding::Default(label) => {
                     config.model_key = config.model_key_for(label.as_str());
@@ -496,17 +325,17 @@ impl AgentBuilder {
             };
             register_generated(config.handlers.register_erased(key, handler));
         }
-        if let Some(recorder) = self.recorder {
+        if let Some(recorder) = stage.recorder {
             config.handlers.record_with(recorder);
         }
-        let tool_server_handle = match self.shared {
+        let tool_server_handle = match stage.shared {
             Some(handle) => {
-                handle.extend(self.tools);
+                handle.extend(stage.tools);
                 handle
             }
             // The builder's own registry takes the agent's owner, so a
             // named agent's tool keys are stable too.
-            None => self.tools.owner(config.owner.to_string()).run(),
+            None => stage.tools.owner(config.owner.to_string()).run(),
         };
         tool_server_handle.attach(&config.handlers);
         Agent {
@@ -531,7 +360,10 @@ impl AgentBuilder {
         let handler = ErasedHandler::new(ModelAdapter::new(label.clone(), model.into()));
         // Register first so an explicit route of the same name still wins.
         let mut builder = Self::start(Handlers::default(), HandlerKey::from(label.as_str()));
-        builder.pending.push((Binding::Default(label), handler));
+        builder
+            .stage
+            .pending
+            .push((Binding::Default(label), handler));
         builder
     }
 
@@ -545,23 +377,25 @@ impl AgentBuilder {
     fn start(handlers: Handlers, model: HandlerKey) -> Self {
         Self {
             config: AgentConfig::new(handlers, Key::new_unchecked(model)),
-            tools: ToolServer::new(),
-            shared: None,
-            owner: None,
-            pending: Vec::new(),
-            recorder: None,
+            stage: Building {
+                tools: ToolServer::new(),
+                shared: None,
+                owner: None,
+                pending: Vec::new(),
+                recorder: None,
+            },
         }
     }
 
     /// Use a pre-existing shared registry; tools added through the builder
     /// join it at build.
     pub fn tool_server_handle(mut self, handle: ToolServerHandle) -> Self {
-        self.shared = Some(handle);
+        self.stage.shared = Some(handle);
         self
     }
 
     fn map_tools(mut self, add: impl FnOnce(ToolServer) -> ToolServer) -> Self {
-        self.tools = add(std::mem::take(&mut self.tools));
+        self.stage.tools = add(std::mem::take(&mut self.stage.tools));
         self
     }
 

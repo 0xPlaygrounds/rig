@@ -128,7 +128,7 @@ where
     /// the run errors, produces no output, or produces output that does not
     /// parse as `T`. Usage accumulates across attempts.
     pub fn retries(mut self, retries: usize) -> Self {
-        self.output.retries = retries;
+        self.stage.output.retries = retries;
         self
     }
 

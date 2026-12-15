@@ -267,7 +267,7 @@ async fn max_turns_exhausted_effect_log_is_the_golden_fixture() {
     .await;
 }
 
-/// The builder's `default_max_turns` is in the spec the header hashes; the
+/// The builder's `max_turns` is in the spec the header hashes; the
 /// runner's `max_turns` is not. This cell is the tool-call turn under a
 /// default budget of three and no runner budget: its records are the
 /// `anthropic_tool_call_turn` golden's, its header is another program's.
@@ -279,7 +279,7 @@ async fn default_max_turns_effect_log_is_the_golden_fixture() {
             .name("golden")
             .preamble(TOOLS_PREAMBLE)
             .temperature(0.0)
-            .default_max_turns(3)
+            .max_turns(3)
             .tool(Adder)
             .record_to(recorder.clone())
             .build();

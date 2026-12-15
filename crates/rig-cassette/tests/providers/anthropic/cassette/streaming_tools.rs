@@ -247,7 +247,7 @@ async fn streaming_tools_effect_log_is_the_golden_fixture() {
                     .preamble(STREAMING_TOOLS_PREAMBLE)
                     .tool(Adder)
                     .tool(Subtract)
-                    .default_max_turns(2)
+                    .max_turns(2)
                     .record_to(recorder.clone())
                     .build();
             let mut stream = agent.prompt(STREAMING_TOOLS_PROMPT).stream();
