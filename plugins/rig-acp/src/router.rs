@@ -710,8 +710,8 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
         .on_receive_request(
             async |request: acp::CloseSessionRequest, responder, cx| {
                 let router = router.clone();
-                let held = Some(router.tasks.subscribe());
-                let reply = Reply::owed(responder, Ok(acp::CloseSessionResponse::new()), held);
+                let held = router.tasks.subscribe();
+                let reply = Reply::close(responder).hold(held);
                 cx.spawn(async move {
                     // A stopped process may never finish opening or acknowledge close.
                     let key = request.session_id.0.as_ref();
@@ -765,10 +765,10 @@ fn forward_request<Request>(
 where
     Request: agent_client_protocol::JsonRpcRequest + Send + 'static,
 {
-    let held = Some(child.pending.subscribe());
+    let held = child.pending.subscribe();
     // The client's cancel of its request reaches the session.
     let cancelled = responder.cancellation();
-    let owed = Reply::owed(responder, Err(crate::ended()), held);
+    let owed = Reply::new(responder).hold(held);
     child
         .cx
         .prepare_request(request)

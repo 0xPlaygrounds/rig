@@ -80,7 +80,7 @@ impl Asking<'_, '_> {
             })?;
             Some((request, agent, call_id))
         });
-        let (id, cx) = (session.id.clone(), session.cx.clone());
+        let (id, cx) = (session.id.clone(), session.client.cx.clone());
         let (sender, wake) = (session.sender.clone(), session.wake.clone());
         let task = if let Some((request, agent, call_id)) = call {
             // The call in full: a subagent's was never shown.
@@ -106,12 +106,7 @@ impl Asking<'_, '_> {
                 };
                 Session::post(&sender, &wake, Request::Answered(entity, Some(answer))).await;
             })
-        } else if session
-            .client
-            .elicitation
-            .as_ref()
-            .is_some_and(acp::ElicitationCapabilities::supports_form)
-        {
+        } else if session.client.forms {
             let mode =
                 acp::ElicitationFormMode::new(acp::ElicitationSessionScope::new(id), form(ask));
             let message = match ask.body.is_empty() {
