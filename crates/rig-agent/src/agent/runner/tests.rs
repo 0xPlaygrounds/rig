@@ -983,6 +983,21 @@ async fn the_connected_model_checks_every_call_including_a_switched_one() {
     assert!(snapshot_http.requests().is_empty());
 }
 
+#[tokio::test]
+async fn selecting_the_default_label_keeps_its_key_even_when_a_route_shares_the_label() {
+    use rig_core::{operation::Completion, serve::adapters::ModelAdapter};
+
+    let default = ModelAdapter::<Completion>::new("opus", Model::text("default"));
+    let reply = AgentBuilder::new(Model::text("unused"))
+        .model_route_handler("alias", default)
+        .model_route("opus", Model::text("route"))
+        .add_hook(SelectOpus)
+        .prompt("go")
+        .using_model("alias")
+        .await;
+    assert!(matches!(reply, Ok(response) if response.output() == "default"));
+}
+
 /// A selection hook that sends every call to the model labelled `opus`.
 struct SelectOpus;
 

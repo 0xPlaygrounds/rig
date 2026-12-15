@@ -231,33 +231,29 @@ pub(super) fn drive_agent(
                         HookAction::Continue => None,
                     };
 
-                    // Preparation and execution must use the same selected model's capabilities.
-                    let default_label = runner.config.model_label();
-                    let selected_label = match hooks.on_model_select(
-                        &hook_ctx,
-                        ModelSelection {
-                            prompt: &prompt,
-                            history: &history,
-                            request_patch: request_patch.as_ref(),
-                            previous_model: run.previous_model(),
-                            default_model: &default_label,
-                            selected_model: &default_label,
-                        },
-                    ) {
-                        HookAction::Continue => default_label.clone(),
-                        HookAction::Apply(model) => model,
-                        HookAction::Stop(reason) => {
-                            fail!(run.cancel_error(reason), break 'outer)
+                    let config = &runner.config;
+                    let default_label = config.model_label();
+                    let selection = ModelSelection {
+                        prompt: &prompt,
+                        history: &history,
+                        request_patch: request_patch.as_ref(),
+                        previous_model: run.previous_model(),
+                        default_model: &default_label,
+                        selected_model: &default_label,
+                    };
+                    // Only a different label names a route. The default key need not be derived
+                    // from the label its handler currently advertises.
+                    let bind_default = || hook_ctx.bind(&config.model_key);
+                    let (selected_label, handle) = match hooks.on_model_select(&hook_ctx, selection) {
+                        HookAction::Continue => (default_label, bind_default()),
+                        HookAction::Apply(label) if label == default_label => (label, bind_default()),
+                        HookAction::Apply(label) => {
+                            let key = config.model_key_for(label.as_str());
+                            (label, hook_ctx.bind(&key))
                         }
+                        HookAction::Stop(reason) => fail!(run.cancel_error(reason), break 'outer),
                     };
-                    // Bind the typed view now: an unregistered label is a
-                    // wiring error, surfaced before any request is built.
-                    let selected_model = if selected_label == default_label {
-                        runner.config.model_handle()
-                    } else {
-                        runner.config.model_by_ref(&selected_label)
-                    };
-                    let selected_model = match selected_model {
+                    let selected_model = match handle {
                         Ok(model) => model,
                         Err(report) => fail!(PromptError::Report(report), break 'outer),
                     };

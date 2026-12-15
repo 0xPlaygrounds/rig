@@ -230,11 +230,6 @@ impl AgentConfig {
         self.spec.effective_max_turns()
     }
 
-    /// Bind the default model's typed view.
-    pub(crate) fn model_handle(&self) -> Result<Handle<CompletionRequest>, ErrorReport> {
-        self.handlers.bind(&self.model_key)
-    }
-
     /// The default model's label as registered now (the key's tail when
     /// nothing serves it).
     pub(crate) fn model_label(&self) -> ModelRef {
@@ -251,14 +246,6 @@ impl AgentConfig {
                 ModelRef::new(label.unwrap_or(key))
             }
         }
-    }
-
-    /// Bind the model registered under `label`.
-    pub(crate) fn model_by_ref(
-        &self,
-        label: &ModelRef,
-    ) -> Result<Handle<CompletionRequest>, ErrorReport> {
-        self.handlers.bind(&self.model_key_for(label.as_str()))
     }
 
     /// The key this agent mints for `suffix` (`model:<label>`,
