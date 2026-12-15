@@ -146,7 +146,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_TERM_COLOR: never
       RIG_PROVIDER_TEST_MODE: replay
-      BASE: a1e8923df71e5f5900012ff26701d2ad5c417f33
     steps:
       - uses: actions/checkout@v5
         with:
@@ -156,35 +155,12 @@ jobs:
       - name: Drive the real approval example against a local scripted responder
         shell: bash
         run: |
-          src="$GITHUB_WORKSPACE/.github/algebra"
           out="$RUNNER_TEMP/out"
           mkdir "$out" "$RUNNER_TEMP/scratch"
-          cp -R "$src/meter" "$RUNNER_TEMP/meter"
-          cp Cargo.lock "$RUNNER_TEMP/meter/"
-          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
-          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          git worktree add --detach "$RUNNER_TEMP/target-tree" "$BASE"
-          cd "$RUNNER_TEMP/target-tree"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/objects"
-          fail=0
-          for arm in original control protocol; do
-            if [[ $arm != original ]]; then git apply --index "$src/approval/$arm.patch"; fi
-            printf '%s\0' crates/rig-agent/src/agent/chat.rs crates/rig-agent/src/run/mod.rs | "$meter" --top=0 > "$out/$arm-library.tsv"
-            printf '%s\0' examples/agent_with_durable_approval/src/main.rs | "$meter" --consumers --top=0 > "$out/$arm-client.tsv"
-            if cargo build --locked -p agent_with_durable_approval 2>&1 | tee "$out/$arm-build.log"; then
-              python3 -I "$src/approval/probe.py" "$CARGO_TARGET_DIR/debug/agent_with_durable_approval" --scratch "$RUNNER_TEMP/scratch" 2>&1 | tee "$out/$arm.log" || fail=1
-              grep -Fx 'PASS ordinary' "$out/$arm.log" || fail=1
-            else
-              fail=1
-            fi
-            if [[ $arm == protocol ]]; then
-              cargo test --locked -p rig-agent --features derive,test-utils --test integration model_chat:: 2>&1 | tee "$out/protocol-tests.log" || fail=1
-              grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$out/protocol-tests.log" || fail=1
-            fi
-            if [[ $arm != original ]]; then git apply --index -R "$src/approval/$arm.patch"; fi
-            git diff --exit-code HEAD --
-          done
-          exit "$fail"
+          cargo build --locked -p agent_with_durable_approval
+          python3 -I .github/algebra/approval/probe.py "$CARGO_TARGET_DIR/debug/agent_with_durable_approval" --scratch "$RUNNER_TEMP/scratch" 2>&1 | tee "$out/integrated.log"
+          test "$(grep -c '^PASS ' "$out/integrated.log")" -eq 19
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
