@@ -97,10 +97,21 @@ pub fn delegate_on(model: &str, description: &str, prompt: &str) -> Result<Strin
 /// worker does not discard another worker's answer. For large inputs, submit
 /// bounded batches rather than launching a thread for every item.
 pub fn delegate_all<const N: usize>(tasks: [(&str, &str); N]) -> [Result<String, ToolError>; N] {
+    parallel(tasks, |(description, prompt)| delegate(description, prompt))
+}
+
+/// Map a small batch of inputs to concurrent Rig calls, one thread per item.
+/// The function may borrow local evidence. Results stay in input order;
+/// failure to start a thread or a panic fails only that item. No retries.
+pub fn parallel<T: Send, R: Send, const N: usize>(
+    inputs: [T; N],
+    call: impl Fn(T) -> Result<R, ToolError> + Sync,
+) -> [Result<R, ToolError>; N] {
+    let call = &call;
     std::thread::scope(|scope| {
-        let handles = tasks.map(|(description, prompt)| {
+        let handles = inputs.map(|input| {
             std::thread::Builder::new()
-                .spawn_scoped(scope, move || delegate(description, prompt))
+                .spawn_scoped(scope, move || call(input))
                 .map_err(|error| ToolError::Unreachable(error.to_string()))
         });
         handles.map(|handle| {

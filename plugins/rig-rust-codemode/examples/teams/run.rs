@@ -54,15 +54,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shared =
         rig_host::delegate_with_inputs("shared", "Report the baseline success rate: 8 of 10.", &[])
             .map_err(|_| "shared: no final report")?;
-    let reports = std::thread::scope(|scope| {
-        let a = scope.spawn(|| left.review("LEFT_ONLY: 9 of 10", &shared));
-        let b = right.review("RIGHT_ONLY: 7 of 10", &shared);
-        [
-            a.join()
-                .unwrap_or_else(|_| Err(rig_host::ToolError::Unreachable("left stopped".into()))),
-            b,
-        ]
-    });
+    let reports = rig_host::parallel(
+        [(left, "LEFT_ONLY: 9 of 10"), (right, "RIGHT_ONLY: 7 of 10")],
+        |(branch, evidence)| branch.review(evidence, &shared),
+    );
     let mut incomplete = false;
     for (branch, result) in branches.iter().zip(reports) {
         match result {

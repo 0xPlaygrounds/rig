@@ -24,7 +24,6 @@ rig-tools = { path = "../../crates/rig-tools", version = "0.48.0-rc.2" }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 toml = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]

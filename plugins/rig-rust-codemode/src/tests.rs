@@ -141,6 +141,30 @@ fn cargo_uses_the_selected_project_and_literal_arguments() {
         json!({"cwd":"probe", "cargo":["check", "--offline", "--bin", "missing"]}),
     );
     assert!(!ok && text.contains("missing"), "{text}");
+    // Reuse the same project as an inline dependency from another working directory.
+    assert!(
+        std::fs::write(
+            project.join("src/lib.rs"),
+            "mod helper; pub use helper::label;"
+        )
+        .is_ok()
+    );
+    assert!(std::fs::create_dir(root.join("consumer")).is_ok());
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({
+            "cwd": "consumer",
+            "dependencies": {"sample": {"package": "probe", "path": "../probe"}},
+            "code": r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
+                let answer = rig_host::call_tool("echo", rig_host::json!({"text": sample::label()}))?;
+                println!("guest: {answer}");
+                Ok(())
+            }"#,
+        }),
+    );
+    assert!(ok && text.contains("guest: project"), "{text}");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -180,19 +204,16 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         json!({
             "code": r#"
             fn main() -> Result<(), Box<dyn std::error::Error>> {
-                // Four calls at once, each from a thread of its own.
-                let calls: Vec<_> = (0..4)
-                    .map(|n| std::thread::spawn(move || {
-                        rig_host::call_tool("echo", rig_host::json!({"text": format!("hi 🌱 {n}")}))
-                    }))
-                    .collect();
-                let mut texts = Vec::new();
-                for call in calls {
-                    texts.push(call.join().map_err(|_| "a thread panicked")??);
-                }
+                let calls = rig_host::parallel([0, 1, 2, 3], |n| {
+                    rig_host::call_tool("echo", rig_host::json!({"text": format!("hi 🌱 {n}")}))
+                });
+                let texts = calls.into_iter().collect::<Result<Vec<_>, _>>()?;
                 let mut buffer = itoa::Buffer::new();
                 println!("{} {}", texts.join(","), buffer.format(42));
-                let refused = rig_host::call_tool("run_js", rig_host::json!({}));
+                let [refused, good] = rig_host::parallel(["run_js", "echo"], |name| {
+                    rig_host::call_tool(name, rig_host::json!({"text": "still ran"}))
+                });
+                println!("{}", good?);
                 eprintln!("{}", refused.map_err(|error| error.to_string()).unwrap_err());
                 Ok(())
             }
@@ -205,7 +226,10 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         text.contains("hi 🌱 0,hi 🌱 1,hi 🌱 2,hi 🌱 3 42"),
         "{text}"
     );
-    assert!(text.contains("recursive code-mode"), "{text}");
+    assert!(
+        text.contains("recursive code-mode") && text.contains("still ran"),
+        "{text}"
+    );
     assert!(text.contains("[exit code 0]"), "{text}");
 
     let (ok, text) = ran(
@@ -348,6 +372,67 @@ fn inline_diagnostics_and_execution_output_spill_separately() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+fn assert_stopped(pid_file: &Path) {
+    // The program itself is gone, within the stop's grace.
+    let pid = std::fs::read_to_string(pid_file).unwrap_or_default();
+    let pid = pid.trim();
+    assert!(!pid.is_empty(), "the program wrote its pid");
+    let alive =
+        || command_output("kill", &["-0", pid]).is_some_and(|output| output.status.success());
+    let stopped = std::time::Instant::now();
+    while alive() && stopped.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!alive(), "the program {pid} outlived the stop");
+}
+
+#[test]
+fn stop_during_build_releases_the_slot_without_starting_the_guest() {
+    let root = scratch_dir("rust-codemode-stop-build");
+    let pid = root.join("pid");
+    let model = Model::from_stream_turns([calls("rust", RUN_RUST, json!({"code":"fn main() {}"}))]);
+    let (mut app, wake, agent) = app(&root, &model);
+    let processes = app.world().resource::<Processes>();
+    processes.set(
+        processes
+            .launcher()
+            .with_env("PROBE_PID", pid.as_os_str())
+            .wrapped([
+                "sh",
+                "-c",
+                r#"test "$0" = cargo || exit 1; echo $$ > "$PROBE_PID"; exec sleep 60"#,
+            ]),
+    );
+    app.finish();
+    app.update();
+    app.world_mut()
+        .trigger(Deliver::new(agent, "Build.", DeliveryMode::Queue));
+    let start = std::time::Instant::now();
+    run_until(&mut app, &wake, |_| {
+        pid.metadata().is_ok_and(|m| m.len() > 0) || start.elapsed() > Duration::from_secs(10)
+    });
+    let lock = std::fs::File::open(root.join("cache/rust-codemode/slots/0/lock"));
+    assert!(lock.is_ok(), "no build slot");
+    let Ok(lock) = lock else { return };
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    app.world_mut().trigger(StopTurn::new(agent));
+    app.world_mut().flush();
+    assert_stopped(&pid);
+    let start = std::time::Instant::now();
+    while lock.try_lock().is_err() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "build slot still held"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!root.join("cache/rust-codemode/runs").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn stop_turn_ends_the_program_and_its_waiting_tool_call() {
     let root = scratch_dir("rust-codemode-stop");
@@ -383,16 +468,7 @@ fn stop_turn_ends_the_program_and_its_waiting_tool_call() {
     app.world_mut().trigger(StopTurn::new(agent));
     app.world_mut().flush();
     assert_eq!(held(&mut app), 0);
-    // The program itself is gone, within the stop's grace.
-    let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
-    assert!(!pid.is_empty(), "the program wrote its pid");
-    let alive =
-        || command_output("kill", &["-0", &pid]).is_some_and(|output| output.status.success());
-    let stopped = std::time::Instant::now();
-    while alive() && stopped.elapsed() < std::time::Duration::from_secs(5) {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(!alive(), "the program {pid} outlived the stop");
+    assert_stopped(&pid_file);
     // The nested call ended with the run_rust call; only that one is left.
     assert_eq!(
         app.world_mut()

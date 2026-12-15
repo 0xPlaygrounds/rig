@@ -5,17 +5,21 @@
 //! processes; and each running program's own copy, so its slot is free
 //! while it runs.
 
+mod build;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use rig_core::tool::ToolExecutionError;
 use serde_json::Value;
 use toml::{Table, Value as Toml};
 
+use crate::PrivateDir;
+
 /// The crate every program depends on to call Rig tools.
-pub(crate) const GUEST: &str = "rig_host";
+const GUEST: &str = "rig_host";
 /// Its manifest and source.
 const GUEST_MANIFEST: &str = concat!(
     "[package]\nname = \"rig_host\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n",
@@ -23,13 +27,10 @@ const GUEST_MANIFEST: &str = concat!(
     "serde = \"1\"\nserde_json = \"1\"\n"
 );
 const GUEST_SOURCE: &str = include_str!("../guest/lib.rs");
-/// How many programs build and run at once.
+/// Concurrent builds. Running executables release their build slots.
 const SLOTS: usize = 4;
 
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 /// A cache directory programs build in.
-#[derive(Clone)]
 pub(crate) struct Project {
     root: PathBuf,
 }
@@ -37,12 +38,12 @@ pub(crate) struct Project {
 /// A built program's own copy for one run, removed when this drops. Its
 /// lock, held while it lives, tells other processes the copy is in use.
 pub(crate) struct Launched {
-    dir: PathBuf,
+    dir: PrivateDir,
     _lock: File,
 }
 
 /// A slot's package, held until this drops.
-pub(crate) struct Slot {
+struct Slot {
     dir: PathBuf,
     name: String,
     /// The `rig_host` directory, as the slot's manifest names it.
@@ -55,14 +56,9 @@ impl Project {
         Self { root }
     }
 
-    /// The target directory every build shares.
-    pub(crate) fn target(&self) -> PathBuf {
-        self.root.join("target")
-    }
-
     /// A free slot, with this version of `rig_host` published; `None`
     /// while every slot is held.
-    pub(crate) fn try_slot(&self) -> io::Result<Option<Slot>> {
+    fn try_slot(&self) -> io::Result<Option<Slot>> {
         for index in 0..SLOTS {
             let dir = self.root.join("slots").join(index.to_string());
             fs::create_dir_all(dir.join("src"))?;
@@ -90,7 +86,7 @@ impl Project {
     /// A copy of the program `built`, for one run: a copy, not a link, so
     /// no later build writing over `built` changes it. Copies whose run is
     /// gone, as when its process was killed, are removed first.
-    pub(crate) fn launch(&self, built: &Path) -> io::Result<Launched> {
+    fn launch(&self, built: &Path) -> io::Result<Launched> {
         let runs = self.root.join("runs");
         fs::create_dir_all(&runs)?;
         let launched = {
@@ -103,25 +99,10 @@ impl Project {
                 .open(runs.join(".lock"))?;
             turn.lock()?;
             reap(&runs);
-            let dir = loop {
-                let dir = runs.join(format!(
-                    "{}-{}",
-                    std::process::id(),
-                    SEQUENCE.fetch_add(1, Ordering::Relaxed)
-                ));
-                match fs::create_dir(&dir) {
-                    Ok(()) => break dir,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error),
-                }
-            };
-            match File::create(dir.join("lock")).and_then(|lock| lock.lock().map(|()| lock)) {
-                Ok(lock) => Launched { dir, _lock: lock },
-                Err(error) => {
-                    let _ = fs::remove_dir_all(&dir);
-                    return Err(error);
-                }
-            }
+            let dir = PrivateDir::new(&runs)?;
+            let lock = File::create(dir.0.join("lock"))?;
+            lock.lock()?;
+            Launched { dir, _lock: lock }
         };
         // A copy cut short is removed with its directory.
         fs::copy(built, launched.program())?;
@@ -137,18 +118,12 @@ impl Project {
         if published.is_dir() {
             return Ok(name);
         }
-        let staging = self.root.join(format!(
-            ".{name}-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
+        let temp = PrivateDir::new(&self.root)?;
+        let staging = temp.0.join("guest");
         fs::create_dir_all(staging.join("src"))?;
-        let staged = fs::write(staging.join("Cargo.toml"), GUEST_MANIFEST)
-            .and_then(|()| fs::write(staging.join("src/lib.rs"), GUEST_SOURCE))
-            .and_then(|()| fs::rename(&staging, &published));
-        if staged.is_err() {
-            let _ = fs::remove_dir_all(&staging);
-        }
+        fs::write(staging.join("Cargo.toml"), GUEST_MANIFEST)?;
+        fs::write(staging.join("src/lib.rs"), GUEST_SOURCE)?;
+        let staged = fs::rename(staging, &published);
         // Another process may have published it first.
         match staged {
             Err(_) if published.is_dir() => Ok(name),
@@ -161,13 +136,7 @@ impl Project {
 impl Launched {
     /// The program to run.
     pub(crate) fn program(&self) -> PathBuf {
-        self.dir.join("program")
-    }
-}
-
-impl Drop for Launched {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        self.dir.0.join("program")
     }
 }
 
@@ -194,71 +163,63 @@ fn reap(runs: &Path) {
 }
 
 impl Slot {
-    /// Where cargo builds.
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// The name of its package and of the program it builds.
-    pub(crate) fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Writes the package for `code` with `dependencies`: `Err` says why
-    /// they cannot be a manifest's, else an I/O failure.
-    pub(crate) fn write(
+    fn write(
         &self,
         code: &str,
         dependencies: &BTreeMap<String, Value>,
-    ) -> Result<(), WriteError> {
-        let manifest =
-            manifest(&self.name, &self.guest, dependencies).map_err(WriteError::Invalid)?;
-        write_if_changed(&self.dir.join("Cargo.toml"), &manifest)?;
-        write_if_changed(&self.dir.join("src/main.rs"), code)?;
-        Ok(())
+        cwd: &Path,
+    ) -> Result<(), ToolExecutionError> {
+        let manifest = manifest(&self.name, &self.guest, dependencies, cwd)
+            .map_err(ToolExecutionError::invalid_args)?;
+        write_if_changed(&self.dir.join("Cargo.toml"), &manifest).map_err(prepare_error)?;
+        write_if_changed(&self.dir.join("src/main.rs"), code).map_err(prepare_error)
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum WriteError {
-    #[error("{0}")]
-    Invalid(String),
-    #[error(transparent)]
-    Io(#[from] io::Error),
+fn prepare_error(error: io::Error) -> ToolExecutionError {
+    ToolExecutionError::other(format!("Could not prepare the build: {error}"))
 }
 
-/// The manifest of the package `name` with `dependencies` and the
-/// `rig_host` at `guest`.
 fn manifest(
     name: &str,
     guest: &str,
     dependencies: &BTreeMap<String, Value>,
+    cwd: &Path,
 ) -> Result<String, String> {
     let mut table = Table::new();
     for (krate, spec) in dependencies {
-        // Cargo takes `-` and `_` in a crate's name as one.
         if krate.replace('-', "_") == GUEST {
             return Err(format!(
                 "`{GUEST}` is the crate programs call Rig tools with; it is always there"
             ));
         }
-        let spec = Toml::try_from(spec)
+        let mut spec = Toml::try_from(spec)
             .map_err(|error| format!("dependency `{krate}` is not a Cargo.toml value: {error}"))?;
+        // Cargo interprets dependency paths relative to the generated manifest.
+        if let Some(Toml::String(path)) = spec.get_mut("path")
+            && Path::new(&*path).is_relative()
+        {
+            let absolute = cwd.canonicalize().map_err(|e| e.to_string())?.join(&*path);
+            *path = absolute
+                .into_os_string()
+                .into_string()
+                .map_err(|_| format!("dependency `{krate}` needs a UTF-8 path"))?;
+        }
         table.insert(krate.clone(), spec);
     }
-    let mut path = Table::new();
-    path.insert("path".to_owned(), Toml::from(guest));
-    table.insert(GUEST.to_owned(), Toml::Table(path));
-    let mut package = Table::new();
-    package.insert("name".to_owned(), Toml::from(name));
-    package.insert("version".to_owned(), Toml::from("0.0.0"));
-    package.insert("edition".to_owned(), Toml::from("2024"));
-    package.insert("publish".to_owned(), Toml::from(false));
-    let mut manifest = Table::new();
-    manifest.insert("package".to_owned(), Toml::Table(package));
+    table.insert(
+        GUEST.to_owned(),
+        Toml::Table(Table::from_iter([("path".to_owned(), Toml::from(guest))])),
+    );
+    let mut manifest = toml::toml! {
+        [package]
+        name = name
+        version = "0.0.0"
+        edition = "2024"
+        publish = false
+        [workspace]
+    };
     manifest.insert("dependencies".to_owned(), Toml::Table(table));
-    // Its own workspace, whatever directory the cache is under.
-    manifest.insert("workspace".to_owned(), Toml::Table(Table::new()));
     toml::to_string(&manifest).map_err(|error| error.to_string())
 }
 

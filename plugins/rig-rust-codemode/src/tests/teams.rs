@@ -147,9 +147,11 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
 
     let root = scratch_dir("rust-codemode-routes");
     let code = r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let left = std::thread::spawn(|| rig_host::delegate_on("claude-code/primary", "left", "Compare."));
-        let right = rig_host::delegate_on("muse/other", "right", "Review.")?;
-        println!("{} / {right}", left.join().map_err(|_| "lost left")??);
+        let [left, right] = rig_host::parallel([
+            ("claude-code/primary", "left", "Compare."),
+            ("muse/other", "right", "Review."),
+        ], |(model, role, prompt)| rig_host::delegate_on(model, role, prompt));
+        println!("{} / {}", left?, right?);
         Ok(())
     }"#;
     let parent = Model::from_stream_turns([

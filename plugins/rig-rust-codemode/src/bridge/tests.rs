@@ -1,3 +1,4 @@
+use std::fs;
 use std::io::Read;
 use std::time::Instant;
 
@@ -40,7 +41,7 @@ fn the_end_closes_idle_connections_without_needing_the_socket_file() {
     assert!(soon(|| open_calls(&bridge) == 1));
     // The end does not wake the accepting thread through the socket's path.
     assert!(fs::remove_file(bridge.socket()).is_ok());
-    let dir = bridge.dir.clone();
+    let dir = bridge._dir.0.clone();
     let ending = Instant::now();
     drop(bridge);
     assert!(

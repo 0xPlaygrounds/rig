@@ -58,6 +58,21 @@ passes arguments to the executable without changing its source:
 }
 ```
 
+Relative `path` dependencies start at the call's working directory. For
+example, a library with a `label` function can be used directly:
+
+```json
+{
+  "cwd": "consumer",
+  "dependencies": {"sample": {"package": "probe", "path": "../probe"}},
+  "code": "fn main() { println!(\"{}\", sample::label()); }"
+}
+```
+
+This resolves `dependencies` paths only. Cargo still builds the inline
+source in a generated package. To use a project's own modules, build scripts
+or workspace dependencies, run `cargo` in that project.
+
 Inline programs can call the agent's Rig tools with the `rig_host` crate. A
 call goes through the same gates as the agent's own calls, and it ends when
 the `run_rust` call ends. Calls from several threads run at once. Recursive
@@ -123,7 +138,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-These calls use `task` with `join: true`. The worker has its own conversation.
+Use `rig_host::parallel(inputs, call)` when each call needs a different
+model, a tool other than `task`, or a borrowed report. It runs one thread
+per item in a small fixed array and returns one `Result` per input in order.
+`delegate_all` uses this same operation for pairs of descriptions and prompts.
+
+Delegations use `task` with `join: true`. The worker has its own conversation.
 Use self-contained briefs: the calling agent cannot answer a question while
 blocked. A stopped worker, failed turn or intercepted report gives an error.
 The normal report still goes to the parent on delivery. If the program ends,

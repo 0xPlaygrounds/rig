@@ -5,14 +5,11 @@
 //! call's [`AgentCaller`], so it is gated, recorded and ended with it.
 
 use std::collections::HashMap;
-use std::fs::{self, DirBuilder};
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -26,6 +23,8 @@ use rig_ecs::caller::{AgentCaller, CallerError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::PrivateDir;
+
 /// The variable naming the socket.
 pub(crate) const SOCKET_ENV: &str = "RIG_TOOL_SOCKET";
 
@@ -35,11 +34,9 @@ const ACCEPT_POLL: Duration = Duration::from_millis(5);
 /// What a call answers once its run has ended.
 const ENDED: &str = "the run_rust call has ended";
 
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 /// A socket serving one run's tool calls until this drops.
 pub(crate) struct Bridge {
-    dir: PathBuf,
+    _dir: PrivateDir,
     socket: PathBuf,
     open: Arc<Open>,
     accept: Option<JoinHandle<()>>,
@@ -93,7 +90,7 @@ impl Bridge {
     /// calls tools through it.
     pub(crate) fn serve(caller: AgentCaller, agent: AgentId) -> io::Result<Self> {
         let dir = private_dir()?;
-        let socket = dir.join("tools.sock");
+        let socket = dir.0.join("tools.sock");
         let (cancel, cancelled) = oneshot::channel();
         let open = Arc::new(Open {
             caller,
@@ -106,7 +103,7 @@ impl Bridge {
             }),
         });
         let mut bridge = Self {
-            dir,
+            _dir: dir,
             socket,
             open: open.clone(),
             accept: None,
@@ -147,32 +144,20 @@ impl Drop for Bridge {
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
 /// A new directory only this user may enter, for the socket: in the temp
 /// directory, or in `/tmp` where that path is too long for a socket's
 /// address (104 bytes on macOS). A name someone else took is skipped.
-fn private_dir() -> io::Result<PathBuf> {
+fn private_dir() -> io::Result<PrivateDir> {
     let temp = std::env::temp_dir();
     let base = if temp.as_os_str().len() > 64 {
         Path::new("/tmp")
     } else {
         temp.as_path()
     };
-    loop {
-        let dir = base.join(format!(
-            "rig-rust-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        match DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
+    PrivateDir::new(base)
 }
 
 /// Takes connections until the bridge is done, answering each on a thread

@@ -14,8 +14,8 @@ fn a_slot_writes_the_source_verbatim() {
         "macro_rules! entry { () => { fn main() {} } }\nentry!();\n",
         "#![deny(warnings)]\nfn main() {}",
     ] {
-        assert!(slot.write(code, &BTreeMap::new()).is_ok());
-        let source = fs::read_to_string(slot.dir().join("src/main.rs"));
+        assert!(slot.write(code, &BTreeMap::new(), &root).is_ok());
+        let source = fs::read_to_string(slot.dir.join("src/main.rs"));
         assert_eq!(source.as_deref().ok(), Some(code));
     }
     drop(slot);
@@ -32,7 +32,12 @@ fn the_manifest_names_its_dependencies_and_refuses_what_cargo_cannot_read() {
         ),
     ]
     .into();
-    let written = manifest("program-0", "../../rig_host-x", &dependencies);
+    let written = manifest(
+        "program-0",
+        "../../rig_host-x",
+        &dependencies,
+        Path::new("."),
+    );
     let parsed = written
         .as_deref()
         .ok()
@@ -52,9 +57,9 @@ fn the_manifest_names_its_dependencies_and_refuses_what_cargo_cannot_read() {
     assert!(table.contains_key(GUEST));
 
     let shadowing: BTreeMap<String, Value> = [(GUEST.to_owned(), json!("1"))].into();
-    assert!(manifest("program-0", "../../rig_host-x", &shadowing).is_err());
+    assert!(manifest("program-0", "../../rig_host-x", &shadowing, Path::new(".")).is_err());
     let null: BTreeMap<String, Value> = [("regex".to_owned(), Value::Null)].into();
-    assert!(manifest("program-0", "../../rig_host-x", &null).is_err());
+    assert!(manifest("program-0", "../../rig_host-x", &null, Path::new(".")).is_err());
 }
 
 #[test]
@@ -65,7 +70,7 @@ fn a_slot_is_held_by_one_run_at_a_time() {
         .take(SLOTS + 1)
         .collect();
     assert_eq!(held.len(), SLOTS);
-    let mut dirs: Vec<&Path> = held.iter().map(Slot::dir).collect();
+    let mut dirs: Vec<&Path> = held.iter().map(|slot| slot.dir.as_path()).collect();
     dirs.sort();
     dirs.dedup();
     assert_eq!(dirs.len(), SLOTS);
