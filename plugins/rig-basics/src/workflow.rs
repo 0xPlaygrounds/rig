@@ -12,6 +12,8 @@
 //! ```
 
 mod live;
+#[cfg(feature = "tui")]
+pub(crate) mod presentation;
 mod probe;
 mod record;
 mod script;

@@ -42,6 +42,8 @@ impl Plugin for WorkflowWriterPlugin {
         author::add(app);
         build::add(app);
         activation::add(app);
+        #[cfg(feature = "tui")]
+        workflow::presentation::add(app, &[RUN]);
     }
 
     fn finish(&self, app: &mut App) {

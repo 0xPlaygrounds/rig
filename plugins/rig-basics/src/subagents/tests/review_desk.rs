@@ -227,3 +227,33 @@ fn a_blocked_check_retains_the_witness_it_received() {
         Some(&json!("blocked"))
     );
 }
+
+#[cfg(feature = "tui")]
+#[test]
+fn compact_only_matching_receipts_from_successful_actions() {
+    use crate::workflow::presentation::accepted;
+
+    for (reply, complete) in [(OK, true), (BLOCKED, false)] {
+        let (session, result) = review(
+            "trace_claim",
+            json!({"question":"Find a trace"}),
+            &[BASE, reply],
+        );
+        let request = result.pointer("/reports/0/request").and_then(Value::as_str);
+        let chat = session.app.world().get::<Conversation>(session.parent);
+        assert!(request.is_some() && chat.is_some(), "{result}");
+        let Some((request, chat)) = request.zip(chat) else {
+            return;
+        };
+        let names = &["trace_claim"];
+        assert_eq!(accepted(names, chat, request, "baseline detail"), complete);
+        assert!(!accepted(
+            &["run_workflow"],
+            chat,
+            request,
+            "baseline detail"
+        ));
+        assert!(!accepted(names, chat, request, "another report"));
+        assert!(!accepted(names, chat, "unrelated", "baseline detail"));
+    }
+}

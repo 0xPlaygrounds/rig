@@ -10,8 +10,6 @@
 //! ```
 
 mod policy;
-#[cfg(feature = "tui")]
-mod presentation;
 
 use crate::workflow::{AcceptedReport, JoinError, Limits, Workflow, register_read_only};
 use rig_core::tool::ToolOutput;
@@ -40,7 +38,7 @@ impl Plugin for ReviewDeskPlugin {
             policy::trace_claim,
         );
         #[cfg(feature = "tui")]
-        presentation::add(app);
+        crate::workflow::presentation::add(app, &[policy::EVIDENCE_REVIEW, policy::TRACE_CLAIM]);
     }
 }
 

@@ -221,7 +221,9 @@ the reports. You can watch in `/team`. You don't need to schedule workers.
    compile a new policy. Workers have at most `read`. There are six joined
    calls per invocation, two at a time. A failed join makes the result
    incomplete even if the policy returns a value. Check `reports` and
-   `blockers` before acting. Propose revisions under the same name, rather
+   `blockers` before acting. Chat summarizes successful calls and their
+   accepted reports. Open `/agents` for the individual conversations.
+   Failed and stopped calls stay expanded. Propose revisions under the same name, rather
    than editing the selected crate in place.
 
 Generated manifests pin the Rig version used for the check. Before upgrading
