@@ -1590,6 +1590,54 @@ fn waited(id: u64, parent: Option<u64>, call: Option<CallRef>, took: u64) -> Eff
     record
 }
 
+/// Neither the conversation nor the effect log changes when the same
+/// branch learns which prefix came from its parent.
+#[test]
+fn a_new_fork_boundary_changes_rows_at_the_same_effect_revision() {
+    use crate::render::{Showing, lay_out_rendered};
+
+    let (mut app, agent) = layout_app();
+    timing(&mut app);
+    let Ok(name) = ToolName::new("wait") else {
+        return;
+    };
+    let call = ToolCall::from_wire("wait", ToolFunction::new(name, json!({})));
+    let Some(conversation) = calling(&call) else {
+        return;
+    };
+    let Some(reply) = conversation.id(0) else {
+        return;
+    };
+    let since = conversation.next_id();
+    app.world_mut().entity_mut(agent).insert(conversation);
+    let mut parent = waited(1, None, Some(CallRef { reply, index: 0 }), 500);
+    parent.scope = Some(Arc::from("parent"));
+    app.world_mut().write_message(PastEffects::new([parent]));
+    app.update();
+    let mut cache = Transcript::default();
+    let view = TranscriptView::default();
+    let mut layout = |world: &mut World| {
+        let showing = Showing::Agent(agent, false);
+        assert!(lay_out_rendered(
+            world, &mut cache, None, &view, &showing, WIDTH
+        ));
+        cache.laid_out(Some(agent), &[], 0..0)
+    };
+    let before = layout(app.world_mut());
+    let revision = app.world().resource::<CallFacts>().changes;
+    let ancestor = Ancestor {
+        agent: "parent".into(),
+        since,
+    };
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(ForkedFrom(vec![ancestor]));
+    let cold = TranscriptLayout::lay_out(app.world_mut(), &view, agent, WIDTH);
+    assert_eq!(app.world().resource::<CallFacts>().changes, revision);
+    assert_ne!(cold.as_ref(), Some(&before));
+    assert_eq!(Some(layout(app.world_mut())), cold);
+}
+
 /// A call a fork took over shows how long it ran and the calls it started,
 /// as the records of the agent that made it say, live and once resumed,
 /// even with a fork between them gone; a fork's own call at the place of
