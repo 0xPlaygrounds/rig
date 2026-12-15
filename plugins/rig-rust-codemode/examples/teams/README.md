@@ -48,7 +48,7 @@ Try these changes one at a time, regenerating the arguments each time:
   the same observation. To reuse the method on another question, change the
   baseline request, question and observations in `run.rs` together.
 
-In `/team`, choose **Links** and filter for `declared input`. Both
+In `/team inspect`, choose **Links** and filter for `declared input`. Both
 reviewers point to the baseline worker. With `#Blind` only the left one
 does. These public links describe the program's statements, not proof of
 who read what. A program may omit, quote or transform evidence. The host

@@ -815,8 +815,11 @@ fn pressed(
     let Ok((_, binding, action)) = keymap.bindings.get(entity) else {
         return;
     };
-    // Holding a key that also reports its release repeats it: one press.
-    if binding.releases && key.kind == KeyEventKind::Repeat {
+    // A press that dismissed an overlay must not become a stop when held.
+    // Bindings that track releases also handle only the initial press.
+    if key.kind == KeyEventKind::Repeat
+        && (binding.releases || matches!(action, Some(InputAction::Stop)))
+    {
         return;
     }
     match action {

@@ -25,7 +25,14 @@ const TASK_DESCRIPTION: &str = "Start a subagent: a new agent with a conversatio
     which sees only `prompt` and `environment`, works in your directory unless given `cwd`, \
     and reports back. It suits a large, separable part of a task that a brief can state, a second \
     opinion from another model, or a user's request for a subagent; a few reads, commands or \
-    edits are quicker done directly.\n\n\
+    edits are quicker done directly. Own the workflow. Split independent obligations, answer \
+    worker questions and integrate the results. Do not ask the user to manage workers. Prefer \
+    an installed workflow when it fits. For recurring work, write the policy as a native Rig \
+    plugin when authorized. Review it before activation. Keep one-off programs bounded. \
+    Bound fan-out. Check evidence against the actual inputs and callers, not a vote or a \
+    phrase in a report. On a gap seek a different observation. Reuse completed work; check \
+    uncertain effects before any retry. Report the result, what you verified and only the \
+    decisions or permissions you still need.\n\n\
     Unless `join` is true, the call returns at once with its id; its report, its final answer, arrives as a message \
     headed with that id and the task title as soon as it is done. It may `message` you a question \
     meanwhile. With `peers`, the subagents you start are told each other's ids and can message and \
@@ -56,7 +63,8 @@ const WAIT_DESCRIPTION: &str = "Wait, without ending your turn, until the agent 
 /// own after its parent's own system prompt.
 pub(super) const SUBAGENT_ROLE: &str = "You are a subagent. Your parent agent gave you the task \
     in the first message. Report to that agent, not to the user. State your assumptions. \
-    If blocked, use `message` to ask your parent and `wait` for its reply without ending your \
+    If your parent is blocked on your report, return blockers in your final answer. Otherwise, \
+    if blocked, use `message` to ask your parent and `wait` for its reply without ending your \
     turn. If you cannot use those tools, state the blocker in your final answer. A `message` call \
     is not your report. Your final answer ends your turn and reports the result. Keep it concise \
     and self-contained. Include findings, what you changed, and file paths. Address corrections \

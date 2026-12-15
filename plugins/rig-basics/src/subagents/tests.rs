@@ -2,6 +2,7 @@ mod diamond;
 mod fanin;
 mod join;
 mod protocol;
+mod review_desk;
 
 use std::cell::Cell;
 use std::collections::HashSet;

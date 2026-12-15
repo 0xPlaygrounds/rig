@@ -1,0 +1,149 @@
+use super::*;
+use crate::agent_picker::TeamFact;
+use crate::review_desk::ReviewDeskPlugin;
+use rig_harness_test_support::{ToolOutputs, log_tool_outputs};
+use serde_json::Value;
+
+fn review(tool: &str, args: Value, reports: &[&str]) -> (Session, Value) {
+    let mut turns = vec![calls("review", tool, args)];
+    turns.extend(reports.iter().map(|text| reply(text)));
+    turns.push(reply("Integrated."));
+    let model = Model::from_stream_turns(turns);
+    let mut session = Session::with(&MemoryStore::default(), Some(&model), |app| {
+        app.add_open_tool("read", "Read.", read_only(), look)
+            .init_resource::<ToolOutputs>()
+            .add_observer(log_tool_outputs)
+            .add_plugins(ReviewDeskPlugin);
+    });
+    let parent = session.parent;
+    session
+        .app
+        .world_mut()
+        .trigger(Deliver::new(parent, "Check this.", DeliveryMode::Steer));
+    run_until(&mut session.app, &session.wakes, |world| {
+        world.resource::<ToolOutputs>().0.contains_key("review")
+            && world.get::<ActiveTurn>(parent).is_none()
+    });
+    // The parent opens the action and integrates once. Each worker answers in one turn.
+    let requests = model.requests();
+    assert_eq!(requests.len(), reports.len() + 2);
+    for request in requests.iter().skip(1).take(reports.len()) {
+        let offered: Vec<_> = request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert_eq!(offered, ["read"]);
+    }
+    let outputs = session.app.world().resource::<ToolOutputs>();
+    let output = outputs
+        .0
+        .get("review")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let result = serde_json::from_str(output);
+    assert!(result.is_ok(), "{output}");
+    (session, result.unwrap_or_default())
+}
+
+const BASE: &str = r#"{"review_desk":"complete","text":"baseline detail"}"#;
+const OK: &str = r#"{"review_desk":"complete","text":"checked"}"#;
+const BLOCKED: &str = r#"{"review_desk":"blocked","text":"missing source"}"#;
+
+#[test]
+fn both_reviewers_get_the_claim_but_only_declared_readers_get_the_evidence() {
+    for share in [false, true] {
+        let args = json!({"question":"Read file.rs", "claim":"empty input succeeds", "share_baseline":share});
+        let (mut session, result) = review("evidence_review", args, &[BASE, OK, OK]);
+        assert_eq!(result.get("status"), Some(&json!("complete")));
+        let workers = session.children(session.parent);
+        assert_eq!(workers.len(), 3);
+        let mut readers = HashSet::new();
+        let mut source = None;
+        for worker in workers {
+            let world = session.app.world();
+            let access = world.get::<ToolAccess>(worker);
+            assert!(access.is_some_and(|a| a.allows("read")
+                && !a.allows(MESSAGE)
+                && !a.allows(WAIT)
+                && !a.allows(TASK)));
+            let messages = session.to(worker);
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            let Some((_, _, brief)) = messages.first() else {
+                return;
+            };
+            let role = world.get::<AgentTitle>(worker).map(|t| t.0.as_str());
+            let collector = role == Some("Establish baseline");
+            if collector {
+                source = Some(worker);
+            }
+            let shared = !collector && (share || role == Some("Review contract"));
+            if shared {
+                readers.insert(worker);
+            }
+            assert_eq!(brief.contains("empty input succeeds"), !collector);
+            assert_eq!(brief.contains("baseline detail"), shared);
+        }
+        let world = session.app.world_mut();
+        let actual: HashSet<_> = world
+            .query::<&TeamFact>()
+            .iter(world)
+            .filter(|fact| Some(fact.to) == source)
+            .map(|fact| fact.from)
+            .collect();
+        assert_eq!(readers.len(), if share { 2 } else { 1 });
+        assert_eq!(actual, readers);
+    }
+}
+
+#[test]
+fn failed_collectors_preserve_their_sibling_and_skip_both_reviews() {
+    let args = json!({"question":"Read a", "comparison":"Read b", "claim":"both accept"});
+    let (session, result) = review("evidence_review", args, &[BLOCKED, BASE]);
+    assert_eq!(session.children(session.parent).len(), 2);
+    assert_eq!(result.get("status"), Some(&json!("failed")));
+    assert_eq!(
+        result.get("not_started"),
+        Some(&json!(["Review contract", "Challenge evidence"]))
+    );
+    let output = result.to_string();
+    assert!(output.contains("baseline detail") && output.contains("missing source"));
+}
+
+#[test]
+fn a_malformed_witness_never_starts_a_check() {
+    let (session, result) = review(
+        "trace_claim",
+        json!({"question":"Find a trace"}),
+        &["not a report"],
+    );
+    assert_eq!(session.children(session.parent).len(), 1);
+    assert_eq!(result.get("not_started"), Some(&json!(["Check witness"])));
+    assert!(result.to_string().contains("invalid_report"));
+}
+
+#[test]
+fn a_blocked_check_retains_the_witness_it_received() {
+    let (session, result) = review(
+        "trace_claim",
+        json!({"question":"Find a trace"}),
+        &[BASE, BLOCKED],
+    );
+    assert_eq!(result.get("status"), Some(&json!("failed")));
+    assert_eq!(session.children(session.parent).len(), 2);
+    let check = session.last_child(session.parent);
+    assert!(
+        session
+            .to(check)
+            .iter()
+            .any(|(_, _, brief)| brief.contains("baseline detail"))
+    );
+    assert_eq!(
+        result.pointer("/reports/0/text"),
+        Some(&json!("baseline detail"))
+    );
+    assert_eq!(
+        result.pointer("/reports/1/missing/kind"),
+        Some(&json!("blocked"))
+    );
+}
