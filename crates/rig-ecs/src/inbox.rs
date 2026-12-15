@@ -154,6 +154,11 @@ impl Incoming {
         texts(&self.parts).next().unwrap_or_default()
     }
 
+    /// All text parts in order, separated by newlines, without attachments.
+    pub fn joined_text(&self) -> String {
+        texts(&self.parts).collect::<Vec<_>>().join("\n")
+    }
+
     /// Its first text part, added after the other parts when it has none.
     pub fn text_mut(&mut self) -> &mut String {
         let first = self
@@ -200,10 +205,10 @@ impl Incoming {
     /// A `/` and then a space, or a first word with another `/` in it (a
     /// path such as `/etc/hosts`, or `//`), is text for the model.
     pub fn command(&self) -> Option<&str> {
-        let user = self.author.kind == AuthorKind::User && !self.literal;
-        let line = user
-            .then(|| self.text().trim_start().strip_prefix('/'))
-            .flatten()?;
+        if self.literal || self.author.kind != AuthorKind::User {
+            return None;
+        }
+        let line = self.text().trim_start().strip_prefix('/')?;
         let name = line.split(char::is_whitespace).next().unwrap_or_default();
         let spaced = line.starts_with(char::is_whitespace);
         (!spaced && !name.contains('/')).then_some(line)
@@ -396,9 +401,8 @@ pub(crate) fn accept(
     // The agents whose turn starts with this pass's messages, and the turn.
     let mut starting = HashMap::new();
     for (entity, effect, message, agent) in ready {
-        let agent = agent.map(|agent| agent.0);
         let Some((agent, (mut conversation, connection, busy))) =
-            agent.and_then(|agent| Some((agent, agents.get_mut(agent).ok()?)))
+            agent.and_then(|&ForAgent(id)| Some((id, agents.get_mut(id).ok()?)))
         else {
             let why = ErrorReport::new(ErrorKind::Internal, "a message needs an agent");
             commands.entity(entity).try_insert_if_new(Outcome(Err(why)));
@@ -410,28 +414,24 @@ pub(crate) fn accept(
                 .try_insert_if_new(Outcome::custom("empty"));
             continue;
         }
-        let joins = starting.get(&agent).copied();
-        if busy && joins.is_none() {
+        if busy {
             let mark = mark(&mut conversation, message);
             commands.entity(entity).try_insert((Started { at }, mark));
             continue;
         }
-        // An `Inform` message to an idle agent waits for the next turn.
-        let turn = match joins {
-            None if message.mode == DeliveryMode::Inform => None,
-            None => Some(commands.spawn(TurnOf(agent)).id()),
-            joins => joins,
-        };
+        // An `Inform` message alone cannot start a turn.
+        let joins = starting.get(&agent).copied();
+        let turn = joins.or_else(|| {
+            (message.mode != DeliveryMode::Inform).then(|| commands.spawn(TurnOf(agent)).id())
+        });
         commands.entity(entity).try_insert(Started { at });
-        let conversation = &mut *conversation;
-        let into = (turn, &mut commands);
         deliver(
             agent,
             connection,
             [(entity, message)],
-            conversation,
+            &mut conversation,
             &mut notices,
-            into,
+            (turn, &mut commands),
         );
         let Some(turn) = turn else {
             conversation.halt(Halt::Kept);
@@ -465,7 +465,7 @@ pub(crate) fn carry_on_accepted(
         if message.mode == DeliveryMode::Inform || !carried.insert(agent) {
             continue;
         }
-        let Ok((mut conversation, connection, active)) = agents.get_mut(agent) else {
+        let Ok((mut log, connection, active)) = agents.get_mut(agent) else {
             continue;
         };
         let turn = active.turn();
@@ -475,9 +475,8 @@ pub(crate) fn carry_on_accepted(
         let Some(next) = inboxes.carry_on(agent) else {
             continue;
         };
-        let conversation = &mut *conversation;
         let into = (Some(turn), &mut commands);
-        deliver(agent, connection, next, conversation, &mut notices, into);
+        deliver(agent, connection, next, &mut log, &mut notices, into);
         take_outcome(&mut commands, turn, holds);
         commands.spawn(turn_call(turn, agent));
     }
@@ -516,24 +515,27 @@ pub(crate) struct Inboxes<'w, 's> {
 }
 
 impl Inboxes<'_, '_> {
+    fn pending(&self, agent: Entity) -> impl Iterator<Item = (Entity, &Effect, &Incoming)> {
+        let work = self.work.relationship_sources::<AgentWork>(agent);
+        self.accepted
+            .iter_many(work)
+            .flatten()
+            .filter_map(|(entity, effect, message, decision)| {
+                (!decision.is_decided()).then_some((entity, effect, message))
+            })
+    }
+
     /// What `agent` accepted and was not given yet, oldest first.
-    pub(crate) fn of(&self, agent: Entity) -> Vec<(Entity, &Incoming)> {
-        let work = self.work.get(agent).into_iter().flat_map(AgentWork::iter);
-        let accepted = self.accepted.iter_many(work).flatten();
-        let mut waiting: Vec<_> = accepted
-            .filter(|(.., decision)| !decision.is_decided())
-            .collect();
+    pub(crate) fn of(&self, agent: Entity) -> Vec<(Entity, &Effect, &Incoming)> {
+        let mut waiting: Vec<_> = self.pending(agent).collect();
         waiting.sort_unstable_by_key(|(_, effect, ..)| effect.id());
         waiting
-            .into_iter()
-            .map(|(entity, _, message, _)| (entity, message))
-            .collect()
     }
 
     /// Whether a Steer or Queue message to `agent` is on its way: spawned,
     /// not accepted, not decided.
     pub(crate) fn coming(&self, agent: Entity) -> bool {
-        let work = self.work.get(agent).into_iter().flat_map(AgentWork::iter);
+        let work = self.work.relationship_sources::<AgentWork>(agent);
         self.on_the_way
             .iter_many(work)
             .flatten()
@@ -545,33 +547,26 @@ impl Inboxes<'_, '_> {
     /// Whether `agent` accepted a user steering message not yet given to its
     /// model.
     pub(crate) fn user_steering(&self, agent: Entity) -> bool {
-        let work = self.work.get(agent).into_iter().flat_map(AgentWork::iter);
-        self.accepted
-            .iter_many(work)
-            .flatten()
-            .any(|(_, _, message, decision)| {
-                !decision.is_decided()
-                    && message.mode == DeliveryMode::Steer
-                    && message.author.kind == AuthorKind::User
-            })
+        self.pending(agent).any(|(_, _, message)| {
+            message.mode == DeliveryMode::Steer && message.author.kind == AuthorKind::User
+        })
     }
 
     /// A steer carries the turn on before anything queued. Inform messages
     /// accompany either but never carry a turn on alone.
-    pub(crate) fn carry_on(&self, agent: Entity) -> Option<Vec<(Entity, &Incoming)>> {
-        let mut waiting = self.of(agent);
-        if waiting
-            .iter()
-            .any(|(_, message)| message.mode == DeliveryMode::Steer)
-        {
-            waiting.retain(|(_, message)| message.mode != DeliveryMode::Queue);
-        } else if !waiting
-            .iter()
-            .any(|(_, message)| message.mode == DeliveryMode::Queue)
-        {
+    pub(crate) fn carry_on(
+        &self,
+        agent: Entity,
+    ) -> Option<impl Iterator<Item = (Entity, &Incoming)>> {
+        let waiting = self.of(agent);
+        let has = |mode| waiting.iter().any(|(_, _, message)| message.mode == mode);
+        let steer = has(DeliveryMode::Steer);
+        if !steer && !has(DeliveryMode::Queue) {
             return None;
         }
-        Some(waiting)
+        Some(waiting.into_iter().filter_map(move |(entity, _, message)| {
+            (!steer || message.mode != DeliveryMode::Queue).then_some((entity, message))
+        }))
     }
 }
 
@@ -590,7 +585,7 @@ pub(crate) fn unsent_on_turn_end(
     if exiting.is_some() {
         return;
     }
-    for (message, _) in inboxes.of(agent) {
+    for (message, ..) in inboxes.of(agent) {
         let ended = ended.cloned();
         commands.entity(message).try_insert(Unsent { ended });
     }
@@ -656,15 +651,13 @@ pub(crate) fn settle_unsent(
                 .try_insert_if_new(Outcome::custom("recalled"));
             typed.entry(agent).or_default().push(message.text().trim());
         } else {
-            let conversation = &mut *conversation;
-            let into = (None, &mut commands);
             deliver(
                 agent,
                 connection,
                 [(entity, message)],
-                conversation,
+                &mut conversation,
                 &mut notices,
-                into,
+                (None, &mut commands),
             );
             conversation.halt(Halt::Kept);
         }
@@ -707,7 +700,7 @@ impl MessageRecord {
 /// The record's handler key and kind of a message.
 pub(crate) fn message_kind(message: &Incoming) -> (HandlerKey, EffectKind) {
     let record = MessageRecord {
-        text: texts(&message.parts).collect::<Vec<_>>().join("\n"),
+        text: message.joined_text(),
         author: message.author.clone(),
         mode: message.mode,
     };

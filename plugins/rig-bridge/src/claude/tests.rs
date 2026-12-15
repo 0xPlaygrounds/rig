@@ -222,7 +222,7 @@ fn a_line_that_is_not_a_known_message_says_nothing() {
 #[test]
 fn a_prompt_is_one_user_message_of_text_and_images() {
     let prompt = [
-        Part::Text("look".to_owned()),
+        Part::text("look"),
         Part::Image {
             media_type: "image/png".to_owned(),
             data: "AAAA".to_owned(),

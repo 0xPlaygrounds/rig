@@ -38,12 +38,13 @@ use crate::live::{
     AudioFormat, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass, HistoryItem,
     InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane,
     LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj,
-    OptStr, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, closed, decode,
+    OptStr, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, decode,
     encode_audio_frame, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
     validate_tool_object_schema,
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode};
+use crate::providers::internal::{object, set_fields};
 use crate::session::{Input, Machine, Tx};
 
 /// Gemini Live–specific events emitted inside [`LiveEvent::Native`].
@@ -72,9 +73,7 @@ impl GeminiConfig {
     /// The handshake request of a Gemini Live WebSocket, with the key in its
     /// header. The model is named in the session's setup.
     pub fn live_socket(&self) -> Result<Request<NoBody>, EncodeError> {
-        let url =
-            crate::ws_client::websocket_url(&self.base_url, PATH).map_err(EncodeError::request)?;
-        let request = Request::builder().method(http::Method::GET).uri(url);
+        let request = self.live_handshake()?;
         let key = self.api_key.expose();
         let request =
             crate::providers::internal::credential_header(request, Self::API_KEY_HEADER, key);
@@ -85,10 +84,13 @@ impl GeminiConfig {
     /// header, intended for transports wrapped in [`crate::driver::Signed`]
     /// with an [`crate::driver::HttpCredentialSource`] (such as Google ADC).
     pub fn live_socket_unsigned(&self) -> Result<Request<NoBody>, EncodeError> {
+        Ok(self.live_handshake()?.body(NoBody)?)
+    }
+
+    fn live_handshake(&self) -> Result<http::request::Builder, EncodeError> {
         let url =
             crate::ws_client::websocket_url(&self.base_url, PATH).map_err(EncodeError::request)?;
-        let request = Request::builder().method(http::Method::GET).uri(url);
-        Ok(request.body(NoBody)?)
+        Ok(Request::builder().method(http::Method::GET).uri(url))
     }
 }
 
@@ -179,10 +181,8 @@ impl GeminiLive {
         let mut parsed = url::Url::parse(url)
             .map_err(|err| EncodeError::request(format!("invalid Gemini Live URL: {err}")))?;
         let new_scheme = match parsed.scheme() {
-            "ws" => "ws",
-            "wss" => "wss",
-            "http" => "ws",
-            "https" => "wss",
+            "ws" | "http" => "ws",
+            "wss" | "https" => "wss",
             other => {
                 return Err(EncodeError::request(format!(
                     "unsupported Gemini Live URL scheme `{other}`"
@@ -302,9 +302,9 @@ impl GeminiLive {
             options: self.options.clone(),
             resumption: self.resumption,
             resume: self
-                .last_resumption_handle
-                .clone()
-                .or_else(|| self.resume.clone()),
+                .resumption_handle()
+                .or(self.configured_resume())
+                .map(str::to_owned),
             context_compression: self.context_compression,
             pre_roll_cap: self.pre_roll_cap,
             silent_timeout: self.silent_timeout,
@@ -321,85 +321,14 @@ impl GeminiLive {
     pub fn held(&self) -> u64 {
         self.replies.held()
     }
+}
 
-    fn validate_all(&self) -> Result<(), SetupError> {
-        validate_gemini_live_setup(&self.setup)?;
-        if let Some(recovery) = self.phase.pending_recovery() {
-            validate_gemini_live_setup(recovery)?;
-        }
-        if let Some(ref handle) = self.resume
-            && handle.trim().is_empty()
-        {
-            return Err(SetupError::new(
-                "resume",
-                "empty",
-                "session resumption handle must not be empty",
-            ));
-        }
-        if let Some(compression) = self.context_compression
-            && (compression.target_tokens == 0
-                || compression.trigger_tokens < compression.target_tokens)
-        {
-            return Err(SetupError::new(
-                "context_compression",
-                format!(
-                    "trigger={} target={}",
-                    compression.trigger_tokens, compression.target_tokens
-                ),
-                "context window compression requires target_tokens > 0 and trigger_tokens >= target_tokens",
-            ));
-        }
-        Ok(())
-    }
-
-    fn buffer_pre_roll(&mut self, samples: &[u8]) -> Result<(), LiveError> {
-        if self.pre_roll_cap == 0 || samples.is_empty() {
-            return Ok(());
-        }
-        if !samples.len().is_multiple_of(2) {
-            return Err(LiveError::Invalid(SetupError::new(
-                "audio",
-                format!("{} bytes", samples.len()),
-                "PCM16 pre-roll audio chunk must have an even byte length",
-            )));
-        }
-        // Copy only the retained tail into owned storage bounded by `pre_roll_cap`
-        // so oversized caller buffers are never pinned.
-        let slice = if samples.len() >= self.pre_roll_cap {
-            self.pre_roll_buf.clear();
-            let start = samples.len().saturating_sub(self.pre_roll_cap);
-            samples.get(start..).unwrap_or_default()
-        } else {
-            let total = self.pre_roll_buf.len().saturating_add(samples.len());
-            if total > self.pre_roll_cap {
-                let drop_bytes = total.saturating_sub(self.pre_roll_cap);
-                let _ = self
-                    .pre_roll_buf
-                    .drain(..drop_bytes.min(self.pre_roll_buf.len()));
-            }
-            samples
-        };
-        self.pre_roll_buf.extend(slice.iter().copied());
-        Ok(())
-    }
-
-    fn flush_pre_roll(
-        &mut self,
-        now: Duration,
-        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Result<(), ProviderError> {
-        if self.pre_roll_buf.is_empty() {
-            return Ok(());
-        }
-        let samples = self.pre_roll_buf.make_contiguous();
-        let frame = encode_audio_frame(
-            r#"{"realtimeInput":{"audio":{"data":""#,
-            samples,
-            r#"","mimeType":"audio/pcm;rate=16000"}}}"#,
-        );
-        self.pre_roll_buf.clear();
-        send_mic_frame(out, now, frame)
-    }
+fn mic_frame(samples: &[u8]) -> String {
+    encode_audio_frame(
+        r#"{"realtimeInput":{"audio":{"data":""#,
+        samples,
+        r#"","mimeType":"audio/pcm;rate=16000"}}}"#,
+    )
 }
 
 /// Format a Gemini Live model name, preserving fully qualified Vertex AI
@@ -423,49 +352,52 @@ fn send_setup(
     model: &mut String,
     out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
 ) -> Result<(), ProviderError> {
-    let voice = setup.voice.as_ref().and_then(VoiceId::as_named).map(|voice| {
-        json!({"speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}})
+    let speech = setup
+        .voice
+        .as_ref()
+        .and_then(VoiceId::as_named)
+        .map(|voice| json!({"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}));
+    let generation = set_fields([
+        ("responseModalities", Some(json!(["AUDIO"]))),
+        ("speechConfig", speech),
+    ]);
+    let tools = (!setup.tools.is_empty()).then(|| {
+        let declared: Vec<_> = setup.tools.iter().map(|tool| {
+            json!({"name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
+        }).collect();
+        Value::Array(vec![object! { "functionDeclarations": declared }])
     });
-    let message = json!({
-        "model": format_gemini_model_name(&setup.model),
-        "generationConfig": merged(json!({"responseModalities": ["AUDIO"]}), voice),
-        "systemInstruction": {"parts": [{"text": setup.instructions}]},
-        "inputAudioTranscription": {},
-        "outputAudioTranscription": {},
-    });
-    let declared = setup.tools.iter().map(|tool| {
-        json!({"name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
-    });
-    let declared: Vec<_> = declared.collect();
-    let tools =
-        (!declared.is_empty()).then(|| json!({"tools": [{"functionDeclarations": declared}]}));
-    let message = merged(message, tools);
-
-    let resumption_field = match resume {
-        Some(handle) => Some(json!({"sessionResumption": {"handle": handle}})),
-        None if resumption => Some(json!({"sessionResumption": {}})),
+    let session = match resume {
+        Some(handle) => Some(object! { "handle": handle }),
+        None if resumption => Some(json!({})),
         None => None,
     };
-    let message = merged(message, resumption_field);
-
-    let history_config = (resume.is_none() && !setup.history.is_empty())
-        .then(|| json!({"historyConfig": {"initialHistoryInClientContent": true}}));
-    let message = merged(message, history_config);
-
-    let compression_field = context_compression.map(|c| {
-        json!({
-            "contextWindowCompression": {
-                "triggerTokens": c.trigger_tokens.to_string(),
-                "slidingWindow": {
-                    "targetTokens": c.target_tokens.to_string()
-                }
-            }
-        })
+    let history = (resume.is_none() && !setup.history.is_empty())
+        .then(|| json!({"initialHistoryInClientContent": true}));
+    let compression = context_compression.map(|c| {
+        object! {
+            "triggerTokens": c.trigger_tokens.to_string(),
+            "slidingWindow": object! { "targetTokens": c.target_tokens.to_string() },
+        }
     });
-    let message = merged(message, compression_field);
-
-    let message = merged(message, setup.extra.clone());
-    let frame = json!({"setup": message});
+    let message = Value::Object(set_fields([
+        (
+            "model",
+            Some(Value::String(format_gemini_model_name(&setup.model))),
+        ),
+        ("generationConfig", Some(Value::Object(generation))),
+        (
+            "systemInstruction",
+            Some(json!({"parts": [{"text": setup.instructions}]})),
+        ),
+        ("inputAudioTranscription", Some(json!({}))),
+        ("outputAudioTranscription", Some(json!({}))),
+        ("tools", tools),
+        ("sessionResumption", session),
+        ("historyConfig", history),
+        ("contextWindowCompression", compression),
+    ]));
+    let frame = object! {"setup": merged(message, setup.extra.clone())};
     text(&frame, "/setup/model").clone_into(model);
     send(out, frame)
 }
@@ -538,35 +470,19 @@ fn history_parts(value: &Value) -> Option<(&str, &[Value])> {
 /// maximum seconds bound (`315_576_000_000`).
 fn parse_proto_duration(raw: &str) -> Option<Duration> {
     const MAX_PROTO_SECONDS: u64 = 315_576_000_000;
-    let trimmed = raw.trim();
-    let body = trimmed.strip_suffix('s')?;
-    if body.is_empty() || body.starts_with('-') || body.starts_with('+') {
+    let body = raw.trim().strip_suffix('s')?;
+    let (seconds, fraction) = body.split_once('.').unwrap_or((body, ""));
+    if seconds.starts_with('+') || fraction.len() > 9 {
         return None;
     }
-    let (secs_str, frac_str) = match body.split_once('.') {
-        Some((s, f)) => (s, Some(f)),
-        None => (body, None),
-    };
-    if secs_str.is_empty() || !secs_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let secs: u64 = secs_str.parse().ok()?;
+    let secs: u64 = seconds.parse().ok()?;
     if secs > MAX_PROTO_SECONDS {
         return None;
     }
-    let nanos: u32 = match frac_str {
-        None | Some("") => 0,
-        Some(frac) => {
-            if frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let mut padded = [b'0'; 9];
-            for (dst, src) in padded.iter_mut().zip(frac.as_bytes()) {
-                *dst = *src;
-            }
-            let s = std::str::from_utf8(&padded).ok()?;
-            s.parse().ok()?
-        }
+    let nanos = match fraction {
+        "" => 0,
+        digits if digits.starts_with('+') => return None,
+        digits => digits.parse::<u32>().ok()? * 10u32.pow(9 - digits.len() as u32),
     };
     Some(Duration::new(secs, nanos))
 }
@@ -759,30 +675,49 @@ impl LiveMachine for GeminiLive {
     }
 
     fn validate_setup(&self) -> Result<(), SetupError> {
-        self.validate_all()
+        validate_gemini_live_setup(&self.setup)?;
+        if let Some(recovery) = self.phase.pending_recovery() {
+            validate_gemini_live_setup(recovery)?;
+        }
+        if let Some(ref handle) = self.resume
+            && handle.trim().is_empty()
+        {
+            return Err(SetupError::new(
+                "resume",
+                "empty",
+                "session resumption handle must not be empty",
+            ));
+        }
+        if let Some(compression) = self.context_compression
+            && (compression.target_tokens == 0
+                || compression.trigger_tokens < compression.target_tokens)
+        {
+            return Err(SetupError::new(
+                "context_compression",
+                format!(
+                    "trigger={} target={}",
+                    compression.trigger_tokens, compression.target_tokens
+                ),
+                "context window compression requires target_tokens > 0 and trigger_tokens >= target_tokens",
+            ));
+        }
+        Ok(())
     }
 
     fn is_audio_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
-        let realtime_audio = obj
-            .get("realtimeInput")
-            .and_then(Value::as_object)
-            .is_some_and(|ri| {
-                ri.contains_key("audio")
-                    || ri.contains_key("mediaChunks")
-                    || ri.contains_key("media_chunks")
-            });
-        if realtime_audio {
+        use crate::json_utils::Lenient;
+        if let Some(input) = obj.get("realtimeInput")
+            && ["audio", "mediaChunks", "media_chunks"]
+                .iter()
+                .any(|&key| input.get(key).is_some())
+        {
             return true;
         }
         obj.get("serverContent")
-            .and_then(|sc| sc.get("modelTurn"))
-            .and_then(|mt| mt.get("parts"))
-            .and_then(Value::as_array)
-            .is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    part.as_object().is_some_and(|item| {
-                        item.contains_key("inlineData") || item.contains_key("inline_data")
-                    })
+            .and_then(|content| content.get("modelTurn"))
+            .is_some_and(|turn| {
+                turn.arr("parts").iter().any(|part| {
+                    part.get("inlineData").is_some() || part.get("inline_data").is_some()
                 })
             })
     }
@@ -820,23 +755,16 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         validate_tool_object_schema(tool, "tools", true)?;
     }
     for item in &setup.history {
-        match item {
-            HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
-            HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } => {
-                item.validate_tool()?
-            }
-            HistoryItem::Backend(val) => {
-                let ok = history_parts(val).is_some_and(|(role, parts)| {
-                    matches!(role, "user" | "model") && !parts.is_empty()
-                });
-                if !ok {
-                    return Err(SetupError::new(
-                        "history",
-                        "backend",
-                        "Gemini Live backend history item must be an object with `role` (`user`/`model`) and non-empty `parts`",
-                    ));
-                }
-            }
+        item.validate_tool()?;
+        if let HistoryItem::Backend(value) = item
+            && !history_parts(value)
+                .is_some_and(|(role, parts)| matches!(role, "user" | "model") && !parts.is_empty())
+        {
+            return Err(SetupError::new(
+                "history",
+                "backend",
+                "Gemini Live backend history item must be an object with `role` (`user`/`model`) and non-empty `parts`",
+            ));
         }
     }
     if let Some(extra) = validate_extra_object(&setup.extra, "extra")? {
@@ -937,7 +865,7 @@ impl GeminiLive {
             Input::Opened(_) => {
                 self.last_activity = Some(now);
                 if matches!(self.phase, SetupPhase::Initial(_)) {
-                    self.validate_all()
+                    self.validate_setup()
                         .map_err(|err| ProviderError::request(err.to_string()))?;
                     send_setup(
                         &self.setup,
@@ -956,8 +884,19 @@ impl GeminiLive {
             Input::Command(LiveInput::Media(LiveMedia::Audio(samples)))
                 if !self.ready() && self.pre_roll_cap > 0 =>
             {
-                if let Err(error) = self.buffer_pre_roll(&samples) {
-                    out.emit(LiveEvent::Error(error))?;
+                if samples.len().is_multiple_of(2) {
+                    AudioFormat::PCM_16K.enqueue_bounded(
+                        &mut self.pre_roll_buf,
+                        &samples,
+                        self.pre_roll_cap,
+                    );
+                } else {
+                    let error = SetupError::new(
+                        "audio",
+                        format!("{} bytes", samples.len()),
+                        "PCM16 pre-roll audio chunk must have an even byte length",
+                    );
+                    out.emit(LiveEvent::Error(LiveError::Invalid(error)))?;
                 }
                 return Ok(ControlFlow::Continue(()));
             }
@@ -968,17 +907,9 @@ impl GeminiLive {
                 if is_setup_refusal_close(close.as_ref()) {
                     self.recover(None)?;
                 }
-                let close_err = LiveError::from_close(close.as_ref());
-                self.replies
-                    .close_calls(CallClosed::Session(close_err), out)?;
-                return closed(close, out);
+                return self.replies.link_end(Ok(close), out);
             }
-            Input::Failed(error) => {
-                let fail_err = LiveError::abnormal("link failed");
-                self.replies
-                    .close_calls(CallClosed::Session(fail_err), out)?;
-                return Err(error);
-            }
+            Input::Failed(error) => return self.replies.link_end(Err(error), out),
             Input::Tick => {
                 if let Some(limit) = self.silent_timeout
                     && let Some(last) = self.last_activity
@@ -1053,10 +984,14 @@ impl GeminiLive {
                         },
                     )?;
                 }
-                self.flush_pre_roll(now, out)?;
+                if !self.pre_roll_buf.is_empty() {
+                    let frame = mic_frame(self.pre_roll_buf.make_contiguous());
+                    self.pre_roll_buf.clear();
+                    send_mic_frame(out, now, frame)?;
+                }
                 out.emit(LiveEvent::Ready {
                     session: None,
-                    model: self.model.clone(),
+                    model: std::mem::take(&mut self.model),
                     input: None,
                     output: None,
                 })?;
@@ -1069,13 +1004,11 @@ impl GeminiLive {
             // initial setup can never poison a recovered session's handle.
             if self.ready()
                 && update.resumable != Some(false)
-                && let Some(handle) = update.new_handle.as_option().filter(|h| !h.is_empty())
+                && let Some(handle) = update.new_handle.0.filter(|h| !h.is_empty())
             {
-                let owned = handle.to_owned();
-                self.last_resumption_handle = Some(owned.clone());
-                out.emit(LiveEvent::Native(GeminiLiveEvent::Resumable {
-                    handle: owned,
-                }))?;
+                let handle = handle.into_owned();
+                self.last_resumption_handle = Some(handle.clone());
+                out.emit(LiveEvent::Native(GeminiLiveEvent::Resumable { handle }))?;
             }
         }
 
@@ -1136,10 +1069,8 @@ impl GeminiLive {
         // A call the provider took back waits for no result.
         if let Some(cancel) = event.tool_call_cancellation.0 {
             recognized = true;
-            for id in cancel.ids.as_slice() {
-                if let Some(id) = id.as_option() {
-                    self.replies.cancel(id, CallClosed::Withdrawn, out)?;
-                }
+            for id in cancel.ids.as_slice().iter().filter_map(OptStr::as_option) {
+                self.replies.cancel(id, CallClosed::Withdrawn, out)?;
             }
         }
         let Some(content) = event.server_content.0 else {
@@ -1160,15 +1091,12 @@ impl GeminiLive {
             })?;
         }
         if let Some(turn) = content.model_turn.0 {
-            for part in turn.parts.as_slice() {
-                let Some(data) = part
-                    .0
-                    .as_ref()
-                    .and_then(|part| part.inline_data.0.as_ref())
-                    .and_then(|inline| inline.data.as_option())
-                else {
-                    continue;
-                };
+            let audio = turn
+                .parts
+                .as_slice()
+                .iter()
+                .filter_map(|part| part.0.as_ref()?.inline_data.0.as_ref()?.data.as_option());
+            for data in audio {
                 let (data, reply) = (decode(data)?, self.replies.current(out)?);
                 if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
                     out.emit(LiveEvent::Audio(chunk))?;
@@ -1221,12 +1149,7 @@ impl GeminiLive {
     ) -> Result<(), Stop> {
         match input {
             LiveInput::Media(LiveMedia::Audio(samples)) => {
-                let frame = encode_audio_frame(
-                    r#"{"realtimeInput":{"audio":{"data":""#,
-                    &samples,
-                    r#"","mimeType":"audio/pcm;rate=16000"}}}"#,
-                );
-                send_mic_frame(out, now, frame)?;
+                send_mic_frame(out, now, mic_frame(&samples))?;
             }
             // A socket has no track: the frame was refused; activity marks are unused here.
             LiveInput::Media(LiveMedia::Track(_) | LiveMedia::Activity(_)) => {}

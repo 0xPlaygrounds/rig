@@ -54,7 +54,6 @@
 //! }
 //! ```
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use bevy_app::prelude::*;
@@ -103,7 +102,7 @@ impl Flag {
             Some(value) => format!("--{} {value}", self.name),
             None => format!("--{}", self.name),
         };
-        format!("  {option:<23}{}", self.help)
+        format!("  {option:<23}{}\n", self.help)
     }
 }
 
@@ -253,17 +252,6 @@ impl Cli {
         self.chosen().is_some_and(|front| front.sessionless)
     }
 
-    /// Whether the front of this run, once chosen, shows pickers; `None`
-    /// before, or when no front takes the run.
-    pub(crate) fn pickers(&self) -> Option<bool> {
-        self.chosen().map(|front| front.pickers)
-    }
-
-    /// Whether the front of this run takes an interactive terminal.
-    pub(crate) fn terminal(&self) -> bool {
-        self.chosen().is_some_and(|front| front.terminal)
-    }
-
     /// Whether the run's front was chosen, even as none, as while the
     /// build describes itself.
     pub(crate) fn decided(&self) -> bool {
@@ -293,44 +281,42 @@ impl Declared {
 
 /// Every declaration of a `T` not turned off, in the order made, with its
 /// entity.
-pub(crate) fn declared<T: Component + Clone>(
-    world: &mut World,
-) -> impl Iterator<Item = (Entity, T)> + use<T> {
-    let mut declared: Vec<_> = world
-        .query::<(&Declared, Entity, &T)>()
-        .iter(world)
-        .map(|(&order, entity, it)| (order, entity, it.clone()))
-        .collect();
+pub(crate) fn declared<T: Component>(world: &World) -> Vec<(&Declared, Entity, &T)> {
+    let Some(mut query) = world.try_query::<(&Declared, Entity, &T)>() else {
+        return Vec::new();
+    };
+    let mut declared: Vec<_> = query.iter(world).collect();
     // Spawned ahead, the entity orders declarations of the same place.
-    declared.sort_unstable_by_key(|&(order, entity, _)| (order, entity));
-    declared.into_iter().map(|(_, entity, it)| (entity, it))
+    declared.sort_unstable_by_key(|&(order, entity, _)| (*order, entity));
+    declared
 }
 
-/// The declared options, the fronts' included, in order.
-pub(crate) fn flags(
-    world: &mut World,
-    fronts: impl IntoIterator<Item = (Entity, Front)>,
-) -> Vec<Flag> {
+/// Standalone options first, then front options, each in declaration order.
+pub(crate) fn flags<'w>(
+    world: &'w World,
+    fronts: Vec<(&Declared, Entity, &'w Front)>,
+) -> impl Iterator<Item = &'w Flag> {
     declared::<Flag>(world)
-        .map(|(_, flag)| flag)
-        .chain(fronts.into_iter().filter_map(|(_, front)| front.flag))
-        .collect()
+        .into_iter()
+        .map(|(_, _, flag)| flag)
+        .chain(
+            fronts
+                .into_iter()
+                .filter_map(|(_, _, front)| front.flag.as_ref()),
+        )
 }
 
 /// Checks plugin flags against the declarations still enabled at startup.
-fn flag_refusal(world: &mut World) -> Option<String> {
-    if world.get_resource::<Invoked>()?.args.flags.is_empty() {
+fn flag_refusal(world: &World) -> Option<String> {
+    let invoked = world.get_resource::<Invoked>()?;
+    if invoked.args.flags.is_empty() {
         return None;
     }
     let fronts = declared::<Front>(world);
-    let flags = flags(world, fronts);
-    let invoked = world.resource::<Invoked>();
+    let flags: Vec<_> = flags(world, fronts).collect();
     for (name, value) in &invoked.args.flags {
         let Some(flag) = flags.iter().find(|flag| flag.name == name) else {
-            let known: String = flags.iter().fold(String::new(), |mut text, flag| {
-                let _ = writeln!(text, "{}", flag.usage());
-                text
-            });
+            let known: String = flags.iter().map(|flag| flag.usage()).collect();
             return Some(if known.is_empty() {
                 format!("unknown option `--{name}`: no plugin of this build takes options")
             } else {
@@ -350,35 +336,28 @@ fn flag_refusal(world: &mut World) -> Option<String> {
 
 /// Chooses the front of the run, once: none while the build describes
 /// itself.
-pub(crate) fn choose(world: &mut World) -> Option<&'static str> {
+pub(crate) fn choose(world: &mut World) -> Option<&Front> {
     if world.get_resource_or_init::<Cli>().chosen.is_none() {
         let chosen = if world.contains_resource::<Describing>() {
             Ok(None)
         } else {
-            let fronts = declared::<Front>(world).map(|(_, front)| front);
-            front_of(
-                fronts,
-                world
-                    .get_resource::<Invoked>()
-                    .unwrap_or(&Invoked::default()),
-            )
+            front_of(world)
         };
         world.resource_mut::<Cli>().chosen = Some(chosen);
     }
-    world.resource::<Cli>().front()
+    world.resource::<Cli>().chosen()
 }
 
-/// The front of `fronts` that takes the run `invoked` describes.
-fn front_of(
-    fronts: impl Iterator<Item = Front>,
-    invoked: &Invoked,
-) -> Result<Option<Front>, String> {
-    let command = invoked.command().map(|(name, _)| name);
+fn front_of(world: &World) -> Result<Option<Front>, String> {
+    let fronts = declared::<Front>(world);
+    let invoked = world.get_resource::<Invoked>();
+    let command = invoked.and_then(Invoked::command).map(|(name, _)| name);
+    let interactive = invoked.is_some_and(Invoked::interactive);
     let mut fallback = None;
     let mut chosen = None;
     let mut names = Vec::new();
-    for front in fronts {
-        let suitable = if invoked.interactive() {
+    for (_, _, front) in fronts {
+        let suitable = if interactive {
             front.terminal
         } else {
             front.headless
@@ -387,9 +366,11 @@ fn front_of(
             (Some(cmd), _) if Some(cmd.name) == command => {
                 names.push(format!("the command `{}`", cmd.name))
             }
-            (_, Some(flag)) if invoked.flag(flag.name) => names.push(format!("--{}", flag.name)),
-            (None, None) if suitable && fallback.is_none() => {
-                fallback = Some(front);
+            (_, Some(flag)) if invoked.is_some_and(|args| args.flag(flag.name)) => {
+                names.push(format!("--{}", flag.name))
+            }
+            (None, None) if suitable => {
+                fallback.get_or_insert(front);
                 continue;
             }
             _ => continue,
@@ -401,9 +382,9 @@ fn front_of(
             Some(command) => Err(format!(
                 "unknown command `{command}`: no plugin of this build adds it"
             )),
-            None => Ok(fallback),
+            None => Ok(fallback.cloned()),
         },
-        1 => Ok(chosen),
+        1 => Ok(chosen.cloned()),
         _ => Err(format!(
             "{} each choose the front; give one",
             names.join(" and ")
@@ -461,7 +442,7 @@ impl AppCliExt for App {
     }
 
     fn runs_front(&mut self, name: &str) -> bool {
-        choose(self.world_mut()) == Some(name)
+        choose(self.world_mut()).is_some_and(|front| front.name == name)
     }
 
     fn refuse_run(&mut self, why: String) -> &mut Self {

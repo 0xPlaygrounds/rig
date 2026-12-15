@@ -96,10 +96,6 @@ impl QdrantFilter {
     /// the filter is null, empty, or contains no conditions. Range bounds are
     /// compared as `f64`, and match values accept strings, booleans, and integers.
     pub fn interpret(self) -> Result<Option<Filter>, FilterError> {
-        self.compile()
-    }
-
-    pub(crate) fn compile(&self) -> Result<Option<Filter>, FilterError> {
         to_filter(&self.0)
     }
 }

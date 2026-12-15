@@ -300,20 +300,17 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
                     Asked::Close(hand) => self.renew(now, hand, Next::Frames(Scan::START)),
                 }
             }
-            Resume::Read(Reading(run, due), read) => match read {
-                Poll::Pending => self.idle(run, due),
-                Poll::Ready(read) => {
-                    let input = match read {
-                        Ok(Recv::Frame(lane, frame)) => Input::Frame(lane, frame),
-                        Ok(Recv::Datagram(frame)) => Input::Datagram(frame),
-                        Ok(Recv::Lane(lane, event)) => Input::Lane(lane, event),
-                        Ok(Recv::Pong(_)) => return self.idle(run, due),
-                        Ok(Recv::Closed(close)) => Input::Closed(close),
-                        Err(error) => Input::Failed(error),
-                    };
-                    self.given(now, run, due, input)
-                }
-            },
+            Resume::Read(Reading(run, due), read) => {
+                let input = match read {
+                    Poll::Pending | Poll::Ready(Ok(Recv::Pong(_))) => return self.idle(run, due),
+                    Poll::Ready(Ok(Recv::Frame(lane, frame))) => Input::Frame(lane, frame),
+                    Poll::Ready(Ok(Recv::Datagram(frame))) => Input::Datagram(frame),
+                    Poll::Ready(Ok(Recv::Lane(lane, event))) => Input::Lane(lane, event),
+                    Poll::Ready(Ok(Recv::Closed(close))) => Input::Closed(close),
+                    Poll::Ready(Err(error)) => Input::Failed(error),
+                };
+                self.given(now, run, due, input)
+            }
             Resume::Ready(Offering(hand, lane, next), ready, held) => {
                 // A session that reads again reads what the edge holds first: the refusal comes back.
                 let refused = matches!(ready, Poll::Ready(Err(_)));
@@ -451,7 +448,7 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
     fn hand_over(self, now: At, run: Run, why: Why, next: Next<P::Lane>) -> Act<'a, P, E> {
         if let Phase::Gone(gone) = *self.phase {
             // Nothing can take what a link that is gone was owed.
-            let owed = self.tx.lanes.pending(true) > 0 || self.tx.close.owes_status();
+            let owed = self.tx.lanes.holds_reliable() || self.tx.close.owes_status();
             return self.ended(verdict(How::Gone { gone, owed }));
         }
         // A close past its bound is over before anything more is handed over, opened or shut down.

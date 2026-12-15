@@ -8,6 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::{AudioChunk, AudioFormat, LiveError, LiveEvent, LiveWire, ReplyStatus, SilenceLevel};
+use crate::link::Close;
 use crate::session::Tx;
 
 /// The one local outcome of an announced tool call.
@@ -111,7 +112,8 @@ struct Part {
 
 /// What became of a tool call's result.
 enum Owed {
-    Waiting,
+    /// Only a waiting client result may need the function name on the wire.
+    Waiting(String),
     /// A backend tool round survives playback cuts and native client decisions.
     Backend,
     /// Given, and not yet sent.
@@ -120,9 +122,13 @@ enum Owed {
     Done,
 }
 
+enum Caller<'a> {
+    Client(&'a str),
+    Backend(String),
+}
+
 struct Call {
     id: String,
-    name: String,
     answer: Owed,
 }
 
@@ -503,10 +509,10 @@ impl Replies {
         (id, name): (&str, &str),
         arguments: String,
     ) -> Result<Option<LiveEvent<E>>, ProviderError> {
-        self.announce(reply, (id, name), arguments, Owed::Waiting)
+        self.announce(reply, id, Caller::Client(name), arguments)
     }
 
-    /// Note the backend call `call` of `reply`, which outlives a cut and the
+    /// Note the backend call `id` of `reply`, which outlives a cut and the
     /// keeping of its reply. Announced as [`Self::call`] is.
     ///
     /// # Errors
@@ -516,22 +522,22 @@ impl Replies {
     pub(crate) fn backend_call<E>(
         &mut self,
         reply: u64,
-        call: (&str, &str),
+        (id, name): (&str, String),
         arguments: String,
     ) -> Result<Option<LiveEvent<E>>, ProviderError> {
-        self.announce(reply, call, arguments, Owed::Backend)
+        self.announce(reply, id, Caller::Backend(name), arguments)
     }
 
     fn announce<E>(
         &mut self,
         reply: u64,
-        (id, name): (&str, &str),
+        id: &str,
+        caller: Caller<'_>,
         arguments: String,
-        answer: Owed,
     ) -> Result<Option<LiveEvent<E>>, ProviderError> {
-        let clash = match (self.tracked(id), &answer) {
-            (Some(Owed::Backend), Owed::Waiting)
-            | (Some(Owed::Waiting | Owed::Given(_)), Owed::Backend) => true,
+        let clash = match (self.tracked(id), &caller) {
+            (Some(Owed::Backend), Caller::Client(_))
+            | (Some(Owed::Waiting(_) | Owed::Given(_)), Caller::Backend(_)) => true,
             (Some(_), _) => return Ok(None),
             (None, _) => false,
         };
@@ -546,10 +552,13 @@ impl Replies {
         if made.calls.len() == CALLS {
             return Err(too_many("tool calls in one reply"));
         }
-        let (call, name) = (id.to_owned(), name.to_owned());
+        let (name, answer) = match caller {
+            Caller::Client(name) => (name.to_owned(), Owed::Waiting(name.to_owned())),
+            Caller::Backend(name) => (name, Owed::Backend),
+        };
+        let call = id.to_owned();
         made.calls.push(Call {
             id: call.clone(),
-            name: name.clone(),
             answer,
         });
         Ok(Some(LiveEvent::ToolCall {
@@ -596,24 +605,32 @@ impl Replies {
         detached.chain(kept)
     }
 
-    fn waiting(&mut self, reply: u64, id: &str) -> Result<&mut Call, LiveError> {
+    fn waiting(&mut self, reply: u64, id: &str) -> Result<&mut Owed, LiveError> {
         self.calls_mut()
             .find(|(owner, call)| {
                 *owner == reply
                     && call.id == id
-                    && matches!(call.answer, Owed::Waiting | Owed::Backend)
+                    && matches!(call.answer, Owed::Waiting(_) | Owed::Backend)
             })
-            .map(|(_, call)| call)
+            .map(|(_, call)| &mut call.answer)
             .ok_or_else(|| LiveError::UnknownCall(id.to_owned()))
     }
 
     pub(crate) fn name(&mut self, reply: u64, id: &str) -> Result<&str, LiveError> {
-        self.waiting(reply, id).map(|call| call.name.as_str())
+        match self.waiting(reply, id)? {
+            Owed::Waiting(name) => Ok(name),
+            _ => Err(LiveError::UnknownCall(id.to_owned())),
+        }
+    }
+
+    /// Select the result route only after checking both the reply and the call id.
+    pub(crate) fn backend_result(&mut self, reply: u64, id: &str) -> Result<bool, LiveError> {
+        Ok(matches!(self.waiting(reply, id)?, Owed::Backend))
     }
 
     /// Hold the result until the reply ends.
     pub(crate) fn answer(&mut self, reply: u64, id: &str, output: String) -> Result<(), LiveError> {
-        self.waiting(reply, id)?.answer = Owed::Given(output);
+        *self.waiting(reply, id)? = Owed::Given(output);
         Ok(())
     }
 
@@ -719,6 +736,20 @@ impl Replies {
         turn
     }
 
+    /// Settle outstanding calls before reporting the link's own end.
+    pub(crate) fn link_end<W: LiveWire, E>(
+        &mut self,
+        end: Result<Option<Close>, ProviderError>,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
+        let why = match &end {
+            Ok(close) => LiveError::from_close(close.as_ref()),
+            Err(_) => LiveError::abnormal("link failed"),
+        };
+        self.close_calls(CallClosed::Session(why), out)?;
+        super::closed(end?, out)
+    }
+
     pub(crate) fn local_close<W: LiveWire, E>(
         &mut self,
         out: &mut Tx<W, LiveEvent<E>>,
@@ -741,7 +772,7 @@ impl Replies {
         self.kept
             .iter()
             .flat_map(|reply| &reply.calls)
-            .filter(|call| matches!(call.answer, Owed::Waiting))
+            .filter(|call| matches!(call.answer, Owed::Waiting(_)))
             .map(|call| call.id.as_str())
     }
 

@@ -4,6 +4,7 @@
 //! driver's behavior on cancellation.
 
 use rig::streaming::Item;
+use std::ops::ControlFlow;
 
 use futures::StreamExt;
 use rig::agent::{
@@ -14,7 +15,7 @@ use rig::message::{Message, ToolChoice};
 use rig::providers::gemini;
 use rig::run::{
     AgentRun, AgentRunStep, CommittedItem, PendingToolCall, StreamedInvalidToolCall,
-    StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent, TurnPolicy, project,
+    StreamedResolution, StreamedTurnAssembler, TurnPolicy, project,
 };
 use rig::streaming::StreamEvent;
 use rig_agent::test_utils::validate_cancelled_failure;
@@ -56,55 +57,43 @@ async fn run_streamed_turn(
 
     while let Some(item) = stream.next().await {
         let item = item.expect("stream item should be ok");
-        let mut next = Some(assembler.ingest(&item).expect("ingest should succeed"));
-        while let Some(event) = next.take() {
-            match event {
-                StreamedTurnEvent::EmitIngested => {
-                    if let Item::Event(StreamEvent::Text { text, .. }) = &item {
-                        collected_text.push_str(text);
+        let items = match assembler.ingest(item).expect("ingest should succeed") {
+            ControlFlow::Continue(items) => items,
+            ControlFlow::Break(invalid) => {
+                let partial = assembler.partial_turn(&stream.partial());
+                let context = run.streamed_invalid_tool_call_context(&partial, &invalid);
+                assert!(context.is_streaming);
+                assert_eq!(context.tool_name, invalid.tool_call.function.name);
+                let action = on_invalid(&invalid);
+                match run.resolve_streamed_invalid_tool_call(&mut assembler, &partial, Some(action))
+                {
+                    Err(error) => {
+                        // Drain so record mode captures a complete body.
+                        while stream.next().await.is_some() {}
+                        return Err(error);
+                    }
+                    Ok(StreamedResolution::Repaired { items, .. }) => items,
+                    Ok(StreamedResolution::Ignored) => continue,
+                    Ok(StreamedResolution::TurnAbandoned) => {
+                        let response = stream
+                            .finish()
+                            .await
+                            .expect("an abandoned turn's stream still ends");
+                        run.record_streamed_completion_call(
+                            response.usage,
+                            response.identity(),
+                            response.finish_reason(),
+                            response.raw,
+                        )
+                        .expect("abandoned turns still record their completion call");
+                        return Ok(TurnEnd::Abandoned);
                     }
                 }
-                StreamedTurnEvent::EmitToolCallDelta
-                | StreamedTurnEvent::HoldToolCall
-                | StreamedTurnEvent::EmitToolCall { .. } => {}
-                StreamedTurnEvent::InvalidToolCall(invalid) => {
-                    let partial = assembler.partial_turn(&stream.partial());
-                    let context = run.streamed_invalid_tool_call_context(&partial, &invalid);
-                    assert!(context.is_streaming);
-                    assert_eq!(context.tool_name, invalid.tool_call.function.name);
-                    let action = on_invalid(&invalid);
-                    match run.resolve_streamed_invalid_tool_call(&partial, &invalid, action) {
-                        Err(error) => {
-                            // Drain so record mode captures a complete body.
-                            while stream.next().await.is_some() {}
-                            return Err(error);
-                        }
-                        Ok(resolution) => {
-                            let replayed = assembler.resolve_pending_invalid(&resolution);
-                            match resolution {
-                                StreamedResolution::Repaired { .. }
-                                | StreamedResolution::Ignored => {
-                                    next = replayed;
-                                }
-                                StreamedResolution::TurnAbandoned => {
-                                    let response = stream
-                                        .finish()
-                                        .await
-                                        .expect("an abandoned turn's stream still ends");
-                                    run.record_streamed_completion_call(
-                                        response.usage,
-                                        response.identity(),
-                                        response.finish_reason(),
-                                        response.raw,
-                                    )
-                                    .expect("abandoned turns still record their completion call");
-                                    return Ok(TurnEnd::Abandoned);
-                                }
-                            }
-                        }
-                    }
-                }
-                other => panic!("unhandled stream event {other:?}"),
+            }
+        };
+        for (item, _) in items {
+            if let Item::Event(StreamEvent::Text { text, .. }) = item {
+                collected_text.push_str(&text);
             }
         }
     }

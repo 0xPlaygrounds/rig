@@ -41,24 +41,18 @@ impl Options<'_, '_> {
         };
         let catalog = self.models.0.catalog();
         let chosen = chosen.and_then(|choice| catalog.resolve(&choice.0).ok());
-        let mut models: Vec<_> = self.models.0.reachable().into_iter().cloned().collect();
-        if let Some(chosen) = &chosen {
-            models.retain(|spec| spec.reference() != chosen.spec.reference());
-            models.insert(0, chosen.spec.clone());
+        let mut models = self.models.0.reachable();
+        if let Some(chosen) = chosen {
+            let reference = chosen.spec.reference();
+            models.retain(|spec| spec.reference() != reference);
+            models.insert(0, chosen.spec);
         }
         let Some(current) = models.first() else {
             return Vec::new();
         };
         let entries = models.iter().map(|spec| {
             // Its provider too: the same model can come from several.
-            let provider = spec
-                .reference()
-                .split_once('/')
-                .map(|(vendor, _)| vendor.to_owned());
-            let name = match provider {
-                Some(vendor) => format!("{} ({vendor})", spec.display_name),
-                None => spec.display_name.clone(),
-            };
+            let name = format!("{} ({})", spec.display_name, spec.provider.vendor());
             acp::SessionConfigSelectOption::new(spec.reference(), name)
         });
         let model = acp::SessionConfigOption::select(
@@ -189,7 +183,7 @@ pub(super) fn changed(
         .read()
         .filter(|notice| notice.level == NoticeLevel::Error && notice.agent == Some(agent))
         .last()
-        .map(|notice| notice.text.clone());
+        .map(|notice| &notice.text);
     // The options change with the main agent, its model and level, and
     // with what can be reached, such as after a sign-in.
     let switched = main.is_some_and(|main| main.is_changed());
@@ -215,14 +209,12 @@ pub(super) fn changed(
         // A change not taken says its own refusal over an older one.
         let answer = match (took, refusals.get(agent), said) {
             (false, _, Some(why)) => Err(crate::error(Error::invalid_params(), why)),
-            (_, Ok(ModelRefused(why)), _) => {
-                Err(crate::error(Error::invalid_params(), why.clone()))
-            }
+            (_, Ok(ModelRefused(why)), _) => Err(crate::error(Error::invalid_params(), why)),
             (true, Err(_), _) => Ok(acp::SetSessionConfigOptionResponse::new(current.clone())),
-            (false, Err(_), None) => {
-                let why = "rig did not change it".to_owned();
-                Err(crate::error(Error::invalid_params(), why))
-            }
+            (false, Err(_), None) => Err(crate::error(
+                Error::invalid_params(),
+                "rig did not change it",
+            )),
         };
         // A refused change leaves the options as they are now, which the
         // client is told after the refusal, so it shows them last.

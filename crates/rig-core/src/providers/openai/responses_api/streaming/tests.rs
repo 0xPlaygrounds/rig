@@ -1457,6 +1457,43 @@ fn a_terminal_only_item_does_not_repeat_text_streamed_without_indices() {
     );
 }
 
+#[test]
+fn a_high_provider_index_cannot_displace_an_auto_numbered_block() {
+    let output = [message("first", "one"), message("second", "two")];
+    let events = [
+        json!({"type": "response.output_text.delta", "delta": "one"}),
+        json!({"type": "response.output_item.added", "output_index": crate::operation::completion::AUTO_INDEX,
+            "item": {"type": "message", "id": "second"}}),
+        completed_with(2, json!(output)),
+    ];
+    let response = decode(Mode::Streaming, frames(&events));
+    assert_eq!(natives(&response), output);
+    assert_eq!(response.text(), "onetwo");
+}
+
+#[test]
+fn a_terminal_restatement_uses_each_streamed_slot_once() {
+    // IDs have priority over index; a terminal-only item cannot itself
+    // absorb a later item, even if their IDs repeat.
+    let events = [
+        json!({"type": "response.output_item.added", "output_index": 0,
+               "item": {"type": "message", "id": "a"}}),
+        json!({"type": "response.output_item.added", "output_index": 1,
+               "item": {"type": "message", "id": "b"}}),
+        completed_with(
+            2,
+            json!([
+                message("b", "second"),
+                message("a", "first"),
+                message("a", "third"),
+                message("a", "fourth"),
+            ]),
+        ),
+    ];
+    let response = decode(Mode::Streaming, frames(&events));
+    assert_eq!(response.text(), "firstsecondthirdfourth");
+}
+
 /// A done item that contradicts what streamed states the block's whole
 /// text and stays its native, as pi takes the done item.
 #[test]
@@ -1723,6 +1760,25 @@ fn custom_tool_input_streams_as_its_json_object() {
         serde_json::from_str::<serde_json::Value>(&joined).ok(),
         Some(json!({"input": "echo \"hi\"\nls"}))
     );
+}
+
+#[test]
+fn a_terminal_only_call_streams_the_same_fragments_as_an_announcement_and_close() {
+    for item in [
+        function_call("fc_a", "a", r#"{"x":1}"#),
+        json!({"type":"custom_tool_call", "id":"ctc_b", "name":"lookup", "call_id":"b", "input":"one\ntwo"}),
+    ] {
+        let terminal = completed_with(2, json!([item]));
+        let announced = [
+            json!({"type":"response.output_item.added", "output_index":0, "item":item}),
+            item_done(0, 1, item),
+            terminal.clone(),
+        ];
+        let streamed = decoded_body(&body_of(&announced));
+        let whole = decoded_body(&body_of(&[terminal]));
+        assert!(streamed.outcome.is_ok() && whole.outcome.is_ok());
+        assert_eq!(call_events(&streamed), call_events(&whole));
+    }
 }
 
 /// Arguments the added item already states stream at once, and an empty

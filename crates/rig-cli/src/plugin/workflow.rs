@@ -144,25 +144,19 @@ fn prepare_probe(
     source: &RigSource,
     agent_project: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    let mut plugins = project::defaults();
-    plugins
-        .on
-        .retain(|name| config::built_in(name).is_some_and(|it| it.krate == "rig-basics"));
+    let plugins = config::Plugins::default();
     let lock = scratch.join("Cargo.lock");
-    let edited = match source {
+    let used = match source {
         RigSource::Local(checkout) => {
             fs::copy(checkout.join("Cargo.lock"), &lock)?;
-            let used = project::rig_crates(["rig-basics"].into(), &plugins, source)?;
-            manifest.push('\n');
-            manifest.push_str(&project::rig_patch(checkout, &used));
-            used
+            project::rig_crates(["rig-basics"].into(), &plugins, source)?
         }
         RigSource::Registry => {
             fs::optional(fs::copy(agent_project.join("Cargo.lock"), &lock))?;
             Default::default()
         }
     };
-    manifest.push_str(&project::profile(&plugins, edited));
+    project::profile(&mut manifest, &plugins, source, &used);
     input.write(scratch)?;
     fs::write(scratch.join("Cargo.toml"), manifest)?;
     Ok(())

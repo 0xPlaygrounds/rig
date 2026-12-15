@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::fmt;
 
 use rig_basics::external_session::{OutcomeKind, PlanItem, PlanStatus};
 use rig_core::redact::{REDACTED, has_secret, text as redact_text};
@@ -50,17 +49,6 @@ pub enum TaskStatus {
     Canceled,
 }
 
-impl fmt::Display for TaskStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Pending => f.write_str("pending"),
-            Self::InProgress => f.write_str("in_progress"),
-            Self::Completed => f.write_str("completed"),
-            Self::Canceled => f.write_str("canceled"),
-        }
-    }
-}
-
 impl From<TaskStatus> for PlanStatus {
     fn from(status: TaskStatus) -> Self {
         match status {
@@ -103,6 +91,16 @@ pub struct Task {
 }
 
 impl Task {
+    fn validate(&self) -> Result<(), TaskError> {
+        if self.id.is_empty() {
+            return Err(TaskError::EmptyId);
+        }
+        if self.title.is_empty() {
+            return Err(TaskError::EmptyTitle(self.id.clone()));
+        }
+        Ok(())
+    }
+
     fn from_spec(spec: TaskSpec) -> Self {
         Self {
             id: spec.id.trim().to_owned(),
@@ -274,12 +272,7 @@ impl DevlogState {
     /// Appends one new task after validating non-empty fields and ID uniqueness in place.
     pub fn add_task(&mut self, spec: TaskSpec) -> Result<(), TaskError> {
         let task = Task::from_spec(spec);
-        if task.id.is_empty() {
-            return Err(TaskError::EmptyId);
-        }
-        if task.title.is_empty() {
-            return Err(TaskError::EmptyTitle(task.id));
-        }
+        task.validate()?;
         if self.tasks.iter().any(|existing| existing.id == task.id) {
             return Err(TaskError::DuplicateId(task.id));
         }
@@ -296,23 +289,17 @@ impl DevlogState {
         notes: Option<String>,
     ) -> Result<(), TaskError> {
         let target_id = id.trim();
-        let next_title = match title {
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    return Err(TaskError::EmptyTitle(target_id.to_owned()));
-                }
-                Some(trimmed.to_owned())
-            }
-            None => None,
-        };
+        let next_title = title.as_deref().map(str::trim);
+        if next_title == Some("") {
+            return Err(TaskError::EmptyTitle(target_id.to_owned()));
+        }
         let task = self
             .tasks
             .iter_mut()
             .find(|task| task.id == target_id)
             .ok_or_else(|| TaskError::UnknownTask(target_id.to_owned()))?;
         if let Some(new_title) = next_title {
-            task.title = new_title;
+            new_title.clone_into(&mut task.title);
         }
         if let Some(status) = status {
             task.status = status;
@@ -389,12 +376,7 @@ fn normalize_opt(value: Option<String>) -> Option<String> {
 pub fn validate_tasks(tasks: &[Task]) -> Result<(), TaskError> {
     let mut seen = HashSet::with_capacity(tasks.len());
     for task in tasks {
-        if task.id.is_empty() {
-            return Err(TaskError::EmptyId);
-        }
-        if task.title.is_empty() {
-            return Err(TaskError::EmptyTitle(task.id.clone()));
-        }
+        task.validate()?;
         if !seen.insert(task.id.as_str()) {
             return Err(TaskError::DuplicateId(task.id.clone()));
         }

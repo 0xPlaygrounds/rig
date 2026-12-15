@@ -33,7 +33,6 @@
 //! the agent's process, and a launcher that replaces this one, get the
 //! answers.
 
-use std::borrow::Cow;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::File;
@@ -119,7 +118,6 @@ pub fn run(
         Ok(start) => (start, asked),
         Err(_) => (Start::New, None),
     };
-    let carried = std::mem::take(&mut launch.carry);
     let (run, (mut claimed, mut notice), failure, running) = {
         let _typing = (output == BuildOutput::Live)
             .then(|| TypeAhead::hold(&launch))
@@ -136,7 +134,7 @@ pub fn run(
             Err(_) if resumes => None,
             Err(failure) => return Err(failure),
         };
-        let reloaded = safe && carried.reason == Some(StartReason::Reloaded);
+        let reloaded = safe && launch.carry.reason == Some(StartReason::Reloaded);
         let compile_safe = || build::compile_safe(&launch, output).map_err(|why| why.told(output));
         let failure = if safe {
             // A safe reload has --resume first and needs no build to read it.
@@ -191,7 +189,11 @@ pub fn run(
         let _lock = locks::hold_build_lock(home, output)?;
         (claimed, notice) = claim(home, start, launch.here.as_deref())?;
     }
-    launch.carry = carry_on(carried, notice);
+    // Only a re-exec overrides the claim's notice. Session and warnings
+    // are replaced at each start, and the build failure below.
+    if launch.carry.reason.is_none() {
+        launch.carry.notice = notice;
+    }
     let failed = failure
         .as_ref()
         .map(|why| format!("Building the agent failed, so the previous build is running: {why}"));
@@ -215,16 +217,8 @@ pub fn run(
         .and_then(|command| report.command(command));
     let headless =
         invocation.is_headless() || !terminal || command.is_some_and(|command| !command.terminal);
-    let ended = run_agent(
-        &mut launch,
-        run.dir(),
-        &invocation,
-        headless,
-        claimed,
-        running,
-    )?;
-    let sane = if ended.restore { sane(&launch) } else { None };
-    close(ended.restore, sane, ended.said);
+    let mut ended = run_agent(launch, run.dir(), invocation, headless, claimed, running)?;
+    ended.screen.close(ended.said);
     // The run's own cleanup, before the signal ends the launcher.
     drop(run);
     stop::end_as_heard();
@@ -239,21 +233,6 @@ fn build_output(headless: bool) -> BuildOutput {
         BuildOutput::LogOnly
     } else {
         BuildOutput::Live
-    }
-}
-
-/// Only a re-exec overrides the claim's notice. Agent-only state from the
-/// environment does not belong to the new run.
-fn carry_on(mut carried: Carry, notice: Option<String>) -> Carry {
-    if carried.reason.is_none() {
-        carried.notice = notice;
-    }
-    Carry {
-        notice: carried.notice,
-        reason: carried.reason,
-        left: carried.left,
-        warned: carried.warned,
-        ..Carry::default()
     }
 }
 
@@ -297,41 +276,45 @@ pub fn last_report(home: &Home) -> Option<AgentDescription> {
 /// what it left; this function carries the step out. An error after a
 /// front took the terminal's screen puts the terminal back ([`Screen`]).
 fn run_agent(
-    launch: &mut Launch,
+    mut launch: Launch,
     run: &RunDir,
-    invocation: &Invocation,
+    mut invocation: Invocation,
     headless: bool,
     mut claimed: Claimed,
     mut running: Running,
 ) -> Result<Ended, Box<dyn Error>> {
     let home = &launch.home();
     let installed = Stamp::of(&launch.launcher)?;
-    // The secrets asked for are kept with the launch, for every restart and
-    // a re-exec: asked whenever someone is at the terminal, whatever the
-    // front, so a command typed there can be asked too; a piped run passes
-    // only what its environment has.
-    let ask = launch.terminal;
-    let mut screen = Screen::new(launch);
-    // Whether a restarted view kept its screen ([`Runs::kept_screen`]).
+    let mut screen = Screen::new(&launch);
     let mut kept_screen = false;
-    // A headless run that answers a prompt, restarted on a reload: without
-    // the prompt, which it answered already.
-    let answers_prompt = headless && invocation.command.is_none();
-    let mut invocation = Cow::Borrowed(invocation);
+    // Reload keeps the original mode even when the staged build declares
+    // other fronts. Only a prompt already answered leaves the argument list.
+    let mode = match (headless, invocation.command.is_some()) {
+        (false, _) => Mode::View,
+        (true, false) => Mode::Prompt,
+        (true, true) => Mode::Command,
+    };
+    let mut args = invocation.to_args();
     let legacy = super::legacy::warnings(home);
     let mut workflow_trial: Option<WorkflowTrial> = None;
     loop {
-        let session = claimed.id.clone();
-        if ask {
+        // The launch keeps answers across restarts, including a re-exec.
+        // A headless command can still have someone at the terminal.
+        if launch.terminal {
             for secret in &running.current.description.secrets {
                 let variable = OsString::from(secret_variable(&secret.name));
                 if launch.secrets.contains_key(&variable) {
                     continue;
                 }
-                let Some(answer) = ask_secret(launch, secret)? else {
+                let Some(answer) = ask_secret(&launch, secret)? else {
                     drop(claimed);
                     let code = ExitCode::from(SIGNAL_EXIT_CODE);
-                    return Ok(Ended::quiet(code).restoring(screen.hand_over()));
+                    return Ok(Ended {
+                        code,
+                        screen,
+                        said: None,
+                        reexec: None,
+                    });
                 };
                 launch.secrets.insert(variable, answer.into());
             }
@@ -344,9 +327,8 @@ fn run_agent(
         if !launch.carry.warned {
             launch.carry.warnings.extend_from_slice(&legacy);
         }
-        launch.carry.session = Some(session.clone());
+        launch.carry.session = Some(claimed.id.clone());
         let reason = *launch.carry.reason.get_or_insert(claimed.reason);
-        let args = invocation.to_args();
         let mut command = launch.agent(&Agent {
             program: &running.current.executable,
             args: &args,
@@ -452,18 +434,17 @@ fn run_agent(
         };
         // Persist a deferred working directory only once the agent actually
         // started or completed without refusing the run.
-        let accepted = match &left.end {
-            AgentEnd::Refused(_) => false,
-            AgentEnd::Quit | AgentEnd::Reload | AgentEnd::Switch(_) => true,
-            AgentEnd::Signal | AgentEnd::Failed(_) => left.ready,
-        };
         let was_workflow = workflow_trial.take().is_some();
-        if accepted && (!was_workflow || started) {
+        let accepted = match left.end {
+            AgentEnd::Refused(_) => false,
+            AgentEnd::Quit | AgentEnd::Reload | AgentEnd::Switch(_) => started || !was_workflow,
+            AgentEnd::Signal | AgentEnd::Failed(_) => started,
+        };
+        if accepted {
             claimed.commit_working_directory()?;
         }
         let runs = Runs {
-            headless,
-            answers_prompt,
+            mode,
             reason,
             kept_screen,
             back: launch.carry.left.take(),
@@ -487,7 +468,8 @@ fn run_agent(
         if rejected {
             build::reject(home, &running.current.executable)?;
         }
-        let Closing { said, restore } = match step {
+        let session = claimed.id.clone();
+        let said = match step {
             Step::Restart { to, reexec } => {
                 let notice;
                 (claimed, notice) = match to {
@@ -507,24 +489,27 @@ fn run_agent(
                     ..Carry::default()
                 };
                 if !reexec {
-                    if headless && invocation.print.is_some() {
-                        invocation.to_mut().print = Some(String::new());
+                    kept_screen = mode == Mode::View;
+                    if mode == Mode::Prompt
+                        && let Some(prompt) = &mut invocation.print
+                        && !prompt.is_empty()
+                    {
+                        *prompt = String::new();
+                        args = invocation.to_args();
                     }
                     if !switched && left.ready && left.end == AgentEnd::Reload {
-                        match WorkflowTrial::take(launch, run, &claimed.id, &child_token) {
+                        match WorkflowTrial::take(&launch, run, &claimed.id, &child_token) {
                             Ok(Some((current, trial))) => {
                                 running = Running {
                                     current,
                                     previous: Some(running.current),
                                 };
                                 workflow_trial = Some(trial);
-                                kept_screen = !headless;
                                 continue;
                             }
                             Err(error) => {
                                 launch.carry.notice =
                                     Some(format!("Cannot activate workflow: {error}"));
-                                kept_screen = !headless;
                                 continue;
                             }
                             Ok(None) => {}
@@ -532,9 +517,8 @@ fn run_agent(
                     }
                     let Running { current, previous } = running;
                     let current = if rejected { previous } else { Some(current) };
-                    let _lock = locks::hold_build_lock(home, build_output(headless))?;
-                    running = select(launch, &claimed.id, run, current)?;
-                    kept_screen = !headless;
+                    let _lock = locks::hold_build_lock(home, build_output(mode != Mode::View))?;
+                    running = select(&launch, &claimed.id, run, current)?;
                     continue;
                 }
                 // A replacement launcher resumes only a saved session and
@@ -554,8 +538,10 @@ fn run_agent(
                     .chain(args)
                     .collect();
                 return Ok(Ended {
-                    reexec: Some(launch.clone()),
-                    ..Ended::quiet(ExitCode::SUCCESS).restoring(screen.hand_over())
+                    code: ExitCode::SUCCESS,
+                    reexec: Some(launch),
+                    screen,
+                    said: None,
                 });
             }
             Step::GoBack { to, why, otherwise } => {
@@ -605,6 +591,7 @@ fn run_agent(
         let resume = (left.ready)
             .then(|| resume_command(home, &session, refused, running.current.is_safe()))
             .flatten();
+        let restore = said.restore(left.screen);
         let said = match said {
             Said::Nothing => None,
             Said::Resume => resume.map(|resume| format!("To resume this session: {resume}")),
@@ -619,11 +606,12 @@ fn run_agent(
             )),
             Said::RolledBack => Some(rolled_back(status, &log)),
         };
-        screen.hand_over();
+        screen.taken = restore;
         return Ok(Ended {
             said,
-            restore,
-            ..Ended::quiet(ExitCode::from(left.end.launcher_code()))
+            screen,
+            code: ExitCode::from(left.end.launcher_code()),
+            reexec: None,
         });
     }
 }
@@ -638,14 +626,19 @@ fn rolled_back(status: ExitStatus, log: &Path) -> String {
     )
 }
 
+/// Which restarts the original invocation can follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    View,
+    Prompt,
+    Command,
+}
+
 /// What the launcher knows of its runs of the session when an agent ends,
 /// for [`next`].
 #[derive(Clone, Debug, PartialEq)]
 struct Runs {
-    /// Whether the run passes its exit code and output through ([`run`]).
-    headless: bool,
-    /// Whether it is a headless run that answers a prompt.
-    answers_prompt: bool,
+    mode: Mode,
     /// Why the agent that ended started.
     reason: StartReason,
     /// Whether the agent is a restarted view's, which kept the screen, so
@@ -699,18 +692,11 @@ enum Step {
     GoBack {
         to: SessionId,
         why: String,
-        otherwise: Closing,
+        otherwise: Said,
     },
     /// Run again on the previous build after the trial stopped during startup.
     RollBack,
-    End(Closing),
-}
-
-/// What to say and whether to restore the terminal before saying it.
-#[derive(Clone, Debug, PartialEq)]
-struct Closing {
-    said: Said,
-    restore: bool,
+    End(Said),
 }
 
 /// What the launcher says last ([`Ended::said`]).
@@ -729,6 +715,13 @@ enum Said {
     RolledBack,
 }
 
+impl Said {
+    /// A silent end leaves the screen to the front that owned it.
+    fn restore(self, taken: bool) -> bool {
+        taken && self != Self::Nothing
+    }
+}
+
 /// The step after an agent of `runs` ended as `left` says. A reload or
 /// switch restarts the agent of a run with someone at the terminal, and a
 /// headless run's reload when it answers a prompt, on a new launcher once
@@ -738,12 +731,12 @@ enum Said {
 fn next(runs: &Runs, left: &Left) -> Step {
     if !left.heard {
         // Only this launcher knows to omit an already answered prompt.
-        let reexec = left.replaced && !runs.headless;
+        let reexec = left.replaced && runs.mode == Mode::View;
         match &left.end {
-            AgentEnd::Reload if !runs.headless || runs.answers_prompt => {
+            AgentEnd::Reload if runs.mode != Mode::Command => {
                 return Step::Restart { to: None, reexec };
             }
-            AgentEnd::Switch(target) if !runs.headless => {
+            AgentEnd::Switch(target) if runs.mode == Mode::View => {
                 let to = target.clone().map_or(Start::New, Start::Resume);
                 return Step::Restart {
                     to: Some(to),
@@ -753,31 +746,30 @@ fn next(runs: &Runs, left: &Left) -> Step {
             _ => {}
         }
     }
-    let end = |said, restore| Step::End(Closing { said, restore });
     if runs.rejected(left) {
         if !runs.previous {
-            return end(Said::NoPrevious, left.screen);
+            return Step::End(Said::NoPrevious);
         }
         // A one-shot run has already written its answer.
-        if !runs.headless || (runs.answers_prompt && runs.reason == StartReason::Reloaded) {
+        if runs.mode == Mode::View
+            || (runs.mode == Mode::Prompt && runs.reason == StartReason::Reloaded)
+        {
             return Step::RollBack;
         }
-        return end(Said::RolledBack, left.screen);
+        return Step::End(Said::RolledBack);
     }
-    if runs.headless {
-        return end(Said::Nothing, false);
+    if runs.mode != Mode::View {
+        return Step::End(Said::Nothing);
     }
     if left.end == AgentEnd::Quit {
-        return if left.ready && left.saved {
-            end(Said::Resume, left.screen)
+        return Step::End(if left.ready && left.saved {
+            Said::Resume
         } else {
-            end(Said::Nothing, false)
-        };
+            Said::Nothing
+        });
     }
-    let hidden = runs.kept_screen || left.screen;
-    let otherwise = Closing {
-        said: Said::Stopped { hidden },
-        restore: left.screen,
+    let otherwise = Said::Stopped {
+        hidden: runs.kept_screen || left.screen,
     };
     match (&left.end, &runs.back) {
         (AgentEnd::Refused(why), Some(back)) if !left.heard => Step::GoBack {
@@ -793,6 +785,7 @@ fn next(runs: &Runs, left: &Left) -> Step {
 /// last put it back. A view keeps it across a restart, so a later start
 /// that never takes it may still need it put back. Dropped while taken,
 /// as when an error ends the launcher's runs, it puts the terminal back.
+#[derive(Debug)]
 struct Screen {
     taken: bool,
     /// `stty sane` on the launcher's terminal, when it has one.
@@ -803,7 +796,11 @@ impl Screen {
     fn new(launch: &Launch) -> Self {
         Self {
             taken: false,
-            sane: sane(launch),
+            sane: launch.terminal.then(|| {
+                let mut stty = launch.build_child(Purpose::Stty);
+                stty.arg("sane");
+                stty
+            }),
         }
     }
 
@@ -816,13 +813,30 @@ impl Screen {
 
     /// Puts the terminal back when the screen is taken.
     fn restore(&mut self) {
-        if std::mem::take(&mut self.taken) {
+        if self.hand_over() {
             restore_terminal(self.sane.as_mut());
         }
     }
 
-    /// Leaves the restore to the caller, and returns whether the screen
-    /// was taken.
+    /// After a signal a terminal or pipe nobody reads must not hold the launcher.
+    fn close(&mut self, said: Option<String>) {
+        let restore = self.hand_over();
+        let mut sane = self.sane.take();
+        let output = move || {
+            if restore {
+                restore_terminal(sane.as_mut());
+            }
+            if let Some(said) = said {
+                eprintln!("{said}");
+            }
+        };
+        match stop::heard() {
+            None => output(),
+            Some(_) => stop::bounded(output),
+        }
+    }
+
+    /// Leaves the restore to the caller, and returns whether the screen was taken.
     fn hand_over(&mut self) -> bool {
         std::mem::take(&mut self.taken)
     }
@@ -831,55 +845,22 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         if self.taken {
-            close(true, self.sane.take(), None);
+            self.close(None);
         }
-    }
-}
-
-/// After a signal a terminal or pipe nobody reads must not hold the launcher.
-fn close(restore: bool, mut sane: Option<Command>, said: Option<String>) {
-    let output = move || {
-        if restore {
-            restore_terminal(sane.as_mut());
-        }
-        if let Some(said) = said {
-            eprintln!("{said}");
-        }
-    };
-    match stop::heard() {
-        None => output(),
-        Some(_) => stop::bounded(output),
     }
 }
 
 /// How the launcher's runs of a session ended: the exit code, what the
 /// launcher says last, and whether it puts the terminal back first, after
 /// a front that took its screen.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 struct Ended {
     code: ExitCode,
     said: Option<String>,
-    restore: bool,
+    screen: Screen,
     /// The launch of the new launcher to start once the session is let go
     /// ([`update::reexec`]).
     reexec: Option<Launch>,
-}
-
-impl Ended {
-    /// An end with `code` and nothing said.
-    fn quiet(code: ExitCode) -> Self {
-        Self {
-            code,
-            said: None,
-            restore: false,
-            reexec: None,
-        }
-    }
-
-    /// The same end, putting the terminal back first when `restore`.
-    fn restoring(self, restore: bool) -> Self {
-        Self { restore, ..self }
-    }
 }
 
 /// What the launcher says when the agent ended as `end`, not a quit, with
@@ -992,7 +973,7 @@ struct Claimed {
     directory: Option<PathBuf>,
     /// Working directory update deferred until the agent genuinely starts
     /// while the session lock is held.
-    pending_directory: Option<PathBuf>,
+    pending_directory: bool,
     /// Why it runs elsewhere than the directory it saved, which is gone.
     moved: Option<String>,
     lock: Option<File>,
@@ -1003,10 +984,12 @@ impl Claimed {
     /// holds the session lock. A session its agent removed meanwhile, as a
     /// plugin's command that keeps none does, is left removed.
     fn commit_working_directory(&mut self) -> Result<(), Box<dyn Error>> {
-        if let (Some(directory), Some(lock)) = (self.pending_directory.as_deref(), &self.lock) {
+        if self.pending_directory
+            && let (Some(directory), Some(lock)) = (&self.directory, &self.lock)
+        {
             self.session.set_working_directory_locked(lock, directory)?;
+            self.pending_directory = false;
         }
-        self.pending_directory = None;
         Ok(())
     }
 
@@ -1047,20 +1030,15 @@ fn claim(
     let (id, session, lock, reason) = match start {
         Start::Resume(id) => {
             let session = home.session(&id);
+            let missing = || format!("session {id} has no saved conversation");
             if !session.is_saved() {
-                return Err(format!("session {id} has no saved conversation").into());
+                return Err(missing().into());
             }
-            let lock = match session.hold_existing() {
-                Ok(Some(lock)) => lock,
-                Ok(None) => return Err(format!("session {id} is open in another rig").into()),
-                Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(format!("session {id} has no saved conversation").into());
-                }
-                Err(failure) => return Err(failure.into()),
-            };
+            let lock = fs::optional(session.hold_existing())?
+                .ok_or_else(missing)?
+                .ok_or_else(|| format!("session {id} is open in another rig"))?;
             if !session.is_saved() || session.is_deleting() {
-                drop(lock);
-                return Err(format!("session {id} has no saved conversation").into());
+                return Err(missing().into());
             }
             (id, session, lock, StartReason::Resumed)
         }
@@ -1075,22 +1053,22 @@ fn claim(
         id,
         reason,
         directory: None,
-        pending_directory: None,
+        pending_directory: false,
         moved: None,
         lock: Some(lock),
     };
     let session = &claimed.session;
-    claimed.directory = session.working_directory()?;
-    if claimed.directory.is_none()
-        && let Some(here) = here
-    {
+    let saved = session.saved_directory()?;
+    if saved.as_ref().is_some_and(|dir| dir.is_dir()) {
+        claimed.directory = saved;
+    } else if let Some(here) = here {
         claimed.directory = Some(here.to_path_buf());
         if reason == StartReason::New {
             session.set_working_directory(here)?;
         } else {
             // A resumed session keeps its saved directory until the agent starts.
-            claimed.pending_directory = claimed.directory.clone();
-            claimed.moved = session.saved_directory()?.map(|gone| {
+            claimed.pending_directory = true;
+            claimed.moved = saved.map(|gone| {
                 format!(
                     "The session's directory {} is gone, so it runs in {}.",
                     gone.display(),
@@ -1104,22 +1082,13 @@ fn claim(
 }
 
 /// Puts the terminal back after an agent that could not restore it: leaves
-/// the alternate screen, mouse reports and, with `sane` ([`sane`]), raw
+/// the alternate screen, mouse reports and, with `sane`, raw
 /// mode.
 fn restore_terminal(sane: Option<&mut Command>) {
     eprint!("\x1b[?1049l\x1b[?25h\x1b[?1006l\x1b[?1002l");
     if let Some(sane) = sane {
         sane.status().ok();
     }
-}
-
-/// `stty sane` on the launcher's terminal; `None` without one.
-fn sane(launch: &Launch) -> Option<Command> {
-    launch.terminal.then(|| {
-        let mut stty = launch.build_child(Purpose::Stty);
-        stty.arg("sane");
-        stty
-    })
 }
 
 /// The terminal's line mode, put aside while the launcher waits for and
@@ -1238,13 +1207,13 @@ fn rebuild(
     } else {
         "Building the rig agent…"
     };
-    let (staged, staging) = match session {
-        Some(session) => (home.staged_for(session), startup_staging(first_run)),
-        None => (home.staged(), Staging::Never),
-    };
-    match build::compile(launch, &staged, staging, output, Some(header)) {
+    let staged = session.map(|session| home.staged_for(session));
+    let staging = staged
+        .as_deref()
+        .map_or(Staging::Never, |path| startup_staging(path, first_run));
+    match build::compile(launch, staging, output, Some(header)) {
         Ok(()) => {
-            if session.is_some() {
+            if let Some(staged) = staged {
                 say_passed_over(home, &staged);
             }
             Ok(None)
@@ -1266,11 +1235,11 @@ fn first_run(home: &Home) -> bool {
 
 /// How a start stages its build: only one not known already, unless no
 /// build can start yet (`first_run`).
-fn startup_staging(first_run: bool) -> Staging {
+fn startup_staging(staged: &Path, first_run: bool) -> Staging<'_> {
     if first_run {
-        Staging::Always
+        Staging::Always(staged)
     } else {
-        Staging::OnlyNew
+        Staging::OnlyNew(staged)
     }
 }
 
@@ -1297,7 +1266,7 @@ fn say_passed_over(home: &Home, staged: &Path) {
 fn stage_built(launch: &Launch, session: &SessionId) -> Result<(), Box<dyn Error>> {
     let home = &launch.home();
     let staged = home.staged_for(session);
-    build::stage(launch, &staged, startup_staging(first_run(home)))?;
+    build::stage(launch, startup_staging(&staged, first_run(home)))?;
     say_passed_over(home, &staged);
     Ok(())
 }
@@ -1532,7 +1501,7 @@ fn start_safe(
 ) -> Result<(Option<BuildFailure>, Running), Box<dyn Error>> {
     let staged = launch.home().staged_for(session);
     let failure = reloaded
-        .then(|| build::compile(launch, &staged, Staging::Always, output, None).err())
+        .then(|| build::compile(launch, Staging::Always(&staged), output, None).err())
         .flatten();
     if let Some(failure) = &failure {
         let told = failure.told(output);

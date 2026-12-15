@@ -10,9 +10,8 @@
 
 use crate::client::BedrockRuntime;
 use crate::completion::PROVIDER_NAME;
-use crate::types::errors::sdk_error;
 use crate::types::text_to_image::{TextToImageGeneration, TextToImageResponse};
-use aws_smithy_types::Blob;
+use aws_sdk_bedrockruntime::operation::RequestId;
 use rig_core::Model;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
@@ -95,25 +94,14 @@ impl Transport<Images> for BedrockRuntime {
     fn send(&self, payload: InvokeModel, _exchange: Exchange) -> Opening<Vec<u8>> {
         let runtime = self.clone();
         Opening::new(async move {
-            let sent = runtime
-                .inner()
-                .await
-                .invoke_model()
-                .model_id(payload.model.as_str())
-                .content_type("application/json")
-                .accept("application/json")
-                .body(Blob::new(payload.body))
-                .send()
-                .await;
+            let sent =
+                crate::client::invoke(runtime.inner().await, &payload.model, payload.body).await;
             Ok(match sent {
                 Ok(response) => {
-                    let request_id =
-                        aws_sdk_bedrockruntime::operation::RequestId::request_id(&response)
-                            .map(str::to_owned);
-                    Opened::new(futures::stream::iter([Ok(response.body.into_inner())]))
-                        .with_request_id(request_id)
+                    let request_id = response.request_id().map(str::to_owned);
+                    Opened::once(Ok(response.body.into_inner())).with_request_id(request_id)
                 }
-                Err(error) => Opened::failed(sdk_error(error)),
+                Err(error) => Opened::failed(error),
             })
         })
     }

@@ -22,8 +22,7 @@ use std::path::{Path, PathBuf};
 use bevy_log::{info, warn};
 use chrono::Utc;
 use rig_basics::external_session::{
-    ExternalSession, OutcomeKind, PlanItem, ReportedOutcome, SessionCloseSystems, SessionLink,
-    SessionPlan,
+    ExternalSession, OutcomeKind, ReportedOutcome, SessionCloseSystems, SessionLink, SessionPlan,
 };
 use rig_basics::redact::{RecordRedactSystems, RedactPlugin};
 use rig_core::completion::AssistantContent;
@@ -124,13 +123,10 @@ pub struct DevlogSaveSystems;
 /// Runtime state held by [`DevlogPlugin`] for the lifetime of a single run.
 #[derive(Resource, Default)]
 pub(crate) struct DevlogRuntime {
-    pub(crate) active: bool,
-    pub(crate) tool_registered: bool,
-    pub(crate) loaded: bool,
-    pub(crate) prompt_attached: bool,
-    pub(crate) saved_on_exit: bool,
-    pub(crate) settings: DevlogSettings,
-    pub(crate) store: Option<GitStore>,
+    persistence: Persistence,
+    /// The cold-start section is a snapshot, never regenerated after removal.
+    prompt_attached: bool,
+    saved_on_exit: bool,
     pub(crate) restore_status: RestoreStatus,
     pub(crate) state: DevlogState,
     pub(crate) current_run_summary: Option<String>,
@@ -140,15 +136,27 @@ pub(crate) struct DevlogRuntime {
     pub(crate) last_assistant_reply: Option<String>,
 }
 
-/// Marker component identifying the spawned `<devlog>` [`PromptSection`] entity.
-#[derive(Component)]
-struct DevlogPromptSection;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Activation {
+/// Effects can arrive while waiting for an issue. Only a loaded store accepts edits.
+#[derive(Default)]
+enum Persistence {
+    #[default]
     Disabled,
-    Immediate,
-    AwaitExternalIssue,
+    Pending(DevlogSettings),
+    Ready(GitStore),
+    Failed,
+}
+
+impl Persistence {
+    fn active(&self) -> bool {
+        matches!(self, Self::Pending(_) | Self::Ready(_))
+    }
+
+    fn store(&self) -> Option<&GitStore> {
+        match self {
+            Self::Ready(store) => Some(store),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Component)]
@@ -183,7 +191,7 @@ impl Plugin for DevlogPlugin {
             Update,
             (
                 startup_load,
-                ensure_prompt_section,
+                attach_prompt,
                 release_devlog_starting,
                 ApplyDeferred,
             )
@@ -213,30 +221,26 @@ impl Plugin for DevlogPlugin {
 
     fn finish(&self, app: &mut App) {
         let resolved = resolve_settings(app.world().resource::<DevlogSettings>(), &env_var);
-        let activation = activation_state(&resolved, app.world().get_resource::<ExternalSession>());
-        if activation == Activation::Disabled {
+        if resolved.enabled == Some(false)
+            || !matches!(
+                app.world().resource::<DevlogRuntime>().persistence,
+                Persistence::Disabled
+            )
+        {
             return;
         }
-
-        if activation == Activation::AwaitExternalIssue {
-            use rig_harness::run::{AppRunExt, Starting};
+        let external = app.world().get_resource::<ExternalSession>();
+        if resolved.ref_name.is_none() && resolve_issue(&resolved, external).is_none() {
+            if external.is_none() {
+                return;
+            }
             app.run_after_start();
             app.world_mut()
                 .spawn((Name::new("devlog"), DevlogStarting, Starting));
         }
-
-        let already = app
-            .world()
-            .get_resource::<DevlogRuntime>()
-            .is_some_and(|r| r.tool_registered);
-        if !already {
-            tool::register_tool(app);
-            if let Some(mut runtime) = app.world_mut().get_resource_mut::<DevlogRuntime>() {
-                runtime.settings = resolved;
-                runtime.tool_registered = true;
-                runtime.active = true;
-            }
-        }
+        tool::register_tool(app);
+        app.world_mut().resource_mut::<DevlogRuntime>().persistence =
+            Persistence::Pending(resolved);
     }
 }
 
@@ -261,65 +265,42 @@ fn hide_devlog_from_subagents(
     }
 }
 
-pub(crate) fn sync_session_plan(world: &mut World, items: Vec<PlanItem>) {
-    if let Some(mut plan) = world.get_resource_mut::<SessionPlan>() {
-        if plan.0 != items {
-            plan.0 = items;
+fn sync_session_plan(commands: &mut Commands, state: &DevlogState) {
+    let plan = SessionPlan(state.to_plan_items());
+    commands.queue(move |world: &mut World| {
+        if let Some(mut current) = world.get_resource_mut::<SessionPlan>() {
+            current.set_if_neq(plan);
+        } else {
+            world.insert_resource(plan);
         }
-    } else {
-        world.insert_resource(SessionPlan(items));
-    }
+    });
 }
 
 pub(crate) fn resolve_settings(
     settings: &DevlogSettings,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> DevlogSettings {
-    let enabled = bool_env(ENABLED_ENV, env).or(settings.enabled);
-    let repo = non_empty_opt(env(REPO_ENV))
-        .map(PathBuf::from)
-        .or_else(|| settings.repo.clone());
-    let ref_name = non_empty_opt(env(REF_ENV))
-        .or_else(|| settings.ref_name.as_deref().and_then(non_empty_trim));
-    let ref_prefix = non_empty_opt(env(REF_PREFIX_ENV))
-        .or_else(|| settings.ref_prefix.as_deref().and_then(non_empty_trim));
-    let issue = non_empty_opt(env(ISSUE_ENV))
-        .or_else(|| settings.issue.as_deref().and_then(non_empty_trim));
-    let remote = match env(REMOTE_ENV) {
-        Some(raw) => Some(raw.trim().to_owned()),
-        None => settings.remote.as_deref().map(|s| s.trim().to_owned()),
+    let setting = |name, fallback: &Option<String>| {
+        env(name)
+            .as_deref()
+            .and_then(non_empty_trim)
+            .or_else(|| fallback.as_deref().and_then(non_empty_trim))
     };
-
     DevlogSettings {
-        enabled,
-        repo,
-        ref_name,
-        ref_prefix,
-        issue,
-        remote,
+        enabled: bool_env(ENABLED_ENV, env).or(settings.enabled),
+        repo: env(REPO_ENV)
+            .as_deref()
+            .and_then(non_empty_trim)
+            .map(PathBuf::from)
+            .or_else(|| settings.repo.clone()),
+        ref_name: setting(REF_ENV, &settings.ref_name),
+        ref_prefix: setting(REF_PREFIX_ENV, &settings.ref_prefix),
+        issue: setting(ISSUE_ENV, &settings.issue),
+        remote: env(REMOTE_ENV)
+            .as_deref()
+            .or(settings.remote.as_deref())
+            .map(|s| s.trim().to_owned()),
     }
-}
-
-fn activation_state(settings: &DevlogSettings, external: Option<&ExternalSession>) -> Activation {
-    if settings.enabled == Some(false) {
-        return Activation::Disabled;
-    }
-
-    let has_ref = settings
-        .ref_name
-        .as_deref()
-        .and_then(non_empty_trim)
-        .is_some();
-    let has_issue = resolve_issue(settings, external).is_some();
-    if has_ref || has_issue {
-        return Activation::Immediate;
-    }
-
-    if external.is_some() {
-        return Activation::AwaitExternalIssue;
-    }
-
-    Activation::Disabled
 }
 
 fn startup_load(
@@ -329,58 +310,80 @@ fn startup_load(
     mut runtime: ResMut<DevlogRuntime>,
     mut commands: Commands,
 ) {
-    if !runtime.active || runtime.loaded {
-        return;
-    }
-
-    let issue = resolve_issue(&runtime.settings, external.as_deref());
-    let ref_name = runtime
-        .settings
-        .ref_name
-        .as_deref()
-        .and_then(non_empty_trim)
-        .or_else(|| {
-            issue
-                .as_deref()
-                .map(|key| ref_for_issue(runtime.settings.ref_prefix.as_deref(), key))
-        });
-    let Some(ref_name) = ref_name else {
+    let Persistence::Pending(settings) = &runtime.persistence else {
         return;
     };
-
+    let issue = resolve_issue(settings, external.as_deref());
+    let Some(ref_name) = settings.ref_name.clone().or_else(|| {
+        issue
+            .as_deref()
+            .map(|key| ref_for_issue(settings.ref_prefix.as_deref(), key))
+    }) else {
+        return;
+    };
     let launcher = processes
         .as_deref()
         .map(Processes::launcher)
         .unwrap_or_default();
-    load_store_and_attach(
-        &launcher,
-        &ref_name,
-        issue,
-        &agents,
-        &mut runtime,
-        &mut commands,
-    );
-}
-
-fn ensure_prompt_section(
-    agents: MainAgentQuery,
-    mut runtime: ResMut<DevlogRuntime>,
-    existing: Query<(), With<DevlogPromptSection>>,
-    mut commands: Commands,
-) {
-    let has_content =
-        runtime.state.has_history() || !matches!(runtime.restore_status, RestoreStatus::CleanNoWip);
-    if !runtime.active || runtime.prompt_attached || !has_content {
-        return;
-    }
-    if !existing.is_empty() {
-        runtime.prompt_attached = true;
-        return;
-    }
-    let Some(agent) = main_agent(&agents) else {
+    let repo_root = resolve_repo_root(&launcher, settings);
+    let remote = effective_remote(settings);
+    // A failed load must not be retried as a new log on the next update.
+    runtime.persistence = Persistence::Failed;
+    let Some(repo_root) = repo_root else {
+        handoff_failure(&format!("no git repository found for ref {ref_name}"), None);
         return;
     };
-    spawn_prompt_section(agent, &mut runtime, &mut commands);
+
+    let mut store = GitStore::new(repo_root, ref_name, remote);
+
+    let loaded = match store.load_from_ref(&launcher) {
+        Ok(value) => value,
+        Err(err) => {
+            handoff_failure(&format!("unable to load {}: {err}", store.ref_name), None);
+            return;
+        }
+    };
+    let resume_state = loaded.as_ref().filter(|state| {
+        store.observed.wip.is_some()
+            || state
+                .runs
+                .last()
+                .is_none_or(|run| run.outcome.should_capture_wip())
+    });
+    runtime.restore_status = match store.restore_checkout_if_clean(
+        &launcher,
+        resume_state.and_then(|s| s.branch.as_deref()),
+        resume_state.and_then(|s| s.head.as_deref()),
+        store.observed.wip.as_deref(),
+    ) {
+        Ok(status) => status,
+        Err(err) => {
+            handoff_failure(
+                &format!("unable to restore {}: {err}", store.ref_name),
+                None,
+            );
+            return;
+        }
+    };
+    let restored = loaded.is_some();
+    if let Some(loaded) = loaded {
+        info!(
+            "devlog: loaded {} prior run(s) from {}",
+            loaded.runs.len(),
+            store.ref_name
+        );
+        runtime.state = loaded;
+    }
+    runtime.persistence = Persistence::Ready(store);
+    if runtime.state.issue.is_none() {
+        runtime.state.issue = issue;
+    }
+    if restored {
+        if !runtime.state.tasks.is_empty() {
+            sync_session_plan(&mut commands, &runtime.state);
+        }
+        attach_prompt(agents, runtime, commands);
+    }
 }
 
 fn release_devlog_starting(
@@ -393,7 +396,7 @@ fn release_devlog_starting(
     if devlog_starting.is_empty() {
         return;
     }
-    let loaded_or_off = runtime.is_none_or(|rt| !rt.active || rt.loaded);
+    let loaded_or_off = runtime.is_none_or(|rt| !matches!(rt.persistence, Persistence::Pending(_)));
     let no_external = external.is_none();
     let stalled_without_issue = other_starting.is_empty()
         && external
@@ -407,98 +410,24 @@ fn release_devlog_starting(
     }
 }
 
-fn load_store_and_attach(
-    launcher: &Launcher,
-    ref_name: &str,
-    issue: Option<String>,
-    agents: &MainAgentQuery,
-    runtime: &mut DevlogRuntime,
-    commands: &mut Commands,
+fn attach_prompt(
+    agents: MainAgentQuery,
+    mut runtime: ResMut<DevlogRuntime>,
+    mut commands: Commands,
 ) {
-    runtime.loaded = true;
-    let Some(repo_root) = resolve_repo_root(launcher, &runtime.settings) else {
-        handoff_failure(&format!("no git repository found for ref {ref_name}"), None);
-        runtime.active = false;
-        runtime.store = None;
+    if runtime.prompt_attached
+        || !runtime.persistence.active()
+        || (!runtime.state.has_history()
+            && matches!(runtime.restore_status, RestoreStatus::CleanNoWip))
+    {
+        return;
+    }
+    let Some(agent) = main_agent(&agents) else {
         return;
     };
-
-    let remote = effective_remote(&runtime.settings);
-    let mut store = GitStore::new(repo_root, ref_name.to_owned(), remote);
-
-    let loaded = match store.load_from_ref(launcher) {
-        Ok(value) => value,
-        Err(err) => {
-            handoff_failure(&format!("unable to load {ref_name}: {err}"), None);
-            runtime.active = false;
-            return;
-        }
-    };
-    let state = loaded.as_ref().map(|loaded| &loaded.state);
-    let resume_state = state.filter(|state| {
-        store.observed.wip.is_some()
-            || state
-                .runs
-                .last()
-                .is_none_or(|run| run.outcome.should_capture_wip())
-    });
-    runtime.restore_status = match store.restore_checkout_if_clean(
-        launcher,
-        resume_state.and_then(|s| s.branch.as_deref()),
-        resume_state.and_then(|s| s.head.as_deref()),
-        store.observed.wip.as_deref(),
-    ) {
-        Ok(status) => status,
-        Err(err) => {
-            handoff_failure(&format!("unable to restore {ref_name}: {err}"), None);
-            runtime.active = false;
-            return;
-        }
-    };
-    let state_loaded = loaded.is_some();
-    if let Some(loaded) = loaded {
-        info!(
-            "devlog: loaded {} prior run(s) from {}",
-            loaded.state.runs.len(),
-            ref_name
-        );
-        let in_flight_tasks = std::mem::take(&mut runtime.state.tasks);
-        let in_flight_decisions = std::mem::take(&mut runtime.state.decisions);
-        runtime.state = loaded.state;
-        if !in_flight_tasks.is_empty() {
-            runtime.state.tasks = in_flight_tasks;
-        }
-        for decision in in_flight_decisions {
-            if !runtime.state.decisions.contains(&decision) {
-                runtime.state.decisions.push(decision);
-            }
-        }
-    }
-    if runtime.state.issue.is_none() {
-        runtime.state.issue = issue;
-    }
-    if state_loaded {
-        if !runtime.state.tasks.is_empty() {
-            let items = runtime.state.to_plan_items();
-            commands.queue(move |world: &mut World| {
-                sync_session_plan(world, items);
-            });
-        }
-        if (runtime.state.has_history()
-            || !matches!(runtime.restore_status, RestoreStatus::CleanNoWip))
-            && let Some(agent) = main_agent(agents)
-        {
-            spawn_prompt_section(agent, runtime, commands);
-        }
-    }
-    runtime.store = Some(store);
-}
-
-fn spawn_prompt_section(agent: Entity, runtime: &mut DevlogRuntime, commands: &mut Commands) {
     let text = render_prompt_section(&runtime.state, &runtime.restore_status);
     commands.spawn((
         Name::new("prompt:devlog"),
-        DevlogPromptSection,
         PromptSection::new(PromptSection::ORDER_PROJECT, PROMPT_TAG, text),
         SectionOf(agent),
     ));
@@ -516,7 +445,7 @@ fn observe_effects(
         .and_then(|agent| ids.get(agent).ok())
         .map(|id| id.0.as_str());
     for EffectRecorded(record) in recorded.read() {
-        if !runtime.active {
+        if !runtime.persistence.active() {
             continue;
         }
         let is_main = match (main_id, record.scope.as_deref()) {
@@ -540,10 +469,7 @@ fn ingest_effect(
             let text = response
                 .choice
                 .iter()
-                .filter_map(|item| match item {
-                    AssistantContent::Text(t) => Some(t.text.as_str()),
-                    _ => None,
-                })
+                .filter_map(AssistantContent::as_text)
                 .collect::<Vec<_>>()
                 .join("\n");
             let trimmed = text.trim();
@@ -555,8 +481,25 @@ fn ingest_effect(
     }
 
     if let EffectKind::ToolCall { name, args } = &record.kind {
-        let repo_root = runtime.store.as_ref().map(|store| store.repo.as_path());
-        let parsed_args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        let repo_root = runtime
+            .persistence
+            .store()
+            .map(|store| store.repo.as_path());
+        let arg = |key: &str| {
+            let mut args = serde_json::from_str::<Value>(args).ok()?;
+            match args.get_mut(key)?.take() {
+                Value::String(s) => Some(s),
+                _ => None,
+            }
+        };
+        let record_path = |files: &mut Vec<String>, path: &str| {
+            if files.len() < MAX_FILES_PER_RUN {
+                let path = normalize_repo_path(path, repo_root);
+                if !path.is_empty() && !files.contains(&path) {
+                    files.push(path);
+                }
+            }
+        };
         let tool_succeeded = matches!(
             &record.outcome,
             Ok(Answered::ToolResult { result })
@@ -571,49 +514,43 @@ fn ingest_effect(
                     && !changes.is_empty()
                 {
                     for change in changes {
-                        let rel = normalize_repo_path(&change.path, repo_root);
-                        push_unique_bounded(&mut runtime.files_modified, rel, MAX_FILES_PER_RUN);
+                        record_path(&mut runtime.files_modified, &change.path);
                     }
                     return;
                 }
                 &mut runtime.files_modified
             }
             "shell" | "bash" => {
-                let Some(command) = parsed_args.get("command").and_then(Value::as_str) else {
+                let Some(command) = arg("command").filter(|s| !s.trim().is_empty()) else {
                     return;
                 };
-                let trimmed = command.trim();
-                if trimmed.is_empty() {
-                    return;
+                let commands = &mut runtime.commands;
+                if commands.len() >= MAX_COMMANDS_PER_RUN {
+                    let Some(index) = commands.iter().position(|cmd| cmd.succeeded) else {
+                        return;
+                    };
+                    commands.remove(index);
                 }
                 let exit_status = record
                     .published
                     .as_ref()
                     .and_then(|published| published.get::<ExitStatus>().ok().flatten());
-                let (exit_code, cmd_succeeded) = match exit_status {
-                    Some(ExitStatus::Exited(code)) => (Some(code), code == 0 && tool_succeeded),
-                    Some(_) => (None, false),
-                    None => (None, tool_succeeded),
-                };
-                let scrubbed = scrub_text(command, secrets);
-                record_command(
-                    &mut runtime.commands,
-                    CommandRecord {
-                        command: cap_command(&single_line_command(&scrubbed), MAX_COMMAND_LEN),
-                        exit_code,
-                        succeeded: cmd_succeeded,
-                    },
-                );
+                let command = scrub_text(&command, secrets)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                commands.push(CommandRecord {
+                    command: render::truncate(&command, MAX_COMMAND_LEN),
+                    exit_code: exit_status.as_ref().and_then(ExitStatus::code),
+                    succeeded: tool_succeeded
+                        && exit_status.as_ref().is_none_or(ExitStatus::success),
+                });
                 return;
             }
             _ => return,
         };
-        if let Some(path) = parsed_args.get("path").and_then(Value::as_str) {
-            push_unique_bounded(
-                files,
-                normalize_repo_path(path, repo_root),
-                MAX_FILES_PER_RUN,
-            );
+        if let Some(path) = arg("path") {
+            record_path(files, &path);
         }
     }
 }
@@ -632,12 +569,12 @@ fn save_on_exit(
     let Some(last_exit) = exits.read().last() else {
         return;
     };
-    if !runtime.active || runtime.saved_on_exit {
+    if runtime.saved_on_exit {
         return;
     }
 
     let runtime = &mut *runtime;
-    let Some(store) = &runtime.store else {
+    let Some(store) = runtime.persistence.store() else {
         return;
     };
     runtime.saved_on_exit = true;
@@ -654,7 +591,6 @@ fn save_on_exit(
 
     let (outcome, summary, options) =
         resolve_run_outcome(reported.as_deref(), &exit_reason, runtime);
-    let snapshot = inspect_worktree(&launcher, &store.repo, store.remote.as_deref());
 
     let preserve_checkout = matches!(
         runtime.restore_status,
@@ -662,6 +598,8 @@ fn save_on_exit(
             | RestoreStatus::SkippedCheckout { .. }
             | RestoreStatus::WipConflict { .. }
     );
+    let snapshot = (!preserve_checkout)
+        .then(|| inspect_worktree(&launcher, &store.repo, store.remote.as_deref()));
     let (wip, wip_skipped_files) = if preserve_checkout {
         if outcome.should_capture_wip() && store.checkout_is_dirty(&launcher).unwrap_or(true) {
             handoff_failure(
@@ -693,7 +631,7 @@ fn save_on_exit(
     if runtime.state.issue.is_none() {
         runtime.state.issue = external.as_ref().and_then(|ext| ext.issue.clone());
     }
-    if !preserve_checkout {
+    if let Some(snapshot) = snapshot {
         runtime.state.branch = snapshot.branch;
         runtime.state.head = snapshot.head;
     }
@@ -751,41 +689,34 @@ fn resolve_run_outcome(
     exit_reason: &ExitReason,
     runtime: &DevlogRuntime,
 ) -> (RunOutcome, String, Vec<String>) {
-    if let Some(reported) = reported {
-        let summary = match (
-            reported.summary.trim().is_empty(),
-            runtime.current_run_summary.as_deref().map(str::trim),
-        ) {
-            (false, Some(note)) if !note.is_empty() && !reported.summary.contains(note) => {
-                format!("{}\n\n{note}", reported.summary.trim())
-            }
-            (false, _) => reported.summary.trim().to_owned(),
-            (true, Some(note)) if !note.is_empty() => note.to_owned(),
-            (true, _) => fallback_summary(runtime, RunOutcome::from(reported.status)),
-        };
-        let options = if reported.status == OutcomeKind::NeedsInput {
-            reported.options.clone()
-        } else {
-            Vec::new()
-        };
-        return (reported.status.into(), summary, options);
-    }
-
-    let outcome = match exit_reason {
-        ExitReason::Quit => RunOutcome::Done,
-        ExitReason::Failed(_) | ExitReason::Refused(_) => RunOutcome::Failed,
-        ExitReason::Signal | ExitReason::Reload | ExitReason::Switch(_) => RunOutcome::Stopped,
-    };
-    let summary = runtime
+    let note = runtime
         .current_run_summary
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| runtime.last_assistant_reply.clone())
-        .unwrap_or_else(|| fallback_summary(runtime, outcome));
-
-    (outcome, summary, Vec::new())
+        .filter(|s| !s.is_empty());
+    let outcome = match reported {
+        Some(report) => report.status.into(),
+        None => match exit_reason {
+            ExitReason::Quit => RunOutcome::Done,
+            ExitReason::Failed(_) | ExitReason::Refused(_) => RunOutcome::Failed,
+            ExitReason::Signal | ExitReason::Reload | ExitReason::Switch(_) => RunOutcome::Stopped,
+        },
+    };
+    let summary = match (reported.map(|r| r.summary.trim()), note) {
+        (Some(""), None) => fallback_summary(runtime, outcome),
+        (Some("") | None, Some(note)) => note.to_owned(),
+        (Some(text), Some(note)) if !text.contains(note) => format!("{text}\n\n{note}"),
+        (Some(text), _) => text.to_owned(),
+        (None, None) => runtime
+            .last_assistant_reply
+            .clone()
+            .unwrap_or_else(|| fallback_summary(runtime, outcome)),
+    };
+    let options = reported
+        .filter(|r| r.status == OutcomeKind::NeedsInput)
+        .map(|r| r.options.clone())
+        .unwrap_or_default();
+    (outcome, summary, options)
 }
 
 fn fallback_summary(runtime: &DevlogRuntime, outcome: RunOutcome) -> String {
@@ -843,40 +774,6 @@ fn normalize_repo_path(path: &str, repo_root: Option<&Path>) -> String {
     trimmed.to_owned()
 }
 
-fn push_unique_bounded(target: &mut Vec<String>, item: String, max: usize) {
-    if item.is_empty() || target.len() >= max || target.iter().any(|existing| existing == &item) {
-        return;
-    }
-    target.push(item);
-}
-
-fn record_command(commands: &mut Vec<CommandRecord>, entry: CommandRecord) {
-    if commands.len() < MAX_COMMANDS_PER_RUN {
-        commands.push(entry);
-        return;
-    }
-    if let Some(idx) = commands.iter().position(|existing| existing.succeeded) {
-        commands.remove(idx);
-        commands.push(entry);
-    }
-}
-
-fn single_line_command(cmd: &str) -> String {
-    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn cap_command(cmd: &str, max_bytes: usize) -> String {
-    if cmd.len() <= max_bytes {
-        return cmd.to_owned();
-    }
-    let mut end = max_bytes.saturating_sub(3);
-    while end > 0 && !cmd.is_char_boundary(end) {
-        end -= 1;
-    }
-    let prefix = cmd.get(..end).unwrap_or_default().trim_end();
-    format!("{prefix}...")
-}
-
 fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
@@ -884,18 +781,11 @@ fn env_var(name: &str) -> Option<String> {
 fn bool_env(name: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
     let val = env(name)?;
     let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     match trimmed.to_ascii_lowercase().as_str() {
         "0" | "false" | "no" | "off" => Some(false),
         "1" | "true" | "yes" | "on" => Some(true),
         _ => None,
     }
-}
-
-fn non_empty_opt(raw: Option<String>) -> Option<String> {
-    raw.and_then(|s| non_empty_trim(&s))
 }
 
 fn non_empty_trim(raw: &str) -> Option<String> {

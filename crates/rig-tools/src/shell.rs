@@ -183,7 +183,11 @@ impl Shell {
         start: impl FnOnce(&Self) -> Result<Process, ToolExecutionError> + Send + 'static,
     ) -> Result<(ShellRun, Option<OutputCut>), ToolExecutionError> {
         let shell = self.clone();
-        blocking(move || shell.finish(start(&shell)?, timeout, hints)).await
+        blocking(move || {
+            let process = start(&shell)?;
+            shell.finish(process, timeout, hints)
+        })
+        .await
     }
 }
 
@@ -225,11 +229,7 @@ impl Tool for Shell {
         args: ShellArgs,
     ) -> Result<String, ToolExecutionError> {
         let (ran, cut) = self.execute(args).await?;
-        context.insert_result(ran.status)?;
-        if let Some(cut) = cut {
-            context.insert_result(cut)?;
-        }
-        Ok(ran.output)
+        crate::publish(context, ran.output, ran.status, cut)
     }
 }
 
@@ -242,20 +242,18 @@ impl Shell {
         how: Spawn,
     ) -> Result<Process, ToolExecutionError> {
         let base = self.launcher.cwd.as_deref();
-        let dir = match cwd {
-            Some(dir) => {
-                if self.confine {
-                    self.workspace.place(base, true, dir)?;
-                }
-                Some(
-                    self.workspace
-                        .join(base.unwrap_or(Path::new("")), Path::new(dir)),
-                )
-            }
-            None => base.map(Path::to_path_buf),
-        };
+        if self.confine
+            && let Some(dir) = cwd
+        {
+            self.workspace.place(base, true, dir)?;
+        }
+        let joined = cwd.map(|dir| {
+            self.workspace
+                .join(base.unwrap_or(Path::new("")), Path::new(dir))
+        });
+        let dir = joined.as_deref().or(base);
         self.workspace
-            .spawn(&self.launcher, dir.as_deref(), program, args, how)
+            .spawn(&self.launcher, dir, program, args, how)
             .map_err(|error| {
                 ToolExecutionError::other(format!(
                     "could not run {}: {error}",
@@ -267,17 +265,17 @@ impl Shell {
     /// Collect local process output with this shell's filtering, live reporting,
     /// output limits and spill policy. Feed one line or line fragment at a time.
     pub fn capture<T>(&self, work: impl FnOnce(&mut dyn FnMut(OutputLine)) -> T) -> (T, String) {
-        let mut kept = self.collector(Hints::Native);
-        let result = work(&mut |piece| kept.push(&piece));
+        let mut kept = self.clone().collector(Hints::Native);
+        let result = work(&mut |piece| kept.push(piece));
         (result, kept.text().0)
     }
 
-    fn collector(&self, hints: Hints) -> Kept {
+    fn collector(self, hints: Hints) -> Kept {
         Kept {
-            spill: self.spill.clone(),
+            spill: self.spill,
             cut: self.cut,
-            live: self.live.clone(),
-            filter: self.filter.clone(),
+            live: self.live,
+            filter: self.filter,
             hints,
             ..Kept::default()
         }
@@ -286,7 +284,7 @@ impl Shell {
     /// Waits for `process` to end, at most `timeout`, keeping its output as
     /// the cut says.
     fn finish(
-        &self,
+        self,
         mut process: Process,
         timeout: Option<Duration>,
         hints: Hints,
@@ -298,7 +296,7 @@ impl Shell {
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let end = process
             .run(deadline, |line| {
-                kept.push(&line);
+                kept.push(line);
                 true
             })
             .map_err(|error| {
@@ -676,15 +674,19 @@ impl Kept {
     /// Takes `piece` of the output: a whole line goes in at once, one
     /// still being written waits for its end, so a line of one stream is
     /// never split by the other's.
-    fn push(&mut self, piece: &OutputLine) {
-        let text = piece.text();
-        self.written |= !text.is_empty();
+    fn push(&mut self, piece: OutputLine) {
         let [stdout, stderr] = &mut self.held;
-        let line = match piece {
-            OutputLine::Out(_) => stdout,
-            OutputLine::Err(_) => stderr,
+        let (line, bytes) = match piece {
+            OutputLine::Out(bytes) => (stdout, bytes),
+            OutputLine::Err(bytes) => (stderr, bytes),
         };
-        line.push_str(&text);
+        self.written |= !bytes.is_empty();
+        if line.is_empty() {
+            *line = String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        } else {
+            line.push_str(&String::from_utf8_lossy(&bytes));
+        }
         if line.ends_with('\n') || line.len() >= MAX_HELD {
             let line = std::mem::take(line);
             self.line(line);
@@ -861,8 +863,10 @@ impl Kept {
                 ));
             }
             let what = what.join(", and ");
+            let mut spill = None;
             match &self.spilled {
                 Some(Ok((path, _))) if matches!(self.hints, Hints::Native) => {
+                    spill = Some(path.to_string_lossy().into_owned());
                     text.push_str(&format!("[{what}; full output: {}]\n", path.display()));
                 }
                 Some(Ok((path, _))) => {
@@ -890,6 +894,7 @@ impl Kept {
                          than running the command again]\n",
                         path.display(),
                     ));
+                    spill = Some(path.to_string_lossy().into_owned());
                 }
                 Some(Err(why)) => text.push_str(&format!(
                     "[{what}; the whole output could not be kept, as {why}]\n"
@@ -900,9 +905,7 @@ impl Kept {
                 kept: KeptEnd::Ends,
                 kept_lines,
                 total_lines: self.lines,
-                spill: (self.spilled.as_ref())
-                    .and_then(|spilled| spilled.as_ref().ok())
-                    .map(|(path, _)| path.to_string_lossy().into_owned()),
+                spill,
             });
         }
         let mut next = 0;

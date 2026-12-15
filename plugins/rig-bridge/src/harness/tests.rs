@@ -1,7 +1,25 @@
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
-use super::{LossyLines, parse_usage, sum_io};
+use super::{LossyLines, Part, parse_usage, sum_io};
+
+#[test]
+fn acp_prompts_and_mcp_results_share_text_and_image_blocks() {
+    let parts = [
+        Part::text("look"),
+        Part::Image {
+            media_type: "image/png".into(),
+            data: "AA==".into(),
+        },
+    ];
+    assert_eq!(
+        json!(parts),
+        json!([
+            { "type": "text", "text": "look" },
+            { "type": "image", "mimeType": "image/png", "data": "AA==" }
+        ])
+    );
+}
 
 #[tokio::test]
 async fn a_line_whose_read_was_cancelled_is_read_whole() {

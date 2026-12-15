@@ -134,6 +134,17 @@ impl PartialEq for ModelFacts {
 impl Eq for ModelFacts {}
 
 impl Catalog {
+    /// Reuse a listed spec only when the caller passed that very entry. A
+    /// caller's edited copy can have the same vendor and id but different facts.
+    pub(crate) fn bind_spec(&self, spec: &ModelSpec) -> ModelFacts {
+        let shared = self
+            .entry(spec.provider.vendor(), &spec.id)
+            .filter(|entry| std::ptr::eq(entry.as_ref(), spec))
+            .cloned()
+            .unwrap_or_else(|| Arc::new(spec.clone()));
+        ModelFacts::new(shared).with_catalog(self)
+    }
+
     /// The facts of `provider`'s `model` from this catalog: its entry by
     /// [`Self::get`]'s rule, bound to `model` as written, and this catalog
     /// for every other model a request names. A model the catalog does not

@@ -373,7 +373,7 @@ fn settings_toml_populates_devlog_settings_and_custom_ref_prefix() {
     let _agent = spawn_root(world, AgentId("main".to_owned())).id();
     app.update();
 
-    assert!(app.world().resource::<DevlogRuntime>().active);
+    assert!(app.world().resource::<DevlogRuntime>().persistence.active());
     app.world_mut().write_message(AppExit::Success);
     app.update();
 
@@ -386,7 +386,7 @@ fn settings_toml_populates_devlog_settings_and_custom_ref_prefix() {
     let Ok(Some(loaded)) = loaded else {
         return;
     };
-    assert_eq!(loaded.state.issue.as_deref(), Some("ENG-77"));
+    assert_eq!(loaded.issue.as_deref(), Some("ENG-77"));
 }
 
 #[test]
@@ -398,7 +398,7 @@ fn stays_inert_without_issue_ref_or_session_target() {
         ..Default::default()
     };
     let (mut app, _) = build_app(settings, None);
-    assert!(!app.world().resource::<DevlogRuntime>().active);
+    assert!(!app.world().resource::<DevlogRuntime>().persistence.active());
     assert!(
         app.world_mut()
             .query::<&ToolDef>()
@@ -452,7 +452,7 @@ fn standalone_exit_reasons_map_quit_to_done_failed_to_failed_and_signal_to_stopp
         );
         return;
     };
-    let outcomes: Vec<RunOutcome> = loaded.state.runs.iter().map(|r| r.outcome).collect();
+    let outcomes: Vec<RunOutcome> = loaded.runs.iter().map(|r| r.outcome).collect();
     assert_eq!(
         outcomes,
         vec![
@@ -525,10 +525,16 @@ fn corrupt_state_json_fails_closed_without_overwriting_ref_on_exit() {
     );
 
     assert!(
-        !app.world().resource::<DevlogRuntime>().active,
+        !app.world().resource::<DevlogRuntime>().persistence.active(),
         "corrupt remote ref must fail closed and deactivate devlog"
     );
-    assert!(app.world().resource::<DevlogRuntime>().store.is_none());
+    assert!(
+        app.world()
+            .resource::<DevlogRuntime>()
+            .persistence
+            .store()
+            .is_none()
+    );
 
     let result = call_devlog_tool(
         &mut app,
@@ -805,14 +811,13 @@ fn multi_run_pause_and_resume_restores_branch_wip_commit_plan_and_devlog_link() 
         );
         return;
     };
-    assert_eq!(final_loaded.state.runs.len(), 2);
+    assert_eq!(final_loaded.runs.len(), 2);
     assert_eq!(
-        final_loaded.state.tasks.get(1).map(|t| t.status),
+        final_loaded.tasks.get(1).map(|t| t.status),
         Some(TaskStatus::Completed)
     );
     assert!(
         final_loaded
-            .state
             .runs
             .first()
             .and_then(|r| r.wip_commit.as_ref())
@@ -820,7 +825,6 @@ fn multi_run_pause_and_resume_restores_branch_wip_commit_plan_and_devlog_link() 
     );
     assert!(
         final_loaded
-            .state
             .runs
             .get(1)
             .and_then(|r| r.wip_commit.as_ref())
@@ -1072,7 +1076,7 @@ fn wip_commit_skips_sensitive_and_secret_files_and_keeps_binary_files() {
         );
         return;
     };
-    let run = loaded.state.runs.first();
+    let run = loaded.runs.first();
     assert!(run.is_some_and(|r| !r.summary.contains("CUSTOM_SECRET_VALUE")));
     let wip_sha = run
         .and_then(|r| r.wip_commit.as_deref())
@@ -1229,15 +1233,18 @@ fn unreachable_remote_at_startup_preserves_local_history_and_prevents_blind_push
         assert!(matches!(loaded, Ok(Some(_))), "{loaded:?}");
         return;
     };
-    assert_eq!(loaded.commit, local_checkpoint.trim());
-    assert_eq!(loaded.state.decisions, state.decisions);
+    assert_eq!(
+        resumed.observed.devlog.as_deref(),
+        Some(local_checkpoint.trim())
+    );
+    assert_eq!(loaded.decisions, state.decisions);
 
     git(
         &clone,
         &["remote", "set-url", "origin", &bare.to_string_lossy()],
     );
-    loaded.state.decisions.push("Saved after resuming".into());
-    assert!(resumed.save_to_ref(&launcher, &loaded.state, None).is_err());
+    loaded.decisions.push("Saved after resuming".into());
+    assert!(resumed.save_to_ref(&launcher, &loaded, None).is_err());
     assert_eq!(git(&bare, &["rev-parse", &ref_name]), remote_checkpoint);
     assert_eq!(
         git(&clone, &["rev-parse", &format!("{ref_name}^")]),
@@ -1245,7 +1252,7 @@ fn unreachable_remote_at_startup_preserves_local_history_and_prevents_blind_push
     );
 
     let local = local_store.load_from_ref(&launcher);
-    assert!(matches!(local, Ok(Some(saved)) if saved.state.decisions == loaded.state.decisions));
+    assert!(matches!(local, Ok(Some(saved)) if saved.decisions == loaded.decisions));
 }
 
 #[test]
@@ -1333,15 +1340,15 @@ fn load_from_ref_ancestry_reconciliation_preserves_unpushed_local_commit() {
         assert!(matches!(loaded, Ok(Some(_))), "{loaded:?}");
         return;
     };
-    assert_eq!(loaded.commit, save2.commit);
-    assert_eq!(loaded.state.runs.len(), 2);
+    assert_eq!(pushed_store.observed.devlog, Some(save2.commit));
+    assert_eq!(loaded.runs.len(), 2);
 
     // 4. Advance remote from another clone ahead of a stale clone and confirm fast-forward.
     let (_, second, _) = setup_origin_and_clone(root.path(), "second");
     let mut second_store = GitStore::new(second, ref_name.clone(), Some("origin".into()));
     let ff_check = second_store.load_from_ref(&Launcher::default());
-    assert!(matches!(&ff_check, Ok(Some(l)) if l.state.runs.len() == 1));
-    let Ok(Some(mut remote_state)) = ff_check.map(|opt| opt.map(|l| l.state)) else {
+    assert!(matches!(&ff_check, Ok(Some(l)) if l.runs.len() == 1));
+    let Ok(Some(mut remote_state)) = ff_check else {
         return;
     };
     remote_state.decisions.push("Remote fast-forward".into());
@@ -1367,10 +1374,7 @@ fn load_from_ref_ancestry_reconciliation_preserves_unpushed_local_commit() {
         assert!(matches!(reloaded, Ok(Some(_))), "{reloaded:?}");
         return;
     };
-    assert_eq!(
-        reloaded.state.decisions,
-        vec!["Remote fast-forward".to_owned()]
-    );
+    assert_eq!(reloaded.decisions, vec!["Remote fast-forward".to_owned()]);
     let _ = bare;
 }
 
@@ -1414,11 +1418,20 @@ fn deferred_session_issue_loads_once_external_session_populates_issue() {
     app.finish();
     let agent = spawn_root(app.world_mut(), AgentId("main".into())).id();
     app.update();
-    assert!(!app.world().resource::<DevlogRuntime>().loaded);
+    assert!(matches!(
+        app.world().resource::<DevlogRuntime>().persistence,
+        crate::Persistence::Pending(_)
+    ));
 
     app.world_mut().resource_mut::<ExternalSession>().issue = Some("ENG-4000".into());
     app.update();
-    assert!(app.world().resource::<DevlogRuntime>().loaded);
+    assert!(
+        app.world()
+            .resource::<DevlogRuntime>()
+            .persistence
+            .store()
+            .is_some()
+    );
     assert_eq!(app.world().resource::<SessionPlan>().0.len(), 1);
     let has_section = app
         .world_mut()
@@ -1695,7 +1708,7 @@ fn hide_devlog_from_subagents_strips_tool_from_subagent_requests_and_refuses_dir
         assert!(matches!(loaded, Ok(Some(_))), "expected devlog: {loaded:?}");
         return;
     };
-    let run = loaded.state.runs.first();
+    let run = loaded.runs.first();
     assert_eq!(
         run.map(|r| r.summary.as_str()),
         Some("Main orchestrator summary before signal.")

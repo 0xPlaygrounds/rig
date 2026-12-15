@@ -147,6 +147,16 @@ impl Spawner<'_, '_> {
         origin: Origin,
         spec: AgentSpec,
     ) -> Result<EntityCommands<'_>, SpawnRefused> {
+        self.spawn_scoped(origin, spec, false)
+    }
+
+    /// A caller can be scoped to a program even when its owner is not an effect.
+    pub(crate) fn spawn_scoped(
+        &mut self,
+        origin: Origin,
+        spec: AgentSpec,
+        from_program: bool,
+    ) -> Result<EntityCommands<'_>, SpawnRefused> {
         let from = match origin {
             Origin::Root => None,
             Origin::ChildOf(agent) | Origin::Like(agent) => Some(
@@ -194,8 +204,9 @@ impl Spawner<'_, '_> {
         let under = spec
             .under
             .or(from.and_then(|from| from.under).map(|parent| parent.0));
-        let no_program_tools =
-            from.is_some_and(|from| from.no_program_tools) || self.in_program_context(under);
+        let no_program_tools = from_program
+            || from.is_some_and(|from| from.no_program_tools)
+            || self.in_program_context(under);
         let name = match spec.name.is_empty() {
             true => "agent".to_owned(),
             false => spec.name,

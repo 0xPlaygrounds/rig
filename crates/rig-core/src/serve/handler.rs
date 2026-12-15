@@ -221,13 +221,16 @@ impl ErasedHandler {
     }
 
     /// A wrapper shares the base handler's custom-kind lookup.
-    fn wrapped<H: Serve + 'static>(self, wrap: impl FnOnce(Self) -> H) -> Self {
+    fn wrapped(self, policy: impl super::layer::Around) -> Self {
         Self {
             inner: Arc::new(Registered {
                 key: self.inner.key.clone(),
                 checks_requests: self.inner.checks_requests,
                 custom: CustomKind::Wrapped(self.clone()),
-                handler: wrap(self),
+                handler: super::layer::Layer {
+                    inner: self,
+                    policy,
+                },
             }),
         }
     }
@@ -285,7 +288,7 @@ impl ErasedHandler {
     /// this handler does and every answer after.
     /// `handler.layered(a).layered(b)` calls `b.before` first and `a.after` first.
     pub fn layered(self, intercept: impl super::Intercept) -> Self {
-        self.wrapped(|inner| super::layer::Layer::new(inner, intercept))
+        self.wrapped(Arc::new(intercept))
     }
 
     /// Rewrite this handler's completion streams: every item of each reply
@@ -310,12 +313,9 @@ impl ErasedHandler {
         M: Fn(Arc<crate::tool::PublishedContext>) -> F + WasmCompatSend + WasmCompatSync + 'static,
         F: FnMut(Relayed) -> Vec<Relayed> + WasmCompatSend + 'static,
     {
-        self.wrapped(|inner| super::layer::Layer {
-            inner,
-            policy: super::map::MapStream {
-                name: name.into(),
-                make,
-            },
+        self.wrapped(super::map::MapStream {
+            name: name.into(),
+            make,
         })
     }
 
@@ -406,15 +406,17 @@ impl Serve for ErasedHandler {
     }
 }
 
-/// Returns the terminal outcome carried by `item`, if any: the response the
-/// stream ends with, or an error item.
+/// A stream's first response or error, including premature EOF.
 pub(super) fn terminal_outcome(
-    item: &Result<Relayed, ErrorReport>,
+    item: Option<&Result<Relayed, ErrorReport>>,
+    decided: bool,
 ) -> Option<Result<Answered, ErrorReport>> {
     match item {
-        Ok(Relayed::Origin(_) | Relayed::Item(_) | Relayed::Usage(_)) => None,
-        Ok(Relayed::Done(response)) => Some(Ok(Answered::Completion(Arc::clone(response)))),
-        Err(report) => Some(Err(report.clone())),
+        _ if decided => None,
+        None => Some(Err(stream_truncated())),
+        Some(Ok(Relayed::Origin(_) | Relayed::Item(_) | Relayed::Usage(_))) => None,
+        Some(Ok(Relayed::Done(response))) => Some(Ok(Answered::Completion(Arc::clone(response)))),
+        Some(Err(report)) => Some(Err(report.clone())),
     }
 }
 
@@ -438,14 +440,11 @@ impl Reply {
     pub async fn into_outcome(self) -> Result<Answered, ErrorReport> {
         match self {
             Self::Outcome(outcome) => outcome,
-            Self::Stream(mut stream) => {
-                while let Some(item) = stream.next().await {
-                    if let Some(outcome) = terminal_outcome(&item) {
-                        return outcome;
-                    }
+            Self::Stream(mut stream) => loop {
+                if let Some(outcome) = terminal_outcome(stream.next().await.as_ref(), false) {
+                    return outcome;
                 }
-                Err(stream_truncated())
-            }
+            },
         }
     }
 
@@ -484,19 +483,12 @@ impl Reply {
         };
         Self::Stream(Box::pin(futures::stream::poll_fn(move |cx| {
             let item = std::task::ready!(stream.as_mut().poll_next(cx));
-            if let Some(item) = &item {
-                let outcome = if seen.told {
-                    None
-                } else {
-                    terminal_outcome(item)
-                };
-                if streaming {
-                    seen.item(item, outcome);
-                } else if let Some(outcome) = outcome {
-                    seen.outcome(outcome);
-                }
-            } else if !seen.told {
-                seen.outcome(Err(stream_truncated()));
+            let outcome = terminal_outcome(item.as_ref(), seen.told);
+            if streaming && let Some(item) = &item {
+                seen.item(item);
+            }
+            if let Some(outcome) = outcome {
+                seen.outcome(outcome);
             }
             Poll::Ready(item)
         })))
@@ -627,11 +619,7 @@ impl Observed {
         self.recorder.resolve(self.id, outcome);
     }
 
-    fn item(
-        &mut self,
-        item: &Result<Relayed, ErrorReport>,
-        outcome: Option<Result<Answered, ErrorReport>>,
-    ) {
+    fn item(&mut self, item: &Result<Relayed, ErrorReport>) {
         match item {
             // Past the first, an item matters only to a recorder that keeps them.
             Ok(Relayed::Item(item)) => {
@@ -644,9 +632,6 @@ impl Observed {
             }
             Err(error) if self.recorder.keep_events() => self.recorder.stream_error(self.id, error),
             _ => {}
-        }
-        if let Some(outcome) = outcome {
-            self.outcome(outcome);
         }
     }
 }

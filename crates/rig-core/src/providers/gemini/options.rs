@@ -8,6 +8,7 @@ use serde_json::json;
 use crate::catalog::{ModelFacts, ReasoningSupport};
 use crate::completion::options::{Mapping, OptionFields, OptionMap};
 use crate::completion::{CacheRetention, Effort, Reasoning, ServiceTier};
+use crate::providers::internal::object;
 
 /// The GenerateContent route a request takes, which decides the service
 /// tiers it can name and whether an unverified field reaches it.
@@ -157,10 +158,10 @@ pub(super) enum Api {
 
 impl Api {
     fn config(self, value: serde_json::Value) -> Mapping {
-        match self {
-            Self::GenerateContent(_) => Mapping::Send(json!({"generationConfig": value})),
-            Self::Interactions => Mapping::Send(json!({"generation_config": value})),
-        }
+        Mapping::Send(match self {
+            Self::GenerateContent(_) => object! {"generationConfig": value},
+            Self::Interactions => object! {"generation_config": value},
+        })
     }
 
     fn reasoning(self, thinking: Thinking<'_>, reasoning: &Reasoning) -> Mapping {

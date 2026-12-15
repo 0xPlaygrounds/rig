@@ -17,10 +17,6 @@ fn build_router_agent(model: impl Into<DynModel<Completion>>) -> rig::agent::Age
     AgentBuilder::new(model).preamble(ROUTER_PREAMBLE).build()
 }
 
-fn build_response_agent(model: impl Into<DynModel<Completion>>) -> rig::agent::Agent {
-    AgentBuilder::new(model).build()
-}
-
 fn follow_up_prompt(category: &str) -> Result<&'static str> {
     match category {
         "cow" => Ok("Tell me a fact about the United States of America."),
@@ -39,7 +35,7 @@ async fn main() -> Result<()> {
         .await?
         .output();
     let follow_up = follow_up_prompt(category.trim())?;
-    let response = build_response_agent(gpt4).prompt(follow_up).await?.output();
+    let response = Agent::new(gpt4).prompt(follow_up).await?.output();
 
     println!("Classifier chose: {}", category.trim());
     println!("Follow-up prompt: {follow_up}");

@@ -66,16 +66,15 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
         if request_sized {
             return Some(body.summary().value());
         }
-        let metadata = body.summary().clone();
-        let bytes = scrubber.scrub_prepared(body);
-        (!bytes.is_empty()).then(|| body_value(&bytes, Some(&metadata)))
+        body_value(&mut scrubber, body)
     });
 
-    let mut line = Map::new();
-    line.insert("v".into(), json!(LINE_VERSION));
-    line.insert("exchange".into(), json!(exchange.number));
-    line.insert("pid".into(), json!(pid));
-    line.insert("started_ms".into(), json!(exchange.started_ms));
+    let mut line = Map::from_iter([
+        ("v".into(), LINE_VERSION.into()),
+        ("exchange".into(), exchange.number.into()),
+        ("pid".into(), pid.into()),
+        ("started_ms".into(), exchange.started_ms.into()),
+    ]);
     if let Some(serving) = &exchange.serving {
         line.insert("effect".into(), json!(serving.effect.as_u64()));
         line.insert("handler".into(), json!(serving.handler.as_str()));
@@ -84,15 +83,15 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
         }
     }
 
-    let mut request = Map::new();
-    request.insert("method".into(), json!(exchange.method));
-    request.insert("url".into(), json!(scrubber.scrub_url(&exchange.uri)));
-    request.insert(
-        "headers".into(),
-        headers(&exchange.request_headers, |name, value| {
-            scrubber.scrub_header_value(name, value)
-        }),
-    );
+    let url = scrubber.scrub_url(&exchange.uri);
+    let sent = headers(&exchange.request_headers, |name, value| {
+        scrubber.scrub_header_value(name, value)
+    });
+    let mut request = Map::from_iter([
+        ("method".into(), Value::String(exchange.method.clone())),
+        ("url".into(), Value::String(url)),
+        ("headers".into(), sent),
+    ]);
     match (request_body, &exchange.request_body, &exchange.serving) {
         (Some(summary), _, _) if request_sized => {
             request.insert("body".into(), summary);
@@ -111,18 +110,14 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
                     Delta::of(*after, base, &full).map(|delta| (at, delta))
                 })
                 .max_by_key(|(at, delta)| (delta.kept, Reverse(*at)));
-            match best {
-                Some((at, delta)) => {
-                    // A body that extends its base whole continues
-                    // that conversation, so it takes the base's place.
-                    if delta.extends {
-                        heads.remove(at);
-                    }
-                    delta.write_into(&mut request, &full);
+            if let Some((at, delta)) = best {
+                // Only an extension of the entire base replaces it.
+                if delta.extends {
+                    heads.remove(at);
                 }
-                None => {
-                    request.insert("body".into(), Value::Object(full.clone()));
-                }
+                delta.write_into(&mut request, &full);
+            } else {
+                request.insert("body".into(), Value::Object(full.clone()));
             }
             heads.push_front((exchange.number, full));
             heads.truncate(HEADS);
@@ -146,11 +141,9 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
                 Reply::Stream(chunks) => ("events", events(&mut scrubber, chunks, body, !withheld)),
                 Reply::Unary(_) if withheld => ("body", body.summary().value()),
                 Reply::Unary(_) => {
-                    let metadata = body.summary().clone();
-                    (
-                        "body",
-                        body_value(&scrubber.scrub_prepared(body), Some(&metadata)),
-                    )
+                    let value = body_value(&mut scrubber, body)
+                        .unwrap_or_else(|| Value::String(String::new()));
+                    ("body", value)
                 }
             };
             response.insert(name.into(), value);
@@ -176,14 +169,12 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
     }
     line.insert("timings".into(), Value::Object(timings));
     if let Some(error) = &exchange.error {
-        line.insert(
-            "error".into(),
-            json!(if request_uninspected {
-                format!("[{} bytes]", error.len())
-            } else {
-                scrubber.scrub_text(error)
-            }),
-        );
+        let error = if request_uninspected {
+            format!("[{} bytes]", error.len())
+        } else {
+            scrubber.scrub_text(error)
+        };
+        line.insert("error".into(), Value::String(error));
     }
     let end = match exchange.end {
         End::Complete => "complete",
@@ -293,32 +284,35 @@ fn ms(at: Duration) -> u64 {
 fn headers(headers: &HeaderMap, mut render: impl FnMut(&str, &str) -> String) -> Value {
     let mut out = Map::new();
     for name in headers.keys() {
-        let values: Vec<Value> = headers
-            .get_all(name)
-            .iter()
-            .map(|value| match std::str::from_utf8(value.as_bytes()) {
-                Ok(value) => json!(render(name.as_str(), value)),
+        let mut values = headers.get_all(name).into_iter().map(|value| {
+            match std::str::from_utf8(value.as_bytes()) {
+                Ok(value) => Value::String(render(name.as_str(), value)),
                 Err(_) => OpaqueBody::new(value.len(), None).value(),
-            })
-            .collect();
-        let value = match <[Value; 1]>::try_from(values) {
-            Ok([value]) => value,
-            Err(values) => Value::Array(values),
+            }
+        });
+        let value = match (values.next(), values.next()) {
+            (Some(value), None) => value,
+            (first, second) => {
+                Value::Array(first.into_iter().chain(second).chain(values).collect())
+            }
         };
         out.insert(name.as_str().to_owned(), value);
     }
     Value::Object(out)
 }
 
-/// A prepared body as JSON, text, or its size/content-type metadata when opaque.
-fn body_value(bytes: &[u8], metadata: Option<&OpaqueBody>) -> Value {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => serde_json::from_str(text).unwrap_or_else(|_| json!(text)),
-        Err(_) => metadata.map_or_else(
-            || OpaqueBody::new(bytes.len(), None).value(),
-            OpaqueBody::value,
-        ),
-    }
+/// An empty body has no bytes. A JSON empty string still has its quotes.
+fn body_value(scrubber: &mut Scrubber, body: PreparedBody) -> Option<Value> {
+    let metadata = body.summary().clone();
+    let bytes = scrubber.scrub_prepared(body);
+    (!bytes.is_empty()).then(|| match std::str::from_utf8(&bytes) {
+        Ok(text) => text_value(text),
+        Err(_) => metadata.value(),
+    })
+}
+
+fn text_value(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
 }
 
 fn parts(scrubber: &mut Scrubber, form: &MultipartForm) -> Value {
@@ -333,13 +327,12 @@ fn parts(scrubber: &mut Scrubber, form: &MultipartForm) -> Value {
                 } else {
                     name
                 };
-                out.insert(name, json!(value));
+                out.insert(name, Value::String(value));
             }
             let value = match part.content() {
-                PartContent::Text(text) => body_value(
-                    scrubber.scrub_part_value(part.name(), text).as_bytes(),
-                    None,
-                ),
+                PartContent::Text(text) => {
+                    text_value(&scrubber.scrub_part_value(part.name(), text))
+                }
                 PartContent::Binary(bytes) => OpaqueBody::new(bytes.len(), None).value(),
             };
             out.insert("value".into(), value);
@@ -355,44 +348,44 @@ fn events(
     body: PreparedBody,
     inspected: bool,
 ) -> Value {
-    let mut ends = Vec::new();
-    let mut end = 0;
-    for (at, chunk) in chunks {
-        end += chunk.len();
-        ends.push((end, *at));
-    }
-    let came = |offset| {
-        ends.get(ends.partition_point(|(end, _)| *end < offset))
-            .or_else(|| ends.last())
-            .map_or(Duration::ZERO, |(_, at)| *at)
-    };
     let events = if inspected {
-        scrubber.scrub_stream(body, ends.iter().map(|(end, _)| *end))
+        scrubber.scrub_stream(body)
     } else {
         vec![ScrubbedEvent {
-            end,
+            end: body.summary().bytes,
             event: None,
             id: None,
             data: body.summary().value(),
         }]
     };
-    Value::Array(
-        events
-            .into_iter()
-            .map(|event| {
-                let mut value = Map::new();
-                value.insert("ms".into(), json!(ms(came(event.end))));
-                if let Some(name) = event.event {
-                    value.insert("event".into(), json!(name));
-                }
-                if let Some(id) = event.id {
-                    value.insert("id".into(), json!(id));
-                }
-                value.insert("data".into(), event.data);
-                Value::Object(value)
-            })
-            .collect(),
-    )
+    let mut ends = chunks
+        .iter()
+        .scan(0, |end, (at, chunk)| {
+            *end += chunk.len();
+            Some((*end, *at))
+        })
+        .peekable();
+    events
+        .into_iter()
+        .map(|event| {
+            while ends.next_if(|(end, _)| *end < event.end).is_some() {}
+            let at = ends
+                .peek()
+                .map(|(_, at)| *at)
+                .or_else(|| chunks.last().map(|c| c.0))
+                .unwrap_or_default();
+            let mut value = Map::new();
+            value.insert("ms".into(), ms(at).into());
+            if let Some(name) = event.event {
+                value.insert("event".into(), Value::String(name));
+            }
+            if let Some(id) = event.id {
+                value.insert("id".into(), Value::String(id));
+            }
+            value.insert("data".into(), event.data);
+            Value::Object(value)
+        })
+        .collect()
 }
 
 #[cfg(test)]

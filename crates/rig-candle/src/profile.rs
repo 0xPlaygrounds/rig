@@ -66,19 +66,6 @@ pub(crate) struct ConfigIdentity {
     pub(crate) required: bool,
 }
 
-#[derive(Debug)]
-pub(crate) struct ConfigRequirements {
-    pub(crate) hidden_act: Option<&'static str>,
-    pub(crate) attention_bias: Option<bool>,
-    pub(crate) mlp_bias: Option<bool>,
-    pub(crate) rope_interleaved: Option<bool>,
-    pub(crate) tie_word_embeddings: Option<bool>,
-    pub(crate) rms_norm_eps: Option<f64>,
-    pub(crate) rope_theta: Option<f64>,
-    pub(crate) bos_token_id: Option<u32>,
-    pub(crate) eos_token_id: Option<u32>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TokenizerVocabulary {
     ModelCapacity,
@@ -87,16 +74,14 @@ pub(crate) enum TokenizerVocabulary {
 
 #[derive(Debug)]
 pub(crate) struct GgufRequirements {
+    pub(crate) rms_norm_eps: f64,
+    pub(crate) rope_theta: f64,
+    pub(crate) special_ids: Option<(u32, u32)>,
     pub(crate) file_type: u32,
     pub(crate) quantization_version: usize,
     pub(crate) metadata_strings: &'static [(&'static str, &'static str)],
     pub(crate) chat_template_markers: &'static [&'static str],
     pub(crate) allowed_tensor_dtypes: &'static [GgmlDType],
-    pub(crate) token_embedding_dtypes: &'static [GgmlDType],
-    pub(crate) norm_dtypes: &'static [GgmlDType],
-    pub(crate) matrix_dtypes: &'static [GgmlDType],
-    pub(crate) mixed_matrix_dtypes: &'static [GgmlDType],
-    pub(crate) tensors_per_layer: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -107,8 +92,6 @@ pub(crate) struct ProfileDefinition {
     pub(crate) artifact_format: ArtifactFormat,
     pub(crate) quantization: Option<Quantization>,
     pub(crate) config_identity: ConfigIdentity,
-    pub(crate) config_dimensions: &'static [(&'static str, usize)],
-    pub(crate) config_requirements: ConfigRequirements,
     pub(crate) tokenizer_tokens: &'static [&'static str],
     pub(crate) tokenizer_vocabulary: TokenizerVocabulary,
     pub(crate) start_token: &'static str,
@@ -127,18 +110,6 @@ const LLAMA3_PROFILE: ProfileDefinition = ProfileDefinition {
         model_type: "llama",
         architecture: "LlamaForCausalLM",
         required: false,
-    },
-    config_dimensions: &[],
-    config_requirements: ConfigRequirements {
-        hidden_act: None,
-        attention_bias: None,
-        mlp_bias: None,
-        rope_interleaved: None,
-        tie_word_embeddings: None,
-        rms_norm_eps: None,
-        rope_theta: None,
-        bos_token_id: None,
-        eos_token_id: None,
     },
     tokenizer_tokens: &[BEGIN_OF_TEXT, START_HEADER, END_HEADER, END_OF_TURN],
     tokenizer_vocabulary: TokenizerVocabulary::ModelCapacity,
@@ -159,32 +130,15 @@ const SMOLLM2_PROFILE: ProfileDefinition = ProfileDefinition {
         architecture: "LlamaForCausalLM",
         required: true,
     },
-    config_dimensions: &[
-        ("hidden_size", 960),
-        ("intermediate_size", 2560),
-        ("vocab_size", 49_152),
-        ("num_hidden_layers", 32),
-        ("num_attention_heads", 15),
-        ("num_key_value_heads", 5),
-        ("max_position_embeddings", 8192),
-    ],
-    config_requirements: ConfigRequirements {
-        hidden_act: Some("silu"),
-        attention_bias: Some(false),
-        mlp_bias: Some(false),
-        rope_interleaved: Some(false),
-        tie_word_embeddings: Some(true),
-        rms_norm_eps: Some(1e-5),
-        rope_theta: Some(100_000.0),
-        bos_token_id: None,
-        eos_token_id: None,
-    },
     tokenizer_tokens: &[IM_START, IM_END],
     tokenizer_vocabulary: TokenizerVocabulary::ModelCapacity,
     start_token: IM_START,
     end_token: IM_END,
     context_limit_cap: Some(4096),
     gguf: Some(GgufRequirements {
+        rms_norm_eps: 1e-5,
+        rope_theta: 100_000.0,
+        special_ids: None,
         file_type: 15,
         quantization_version: 2,
         metadata_strings: &[
@@ -200,11 +154,6 @@ const SMOLLM2_PROFILE: ProfileDefinition = ProfileDefinition {
             GgmlDType::Q6K,
             GgmlDType::Q8_0,
         ],
-        token_embedding_dtypes: &[],
-        norm_dtypes: &[],
-        matrix_dtypes: &[],
-        mixed_matrix_dtypes: &[],
-        tensors_per_layer: None,
     }),
 };
 
@@ -219,33 +168,15 @@ const QWEN3_PROFILE: ProfileDefinition = ProfileDefinition {
         architecture: "Qwen3ForCausalLM",
         required: true,
     },
-    config_dimensions: &[
-        ("hidden_size", 2560),
-        ("intermediate_size", 9728),
-        ("num_hidden_layers", 36),
-        ("num_attention_heads", 32),
-        ("num_key_value_heads", 8),
-        ("head_dim", 128),
-        ("max_position_embeddings", 40_960),
-        ("vocab_size", 151_936),
-    ],
-    config_requirements: ConfigRequirements {
-        hidden_act: Some("silu"),
-        attention_bias: Some(false),
-        mlp_bias: None,
-        rope_interleaved: None,
-        tie_word_embeddings: Some(true),
-        rms_norm_eps: Some(1e-6),
-        rope_theta: Some(1_000_000.0),
-        bos_token_id: Some(151_643),
-        eos_token_id: Some(151_645),
-    },
     tokenizer_tokens: &[END_OF_TEXT, IM_START, IM_END],
     tokenizer_vocabulary: TokenizerVocabulary::Exact(151_669),
     start_token: END_OF_TEXT,
     end_token: IM_END,
     context_limit_cap: Some(4096),
     gguf: Some(GgufRequirements {
+        rms_norm_eps: 1e-6,
+        rope_theta: 1_000_000.0,
+        special_ids: Some((151_643, 151_645)),
         file_type: 15,
         quantization_version: 2,
         metadata_strings: &[
@@ -263,11 +194,6 @@ const QWEN3_PROFILE: ProfileDefinition = ProfileDefinition {
             "enable_thinking",
         ],
         allowed_tensor_dtypes: &[GgmlDType::F32, GgmlDType::Q4K, GgmlDType::Q6K],
-        token_embedding_dtypes: &[GgmlDType::Q6K],
-        norm_dtypes: &[GgmlDType::F32],
-        matrix_dtypes: &[GgmlDType::Q4K],
-        mixed_matrix_dtypes: &[GgmlDType::Q4K, GgmlDType::Q6K],
-        tensors_per_layer: Some(11),
     }),
 };
 
@@ -334,101 +260,6 @@ pub(crate) fn definition_for(
     Ok(definition)
 }
 
-pub(crate) fn validate_identity(
-    definition: &ProfileDefinition,
-    model_type: Option<&str>,
-    architectures: &[String],
-) -> Result<(), CandleError> {
-    let expected = &definition.config_identity;
-    let model_type_mismatch = model_type
-        .is_some_and(|model_type| model_type != expected.model_type)
-        || (expected.required && model_type.is_none());
-    let architecture_mismatch = (!architectures.is_empty()
-        && !architectures
-            .iter()
-            .any(|architecture| architecture == expected.architecture))
-        || (expected.required && architectures.is_empty());
-    if model_type_mismatch || architecture_mismatch {
-        return Err(CandleError::UnsupportedModelFamily(format!(
-            "{} requires model_type `{}` and architecture `{}`",
-            definition.name, expected.model_type, expected.architecture
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_dimensions(
-    definition: &ProfileDefinition,
-    actual: &[(&'static str, usize)],
-) -> Result<(), CandleError> {
-    for &(field, expected) in definition.config_dimensions {
-        let (_, value) = actual
-            .iter()
-            .find(|(name, _)| *name == field)
-            .ok_or_else(|| {
-                CandleError::Configuration(format!("internal profile validation omitted `{field}`"))
-            })?;
-        if *value != expected {
-            return Err(CandleError::ArtifactMismatch {
-                artifact: "config.json",
-                reason: format!(
-                    "{} requires {field}={expected}, found {value}",
-                    definition.name
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-pub(crate) struct ConfigValues<'a> {
-    pub(crate) hidden_act: Option<&'a str>,
-    pub(crate) attention_bias: Option<bool>,
-    pub(crate) mlp_bias: Option<bool>,
-    pub(crate) rope_interleaved: Option<bool>,
-    pub(crate) tie_word_embeddings: bool,
-    pub(crate) rms_norm_eps: f64,
-    pub(crate) rope_theta: f64,
-    pub(crate) bos_token_id: Option<u32>,
-    pub(crate) eos_token_id: Option<u32>,
-}
-
-pub(crate) fn validate_config_requirements(
-    definition: &ProfileDefinition,
-    actual: &ConfigValues<'_>,
-) -> Result<(), CandleError> {
-    fn mismatch<T: PartialEq>(required: Option<T>, actual: Option<T>) -> bool {
-        required.is_some() && required != actual
-    }
-    let expected = &definition.config_requirements;
-    if mismatch(expected.hidden_act, actual.hidden_act)
-        || mismatch(expected.attention_bias, actual.attention_bias)
-        || mismatch(expected.mlp_bias, actual.mlp_bias)
-        || mismatch(expected.rope_interleaved, actual.rope_interleaved)
-        || mismatch(
-            expected.tie_word_embeddings,
-            Some(actual.tie_word_embeddings),
-        )
-        || expected
-            .rms_norm_eps
-            .is_some_and(|value| (actual.rms_norm_eps - value).abs() > f64::EPSILON)
-        || expected
-            .rope_theta
-            .is_some_and(|value| (actual.rope_theta - value).abs() > f64::EPSILON)
-        || mismatch(expected.bos_token_id, actual.bos_token_id)
-        || mismatch(expected.eos_token_id, actual.eos_token_id)
-    {
-        return Err(CandleError::ArtifactMismatch {
-            artifact: "config.json",
-            reason: format!(
-                "{} configuration invariants do not match its validated profile",
-                definition.name
-            ),
-        });
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_token_id(
     token: &str,
     id: u32,
@@ -445,20 +276,15 @@ pub(crate) fn validate_token_id(
 }
 
 pub(crate) fn validate_tokenizer_requirements(
-    definition: &ProfileDefinition,
+    definition: &'static ProfileDefinition,
     tokenizer: &tokenizers::Tokenizer,
     vocab_size: usize,
+    configured_context_limit: usize,
     configured_bos: Option<u32>,
     configured_eos: &[u32],
-) -> Result<HashSet<u32>, CandleError> {
+) -> Result<ValidatedProfile, CandleError> {
     let actual_vocabulary = tokenizer.get_vocab_size(true);
     match definition.tokenizer_vocabulary {
-        TokenizerVocabulary::ModelCapacity if actual_vocabulary != vocab_size => {
-            return Err(CandleError::TokenizerVocabularyMismatch {
-                expected: vocab_size,
-                actual: actual_vocabulary,
-            });
-        }
         TokenizerVocabulary::Exact(expected) if actual_vocabulary != expected => {
             return Err(CandleError::ArtifactMismatch {
                 artifact: "tokenizer.json",
@@ -468,13 +294,14 @@ pub(crate) fn validate_tokenizer_requirements(
                 ),
             });
         }
-        _ if actual_vocabulary > vocab_size => {
+        TokenizerVocabulary::Exact(_) if actual_vocabulary <= vocab_size => {}
+        TokenizerVocabulary::ModelCapacity if actual_vocabulary == vocab_size => {}
+        _ => {
             return Err(CandleError::TokenizerVocabularyMismatch {
                 expected: vocab_size,
                 actual: actual_vocabulary,
             });
         }
-        _ => {}
     }
     let token_id = |token: &'static str| {
         tokenizer
@@ -509,7 +336,7 @@ pub(crate) fn validate_tokenizer_requirements(
     }
     let mut stops: HashSet<_> = configured_eos.iter().copied().collect();
     stops.insert(end_id);
-    Ok(stops)
+    ValidatedProfile::new(definition, vocab_size, configured_context_limit, stops)
 }
 
 #[cfg(test)]

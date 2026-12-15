@@ -78,7 +78,7 @@ struct Experimental {
 
 /// One entry of `reasoning_options`: `effort` with its `values`,
 /// `budget_tokens` with its `min` and `max`, or `toggle`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct ReasoningOption {
     #[serde(rename = "type")]
     kind: String,
@@ -243,6 +243,22 @@ enum ReasoningControl {
     None,
 }
 
+/// A refresh treats each pinned field as absent. An explicit override always wins.
+enum Layer<'a> {
+    Override,
+    Refresh(&'a [Pinned]),
+}
+
+impl Layer<'_> {
+    fn incoming<T>(&self, key: Pinned, value: Option<T>) -> Option<T> {
+        value.filter(|_| !matches!(self, Self::Refresh(pins) if pins.contains(&key)))
+    }
+
+    fn pick<T: Clone>(&self, key: Pinned, base: &Option<T>, value: Option<T>) -> Option<T> {
+        self.incoming(key, value).or_else(|| base.clone())
+    }
+}
+
 impl Row {
     /// The row that builds `spec` again: every fact the spec knows, set
     /// explicitly, so laid over another row it replaces that row's value.
@@ -250,32 +266,28 @@ impl Row {
         let reasoning = &spec.reasoning;
         let reasoning_options = reasoning.supported().then(|| {
             let mut options = Vec::new();
+            let option = |kind: &str| ReasoningOption {
+                kind: kind.to_owned(),
+                ..ReasoningOption::default()
+            };
             let levels = reasoning.levels().unwrap_or_default();
             if !levels.is_empty() {
                 options.push(ReasoningOption {
-                    kind: "effort".to_owned(),
                     values: levels
                         .iter()
                         .map(|level| level.as_str().to_owned())
                         .collect(),
-                    min: None,
-                    max: None,
+                    ..option("effort")
                 });
             }
             if reasoning.can_disable() == Some(true) {
-                options.push(ReasoningOption {
-                    kind: "toggle".to_owned(),
-                    values: Vec::new(),
-                    min: None,
-                    max: None,
-                });
+                options.push(option("toggle"));
             }
             if let Some(budget) = reasoning.budget() {
                 options.push(ReasoningOption {
-                    kind: "budget_tokens".to_owned(),
-                    values: Vec::new(),
                     min: Some(*budget.start()),
                     max: Some(*budget.end()),
+                    ..option("budget_tokens")
                 });
             }
             options
@@ -323,9 +335,9 @@ impl Row {
                 cost.context_over_200k,
             ),
         };
-        let mode_tiers = modes_to_tiers(&details.modes);
         let pricing_tiers = pricing
-            .and_then(|pricing| (pricing.tiers != mode_tiers).then(|| pricing.tiers.clone()));
+            .filter(|pricing| pricing.tiers != modes_to_tiers(&details.modes))
+            .map(|pricing| pricing.tiers.clone());
         let bills_output = pricing.and_then(|pricing| (!pricing.bills_output).then_some(false));
         Row {
             name: Some(spec.display_name.clone()),
@@ -399,124 +411,101 @@ impl Row {
         }
     }
 
-    /// The row as JSON, as an override file spells it.
-    pub(super) fn to_json(&self) -> serde_json::Value {
-        // A row holds only strings, numbers, booleans and lists, and no map
-        // keyed by anything but a string, so it always converts.
-        serde_json::to_value(self).unwrap_or_default()
+    /// Explicit overrides merge the provider field by field, even on pinned rows.
+    pub(super) fn overlay(&self, over: Row) -> Row {
+        self.merge(over, Layer::Override)
     }
 
-    /// `self` with every field `over` sets put on top. `limit`, `cost` and
-    /// `rig` merge field by field; any other field `over` sets replaces.
-    pub(super) fn overlay(self, over: Row) -> Row {
-        Row {
-            name: over.name.or(self.name),
-            description: over.description.or(self.description),
-            family: over.family.or(self.family),
-            kind: over.kind.or(self.kind),
-            canonical_model_id: over.canonical_model_id.or(self.canonical_model_id),
-            reasoning: over.reasoning.or(self.reasoning),
-            reasoning_options: over.reasoning_options.or(self.reasoning_options),
-            tool_call: over.tool_call.or(self.tool_call),
-            structured_output: over.structured_output.or(self.structured_output),
-            temperature: over.temperature.or(self.temperature),
-            attachment: over.attachment.or(self.attachment),
-            interleaved: over.interleaved.or(self.interleaved),
-            modalities: both(self.modalities, over.modalities, RowModalities::overlay),
-            limit: Limit {
-                context: over.limit.context.or(self.limit.context),
-                input: over.limit.input.or(self.limit.input),
-                output: over.limit.output.or(self.limit.output),
-            },
-            cost: Cost {
-                input: over.cost.input.or(self.cost.input),
-                output: over.cost.output.or(self.cost.output),
-                cache_read: over.cost.cache_read.or(self.cost.cache_read),
-                cache_write: over.cost.cache_write.or(self.cost.cache_write),
-                reasoning: over.cost.reasoning.or(self.cost.reasoning),
-                input_audio: over.cost.input_audio.or(self.cost.input_audio),
-                cache_read_audio: over.cost.cache_read_audio.or(self.cost.cache_read_audio),
-                output_audio: over.cost.output_audio.or(self.cost.output_audio),
-                session_per_minute: over
-                    .cost
-                    .session_per_minute
-                    .or(self.cost.session_per_minute),
-                tiers: over.cost.tiers.or(self.cost.tiers),
-                context_over_200k: both(
-                    self.cost.context_over_200k,
-                    over.cost.context_over_200k,
-                    rates,
-                ),
-            },
-            knowledge: over.knowledge.or(self.knowledge),
-            release_date: over.release_date.or(self.release_date),
-            last_updated: over.last_updated.or(self.last_updated),
-            open_weights: over.open_weights.or(self.open_weights),
-            status: over.status.or(self.status),
-            provider: both(self.provider, over.provider, provider),
-            experimental: both(self.experimental, over.experimental, Experimental::overlay),
-            rig: self.rig.overlay(over.rig),
-        }
+    /// A refresh replaces the provider whole so an API the model moved off
+    /// does not survive through a stale SDK package name.
+    pub(super) fn refresh(&self, fresh: Row) -> Row {
+        self.merge(fresh, Layer::Refresh(self.pinned()))
     }
 
-    /// [`Self::overlay`] for `fresh`, a models.dev row, which writes
-    /// `provider` whole: one in `fresh` replaces this row's, so an AI SDK
-    /// package models.dev drops (the API a model moved off) goes with it.
-    pub(super) fn refresh(mut self, fresh: Row) -> Row {
-        let fresh = fresh.without(self.pinned());
-        if fresh.provider.is_some() {
-            self.provider = None;
-        }
-        self.overlay(fresh)
-    }
-
-    /// The keys the row's `rig` facts pin against a refresh.
     pub(super) fn pinned(&self) -> &[Pinned] {
         self.rig.pinned.as_deref().unwrap_or_default()
     }
 
-    /// `self` without the keys in `pinned`, so laid over a row it leaves
-    /// that row's values of them.
-    fn without(mut self, pinned: &[Pinned]) -> Row {
-        for key in pinned {
-            match key {
-                Pinned::Name => self.name = None,
-                Pinned::Description => self.description = None,
-                Pinned::Family => self.family = None,
-                Pinned::Type => self.kind = None,
-                Pinned::CanonicalModelId => self.canonical_model_id = None,
-                Pinned::Reasoning => self.reasoning = None,
-                Pinned::ReasoningOptions => self.reasoning_options = None,
-                Pinned::ToolCall => self.tool_call = None,
-                Pinned::StructuredOutput => self.structured_output = None,
-                Pinned::Temperature => self.temperature = None,
-                Pinned::Attachment => self.attachment = None,
-                Pinned::Interleaved => self.interleaved = None,
-                Pinned::Modalities => self.modalities = None,
-                Pinned::LimitContext => self.limit.context = None,
-                Pinned::LimitInput => self.limit.input = None,
-                Pinned::LimitOutput => self.limit.output = None,
-                Pinned::CostInput => self.cost.input = None,
-                Pinned::CostOutput => self.cost.output = None,
-                Pinned::CostCacheRead => self.cost.cache_read = None,
-                Pinned::CostCacheWrite => self.cost.cache_write = None,
-                Pinned::CostReasoning => self.cost.reasoning = None,
-                Pinned::CostInputAudio => self.cost.input_audio = None,
-                Pinned::CostCacheReadAudio => self.cost.cache_read_audio = None,
-                Pinned::CostOutputAudio => self.cost.output_audio = None,
-                Pinned::CostSessionPerMinute => self.cost.session_per_minute = None,
-                Pinned::CostTiers => self.cost.tiers = None,
-                Pinned::CostContextOver200k => self.cost.context_over_200k = None,
-                Pinned::Knowledge => self.knowledge = None,
-                Pinned::ReleaseDate => self.release_date = None,
-                Pinned::LastUpdated => self.last_updated = None,
-                Pinned::OpenWeights => self.open_weights = None,
-                Pinned::Status => self.status = None,
-                Pinned::Provider => self.provider = None,
-                Pinned::Experimental => self.experimental = None,
-            }
+    fn merge(&self, over: Row, layer: Layer<'_>) -> Row {
+        use Pinned::*;
+        let cost = &self.cost;
+        let prices = over.cost;
+        Row {
+            name: layer.pick(Name, &self.name, over.name),
+            description: layer.pick(Description, &self.description, over.description),
+            family: layer.pick(Family, &self.family, over.family),
+            kind: layer.pick(Type, &self.kind, over.kind),
+            canonical_model_id: layer.pick(
+                CanonicalModelId,
+                &self.canonical_model_id,
+                over.canonical_model_id,
+            ),
+            reasoning: layer.pick(Reasoning, &self.reasoning, over.reasoning),
+            reasoning_options: layer.pick(
+                ReasoningOptions,
+                &self.reasoning_options,
+                over.reasoning_options,
+            ),
+            tool_call: layer.pick(ToolCall, &self.tool_call, over.tool_call),
+            structured_output: layer.pick(
+                StructuredOutput,
+                &self.structured_output,
+                over.structured_output,
+            ),
+            temperature: layer.pick(Temperature, &self.temperature, over.temperature),
+            attachment: layer.pick(Attachment, &self.attachment, over.attachment),
+            interleaved: layer.pick(Interleaved, &self.interleaved, over.interleaved),
+            modalities: both(
+                self.modalities.clone(),
+                layer.incoming(Modalities, over.modalities),
+                RowModalities::overlay,
+            ),
+            limit: Limit {
+                context: layer.pick(LimitContext, &self.limit.context, over.limit.context),
+                input: layer.pick(LimitInput, &self.limit.input, over.limit.input),
+                output: layer.pick(LimitOutput, &self.limit.output, over.limit.output),
+            },
+            cost: Cost {
+                input: layer.pick(CostInput, &cost.input, prices.input),
+                output: layer.pick(CostOutput, &cost.output, prices.output),
+                cache_read: layer.pick(CostCacheRead, &cost.cache_read, prices.cache_read),
+                cache_write: layer.pick(CostCacheWrite, &cost.cache_write, prices.cache_write),
+                reasoning: layer.pick(CostReasoning, &cost.reasoning, prices.reasoning),
+                input_audio: layer.pick(CostInputAudio, &cost.input_audio, prices.input_audio),
+                cache_read_audio: layer.pick(
+                    CostCacheReadAudio,
+                    &cost.cache_read_audio,
+                    prices.cache_read_audio,
+                ),
+                output_audio: layer.pick(CostOutputAudio, &cost.output_audio, prices.output_audio),
+                session_per_minute: layer.pick(
+                    CostSessionPerMinute,
+                    &cost.session_per_minute,
+                    prices.session_per_minute,
+                ),
+                tiers: layer.pick(CostTiers, &cost.tiers, prices.tiers),
+                context_over_200k: both(
+                    cost.context_over_200k,
+                    layer.incoming(CostContextOver200k, prices.context_over_200k),
+                    rates,
+                ),
+            },
+            knowledge: layer.pick(Knowledge, &self.knowledge, over.knowledge),
+            release_date: layer.pick(ReleaseDate, &self.release_date, over.release_date),
+            last_updated: layer.pick(LastUpdated, &self.last_updated, over.last_updated),
+            open_weights: layer.pick(OpenWeights, &self.open_weights, over.open_weights),
+            status: layer.pick(Status, &self.status, over.status),
+            provider: match layer {
+                Layer::Override => both(self.provider.clone(), over.provider, provider),
+                Layer::Refresh(_) => layer.pick(Provider, &self.provider, over.provider),
+            },
+            experimental: both(
+                self.experimental.clone(),
+                layer.incoming(Experimental, over.experimental),
+                self::Experimental::overlay,
+            ),
+            rig: self.rig.clone().overlay(over.rig),
         }
-        self
     }
 
     /// The protocol family the row's `rig` facts name, if any.
@@ -546,7 +535,7 @@ impl Row {
             .format
             .or(self.sdk_format())
             .and_then(|format| ProviderId::new(vendor, format))
-            .or_else(|| ProviderId::catalog(vendor).filter(ProviderId::is_registered))
+            .or_else(|| ProviderId::declared_primary(vendor))
             .unwrap_or(provider);
         let max_output_tokens = positive(self.limit.output);
         let details = self.details();
@@ -557,7 +546,7 @@ impl Row {
             context_window: positive(self.limit.context),
             max_input_tokens: positive(self.limit.input),
             max_output_tokens,
-            input: self.input(),
+            input: modalities(self.modalities.iter().flat_map(|m| &m.input)),
             reasoning: self.reasoning(max_output_tokens),
             caching: CacheSupport {
                 retention: self.rig.cache.clone().unwrap_or_default(),
@@ -566,18 +555,13 @@ impl Row {
             structured_output: self.structured_output.unwrap_or(false),
             pricing: self.pricing(&details),
             deprecated: self.status.as_deref() == Some("deprecated"),
-            sampling: self.rig.sampling.or_else(|| {
-                self.temperature
-                    .filter(|takes| *takes)
-                    .map(|_| Sampling::Any)
-            }),
+            sampling: self
+                .rig
+                .sampling
+                .or((self.temperature == Some(true)).then_some(Sampling::Any)),
             compat: self.rig.compat(),
             details,
         }
-    }
-
-    fn input(&self) -> Modalities {
-        modalities(self.modalities.iter().flat_map(|m| &m.input))
     }
 
     fn details(&self) -> ModelDetails {
@@ -748,27 +732,28 @@ impl Facts {
 /// keys leading to it (`[]` for the row, `["limit"]`, `["reasoning_options",
 /// "0"]`), or `None` when that object's keys are free, such as a provider
 /// body or the names of its modes.
-pub(super) fn known_fields(path: &[&str]) -> Option<Vec<&'static str>> {
+pub(super) fn known_fields(path: &[&str]) -> Option<&'static [&'static str]> {
+    static TIER: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
     Some(match path {
-        [] => struct_fields::<Row>().to_vec(),
-        ["limit"] => struct_fields::<Limit>().to_vec(),
-        ["cost"] => struct_fields::<Cost>().to_vec(),
-        ["rig"] => struct_fields::<Facts>().to_vec(),
-        ["modalities"] => struct_fields::<RowModalities>().to_vec(),
-        ["reasoning_options", _] => struct_fields::<ReasoningOption>().to_vec(),
+        [] => struct_fields::<Row>(),
+        ["limit"] => struct_fields::<Limit>(),
+        ["cost"] => struct_fields::<Cost>(),
+        ["rig"] => struct_fields::<Facts>(),
+        ["modalities"] => struct_fields::<RowModalities>(),
+        ["reasoning_options", _] => struct_fields::<ReasoningOption>(),
         // `interleaved` is `true`, `false`, or this object.
-        ["interleaved"] => vec!["field"],
+        ["interleaved"] => &["field"],
         ["cost", "context_over_200k"] | ["experimental", "modes", _, "cost"] => {
-            struct_fields::<Rates>().to_vec()
+            struct_fields::<Rates>()
         }
         // A tier's rates are flattened beside it, which serde does not list.
-        ["cost", "tiers", _] => [struct_fields::<Rates>(), &["tier"]].concat(),
-        ["cost", "tiers", _, "tier"] => struct_fields::<Tier>().to_vec(),
+        ["cost", "tiers", _] => TIER.get_or_init(|| [struct_fields::<Rates>(), &["tier"]].concat()),
+        ["cost", "tiers", _, "tier"] => struct_fields::<Tier>(),
         ["provider"] | ["experimental", "modes", _, "provider"] => {
-            struct_fields::<ProviderOverride>().to_vec()
+            struct_fields::<ProviderOverride>()
         }
-        ["experimental"] => struct_fields::<Experimental>().to_vec(),
-        ["experimental", "modes", _] => struct_fields::<Mode>().to_vec(),
+        ["experimental"] => struct_fields::<Experimental>(),
+        ["experimental", "modes", _] => struct_fields::<Mode>(),
         _ => return None,
     })
 }
@@ -828,15 +813,14 @@ fn both<T>(base: Option<T>, over: Option<T>, merge: impl FnOnce(T, T) -> T) -> O
 impl RowModalities {
     /// `over` laid over these, input and output apart: an empty list is
     /// one the override does not name.
-    fn overlay(self, over: RowModalities) -> RowModalities {
-        let pick = |base: Vec<String>, over: Vec<String>| match over.is_empty() {
-            true => base,
-            false => over,
-        };
-        RowModalities {
-            input: pick(self.input, over.input),
-            output: pick(self.output, over.output),
+    fn overlay(self, mut over: RowModalities) -> RowModalities {
+        if over.input.is_empty() {
+            over.input = self.input;
         }
+        if over.output.is_empty() {
+            over.output = self.output;
+        }
+        over
     }
 }
 
@@ -844,14 +828,9 @@ impl Experimental {
     /// `over` laid over this, mode by mode.
     fn overlay(mut self, over: Experimental) -> Experimental {
         for (name, mode) in over.modes {
-            let merged = match self.modes.remove(&name) {
-                Some(base) => Mode {
-                    cost: both(base.cost, mode.cost, rates),
-                    provider: both(base.provider, mode.provider, provider),
-                },
-                None => mode,
-            };
-            self.modes.insert(name, merged);
+            let base = self.modes.entry(name).or_default();
+            base.cost = both(base.cost, mode.cost, rates);
+            base.provider = both(base.provider.take(), mode.provider, provider);
         }
         self
     }
@@ -924,18 +903,10 @@ fn provider(base: ProviderOverride, over: ProviderOverride) -> ProviderOverride 
         npm: over.npm.or(base.npm),
         api: over.api.or(base.api),
         shape: over.shape.or(base.shape),
-        body: both(base.body, over.body, json),
+        body: both(base.body, over.body, |mut body, upper| {
+            crate::json_utils::merge_value(&mut body, upper);
+            body
+        }),
         headers,
-    }
-}
-
-/// `over` laid over `base`: objects key by key, anything else replaced.
-fn json(base: serde_json::Value, over: serde_json::Value) -> serde_json::Value {
-    match (base, over) {
-        (serde_json::Value::Object(mut base), serde_json::Value::Object(over)) => {
-            crate::json_utils::deep_merge(&mut base, over);
-            serde_json::Value::Object(base)
-        }
-        (_, over) => over,
     }
 }

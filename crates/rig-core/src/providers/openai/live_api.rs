@@ -35,7 +35,7 @@ use crate::json_utils::remove_preserving_order;
 pub use crate::live::{
     LiveApiError, LiveApiErrorClass, RedactedBytes, VoiceId, send_bytes_once, send_empty_once,
 };
-use crate::providers::internal::set_fields;
+use crate::providers::internal::{object, set_fields};
 use crate::wire::Secret;
 
 /// SIP authentication credentials.
@@ -367,10 +367,7 @@ impl OpenAIConfig {
                 value.clone()
             }
         };
-        let body = json!({
-            "session": config.session,
-            "transport": transport,
-        });
+        let body = object! {"session": config.session.clone(), "transport": transport};
         self.live_post("sessions", body)
     }
 

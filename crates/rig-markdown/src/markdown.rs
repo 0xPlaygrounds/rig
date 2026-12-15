@@ -189,24 +189,20 @@ impl<H: Highlight> Writer<'_, H> {
     fn prefix(&mut self) -> Vec<Span<'static>> {
         let depth = self.lists.len();
         let alerts = self.alerts.len();
-        if alerts == 0 && depth == 0 {
-            return Vec::new();
-        }
-        let mut prefix =
-            Vec::with_capacity(usize::from(alerts > 0) + if depth > 0 { 2 } else { 0 });
-        if alerts > 0 {
-            prefix.push(Span::from(crate::wrap::spaces(alerts * 2)));
-        }
-        if depth > 0 {
-            match self.item_marker.take() {
-                Some(marker) => {
-                    if depth > 1 {
-                        prefix.push(Span::from(crate::wrap::spaces((depth - 1) * 2)));
-                    }
-                    prefix.push(Span::from(marker).cyan());
-                }
-                None => prefix.push(Span::from(crate::wrap::spaces(depth * 2))),
+        let marker = if depth > 0 {
+            self.item_marker.take()
+        } else {
+            None
+        };
+        let indent = depth - usize::from(marker.is_some());
+        let mut prefix = Vec::with_capacity(usize::from(alerts > 0) + 2 * usize::from(depth > 0));
+        for levels in [alerts, indent] {
+            if levels > 0 {
+                prefix.push(Span::from(crate::wrap::spaces(levels * 2)));
             }
+        }
+        if let Some(marker) = marker {
+            prefix.push(Span::from(marker).cyan());
         }
         prefix
     }
@@ -225,14 +221,12 @@ impl<H: Highlight> Writer<'_, H> {
         if self.line.is_empty() {
             return;
         }
-        if self.alerts.is_empty() && self.lists.is_empty() {
-            self.lines
-                .push((Line::from(std::mem::take(&mut self.line)), Kind::Text));
-            return;
-        }
         let mut prefix = self.prefix();
-        prefix.reserve(self.line.len());
-        prefix.append(&mut self.line);
+        if prefix.is_empty() {
+            prefix = std::mem::take(&mut self.line);
+        } else {
+            prefix.append(&mut self.line);
+        }
         self.lines.push((Line::from(prefix), Kind::Text));
     }
 
@@ -392,12 +386,10 @@ impl<H: Highlight> Writer<'_, H> {
 
     fn end(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::Paragraph | TagEnd::HtmlBlock => {
-                self.flush();
-                self.gap = true;
-            }
-            TagEnd::Heading(_) => {
-                self.styles.pop();
+            TagEnd::Paragraph | TagEnd::HtmlBlock | TagEnd::Heading(_) => {
+                if matches!(tag, TagEnd::Heading(_)) {
+                    self.styles.pop();
+                }
                 self.flush();
                 self.gap = true;
             }

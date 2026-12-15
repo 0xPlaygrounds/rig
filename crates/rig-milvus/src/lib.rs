@@ -13,8 +13,8 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
+        Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
+        VectorSearchResult, VectorStoreError,
         request::{SearchFilter, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
@@ -169,35 +169,6 @@ impl MilvusVectorStore {
 
         Ok(text)
     }
-
-    /// Embeds the query and returns the rows the search endpoint reports.
-    async fn search<Row: DeserializeOwned>(
-        &self,
-        req: &VectorSearchRequest<Filter>,
-        output_fields: &'static [&'static str],
-    ) -> Result<Vec<Row>, VectorStoreError> {
-        let embedding = self.model.embed_text(req.query()).await?;
-        let threshold = req
-            .threshold()
-            .map(|score| Filter::gte("distance", score.into()));
-        let filter = threshold
-            .into_iter()
-            .chain(req.filter().cloned())
-            .reduce(Filter::and)
-            .map(Filter::into_inner)
-            .unwrap_or_default();
-        let body = SearchRequest {
-            collection_name: &self.collection_name,
-            db_name: &self.database_name,
-            data: embedding.vec,
-            filter,
-            anns_field: "embedding",
-            limit: req.samples(),
-            output_fields,
-        };
-
-        decode_rows(&self.post_entity("search", &body).await?)
-    }
 }
 
 impl InsertDocuments for MilvusVectorStore {
@@ -223,35 +194,54 @@ impl InsertDocuments for MilvusVectorStore {
     }
 }
 
-impl VectorStoreIndex for MilvusVectorStore {
+impl ProjectedIndex for MilvusVectorStore {
     type Filter = Filter;
 
     /// Returns matches scored by distance, in the order Milvus reports.
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<Filter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let rows: Vec<SearchResultData<T>> = self
-            .search(&req, &["id", "distance", "document", "embeddedText"])
-            .await?;
-
-        Ok(rows
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let embedding = self.model.embed_text(req.query()).await?;
+        let limit = req.samples();
+        let threshold = req
+            .threshold()
+            .map(|score| Filter::gte("distance", score.into()));
+        let filter = threshold
             .into_iter()
-            .map(|row| VectorSearchResult::new(row.distance, row.id.to_string(), row.document))
-            .collect())
-    }
+            .chain(req.into_filter())
+            .reduce(Filter::and)
+            .map(Filter::into_inner)
+            .unwrap_or_default();
+        let body = SearchRequest {
+            collection_name: &self.collection_name,
+            db_name: &self.database_name,
+            data: embedding.vec,
+            filter,
+            anns_field: "embedding",
+            limit,
+            output_fields: if P::WITH_DOCUMENT {
+                &["id", "distance", "document", "embeddedText"]
+            } else {
+                &["id", "distance"]
+            },
+        };
 
-    /// Like `top_n` but returns only scores and ids, without requesting documents.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<Filter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let rows: Vec<SearchResultDataOnlyId> = self.search(&req, &["id", "distance"]).await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
-            .collect())
+        let response = self.post_entity("search", &body).await?;
+        Ok(match P::COLUMNS {
+            Columns::Ids(ids) => ids(decode_rows::<SearchResultDataOnlyId>(&response)?
+                .into_iter()
+                .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
+                .collect()),
+            Columns::Documents(documents) => documents(
+                decode_rows::<SearchResultData<P::Document>>(&response)?
+                    .into_iter()
+                    .map(|row| {
+                        VectorSearchResult::new(row.distance, row.id.to_string(), row.document)
+                    })
+                    .collect(),
+            ),
+        })
     }
 }
 

@@ -478,15 +478,14 @@ impl CompletionResponse {
     /// reason [truncated its output](FinishReason::truncated_output), the
     /// output limit or a content filter. Empty for any other finish reason
     /// or none, even with unfinished calls, such as a reply the caller
-    /// stopped reading, whose calls are its own to settle. Today only a
-    /// streamed reply marks calls unfinished, so a reply that came whole
-    /// has none.
+    /// stopped reading, whose calls are its own to settle. A whole reply
+    /// can also mark calls unfinished. Complete calls in a truncated reply
+    /// are not cut off.
     pub fn cut_off_calls(&self) -> impl Iterator<Item = &ToolCall> {
-        let truncated = self
-            .finish_reason
-            .as_ref()
-            .is_some_and(FinishReason::truncated_output);
-        self.unfinished_calls().filter(move |_| truncated)
+        self.finish_reason
+            .iter()
+            .filter(|reason| reason.truncated_output())
+            .flat_map(move |_| self.unfinished_calls())
     }
 
     /// The same response, `calls` (ids of calls in [`Self::choice`]) being
@@ -526,12 +525,13 @@ impl CompletionResponse {
             Some(FinishReason::Other(reason)) if !self.accepts_unknown_finish_reasons => {
                 StopReason::Error(format!("Provider finish_reason: {reason}"))
             }
-            Some(FinishReason::Stop | FinishReason::Other(_)) | None
-                if self.tool_calls().next().is_some() =>
-            {
-                StopReason::ToolUse
+            Some(FinishReason::Stop | FinishReason::Other(_)) | None => {
+                if self.tool_calls().next().is_some() {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::Stop
+                }
             }
-            Some(FinishReason::Stop | FinishReason::Other(_)) | None => StopReason::Stop,
         }
     }
 
@@ -570,12 +570,8 @@ impl CompletionResponse {
     /// order with its origin and stop, or `None` for an
     /// empty choice.
     pub fn message(&self) -> Option<Message> {
-        (!self.choice.is_empty()).then(|| {
-            Message::Assistant(AssistantMessage {
-                content: self.choice.clone(),
-                ..self.head()
-            })
-        })
+        (!self.choice.is_empty())
+            .then(|| Message::Assistant(self.head().with_content(self.choice.clone())))
     }
 
     /// The turn this response began, holding `content`, for a runtime that
@@ -588,11 +584,14 @@ impl CompletionResponse {
     pub fn continued(&self, content: Vec<AssistantContent>) -> AssistantMessage {
         let content = content
             .into_iter()
-            .map(|block| {
-                if self.choice.contains(&block) {
-                    block
-                } else {
+            .enumerate()
+            .map(|(at, block)| {
+                let native =
+                    block.provider_item().is_some() || matches!(block, AssistantContent::Opaque(_));
+                if native && self.choice.get(at) != Some(&block) && !self.choice.contains(&block) {
                     crate::operation::completion::canonical(block)
+                } else {
+                    block
                 }
             })
             .collect();
@@ -602,11 +601,9 @@ impl CompletionResponse {
     /// The turn's origin and stop with no content, for a
     /// runtime that carries the content separately.
     pub fn head(&self) -> AssistantMessage {
-        AssistantMessage {
-            content: Vec::new(),
-            origin: Some(self.origin.clone()),
-            stop: Some(self.stop()),
-        }
+        AssistantMessage::default()
+            .with_origin(self.origin.clone())
+            .with_stop(self.stop())
     }
 
     /// The tool calls in [`Self::choice`], in order.
@@ -618,9 +615,8 @@ impl CompletionResponse {
 
     /// Sets or clears the finish reason, reconciling a present reason with the choice.
     pub fn with_optional_finish_reason(mut self, finish_reason: Option<FinishReason>) -> Self {
-        let has_tool_call = self.tool_calls().next().is_some();
-        self.finish_reason =
-            finish_reason.map(|reason| reason.reconcile_with_output(has_tool_call));
+        self.finish_reason = finish_reason
+            .map(|reason| reason.reconcile_with_output(self.tool_calls().next().is_some()));
         self
     }
 }
@@ -646,24 +642,16 @@ struct CompletionResponseRepr {
 impl From<CompletionResponseRepr> for CompletionResponse {
     fn from(repr: CompletionResponseRepr) -> Self {
         use crate::provider_response::reported;
-        let origin = Origin {
-            response_id: reported(repr.origin.response_id),
-            response_model: reported(repr.origin.response_model),
-            ..repr.origin
-        };
-        Self {
-            choice: repr.choice,
-            usage: repr.usage,
-            origin,
-            error: repr.error,
-            aborted: repr.aborted,
-            provider_request_id: reported(repr.provider_request_id),
-            finish_reason: None,
-            accepts_unknown_finish_reasons: repr.accepts_unknown_finish_reasons,
-            unfinished_calls: repr.unfinished_calls,
-            raw: repr.raw,
-        }
-        .with_optional_finish_reason(repr.finish_reason)
+        let mut response = Self::new(repr.choice, repr.usage, repr.origin, repr.raw);
+        response.origin.response_id = reported(response.origin.response_id);
+        response.origin.response_model = reported(response.origin.response_model);
+        response.provider_request_id = reported(repr.provider_request_id);
+        response.error = repr.error;
+        response.aborted = repr.aborted;
+        response.unfinished_calls = repr.unfinished_calls;
+        response
+            .accept_unknown_finish_reasons(repr.accepts_unknown_finish_reasons)
+            .with_optional_finish_reason(repr.finish_reason)
     }
 }
 
@@ -1397,10 +1385,9 @@ impl OutputSchema {
             .as_deref()
             .filter(|name| !name.is_empty())
             .or_else(|| {
-                self.schema
-                    .as_object()
-                    .and_then(|object| object.get("title"))
-                    .and_then(|title| title.as_str())
+                self.as_value()
+                    .get("title")?
+                    .as_str()
                     .filter(|title| !title.is_empty())
             })
             .unwrap_or("response_schema")
@@ -1459,39 +1446,28 @@ fn default_sanitize_true() -> bool {
     true
 }
 
-fn is_envelope_collision(schema: &schemars::Schema) -> bool {
-    schema
-        .as_object()
-        .is_some_and(|map| map.len() == 1 && map.contains_key(OUTPUT_SCHEMA_ENVELOPE))
-}
-
 impl Serialize for OutputSchema {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        if self.name.is_none() && self.sanitize && !is_envelope_collision(&self.schema) {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.name.is_none()
+            && self.sanitize
+            && !self
+                .schema
+                .as_object()
+                .is_some_and(|map| map.len() == 1 && map.contains_key(OUTPUT_SCHEMA_ENVELOPE))
+        {
             return self.schema.serialize(serializer);
         }
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(1))?;
-        map.serialize_entry(
-            OUTPUT_SCHEMA_ENVELOPE,
-            &OutputSchemaEnvelope {
-                name: self.name.as_deref(),
-                schema: &self.schema,
-                sanitize: self.sanitize,
-            },
-        )?;
-        map.end()
+        let envelope = OutputSchemaEnvelope {
+            name: self.name.as_deref(),
+            schema: &self.schema,
+            sanitize: self.sanitize,
+        };
+        serializer.collect_map([(OUTPUT_SCHEMA_ENVELOPE, envelope)])
     }
 }
 
 impl<'de> Deserialize<'de> for OutputSchema {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut value = serde_json::Value::deserialize(deserializer)?;
         if let serde_json::Value::Object(map) = &mut value
             && map.len() == 1
@@ -1505,9 +1481,9 @@ impl<'de> Deserialize<'de> for OutputSchema {
                 sanitize: env.sanitize,
             });
         }
-        let schema: schemars::Schema =
-            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        Ok(Self::new(schema))
+        serde_json::from_value(value)
+            .map(Self::new)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -1604,10 +1580,7 @@ impl CompletionRequest {
     /// Most providers do not accept documents directly as input, so it needs to convert into a
     /// `Message` so that it can be incorporated into `chat_history`.
     pub fn normalized_documents(&self) -> Option<Message> {
-        if self.documents.is_empty() {
-            return None;
-        }
-
+        self.documents.first()?;
         let content = self
             .documents
             .iter()
@@ -1623,24 +1596,22 @@ impl CompletionRequest {
 /// message already there takes the documents at its front instead, so the
 /// history keeps alternating roles. Telemetry and the sent request must
 /// agree on this placement.
-pub(crate) fn insert_after_leading_system(chat_history: &mut Vec<Arc<Message>>, message: Message) {
+pub(crate) fn insert_after_leading_system(
+    chat_history: &mut Vec<Arc<Message>>,
+    mut message: Message,
+) {
     let insert_at = chat_history
         .iter()
         .position(|message| !matches!(&**message, Message::System { .. }))
         .unwrap_or(chat_history.len());
-    let joins =
-        |at: &&mut Arc<Message>| matches!(&***at, Message::User { content } if !content.is_empty());
-    match (
-        chat_history
-            .get_mut(insert_at)
-            .filter(joins)
-            .map(Arc::make_mut),
-        message,
-    ) {
-        (Some(Message::User { content }), Message::User { content: documents }) => {
-            content.splice(0..0, documents);
-        }
-        (_, message) => chat_history.insert(insert_at, Arc::new(message)),
+    if let Message::User { content: documents } = &mut message
+        && let Some(first) = chat_history.get_mut(insert_at)
+        && matches!(&**first, Message::User { content } if !content.is_empty())
+        && let Message::User { content } = Arc::make_mut(first)
+    {
+        content.splice(0..0, documents.drain(..));
+    } else {
+        chat_history.insert(insert_at, Arc::new(message));
     }
 }
 
@@ -1694,7 +1665,7 @@ impl CompletionRequest {
     /// ahead of any system message already there.
     pub fn preamble(mut self, preamble: impl Into<String>) -> Self {
         self.chat_history
-            .insert(0, Arc::new(Message::system(preamble.into())));
+            .insert(0, Arc::new(Message::system(preamble)));
         self
     }
 

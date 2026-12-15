@@ -109,6 +109,27 @@ pub(crate) fn rich() -> Vec<Value> {
     ]
 }
 
+#[test]
+fn unary_tool_normalization_leaves_the_received_document_intact() {
+    let [mut used, _] = hosted();
+    if let Some(input) = used.pointer_mut("/toolUse/input") {
+        *input = json!([1]);
+    }
+    let unknown = json!({"newBlock": {"nested": [1, 2]}});
+    let blocks = vec![
+        used,
+        unknown.clone(),
+        tool_use("client", "read", json!([2])),
+    ];
+    let expected = document(blocks.clone(), "tool_use");
+    let result = whole(NOVA, blocks, "tool_use");
+    assert_eq!(result.raw, expected);
+    assert!(matches!(result.choice.as_slice(),
+        [AssistantContent::Opaque(server), AssistantContent::Opaque(other), AssistantContent::ToolCall(client)]
+            if server.item.pointer("/toolUse/input") == Some(&json!({}))
+                && other.item == unknown && client.native.is_none()));
+}
+
 /// Streamed signed thinking keeps its text and signature, and signature-only
 /// thinking keeps its item, each with its signature as its blob; empty
 /// thinking is no content; unsigned reasoning keeps no item, since it is

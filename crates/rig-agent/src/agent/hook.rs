@@ -208,10 +208,6 @@ impl HookContext {
         *crate::lock(&self.output_tool) = name.map(str::to_owned);
     }
 
-    fn output_tool(&self) -> Option<String> {
-        crate::lock(&self.output_tool).clone()
-    }
-
     pub(crate) fn set_turn(&self, turn: usize) {
         self.turn.store(turn, Ordering::Relaxed);
     }
@@ -419,7 +415,9 @@ pub struct RunSettled<'a> {
     pub outcome: SettledOutcome<'a>,
     /// Messages actually committed by this run, including its prompt and
     /// excluding input history. Available on error as well as success;
-    /// rejected or truncated answerless turns are not committed.
+    /// rejected or truncated answerless turns are not committed. Hooks can
+    /// see sensitive replies that pass the protocol but fail typed decoding
+    /// and are not saved to conversation memory.
     /// `None` means the run failed before its state was constructed.
     pub messages: Option<&'a [Arc<Message>]>,
 }
@@ -550,49 +548,44 @@ fn prepared_policy<'a>(
     )
 }
 
-/// Validate before a patch becomes visible to policy or execution.
-pub(crate) fn validate_dispatch_patch(
-    output_tool: Option<&str>,
-    current: &EffectKind,
-    next: &EffectKind,
-) -> Result<(), ErrorReport> {
-    if current.family() != next.family() {
-        return Err(ErrorReport::new(
-            ErrorKind::Internal,
-            format!(
-                "a hook patched a {} dispatch into a `{}` effect",
-                current.name(),
-                next.name()
-            ),
-        ));
-    }
-    if let (EffectKind::ToolCall { name: current, .. }, EffectKind::ToolCall { name: next, .. }) =
-        (current, next)
-        && current != next
-    {
-        return Err(ErrorReport::new(
-            ErrorKind::Other,
-            "a dispatch patch cannot change the tool target",
-        ));
-    }
-    if let (
-        EffectKind::Completion {
-            request: current, ..
-        },
-        EffectKind::Completion { request: next, .. },
-    ) = (current, next)
-        && prepared_policy(current, output_tool) != prepared_policy(next, output_tool)
-    {
-        return Err(ErrorReport::new(
-            ErrorKind::Other,
-            "a completion dispatch patch cannot change the tool choice, the tools or the \
-             output schema; change the tools in on_completion_call with a RequestPatch",
-        ));
-    }
-    Ok(())
-}
-
 impl DispatchAction {
+    /// Invalid patches are denials before any later hook sees them.
+    fn checked(self, ctx: &HookContext, current: &EffectKind) -> Self {
+        use EffectKind::{Completion, ToolCall};
+
+        let Self::Patch(next) = &self else {
+            return self;
+        };
+        match (current, next) {
+            (ToolCall { name: a, .. }, ToolCall { name: b, .. }) if a != b => {
+                Self::Deny(ErrorReport::new(
+                    ErrorKind::Other,
+                    "a dispatch patch cannot change the tool target",
+                ))
+            }
+            (Completion { request: a, .. }, Completion { request: b, .. }) => {
+                let output = crate::lock(&ctx.output_tool).clone();
+                if prepared_policy(a, output.as_deref()) == prepared_policy(b, output.as_deref()) {
+                    return self;
+                }
+                Self::Deny(ErrorReport::new(
+                    ErrorKind::Other,
+                    "a completion dispatch patch cannot change the tool choice, the tools or the \
+                     output schema; change the tools in on_completion_call with a RequestPatch",
+                ))
+            }
+            _ if current.family() != next.family() => Self::Deny(ErrorReport::new(
+                ErrorKind::Internal,
+                format!(
+                    "a hook patched a {} dispatch into a `{}` effect",
+                    current.name(),
+                    next.name()
+                ),
+            )),
+            _ => self,
+        }
+    }
+
     /// Dispatch as is.
     pub fn proceed() -> Self {
         Self::Proceed
@@ -1023,94 +1016,58 @@ impl AgentHook for () {
     }
 }
 
-/// The erased hook events whose dispatch is a plain `Box::pin(self.on_*(..))`.
-/// `model_select` (sync) and `invalid_tool_call` (borrowed event) are
-/// hand-written below.
-macro_rules! for_each_boxed_hook_event {
-    ($m:ident) => {
-        $m!(run_start, on_run_start, RunStart, HookAction<Message>);
-        $m!(run_settled, on_run_settled, RunSettled, ());
-        $m!(dispatch, on_dispatch, DispatchEvent, DispatchAction);
-        $m!(outcome, on_outcome, OutcomeEvent, OutcomeAction);
-        $m!(
-            completion_call,
-            on_completion_call,
-            CompletionCallEvent,
-            HookAction<RequestPatch>
-        );
-        $m!(
-            model_turn_finished,
-            on_model_turn_finished,
-            ModelTurnFinished,
-            HookAction<RetryRequest>
-        );
-        $m!(text_delta, on_text_delta, TextDelta, HookAction);
-        $m!(
-            reasoning_delta,
-            on_reasoning_delta,
-            ReasoningDelta,
-            HookAction
-        );
-        $m!(
-            tool_call_delta,
-            on_tool_call_delta,
-            ToolCallDelta,
-            HookAction
-        );
-    };
-}
+mod erased {
+    use super::*;
 
-macro_rules! erased_hook_decl {
-    ($erased:ident, $on:ident, $event:ident, $action:ty) => {
-        fn $erased<'a>(
-            &'a self,
-            ctx: &'a HookContext,
-            event: $event<'a>,
-        ) -> WasmBoxedFuture<'a, $action>;
-    };
-}
+    /// Erase the lifetime-bound futures without changing the public hook trait.
+    macro_rules! for_each_boxed_hook_event {
+        ($lt:lifetime; $($on:ident($event:ty) -> $action:ty;)+) => {
+            pub(super) trait Hook: WasmCompatSend + WasmCompatSync {
+                fn observes(&self, kind: StepEventKind) -> bool;
+                fn on_model_select(&self, ctx: &HookContext, event: ModelSelection<'_>) -> HookAction<ModelRef>;
+                $(
+                    fn $on<$lt>(
+                        &$lt self,
+                        ctx: &$lt HookContext,
+                        event: $event,
+                    ) -> WasmBoxedFuture<$lt, $action>;
+                )+
+            }
 
-macro_rules! erased_hook_forward {
-    ($erased:ident, $on:ident, $event:ident, $action:ty) => {
-        fn $erased<'a>(
-            &'a self,
-            ctx: &'a HookContext,
-            event: $event<'a>,
-        ) -> WasmBoxedFuture<'a, $action> {
-            Box::pin(self.$on(ctx, event))
-        }
-    };
-}
+            impl<H: AgentHook> Hook for H {
+                fn observes(&self, kind: StepEventKind) -> bool {
+                    AgentHook::observes(self, kind)
+                }
 
-trait DynAgentHook: WasmCompatSend + WasmCompatSync {
-    fn model_select(&self, ctx: &HookContext, event: ModelSelection<'_>) -> HookAction<ModelRef>;
-    fn invalid_tool_call<'a>(
-        &'a self,
-        ctx: &'a HookContext,
-        event: &'a InvalidToolCallContext,
-    ) -> WasmBoxedFuture<'a, Option<InvalidToolCallAction>>;
-    for_each_boxed_hook_event!(erased_hook_decl);
-    fn observes(&self, kind: StepEventKind) -> bool;
-}
+                fn on_model_select(&self, ctx: &HookContext, event: ModelSelection<'_>) -> HookAction<ModelRef> {
+                    AgentHook::on_model_select(self, ctx, event)
+                }
 
-impl<H> DynAgentHook for H
-where
-    H: AgentHook,
-{
-    fn model_select(&self, ctx: &HookContext, event: ModelSelection<'_>) -> HookAction<ModelRef> {
-        self.on_model_select(ctx, event)
+                $(
+                    fn $on<$lt>(
+                        &$lt self,
+                        ctx: &$lt HookContext,
+                        event: $event,
+                    ) -> WasmBoxedFuture<$lt, $action> {
+                        Box::pin(AgentHook::$on(self, ctx, event))
+                    }
+                )+
+            }
+        };
     }
 
-    fn invalid_tool_call<'a>(
-        &'a self,
-        ctx: &'a HookContext,
-        event: &'a InvalidToolCallContext,
-    ) -> WasmBoxedFuture<'a, Option<InvalidToolCallAction>> {
-        Box::pin(self.on_invalid_tool_call(ctx, event))
-    }
-    for_each_boxed_hook_event!(erased_hook_forward);
-    fn observes(&self, kind: StepEventKind) -> bool {
-        AgentHook::observes(self, kind)
+    for_each_boxed_hook_event! {
+        'a;
+        on_run_start(RunStart<'a>) -> HookAction<Message>;
+        on_run_settled(RunSettled<'a>) -> ();
+        on_dispatch(DispatchEvent<'a>) -> DispatchAction;
+        on_outcome(OutcomeEvent<'a>) -> OutcomeAction;
+        on_completion_call(CompletionCallEvent<'a>) -> HookAction<RequestPatch>;
+        on_model_turn_finished(ModelTurnFinished<'a>) -> HookAction<RetryRequest>;
+        on_invalid_tool_call(&'a InvalidToolCallContext) -> Option<InvalidToolCallAction>;
+        on_text_delta(TextDelta<'a>) -> HookAction;
+        on_reasoning_delta(ReasoningDelta<'a>) -> HookAction;
+        on_tool_call_delta(ToolCallDelta<'a>) -> HookAction;
     }
 }
 
@@ -1121,7 +1078,7 @@ where
 /// Nested stacks preserve the same composition semantics.
 #[derive(Clone, Default)]
 pub struct HookStack {
-    hooks: Vec<Arc<dyn DynAgentHook>>,
+    hooks: Vec<Arc<dyn erased::Hook>>,
     /// The name of every hook ([`AgentHook::name`], else its type name),
     /// in registration order, nested stacks flattened: what an effect
     /// log's header records as the program.
@@ -1173,7 +1130,7 @@ impl HookStack {
         self.names.clone()
     }
 
-    fn observing(&self, kind: StepEventKind) -> impl Iterator<Item = &Arc<dyn DynAgentHook>> {
+    fn observing(&self, kind: StepEventKind) -> impl Iterator<Item = &Arc<dyn erased::Hook>> {
         self.hooks.iter().filter(move |hook| hook.observes(kind))
     }
 
@@ -1187,14 +1144,14 @@ impl HookStack {
 /// order and return the first action that is not `Continue`, without invoking
 /// the remaining hooks. An optional [`StepEventKind`] gates observation.
 macro_rules! stack_first_non_continue {
-    ($($on:ident, $erased:ident, $event:ident, $action:ty $(, $kind:ident)?;)+) => {
+    ($($on:ident, $event:ident, $action:ty $(, $kind:ident)?;)+) => {
         $(
             async fn $on(&self, ctx: &HookContext, event: $event<'_>) -> $action {
                 for hook in &self.hooks {
                     $(if !hook.observes(StepEventKind::$kind) {
                         continue;
                     })?
-                    let action = hook.$erased(ctx, event).await;
+                    let action = hook.$on(ctx, event).await;
                     if !matches!(action, HookAction::Continue) {
                         return action;
                     }
@@ -1213,7 +1170,7 @@ impl AgentHook for HookStack {
                 prompt: rewritten.as_ref().unwrap_or(event.prompt),
                 ..event
             };
-            match hook.run_start(ctx, current).await {
+            match hook.on_run_start(ctx, current).await {
                 HookAction::Continue => {}
                 HookAction::Apply(prompt) => rewritten = Some(prompt),
                 stop @ HookAction::Stop(_) => return stop,
@@ -1224,7 +1181,7 @@ impl AgentHook for HookStack {
 
     async fn on_run_settled(&self, ctx: &HookContext, event: RunSettled<'_>) {
         for hook in self.observing(StepEventKind::RunSettled) {
-            hook.run_settled(ctx, event).await;
+            hook.on_run_settled(ctx, event).await;
         }
     }
 
@@ -1239,7 +1196,7 @@ impl AgentHook for HookStack {
                 selected_model: selected.as_ref().unwrap_or(event.selected_model),
                 ..event
             };
-            match hook.model_select(ctx, current) {
+            match hook.on_model_select(ctx, current) {
                 HookAction::Continue => {}
                 HookAction::Apply(model) => selected = Some(model),
                 stop @ HookAction::Stop(_) => return stop,
@@ -1255,7 +1212,7 @@ impl AgentHook for HookStack {
     ) -> HookAction<RequestPatch> {
         let mut merged: Option<RequestPatch> = None;
         for hook in &self.hooks {
-            match hook.completion_call(ctx, event).await {
+            match hook.on_completion_call(ctx, event).await {
                 HookAction::Continue => {}
                 HookAction::Apply(patch) => {
                     merged = Some(match merged {
@@ -1273,10 +1230,10 @@ impl AgentHook for HookStack {
     }
 
     stack_first_non_continue! {
-        on_model_turn_finished, model_turn_finished, ModelTurnFinished, HookAction<RetryRequest>;
-        on_text_delta, text_delta, TextDelta, HookAction, TextDelta;
-        on_reasoning_delta, reasoning_delta, ReasoningDelta, HookAction, ReasoningDelta;
-        on_tool_call_delta, tool_call_delta, ToolCallDelta, HookAction, ToolCallDelta;
+        on_model_turn_finished, ModelTurnFinished, HookAction<RetryRequest>;
+        on_text_delta, TextDelta, HookAction, TextDelta;
+        on_reasoning_delta, ReasoningDelta, HookAction, ReasoningDelta;
+        on_tool_call_delta, ToolCallDelta, HookAction, ToolCallDelta;
     }
     async fn on_invalid_tool_call(
         &self,
@@ -1284,7 +1241,7 @@ impl AgentHook for HookStack {
         event: &InvalidToolCallContext,
     ) -> Option<InvalidToolCallAction> {
         for hook in &self.hooks {
-            if let Some(action) = hook.invalid_tool_call(ctx, event).await {
+            if let Some(action) = hook.on_invalid_tool_call(ctx, event).await {
                 return Some(action);
             }
         }
@@ -1298,22 +1255,16 @@ impl AgentHook for HookStack {
                 kind: patched.as_ref().unwrap_or(event.kind),
                 ..event
             };
-            let patch = match hook.dispatch(ctx, current).await {
-                DispatchAction::Proceed => continue,
-                DispatchAction::Deny(report) => Err(report),
-                DispatchAction::Patch(next) => {
-                    validate_dispatch_patch(ctx.output_tool().as_deref(), current.kind, &next)
-                        .map(|()| next)
-                }
-            };
-            match patch {
-                Ok(next) => patched = Some(next),
-                Err(report) => {
+            let action = hook.on_dispatch(ctx, current).await;
+            match action.checked(ctx, current.kind) {
+                DispatchAction::Proceed => {}
+                DispatchAction::Patch(next) => patched = Some(next),
+                denied @ DispatchAction::Deny(_) => {
                     // A skipped or refused result reports the last valid rewrite.
                     if let Some(kind) = patched {
                         ctx.salvage_patch(event.id, kind);
                     }
-                    return DispatchAction::Deny(report);
+                    return denied;
                 }
             }
         }
@@ -1328,7 +1279,7 @@ impl AgentHook for HookStack {
                 outcome: replaced.as_ref().unwrap_or(event.outcome),
                 ..event
             };
-            match hook.outcome(ctx, current).await {
+            match hook.on_outcome(ctx, current).await {
                 OutcomeAction::Proceed => {}
                 OutcomeAction::Replace(next) => {
                     if matches!(&next, Err(report) if report.kind == ErrorKind::Cancelled) {

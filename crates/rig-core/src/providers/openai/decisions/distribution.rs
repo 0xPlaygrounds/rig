@@ -48,17 +48,17 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Members<T> {
 }
 
 pub(super) fn decode_distribution<K: Ord, const N: usize>(
-    distribution: Option<&Distribution>,
+    distribution: Option<Distribution>,
     index: usize,
     aliases: [&str; N],
-    label: impl Fn(&str) -> Option<K>,
-    value: impl Fn(&Value) -> Option<K>,
+    label: impl Fn(String) -> Option<K>,
+    value: impl Fn(Value) -> Option<K>,
 ) -> Result<Option<BTreeMap<K, f64>>, ProviderError> {
     let error = |category| decode_error(&format!("answers[{index}].distribution"), category);
     let mut out = BTreeMap::new();
-    let mut insert = |key: Option<K>, probability: &Value| {
+    let mut insert = |key: Option<K>, probability: Value| {
         let key = key.ok_or_else(|| error("invalid_key"))?;
-        let p = number(probability).ok_or_else(|| error("expected_number"))?;
+        let p = number(&probability).ok_or_else(|| error("expected_number"))?;
         if out.insert(key, p).is_some() {
             return Err(error("duplicate_key"));
         }

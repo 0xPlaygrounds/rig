@@ -37,6 +37,7 @@ impl Supports<OpenAiChat> for AzureExt {
 /// The Chat Completions keys only Azure takes.
 #[derive(Clone, Copy, Debug)]
 pub struct AzureChat(());
+const CHAT: Schema<AzureChat> = Schema::new(AzureChat(()));
 
 impl Supports<AzureChat> for AzureExt {
     const SECTION: &'static str = openai::CHAT_API;
@@ -69,8 +70,7 @@ pub const WEB_SEARCH_OPTIONS: OptionKey<On<AzureExt>, WebSearchOptions> =
 /// `data_sources`: the data sources the model answers from
 /// (<https://learn.microsoft.com/en-us/azure/ai-foundry/openai/references/on-your-data>),
 /// each sent as given.
-pub const DATA_SOURCES: OptionKey<Schema<AzureChat>, Vec<Value>> =
-    OptionKey::new(AzureChat(()), &["data_sources"]);
+pub const DATA_SOURCES: OptionKey<Schema<AzureChat>, Vec<Value>> = CHAT.option(&["data_sources"]);
 
 impl Supports<OpenAiReply> for AzureExt {
     const SECTION: &'static str = SHARED;
@@ -82,7 +82,7 @@ impl Supports<OpenAiReply> for AzureExt {
 pub mod reply {
     use serde_json::Value;
 
-    use super::{AzureChat, AzureExt};
+    use super::{AzureChat, AzureExt, CHAT};
     use crate::completion::{ExtraKey, On, Schema};
     use crate::providers::openai::extension::reply as openai;
     use crate::providers::openai::extension::{CompletionTokensDetails, PromptTokensDetails};
@@ -102,11 +102,11 @@ pub mod reply {
     /// `prompt_filter_results`: the content filter's verdicts on the
     /// prompt, one per prompt.
     pub const PROMPT_FILTER_RESULTS: ExtraKey<Schema<AzureChat>, Vec<Value>> =
-        ExtraKey::new(AzureChat(()), &["prompt_filter_results"]);
+        CHAT.extra(&["prompt_filter_results"]);
     /// The first choice's `content_filter_results`: the content filter's
     /// verdict on it.
     pub const CONTENT_FILTER_RESULTS: ExtraKey<Schema<AzureChat>, Value> =
-        ExtraKey::new(AzureChat(()), &["choices", "0", "content_filter_results"]);
+        CHAT.extra(&["choices", "0", "content_filter_results"]);
 }
 
 #[cfg(test)]

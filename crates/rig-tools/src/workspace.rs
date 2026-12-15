@@ -186,7 +186,7 @@ pub trait Workspace: Send + Sync + fmt::Debug + 'static {
     /// size and change time (its hash when [`stat`](Self::stat) cannot tell
     /// the time). [`Local`] hears of changes from the system instead.
     fn watch(self: Arc<Self>, root: &Path, recursive: bool, listing: Listing) -> io::Result<Watch> {
-        crate::watch::poll(self, root, recursive, listing)
+        crate::watch::poll_every(self, root, recursive, listing, crate::watch::EVERY)
     }
 }
 
@@ -346,35 +346,36 @@ impl Endings {
         if memchr::memchr(b'\r', bytes).is_none() {
             return Self::Lf;
         }
-        let (mut crlf, mut lf) = (0usize, 0usize);
-        for at in memchr::memchr_iter(b'\n', bytes) {
-            if at > 0 && bytes.get(at - 1) == Some(&b'\r') {
-                crlf += 1;
+        let mut endings = memchr::memchr_iter(b'\n', bytes).map(|at| {
+            if bytes.split_at(at).0.ends_with(b"\r") {
+                Self::Crlf
             } else {
-                lf += 1;
+                Self::Lf
             }
-        }
-        match (crlf, lf) {
-            (0, _) => Self::Lf,
-            (_, 0) => Self::Crlf,
-            _ => Self::Mixed,
+        });
+        let first = endings.next().unwrap_or(Self::Lf);
+        if endings.all(|end| end == first) {
+            first
+        } else {
+            Self::Mixed
         }
     }
+}
+
+/// Byte range of up to `count` lines starting at `first` (from 1), including their endings.
+pub(crate) fn line_range(text: &str, first: usize, count: usize) -> std::ops::Range<usize> {
+    let mut lines = text.split_inclusive('\n').map(str::len);
+    let start: usize = lines.by_ref().take(first.saturating_sub(1)).sum();
+    start..start + lines.take(count).sum::<usize>()
 }
 
 impl Excerpt {
     /// Lines `first` (from 1) on, at most `count` of them, of `text`, the
     /// whole file, kept whole too when it is small.
     pub fn of(text: &str, first: usize, count: usize) -> Self {
-        let start = text
-            .split_inclusive('\n')
-            .take(first.saturating_sub(1))
-            .map(str::len)
-            .sum();
-        let rest = text.get(start..).unwrap_or_default();
-        let len = rest.split_inclusive('\n').take(count).map(str::len).sum();
+        let range = line_range(text, first, count);
         Self {
-            text: rest.get(..len).unwrap_or_default().to_owned(),
+            text: text.get(range).unwrap_or_default().to_owned(),
             total: text.lines().count(),
             hash: content_hash(text.as_bytes()),
             whole: (text.len() <= MAX_BYTES).then(|| text.to_owned()),
@@ -466,7 +467,11 @@ impl dyn Workspace {
     /// only its size, when it is too large to read; empty, with no state,
     /// when it is no regular file or could not be read.
     pub(crate) fn previous(&self, path: &Path) -> Option<Previous> {
-        Previous::read(self.read(path, MAX_FILE_BYTES))
+        match self.read(path, MAX_FILE_BYTES) {
+            Ok(contents) => Some(Previous::read(contents)),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(_) => Some(Previous::Unknown),
+        }
     }
 }
 
@@ -621,6 +626,15 @@ impl From<Arc<dyn Workspace>> for Root {
 }
 
 impl Root {
+    /// Pair the checked path with the workspace that admitted it for blocking I/O.
+    pub(crate) fn plan(
+        &self,
+        path: &str,
+    ) -> Result<(Arc<dyn Workspace>, PathBuf), ToolExecutionError> {
+        let resolved = self.place(path)?;
+        Ok((self.workspace.clone(), resolved))
+    }
+
     /// `path` resolved against the base, as `<dyn Workspace>::resolve` does.
     pub fn resolve(&self, path: &str) -> PathBuf {
         self.workspace.resolve(self.base.as_deref(), path)
@@ -794,10 +808,7 @@ impl Workspace for Local {
         args: &[OsString],
         how: Spawn,
     ) -> io::Result<Process> {
-        match dir {
-            Some(dir) => launcher.clone().in_dir(dir).spawn(program, args, how),
-            None => launcher.spawn(program, args, how),
-        }
+        launcher.spawn_in(dir.or(launcher.cwd.as_deref()), program, args, how, false)
     }
 
     /// The system's file events under `root`, gathered into a batch until
@@ -805,7 +816,7 @@ impl Workspace for Local {
     /// [`files`](Workspace::files) lists with `listing`. A `root` that
     /// does not exist yet is looked at every second, as the default does.
     fn watch(self: Arc<Self>, root: &Path, recursive: bool, listing: Listing) -> io::Result<Watch> {
-        crate::watch::notified(root, recursive, listing)
+        crate::watch::notified_every(root, recursive, listing, crate::watch::EVERY)
     }
 }
 

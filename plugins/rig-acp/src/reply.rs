@@ -11,33 +11,36 @@ use tokio::sync::watch;
 /// else, once dropped, with what it was made to answer then, so no request
 /// is left unanswered, however the session or the router ended.
 pub(crate) struct Reply<T: JsonRpcResponse> {
-    pending: Mutex<Option<(Responder<T>, Result<T, Error>)>>,
-    _held: Option<Held>,
+    pending: Mutex<Option<Responder<T>>>,
+    fallback: fn() -> Result<T, Error>,
+    _held: Option<watch::Receiver<()>>,
 }
 
 impl<T: JsonRpcResponse> Reply<T> {
     /// Owed until sent; dropped unanswered, an error says the session ended.
     pub(crate) fn new(responder: Responder<T>) -> Self {
-        Self::owed(responder, Err(ended()), None)
+        Self {
+            pending: Mutex::new(Some(responder)),
+            fallback: || {
+                Err(error(
+                    Error::internal_error(),
+                    "the session ended before it answered",
+                ))
+            },
+            _held: None,
+        }
     }
 
-    /// Owed until sent, counted in `held` meanwhile; dropped unanswered, it
-    /// answers `unanswered`.
-    pub(crate) fn owed(
-        responder: Responder<T>,
-        unanswered: Result<T, Error>,
-        held: Option<Held>,
-    ) -> Self {
-        Self {
-            pending: Mutex::new(Some((responder, unanswered))),
-            _held: held,
-        }
+    /// Hold a subscription until the responder is called, even on drop.
+    pub(crate) fn hold(mut self, held: watch::Receiver<()>) -> Self {
+        self._held = Some(held);
+        self
     }
 
     /// Answers with `result`, unless answered already.
     pub(crate) fn send(&self, result: Result<T, Error>) {
         let mut slot = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((responder, _)) = slot.take() {
+        if let Some(responder) = slot.take() {
             responder.respond_with_result(result).ok();
         }
     }
@@ -49,52 +52,18 @@ impl<T: JsonRpcResponse> Drop for Reply<T> {
             .pending
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some((responder, fallback)) = slot.take() {
-            responder.respond_with_result(fallback).ok();
+        if let Some(responder) = slot.take() {
+            responder.respond_with_result((self.fallback)()).ok();
         }
     }
 }
 
-/// Why a request was answered as its session or the router ended.
-pub(crate) fn ended() -> Error {
-    error(
-        Error::internal_error(),
-        "the session ended before it answered",
-    )
-}
-
-/// How many requests are owed, each counted by a [`Held`] while it is.
-#[derive(Clone)]
-pub(crate) struct Pending(watch::Sender<usize>);
-
-impl Pending {
-    pub(crate) fn new() -> Self {
-        Self(watch::Sender::new(0))
-    }
-
-    /// Counts one more until the [`Held`] is dropped.
-    pub(crate) fn hold(&self) -> Held {
-        self.0.send_modify(|count| *count += 1);
-        Held(self.0.clone())
-    }
-
-    /// Whether none is owed.
-    pub(crate) fn is_none(&self) -> bool {
-        *self.0.borrow() == 0
-    }
-
-    /// Done once none is owed.
-    pub(crate) async fn none(&self) {
-        self.0.subscribe().wait_for(|count| *count == 0).await.ok();
-    }
-}
-
-/// One owed request of a [`Pending`].
-pub(crate) struct Held(watch::Sender<usize>);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.0.send_modify(|count| *count = count.saturating_sub(1));
+impl Reply<acp::CloseSessionResponse> {
+    /// Closing succeeds however the session or router ends.
+    pub(crate) fn close(responder: Responder<acp::CloseSessionResponse>) -> Self {
+        let mut reply = Self::new(responder);
+        reply.fallback = || Ok(acp::CloseSessionResponse::new());
+        reply
     }
 }
 

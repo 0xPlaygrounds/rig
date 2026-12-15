@@ -32,12 +32,6 @@ pub(crate) enum Paste {
 #[derive(Component)]
 pub(crate) struct Pasted(Result<Paste, String>);
 
-impl From<Result<Paste, String>> for Pasted {
-    fn from(pasted: Result<Paste, String>) -> Self {
-        Self(pasted)
-    }
-}
-
 /// Reads the clipboard off the main thread, its image saved into
 /// `directory`, else its text, starting each reader as `launcher` says,
 /// for the editor `editor`: a [`RequestOf`] it, which goes with it.
@@ -55,7 +49,7 @@ pub(crate) fn paste(
     });
     let read = async move {
         let failed = |failure| Err(format!("Could not read the clipboard: {failure}."));
-        read.await.unwrap_or_else(failed)
+        Pasted(read.await.unwrap_or_else(failed))
     };
     let pool = IoTaskPool::get_or_init(TaskPool::default);
     let running = Running::spawn_into::<Pasted, _>(pool, wake, read);
@@ -97,12 +91,6 @@ fn read_either(
 #[derive(Component)]
 pub(crate) struct CopyMissed(Option<io::Error>);
 
-impl From<Option<io::Error>> for CopyMissed {
-    fn from(missed: Option<io::Error>) -> Self {
-        Self(missed)
-    }
-}
-
 /// Puts each text copied to the clipboard in this machine's clipboard too,
 /// off the main thread, as the terminal may ignore the escape code that
 /// copies it.
@@ -120,7 +108,7 @@ pub(crate) fn copy_to_system(
         let text = text.clone();
         let copy = blocking(move || Ok(clipboard::write_text(&launcher, &text)));
         let copy = async move {
-            match copy.await {
+            CopyMissed(match copy.await {
                 Ok(Err(failure)) if failure.kind() == ErrorKind::NotFound => Some(failure),
                 Ok(Err(failure)) if failure.kind() == ErrorKind::Unsupported => None,
                 Ok(Err(failure)) => {
@@ -132,7 +120,7 @@ pub(crate) fn copy_to_system(
                     None
                 }
                 Ok(Ok(())) => None,
-            }
+            })
         };
         let running = Running::spawn_into::<CopyMissed, _>(pool, &wake, copy);
         commands.spawn((Name::new("rig-tui: copy"), running));
@@ -205,7 +193,7 @@ pub(crate) fn paste_text(editor: &mut Editor, text: &str) {
 /// Types `path` as a [`Reference`] at the cursor, after a space when the
 /// text before it does not end in whitespace, so it is a token of its own.
 pub(crate) fn type_path(editor: &mut Editor, path: &Path) {
-    let before = editor.text().get(..editor.cursor()).unwrap_or_default();
+    let before = editor.before();
     let space = if before.is_empty() || before.ends_with(char::is_whitespace) {
         ""
     } else {
@@ -222,14 +210,14 @@ pub(crate) fn type_path(editor: &mut Editor, path: &Path) {
 /// `file://` URL, percent-decoded. Empty unless every part is one.
 pub(crate) fn dropped_images(text: &str) -> Vec<PathBuf> {
     let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let lines: Vec<String> = lines.map(unquoted).collect();
-    [lines, words(text)]
-        .into_iter()
-        .find_map(|parts| {
-            let images: Option<Vec<PathBuf>> = parts.iter().map(|it| image_file(it)).collect();
-            images.filter(|images| !images.is_empty())
-        })
-        .unwrap_or_default()
+    let images: Option<Vec<_>> = lines.map(|line| image_file(&unquoted(line))).collect();
+    images.unwrap_or_else(|| {
+        words(text)
+            .iter()
+            .map(|word| image_file(word))
+            .collect::<Option<_>>()
+            .unwrap_or_default()
+    })
 }
 
 /// `path` without the quotes around it, else unescaped.

@@ -19,10 +19,9 @@ use serde_json::{Map, Value, json};
 use crate::completion::{FinishReason, Usage, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::message::{DocumentRange, Source, SourceLocation, ToolName};
-use crate::operation::{Block, CallFragment, Completion, Finish};
-use crate::providers::internal::set_fields;
-use crate::providers::internal::wire;
+use crate::message::{DocumentRange, Source, SourceLocation};
+use crate::operation::{Block, Completion, Finish};
+use crate::providers::internal::{chat, object, set_fields, wire};
 use crate::wire::document::list;
 use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 
@@ -68,10 +67,10 @@ impl MessagesEvent {
     }
 
     /// The block or delta under `key`, which must name its `type`.
-    fn item(&self, key: &str) -> Result<(usize, &Map<String, Value>), ProviderError> {
+    fn item(&self, key: &str) -> Result<(usize, &str, &Map<String, Value>), ProviderError> {
         match self.fields.get(key) {
-            Some(Value::Object(item)) if item.get("type").is_some_and(Value::is_string) => {
-                Ok((self.index()?, item))
+            Some(Value::Object(item)) if let Some(Value::String(kind)) = item.get("type") => {
+                Ok((self.index()?, kind, item))
             }
             _ => Err(ProviderError::Response(format!(
                 "Anthropic `{}` carries no `{key}` with a string `type`",
@@ -108,8 +107,7 @@ fn merge_delta(item: &mut Value, kind: &str, delta: &Map<String, Value>) {
 /// Anthropic's usage counters, read leniently.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Counts {
-    uncached: Option<u64>,
-    /// The counters the provider reports directly, without the two sums.
+    /// As reported: input excludes cache reads and writes until `usage`.
     reported: Usage,
     /// Five-minute and one-hour writes, when the latest split is valid.
     split: Option<(u64, u64)>,
@@ -119,20 +117,23 @@ impl Counts {
     /// Delta counters replace earlier readings. Only the input count uses
     /// zero as a gateway's placeholder for the start value.
     fn update(&mut self, usage: &Value, initial: bool) {
-        let count = |pointer: &str| usage.at(pointer)?.as_u64_lenient();
-        if let Some(input) = count("/input_tokens").filter(|n| initial || *n != 0) {
-            self.uncached = Some(input);
+        if let Some(input) = usage.u64("input_tokens").filter(|n| initial || *n != 0) {
+            self.reported.input_tokens = Some(input);
         }
         let reported = &mut self.reported;
-        reported.output_tokens = count("/output_tokens").or(reported.output_tokens);
-        reported.cached_input_tokens =
-            count("/cache_read_input_tokens").or(reported.cached_input_tokens);
-        reported.cache_creation_input_tokens =
-            count("/cache_creation_input_tokens").or(reported.cache_creation_input_tokens);
-        reported.reasoning_tokens =
-            count("/output_tokens_details/thinking_tokens").or(reported.reasoning_tokens);
+        reported.output_tokens = usage.u64("output_tokens").or(reported.output_tokens);
+        reported.cached_input_tokens = usage
+            .u64("cache_read_input_tokens")
+            .or(reported.cached_input_tokens);
+        reported.cache_creation_input_tokens = usage
+            .u64("cache_creation_input_tokens")
+            .or(reported.cache_creation_input_tokens);
+        reported.reasoning_tokens = usage
+            .get("output_tokens_details")
+            .and_then(|details| details.u64("thinking_tokens"))
+            .or(reported.reasoning_tokens);
         // A malformed split supersedes earlier readings, leaving writes unpriced.
-        if let Some(split) = usage.at("/cache_creation") {
+        if let Some(split) = usage.get("cache_creation").filter(|split| !split.is_null()) {
             let tokens = |key: &str| split.get(key)?.as_u64();
             self.split =
                 tokens("ephemeral_5m_input_tokens").zip(tokens("ephemeral_1h_input_tokens"));
@@ -143,18 +144,14 @@ impl Counts {
     /// both input and output are known. Overflow fails the reply.
     fn usage(&self) -> Result<Usage, ProviderError> {
         let mut usage = self.reported;
-        if let Some(uncached) = self.uncached {
-            let input = token_sum([
+        if let Some(uncached) = usage.input_tokens {
+            usage.input_tokens = Some(token_sum([
                 uncached,
                 usage.cached_input_tokens.unwrap_or(0),
                 usage.cache_creation_input_tokens.unwrap_or(0),
-            ])?;
-            usage.input_tokens = Some(input);
-            if let Some(output) = usage.output_tokens {
-                usage.total_tokens = Some(token_sum([input, output])?);
-            }
+            ])?);
         }
-        Ok(usage)
+        chat::with_total(usage)
     }
 
     /// What the cache writes cost at `(input_rate, cache_write_rate)` by their
@@ -276,23 +273,23 @@ enum Open {
 /// A streamed input replaces the initial value. Only client tools default
 /// a missing or null input to an empty object.
 fn settle_input(item: &mut Value, json: &str, call: bool) -> bool {
-    if !json.is_empty() {
-        match crate::json_utils::parse_tool_arguments(json) {
-            Ok(input @ Value::Object(_)) => {
-                crate::operation::completion::merge(item, &set_fields([("input", Some(input))]));
-                return true;
-            }
-            Ok(Value::Null) if call => {}
-            _ => return false,
-        }
-    } else {
+    let input = if json.is_empty() {
         match item.get("input") {
             None if !call => return true,
-            None | Some(Value::Null) if call => {}
+            None | Some(Value::Null) if call => json!({}),
             input => return input.is_some_and(Value::is_object),
         }
+    } else {
+        match crate::json_utils::parse_tool_arguments(json) {
+            Ok(input @ Value::Object(_)) => input,
+            Ok(Value::Null) if call => json!({}),
+            _ => return false,
+        }
+    };
+    // A nameless client call has no item and the writer drops it.
+    if let Value::Object(block) = item {
+        block.insert("input".to_owned(), input);
     }
-    crate::operation::completion::merge(item, &set_fields([("input", Some(json!({})))]));
     true
 }
 
@@ -304,7 +301,7 @@ fn settle_input(item: &mut Value, json: &str, call: bool) -> bool {
 struct Replays {
     /// Every accepted start at each wire index. Complete starts are compared
     /// because a gateway may reuse both wire indexes and tool ids.
-    started: BTreeMap<usize, Vec<Value>>,
+    started: BTreeMap<usize, Vec<Map<String, Value>>>,
     reconnecting: bool,
     /// Closed blocks a reconnecting gateway is replaying.
     replayed: BTreeSet<usize>,
@@ -319,21 +316,17 @@ impl Replays {
         !std::mem::replace(&mut self.message_started, true)
     }
 
-    /// Record a new start, returning its stored fields. Only a closed
-    /// index can be replayed after a reconnect.
-    fn start(&mut self, index: usize, block: &Map<String, Value>, closed: bool) -> Option<&Value> {
+    /// Only a closed index can be replayed after a reconnect.
+    fn start(&mut self, index: usize, block: &Map<String, Value>, closed: bool) -> bool {
         let starts = self.started.entry(index).or_default();
-        if closed
-            && self.reconnecting
-            && starts.iter().any(|start| start.as_object() == Some(block))
-        {
+        if closed && self.reconnecting && starts.contains(block) {
             self.replayed.insert(index);
-            return None;
+            return false;
         }
         self.replayed.remove(&index);
         self.reconnecting = false;
-        starts.push(Value::Object(block.clone()));
-        starts.last()
+        starts.push(block.clone());
+        true
     }
 }
 
@@ -381,16 +374,21 @@ impl MessagesDecoder {
         &mut self,
         index: usize,
         fields: Map<String, Value>,
+        whole: bool,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
+        // No later envelope can replay a whole message. A reconnect already
+        // under way can still replay a block that preceded the message.
         if self.open.contains_key(&index) {
             return Ok(());
         }
-        let Some(block) = self.replays.start(index, &fields, true) else {
+        if whole && !self.replays.reconnecting {
+            self.replays.replayed.remove(&index);
+        } else if !self.replays.start(index, &fields, true) {
             return Ok(());
-        };
+        }
         let item = Value::Object(fields);
-        let kind = block.str("type").unwrap_or_default();
+        let kind = item.str("type").unwrap_or_default();
         // A leading `fallback` names the model that took over; one after
         // output began is a fallback rig cannot represent (pi's rule).
         if kind == "fallback" && self.opened {
@@ -406,22 +404,8 @@ impl MessagesDecoder {
             },
             "tool_use" => {
                 self.open.insert(index, Open::Call(String::new()));
-                let id = block.str("id").unwrap_or_default();
-                let input = block.get("input").cloned().unwrap_or_default();
-                match ToolName::new(block.str("name").unwrap_or_default()) {
-                    Ok(name) => {
-                        let id = out.call_id(id);
-                        out.open(index, Block::Call { id, name }, item)?;
-                    }
-                    // A nameless call: the writer drops it with a warning.
-                    Err(_) => out.fragment(
-                        Some(index),
-                        CallFragment {
-                            id: Some(id),
-                            ..CallFragment::default()
-                        },
-                    )?,
-                }
+                let input = item.get("input").cloned().unwrap_or_default();
+                chat::open_call(out, index, item, |item| item.str("name"))?;
                 // A whole reply states the input on the block; a stream
                 // streams it, and the fragments win.
                 return out.announce(index, input);
@@ -433,18 +417,18 @@ impl MessagesDecoder {
             }
         };
         self.open.insert(index, Open::Content);
-        out.open(index, opened, item)?;
+        out.open(index, opened, Value::Null)?;
         if kind == "text" {
-            for citation in block.arr("citations").iter().filter_map(citation_of) {
+            for citation in item.arr("citations").iter().filter_map(citation_of) {
                 out.cite(index, citation);
             }
         }
         if kind != "redacted_thinking"
-            && let Some(text) = block.str(kind)
+            && let Some(text) = item.str(kind)
         {
             out.push(index, text)?;
         }
-        Ok(())
+        out.edit(index, |slot| *slot = item)
     }
 
     /// Apply a delta to the open block at `index`: text and reasoning grow
@@ -454,16 +438,13 @@ impl MessagesDecoder {
     fn delta(
         &mut self,
         index: usize,
+        kind: &str,
         delta: &Map<String, Value>,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
         if self.replays.replayed.contains(&index) {
             return Ok(());
         }
-        let kind = delta
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         // The fragment a block is built from must be text.
         let fragment = |key: &str| {
             delta.get(key).and_then(Value::as_str).ok_or_else(|| {
@@ -473,7 +454,7 @@ impl MessagesDecoder {
         if !self.replays.started.contains_key(&index)
             && let Some(block) = implicit_block(kind)
         {
-            self.start(index, block, out)?;
+            self.start(index, block, false, out)?;
         }
         match kind {
             "text_delta" => out.push(index, fragment("text")?)?,
@@ -518,6 +499,15 @@ impl MessagesDecoder {
         let Some(open) = self.open.remove(&index) else {
             return out.finish(index);
         };
+        self.settle(index, open, out)
+    }
+
+    fn settle(
+        &self,
+        index: usize,
+        open: Open,
+        out: &mut Out<'_, Completion>,
+    ) -> Result<(), ProviderError> {
         let mut complete = true;
         out.edit(index, |item| {
             let kept = match &open {
@@ -547,19 +537,26 @@ impl MessagesDecoder {
     }
 
     /// Note the metadata a whole message or `message_start` states.
-    fn metadata(&mut self, message: &Value) {
+    fn metadata(&mut self, message: &mut Value) {
         self.counts = Counts::default();
         if let Some(usage) = message.get("usage") {
             self.counts.update(usage, true);
         }
-        self.message_id = message.str("id").map(str::to_owned);
-        self.response_model = message.str("model").map(str::to_owned);
-        self.note_container(message.get("container"));
+        let mut string = |key: &str| match message.get_mut(key)? {
+            Value::String(text) => Some(std::mem::take(text)),
+            _ => None,
+        };
+        self.message_id = string("id");
+        self.response_model = string("model");
+        self.note_container(message);
     }
 
-    fn note_container(&mut self, container: Option<&Value>) {
-        if let Some(container) = container.filter(|value| !value.is_null()) {
-            self.container = Some(container.clone());
+    fn note_container(&mut self, message: &mut Value) {
+        if let Some(container) = message
+            .get_mut("container")
+            .filter(|value| !value.is_null())
+        {
+            self.container = Some(container.take());
         }
     }
 
@@ -576,20 +573,17 @@ impl MessagesDecoder {
     ) -> Result<Flow, ProviderError> {
         let (reason, error) = stop_reason.map_or((None, None), |reason| finish_of(reason, details));
         let cut = reason.as_ref().is_some_and(FinishReason::truncated_output);
-        let open: Vec<_> = self
-            .open
-            .iter()
-            .filter_map(|(&index, block)| match block {
-                Open::Call(json) if cut || !crate::json_utils::is_whole_object(json) => None,
-                _ => Some(index),
-            })
-            .collect();
-        for index in open {
-            self.stop(index, &mut out)?;
+        for (index, block) in std::mem::take(&mut self.open) {
+            if let Open::Call(json) = &block
+                && (cut || !crate::json_utils::is_whole_object(json))
+            {
+                continue;
+            }
+            self.settle(index, block, &mut out)?;
         }
-        if let Some(container) = &self.container {
+        if let Some(container) = self.container.take() {
             let index = out.fresh_index();
-            let item = json!({ "type": "container", "container": container });
+            let item = object! { "type": "container", "container": container };
             out.whole(index, Block::Opaque { replay: true }, item, "")?;
         }
         let mut counted = self.counts.usage()?;
@@ -605,8 +599,8 @@ impl MessagesDecoder {
         Ok(out.end(Finish {
             usage: counted,
             reason,
-            response_id: self.message_id.clone(),
-            model: self.response_model.clone(),
+            response_id: self.message_id.take(),
+            model: self.response_model.take(),
             error,
         }))
     }
@@ -619,12 +613,8 @@ impl MessagesDecoder {
         mut message: Value,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        self.metadata(&message);
-        let content = match message.get_mut("content").map(Value::take) {
-            Some(Value::Array(content)) => content,
-            _ => Vec::new(),
-        };
-        for (index, block) in content.into_iter().enumerate() {
+        self.metadata(&mut message);
+        for (index, block) in chat::take_array(&mut message, "content").enumerate() {
             let block = match block {
                 Value::Object(block) if block.get("type").is_some_and(Value::is_string) => block,
                 _ => {
@@ -633,7 +623,7 @@ impl MessagesDecoder {
                     )));
                 }
             };
-            self.start(index, block, &mut out)?;
+            self.start(index, block, true, &mut out)?;
             self.stop(index, &mut out)?;
         }
         self.end(message.str("stop_reason"), message.get("stop_details"), out)
@@ -665,7 +655,7 @@ impl Decoder<Completion> for MessagesDecoder {
 
     fn decode(
         &mut self,
-        event: MessagesEvent,
+        mut event: MessagesEvent,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event.kind() {
@@ -673,7 +663,7 @@ impl Decoder<Completion> for MessagesDecoder {
             // A `message_start` without a message body (a Bedrock-compatible
             // gateway sends one) is a no-op.
             "message_start" => {
-                if let Some(message) = event.fields.get("message").filter(|m| m.is_object())
+                if let Some(message) = event.fields.get_mut("message").filter(|m| m.is_object())
                     && self.replays.message_start()
                 {
                     self.metadata(message);
@@ -686,26 +676,29 @@ impl Decoder<Completion> for MessagesDecoder {
                 }
             }
             "content_block_start" => {
-                let (index, block) = event.item("content_block")?;
-                self.start(index, block.clone(), &mut out)?;
+                let (index, ..) = event.item("content_block")?;
+                if let Some(Value::Object(block)) = event.fields.get_mut("content_block") {
+                    self.start(index, std::mem::take(block), false, &mut out)?;
+                }
             }
             "content_block_delta" => {
-                let (index, delta) = event.item("delta")?;
-                self.delta(index, delta, &mut out)?;
+                let (index, kind, delta) = event.item("delta")?;
+                self.delta(index, kind, delta, &mut out)?;
             }
             "content_block_stop" => self.stop(event.index()?, &mut out)?,
             "message_delta" => {
-                let delta = event.fields.get("delta");
-                self.note_container(delta.and_then(|delta| delta.get("container")));
                 let usage = event.fields.get("usage");
                 if let Some(usage) = usage {
                     self.counts.update(usage, false);
                 }
-                if let Some(reason) = delta.and_then(|delta| delta.str("stop_reason")) {
-                    let details = delta.and_then(|delta| delta.get("stop_details"));
-                    return self.end(Some(reason), details, out);
+                let reported = usage.is_some();
+                if let Some(delta) = event.fields.get_mut("delta") {
+                    self.note_container(delta);
+                    if let Some(reason) = delta.str("stop_reason") {
+                        return self.end(Some(reason), delta.get("stop_details"), out);
+                    }
                 }
-                if usage.is_some() {
+                if reported {
                     self.report(&mut out);
                 }
             }

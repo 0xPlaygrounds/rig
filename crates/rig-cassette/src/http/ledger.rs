@@ -149,20 +149,6 @@ pub(crate) struct Sent<'a> {
     pub(crate) body: &'a [u8],
 }
 
-/// Append a line to `target` for each resource a whole reply with `status`
-/// and `body` to `request` created; nothing for a reply that is not a
-/// success.
-pub(crate) fn record_created(
-    target: &Arc<LedgerTarget>,
-    request: Sent<'_>,
-    status: u16,
-    body: &[u8],
-) {
-    if let Some(ledger) = ReplyLedger::start(target.clone(), request, status, None) {
-        ledger.finish(body);
-    }
-}
-
 /// The ledger of one successful reply to a request that can create a
 /// resource. A framed stream is read frame by frame as its chunks arrive
 /// ([`push`](Self::push)), an event stream by event and JSON lines by record,
@@ -228,25 +214,24 @@ impl ReplyLedger {
     /// The reply ended with `body`: write what a body read whole created, or
     /// what a stream's last frame created when the stream ended before that
     /// frame's end; its other frames were written as they completed.
-    pub(crate) fn finish(mut self, body: &[u8]) {
-        let documents = match &mut self.frames {
-            Frames::Whole => response_documents(body),
+    pub(crate) fn finish<'a>(mut self, body: impl FnOnce() -> &'a [u8]) {
+        let write = |document| self.resources.entry(&self.target, document);
+        let entries: Vec<_> = match &mut self.frames {
+            Frames::Whole => documents(body()).filter_map(write).collect(),
             Frames::Events(framer) => framer
                 .finish_recording()
                 .events
                 .into_iter()
                 .filter_map(|(event, _)| serde_json::from_str(&event.data).ok())
+                .filter_map(write)
                 .collect(),
             Frames::Lines(framer) => framer
                 .finish()
                 .and_then(|line| serde_json::from_slice(&line).ok())
+                .and_then(write)
                 .into_iter()
                 .collect(),
         };
-        let entries: Vec<_> = documents
-            .into_iter()
-            .filter_map(|document| self.resources.entry(&self.target, document))
-            .collect();
         append(&self.target.path, &entries);
     }
 }
@@ -272,8 +257,7 @@ pub fn created_resources(
     let Some(mut resources) = Creations::for_request(provider, method, path, request_body) else {
         return Vec::new();
     };
-    response_documents(response_body)
-        .into_iter()
+    documents(response_body)
         .filter_map(|document| resources.take(provider, origin, "", document))
         .collect()
 }
@@ -387,18 +371,25 @@ fn delete_url(kind: ResourceKind, origin: &str, path: &str, id: &str) -> String 
 /// The JSON documents of a recorded reply body: the body itself, each line
 /// of an NDJSON stream, or each SSE event's data.
 pub fn response_documents(body: &[u8]) -> Vec<Value> {
-    if let Ok(value) = serde_json::from_slice(body) {
-        return vec![value];
-    }
-    let framing = match body.trim_ascii_start().first() {
-        Some(b'{' | b'[') => Framing::Ndjson,
-        _ => Framing::Sse,
-    };
-    let frames = framing.split(body);
-    frames
-        .iter()
-        .filter_map(|frame| serde_json::from_slice(frame.as_bytes()).ok())
-        .collect()
+    documents(body).collect()
+}
+
+/// Inspect each document without retaining the decoded trees of earlier frames.
+pub(super) fn documents(body: &[u8]) -> impl Iterator<Item = Value> {
+    let whole = serde_json::from_slice(body).ok();
+    let frames = whole.is_none().then(|| {
+        let framing = match body.trim_ascii_start().first() {
+            Some(b'{' | b'[') => Framing::Ndjson,
+            _ => Framing::Sse,
+        };
+        framing.split(body)
+    });
+    whole.into_iter().chain(
+        frames
+            .into_iter()
+            .flatten()
+            .filter_map(|frame| serde_json::from_slice(frame.as_bytes()).ok()),
+    )
 }
 
 /// The credential for `provider` from its usual environment variable, with

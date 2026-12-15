@@ -36,7 +36,7 @@ struct SearchIndex {
 
 impl SearchIndex {
     async fn get_search_index<C: Send + Sync>(
-        collection: mongodb::Collection<C>,
+        collection: &mongodb::Collection<C>,
         index_name: &str,
     ) -> Result<SearchIndex, VectorStoreError> {
         collection
@@ -177,10 +177,11 @@ fn search_pipeline(
     (index_name, path): (&str, &str),
     (limit, candidates): (u32, Option<u32>),
     query_vector: Vec<f64>,
-    req: &VectorSearchRequest<MongoDbSearchFilter>,
+    req: VectorSearchRequest<MongoDbSearchFilter>,
     project_stage: Document,
 ) -> Vec<Document> {
-    let filter = req.filter().cloned().map(MongoDbSearchFilter::into_inner);
+    let threshold = req.threshold();
+    let filter = req.into_filter().map(|filter| filter.0);
     let mut search = doc! {
         "index": index_name,
         "path": path,
@@ -191,7 +192,6 @@ fn search_pipeline(
     };
     search.extend(candidates.map(|candidates| ("numCandidates".to_owned(), candidates.into())));
     let score = doc! { "$addFields": { "score": { "$meta": "vectorSearchScore" } } };
-    let threshold = req.threshold();
     let reaches = threshold.map(|least| doc! { "$match": { "score": { "$gte": least } } });
     let stages = [doc! { "$vectorSearch": search }, score].into_iter();
     stages.chain(reaches).chain([project_stage]).collect()
@@ -262,7 +262,7 @@ where
             .client()
             .append_metadata(driver_info)
             .map_err(VectorStoreError::datastore)?;
-        let search_index = SearchIndex::get_search_index(collection.clone(), index_name).await?;
+        let search_index = SearchIndex::get_search_index(&collection, index_name).await?;
 
         if !search_index.queryable {
             return Err(VectorStoreError::DatastoreError(
@@ -341,10 +341,6 @@ impl SearchFilter for MongoDbSearchFilter {
 }
 
 impl MongoDbSearchFilter {
-    fn into_inner(self) -> Document {
-        self.0
-    }
-
     pub fn gte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
         let key = key.into();
         Self(doc! { key: { "$gte": value } })
@@ -411,7 +407,7 @@ where
         let bounds = search_bounds(&self.search_params, req.samples())?;
         let prompt_embedding = self.model.embed_text(req.query()).await?;
         let search = (self.index_name.as_str(), self.embedded_field.as_str());
-        let pipeline = search_pipeline(search, bounds, prompt_embedding.vec, &req, projection);
+        let pipeline = search_pipeline(search, bounds, prompt_embedding.vec, req, projection);
 
         let mut cursor = self
             .collection
@@ -452,9 +448,7 @@ where
 
         results
             .into_iter()
-            .map(|(score, id, doc)| {
-                P::project(score, id, || Ok(rig_core::json_utils::from_value(&doc)?))
-            })
+            .map(|(score, id, doc)| P::project_json(score, id, || Ok(doc)))
             .collect()
     }
 }

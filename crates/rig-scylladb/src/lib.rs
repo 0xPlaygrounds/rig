@@ -10,7 +10,7 @@ use rig_core::{
     vector_store::{
         InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
         request::{
-            DynamicSearchFilter, Filter, FilterError, SearchFilter, SqlCondition,
+            DynamicSearchFilter, Filter, FilterError, InfixFilter, SearchFilter, SqlCondition,
             VectorSearchRequest,
         },
     },
@@ -106,27 +106,15 @@ impl Hash for ScyllaSearchFilter {
     }
 }
 
-impl SearchFilter for ScyllaSearchFilter {
-    type Value = CqlValue;
+impl InfixFilter for ScyllaSearchFilter {
+    type Operand = CqlValue;
 
-    fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(SqlCondition::binary(key, "=", PLACEHOLDER, value))
+    fn compare(key: impl AsRef<str>, op: &'static str, value: Self::Operand) -> Self {
+        Self(SqlCondition::binary(key, op, PLACEHOLDER, value))
     }
 
-    fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(SqlCondition::binary(key, ">", PLACEHOLDER, value))
-    }
-
-    fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(SqlCondition::binary(key, "<", PLACEHOLDER, value))
-    }
-
-    fn and(self, rhs: Self) -> Self {
-        Self(self.0.and(rhs.0))
-    }
-
-    fn or(self, rhs: Self) -> Self {
-        Self(self.0.or(rhs.0))
+    fn join(self, op: &'static str, rhs: Self) -> Self {
+        Self(self.0.combine(op, rhs.0))
     }
 }
 
@@ -144,18 +132,15 @@ impl ScyllaSearchFilter {
     }
 
     pub fn gte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(SqlCondition::binary(key, ">=", PLACEHOLDER, value))
+        Self::compare(key.into(), ">=", value)
     }
 
     pub fn lte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(SqlCondition::binary(key, "<=", PLACEHOLDER, value))
+        Self::compare(key.into(), "<=", value)
     }
 
     pub fn ne(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(SqlCondition::binary(key, "!=", PLACEHOLDER, value))
+        Self::compare(key.into(), "!=", value)
     }
 
     pub fn member(key: impl Into<String>, values: Vec<<Self as SearchFilter>::Value>) -> Self {
@@ -276,31 +261,29 @@ impl ScyllaDbVectorStore {
             .into_rows_result()
             .map_err(VectorStoreError::datastore)?;
 
-        if let Some(first_row) = rows_result
+        rows_result
             .rows::<(Uuid, Vec<f32>, String, i64)>()
             .map_err(VectorStoreError::datastore)?
             .next()
-        {
-            let (_, _, metadata, _) = first_row.map_err(VectorStoreError::datastore)?;
-
-            let payload: T = serde_json::from_str(&metadata)?;
-            return Ok(Some(payload));
-        }
-
-        Ok(None)
+            .transpose()
+            .map_err(VectorStoreError::datastore)?
+            .map(|(_, _, metadata, _)| serde_json::from_str(&metadata))
+            .transpose()
+            .map_err(VectorStoreError::JsonError)
     }
 
-    /// Cosine similarity, returning zero when either vector has zero norm.
-    /// Extra components of the longer vector are ignored.
-    fn cosine_similarity(vec1: &[f32], vec2: &[f32]) -> f32 {
-        let dot_product: f32 = vec1.iter().zip(vec2.iter()).map(|(a, b)| a * b).sum();
-        let norm1: f32 = vec1.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let norm2: f32 = vec2.iter().map(|x| x * x).sum::<f32>().sqrt();
-
-        if norm1 == 0.0 || norm2 == 0.0 {
-            0.0
-        } else {
-            dot_product / (norm1 * norm2)
+    /// Scores candidates against one query, returning zero for a zero norm.
+    /// The dot product uses the shared prefix, the norms the full vectors.
+    fn cosine_similarity(query: &[f32]) -> impl Fn(&[f32]) -> f32 {
+        let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let query_norm = norm(query);
+        move |vector| {
+            let vector_norm = norm(vector);
+            if query_norm == 0.0 || vector_norm == 0.0 {
+                return 0.0;
+            }
+            let dot: f32 = query.iter().zip(vector).map(|(a, b)| a * b).sum();
+            dot / (query_norm * vector_norm)
         }
     }
 
@@ -405,12 +388,12 @@ impl ProjectedIndex for ScyllaDbVectorStore {
             .into_rows_result()
             .map_err(VectorStoreError::datastore)?;
 
+        let score_vector = Self::cosine_similarity(&query_vector);
         let mut candidates = Vec::new();
-
         let mut consider = |id: Uuid, vector: Vec<f32>, metadata: String| {
-            let score = Self::cosine_similarity(&query_vector, &vector) as f64;
+            let score = score_vector(&vector) as f64;
             if !req.threshold().is_some_and(|threshold| score < threshold) {
-                candidates.push((score, id.to_string(), metadata));
+                candidates.push((score, id, metadata));
             }
         };
         if P::WITH_DOCUMENT {
@@ -437,7 +420,9 @@ impl ProjectedIndex for ScyllaDbVectorStore {
         candidates
             .into_iter()
             .map(|(score, id, metadata)| {
-                P::project(score, id, || Ok(serde_json::from_str(&metadata)?))
+                P::project(score, id.to_string(), || {
+                    Ok(serde_json::from_str(&metadata)?)
+                })
             })
             .collect()
     }

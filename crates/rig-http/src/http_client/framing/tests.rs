@@ -205,6 +205,44 @@ fn a_retry_beyond_u64_saturates() {
 }
 
 #[test]
+fn recording_blocks_agree_with_one_chunk_recording() {
+    for text in [
+        "",
+        "\u{feff}",
+        "\u{feff}: note\r\ndata\ndata: é\r\n\r\n\rretry: 5\n",
+        "id: x\0\rid\r\nevent:  test\nunknown: é\r\ndata: tail",
+        "id: 7\n\ndata: first\r\rdata: tail\n",
+    ] {
+        let mut framer = SseFramer::new();
+        let mut expected = framer.push_recording(text.as_bytes());
+        let tail = framer.finish_recording();
+        expected.lines.extend(tail.lines);
+        expected.events.extend(tail.events);
+        let mut actual = super::SseBatch::default();
+        SseFramer::visit_recording(text, |lines, event| {
+            actual.lines.extend_from_slice(lines);
+            if let Some(event) = event {
+                let end = lines.last().map_or(0, |line| line.span.end);
+                actual.events.push((event.clone(), end));
+            }
+        });
+        assert_eq!(actual.lines, expected.lines);
+        assert_eq!(actual.events, expected.events);
+    }
+}
+
+#[test]
+fn blank_recording_blocks_do_not_accumulate_lines() {
+    let mut count = 0;
+    SseFramer::visit_recording(&"\n".repeat(4096), |lines, event| {
+        assert_eq!(lines.len(), 1);
+        assert!(event.is_none());
+        count += 1;
+    });
+    assert_eq!(count, 4096);
+}
+
+#[test]
 fn recording_ranges_and_tail_use_the_normal_grammar_at_every_chunk_boundary() {
     let body = "\u{feff}id: 7\rdata: one\r\rdata: two\r\n\r\nevent: last\ndata: tail";
     for split in 0..=body.len() {
@@ -314,6 +352,28 @@ fn an_ndjson_line_past_the_limit_is_refused_and_reading_goes_on() {
     }
     let lines: Vec<_> = framer.push(b"k\nnext\n").collect();
     assert_eq!(lines, [Ok(b"next".to_vec())]);
+}
+
+#[test]
+fn ndjson_split_lines_keep_their_limits_and_the_next_line() {
+    let input = b"abcd\r\nab\rxy\n\r\nz\nq\r";
+    for split in 0..=input.len() {
+        let mut framer = NdjsonFramer::with_limit(4);
+        let (first, last) = input.split_at(split);
+        let mut lines: Vec<_> = framer.push(first).collect();
+        lines.extend(framer.push(last));
+        assert_eq!(
+            lines,
+            [
+                Ok(b"abcd".to_vec()),
+                Err(TooLarge { limit: 4, asked: 5 }),
+                Ok(b"z".to_vec())
+            ],
+            "split at {split}"
+        );
+        assert_eq!(framer.pending(), 2);
+        assert_eq!(framer.finish(), Some(b"q".to_vec()));
+    }
 }
 
 /// A line of exactly the limit passes with a CRLF end, its CR in a chunk of

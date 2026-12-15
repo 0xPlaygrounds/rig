@@ -12,20 +12,19 @@
 //! ```
 
 use super::wire::Route;
+use crate::completion;
 use crate::completion::history::Replay;
-use crate::completion::options::{
-    BaseInput, CacheRetention, FinalBody, RawAt, Rewrite, request_params,
-};
+use crate::completion::options::{BaseInput, CacheRetention, FinalBody, RawAt, Rewrite};
 use crate::error::EncodeError;
 use crate::json_utils;
 use crate::json_utils::Lenient;
 use crate::message::{AssistantContent, Message, UserContent};
 #[cfg(test)]
 use crate::message::{DocumentSourceKind, ToolResultContent};
-use crate::providers::internal::object;
+use crate::providers::internal::chat::nonempty;
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{object, set_fields};
 use crate::wire::Mode;
-use crate::{completion, message};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -39,6 +38,15 @@ fn set(value: &mut Value, key: &str, field: Value) {
     if let Some(fields) = value.as_object_mut() {
         fields.insert(key.to_owned(), field);
     }
+}
+
+/// A replayed output part needs an annotations list even when it cites nothing.
+fn output_text(text: String) -> Value {
+    object! {"type": "output_text", "text": text, "annotations": Value::Array(Vec::new())}
+}
+
+fn summary_text(text: String) -> Value {
+    object! {"type": "summary_text", "text": text}
 }
 
 /// The refusal for a part a request was not prepared to carry.
@@ -191,29 +199,27 @@ fn input(
                 let mut unpaired = false;
                 for (index, block) in turn.content.iter().enumerate() {
                     before(index, &mut items);
-                    let mut replay = block.replay(target, &ids);
-                    if unpaired && !matches!(block, AssistantContent::Reasoning(_)) {
+                    let reasoning = matches!(block, AssistantContent::Reasoning(_));
+                    let replay = if unpaired && !reasoning {
                         unpaired = false;
-                        replay = Replay::Rebuild;
-                    }
-                    let ciphertext = |item: &Map<String, Value>| {
-                        item.get("encrypted_content")
-                            .and_then(Value::as_str)
-                            .is_some_and(|cipher| !cipher.is_empty())
+                        Replay::Rebuild
+                    } else {
+                        block.replay(target, &ids)
                     };
-                    let unresolvable = stateless
-                        && responses.reasoning_ciphertext
-                        && matches!(block, AssistantContent::Reasoning(_))
-                        && match &replay {
-                            Replay::Item(item) => !item.as_object().is_some_and(ciphertext),
-                            Replay::Identity(identity) => !ciphertext(identity),
-                            Replay::Rebuild => false,
+                    if stateless && responses.reasoning_ciphertext && reasoning {
+                        let cipher = match &replay {
+                            Replay::Item(item) => item.str("encrypted_content"),
+                            Replay::Identity(fields) => {
+                                fields.get("encrypted_content").and_then(Value::as_str)
+                            }
+                            Replay::Rebuild => continue,
                         };
-                    if unresolvable {
-                        unpaired = true;
-                        continue;
+                        if cipher.is_none_or(str::is_empty) {
+                            unpaired = true;
+                            continue;
+                        }
                     }
-                    let identity = match replay {
+                    let mut identity = match replay {
                         Replay::Item(item) => {
                             custom.record(&item);
                             items.push(item.into_owned());
@@ -222,41 +228,34 @@ fn input(
                         Replay::Identity(identity) => identity,
                         Replay::Rebuild => Map::new(),
                     };
-                    let id = |prefix: &str| {
-                        identity
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty() && id.starts_with(prefix) && id.len() <= 64)
-                            .map(str::to_owned)
-                    };
+                    let mut take = |key: &str| identity.get_mut(key).map(Value::take);
+                    let id = take("id").and_then(|id| match id {
+                        Value::String(id) if !id.is_empty() && id.len() <= 64 => Some(id),
+                        _ => None,
+                    });
                     let item = match block {
                         AssistantContent::Text(text) => {
-                            let synthetic = match texts {
+                            let id = id.unwrap_or_else(|| match texts {
                                 0 => format!("msg_rig_{position}"),
                                 n => format!("msg_rig_{position}_{n}"),
-                            };
-                            texts += 1;
-                            let mut item = json!({
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [{"type": "output_text", "text": text.text, "annotations": []}],
-                                "status": "completed",
-                                "id": id("").unwrap_or(synthetic),
                             });
-                            if let Some(phase) =
-                                identity.get("phase").filter(|phase| phase.is_string())
-                            {
-                                set(&mut item, "phase", phase.clone());
-                            }
-                            item
+                            texts += 1;
+                            let part = output_text(text.text.clone());
+                            Value::Object(set_fields([
+                                ("type", Some("message".into())),
+                                ("role", Some("assistant".into())),
+                                ("content", Some(Value::Array(vec![part]))),
+                                ("status", Some("completed".into())),
+                                ("id", Some(id.into())),
+                                ("phase", take("phase").filter(Value::is_string)),
+                            ]))
                         }
                         AssistantContent::ToolCall(call) => {
                             let call_id = ids.spell(&call.id);
                             let name = call.function.name.as_str();
-                            let kind = identity.get("type").and_then(Value::as_str);
-                            let arguments = || {
-                                serde_json::to_string(&call.function.arguments).unwrap_or_default()
-                            };
+                            let kind = take("type");
+                            let kind = kind.as_ref().and_then(Value::as_str);
+                            let arguments = || call.function.arguments_json();
                             let (kind, key, payload, prefix) = if kind == Some("custom_tool_call")
                                 || (kind.is_none() && custom.tools.contains(name))
                             {
@@ -270,27 +269,23 @@ fn input(
                             let mut item = object! {"type": kind, "call_id": call_id, "name": name};
                             custom.record(&item);
                             set(&mut item, key, Value::String(payload));
-                            if let Some(id) = id(prefix) {
-                                set(&mut item, "id", json!(id));
+                            if let Some(id) = id.filter(|id| id.starts_with(prefix)) {
+                                set(&mut item, "id", Value::String(id));
                             }
                             item
                         }
                         // An edited reasoning block keeps its item's id and
                         // ciphertext, so the items after it stay paired.
                         AssistantContent::Reasoning(reasoning) => {
-                            let Some(rs) = id("") else {
-                                continue;
-                            };
-                            let summary: Vec<Value> = (!reasoning.text.is_empty())
-                                .then(|| json!({"type": "summary_text", "text": reasoning.text}))
-                                .into_iter()
-                                .collect();
-                            let mut item =
-                                object! {"type": "reasoning", "id": rs, "summary": summary};
-                            if let Some(ciphertext) = identity.get("encrypted_content") {
-                                set(&mut item, "encrypted_content", ciphertext.clone());
-                            }
-                            item
+                            let Some(rs) = id else { continue };
+                            let summary = (!reasoning.text.is_empty())
+                                .then(|| summary_text(reasoning.text.clone()));
+                            Value::Object(set_fields([
+                                ("type", Some("reasoning".into())),
+                                ("id", Some(rs.into())),
+                                ("summary", Some(Value::Array(summary.into_iter().collect()))),
+                                ("encrypted_content", take("encrypted_content")),
+                            ]))
                         }
                         AssistantContent::Opaque(opaque) if opaque.replay => opaque.item.clone(),
                         AssistantContent::Opaque(_) => continue,
@@ -301,43 +296,14 @@ fn input(
                 Some(turn.content.len())
             }
         };
-        let previous = turns;
-        if count.is_some() {
-            turns += 1;
-        }
-        if cuts.contains(&(turns, 0))
-            || count.is_some_and(|len| {
-                cuts.range((previous, len.max(1))..(turns, 0))
-                    .next()
-                    .is_some()
-            })
-        {
+        // A cut past the last part and the next turn's zero cut coincide.
+        let from = (turns, count.map_or(0, |len| len.max(1)));
+        turns += usize::from(count.is_some());
+        if cuts.range(from..=(turns, 0)).next().is_some() {
             mark_prefix(&mut items);
         }
     }
     Ok(items)
-}
-
-/// The JSON of a tool choice.
-pub(crate) fn tool_choice(choice: message::ToolChoice) -> Result<Value, EncodeError> {
-    Ok(match choice {
-        message::ToolChoice::Auto => json!("auto"),
-        message::ToolChoice::None => json!("none"),
-        message::ToolChoice::Required => json!("required"),
-        message::ToolChoice::Specific { function_names } => match function_names.as_slice() {
-            [] => {
-                return Err(EncodeError::request(
-                    "ToolChoice::Specific requires at least one function name",
-                ));
-            }
-            [name] => json!({"type": "function", "name": name}),
-            names => json!({
-                "type": "allowed_tools",
-                "mode": "required",
-                "tools": names.iter().map(|name| json!({"type": "function", "name": name})).collect::<Vec<_>>(),
-            }),
-        },
-    })
 }
 
 /// Ask for the reasoning ciphertext, without which reasoning replays only
@@ -365,7 +331,7 @@ pub(crate) enum Delivery {
 impl wire::Responses {
     /// The Responses request body this wire sends: its encoding of the
     /// request, then the mapped options, then the provider options, then
-    /// `additional_params`, merged by [`request_params`], then the post-merge
+    /// `additional_params`, merged by [`crate::completion::options::request_params`], then the post-merge
     /// rewrites. The WebSocket session calls it too, so both transports send
     /// one body.
     pub(crate) fn responses_request(
@@ -396,19 +362,12 @@ impl wire::Responses {
         // of the one before, as the provider reads its prompt.
         rewrites.push(Rewrite::MoveLast("input"));
         rewrites.push(Rewrite::MoveLast("max_output_tokens"));
-        let body = request_params(
+        Route::Responses.request_body(
             self,
             request,
             |layers| self.base(request, codex, layers),
             RawAt::Top,
             &rewrites,
-        )?;
-        crate::providers::openai::options::check_body(
-            self,
-            &self.facts,
-            request,
-            body,
-            crate::providers::openai::options::Endpoint::Responses,
         )
     }
 
@@ -442,7 +401,7 @@ impl wire::Responses {
         };
         let store = self.store.map(Value::Bool);
         let stateless = codex || layers.param("store").or(store.as_ref()) == Some(&json!(false));
-        let caller = match layers.claim("input") {
+        let mut caller = match layers.claim("input") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => items,
             Some(other) => {
@@ -461,7 +420,7 @@ impl wire::Responses {
             } else {
                 &[]
             };
-        let items = input(
+        let mut items = input(
             &request.chat_history,
             self,
             &model,
@@ -477,40 +436,45 @@ impl wire::Responses {
         let keep_prefix = points.iter().any(|point| {
             matches!(point, completion::CachePoint::SystemPrefix(n) if (1..=leading).contains(n))
         });
-        let all = self.system_instructions == SystemInstructionsPlacement::AllInstructions;
-        if all && keep_prefix {
-            return Err(EncodeError::request(
-                "CachePoint::SystemPrefix cannot be placed when \
-                 SystemInstructionsPlacement::AllInstructions lifts all system \
-                 messages out of `input`",
-            ));
-        }
-        // A system-only request must retain some input. A marked system
-        // prefix also needs its parts, which `instructions` cannot carry.
-        let lift_prefix = self.system_instructions == SystemInstructionsPlacement::Instructions
-            && !keep_prefix
-            && (leading < items.len() || !caller.is_empty());
+        // A marked prefix needs its parts, and a system-only request must
+        // retain some input. Never lift caller-supplied items.
+        let end = match self.system_instructions {
+            SystemInstructionsPlacement::AllInstructions if keep_prefix => {
+                return Err(EncodeError::request(
+                    "CachePoint::SystemPrefix cannot be placed when \
+                     SystemInstructionsPlacement::AllInstructions lifts all system \
+                     messages out of `input`",
+                ));
+            }
+            SystemInstructionsPlacement::AllInstructions => items.len(),
+            SystemInstructionsPlacement::Instructions
+                if !keep_prefix && (leading < items.len() || !caller.is_empty()) =>
+            {
+                leading
+            }
+            SystemInstructionsPlacement::Instructions
+            | SystemInstructionsPlacement::InputSystemMessages => 0,
+        };
         let empty = items.is_empty();
         let mut lifted = String::new();
-        let mut sent = caller;
-        for (index, item) in items.into_iter().enumerate() {
-            if (lift_prefix && index < leading) || (all && system(&item)) {
-                let text = item
-                    .at("/content/0/text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim();
-                if !text.is_empty() {
-                    if !lifted.is_empty() {
-                        lifted.push_str("\n\n");
-                    }
-                    lifted.push_str(text);
+        for item in items.extract_if(..end, |item| system(item)) {
+            let text = item
+                .at("/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if !text.is_empty() {
+                if !lifted.is_empty() {
+                    lifted.push_str("\n\n");
                 }
-            } else {
-                sent.push(item);
+                lifted.push_str(text);
             }
         }
-        if sent.is_empty() {
+        if !caller.is_empty() {
+            caller.extend(items);
+            items = caller;
+        }
+        if items.is_empty() {
             return Err(EncodeError::request(if empty {
                 "OpenAI Responses request input must contain at least one item"
             } else {
@@ -554,13 +518,13 @@ impl wire::Responses {
             .filter(|_| !codex)
             .map(|schema| {
                 let (name, schema) = super::structured_output_schema(schema);
-                json!({"format": {"type": "json_schema", "name": name, "schema": schema, "strict": true}})
+                object! {"format": object! {"type": "json_schema", "name": name, "schema": schema, "strict": true}}
             });
 
-        Ok(crate::providers::internal::set_fields([
+        Ok(set_fields([
             ("model", Some(Value::String(model))),
             ("store", store),
-            ("input", Some(Value::Array(sent))),
+            ("input", Some(Value::Array(items))),
             ("instructions", instructions.map(Value::from)),
             (
                 "max_output_tokens",
@@ -572,9 +536,13 @@ impl wire::Responses {
             ),
             (
                 "tool_choice",
-                request.tool_choice.clone().map(tool_choice).transpose()?,
+                request
+                    .tool_choice
+                    .as_ref()
+                    .map(|choice| Route::Responses.tool_choice(choice))
+                    .transpose()?,
             ),
-            ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
+            ("tools", nonempty(tools)),
             ("text", text),
         ]))
     }

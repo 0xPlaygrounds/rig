@@ -204,7 +204,8 @@ impl VectorSearchIdResult {
 
 /// An index that implements both [`VectorStoreIndex`] searches with one query.
 /// Select columns using [`SearchProjection::WITH_DOCUMENT`] and pass each
-/// result's document decoder to [`SearchProjection::project`].
+/// result's document decoder to [`SearchProjection::project`]. For different
+/// wire rows, match [`SearchProjection::COLUMNS`] to return a typed batch.
 pub trait ProjectedIndex: WasmCompatSend + WasmCompatSync {
     /// The backend's search filter.
     type Filter: SearchFilter + WasmCompatSend + WasmCompatSync;
@@ -222,13 +223,24 @@ mod sealed {
     impl Projection for super::VectorSearchIdResult {}
 }
 
+/// Identifies which typed batch a backend should return. Each variant carries
+/// an identity function that gives the chosen batch the generic result type.
+pub enum Columns<P: SearchProjection> {
+    /// Only IDs and scores are needed.
+    Ids(fn(Vec<VectorSearchIdResult>) -> Vec<P>),
+    /// The backend also needs to decode each document.
+    Documents(fn(Vec<VectorSearchResult<P::Document>>) -> Vec<P>),
+}
+
 /// The fields needed by a vector search result. Only [`VectorSearchResult`]
 /// and [`VectorSearchIdResult`] select a projection.
 pub trait SearchProjection: sealed::Projection + Sized {
     /// The type to decode when a document is requested.
     type Document: DeserializeOwned;
+    /// The requested batch shape for backends with different wire rows.
+    const COLUMNS: Columns<Self>;
     /// Whether to request the document from the backend.
-    const WITH_DOCUMENT: bool;
+    const WITH_DOCUMENT: bool = matches!(Self::COLUMNS, Columns::Documents(_));
 
     /// Builds one hit. Only document projections invoke `decode`.
     fn project(
@@ -236,11 +248,23 @@ pub trait SearchProjection: sealed::Projection + Sized {
         id: String,
         decode: impl FnOnce() -> Result<Self::Document, VectorStoreError>,
     ) -> Result<Self, VectorStoreError>;
+
+    /// Decodes a JSON document with [`crate::json_utils::from_value`]. ID-only
+    /// searches invoke neither the metadata conversion nor the decoder.
+    fn project_json(
+        score: f64,
+        id: String,
+        metadata: impl FnOnce() -> Result<Value, VectorStoreError>,
+    ) -> Result<Self, VectorStoreError> {
+        Self::project(score, id, || {
+            Ok(crate::json_utils::from_value(&metadata()?)?)
+        })
+    }
 }
 
 impl<T: DeserializeOwned> SearchProjection for VectorSearchResult<T> {
     type Document = T;
-    const WITH_DOCUMENT: bool = true;
+    const COLUMNS: Columns<Self> = Columns::Documents(std::convert::identity);
 
     fn project(
         score: f64,
@@ -253,7 +277,7 @@ impl<T: DeserializeOwned> SearchProjection for VectorSearchResult<T> {
 
 impl SearchProjection for VectorSearchIdResult {
     type Document = ();
-    const WITH_DOCUMENT: bool = false;
+    const COLUMNS: Columns<Self> = Columns::Ids(std::convert::identity);
 
     fn project(
         score: f64,
@@ -282,17 +306,13 @@ impl<I: ProjectedIndex> VectorStoreIndex for I {
     }
 }
 
-impl<T, F> Tool for T
+impl<T: VectorStoreIndex> Tool for T
 where
-    F: SearchFilter<Value = serde_json::Value>
-        + WasmCompatSend
-        + WasmCompatSync
-        + serde::de::DeserializeOwned,
-    T: VectorStoreIndex<Filter = F>,
+    T::Filter: SearchFilter<Value = Value> + DeserializeOwned,
 {
     const NAME: &'static str = "search_vector_store";
     type Error = VectorStoreError;
-    type Args = VectorSearchRequest<F>;
+    type Args = VectorSearchRequest<T::Filter>;
     type Output = Vec<VectorSearchResult<Value>>;
 
     fn description(&self) -> String {

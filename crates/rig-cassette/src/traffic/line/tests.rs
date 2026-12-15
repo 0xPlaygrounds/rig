@@ -117,6 +117,44 @@ fn raw_multipart_streams_retain_only_metadata() {
 }
 
 #[test]
+fn traffic_dates_dispatch_at_cr_and_distinguishes_explicit_and_inherited_ids() {
+    let mut exchange = exchange();
+    let bytes = "\u{feff}: keep\r\nid: 7\r\n\r\nid: bad\0id\r\nevent: message\r\ndata: one\r\n\r\nid:\r\ndata: two\r\n\r\ndata: three\r\n\r\n";
+    exchange
+        .response_headers
+        .as_mut()
+        .expect("headers")
+        .insert("content-type", "text/event-stream".parse().expect("type"));
+    let first = bytes.find("id: bad").expect("first dispatch");
+    let dispatches: Vec<_> = bytes
+        .match_indices("\r\n\r\n")
+        .filter(|(at, _)| *at > first)
+        .map(|(at, _)| at + 3)
+        .collect();
+    for split in 0..=bytes.len() {
+        let (a, b) = bytes.as_bytes().split_at(split);
+        exchange.reply = Reply::Stream(vec![
+            (Duration::from_millis(3), Bytes::copy_from_slice(a)),
+            (Duration::from_millis(7), Bytes::copy_from_slice(b)),
+        ]);
+        let output = line(&exchange, 1, &mut Bases::default());
+        let times: Vec<_> = dispatches
+            .iter()
+            .map(|end| if *end <= split { 3 } else { 7 })
+            .collect();
+        assert_eq!(
+            output.pointer("/response/events"),
+            Some(&json!([
+                {"ms":times.first(),"data":"one","id":"7","event":"message"},
+                {"ms":times.get(1),"data":"two","id":""},
+                {"ms":times.get(2),"data":"three"}
+            ])),
+            "split {split}"
+        );
+    }
+}
+
+#[test]
 fn changed_multiline_text_sse_replays_the_same_payload_as_traffic() {
     use crate::scrub::{Purpose, Scrubber};
     use rig_core::http_client::framing::Framing;

@@ -13,9 +13,9 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
-        request::{SearchFilter, SqlCondition, VectorSearchRequest},
+        Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
+        VectorSearchResult, VectorStoreError,
+        request::{InfixFilter, SearchFilter, SqlCondition, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
 };
@@ -49,33 +49,23 @@ pub enum PgVectorDistanceFunction {
     Jaccard,
 }
 
-impl Display for PgVectorDistanceFunction {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+impl PgVectorDistanceFunction {
+    /// Distance operator and prefix turning `(distance)` into a higher-is-better score.
+    fn sql(&self) -> (&'static str, &'static str) {
         match self {
-            PgVectorDistanceFunction::L2 => write!(f, "<->"),
-            PgVectorDistanceFunction::InnerProduct => write!(f, "<#>"),
-            PgVectorDistanceFunction::Cosine => write!(f, "<=>"),
-            PgVectorDistanceFunction::L1 => write!(f, "<+>"),
-            PgVectorDistanceFunction::Hamming => write!(f, "<~>"),
-            PgVectorDistanceFunction::Jaccard => write!(f, "<%>"),
+            Self::L2 => ("<->", "-"),
+            Self::InnerProduct => ("<#>", "-"),
+            Self::Cosine => ("<=>", "1 - "),
+            Self::L1 => ("<+>", "-"),
+            Self::Hamming => ("<~>", "-"),
+            Self::Jaccard => ("<%>", "1 - "),
         }
     }
 }
 
-impl PgVectorDistanceFunction {
-    /// Builds a SQL expression increasing with similarity so a minimum-similarity
-    /// threshold applies as `score >= $n`. `embedding` and `query` are spliced
-    /// verbatim and must not carry untrusted input.
-    fn score_expression(&self, embedding: &str, query: &str) -> String {
-        match self {
-            PgVectorDistanceFunction::Cosine | PgVectorDistanceFunction::Jaccard => {
-                format!("1 - ({embedding} {self} {query})")
-            }
-            PgVectorDistanceFunction::InnerProduct
-            | PgVectorDistanceFunction::L2
-            | PgVectorDistanceFunction::L1
-            | PgVectorDistanceFunction::Hamming => format!("-({embedding} {self} {query})"),
-        }
+impl Display for PgVectorDistanceFunction {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.sql().0)
     }
 }
 
@@ -92,27 +82,15 @@ const PLACEHOLDER: &str = "$";
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
 pub struct PgSearchFilter(SqlCondition<serde_json::Value>);
 
-impl SearchFilter for PgSearchFilter {
-    type Value = serde_json::Value;
+impl InfixFilter for PgSearchFilter {
+    type Operand = serde_json::Value;
 
-    fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(SqlCondition::binary(key, "=", PLACEHOLDER, value))
+    fn compare(key: impl AsRef<str>, op: &'static str, value: Self::Operand) -> Self {
+        Self(SqlCondition::binary(key, op, PLACEHOLDER, value))
     }
 
-    fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(SqlCondition::binary(key, ">", PLACEHOLDER, value))
-    }
-
-    fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(SqlCondition::binary(key, "<", PLACEHOLDER, value))
-    }
-
-    fn and(self, rhs: Self) -> Self {
-        Self(self.0.and(rhs.0))
-    }
-
-    fn or(self, rhs: Self) -> Self {
-        Self(self.0.or(rhs.0))
+    fn join(self, op: &'static str, rhs: Self) -> Self {
+        Self(self.0.combine(op, rhs.0))
     }
 }
 
@@ -122,13 +100,11 @@ impl PgSearchFilter {
     }
 
     pub fn gte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(SqlCondition::binary(key, ">=", PLACEHOLDER, value))
+        Self::compare(key.into(), ">=", value)
     }
 
     pub fn lte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(SqlCondition::binary(key, "<=", PLACEHOLDER, value))
+        Self::compare(key.into(), "<=", value)
     }
 
     pub fn is_null(key: &str) -> Self {
@@ -160,23 +136,13 @@ impl PgSearchFilter {
     /// Case-sensitive SQL `LIKE` match against a bound pattern, with `%` and `_`
     /// as wildcards. Pass the bare pattern, such as `%apple%`, without quotes.
     pub fn like(key: impl AsRef<str>, pattern: impl Into<String>) -> Self {
-        Self(SqlCondition::binary(
-            key,
-            "like",
-            PLACEHOLDER,
-            Value::String(pattern.into()),
-        ))
+        Self::compare(key, "like", Value::String(pattern.into()))
     }
 
     /// SQL `SIMILAR TO` match against a bound pattern. Pass the bare pattern
     /// without quotes.
     pub fn similar_to(key: impl AsRef<str>, pattern: impl Into<String>) -> Self {
-        Self(SqlCondition::binary(
-            key,
-            "similar to",
-            PLACEHOLDER,
-            Value::String(pattern.into()),
-        ))
+        Self::compare(key, "similar to", Value::String(pattern.into()))
     }
 }
 
@@ -187,17 +153,12 @@ fn bind_value<S>(
     match value {
         Value::Null => builder.bind(Option::<String>::None),
         Value::Bool(b) => builder.bind(b),
-        Value::Number(num) => {
-            if let Some(n) = num.as_f64() {
-                builder.bind(n)
-            } else if let Some(n) = num.as_i64() {
-                builder.bind(n)
-            } else if let Some(n) = num.as_u64() {
-                builder.bind(n as i64)
-            } else {
-                builder.bind(num.to_string())
-            }
-        }
+        // Every i64 and u64 also converts to f64. The binding priority is
+        // numeric (including integers), then text for out-of-range literals.
+        Value::Number(num) => match num.as_f64() {
+            Some(n) => builder.bind(n),
+            None => builder.bind(num.to_string()),
+        },
         Value::String(s) => builder.bind(s),
         Value::Array(xs) => {
             if let Some(xs) = xs
@@ -207,8 +168,6 @@ fn bind_value<S>(
             {
                 builder.bind(xs)
             } else if let Some(xs) = xs.iter().map(Value::as_f64).collect::<Option<Vec<_>>>() {
-                builder.bind(xs)
-            } else if let Some(xs) = xs.iter().map(Value::as_i64).collect::<Option<Vec<_>>>() {
                 builder.bind(xs)
             } else if let Some(xs) = xs.iter().map(Value::as_bool).collect::<Option<Vec<_>>>() {
                 builder.bind(xs)
@@ -237,11 +196,7 @@ impl SearchResult {
     pub fn into_result<T: DeserializeOwned>(
         self,
     ) -> Result<VectorSearchResult<T>, VectorStoreError> {
-        Ok(VectorSearchResult::new(
-            self.distance,
-            self.id.to_string(),
-            rig_core::json_utils::from_value(&self.document)?,
-        ))
+        VectorSearchResult::project_json(self.distance, self.id.to_string(), || Ok(self.document))
     }
 }
 
@@ -271,19 +226,17 @@ impl PostgresVectorStore {
     /// Errors when the requested sample count exceeds `i64::MAX`.
     async fn run_search<R>(
         &self,
-        req: &VectorSearchRequest<PgSearchFilter>,
+        req: VectorSearchRequest<PgSearchFilter>,
         with_document: bool,
     ) -> Result<Vec<R>, VectorStoreError>
     where
         R: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
     {
-        if req.samples() > i64::MAX as u64 {
-            return Err(VectorStoreError::SamplesOutOfRange {
+        let limit =
+            i64::try_from(req.samples()).map_err(|_| VectorStoreError::SamplesOutOfRange {
                 requested: req.samples(),
                 max: i64::MAX as u64,
-            });
-        }
-
+            })?;
         let embedded_query = pgvector::Vector::from(req.embed_f32(&self.model).await?);
 
         let (search_query, params) = render_search_query(
@@ -294,7 +247,7 @@ impl PostgresVectorStore {
         );
         let builder = sqlx::query_as(sqlx::AssertSqlSafe(search_query))
             .bind(embedded_query)
-            .bind(req.samples() as i64);
+            .bind(limit);
 
         let builder = params.into_iter().fold(builder, bind_value);
 
@@ -315,44 +268,39 @@ fn render_search_query(
     distance_function: &PgVectorDistanceFunction,
     documents_table: &str,
     with_document: bool,
-    req: &VectorSearchRequest<PgSearchFilter>,
+    req: VectorSearchRequest<PgSearchFilter>,
 ) -> (String, Vec<serde_json::Value>) {
     let document = if with_document { ", document" } else { "" };
 
-    // The threshold binds before filter values.
+    let (operator, score_prefix) = distance_function.sql();
     let mut params = Vec::new();
-    let mut conditions = Vec::new();
-
+    let mut where_clause = String::new();
     if let Some(threshold) = req.threshold() {
-        let score = distance_function.score_expression("embedding", "$1");
-        conditions.push(format!("({score} >= $3)"));
-        params.push(serde_json::Value::from(threshold));
+        where_clause = format!("WHERE ({score_prefix}(embedding {operator} $1) >= $3)");
+        params.push(Value::from(threshold));
     }
-
-    if let Some(filter) = req.filter() {
+    if let Some(filter) = req.into_filter() {
         let first = 3 + params.len();
-        let expr = filter.0.render_placeholders(|i| format!("${}", first + i));
-        conditions.push(format!("({expr})"));
-        params.extend_from_slice(filter.0.params());
+        where_clause.push_str(if where_clause.is_empty() {
+            "WHERE ("
+        } else {
+            " AND ("
+        });
+        where_clause.push_str(&filter.0.render_placeholders(|i| format!("${}", first + i)));
+        where_clause.push(')');
+        params.extend(filter.0.into_parts().1);
     }
-
-    let where_clause = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conditions.join(" AND "))
-    };
 
     let query = format!(
         "
-            SELECT id{}, distance FROM ( \
-              SELECT DISTINCT ON (id) id{}, embedding {} $1 as distance \
-              FROM {} \
+            SELECT id{document}, distance FROM ( \
+              SELECT DISTINCT ON (id) id{document}, embedding {operator} $1 as distance \
+              FROM {documents_table} \
               {where_clause} \
               ORDER BY id, distance \
             ) as d \
             ORDER BY distance \
-            LIMIT $2",
-        document, document, distance_function, documents_table
+            LIMIT $2"
     );
 
     (query, params)
@@ -387,31 +335,33 @@ impl InsertDocuments for PostgresVectorStore {
     }
 }
 
-impl VectorStoreIndex for PostgresVectorStore {
+impl ProjectedIndex for PostgresVectorStore {
     type Filter = PgSearchFilter;
 
     /// Returns up to `samples` documents scored by distance, ordered by
     /// ascending distance. A row whose document fails to deserialize fails the
     /// search with [`VectorStoreError::JsonError`].
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<PgSearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let rows: Vec<SearchResult> = self.run_search(&req, true).await?;
-        rows.into_iter().map(SearchResult::into_result).collect()
-    }
-
-    /// Like `top_n` but returns only scores and ids, without deserializing documents.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<PgSearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let rows: Vec<SearchResultOnlyId> = self.run_search(&req, false).await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
-            .collect())
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        Ok(match P::COLUMNS {
+            Columns::Ids(ids) => {
+                let rows: Vec<SearchResultOnlyId> = self.run_search(req, false).await?;
+                ids(rows
+                    .into_iter()
+                    .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
+                    .collect())
+            }
+            Columns::Documents(documents) => {
+                let rows: Vec<SearchResult> = self.run_search(req, true).await?;
+                documents(
+                    rows.into_iter()
+                        .map(SearchResult::into_result)
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+        })
     }
 }
 

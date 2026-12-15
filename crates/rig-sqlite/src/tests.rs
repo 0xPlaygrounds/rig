@@ -3,6 +3,7 @@ fn query_blob(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 use super::*;
+use rig_core::vector_store::VectorStoreIndex;
 use rusqlite::ffi::{sqlite3, sqlite3_api_routines, sqlite3_auto_extension};
 use sqlite_vec::sqlite3_vec_init;
 use std::cmp::Ordering;
@@ -42,10 +43,9 @@ fn typed_metadata_columns() -> Vec<SqliteMetadataColumn> {
 
 #[test]
 fn json_column_text_decodes_to_json_object() -> anyhow::Result<()> {
-    let column = Column::new("metadata", "JSON");
-    let value = sqlite_column_value_to_json(
+    let column = DecodedColumn::from_column(Column::new("metadata", "JSON"));
+    let value = column.decode(
         0,
-        &column,
         ValueRef::Text(br#"{"knowledge_doc_id":361,"knowledge_id":1,"user_id":1}"#),
     )?;
 
@@ -64,10 +64,9 @@ fn json_column_text_decodes_to_json_object() -> anyhow::Result<()> {
 
 #[test]
 fn text_column_json_looking_text_stays_string() -> anyhow::Result<()> {
-    let column = Column::new("metadata", "TEXT");
-    let value = sqlite_column_value_to_json(
+    let column = DecodedColumn::from_column(Column::new("metadata", "TEXT"));
+    let value = column.decode(
         0,
-        &column,
         ValueRef::Text(br#"{"knowledge_doc_id":361,"knowledge_id":1,"user_id":1}"#),
     )?;
 
@@ -82,8 +81,8 @@ fn text_column_json_looking_text_stays_string() -> anyhow::Result<()> {
 
 #[test]
 fn json_column_invalid_text_returns_conversion_error() -> anyhow::Result<()> {
-    let column = Column::new("metadata", "JSON");
-    let err = match sqlite_column_value_to_json(0, &column, ValueRef::Text(b"not json")) {
+    let column = DecodedColumn::from_column(Column::new("metadata", "JSON"));
+    let err = match column.decode(0, ValueRef::Text(b"not json")) {
         Ok(value) => anyhow::bail!("invalid JSON column text should fail, got {value:?}"),
         Err(err) => err,
     };
@@ -118,8 +117,8 @@ fn serde_json_value_column_value_round_trips_json_column() -> anyhow::Result<()>
         }
     };
 
-    let column = Column::new("metadata", "JSON");
-    let round_trip = sqlite_column_value_to_json(0, &column, ValueRef::Text(text.as_bytes()))?;
+    let column = DecodedColumn::from_column(Column::new("metadata", "JSON"));
+    let round_trip = column.decode(0, ValueRef::Text(text.as_bytes()))?;
     anyhow::ensure!(
         round_trip == value,
         "serde_json::Value should round-trip through a JSON column, got {round_trip:?}"
@@ -173,9 +172,9 @@ fn threshold_filter_uses_computed_similarity_expression() -> anyhow::Result<()> 
         where_clause.contains("(1 - vec_distance_cosine(?1, e.embedding)) >= ?"),
         "threshold should use computed similarity expression: {where_clause}"
     );
-    anyhow::ensure!(params.len() == 4, "unexpected params: {params:?}");
+    anyhow::ensure!(params.len() == 3, "unexpected params: {params:?}");
     anyhow::ensure!(
-        params.get(3) == Some(&Value::Real(0.95)),
+        params.get(2) == Some(&Value::Real(0.95)),
         "unexpected threshold param: {params:?}"
     );
 
@@ -198,9 +197,9 @@ fn l2_threshold_filter_uses_l2_score_expression() -> anyhow::Result<()> {
         where_clause.contains("(-vec_distance_l2(?1, e.embedding)) >= ?"),
         "threshold should use L2 score expression: {where_clause}"
     );
-    anyhow::ensure!(params.len() == 4, "unexpected params: {params:?}");
+    anyhow::ensure!(params.len() == 3, "unexpected params: {params:?}");
     anyhow::ensure!(
-        params.get(3) == Some(&Value::Real(-1.5)),
+        params.get(2) == Some(&Value::Real(-1.5)),
         "unexpected threshold param: {params:?}"
     );
 
@@ -223,8 +222,30 @@ fn no_threshold_does_not_add_similarity_predicate() -> anyhow::Result<()> {
         where_clause == "WHERE e.embedding MATCH ? AND k = ?",
         "unexpected where clause: {where_clause}"
     );
-    anyhow::ensure!(params.len() == 3, "unexpected params: {params:?}");
+    anyhow::ensure!(params.len() == 2, "unexpected params: {params:?}");
 
+    Ok(())
+}
+
+#[test]
+fn score_source_switches_with_the_candidate_limit() -> anyhow::Result<()> {
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5);
+    for metric in [
+        SqliteDistanceMetric::Cosine,
+        SqliteDistanceMetric::L1,
+        SqliteDistanceMetric::L2,
+    ] {
+        let query = |limit| {
+            let filters = render_search_filters(&req, metric, &[])?;
+            Ok::<_, FilterError>(build_search_query(Vec::new(), filters, limit))
+        };
+        anyhow::ensure!(
+            query(SQLITE_VEC_MAX_K)?.row_score_expression == metric.knn_score_expression()
+        );
+        anyhow::ensure!(
+            query(SQLITE_VEC_MAX_K + 1)?.row_score_expression == metric.score_expression()
+        );
+    }
     Ok(())
 }
 
@@ -244,10 +265,11 @@ fn candidate_limit_at_k_cap_still_uses_knn_path() -> anyhow::Result<()> {
         where_clause == "WHERE e.embedding MATCH ? AND k = ?",
         "candidate limit at the cap should keep the KNN path: {where_clause}"
     );
-    // ?1 (query vec) + MATCH (query vec) + k (candidate limit).
-    anyhow::ensure!(params.len() == 3, "unexpected params: {params:?}");
+    // MATCH occupies ?1 and KNN scoring uses e.distance.
+    anyhow::ensure!(params.first() == Some(&Value::Blob(query_blob(&[1.0, 0.0]))));
+    anyhow::ensure!(params.len() == 2, "unexpected params: {params:?}");
     anyhow::ensure!(
-        params.get(2) == Some(&Value::Integer(SQLITE_VEC_MAX_K as i64)),
+        params.get(1) == Some(&Value::Integer(SQLITE_VEC_MAX_K as i64)),
         "k param should be the candidate limit: {params:?}"
     );
 
@@ -277,8 +299,7 @@ fn candidate_limit_above_k_cap_falls_back_to_brute_force_scan() -> anyhow::Resul
         where_clause.is_empty(),
         "brute-force scan without filters should emit no WHERE clause: {where_clause:?}"
     );
-    // Only ?1 (the query vector) remains; the second query vec and the k
-    // param are gone, so downstream filter params stay aligned.
+    // Only ?1 (the query vector) remains.
     anyhow::ensure!(params.len() == 1, "unexpected params: {params:?}");
     anyhow::ensure!(
         matches!(params.first(), Some(Value::Blob(_))),
@@ -330,7 +351,7 @@ fn default_filter_composes_under_or_as_a_tautology() -> anyhow::Result<()> {
 
     let filters =
         render_search_filters(&req, SqliteDistanceMetric::Cosine, &test_metadata_columns())?;
-    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5)?;
+    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5);
     anyhow::ensure!(
         query.document_filter_clause == "AND ((1 = 1) OR (d.category = ?))",
         "default() under OR should render as a tautology: {}",
@@ -354,7 +375,7 @@ fn or_filter_uses_document_filter_to_preserve_boolean_semantics() -> anyhow::Res
         filters.has_post_filters(),
         "OR filters should be applied after vector candidate search"
     );
-    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5)?;
+    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5);
 
     anyhow::ensure!(
         query.vector_where_clause == "WHERE e.embedding MATCH ? AND k = ?",
@@ -367,8 +388,8 @@ fn or_filter_uses_document_filter_to_preserve_boolean_semantics() -> anyhow::Res
         query.document_filter_clause
     );
     anyhow::ensure!(
-        query.params.get(3) == Some(&Value::Text("docs".to_string()))
-            && query.params.get(4) == Some(&Value::Text("archive".to_string())),
+        query.params.get(2) == Some(&Value::Text("docs".to_string()))
+            && query.params.get(3) == Some(&Value::Text("archive".to_string())),
         "unexpected OR filter params: {:?}",
         query.params
     );
@@ -394,9 +415,9 @@ fn indexed_filter_uses_vec0_metadata_constraint() -> anyhow::Result<()> {
         where_clause == "WHERE e.embedding MATCH ? AND k = ? AND (e.category = ?)",
         "unexpected where clause: {where_clause}"
     );
-    anyhow::ensure!(params.len() == 4, "unexpected params: {params:?}");
+    anyhow::ensure!(params.len() == 3, "unexpected params: {params:?}");
     anyhow::ensure!(
-        params.get(3) == Some(&Value::Text("docs".to_string())),
+        params.get(2) == Some(&Value::Text("docs".to_string())),
         "unexpected filter param: {params:?}"
     );
 
@@ -420,9 +441,9 @@ fn negated_eq_filter_uses_vec0_metadata_inequality() -> anyhow::Result<()> {
         where_clause == "WHERE e.embedding MATCH ? AND k = ? AND (e.category != ?)",
         "unexpected where clause: {where_clause}"
     );
-    anyhow::ensure!(params.len() == 4, "unexpected params: {params:?}");
+    anyhow::ensure!(params.len() == 3, "unexpected params: {params:?}");
     anyhow::ensure!(
-        params.get(3) == Some(&Value::Text("docs".to_string())),
+        params.get(2) == Some(&Value::Text("docs".to_string())),
         "unexpected filter param: {params:?}"
     );
 
@@ -446,9 +467,9 @@ fn negated_range_comparison_uses_vec0_metadata_boundary() -> anyhow::Result<()> 
         where_clause == "WHERE e.embedding MATCH ? AND k = ? AND (e.priority <= ?)",
         "unexpected where clause: {where_clause}"
     );
-    anyhow::ensure!(params.len() == 4, "unexpected params: {params:?}");
+    anyhow::ensure!(params.len() == 3, "unexpected params: {params:?}");
     anyhow::ensure!(
-        params.get(3) == Some(&Value::Integer(10)),
+        params.get(2) == Some(&Value::Integer(10)),
         "unexpected filter param: {params:?}"
     );
 
@@ -473,7 +494,7 @@ fn negated_boolean_eq_filter_uses_vec0_metadata_inequality() -> anyhow::Result<(
         "unexpected where clause: {where_clause}"
     );
     anyhow::ensure!(
-        params.get(3) == Some(&Value::Integer(1)),
+        params.get(2) == Some(&Value::Integer(1)),
         "unexpected boolean filter param: {params:?}"
     );
 
@@ -494,7 +515,7 @@ fn negated_between_filter_uses_document_filter() -> anyhow::Result<()> {
         filters.has_post_filters(),
         "negated range filters should be applied after vector candidate search"
     );
-    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5)?;
+    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5);
 
     anyhow::ensure!(
         query.vector_where_clause == "WHERE e.embedding MATCH ? AND k = ?",
@@ -507,8 +528,8 @@ fn negated_between_filter_uses_document_filter() -> anyhow::Result<()> {
         query.document_filter_clause
     );
     anyhow::ensure!(
-        query.params.get(3) == Some(&Value::Integer(1))
-            && query.params.get(4) == Some(&Value::Integer(10)),
+        query.params.get(2) == Some(&Value::Integer(1))
+            && query.params.get(3) == Some(&Value::Integer(10)),
         "unexpected negated between params: {:?}",
         query.params
     );
@@ -559,9 +580,9 @@ fn indexed_between_filter_uses_vec0_metadata_constraints() -> anyhow::Result<()>
             == "WHERE e.embedding MATCH ? AND k = ? AND (e.priority >= ? AND e.priority <= ?)",
         "unexpected where clause: {where_clause}"
     );
-    anyhow::ensure!(params.len() == 5, "unexpected params: {params:?}");
+    anyhow::ensure!(params.len() == 4, "unexpected params: {params:?}");
     anyhow::ensure!(
-        params.get(3) == Some(&Value::Integer(1)) && params.get(4) == Some(&Value::Integer(10)),
+        params.get(2) == Some(&Value::Integer(1)) && params.get(3) == Some(&Value::Integer(10)),
         "between bounds should be bound as parameters: {params:?}"
     );
 
@@ -630,7 +651,7 @@ fn pattern_and_null_filters_use_document_filter() -> anyhow::Result<()> {
         filters.has_post_filters(),
         "pattern and null filters should be applied after vector candidate search"
     );
-    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5)?;
+    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5);
 
     anyhow::ensure!(
         query.vector_where_clause == "WHERE e.embedding MATCH ? AND k = ?",
@@ -644,8 +665,8 @@ fn pattern_and_null_filters_use_document_filter() -> anyhow::Result<()> {
         query.document_filter_clause
     );
     anyhow::ensure!(
-        query.params.get(3) == Some(&Value::Text("%O'Reilly%".to_string()))
-            && query.params.get(4) == Some(&Value::Text("doc*".to_string())),
+        query.params.get(2) == Some(&Value::Text("%O'Reilly%".to_string()))
+            && query.params.get(3) == Some(&Value::Text("doc*".to_string())),
         "unexpected pattern filter params: {:?}",
         query.params
     );
@@ -664,7 +685,7 @@ fn nonindexed_filters_use_document_filter() -> anyhow::Result<()> {
         filters.has_post_filters(),
         "non-indexed filters should be applied after vector candidate search"
     );
-    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5)?;
+    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5);
 
     anyhow::ensure!(
         query.vector_where_clause == "WHERE e.embedding MATCH ? AND k = ?",
@@ -677,7 +698,7 @@ fn nonindexed_filters_use_document_filter() -> anyhow::Result<()> {
         query.document_filter_clause
     );
     anyhow::ensure!(
-        query.params.get(3) == Some(&Value::Text("docs".to_string())),
+        query.params.get(2) == Some(&Value::Text("docs".to_string())),
         "unexpected document filter param: {:?}",
         query.params
     );
@@ -697,7 +718,7 @@ fn json_metadata_expression_uses_document_filter() -> anyhow::Result<()> {
         filters.has_post_filters(),
         "JSON metadata expressions should be applied after vector candidate search"
     );
-    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5)?;
+    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5);
 
     anyhow::ensure!(
         query.vector_where_clause == "WHERE e.embedding MATCH ? AND k = ?",
@@ -710,7 +731,7 @@ fn json_metadata_expression_uses_document_filter() -> anyhow::Result<()> {
         query.document_filter_clause
     );
     anyhow::ensure!(
-        query.params.get(3) == Some(&Value::Text("vvv".to_string())),
+        query.params.get(2) == Some(&Value::Text("vvv".to_string())),
         "unexpected JSON metadata filter param: {:?}",
         query.params
     );
@@ -726,7 +747,7 @@ fn json_metadata_arrow_expression_binds_rhs_as_json_text() -> anyhow::Result<()>
 
     let filters =
         render_search_filters(&req, SqliteDistanceMetric::Cosine, &test_metadata_columns())?;
-    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5)?;
+    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5);
 
     anyhow::ensure!(
         query.document_filter_clause == "AND (d.metadata->'$.xxx' = ?)",
@@ -734,7 +755,7 @@ fn json_metadata_arrow_expression_binds_rhs_as_json_text() -> anyhow::Result<()>
         query.document_filter_clause
     );
     anyhow::ensure!(
-        query.params.get(3) == Some(&Value::Text("\"vvv\"".to_string())),
+        query.params.get(2) == Some(&Value::Text("\"vvv\"".to_string())),
         "SQLite `->` should compare against JSON text: {:?}",
         query.params
     );
@@ -750,7 +771,7 @@ fn chained_json_metadata_expression_uses_final_operator_for_param_mode() -> anyh
 
     let filters =
         render_search_filters(&req, SqliteDistanceMetric::Cosine, &test_metadata_columns())?;
-    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5)?;
+    let query = build_search_query(query_blob(&[1.0, 0.0]), filters, 5);
 
     anyhow::ensure!(
         query.document_filter_clause == "AND (d.metadata->'$.nested'->>'$.xxx' = ?)",
@@ -758,7 +779,7 @@ fn chained_json_metadata_expression_uses_final_operator_for_param_mode() -> anyh
         query.document_filter_clause
     );
     anyhow::ensure!(
-        query.params.get(3) == Some(&Value::Text("vvv".to_string())),
+        query.params.get(2) == Some(&Value::Text("vvv".to_string())),
         "final `->>` should compare against SQL scalar text: {:?}",
         query.params
     );
@@ -839,6 +860,39 @@ async fn live_search_orders_by_similarity_and_applies_threshold() -> anyhow::Res
         "top_n_ids threshold should remove low-scoring rows: {id_results:?}"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn projection_keeps_ids_when_document_decoding_fails() -> anyhow::Result<()> {
+    let index = live_index(
+        "projection_keeps_ids_when_document_decoding_fails",
+        vec![row("guide", "docs", "manual", vec![1.0, 0.0])],
+        SqliteDistanceMetric::Cosine,
+    )
+    .await?;
+    let request = VectorSearchRequest::new("needle", 1);
+    let documents: Vec<VectorSearchResult<u32>> = index.search(request.clone()).await?;
+    anyhow::ensure!(
+        documents.is_empty(),
+        "a document object cannot decode as u32"
+    );
+    let ids: Vec<VectorSearchIdResult> = index.search(request.clone()).await?;
+    anyhow::ensure!(matches!(ids.as_slice(), [hit] if hit.id == "guide"));
+
+    // A missing payload column exposes a full SELECT even if decoding is skipped.
+    index
+        .store
+        .conn
+        .call(|conn| {
+            Ok(conn.execute_batch(&format!(
+                "ALTER TABLE {} RENAME COLUMN title TO unavailable",
+                TestDocument::name()
+            ))?)
+        })
+        .await?;
+    anyhow::ensure!(index.top_n::<TestDocument>(request.clone()).await.is_err());
+    anyhow::ensure!(index.top_n_ids(request).await? == ids);
     Ok(())
 }
 

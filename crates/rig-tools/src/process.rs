@@ -18,11 +18,11 @@
 //! after.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{
     Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
 };
@@ -96,6 +96,14 @@ impl Launcher {
     /// A detached command that runs `program` under this launcher's policy;
     /// add the program's arguments to it.
     pub fn command(&self, program: impl AsRef<OsStr>) -> Command {
+        let mut command = self.command_in(program, self.cwd.as_deref());
+        detach(&mut command);
+        command
+    }
+
+    /// Apply the launcher policy with a workspace-selected directory.
+    /// The process owner detaches the command when it spawns it.
+    fn command_in(&self, program: impl AsRef<OsStr>, dir: Option<&Path>) -> Command {
         let mut command = match self.prefix.split_first() {
             Some((wrapper, arguments)) => {
                 let mut command = Command::new(wrapper);
@@ -104,14 +112,13 @@ impl Launcher {
             }
             None => Command::new(program),
         };
-        if let Some(dir) = &self.cwd {
+        if let Some(dir) = dir {
             command.current_dir(dir);
         }
         for name in &self.unset_env {
             command.env_remove(name);
         }
         command.envs(self.env.iter().map(|(name, value)| (name, value)));
-        detach(&mut command);
         command
     }
 
@@ -138,21 +145,20 @@ impl Launcher {
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         how: Spawn,
     ) -> io::Result<Process> {
-        self.spawn_holding(program, args, how, false)
+        self.spawn_in(self.cwd.as_deref(), program, args, how, false)
     }
 
-    /// [`spawn`](Self::spawn), and with `hold` and no input, a stdin that
-    /// stays open, with nothing written to it, until the process is
-    /// stopped or dropped: so a transport's end on the other machine sees
-    /// it close when this end goes, however it goes.
-    pub(crate) fn spawn_holding(
+    /// [`spawn`](Self::spawn) in `dir` instead of the launcher's directory.
+    /// A transport with `hold` keeps an empty stdin open until stopped.
+    pub(crate) fn spawn_in(
         &self,
+        dir: Option<&Path>,
         program: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         how: Spawn,
         hold: bool,
     ) -> io::Result<Process> {
-        let mut command = self.command(program);
+        let mut command = self.command_in(program, dir);
         command.args(args);
         Process::start_holding(command, how, hold)
     }
@@ -252,7 +258,7 @@ impl Process {
     /// stays open, with nothing written to it, until the process is
     /// stopped or dropped: so a transport's end on the other machine sees
     /// it close when this end goes, however it goes.
-    pub(crate) fn start_holding(mut command: Command, how: Spawn, hold: bool) -> io::Result<Self> {
+    fn start_holding(mut command: Command, how: Spawn, hold: bool) -> io::Result<Self> {
         command.stdin(if hold || how.stdin.is_some() {
             Stdio::piped()
         } else {
@@ -408,7 +414,7 @@ fn lost(mut pending: Vec<u8>, error: &io::Error) -> Vec<u8> {
 /// Where the first piece of `bytes` ends: after its first `\n`, else after
 /// [`MAX_PIECE`] bytes, not inside a character; `None` while it is shorter.
 fn piece_end(bytes: &[u8]) -> Option<usize> {
-    if let Some(at) = bytes.iter().position(|&byte| byte == b'\n') {
+    if let Some(at) = memchr::memchr(b'\n', bytes) {
         return Some(at + 1);
     }
     let head = bytes.get(..MAX_PIECE)?;
@@ -687,25 +693,19 @@ impl Process {
         };
         let Ended::Exited(status) = ended else {
             self.stop(self.grace).ok();
-            self.read_rest(&mut drop);
+            self.read_rest(&mut sink, &mut false);
             return Ok(ended);
         };
         // It exited in time: what it printed before is taken, however long
         // the sink takes.
-        let more = Cell::new(more);
-        let mut take = |line| {
-            if more.get() {
-                more.set(sink(line));
-            }
-        };
-        let held = !self.read_rest(&mut take);
+        let held = !self.read_rest(&mut sink, &mut more);
         // Only a job still in its group is ended by the kill.
         let left = held && has_members(self.child.id());
-        if held || !more.get() {
+        if held || !more {
             self.kill().ok();
-            self.read_rest(&mut take);
+            self.read_rest(&mut sink, &mut more);
         }
-        Ok(match (more.get(), left) {
+        Ok(match (more, left) {
             (false, _) => Ended::Stopped,
             (true, true) => Ended::EndedJobs(status),
             (true, false) => ended,
@@ -715,8 +715,9 @@ impl Process {
     /// Hands its output to `take` until the pipes' end: all of it once
     /// every process holding them closed them within [`PIPE_GRACE`],
     /// however long `take` takes; else what came within that moment, while
-    /// something still writes. Whether the end came.
-    fn read_rest(&self, take: &mut impl FnMut(OutputLine)) -> bool {
+    /// something still writes. Once `more` is false, drain without delivery.
+    /// Returns whether the end came.
+    fn read_rest(&self, take: &mut impl FnMut(OutputLine) -> bool, more: &mut bool) -> bool {
         let end = Instant::now() + PIPE_GRACE;
         loop {
             let open = self.reading.strong_count() > 0;
@@ -726,7 +727,7 @@ impl Process {
             }
             let wait = if open { left.min(POLL) } else { PIPE_GRACE };
             match self.lines.recv_timeout(wait) {
-                Ok(line) => take(line),
+                Ok(line) => *more = *more && take(line),
                 Err(RecvTimeoutError::Disconnected) => return true,
                 Err(RecvTimeoutError::Timeout) if open => {}
                 Err(RecvTimeoutError::Timeout) => return false,
@@ -819,7 +820,8 @@ impl Group {
 
     /// What the ledger lists it under, while its process runs.
     fn key(&self) -> Option<Key> {
-        Some(Key(self.0.load(Ordering::SeqCst), self.1)).filter(|key| key.0 != 0)
+        let id = self.0.load(Ordering::SeqCst);
+        (id != 0).then_some(Key(id, self.1))
     }
 
     fn signal(&self, signal: Signal) {
@@ -1052,14 +1054,12 @@ impl Ledger {
     /// Marks those of `ids` listed as asked to stop, or no more.
     /// Returns their longest grace, at least [`STOP_GRACE`].
     fn mark_stopping(&mut self, ids: &[Key], stopping: bool) -> Duration {
-        let mut grace = STOP_GRACE;
-        for &key in ids {
-            if let Some(group) = self.get(key) {
+        ids.iter().fold(STOP_GRACE, |grace, &key| {
+            self.get(key).map_or(grace, |group| {
                 group.stopping = stopping;
-                grace = grace.max(group.grace);
-            }
-        }
-        grace
+                grace.max(group.grace)
+            })
+        })
     }
 
     /// Mirrors the list in the file, if one is kept; a file that cannot be
@@ -1073,16 +1073,6 @@ impl Ledger {
         std::fs::write(&written, text)
             .and_then(|()| std::fs::rename(&written, path))
             .ok();
-    }
-
-    /// Marks the group `key`, while listed, as left behind by its leader,
-    /// and checks it from now on until it is empty.
-    fn keep_left(&mut self, key: Key) {
-        let Some(group) = self.get(key) else {
-            return;
-        };
-        group.left = true;
-        self.start_sweeping();
     }
 
     fn start_sweeping(&mut self) {
@@ -1152,11 +1142,6 @@ fn end(ids: &[Key]) {
     }
 }
 
-/// The ledger's path, while [`record_groups`] keeps one.
-fn ledger_path() -> Option<PathBuf> {
-    ledger().path.clone()
-}
-
 /// Takes the group `key` off the list, while it is the one listed.
 fn unlist(key: Key) {
     let mut ledger = ledger();
@@ -1173,7 +1158,11 @@ fn reaped(key: Key, killed: bool) {
     if killed || !has_members(key.0) {
         unlist(key);
     } else {
-        ledger().keep_left(key);
+        let mut ledger = ledger();
+        if let Some(group) = ledger.get(key) {
+            group.left = true;
+            ledger.start_sweeping();
+        }
     }
 }
 
@@ -1240,17 +1229,13 @@ const NO_EDITOR: &str = "false || echo 'no editor here: pass -m or --no-edit' >&
 /// already sets keeps its value. It also carries [`LEDGER_VARIABLE`] while
 /// a ledger is kept. Detaching twice is detaching once.
 pub fn detach(command: &mut Command) {
-    let set: BTreeSet<OsString> = command
-        .get_envs()
-        .map(|(name, _)| name.to_os_string())
-        .collect();
     for (name, value) in NON_INTERACTIVE {
-        if !set.contains(OsStr::new(name)) {
+        if !command.get_envs().any(|(set, _)| set == name) {
             command.env(name, value);
         }
     }
-    if let Some(ledger) = ledger_path() {
-        command.env(LEDGER_VARIABLE, ledger);
+    if let Some(path) = &ledger().path {
+        command.env(LEDGER_VARIABLE, path);
     }
     #[cfg(unix)]
     {

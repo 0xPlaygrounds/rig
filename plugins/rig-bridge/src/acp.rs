@@ -10,19 +10,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use rig_harness::rig_core::completion::{Effort, FinishReason, Usage};
+use rig_harness::rig_core::completion::{Effort, Usage};
 use rig_harness::rig_core::error::ErrorReport;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::harness::{
-    ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer,
-    ToolChannel, failure, mcp_blocks, parse_effort, parse_usage, refusal, signed_out, spawn_driver,
-    sum_io,
+    ContextSnapshot, Controls, Event, Harness, Launch, Part, Running, ToolChannel, failure,
+    parse_effort, parse_usage, signed_out, spawn_driver, stop_reason, sum_io,
 };
 use crate::rpc::{
-    Incoming, RpcError, Transport, incoming, method_not_found, parse_response, positive_u32,
+    RpcCodec, RpcError, Wire, method_not_found, parse_response, positive_u32, startup,
 };
 
 #[cfg(test)]
@@ -52,13 +51,17 @@ pub(crate) trait Agent: Send + Sync + 'static {
     fn choose(
         &self,
         session: &str,
-        opened: &Value,
+        _opened: &Value,
         opening: &Opening,
-    ) -> Vec<(&'static str, Value)>;
+    ) -> Vec<(&'static str, Value)> {
+        vec![opening.select(session)]
+    }
 
     /// The `authenticate` method that signs in with the login the program
     /// already has, if it has one to offer.
-    fn sign_in(&self, initialized: &Value) -> Option<String>;
+    fn sign_in(&self, _initialized: &Value) -> Option<String> {
+        None
+    }
 
     /// What the model is told about the agent, after Rig's system prompt.
     fn note(&self, project: Option<&Path>) -> String;
@@ -218,9 +221,8 @@ impl<A: Agent> Harness for Acp<A> {
         let agent = self.0.clone();
         let tools = ToolChannel::mcp(entry, calls, agent.relists());
         spawn_driver(Some(agent.name()), command, tools, |ends| async move {
-            let mut wire = Peer::new(ends.stdout, ends.stdin, ends.events, agent);
-            let (prompts, steers, stops) = (ends.prompted, ends.steered, ends.stopped);
-            converse(&mut wire, opening, prompts, steers, stops).await
+            let mut wire = Wire::new(ends.stdout, ends.stdin, ends.events, Peer::new(agent));
+            converse(&mut wire, opening, ends.controls).await
         })
     }
 }
@@ -245,10 +247,24 @@ pub(crate) struct Opening {
     pub tools: Vec<String>,
 }
 
-/// The client's end of the connection.
-pub(crate) struct Peer<R, W> {
-    transport: Transport<R, W>,
-    events: mpsc::UnboundedSender<Event>,
+impl Opening {
+    pub(crate) fn current(&self, opened: &Value) -> bool {
+        opened
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)
+            == Some(self.model.as_str())
+    }
+
+    pub(crate) fn select(&self, session: &str) -> (&'static str, Value) {
+        (
+            "session/set_model",
+            json!({ "sessionId": session, "modelId": self.model }),
+        )
+    }
+}
+
+/// The ACP session state needed to interpret requests and notifications.
+pub(crate) struct Peer {
     agent: Arc<dyn Agent>,
     /// The client's name for the prompt being answered.
     prompt: Option<String>,
@@ -268,16 +284,9 @@ pub(crate) struct Peer<R, W> {
     totals: Usage,
 }
 
-impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
-    pub(crate) fn new(
-        reader: R,
-        writer: W,
-        events: mpsc::UnboundedSender<Event>,
-        agent: Arc<dyn Agent>,
-    ) -> Self {
+impl Peer {
+    fn new(agent: Arc<dyn Agent>) -> Self {
         Self {
-            transport: Transport::new(reader, writer),
-            events,
             agent,
             prompt: None,
             counted: false,
@@ -287,46 +296,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
             totals: Usage::new(),
         }
     }
+}
 
-    /// Sends a request and waits for its answer, handling what the agent
-    /// sends meanwhile.
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
-        let id = self.transport.send_request(method, params, true).await?;
-        loop {
-            let message = self.transport.next_object().await?;
-            if message.get("method").is_none()
-                && message.get("id").and_then(Value::as_u64) == Some(id)
-            {
-                return parse_response(&message);
-            }
-            self.incoming(&message).await?;
-        }
-    }
-
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W, Peer> {
     /// Sends `asked` as the session's next prompt and waits for its answer,
-    /// as [`request`](Self::request) does. A steer that comes meanwhile is
-    /// given to the agent its own way, and told whether the agent took it;
-    /// a stop for this prompt, the `turn`th, cancels it, as one that came
-    /// before the prompt did does at once, and the agent then answers it as
-    /// cancelled. `stopped` is the number of the last prompt stopped.
+    /// handling steers alongside it. A preemptive stop still sends the prompt.
     async fn prompted(
         &mut self,
         session: &str,
         asked: Value,
-        steers: &mut mpsc::UnboundedReceiver<Steer>,
-        (turn, stopped, stops): (u64, &mut u64, &mut mpsc::UnboundedReceiver<u64>),
+        controls: &mut Controls,
+        mut cancelled: bool,
     ) -> Result<Value, RpcError> {
         struct PendingSteer {
             id: u64,
             prompt: bool,
             taken: oneshot::Sender<Result<(), String>>,
         }
-        let mut id = self
-            .transport
-            .send_request("session/prompt", asked, true)
-            .await?;
+        let mut id = self.send_request("session/prompt", asked).await?;
         let mut steering: Option<PendingSteer> = None;
-        let mut cancelled = turn <= *stopped;
         loop {
             if std::mem::take(&mut cancelled) {
                 let cancel = json!({
@@ -334,33 +322,35 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
                     "method": "session/cancel",
                     "params": { "sessionId": session },
                 });
-                self.transport.write(&cancel).await?;
+                self.write(&cancel).await?;
             }
             let message = tokio::select! {
-                message = self.transport.next_object() => message?,
-                Some(stop) = stops.recv() => {
-                    *stopped = (*stopped).max(stop);
-                    cancelled = stop == turn;
+                message = self.lines.next_object() => message?,
+                Some(stop) = controls.stops.recv() => {
+                    cancelled = controls.stop(stop);
                     continue;
                 }
-                Some(steer) = steers.recv(), if steering.is_none() => {
-                    let (method, params, prompt) = match self.agent.steer(&self.started, session, &steer.parts) {
+                Some(steer) = controls.steers.recv(), if steering.is_none() => {
+                    let (method, params, prompt) = match self.codec.agent.steer(&self.codec.started, session, &steer.parts) {
                         Some(Steering::Request(method, params)) => (method, params, false),
-                        Some(Steering::Prompt) => ("session/prompt", json!({ "sessionId": session, "prompt": mcp_blocks(&steer.parts) }), true),
+                        Some(Steering::Prompt) => ("session/prompt", json!({ "sessionId": session, "prompt": steer.parts }), true),
                         None => {
-                            let _ = steer.taken.send(Err(format!("{} takes none", self.agent.name())));
+                            let _ = steer.taken.send(Err(format!("{} takes none", self.codec.agent.name())));
                             continue;
                         }
                     };
-                    let id = self.transport.send_request(method, params, true).await?;
+                    let id = self.send_request(method, params).await?;
                     steering = Some(PendingSteer { id, prompt, taken: steer.taken });
                     continue;
                 }
             };
             if let Some(method) = message.get("method") {
+                let Some(method) = method.as_str() else {
+                    continue;
+                };
                 // Some agents end the prompt by notification instead of answering it.
-                if let (Some(prompt), Some(method)) = (self.prompt.as_deref(), method.as_str())
-                    && let Some(result) = self.agent.ended(
+                if let Some(prompt) = self.codec.prompt.as_deref()
+                    && let Some(result) = self.codec.agent.ended(
                         method,
                         message.get("params").unwrap_or(&Value::Null),
                         prompt,
@@ -368,9 +358,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
                 {
                     return Ok(result);
                 }
+                self.dispatch(method, &message).await?;
             } else if let Some(answer) = message.get("id").and_then(Value::as_u64) {
                 if answer == id {
-                    let result = parse_response(&message)?;
+                    let result = parse_response(message)?;
                     let Some(next) = steering.take().filter(|next| next.prompt) else {
                         return Ok(result);
                     };
@@ -379,64 +370,59 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
                     let _ = next.taken.send(Ok(()));
                     id = next.id;
                 } else if let Some(steer) = steering.take_if(|steer| steer.id == answer) {
-                    let _ = steer.taken.send(match parse_response(&message) {
-                        Ok(result) if steer.prompt || self.agent.steered(&result) => Ok(()),
-                        Ok(_) => Err(format!("{} did not take the message", self.agent.name())),
+                    let _ = steer.taken.send(match parse_response(message) {
+                        Ok(result) if steer.prompt || self.codec.agent.steered(&result) => Ok(()),
+                        Ok(_) => Err(format!(
+                            "{} did not take the message",
+                            self.codec.agent.name()
+                        )),
                         Err(refused) => Err(refused.to_string()),
                     });
                 }
-                continue;
             }
-            self.incoming(&message).await?;
         }
     }
 
     /// Reports the counters of a prompt's `result`, the prompt's totals,
     /// unless the agent counted each inference of it.
     fn count(&mut self, result: &Value) {
-        let was_counted = std::mem::take(&mut self.counted);
-        let cache_apart = self.agent.input_leaves_out_cache();
-        let counted = result
+        if std::mem::take(&mut self.codec.counted) {
+            return;
+        }
+        let cache_apart = self.codec.agent.input_leaves_out_cache();
+        let Some(mut usage) = result
             .get("usage")
-            .or_else(|| result.get("_meta").and_then(|meta| meta.get("usage")));
-        let reported = counted.and_then(|counted| parse_usage(counted, cache_apart));
-        let Some(reported) = reported.filter(|_| !was_counted) else {
+            .or_else(|| result.pointer("/_meta/usage"))
+            .and_then(|counts| parse_usage(counts, cache_apart))
+        else {
             return;
         };
-        let counted = if self.agent.cumulative_usage() {
-            let (totals, since) = step_cumulative(self.totals, reported);
-            self.totals = totals;
-            since
-        } else {
-            reported
-        };
-        if counted.is_reported() {
-            let _ = self.events.send(Event::Usage(counted));
+        if self.codec.agent.cumulative_usage() {
+            (self.codec.totals, usage) = step_cumulative(self.codec.totals, usage);
         }
+        let _ = self.events.send(Event::Usage(usage));
+    }
+}
+
+impl RpcCodec for Peer {
+    const VERSIONED: bool = true;
+    const STRICT_RESPONSE: bool = true;
+    type Events = Option<Event>;
+
+    fn step(&mut self, method: &str, params: &Value) -> Option<Event> {
+        // What a loaded session reports again was said and counted before.
+        if self.loading {
+            return None;
+        }
+        if method == "session/update" {
+            return self.update(params.get("update")?);
+        }
+        let counted = self.agent.counted(method, params);
+        self.counted |= counted.is_some();
+        counted.map(Event::Usage)
     }
 
-    /// Handles a message that answers nothing: an update is reported, a
-    /// permission is decided, any other request is refused.
-    async fn incoming(&mut self, message: &Value) -> Result<(), RpcError> {
-        let (id, method, params) = match incoming(message) {
-            Incoming::Answer(_) => return Ok(()),
-            Incoming::Asked { id, method, params } => (id, method, params),
-            // What a loaded session reports again was said and counted before.
-            Incoming::Told { .. } if self.loading => return Ok(()),
-            Incoming::Told { method, params } => {
-                let event = if method == "session/update" {
-                    self.update(params.get("update").unwrap_or(&Value::Null))
-                } else {
-                    let counted = self.agent.counted(method, params);
-                    self.counted |= counted.is_some();
-                    counted.map(Event::Usage)
-                };
-                if let Some(event) = event {
-                    let _ = self.events.send(event);
-                }
-                return Ok(());
-            }
-        };
+    fn decide(&mut self, _: &Value, method: &str, params: &Value) -> Option<Value> {
         let answer = match method {
             "session/request_permission" => {
                 let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
@@ -450,9 +436,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
             }
             _ => method_not_found(method),
         };
-        self.transport.reply(id, answer, true).await
+        Some(answer)
     }
+}
 
+impl Peer {
     /// The event a `session/update` stands for, if any.
     fn update(&mut self, update: &Value) -> Option<Event> {
         let text = || {
@@ -536,46 +524,22 @@ enum EffortConfig {
 /// until the prompts end. A steer goes into the prompt being answered, and
 /// a stop cancels it.
 pub(crate) async fn converse<R, W>(
-    peer: &mut Peer<R, W>,
+    peer: &mut Wire<R, W, Peer>,
     opening: Opening,
-    mut prompts: mpsc::UnboundedReceiver<Prompt>,
-    mut steers: mpsc::UnboundedReceiver<Steer>,
-    mut stops: mpsc::UnboundedReceiver<u64>,
+    mut controls: Controls,
 ) -> Result<(), ErrorReport>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let agent = peer.agent.clone();
+    let agent = peer.codec.agent.clone();
     let mut current_effort = opening.effort;
-    let (session, mut system, effort_config) =
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(peer, &opening))
-            .await
-            .map_err(|_| failure("it did not finish starting in time"))??;
-
-    // The number of the prompt being answered, and of the last one stopped.
-    let (mut turn, mut stopped) = (0u64, 0u64);
-    loop {
-        // Between prompts the agent may still send requests and updates. A
-        // prompt is taken before a stop, which may be the one for it. A
-        // stop with no prompt being answered is for one that is over, or
-        // for one that is only now on its way: that one is cancelled once
-        // it is sent, so that the agent has it.
-        let prompt = loop {
-            tokio::select! {
-                biased;
-                prompt = prompts.recv() => break prompt,
-                Some(steer) = steers.recv() => {
-                    let _ = steer.taken.send(Err("no prompt is being answered".to_owned()));
-                }
-                Some(stop) = stops.recv() => stopped = stopped.max(stop),
-                message = peer.transport.next_object() => peer.incoming(&message?).await?,
-            }
-        };
-        let Some(prompt) = prompt else {
-            return Ok(());
-        };
-        turn += 1;
+    let (session, needs_system, effort_config) = startup(handshake(peer, &opening)).await?;
+    let mut system = needs_system.then_some(opening.system);
+    while let Some((mut prompt, cancelled)) = peer
+        .prompt(&mut controls, "no prompt is being answered")
+        .await?
+    {
         if prompt.effort != current_effort
             && let EffortConfig::Supported(default_effort) = effort_config
             && let Some(value) = prompt
@@ -593,48 +557,38 @@ where
                 }
             }
         }
-        let mut blocks: Vec<Value> = Vec::new();
         if let Some(system) = system.take().filter(|system| !system.is_empty()) {
-            blocks.push(json!({
-                "type": "text",
-                "text": format!("<instructions>\n{system}\n</instructions>\n"),
-            }));
+            let text = format!("<instructions>\n{system}\n</instructions>\n");
+            prompt.parts.insert(0, Part::Text { text });
         }
-        blocks.extend(mcp_blocks(&prompt.parts));
         let named = uuid::Uuid::new_v4().to_string();
-        let mut asked = json!({ "sessionId": session, "prompt": blocks });
+        let mut asked = json!({ "sessionId": session, "prompt": prompt.parts });
         if let (Some(meta), Some(asked)) = (agent.prompt_meta(&named), asked.as_object_mut()) {
             asked.insert("_meta".to_owned(), meta);
         }
-        peer.prompt = Some(named);
-        peer.call_titles.clear();
+        peer.codec.prompt = Some(named);
+        peer.codec.call_titles.clear();
         let answered = peer
-            .prompted(
-                &session,
-                asked,
-                &mut steers,
-                (turn, &mut stopped, &mut stops),
-            )
+            .prompted(&session, asked, &mut controls, cancelled)
             .await;
-        peer.prompt = None;
+        peer.codec.prompt = None;
         let done = match answered {
             Ok(result) => {
                 peer.count(&result);
                 match result.get("stopReason").and_then(Value::as_str) {
-                    Some("max_tokens") => Event::Done(Ok(FinishReason::Length)),
-                    Some("refusal") => Event::Done(Err(refusal())),
                     Some("cancelled") => Event::Stopped,
-                    _ => Event::Done(Ok(FinishReason::Stop)),
+                    reason => Event::Done(stop_reason(reason)),
                 }
             }
             Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
             Err(refused) => {
-                peer.counted = false;
+                peer.codec.counted = false;
                 Event::Done(Err(rpc_failure(refused)))
             }
         };
         let _ = peer.events.send(done);
     }
+    Ok(())
 }
 
 /// The failure an agent's error response reports: rejected credentials
@@ -653,9 +607,9 @@ fn rpc_failure(why: RpcError) -> ErrorReport {
 /// Runs the ACP startup handshake (`initialize`, `session/new`, optional auth,
 /// and model/effort selection).
 async fn handshake<R, W>(
-    peer: &mut Peer<R, W>,
+    peer: &mut Wire<R, W, Peer>,
     opening: &Opening,
-) -> Result<(String, Option<String>, EffortConfig), ErrorReport>
+) -> Result<(String, bool, EffortConfig), ErrorReport>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -664,7 +618,7 @@ where
         let what = what.to_owned();
         move |why: RpcError| failure(format!("{what}: {why}"))
     };
-    let agent = peer.agent.clone();
+    let agent = peer.codec.agent.clone();
     let mut hello = json!({
         "protocolVersion": 1,
         "clientCapabilities": {
@@ -680,10 +634,9 @@ where
         .request("initialize", hello)
         .await
         .map_err(failed("it did not start"))?;
-    peer.started.clone_from(&initialized);
     let meta = agent.session_meta(&initialized, &opening.system);
     // A saved session has the system prompt its first prompt opened with.
-    let system = (meta.is_none() && opening.resume.is_none()).then(|| opening.system.clone());
+    let needs_system = meta.is_none() && opening.resume.is_none();
     let servers = if agent.serves_in_session() {
         json!([{
             "type": "http",
@@ -716,7 +669,7 @@ where
         }
         _ => "session/new",
     };
-    peer.loading = open == "session/load";
+    peer.codec.loading = open == "session/load";
     let opened = match peer.request(open, new.clone()).await {
         Err(RpcError::Refused {
             code: AUTH_REQUIRED,
@@ -739,7 +692,8 @@ where
         opened => opened,
     }
     .map_err(failed("it opened no session"))?;
-    peer.loading = false;
+    peer.codec.started = initialized;
+    peer.codec.loading = false;
     // An agent names a new session; a saved one keeps its name.
     let session = opened
         .get("sessionId")
@@ -749,7 +703,16 @@ where
         .to_owned();
     let _ = peer.events.send(Event::Saved(session.clone()));
     agent.opened(opening).map_err(failure)?;
-    if let Some(window) = model_context_window(&opened, &opening.model) {
+    let metadata = opened
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+        .and_then(|models| {
+            models.iter().find(|entry| {
+                entry.get("modelId").and_then(Value::as_str) == Some(opening.model.as_str())
+            })
+        })
+        .and_then(|model| model.get("_meta"));
+    if let Some(window) = positive_u32(metadata.and_then(|meta| meta.get("totalContextTokens"))) {
         let _ = peer.events.send(Event::Context(ContextSnapshot {
             used: None,
             window: Some(window),
@@ -760,99 +723,81 @@ where
             .await
             .map_err(failed(&format!("it refused the model `{}`", opening.model)))?;
     }
-    let effort_config = session_effort_config(&opened, &opening.model);
-    Ok((session, system, effort_config))
+    let effort_config = session_effort_config(&opened, metadata);
+    Ok((session, needs_system, effort_config))
 }
 
-/// Looks up one `configOptions` entry by `id` in a `session/new` response.
-pub(crate) fn config_option<'a>(opened: &'a Value, id: &str) -> Option<&'a Value> {
-    opened
-        .get("configOptions")
-        .and_then(Value::as_array)?
+/// An absent list leaves effort available but unadvertised. A list with
+/// no effort entry rules out both startup and live updates.
+#[derive(Default)]
+pub(crate) struct EffortOption<'a> {
+    pub current: Option<Effort>,
+    pub levels: Option<&'a Vec<Value>>,
+}
+
+pub(crate) fn effort_option(opened: &Value) -> Option<EffortOption<'_>> {
+    let Some(options) = opened.get("configOptions").and_then(Value::as_array) else {
+        return Some(EffortOption::default());
+    };
+    let option = options
         .iter()
-        .find(|opt| opt.get("id").and_then(Value::as_str) == Some(id))
+        .find(|opt| opt.get("id").and_then(Value::as_str) == Some("reasoning_effort"))?;
+    Some(EffortOption {
+        current: option
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .and_then(parse_effort),
+        levels: option.get("options").and_then(Value::as_array),
+    })
 }
 
-/// Finds `model` in `session/new`'s `models.availableModels`.
-fn available_model<'a>(opened: &'a Value, model: &str) -> Option<&'a Value> {
-    opened
-        .pointer("/models/availableModels")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|entry| entry.get("modelId").and_then(Value::as_str) == Some(model))
-}
-
-/// Inspects `session/new` metadata for whether the session supports runtime
-/// `reasoning_effort` configuration and what its unmodified default effort is.
-fn session_effort_config(opened: &Value, model: &str) -> EffortConfig {
-    let model_default = available_model(opened, model)
-        .and_then(|entry| entry.pointer("/_meta/reasoningEfforts"))
-        .and_then(Value::as_array)
-        .and_then(|efforts| {
-            efforts.iter().find_map(|item| {
-                (item.get("default").and_then(Value::as_bool) == Some(true))
-                    .then(|| item.get("value").and_then(Value::as_str))
-                    .flatten()
-                    .and_then(parse_effort)
-            })
-        });
-    if opened
-        .get("configOptions")
-        .and_then(Value::as_array)
-        .is_none()
-    {
-        return EffortConfig::Supported(model_default);
-    }
-    let Some(option) = config_option(opened, "reasoning_effort") else {
+/// A model-specific default takes precedence over the session's current value.
+fn session_effort_config(opened: &Value, metadata: Option<&Value>) -> EffortConfig {
+    let Some(option) = effort_option(opened) else {
         return EffortConfig::Unsupported;
     };
-    let current = option
-        .get("currentValue")
-        .and_then(Value::as_str)
-        .and_then(parse_effort);
-    EffortConfig::Supported(model_default.or(current))
+    let model_default = metadata
+        .and_then(|meta| meta.get("reasoningEfforts"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("default").and_then(Value::as_bool) == Some(true))
+        .find_map(|item| parse_effort(item.get("value")?.as_str()?));
+    EffortConfig::Supported(model_default.or(option.current))
 }
 
-/// Extracts a model's declared context window from `session/new` metadata
-/// (`models.availableModels[*]._meta.totalContextTokens`), when present.
-fn model_context_window(opened: &Value, model: &str) -> Option<u32> {
-    positive_u32(available_model(opened, model)?.pointer("/_meta/totalContextTokens"))
-}
-
-/// One step of counters that count a whole session: the totals to keep, and
+/// One step of normalized counters from [`parse_usage`]: the totals to keep, and
 /// what `current` adds to `prev`. A counter `current` leaves out keeps its
 /// total. Primary counters that went down (a backend reset, or a change to
 /// per-turn reporting), or the total where `current` has neither, start the
 /// totals over at `current`, which is the step.
-fn step_cumulative(prev: Usage, mut current: Usage) -> (Usage, Usage) {
+fn step_cumulative(prev: Usage, current: Usage) -> (Usage, Usage) {
     let decreased = |cur, old| matches!((cur, old), (Some(c), Some(o)) if c < o);
     let primary = current.input_tokens.or(current.output_tokens).is_some();
-    current.total_tokens = current
-        .total_tokens
-        .or_else(|| sum_io(current.input_tokens, current.output_tokens));
     if decreased(current.input_tokens, prev.input_tokens)
         || decreased(current.output_tokens, prev.output_tokens)
         || (!primary && decreased(current.total_tokens, prev.total_tokens))
     {
         return (current, current);
     }
-    let step = |cur: Option<u64>, old: Option<u64>| {
-        (cur.or(old), cur.map(|c| c.saturating_sub(old.unwrap_or(0))))
+    let step = |total: &mut Option<u64>, old: Option<u64>| {
+        let reported = *total;
+        *total = reported.or(old);
+        reported.map(|count| count.saturating_sub(old.unwrap_or(0)))
     };
-    let (mut totals, mut delta) = (current, Usage::new());
-    (totals.input_tokens, delta.input_tokens) = step(current.input_tokens, prev.input_tokens);
-    (totals.output_tokens, delta.output_tokens) = step(current.output_tokens, prev.output_tokens);
-    (totals.cached_input_tokens, delta.cached_input_tokens) =
-        step(current.cached_input_tokens, prev.cached_input_tokens);
-    (
-        totals.cache_creation_input_tokens,
-        delta.cache_creation_input_tokens,
-    ) = step(
-        current.cache_creation_input_tokens,
-        prev.cache_creation_input_tokens,
-    );
-    (totals.reasoning_tokens, delta.reasoning_tokens) =
-        step(current.reasoning_tokens, prev.reasoning_tokens);
+    let mut totals = current;
+    let mut delta = Usage::new()
+        .input_tokens(step(&mut totals.input_tokens, prev.input_tokens))
+        .output_tokens(step(&mut totals.output_tokens, prev.output_tokens))
+        .cached_input_tokens(step(
+            &mut totals.cached_input_tokens,
+            prev.cached_input_tokens,
+        ))
+        .cache_creation_input_tokens(step(
+            &mut totals.cache_creation_input_tokens,
+            prev.cache_creation_input_tokens,
+        ))
+        .reasoning_tokens(step(&mut totals.reasoning_tokens, prev.reasoning_tokens));
     totals.total_tokens = current.total_tokens.or(prev.total_tokens);
     delta.total_tokens = match (current.total_tokens, prev.total_tokens) {
         (Some(cur), Some(old)) => Some(cur.saturating_sub(old)),

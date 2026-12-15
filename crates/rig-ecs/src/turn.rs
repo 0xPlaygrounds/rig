@@ -14,8 +14,8 @@
 //! it: the user's unanswered message goes back to the views. Every end is
 //! a [`TurnOutcome`] proposed on the turn; [`StopTurn`] ends it at once.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -41,14 +41,13 @@ use rig_core::conversation::{
 };
 use rig_core::effect::{self, Decider, EffectId, EffectKind, Family};
 use rig_core::error::{ErrorKind, ErrorReport};
-use rig_core::message::{
-    AssistantContent, AssistantMessage, CallId, StopReason, ToolCall, UserContent,
-};
+use rig_core::message::{AssistantContent, AssistantMessage, CallId, StopReason, UserContent};
 use rig_core::now_ms;
 use rig_core::serve::{Reply, stream_truncated};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
 use rig_core::tool::{
-    CancelReason, ToolErrorKind, ToolExecutionError, ToolResult, Touches, feedback,
+    CancelReason, ToolErrorKind, ToolExecutionError, ToolResult, ToolResultContext, Touches,
+    feedback,
 };
 use rig_memory::Anchor;
 use web_time::Instant;
@@ -823,61 +822,54 @@ impl Stopper<'_, '_> {
             }
             // 3. Project that single frozen Outcome into the conversation,
             //    save it, and notify views before calls settle.
-            let results = tool_results_entry(slots.iter().map(|(at, asked, entity)| {
-                let facts = world
-                    .get::<Published>(*entity)
-                    .map(Published::kept)
-                    .or_else(|| world.get::<KeptFacts>(*entity).map(|kept| kept.0.clone()));
-                (
-                    *at,
-                    asked,
-                    facts,
-                    world.get::<Outcome>(*entity).map(Outcome::tool_result),
-                )
+            let results = tool_results_entry(slots.iter().map(|&(at, ref asked, entity)| {
+                let kept = facts(world.get(entity), world.get(entity));
+                let outcome = world.get::<Outcome>(entity).map(Cow::Borrowed);
+                (at, asked, kept, outcome)
             }));
             let log = world.get_resource::<SessionLog>().cloned();
-            let saved = world
-                .get_mut::<Conversation>(agent)
-                .map(|mut conversation| {
-                    if let Some(results) = results {
-                        commit_results(&mut conversation, results);
+            if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
+                if let Some(results) = results {
+                    commit_results(&mut conversation, results);
+                }
+                // The streamed calls are kept never run: an aborted reply
+                // owes no results, and the stop's record names them.
+                if !content.is_empty() {
+                    let aborted =
+                        AssistantMessage::aborted(None, content, format!("stopped: {why}"));
+                    let reply = conversation.push(Message::Assistant(aborted));
+                    if let Some(Message::Assistant(aborted)) =
+                        conversation.messages().last().map(Arc::as_ref)
+                    {
+                        cut.extend(CallRef::calls(reply, aborted).map(|(at, _)| at));
                     }
-                    // The streamed calls are kept never run: an aborted reply
-                    // owes no results, and the stop's record names them.
-                    if !content.is_empty() {
-                        let aborted =
-                            AssistantMessage::aborted(None, content, format!("stopped: {why}"));
-                        let reply = conversation.push(Message::Assistant(aborted.clone()));
-                        cut.extend(CallRef::calls(reply, &aborted).map(|(at, _)| at));
-                    }
-                    conversation.halt(match cause {
-                        StopCause::Plugin { .. } => Halt::Kept,
-                        _ => Halt::Stopped,
-                    });
-                    // The stop is drawn under the turn's last entry; a turn
-                    // that has none, stopped before it added or answered
-                    // anything, has no place. Ids only grow, so this holds
-                    // after an edit, such as a compaction, moved what the
-                    // turn began at.
-                    let start = conversation
-                        .turns()
-                        .next_back()
-                        .map(|(_, record)| record.start);
-                    let last = conversation.entries().next_back();
-                    let at = last
-                        .filter(|last| start.is_some_and(|start| last.id >= start))
-                        .map(|last| last.id);
-                    conversation.end_turn(TurnEnd::Stopped {
-                        by: Some(cause.clone()),
-                        at,
-                        calls: cut,
-                    });
-                    log.as_ref()
-                        .map(|log| save_conversation(log, agent, &id, &mut conversation))
-                        .unwrap_or_default()
+                }
+                conversation.halt(match cause {
+                    StopCause::Plugin { .. } => Halt::Kept,
+                    _ => Halt::Stopped,
                 });
-            if let Some(saved) = saved {
-                world.write_message_batch(saved);
+                // The stop is drawn under the turn's last entry; a turn
+                // that has none, stopped before it added or answered
+                // anything, has no place. Ids only grow, so this holds
+                // after an edit, such as a compaction, moved what the
+                // turn began at.
+                let start = conversation
+                    .turns()
+                    .next_back()
+                    .map(|(_, record)| record.start);
+                let last = conversation.entries().next_back();
+                let at = last
+                    .filter(|last| start.is_some_and(|start| last.id >= start))
+                    .map(|last| last.id);
+                conversation.end_turn(TurnEnd::Stopped {
+                    by: Some(cause.clone()),
+                    at,
+                    calls: cut,
+                });
+                if let Some(log) = log {
+                    let saved = save_conversation(&log, agent, &id, &mut conversation);
+                    world.write_message_batch(saved);
+                }
             }
             // A plugin says why it stopped a turn itself.
             let said = match cause {
@@ -958,13 +950,13 @@ pub(crate) fn not_finished(why: &str, started: bool, footprint: Option<&Footprin
 
 /// Builds the tool-results conversation entry for `slots` with what each call
 /// published. `None` when that leaves no result.
-fn tool_results_entry<'a>(
+fn tool_results_entry<'a, 'o>(
     slots: impl IntoIterator<
         Item = (
             InReply,
             &'a ToolRequest,
-            Option<rig_core::tool::ToolResultContext>,
-            Option<ToolResult>,
+            Option<ToolResultContext>,
+            Option<Cow<'o, Outcome>>,
         ),
     >,
 ) -> Option<Entry> {
@@ -974,8 +966,12 @@ fn tool_results_entry<'a>(
         if let Some(published) = published.filter(|facts| !facts.is_empty()) {
             facts.push((asked.call.id.clone(), published.with_at(at.at())));
         }
-        if let Some(result) = result {
-            results.push(asked.call.answer(&result));
+        if let Some(outcome) = result {
+            // Only the model-visible output needs a copy, not the whole execution result.
+            results.push(match &outcome.0 {
+                Ok(effect::Answered::ToolResult { result }) => asked.call.answer(result),
+                _ => asked.call.answer(&outcome.tool_result()),
+            });
         }
     }
     (!results.is_empty())
@@ -997,8 +993,10 @@ fn reply_results<'a>(
         let reviewed = filter
             .filter(|_| !call.settled)
             .and_then(|filter| (filter.0)(outcome?));
-        let result = reviewed.as_ref().or(outcome).map(Outcome::tool_result);
-        (at, asked, call.facts(), result)
+        let result = reviewed
+            .map(Cow::Owned)
+            .or_else(|| outcome.map(Cow::Borrowed));
+        (at, asked, facts(call.published, call.kept), result)
     }))
 }
 
@@ -1230,9 +1228,13 @@ pub(crate) fn build_requests(
             effect.purpose.get_or_insert(PURPOSE.into());
         }
         if call.turn_call && !call.restored {
-            let waiting = inboxes.of(agent).into_iter().filter(|(entity, message)| {
-                message.mode != DeliveryMode::Queue && delivered.insert(*entity)
-            });
+            let waiting = inboxes
+                .of(agent)
+                .into_iter()
+                .filter_map(|(entity, _, message)| {
+                    (message.mode != DeliveryMode::Queue && delivered.insert(entity))
+                        .then_some((entity, message))
+                });
             let conversation = &mut *builder.conversation;
             let into = (turn, &mut commands);
             deliver(agent, connection, waiting, conversation, &mut notices, into);
@@ -1244,29 +1246,19 @@ pub(crate) fn build_requests(
                 .try_insert_if_new(Outcome(Err(why)));
             continue;
         }
-        let history = builder.conversation.request_view();
-        let model = build((agent, &builder), connection, &parts, history);
+        let model = build(agent, &builder, connection, &parts);
         commands.entity(call.entity).try_insert(model);
     }
 }
 
-/// The request `agent`, as `builder` reads it, sends with `history` to
-/// `connection`, if it has one.
+/// The request and editable history for `agent` on `connection`.
 fn build(
-    (agent, builder): (Entity, &BuilderItem),
+    agent: Entity,
+    builder: &BuilderItem,
     connection: Option<&Connection>,
     parts: &Parts,
-    history: rig_core::conversation::Conversation,
 ) -> ModelRequest {
-    // Offered by access alone: Start takes them away from a final model
-    // that calls none. Agents with `NoProgramTools` are never offered
-    // `HostsProgram` tools.
-    let defs = parts
-        .tools
-        .iter()
-        .filter(|&(_, hosts_program)| !(builder.no_program_tools && hosts_program))
-        .map(|(def, _)| def);
-    let offered = offered(defs, builder.access);
+    let offered = offered(parts.tools.iter(), builder.access, builder.no_program_tools);
     // The role, then the sections by order, then tag.
     let mut sections: Vec<&PromptSection> = parts
         .sections
@@ -1294,14 +1286,17 @@ fn build(
         },
         |spec| spec.default_options(effort),
     );
-    let request = CompletionRequest::from(Vec::new())
-        .tools(offered.iter().map(|def| def.0.clone()))
+    let mut request = CompletionRequest::from(Vec::new())
+        .tools(offered.map(|def| def.0.clone()))
         .options(options.cache_key(CacheKey::of(builder.cache, builder.id)));
+    request
+        .tools
+        .sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     ModelRequest {
         request: request.into(),
         connection: connection.cloned(),
         prompt: Some(prompt),
-        history: Some(history),
+        history: Some(builder.conversation.request_view()),
     }
 }
 
@@ -1348,34 +1343,28 @@ impl Adapted {
         dropped
     }
 
-    /// [`Self::sent`], with the options fitting left out: Start on a copy
-    /// of `model`, whose messages are shared.
+    /// Preview just the wire request, without copying the conversation's edit log.
     fn sending(&self, model: &ModelRequest) -> (CompletionRequest, Vec<UnsupportedOption>) {
-        let mut model = model.clone();
-        let dropped = self.start(&mut model);
-        (Arc::unwrap_or_clone(model.request), dropped)
+        let mut request = (*model.request).clone();
+        let history = model.history.as_ref().map(|log| log.messages().to_vec());
+        let dropped = self.fit(&mut request, history, model.prompt.as_ref());
+        (request, dropped)
     }
 
-    /// Makes `model`'s request the one [`Self::sent`] says, in place, and
-    /// returns the options fitting left out.
-    pub(crate) fn start(&self, model: &mut ModelRequest) -> Vec<UnsupportedOption> {
-        let request = Arc::make_mut(&mut model.request);
-        let dropped = self.fit(request);
-        let history = match model.history.take() {
-            Some(history) => history.into_messages(),
-            None => mem::take(&mut request.chat_history),
-        };
-        // The system prompt, if the request has one in parts, goes first.
+    /// Makes `model`'s request the one [`Self::sent`] says, consuming the editable parts.
+    pub(crate) fn start(&self, model: &mut ModelRequest) {
+        let history = model.history.take().map(|log| log.into_messages());
         let prompt = model.prompt.take();
-        let prompt = prompt.map(|prompt| Arc::new(Message::system(prompt.text())));
-        request.chat_history = prompt.into_iter().chain(history).collect();
-        dropped
+        self.fit(model.request_mut(), history, prompt.as_ref());
     }
 
-    /// Fits `request` to this connection: tools taken off a model that
-    /// calls none, options left unset taking that model's defaults (its
-    /// caching), options it does not take left out.
-    fn fit(&self, request: &mut CompletionRequest) -> Vec<UnsupportedOption> {
+    /// Fits tools and options to the connection before composing the final history.
+    fn fit(
+        &self,
+        request: &mut CompletionRequest,
+        history: Option<Vec<Arc<Message>>>,
+        prompt: Option<&completion::SystemPrompt>,
+    ) -> Vec<UnsupportedOption> {
         let spec = &self.0.spec;
         if !spec.tools {
             request.tools.clear();
@@ -1386,7 +1375,16 @@ impl Adapted {
         if request.options.cache.is_none() {
             request.options.cache = spec.default_options(request.options.reasoning).cache;
         }
-        spec.fit(request)
+        let dropped = spec.fit(request);
+        if let Some(history) = history {
+            request.chat_history = history;
+        }
+        if let Some(prompt) = prompt {
+            let system = Arc::new(Message::system(prompt.text()));
+            request.chat_history.reserve_exact(1);
+            request.chat_history.insert(0, system);
+        }
+        dropped
     }
 }
 
@@ -1778,15 +1776,15 @@ pub(crate) fn commit_turn_calls(
                         continue;
                     }
                 };
-                let tools: Vec<_> = response.tool_calls().cloned().collect();
-                if let Some(asked) = asked.filter(|_| !tools.is_empty()) {
+                if let Some(asked) = asked.filter(|_| response.tool_calls().next().is_some()) {
                     if let Some(why) = failed {
-                        let results = close_pending_with(&tools, &format!("not run: {why}"));
+                        let results =
+                            close_pending_with(response.tool_calls(), &format!("not run: {why}"));
                         commit_results(&mut answered.conversation, results);
                     } else {
                         state.reply = Some(effect.id());
                         let reply = (effect.id(), asked);
-                        spawn_reply(&mut commands, (agent, turn), tools, reply, response);
+                        spawn_reply(&mut commands, (agent, turn), reply, response);
                     }
                     continue;
                 }
@@ -1883,21 +1881,20 @@ pub(crate) struct Answered {
     last: &'static mut LastUsage,
 }
 
-/// Spawns a call of `turn`, for `agent`, for each of `calls`, in order,
+/// Spawns a call of `turn`, for `agent`, for each tool call in `response`, in order,
 /// asked for by the model call `reply`, whose reply is the entry `asked`:
 /// each call is [`InReply`] at its place. Every call exists before any is
 /// gated. A call `response` [cut off](CompletionResponse::cut_off_calls)
 /// is answered as such, never run, so the model sends less rather than the
 /// same call again.
-pub(crate) fn spawn_reply(
+fn spawn_reply(
     commands: &mut Commands,
     (agent, turn): (Entity, Entity),
-    calls: Vec<ToolCall>,
     (reply, asked): (EffectId, MessageId),
     response: &CompletionResponse,
 ) {
     let cut_off: Vec<_> = response.cut_off_calls().collect();
-    for (index, call) in (0..).zip(calls) {
+    for (index, call) in (0..).zip(response.tool_calls().cloned()) {
         let refused = cut_off.iter().find(|cut| cut.id == call.id).map(|cut| {
             let name = cut.function.name.as_str();
             let why = feedback::output_limit_feedback(name, &cut.function.raw_arguments());
@@ -1945,14 +1942,11 @@ struct ReplySlot<'a> {
     call: ReplyCallItem<'a, 'a>,
 }
 
-impl ReplyCallItem<'_, '_> {
-    /// What the call published, as a conversation keeps it
-    /// ([`ToolResultContext::kept`](rig_core::tool::ToolResultContext::kept)),
-    /// or, restored, as its mark kept it.
-    fn facts(&self) -> Option<rig_core::tool::ToolResultContext> {
-        let published = self.published.map(Published::kept);
-        published.or_else(|| self.kept.map(|kept| kept.0.clone()))
-    }
+/// Freshly published facts take precedence over a restored mark, even when empty.
+fn facts(published: Option<&Published>, kept: Option<&KeptFacts>) -> Option<ToolResultContext> {
+    published
+        .map(Published::kept)
+        .or_else(|| kept.map(|kept| kept.0.clone()))
 }
 
 /// The calls of the reply `reply` among `calls`, in the reply's order:
@@ -1980,18 +1974,6 @@ fn reply_slots<'a>(
         }
         Some(ReplySlot { at, asked, call })
     })
-}
-
-/// Gates act once per active call, even when it answers several slots.
-fn active_calls<'a>(
-    reply: EffectId,
-    calls: &Calls,
-    replies: &'a Query<ReplyCall, With<Decision>>,
-) -> impl Iterator<Item = ReplyCallItem<'a, 'a>> {
-    let mut seen = HashSet::new();
-    reply_slots(reply, calls, replies)
-        .map(|slot| slot.call)
-        .filter(move |call| seen.insert(call.entity))
 }
 
 /// Whether `entity` is an active call of `reply` (following [`SupersededBy`])
@@ -2024,21 +2006,26 @@ pub(crate) fn wait_in_order(
         let Some(reply) = state.reply else {
             continue;
         };
-        let mut earlier: Vec<&Touches> = Vec::new();
-        for call in active_calls(reply, calls, &replies) {
+        let mut earlier = Vec::new();
+        let mut seen = HashSet::new();
+        for ReplySlot { call, .. } in reply_slots(reply, calls, &replies) {
+            // A winner answering multiple positions must never conflict with itself.
+            if call.settled || !seen.insert(call.entity) {
+                continue;
+            }
             let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
-            let waits = footprint.must_wait(earlier.iter().copied());
-            let open = !call.started && call.outcome.is_none() && !call.settled;
-            if open && waits != call.waiting {
+            if !call.started
+                && call.outcome.is_none()
+                && footprint.must_wait(earlier.iter().copied()) != call.waiting
+            {
                 let mut entity = commands.entity(call.entity);
-                match waits {
-                    true => entity.try_insert(Waiting),
-                    false => entity.try_remove::<Waiting>(),
-                };
+                if call.waiting {
+                    entity.try_remove::<Waiting>();
+                } else {
+                    entity.try_insert(Waiting);
+                }
             }
-            if !call.settled {
-                earlier.push(footprint);
-            }
+            earlier.push(footprint);
         }
     }
 }
@@ -2070,7 +2057,8 @@ pub(crate) fn skip_steered(
         if ending.is_some_and(TurnOutcome::is_stopping) || !inboxes.user_steering(agent) {
             continue;
         }
-        for call in active_calls(reply, calls, &replies) {
+        // A shared winner is already decided by its first eligible slot.
+        for ReplySlot { call, .. } in reply_slots(reply, calls, &replies) {
             if let Ok(mut decision) = open.get_mut(call.entity)
                 && !decision.is_decided()
             {
@@ -2105,12 +2093,12 @@ pub(crate) fn commit_replies(
         if calls.iter().any(|slot| !slot.call.settled) {
             for slot in calls.iter().filter(|slot| slot.call.settled) {
                 if let Some(outcome) = slot.call.outcome {
-                    let call = (&slot.asked.call.id, slot.at.at());
-                    mark_call(
-                        &mut conversation,
-                        call,
-                        Some(&|| (outcome.tool_result(), slot.call.facts().unwrap_or_default())),
-                    );
+                    let at = (&slot.asked.call.id, slot.at.at());
+                    let answer = || {
+                        let kept = facts(slot.call.published, slot.call.kept);
+                        (outcome.tool_result(), kept.unwrap_or_default())
+                    };
+                    mark_call(&mut conversation, at, Some(&answer));
                 }
             }
             continue;

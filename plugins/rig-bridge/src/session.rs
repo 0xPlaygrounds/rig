@@ -17,12 +17,13 @@
 //! session waits for what the user says next.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
-use rig_harness::prelude::Processes;
+use rig_harness::prelude::{Notice, Processes};
 use rig_harness::rig_core::completion::{
     AssistantContent, CompletionRequest, Effort, FinishReason, Message, Reasoning, ToolDefinition,
     UnsupportedOption, Usage,
@@ -115,7 +116,7 @@ pub(crate) struct WarmSession {
     pub context_limit: Option<u32>,
 }
 
-/// Point-in-time snapshot of the bridge for `/bridge status` and `/bridge usage`.
+/// Warm sessions and vendor totals shown together by `/bridge status`.
 #[derive(Debug, Clone)]
 pub(crate) struct BridgeSnapshot {
     /// Where each conversation's directory is kept.
@@ -127,8 +128,8 @@ pub(crate) struct BridgeSnapshot {
 /// What the bridge's models share: where harnesses run and the sessions
 /// waiting for their next request.
 pub(crate) struct Bridge {
-    runtime: tokio::runtime::Handle,
-    processes: Processes,
+    pub(crate) runtime: tokio::runtime::Handle,
+    pub(crate) processes: Processes,
     mcp: McpHost,
     /// Waiting sessions, the most recently used last.
     waiting: Mutex<VecDeque<Session>>,
@@ -137,7 +138,7 @@ pub(crate) struct Bridge {
     /// The project Rig works in, when it is known.
     project: Option<PathBuf>,
     /// Disk-backed root directory where the probes' scratch dirs live.
-    scratch_root: PathBuf,
+    pub(crate) scratch_root: PathBuf,
     /// Where each session's directory is, and stays once its conversation
     /// can go on from it.
     kept_root: PathBuf,
@@ -203,15 +204,7 @@ impl Bridge {
         self
     }
 
-    pub(crate) fn scratch_root(&self) -> &Path {
-        &self.scratch_root
-    }
-
-    pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
-        &self.runtime
-    }
-
-    fn signal(&self, signal: BridgeSignal) {
+    pub(crate) fn signal(&self, signal: BridgeSignal) {
         // Publish window changes in the same order replay observes them.
         let mut windows;
         if let BridgeSignal::Window {
@@ -278,42 +271,38 @@ impl Bridge {
         let system = saved::digest(&setup.system);
         let tools = setup.tools_digest();
         let keys = std::cell::OnceCell::new();
-        let asked = |stands: &Stand| {
-            let keys = keys.get_or_init(|| saved::prefixes(history.iter().map(|m| digested(m))));
-            if keys.get(stands.seen) != Some(&stands.key) {
-                return None;
-            }
-            let after = history.get(stands.seen..)?;
-            let (Next::Prompt(parts), previous) =
-                continuation(after, 0, &stands.said, |key, reply| *key == reply.digest())?
-            else {
-                return None;
-            };
-            Some((parts, previous))
+        let (dir, name, (seen, parts, last_reply)) =
+            saved::find(&self.kept_root, |record, stands| {
+                if (record.vendor.as_str(), &record.model, &record.system)
+                    != (vendor.as_str(), &setup.model, &system)
+                    || (!retools && record.tools != tools)
+                {
+                    return None;
+                }
+                let keys =
+                    keys.get_or_init(|| saved::prefixes(history.iter().map(|m| digested(m))));
+                if keys.get(stands.seen) != Some(&stands.key) {
+                    return None;
+                }
+                let (seen, after) = history.split_at_checked(stands.seen)?;
+                let (Next::Prompt(parts), previous) =
+                    continuation(after, 0, &stands.said, |key, reply| *key == reply.digest())?
+                else {
+                    return None;
+                };
+                Some((seen, parts, previous))
+            })?;
+        let resumed = Resumed {
+            name,
+            seen: seen.to_vec(),
+            last_reply,
         };
-        let (dir, record) = saved::find(&self.kept_root, |record, stands| {
-            (record.vendor.as_str(), &record.model, &record.system)
-                == (vendor.as_str(), &setup.model, &system)
-                && (retools || record.tools == tools)
-                && asked(stands).is_some()
-        })?;
-        let stands = record.stands.as_ref()?;
-        let (parts, last_reply) = asked(stands)?;
-        let seen = history.get(..stands.seen)?.to_vec();
-        Some((
-            dir,
-            Resumed {
-                name: record.session,
-                seen,
-                last_reply,
-            },
-            parts,
-        ))
+        Some((dir, resumed, parts))
     }
 
     /// Stops every warm idle harness process. What each saved stays.
     pub(crate) fn reset(&self) -> usize {
-        let ended: Vec<Session> = lock(&self.waiting).drain(..).collect();
+        let ended = std::mem::take(&mut *lock(&self.waiting));
         ended.len()
     }
 
@@ -340,8 +329,12 @@ impl Bridge {
         BridgeSnapshot {
             kept_root: self.kept_root.clone(),
             warm,
-            vendors: lock(&self.stats).clone(),
+            vendors: self.vendor_stats(),
         }
+    }
+
+    pub(crate) fn vendor_stats(&self) -> BTreeMap<Vendor, VendorStats> {
+        lock(&self.stats).clone()
     }
 
     fn record_usage(&self, vendor: Vendor, model: &str, usage: &Usage, context_limit: Option<u32>) {
@@ -414,13 +407,16 @@ impl Bridge {
         if session.open.is_empty() {
             session.record(true);
         }
-        let ended: Vec<Session> = {
+        // At most one session is over the limit. Drop it outside the lock.
+        let _ended = {
             let mut waiting = lock(&self.waiting);
             waiting.push_back(session);
-            let over = waiting.len().saturating_sub(self.limit);
-            waiting.drain(..over).collect()
+            if waiting.len() > self.limit {
+                waiting.pop_front()
+            } else {
+                None
+            }
         };
-        drop(ended);
     }
 }
 
@@ -529,33 +525,26 @@ impl Serve for Model {
         let EffectKind::Completion { request, .. } = kind else {
             return Vec::new();
         };
-        left_out(request)
-            .into_iter()
-            .map(|option| {
-                UnsupportedOption::new(
-                    option,
-                    self.vendor.as_str(),
-                    self.model.clone(),
-                    "the program takes no such option",
-                )
-            })
-            .collect()
+        let budgeted = matches!(request.options.reasoning, Some(Reasoning::Budget { .. }));
+        [
+            ("temperature", request.temperature.is_some()),
+            ("max_tokens", request.max_tokens.is_some()),
+            ("tool_choice", request.tool_choice.is_some()),
+            ("output_schema", request.output_schema.is_some()),
+            ("reasoning", budgeted),
+        ]
+        .into_iter()
+        .filter_map(|(option, set)| set.then_some(option))
+        .map(|option| {
+            UnsupportedOption::new(
+                option,
+                self.vendor.as_str(),
+                self.model.clone(),
+                "the program takes no such option",
+            )
+        })
+        .collect()
     }
-}
-
-/// The options of `request` a harness has no way to take.
-fn left_out(request: &CompletionRequest) -> Vec<&'static str> {
-    let budgeted = matches!(request.options.reasoning, Some(Reasoning::Budget { .. }));
-    [
-        ("temperature", request.temperature.is_some()),
-        ("max_tokens", request.max_tokens.is_some()),
-        ("tool_choice", request.tool_choice.is_some()),
-        ("output_schema", request.output_schema.is_some()),
-        ("reasoning", budgeted),
-    ]
-    .into_iter()
-    .filter_map(|(option, set)| set.then_some(option))
-    .collect()
 }
 
 /// What a step writes into its reply.
@@ -604,24 +593,26 @@ impl Model {
         let setup = Setup {
             program: self.program.clone(),
             model: self.model.clone(),
-            effort: effort(request),
+            effort: match request.options.reasoning {
+                Some(Reasoning::Effort(effort)) => Some(effort),
+                _ => None,
+            },
             system,
             tools: request.tools.iter().cloned().collect(),
         };
         let _flight = self.bridge.fly(&setup, &history, out).await;
         // A reply dropped meanwhile is seen below, with a session to stop:
         // one dropped here would be ended in the middle of its turn.
-        let (mut session, mut warm) = self.open(&setup, &history).await?;
+        let (mut session, mut retry) = self.open(setup, &history).await?;
         // Collect what this reply says separately so a refused prompt leaves
         // `session.last_reply` untouched.
-        let mut said = Said::default();
-        let mut emitted = false;
+        let mut said = None;
         let finish = loop {
             // A reply that is dropped is stopped, whatever of it is ready.
             let streamed = tokio::select! {
                 biased;
                 () = out.closed() => None,
-                streamed = session.answer(&mut said, out, &self.bridge, &mut emitted) => Some(streamed),
+                streamed = session.answer(&mut said, out, &self.bridge) => Some(streamed),
             };
             match streamed {
                 None => {
@@ -633,7 +624,7 @@ impl Model {
                     self.bridge.record_note(self.vendor, note.to_owned());
                     if stopped {
                         session.seen = history;
-                        session.last_reply = Replied::Cut(said.text);
+                        session.last_reply = Replied::Cut(said.unwrap_or_default().text);
                         self.bridge.keep(session);
                     }
                     return Ok(None);
@@ -650,20 +641,18 @@ impl Model {
                     }
                     return Err(why);
                 }
-                // Transparently recover once if a session that was gone on
-                // in fails before streaming any output (e.g. corrupt session
-                // state or sudden exit).
-                Some(Err(Failed::Ended(why))) if warm && !emitted && reopens(&why) => {
+                Some(Err(Failed::Ended(why))) => {
+                    let Some(setup) = retry.take().filter(|_| said.is_none() && reopens(&why))
+                    else {
+                        return Err(why);
+                    };
                     self.bridge.record_note(
                         self.vendor,
                         format!("restarted warm session after error before output: {why}"),
                     );
                     drop(session);
-                    warm = false;
-                    said = Said::default();
-                    session = self.start(setup.clone(), &history).await?;
+                    session = self.start(setup, &history).await?;
                 }
-                Some(Err(Failed::Ended(why))) => return Err(why),
             }
         };
         session.turns = session.turns.saturating_add(1);
@@ -681,29 +670,29 @@ impl Model {
         if let Some(note) = cache_note {
             self.bridge.record_note(self.vendor, note.clone());
             self.bridge.signal(BridgeSignal::Notice {
-                agent: None,
-                warn: true,
-                text: format!("rig-bridge ({}/{}): {note}", self.vendor, self.model),
+                notice: Notice::warn(
+                    None,
+                    format!("rig-bridge ({}/{}): {note}", self.vendor, self.model),
+                ),
                 release: None,
             });
         }
         session.seen = history;
-        session.last_reply = Replied::Whole(said);
+        session.last_reply = Replied::Whole(said.unwrap_or_default());
         self.bridge.keep(session);
         Ok(Some(finish))
     }
 
-    /// A session sent what `history` goes on with, and whether it went on
-    /// in one that was there: a waiting session, else one a harness saved,
-    /// else a new one, sent the whole of `history`.
+    /// Send the continuation or start cold. Only a resumed prompt keeps its
+    /// setup for a single cold retry. A tool handoff cannot be retried.
     async fn open(
         &self,
-        setup: &Setup,
+        setup: Setup,
         history: &[Arc<Message>],
-    ) -> Result<(Session, bool), ErrorReport> {
+    ) -> Result<(Session, Option<Setup>), ErrorReport> {
         // A session that cannot take what is next, its harness gone or a
         // call given up, is ended: the conversation goes on in a new one.
-        let mut reason = match self.bridge.resume(setup, history) {
+        let mut reason = match self.bridge.resume(&setup, history) {
             Err(reason) => reason,
             Ok((mut session, next)) => {
                 let is_prompt = matches!(next, Next::Prompt(_));
@@ -717,22 +706,22 @@ impl Model {
                 } else if session.send(next).await.is_err() {
                     "warm session could not accept the continuation"
                 } else {
-                    return Ok((session, is_prompt));
+                    return Ok((session, is_prompt.then_some(setup)));
                 }
             }
         };
         let retools = self.harness.retools_saved();
         if let Some((dir, resumed, prompt)) =
-            self.bridge.saved(self.vendor, retools, setup, history)
+            self.bridge.saved(self.vendor, retools, &setup, history)
         {
             if let Ok(session) = self.launch(setup.clone(), dir, Some(resumed), prompt).await {
                 let note = "went on from a saved session".to_owned();
                 self.bridge.record_note(self.vendor, note);
-                return Ok((session, true));
+                return Ok((session, Some(setup)));
             }
             reason = "saved session failed to start";
         }
-        let session = self.start(setup.clone(), history).await?;
+        let session = self.start(setup, history).await?;
         if history.len() > 1 {
             let count = history.len();
             self.bridge.record_note(
@@ -740,7 +729,7 @@ impl Model {
                 format!("cold start with {count} messages: {reason}"),
             );
         }
-        Ok((session, false))
+        Ok((session, None))
     }
 
     /// A new session, sent the whole of `history` as its first prompt. One
@@ -824,15 +813,6 @@ impl Model {
             ("", note) => note.to_owned(),
             (system, note) => format!("{system}\n\n{note}"),
         }
-    }
-}
-
-/// The reasoning effort a request asks for.
-fn effort(request: &CompletionRequest) -> Option<Effort> {
-    match request.options.reasoning {
-        Some(Reasoning::Effort(effort)) => Some(effort),
-        Some(Reasoning::Off | Reasoning::Budget { .. }) | None => None,
-        Some(_) => None,
     }
 }
 
@@ -971,29 +951,20 @@ enum CacheHealth {
 
 impl CacheHealth {
     fn observe(self, prompt: u32, usage: &Usage) -> (Self, Option<String>) {
-        if matches!(self, Self::Warned) || prompt < 2 {
-            return (self, None);
-        }
-        let Some(cached) = usage.cached_input_tokens else {
-            return (self, None);
-        };
-        if cached > 0 {
-            return (Self::Healthy, None);
-        }
         let input = usage.input_tokens.unwrap_or(0);
-        if input < CACHE_WARN_MIN_INPUT {
-            return (self, None);
-        }
-        match self {
-            Self::Healthy => (Self::ZeroOnce(prompt), None),
-            Self::ZeroOnce(prev) if prev == prompt => (self, None),
-            Self::ZeroOnce(_) => (
+        match (self, usage.cached_input_tokens) {
+            (Self::Warned, _) | (_, None) => (self, None),
+            _ if prompt < 2 => (self, None),
+            (_, Some(1..)) => (Self::Healthy, None),
+            _ if input < CACHE_WARN_MIN_INPUT => (self, None),
+            (Self::Healthy, _) => (Self::ZeroOnce(prompt), None),
+            (Self::ZeroOnce(prev), _) if prev == prompt => (self, None),
+            (Self::ZeroOnce(_), _) => (
                 Self::Warned,
                 Some(format!(
                     "2 consecutive warm prompts reported 0 cached tokens ({input} input); prompt prefix may have changed"
                 )),
             ),
-            Self::Warned => (Self::Warned, None),
         }
     }
 }
@@ -1157,11 +1128,11 @@ impl Session {
     /// the turn failed, or the harness is gone. The calls it has open are
     /// given up, and so is one it makes meanwhile.
     async fn stop(&mut self) -> bool {
-        if self.running.stops.send(self.sent).is_err() {
-            self.open.clear();
+        let sent = self.running.stops.send(self.sent);
+        self.open.clear();
+        if sent.is_err() {
             return false;
         }
-        self.open.clear();
         let ended = async {
             loop {
                 tokio::select! {
@@ -1229,22 +1200,19 @@ impl Session {
 
     /// Streams the harness into `out` until its turn ends or it calls
     /// tools, which stay open. A turn that ends with a message of the
-    /// user's waiting goes on into the turn that answers it. Sets `emitted`
-    /// once any output or tool call is forwarded to `out`. A prompt the
+    /// user's waiting goes on into the turn that answers it. `said` starts
+    /// on the first output, even reasoning or empty text. A prompt the
     /// harness refuses is [`Failed::Refused`] when it is the request's own
     /// and nothing was forwarded.
     async fn answer(
         &mut self,
-        said: &mut Said,
+        said: &mut Option<Said>,
         out: &mpsc::UnboundedSender<Wrote>,
         bridge: &Bridge,
-        emitted: &mut bool,
     ) -> Result<Finish, Failed> {
         let mut usage = TurnUsage::default();
-        let mut settle = SettleState::Idle { counting: false };
-        // Whether a turn of this reply ended and the harness was prompted
-        // again, with a message that waited.
-        let mut went_on = false;
+        let mut settle = SettleState::default();
+        let initial_prompt = self.sent;
         // Whether the next text starts the answer to a waiting message,
         // after text of the turn before it.
         let mut apart = false;
@@ -1255,12 +1223,11 @@ impl Session {
                         if std::mem::take(&mut apart) {
                             text.insert_str(0, "\n\n");
                         }
-                        *emitted = true;
-                        said.text.push_str(&text);
+                        said.get_or_insert_default().text.push_str(&text);
                         let _ = out.send(Wrote::Text(text));
                     }
                     Some(Event::Reasoning(text)) => {
-                        *emitted = true;
+                        said.get_or_insert_default();
                         drop(out.send(Wrote::Reasoning(text)));
                     }
                     Some(Event::Began) => settle = settle.began(Instant::now()),
@@ -1289,16 +1256,15 @@ impl Session {
                     }
                     Some(Event::Done(Ok(_))) if !self.queued.is_empty() => {
                         self.send(Next::Prompt(Vec::new())).await.map_err(|why| Failed::ended(&why))?;
-                        apart = !said.text.is_empty();
-                        went_on = true;
+                        apart = said.as_ref().is_some_and(|said| !said.text.is_empty());
                         // An inference of the turn that ended is not one
                         // of the next.
-                        settle = SettleState::Idle { counting: false };
+                        settle = SettleState::default();
                     }
                     Some(Event::Done(Ok(reason))) => {
                         return Ok(finish(usage.total(), reason));
                     }
-                    Some(Event::Refused(why)) if !*emitted && !went_on => {
+                    Some(Event::Refused(why)) if said.is_none() && self.sent == initial_prompt => {
                         return Err(Failed::Refused(why));
                     }
                     Some(Event::Done(Err(why)) | Event::Refused(why)) => return Err(Failed::Ended(why)),
@@ -1312,8 +1278,7 @@ impl Session {
                         // Rig's side of the session went away: not the session's state.
                         return Err(Failed::Ended(ErrorReport::new(ErrorKind::Cancelled, "the tool server closed")));
                     };
-                    *emitted = true;
-                    said.calls.push((name.clone(), arguments.clone()));
+                    said.get_or_insert_default().calls.push((name.clone(), arguments.clone()));
                     let _ = out.send(Wrote::Call { name, arguments: Value::Object(arguments) });
                     self.open.push(answer);
                     settle = settle.called(Instant::now());
@@ -1329,60 +1294,37 @@ impl Session {
     }
 }
 
-/// When a reply with tool calls open is over. A call with no deadline to
-/// wait for cannot be written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettleState {
-    /// No call is open. `counting` says an inference began whose counters
-    /// have not arrived: a harness may call a tool before it finishes
-    /// reading the message.
-    Idle { counting: bool },
-    /// Calls are open and every inference is counted: over at `at`.
-    Waiting { at: Instant },
-    /// Calls are open beside an inference not yet counted: over at
-    /// `count_deadline`, or at `at` once it is counted.
-    Counting {
-        at: Instant,
-        count_deadline: Instant,
-    },
+/// The first open call and the first inference still awaiting counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SettleState {
+    call: Option<Instant>,
+    counting: Option<Instant>,
 }
 
 impl SettleState {
-    /// An inference began at `now`.
-    fn began(self, now: Instant) -> Self {
-        let count_deadline = now + COUNT_SETTLE;
-        match self {
-            Self::Idle { .. } => Self::Idle { counting: true },
-            Self::Waiting { at } => Self::Counting { at, count_deadline },
-            counting @ Self::Counting { .. } => counting,
-        }
+    fn began(mut self, now: Instant) -> Self {
+        self.counting.get_or_insert(now);
+        self
     }
 
-    /// The counters of the inference that began arrived.
-    fn counted(self) -> Self {
-        match self {
-            Self::Idle { .. } => Self::Idle { counting: false },
-            Self::Waiting { at } | Self::Counting { at, .. } => Self::Waiting { at },
-        }
+    fn counted(mut self) -> Self {
+        self.counting = None;
+        self
     }
 
-    /// A tool call came at `now`.
-    fn called(self, now: Instant) -> Self {
-        let (at, count_deadline) = (now + SETTLE, now + COUNT_SETTLE);
-        match self {
-            Self::Idle { counting: false } => Self::Waiting { at },
-            Self::Idle { counting: true } => Self::Counting { at, count_deadline },
-            open => open,
-        }
+    fn called(mut self, now: Instant) -> Self {
+        self.call.get_or_insert(now);
+        self
     }
 
-    /// When the reply is over, if a call is open.
+    /// The counter timeout starts when both conditions first hold. A usage
+    /// report restores the original call deadline, even if it has passed.
     fn deadline(self) -> Option<Instant> {
-        match self {
-            Self::Idle { .. } => None,
-            Self::Waiting { at } => Some(at),
-            Self::Counting { count_deadline, .. } => Some(count_deadline),
-        }
+        let call = self.call?;
+        Some(match self.counting {
+            Some(began) => call.max(began) + COUNT_SETTLE,
+            None => call + SETTLE,
+        })
     }
 }
 
@@ -1517,50 +1459,46 @@ fn finish(usage: Usage, reason: FinishReason) -> Finish {
     }
 }
 
-/// A tool result as domain content parts.
 fn outcome(result: &ToolResult) -> Outcome {
-    let content = result
-        .content
-        .iter()
-        .map(|content| match content {
-            ToolResultContent::Text(text) => Part::Text(text.text.clone()),
-            ToolResultContent::Image(image) => picture(image),
-            ToolResultContent::Json { value } => Part::Text(value.to_string()),
-        })
-        .collect();
     Outcome {
-        content,
+        content: tool_parts(result, true).collect(),
         is_error: result.is_error,
     }
 }
 
+fn tool_parts(result: &ToolResult, inline: bool) -> impl Iterator<Item = Part> {
+    result.content.iter().map(move |part| match part {
+        ToolResultContent::Image(image) if inline => picture(image),
+        other => Part::text(other.to_text("[an image]")),
+    })
+}
+
 /// An image as a part, or a note in its place when its bytes are elsewhere.
 fn picture(image: &Image) -> Part {
-    let data = match &image.data {
-        DocumentSourceKind::Base64(data) => Some(data.clone()),
-        DocumentSourceKind::Raw(bytes) => {
-            Some(base64::engine::general_purpose::STANDARD.encode(bytes))
-        }
-        _ => None,
+    let missing = || Part::text("[an image that could not be sent]");
+    let Some(media_type) = &image.media_type else {
+        return missing();
     };
-    match (data, &image.media_type) {
-        (Some(data), Some(media_type)) => Part::Image {
-            media_type: media_type.to_mime_type().to_owned(),
-            data,
-        },
-        _ => Part::Text("[an image that could not be sent]".to_owned()),
+    let data = match &image.data {
+        DocumentSourceKind::Base64(data) => data.clone(),
+        DocumentSourceKind::Raw(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
+        _ => return missing(),
+    };
+    Part::Image {
+        media_type: media_type.to_mime_type().to_owned(),
+        data,
     }
 }
 
 /// Tool results are delivered separately, never as a user's prompt.
 fn user_part(content: &UserContent) -> Option<Part> {
     Some(match content {
-        UserContent::Text(text) => Part::Text(text.text.clone()),
+        UserContent::Text(text) => Part::text(&text.text),
         UserContent::Image(image) => picture(image),
         UserContent::ToolResult(_) => return None,
-        UserContent::Audio(_) => Part::Text("[audio that could not be sent]".to_owned()),
-        UserContent::Video(_) => Part::Text("[a video that could not be sent]".to_owned()),
-        UserContent::Document(_) => Part::Text("[a document that could not be sent]".to_owned()),
+        UserContent::Audio(_) => Part::text("[audio that could not be sent]"),
+        UserContent::Video(_) => Part::text("[a video that could not be sent]"),
+        UserContent::Document(_) => Part::text("[a document that could not be sent]"),
     })
 }
 
@@ -1573,67 +1511,57 @@ fn render_message(
 ) {
     match message {
         Message::User { content } => {
+            let mut append = |out: &mut String, part| {
+                match (part, images.as_deref_mut()) {
+                    (Part::Text { text }, _) => out.push_str(&text),
+                    (image, Some(prompt)) => {
+                        if !out.trim().is_empty() {
+                            prompt.push(Part::text(std::mem::take(out)));
+                        }
+                        prompt.push(image);
+                    }
+                    (_, None) => out.push_str("[an image]"),
+                }
+                out.push('\n');
+            };
             let mut users = false;
             for item in content {
-                let parts = match item {
-                    UserContent::ToolResult(result) => {
-                        users = false;
-                        let error = if result.is_error { ", an error" } else { "" };
-                        out.push_str(&format!(
-                            "## Tool result of `{}`{error}\n",
-                            result.name.as_str()
-                        ));
-                        if !unanswered {
-                            for part in &result.content {
-                                out.push_str(&part.to_text("[an image]"));
-                                out.push('\n');
-                            }
-                            out.push('\n');
-                            continue;
-                        }
-                        outcome(result).content
-                    }
-                    other => {
-                        if !std::mem::replace(&mut users, true) {
-                            out.push_str("## User\n");
-                        }
-                        user_part(other).into_iter().collect()
-                    }
-                };
-                for part in parts {
-                    match (part, images.as_deref_mut()) {
-                        (Part::Text(said), _) => out.push_str(&said),
-                        (image, Some(prompt)) => {
-                            if !out.trim().is_empty() {
-                                prompt.push(Part::Text(std::mem::take(out)));
-                            }
-                            prompt.push(image);
-                        }
-                        (_, None) => out.push_str("[an image]"),
+                if let UserContent::ToolResult(result) = item {
+                    users = false;
+                    let error = if result.is_error { ", an error" } else { "" };
+                    let _ = writeln!(out, "## Tool result of `{}`{error}", result.name.as_str());
+                    for part in tool_parts(result, unanswered) {
+                        append(out, part);
                     }
                     out.push('\n');
-                }
-                if !users {
-                    out.push('\n');
+                } else if let Some(part) = user_part(item) {
+                    if !std::mem::replace(&mut users, true) {
+                        out.push_str("## User\n");
+                    }
+                    append(out, part);
                 }
             }
             out.push('\n');
         }
         Message::Assistant(reply) => {
-            let body: String = reply
-                .content
-                .iter()
-                .filter_map(|content| match content {
-                    AssistantContent::Text(said) => Some(format!("{}\n", said.text)),
-                    AssistantContent::ToolCall(call) => Some(format!(
-                        "[called `{}` with {}]\n",
-                        call.function.name.as_str(),
-                        Value::Object(call.function.arguments.clone()),
-                    )),
-                    _ => None,
-                })
-                .collect();
-            out.push_str(&format!("## Assistant\n{body}\n"));
+            out.push_str("## Assistant\n");
+            for item in &reply.content {
+                match item {
+                    AssistantContent::Text(said) => {
+                        let _ = writeln!(out, "{}", said.text);
+                    }
+                    AssistantContent::ToolCall(call) => {
+                        let _ = writeln!(
+                            out,
+                            "[called `{}` with {}]",
+                            call.function.name.as_str(),
+                            Value::Object(call.function.arguments.clone())
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            out.push('\n');
         }
         Message::System { .. } => {}
     }
@@ -1670,12 +1598,13 @@ pub(crate) fn opening(history: &[Arc<Message>]) -> Vec<Part> {
             true => "</conversation>\n\nGo on from where the conversation stops.",
             false => "</conversation>\n",
         });
-        prompt.push(Part::Text(text));
+        prompt.push(Part::Text { text });
     }
-    prompt.extend(latest.iter().flat_map(|message| match &**message {
-        Message::User { content } => content.iter().filter_map(user_part).collect(),
-        _ => Vec::new(),
-    }));
+    for message in latest {
+        if let Message::User { content } = message.as_ref() {
+            prompt.extend(content.iter().filter_map(user_part));
+        }
+    }
     prompt
 }
 
@@ -1685,12 +1614,11 @@ pub(crate) fn opening(history: &[Arc<Message>]) -> Vec<Part> {
 /// [`IMAGE_TOKENS`] an image.
 fn opening_tokens((system, tools): (&str, &[Arc<ToolDefinition>]), prompt: &[Part]) -> u64 {
     let text = |text: &str| (text.encode_utf16().count() as u64).div_ceil(CHARS_PER_TOKEN);
-    let tools: Vec<&ToolDefinition> = tools.iter().map(|tool| &**tool).collect();
-    let tools = serde_json::to_string(&tools).unwrap_or_default();
+    let tools = serde_json::to_string(tools).unwrap_or_default();
     prompt
         .iter()
         .map(|part| match part {
-            Part::Text(prompt) => text(prompt),
+            Part::Text { text: prompt } => text(prompt),
             Part::Image { .. } => IMAGE_TOKENS,
         })
         .fold(
@@ -1713,7 +1641,7 @@ fn opening_bytes(prompt: &[Part]) -> usize {
     prompt
         .iter()
         .map(|part| match part {
-            Part::Text(text) => text.len(),
+            Part::Text { text } => text.len(),
             Part::Image { .. } => 0,
         })
         .fold(0usize, usize::saturating_add)

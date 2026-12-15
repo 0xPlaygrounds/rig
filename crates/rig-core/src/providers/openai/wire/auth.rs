@@ -71,25 +71,19 @@ impl OpenAIConfig {
     /// sent. Alternative credentials require their own header policy; the
     /// primary is preferred.
     pub(crate) fn credential_from_env(dialect: &Dialect) -> Result<(String, Auth), EnvError> {
-        let quirks = &dialect.quirks;
-        Ok(match dialect.alternate_auth {
-            Some(alternative) => match env::optional(dialect.api_key_env)? {
-                Some(api_key) => (api_key, quirks.auth),
-                None => match env::optional(alternative.api_key_env)? {
-                    Some(api_key) => (api_key, alternative.auth),
-                    None => {
-                        return Err(EnvError::Invalid {
-                            name: dialect.api_key_env,
-                            detail: format!(
-                                "either `{}` or `{}` must be set",
-                                dialect.api_key_env, alternative.api_key_env
-                            ),
-                        });
-                    }
-                },
-            },
-            None => (env::required(dialect.api_key_env)?, quirks.auth),
-        })
+        let name = dialect.api_key_env;
+        let Some(alternative) = dialect.alternate_auth else {
+            return Ok((env::required(name)?, dialect.quirks.auth));
+        };
+        if let Some(key) = env::optional(name)? {
+            return Ok((key, dialect.quirks.auth));
+        }
+        let fallback = alternative.api_key_env;
+        let key = env::optional(fallback)?.ok_or_else(|| EnvError::Invalid {
+            name,
+            detail: format!("either `{name}` or `{fallback}` must be set"),
+        })?;
+        Ok((key, alternative.auth))
     }
 
     /// Send the credential with `auth`'s header.

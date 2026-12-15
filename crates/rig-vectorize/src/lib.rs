@@ -86,6 +86,7 @@ impl ProjectedIndex for VectorizeVectorStore {
 
         let embedding = self.model.embed_text(req.query()).await?;
 
+        let threshold = req.threshold();
         let query_request = QueryRequest {
             vector: embedding.vec,
             top_k: req.samples(),
@@ -95,7 +96,7 @@ impl ProjectedIndex for VectorizeVectorStore {
             } else {
                 ReturnMetadata::None
             }),
-            filter: req.filter().map(|f| f.as_value().clone()),
+            filter: req.into_filter().map(VectorizeFilter::into_inner),
         };
 
         let result = self.client.query(query_request).await?;
@@ -103,14 +104,8 @@ impl ProjectedIndex for VectorizeVectorStore {
         result
             .matches
             .into_iter()
-            .filter(|m| req.threshold().is_none_or(|t| m.score >= t))
-            .map(|m| {
-                P::project(m.score, m.id, || {
-                    Ok(rig_core::json_utils::from_value(
-                        &m.metadata.unwrap_or_default(),
-                    )?)
-                })
-            })
+            .filter(|m| threshold.is_none_or(|t| m.score >= t))
+            .map(|m| P::project_json(m.score, m.id, || Ok(m.metadata.unwrap_or_default())))
             .collect()
     }
 }

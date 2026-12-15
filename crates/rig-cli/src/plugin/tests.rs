@@ -775,6 +775,25 @@ fn a_name_in_the_wrong_list_is_taken_out_by_the_fix_its_refusal_names() {
     assert_eq!(result.ok(), Some(vec![(true, true, true, false); 3]));
 }
 
+#[test]
+fn disable_repairs_only_the_named_error_while_another_prevents_loading() {
+    let home = old_home("several-errors");
+    let result = (|| -> Result<_, Box<dyn Error>> {
+        fs::create_dir_all(home.root())?;
+        let other = "[plugins]\nenable = [\"gone::Plugin\"] # keep\n";
+        fs::write(home.settings(), format!("{other}off = [\"{SKILLS}\"]\n"))?;
+        run(&home, &["disable", SKILLS])?;
+        let left = fs::read_to_string(home.settings())?;
+        run(&home, &["disable", "gone::Plugin"])?;
+        Ok((
+            left == other,
+            config::chosen(&home)?.on.iter().any(|name| name == SKILLS),
+        ))
+    })();
+    fs::remove_dir_all(home.root()).ok();
+    assert!(matches!(result, Ok((true, true))), "{result:?}");
+}
+
 /// The list is of what the settings choose, and says where to see what
 /// actually runs, naming `/plugins` only when it will run.
 #[test]

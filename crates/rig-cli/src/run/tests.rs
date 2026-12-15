@@ -155,9 +155,9 @@ fn interactive(test: &str, starts: &[&[Step]], headless: bool) -> Option<(Ended,
             None,
         )?;
         let ended = run_agent(
-            &mut at(&home, Path::new(NO_LAUNCHER))?,
+            at(&home, Path::new(NO_LAUNCHER))?,
             run.dir(),
-            &Invocation::default(),
+            Invocation::default(),
             headless,
             claimed,
             running,
@@ -196,7 +196,10 @@ fn a_clean_exit_says_how_to_resume_the_session_it_ended_in() {
 
     let quiet = |test: &str, agent: &[Step], headless: bool| {
         let ended = interactive(test, &[agent], headless).map(|(ended, _)| ended);
-        assert_eq!(ended, Some(Ended::quiet(ExitCode::SUCCESS)), "{test}");
+        assert!(
+            matches!(&ended, Some(Ended { code, screen, said: None, reexec: None }) if *code == ExitCode::SUCCESS && !screen.taken),
+            "{test}: {ended:?}"
+        );
     };
     quiet("unsaved", &[sh(MARK), Step::Ready], false);
     quiet("headless", &[sh(MARK), Step::Ready, sh(SAVE)], true);
@@ -337,9 +340,9 @@ fn one_shot(home: &Home) -> (Option<ExitCode>, String, String) {
                 None,
             )?;
             run_agent(
-                &mut at(home, Path::new(NO_LAUNCHER))?,
+                at(home, Path::new(NO_LAUNCHER))?,
                 run.dir(),
-                &print,
+                print,
                 true,
                 claimed,
                 running,
@@ -519,9 +522,9 @@ fn a_failed_run_leaves_no_unsaved_session_but_its_log() {
         )?;
         let session = home.session(&claimed.id);
         let code = run_agent(
-            &mut at(&home, Path::new(NO_LAUNCHER))?,
+            at(&home, Path::new(NO_LAUNCHER))?,
             run.dir(),
-            &print,
+            print,
             true,
             claimed,
             running,
@@ -665,9 +668,9 @@ fn a_refused_switch_goes_back_to_the_session_it_left() {
             None,
         )?;
         let code = run_agent(
-            &mut at(&home, Path::new(NO_LAUNCHER))?,
+            at(&home, Path::new(NO_LAUNCHER))?,
             run.dir(),
-            &Invocation::default(),
+            Invocation::default(),
             false,
             claimed,
             running,
@@ -716,9 +719,9 @@ fn each_start_says_why_it_started() {
             None,
         )?;
         let code = run_agent(
-            &mut at(&home, Path::new(NO_LAUNCHER))?,
+            at(&home, Path::new(NO_LAUNCHER))?,
             run.dir(),
-            &Invocation::default(),
+            Invocation::default(),
             false,
             claimed,
             running,
@@ -767,9 +770,9 @@ fn a_one_shot_run_that_reloads_carries_on_without_its_prompt() {
             None,
         )?;
         let code = run_agent(
-            &mut at(&home, Path::new(NO_LAUNCHER))?,
+            at(&home, Path::new(NO_LAUNCHER))?,
             run.dir(),
-            &print,
+            print,
             true,
             claimed,
             running,
@@ -840,9 +843,9 @@ fn a_trial_stopped_by_a_heard_ctrl_c_is_not_rejected() {
             None,
         )?;
         run_agent(
-            &mut at(&home, Path::new(NO_LAUNCHER))?,
+            at(&home, Path::new(NO_LAUNCHER))?,
             run.dir(),
-            &print,
+            print,
             true,
             claimed,
             running,
@@ -982,9 +985,9 @@ fn reloaded(test: &str, reload: Reload) -> Option<(Ended, PathBuf, SessionId, Se
         )?;
         let current = claimed.id.clone();
         let ended = run_agent(
-            &mut at(&home, &launcher)?,
+            at(&home, &launcher)?,
             run.dir(),
-            &Invocation::default(),
+            Invocation::default(),
             reload.headless,
             claimed,
             running,
@@ -1109,7 +1112,7 @@ fn a_reload_after_the_launcher_was_replaced_restarts_on_the_new_one() {
 /// Runs the launcher `next`'s re-exec starts, past its build, as its
 /// command carries it ([`Launch::from_parts`]): it resumes the session
 /// its command line names, and its first start goes on with what the
-/// launcher before it handed on ([`carry_on`]).
+/// launcher before it handed on.
 #[cfg(unix)]
 fn as_reexecuted(home: &Home, next: &Launch, run: &RunDir) -> Result<Ended, Box<dyn Error>> {
     let command = next.reexec();
@@ -1125,22 +1128,16 @@ fn as_reexecuted(home: &Home, next: &Launch, run: &RunDir) -> Result<Ended, Box<
         .collect();
     let (safe, args) = safe_flag(args);
     let start = start_of(home, AgentDescription::default().resume(&args).as_deref())?;
-    let carried = std::mem::take(&mut launch.carry);
     let (claimed, notice) = claim(home, start, launch.here.as_deref())?;
-    launch.carry = carry_on(carried, notice);
+    if launch.carry.reason.is_none() {
+        launch.carry.notice = notice;
+    }
     let running = if safe {
         select_safe(&launch, &claimed.id, run)?
     } else {
         select(&launch, &claimed.id, run, None)?
     };
-    run_agent(
-        &mut launch,
-        run,
-        &Invocation::default(),
-        false,
-        claimed,
-        running,
-    )
+    run_agent(launch, run, Invocation::default(), false, claimed, running)
 }
 
 /// A `/resume` after the launcher's file was replaced, of a session the
@@ -1176,12 +1173,12 @@ fn a_refused_switch_on_the_new_launcher_goes_back_to_the_session_it_left() {
         }
         let here = Some(home.root());
         let (claimed, _) = claim(&home, Start::Resume(left.clone()), here)?;
-        let mut launch = at(&home, &launcher)?;
+        let launch = at(&home, &launcher)?;
         let running = select(&launch, &claimed.id, run.dir(), None)?;
         let ended = run_agent(
-            &mut launch,
+            launch,
             run.dir(),
-            &Invocation::default(),
+            Invocation::default(),
             false,
             claimed,
             running,
@@ -1229,9 +1226,9 @@ fn warned(home: &Home) -> Result<Vec<Vec<String>>, Box<dyn Error>> {
         None,
     )?;
     run_agent(
-        &mut at(home, Path::new(NO_LAUNCHER))?,
+        at(home, Path::new(NO_LAUNCHER))?,
         run.dir(),
-        &Invocation::default(),
+        Invocation::default(),
         false,
         claimed,
         running,
@@ -1333,9 +1330,9 @@ fn a_rolled_back_first_start_still_warns_of_a_0_46_home() {
                 None,
             )?;
             run_agent(
-                &mut at(&home, Path::new(NO_LAUNCHER))?,
+                at(&home, Path::new(NO_LAUNCHER))?,
                 run.dir(),
-                &Invocation::default(),
+                Invocation::default(),
                 false,
                 claimed,
                 running,
@@ -1452,9 +1449,9 @@ cp {failing} \"$RIG_HOME/bin/staged-$RIG_SESSION\"",
             None,
         )?;
         run_agent(
-            &mut at(&home, Path::new(NO_LAUNCHER))?,
+            at(&home, Path::new(NO_LAUNCHER))?,
             run.dir(),
-            &Invocation::default(),
+            Invocation::default(),
             false,
             claimed,
             running,
@@ -1497,9 +1494,9 @@ cp {newer} \"$RIG_HOME/bin/newer\" && mv \"$RIG_HOME/bin/newer\" \"$RIG_HOME/bin
             None,
         )?;
         run_agent(
-            &mut at(&home, Path::new(NO_LAUNCHER))?,
+            at(&home, Path::new(NO_LAUNCHER))?,
             run.dir(),
-            &print,
+            print,
             true,
             claimed,
             running,
@@ -1541,9 +1538,9 @@ echo trial >/dev/null
             None,
         )?;
         run_agent(
-            &mut at(home, Path::new(NO_LAUNCHER))?,
+            at(home, Path::new(NO_LAUNCHER))?,
             run.dir(),
-            &print,
+            print,
             true,
             claimed,
             running,
@@ -1627,9 +1624,9 @@ fn a_signal_ends_the_wait_to_promote_a_ready_trial() {
         });
         let started = std::time::Instant::now();
         run_agent(
-            &mut at(&home, Path::new(NO_LAUNCHER))?,
+            at(&home, Path::new(NO_LAUNCHER))?,
             run.dir(),
-            &print,
+            print,
             true,
             claimed,
             running,
@@ -1664,8 +1661,7 @@ fn two_launchers_starting_after_rig_build_both_run_the_new_build() {
         script(&artifact, &describing("new"))?;
         build::stage(
             &at(&home, Path::new(NO_LAUNCHER))?,
-            &home.staged(),
-            Staging::Always,
+            Staging::Always(&home.staged()),
         )?;
         let mut ran = Vec::new();
         for name in ["a", "b"] {
@@ -1674,8 +1670,7 @@ fn two_launchers_starting_after_rig_build_both_run_the_new_build() {
             let _lock = locks::hold_build_lock(&home, BuildOutput::LogOnly)?;
             build::stage(
                 &at(&home, Path::new(NO_LAUNCHER))?,
-                &home.staged_for(&session),
-                Staging::OnlyNew,
+                Staging::OnlyNew(&home.staged_for(&session)),
             )?;
             let running = select(&at(&home, Path::new(NO_LAUNCHER))?, &session, &run, None)?;
             let new = running.current.description.command("new").is_some();
@@ -1730,9 +1725,9 @@ fn a_reload_on_the_new_launcher_starts_as_a_reload() {
             .insert("RIG_SECRET_TYPED".into(), "typed".into());
         let running = select(&launch, &claimed.id, run.dir(), None)?;
         let ended = run_agent(
-            &mut launch,
+            launch,
             run.dir(),
-            &Invocation::default(),
+            Invocation::default(),
             false,
             claimed,
             running,
@@ -1792,9 +1787,9 @@ fn run_once(
         None,
     )?;
     let ended = run_agent(
-        &mut at(home, Path::new(NO_LAUNCHER))?,
+        at(home, Path::new(NO_LAUNCHER))?,
         run.dir(),
-        invocation,
+        invocation.clone(),
         headless,
         claimed,
         running,
@@ -1963,8 +1958,7 @@ fn each_end_decides_the_next_step() {
 
     let id = SessionId::generate();
     let view = Runs {
-        headless: false,
-        answers_prompt: false,
+        mode: Mode::View,
         reason: StartReason::New,
         kept_screen: false,
         back: None,
@@ -1972,12 +1966,11 @@ fn each_end_decides_the_next_step() {
         previous: false,
     };
     let prompt = Runs {
-        headless: true,
-        answers_prompt: true,
+        mode: Mode::Prompt,
         ..view.clone()
     };
     let command = Runs {
-        headless: true,
+        mode: Mode::Command,
         ..view.clone()
     };
     let trial = Runs {
@@ -2002,8 +1995,9 @@ fn each_end_decides_the_next_step() {
     let resume = ended(AgentEnd::Switch(Some(id.clone())));
     let refused = ended(AgentEnd::Refused("too old.".to_owned()));
     let failed = ended(AgentEnd::Failed(FailCode::or_failure(3)));
-    let end = |said, restore| Next::End(Closing { said, restore });
+    let end = |said, restore| (Next::End(said), restore);
     let stopped = |hidden| end(Said::Stopped { hidden }, hidden);
+    let restart = |to, reexec| (Next::Restart { to, reexec }, false);
     let replaced = |left: &Left| Left {
         replaced: true,
         ..left.clone()
@@ -2024,7 +2018,7 @@ fn each_end_decides_the_next_step() {
         back: Some(id.clone()),
         ..runs.clone()
     };
-    let rows: Vec<(&str, Runs, Left, Next)> = vec![
+    let rows = vec![
         // A quit offers the resume of a saved session the agent started.
         ("quit", view.clone(), quit.clone(), end(Said::Resume, false)),
         (
@@ -2083,50 +2077,30 @@ fn each_end_decides_the_next_step() {
         ),
         // A reload or switch restarts a view, on the new launcher once the
         // launcher's file was replaced.
-        (
-            "reload",
-            view.clone(),
-            reload.clone(),
-            Next::Restart {
-                reexec: false,
-                to: None,
-            },
-        ),
+        ("reload", view.clone(), reload.clone(), restart(None, false)),
         (
             "new",
             view.clone(),
             new.clone(),
-            Next::Restart {
-                reexec: false,
-                to: Some(Start::New),
-            },
+            restart(Some(Start::New), false),
         ),
         (
             "resume",
             view.clone(),
             resume.clone(),
-            Next::Restart {
-                reexec: false,
-                to: Some(Start::Resume(id.clone())),
-            },
+            restart(Some(Start::Resume(id.clone())), false),
         ),
         (
             "reload replaced",
             view.clone(),
             replaced(&reload),
-            Next::Restart {
-                reexec: true,
-                to: None,
-            },
+            restart(None, true),
         ),
         (
             "resume replaced",
             view.clone(),
             replaced(&resume),
-            Next::Restart {
-                reexec: true,
-                to: Some(Start::Resume(id.clone())),
-            },
+            restart(Some(Start::Resume(id.clone())), true),
         ),
         ("reload heard", view.clone(), heard(&reload), stopped(false)),
         // A headless run follows only a reload, of a prompt, under this
@@ -2135,10 +2109,7 @@ fn each_end_decides_the_next_step() {
             "reload headless replaced",
             prompt.clone(),
             replaced(&reload),
-            Next::Restart {
-                reexec: false,
-                to: None,
-            },
+            restart(None, false),
         ),
         (
             "new headless",
@@ -2157,14 +2128,14 @@ fn each_end_decides_the_next_step() {
             "refused after a switch",
             back(&view),
             refused.clone(),
-            Next::GoBack {
-                to: id.clone(),
-                why: "too old.".to_owned(),
-                otherwise: Closing {
-                    said: Said::Stopped { hidden: false },
-                    restore: false,
+            (
+                Next::GoBack {
+                    to: id.clone(),
+                    why: "too old.".to_owned(),
+                    otherwise: Said::Stopped { hidden: false },
                 },
-            },
+                false,
+            ),
         ),
         (
             "refused after a switch, heard",
@@ -2179,19 +2150,27 @@ fn each_end_decides_the_next_step() {
             end(Said::Nothing, false),
         ),
         ("refused", view.clone(), refused.clone(), stopped(false)),
+        (
+            "a kept view hides the refusal even without a screen claim",
+            Runs {
+                kept_screen: true,
+                ..view.clone()
+            },
+            refused.clone(),
+            end(Said::Stopped { hidden: true }, false),
+        ),
         // A trial that stops during startup is rolled back, and run again
         // for a view or a prompt's reload.
         (
             "trial stopped",
             trial.clone(),
             unready(&failed),
-            Next::RollBack,
+            (Next::RollBack, false),
         ),
         (
             "trial stopped headless",
             Runs {
-                headless: true,
-                answers_prompt: true,
+                mode: Mode::Prompt,
                 ..trial.clone()
             },
             unready(&failed),
@@ -2200,13 +2179,12 @@ fn each_end_decides_the_next_step() {
         (
             "trial stopped after a headless reload",
             Runs {
-                headless: true,
-                answers_prompt: true,
+                mode: Mode::Prompt,
                 reason: StartReason::Reloaded,
                 ..trial.clone()
             },
             unready(&failed),
-            Next::RollBack,
+            (Next::RollBack, false),
         ),
         (
             "trial stopped, no previous",
@@ -2220,7 +2198,7 @@ fn each_end_decides_the_next_step() {
         (
             "trial stopped, heard",
             Runs {
-                headless: true,
+                mode: Mode::Command,
                 ..trial.clone()
             },
             heard(&unready(&failed)),
@@ -2230,20 +2208,24 @@ fn each_end_decides_the_next_step() {
             "trial reloaded unready",
             trial.clone(),
             unready(&reload),
-            Next::Restart {
-                reexec: false,
-                to: None,
-            },
+            restart(None, false),
         ),
         (
             "trial refused after a switch",
             back(&trial),
             unready(&refused),
-            Next::RollBack,
+            (Next::RollBack, false),
         ),
     ];
-    for (row, runs, left, step) in rows {
+    for (row, runs, left, (step, restore)) in rows {
         assert_eq!(next(&runs, &left), step, "{row}");
+        if let Next::End(said)
+        | Next::GoBack {
+            otherwise: said, ..
+        } = step
+        {
+            assert_eq!(said.restore(left.screen), restore, "{row}");
+        }
     }
     let rejected = |runs: &Runs, left: &Left| runs.rejected(left);
     assert!(rejected(&trial, &unready(&failed)));
@@ -2303,9 +2285,9 @@ printf 'rig-describe 1\\nsecret\\tcrypt\\tPassphrase\\n' > \"$RIG_DESCRIBE\"",
             launch.terminal = true;
             let running = select(&launch, &claimed.id, run.dir(), None)?;
             run_agent(
-                &mut launch,
+                launch,
                 run.dir(),
-                &Invocation::default(),
+                Invocation::default(),
                 false,
                 claimed,
                 running,
@@ -2314,14 +2296,13 @@ printf 'rig-describe 1\\nsecret\\tcrypt\\tPassphrase\\n' > \"$RIG_DESCRIBE\"",
         fs::remove_dir_all(home.root()).ok();
         // As `run` closes, and as `main` says an error `run` returns
         // before it ends by a heard signal.
-        let restore = match ended {
-            Ok(ended) => ended.restore,
+        match ended {
+            Ok(mut ended) => ended.screen.close(ended.said),
             Err(failure) => {
                 eprintln!("error: {failure}");
                 return;
             }
         };
-        close(restore, None, None);
         stop::end_as_heard();
         return;
     }
@@ -2507,9 +2488,9 @@ fn safe_reload(
         let running = select_safe(&launch, &claimed.id, run.dir())?;
         launch.carry.notice = running.current.is_safe().then(|| SAFE_NOTICE.to_owned());
         let ended = run_agent(
-            &mut launch,
+            launch,
             run.dir(),
-            &Invocation::default(),
+            Invocation::default(),
             false,
             claimed,
             running,
@@ -2825,11 +2806,11 @@ fn a_resume_refused_by_agent_or_failed_to_spawn_leaves_cwd_untouched() {
                 },
                 previous: None,
             };
-            let mut launch = at(&home, Path::new(NO_LAUNCHER))?;
+            let launch = at(&home, Path::new(NO_LAUNCHER))?;
             Ok(run_agent(
-                &mut launch,
+                launch,
                 run_lock.dir(),
-                &Invocation::default(),
+                Invocation::default(),
                 true,
                 claimed,
                 missing,
@@ -2880,15 +2861,11 @@ fn a_new_session_says_where_it_runs_at_once() {
         fs::create_dir_all(&here)?;
         let (claimed, _) = claim(&home, Start::New, Some(&here))?;
         let saved = home.session(&claimed.id).saved_directory()?;
-        Ok((
-            saved,
-            claimed.directory.clone(),
-            claimed.pending_directory.clone(),
-        ))
+        Ok((saved, claimed.directory.clone(), claimed.pending_directory))
     })();
     fs::remove_dir_all(&root).ok();
     let outcome = outcome.map_err(|why| why.to_string());
-    assert_eq!(outcome, Ok((Some(here.clone()), Some(here), None)));
+    assert_eq!(outcome, Ok((Some(here.clone()), Some(here), false)));
 }
 
 /// A resumed session whose saved directory is gone, removed by its agent
@@ -2915,13 +2892,13 @@ fn a_resumed_session_its_agent_removed_is_not_recreated() {
         };
         let (id, session) = saved()?;
         let (mut claimed, _) = claim(&home, Start::Resume(id), Some(&here))?;
-        let pending = claimed.pending_directory.clone();
+        let pending = (claimed.pending_directory, claimed.directory.clone());
         fs::remove_dir_all(session.path())?;
         claimed.commit_working_directory()?;
         let committed = session.path().exists();
         // Another program's unsaved session at that path, locked by it.
         let other = session.hold()?.ok_or("held elsewhere")?;
-        claimed.pending_directory = pending.clone();
+        claimed.pending_directory = pending.0;
         claimed.commit_working_directory()?;
         let unwritten = session.saved_directory()?.is_none();
         let held = locks::hold_run(&home)?;
@@ -2950,7 +2927,7 @@ fn a_resumed_session_its_agent_removed_is_not_recreated() {
     let outcome = outcome.map_err(|why| why.to_string());
     assert_eq!(
         outcome,
-        Ok((Some(here), false, true, ExitCode::SUCCESS, false))
+        Ok(((true, Some(here)), false, true, ExitCode::SUCCESS, false))
     );
 }
 
@@ -3294,7 +3271,7 @@ fn workflow_trial_needs_the_approving_child_reload_and_an_explicit_vote() {
         let home = builds(&format!("workflow-{name}"), "", &body);
         let outcome = (|| -> Result<_, Box<dyn Error>> {
             fs::remove_file(home.staged())?;
-            let launch = &mut at(&home, Path::new(NO_LAUNCHER))?;
+            let launch = at(&home, Path::new(NO_LAUNCHER))?;
             let run = locks::hold_run(&home)?;
             let (claimed, _) = claim(&home, Start::New, None)?;
             let staged_for = home.staged_for(&claimed.id);
@@ -3358,11 +3335,11 @@ fn workflow_trial_needs_the_approving_child_reload_and_an_explicit_vote() {
                 &binary,
                 std::fs::Permissions::from_mode(if spawnable { 0o755 } else { 0o644 }),
             )?;
-            let running = select(launch, &claimed.id, run.dir(), None)?;
+            let running = select(&launch, &claimed.id, run.dir(), None)?;
             let ended = run_agent(
                 launch,
                 run.dir(),
-                &Invocation::default(),
+                Invocation::default(),
                 false,
                 claimed,
                 running,

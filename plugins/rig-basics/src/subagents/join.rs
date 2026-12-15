@@ -2,6 +2,7 @@
 //! belongs to the parent agent, even if the calling program exits.
 
 use crate::agent_picker::{Evidence, TeamFact};
+use rig_core::effect::Answered;
 use rig_harness::prelude::*;
 
 use super::lifecycle::{StoppedEarly, final_answer};
@@ -26,8 +27,9 @@ fn publish(
     calls: Query<(&Inputs, &Join, &Awaits, &Outcome), ToolCalls>,
     mut commands: Commands,
 ) {
-    if let Ok((inputs, join, worker, result)) = calls.get(settled.entity)
-        && result.tool_result().is_success()
+    if let Ok((inputs, join, worker, outcome)) = calls.get(settled.entity)
+        && let Ok(Answered::ToolResult { result }) = &outcome.0
+        && result.is_success()
     {
         commands.entity(worker.0).try_insert(Published {
             run: inputs.run,
@@ -209,16 +211,15 @@ fn delivery(
     }
     let result = if unavailable {
         refused("The worker's report was unavailable.".into())
-    } else if matches!(mail.kind, Kind::Report { success: true }) {
-        if public {
-            answered(
-                serde_json::json!({"handle":join.request.id.0,"text":text(message)}).to_string(),
-            )
-        } else {
-            answered(text(message))
-        }
     } else {
-        refused(text(message))
+        let text = message.joined_text();
+        match mail.kind {
+            Kind::Report { success: true } if public => {
+                answered(serde_json::json!({"handle": join.request.id.0, "text": text}).to_string())
+            }
+            Kind::Report { success: true } => answered(text),
+            _ => refused(text),
+        }
     };
     if join.spawned {
         decision.decide(Decider::plugin(ORIGIN), result);
@@ -245,18 +246,6 @@ fn worker_removed(
             refused("The joined worker is gone.".into()),
         );
     }
-}
-
-fn text(message: &Incoming) -> String {
-    message
-        .parts
-        .iter()
-        .filter_map(|p| match p {
-            MessagePart::Text(s) => Some(s.as_str()),
-            MessagePart::Attachment(_) => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 impl Tracked {

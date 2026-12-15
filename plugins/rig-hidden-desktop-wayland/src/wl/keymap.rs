@@ -176,18 +176,20 @@ impl KeymapState {
             }
             len += 1;
         }
-        for &ch in &needed {
-            if self.slots.contains(&Some(ch)) {
-                continue;
-            }
-            let free = self
-                .slots
-                .iter_mut()
-                .find(|slot| slot.is_none_or(|old| !needed.contains(&old)));
-            if let Some(slot) = free {
-                *slot = Some(ch);
-                self.dirty = true;
-            }
+        // Keep every binding used in this run. The missing characters fit in the
+        // remaining slots, which we only need to scan once.
+        let previous = self.slots;
+        let missing = needed
+            .iter()
+            .copied()
+            .filter(|ch| !previous.contains(&Some(*ch)));
+        let free = self
+            .slots
+            .iter_mut()
+            .filter(|slot| slot.is_none_or(|old| !needed.contains(&old)));
+        for (ch, slot) in missing.zip(free) {
+            *slot = Some(ch);
+            self.dirty = true;
         }
         let strokes = chars
             .iter()
@@ -217,30 +219,33 @@ impl KeymapState {
 
     /// Renders the complete NUL-terminated XKB keymap.
     pub fn render_xkb_keymap(&self) -> String {
-        let mut keys: Vec<(u32, String)> = MODIFIERS
-            .iter()
-            .map(|&(_, evdev, sym, _, _)| (evdev, sym.to_owned()))
-            .collect();
-        for &(start, plain, shifted) in ROWS {
-            for (i, (p, s)) in plain.chars().zip(shifted.chars()).enumerate() {
-                keys.push((start + i as u32, format!("{}, {}", keysym(p), keysym(s))));
-            }
-        }
-        keys.extend(
-            NAMED
-                .iter()
-                .map(|&(evdev, syms, _)| (evdev, syms.to_owned())),
-        );
-        for (i, slot) in self.slots.iter().enumerate() {
-            if let Some(ch) = slot {
-                keys.push((SLOT_START + i as u32, keysym(*ch)));
-            }
-        }
-
         let mut s = String::with_capacity(8192);
         s.push_str("xkb_keymap {\nxkb_keycodes \"hd\" {\n  minimum = 8;\n  maximum = 255;\n");
-        for (evdev, _) in &keys {
+        let mut symbols = String::with_capacity(4096);
+        let mut key = |evdev: u32, syms: &str| {
             let _ = writeln!(s, "  <K{evdev}> = {};", evdev + 8);
+            let kind = if syms.contains(',') {
+                "type=\"TWO_LEVEL\", "
+            } else {
+                ""
+            };
+            let _ = writeln!(symbols, "  key <K{evdev}> {{ {kind}[ {syms} ] }};");
+        };
+        for &(_, evdev, sym, _, _) in MODIFIERS {
+            key(evdev, sym);
+        }
+        for &(start, plain, shifted) in ROWS {
+            for (i, (p, s)) in plain.chars().zip(shifted.chars()).enumerate() {
+                key(start + i as u32, &format!("{}, {}", keysym(p), keysym(s)));
+            }
+        }
+        for &(evdev, syms, _) in NAMED {
+            key(evdev, syms);
+        }
+        for (i, slot) in self.slots.iter().enumerate() {
+            if let Some(ch) = slot {
+                key(SLOT_START + i as u32, &keysym(*ch));
+            }
         }
         s.push_str(
             "};\n\
@@ -264,14 +269,7 @@ impl KeymapState {
              };\n\
              xkb_symbols \"hd\" {\n",
         );
-        for (evdev, syms) in &keys {
-            let kind = if syms.contains(',') {
-                "type=\"TWO_LEVEL\", "
-            } else {
-                ""
-            };
-            let _ = writeln!(s, "  key <K{evdev}> {{ {kind}[ {syms} ] }};");
-        }
+        s.push_str(&symbols);
         for &(_, evdev, _, modifier, _) in MODIFIERS {
             let _ = writeln!(s, "  modifier_map {modifier} {{ <K{evdev}> }};");
         }
@@ -289,9 +287,9 @@ impl Default for KeymapState {
 /// Parses a key chord such as `"Return"`, `"ctrl+l"`, `"ctrl+shift+t"`, or `"shift+Tab"`.
 pub fn parse_chord(chord: &str) -> Result<KeyStroke, DesktopError> {
     let invalid = |why: String| DesktopError::InvalidArgs(why);
-    let mut parts: Vec<&str> = chord.trim().split('+').map(str::trim).collect();
+    let mut parts = chord.split('+').map(str::trim);
     let key = parts
-        .pop()
+        .next_back()
         .filter(|key| !key.is_empty())
         .ok_or_else(|| invalid(format!("empty key in chord `{chord}`")))?;
     let mut mods = 0;

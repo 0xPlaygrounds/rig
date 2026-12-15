@@ -226,8 +226,9 @@ impl Wire for Converse {
         request: CompletionRequest,
         _mode: Mode,
     ) -> Result<ConverseRequest, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-        let body = request::body(self, &request, &model)?;
+        let model = request.model.as_deref().unwrap_or(&self.model);
+        let body = request::body(self, &request, model)?;
+        let model = request.model.unwrap_or_else(|| self.model.clone());
         Ok(ConverseRequest { model, body })
     }
 
@@ -486,24 +487,15 @@ impl Transport<Converse> for BedrockRuntime {
                 }
                 let document: Value = serde_json::from_slice(&bytes)
                     .map_err(|error| ProviderError::Json(error.into()))?;
-                let frames = futures::stream::iter([Ok(ConverseFrame::Whole(document.clone()))]);
-                return Ok(Opened::new(frames)
+                return Ok(Opened::once(Ok(ConverseFrame::Whole(document.clone())))
                     .with_request_id(request_id)
                     .with_document(document));
             }
-            let frames = async_stream::stream! {
+            let frames = async_stream::try_stream! {
                 let mut events = Events::default();
                 while let Some(chunk) = capture::chunk(&mut body).await {
-                    match chunk {
-                        Ok(chunk) => {
-                            for event in events.read(&chunk) {
-                                yield Ok(ConverseFrame::Event(event));
-                            }
-                        }
-                        Err(error) => {
-                            yield Err(error);
-                            break;
-                        }
+                    for event in events.read(&chunk?) {
+                        yield ConverseFrame::Event(event);
                     }
                 }
             };

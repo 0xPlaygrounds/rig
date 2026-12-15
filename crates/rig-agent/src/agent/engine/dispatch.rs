@@ -24,7 +24,7 @@ impl DispatchScope {
     /// closes the returned scope, which carries the patch an earlier hook made
     /// before the denial.
     pub(crate) async fn open(
-        runner: &AgentBuilder<Running>,
+        runner: &AgentBuilder<RunTools>,
         ctx: &HookContext,
         kind: EffectKind,
         call: Option<(&CallId, &ToolContext)>,
@@ -60,7 +60,7 @@ impl DispatchScope {
     /// Fire `on_outcome` for `outcome`, closing the id.
     pub(crate) async fn close(
         &self,
-        runner: &AgentBuilder<Running>,
+        runner: &AgentBuilder<RunTools>,
         ctx: &HookContext,
         outcome: &Result<Answered, ErrorReport>,
         call: Option<(&CallId, &ToolContext)>,
@@ -97,7 +97,7 @@ impl CompletionScope {
     /// A denial fails or cancels the run without an outcome. Once sent, even
     /// a provider error belongs to the reply and must close this dispatch.
     pub(super) async fn open(
-        runner: &AgentBuilder<Running>,
+        runner: &AgentBuilder<RunTools>,
         hook_ctx: &HookContext,
         run: &AgentRun,
         request: CompletionRequest,
@@ -154,7 +154,7 @@ impl CompletionScope {
     /// and return the hook's action with that response.
     pub(super) async fn close(
         &mut self,
-        runner: &AgentBuilder<Running>,
+        runner: &AgentBuilder<RunTools>,
         ctx: &HookContext,
     ) -> Result<(OutcomeAction, &CompletionResponse), PromptError> {
         let action = self.fire(runner, ctx, None).await;
@@ -169,7 +169,7 @@ impl CompletionScope {
     /// is ignored.
     pub(super) async fn fire(
         &mut self,
-        runner: &AgentBuilder<Running>,
+        runner: &AgentBuilder<RunTools>,
         ctx: &HookContext,
         error: Option<&PromptError>,
     ) -> OutcomeAction {

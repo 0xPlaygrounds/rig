@@ -17,7 +17,8 @@ use rig_core::vector_store::request::{
     FilterError, SearchFilter, SqlCondition, VectorSearchRequest,
 };
 use rig_core::vector_store::{
-    InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError, VectorStoreIndex,
+    Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
+    VectorSearchResult, VectorStoreError,
 };
 use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use rusqlite::OptionalExtension;
@@ -412,13 +413,6 @@ where
         samples: u64,
         exhaustive: bool,
     ) -> rusqlite::Result<CandidatePlan> {
-        if samples == 0 {
-            return Ok(CandidatePlan {
-                limit: 0,
-                has_multi_embedding_docs: false,
-            });
-        }
-
         let embedding_map_table_name = format!("{}_embedding_map", T::name());
         let mut count_stmt = conn.prepare_cached(&format!(
             "SELECT COUNT(*), COUNT(DISTINCT document_rowid) FROM {embedding_map_table_name}"
@@ -545,7 +539,8 @@ where
             ))
         })?;
 
-        let configured = sqlite_distance_metric_from_schema(&schema_sql);
+        let normalized = sqlite_normalized_schema(&schema_sql);
+        let configured = sqlite_distance_metric_from_schema(&normalized);
         if configured != distance_metric {
             return Err(VectorStoreError::datastore(
                 SqliteInternalError::DistanceMetricMismatch {
@@ -566,7 +561,7 @@ where
             ));
         }
         for column in &metadata_columns {
-            if !sqlite_schema_contains_metadata_column(&schema_sql, column) {
+            if !sqlite_schema_contains_metadata_column(&normalized, column) {
                 return Err(VectorStoreError::datastore(
                     SqliteInternalError::MetadataSchemaMismatch {
                         table_name: embeddings_table_name.clone(),
@@ -913,8 +908,9 @@ impl SqlitePatternOp {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SqliteRenderedFilters {
+    distance_metric: SqliteDistanceMetric,
     native: Vec<SqlCondition<Value>>,
     post: Vec<SqlCondition<Value>>,
 }
@@ -1192,7 +1188,7 @@ fn sqlite_native_metadata_column<'a>(
     key: &str,
     metadata_columns: &'a [SqliteMetadataColumn],
 ) -> Option<&'a SqliteMetadataColumn> {
-    if !sqlite_is_plain_identifier(key) {
+    if sqlite_after_identifier(key) != Some("") {
         return None;
     }
 
@@ -1244,16 +1240,11 @@ fn sqlite_displaced_rows(
     Ok(Displaced::ById(collations))
 }
 
-fn sqlite_is_plain_identifier(key: &str) -> bool {
-    sqlite_leading_identifier_len(key) == Some(key.len())
-}
-
-/// The byte length of the ASCII identifier `key` starts with, if any.
-fn sqlite_leading_identifier_len(key: &str) -> Option<usize> {
-    let continues = |byte: &u8| *byte == b'_' || byte.is_ascii_alphanumeric();
+/// The text following the initial ASCII identifier, if any.
+fn sqlite_after_identifier(key: &str) -> Option<&str> {
     let first = key.bytes().next()?;
     (first == b'_' || first.is_ascii_alphabetic())
-        .then(|| key.bytes().take_while(continues).count())
+        .then(|| key.trim_start_matches(|c: char| c == '_' || c.is_ascii_alphanumeric()))
 }
 
 fn sqlite_unsupported_filter(reason: impl Into<String>) -> FilterError {
@@ -1361,7 +1352,7 @@ fn sqlite_document_filter_param(
 }
 
 fn sqlite_document_key_kind(expr: &str) -> Option<SqliteDocumentKeyKind<'_>> {
-    let mut rest = expr.get(sqlite_leading_identifier_len(expr)?..)?;
+    let mut rest = sqlite_after_identifier(expr)?;
     let mut kind = SqliteDocumentKeyKind::Plain(expr);
     while !rest.is_empty() {
         let operand = if let Some(operand) = rest.strip_prefix("->>") {
@@ -1371,27 +1362,16 @@ fn sqlite_document_key_kind(expr: &str) -> Option<SqliteDocumentKeyKind<'_>> {
             kind = SqliteDocumentKeyKind::JsonText;
             rest.strip_prefix("->")?
         };
-        rest = operand.get(sqlite_json_operator_operand_len(operand)?..)?;
+        rest = if let Some(quoted) = operand.strip_prefix('\'') {
+            let (literal, rest) = quoted.split_once('\'')?;
+            (!literal.chars().any(char::is_control)).then_some(rest)?
+        } else {
+            let number = operand.strip_prefix('-').unwrap_or(operand);
+            let rest = number.trim_start_matches(|c: char| c.is_ascii_digit());
+            (rest.len() < number.len()).then_some(rest)?
+        };
     }
     Some(kind)
-}
-
-fn sqlite_json_operator_operand_len(operand: &str) -> Option<usize> {
-    if let Some(operand) = operand.strip_prefix('\'') {
-        let closing_quote = operand.find('\'')?;
-        let literal = &operand[..closing_quote];
-        if literal.chars().any(char::is_control) {
-            return None;
-        }
-
-        return Some(closing_quote + 2);
-    }
-
-    let sign = usize::from(operand.starts_with('-'));
-    let digits = operand.bytes().skip(sign).take_while(u8::is_ascii_digit);
-    Some(digits.count())
-        .filter(|digits| *digits > 0)
-        .map(|digits| sign + digits)
 }
 
 /// Searchable index pairing a [`SqliteVectorStore`] with the embedding model
@@ -1505,12 +1485,7 @@ where
             embedding_model: embedding_model.into(),
         }
     }
-}
 
-impl<T> SqliteVectorIndex<T>
-where
-    T: SqliteVectorStoreTable,
-{
     /// Runs the shared candidate search for `top_n`/`top_n_ids`.
     ///
     /// `outer_select_cols` is the outer `SELECT` list (aliases `d` for the
@@ -1534,7 +1509,9 @@ where
         let distance_metric = self.store.distance_metric;
         let filters = render_search_filters(req, distance_metric, &self.store.metadata_columns)?;
         let samples = req.samples();
-        let result_limit = sqlite_limit_param(samples, "result limit")?;
+        let result_limit = i64::try_from(samples).map_err(|_| {
+            FilterError::TypeError(format!("SQLite result limit `{samples}` exceeds i64::MAX"))
+        })?;
 
         self.store
             .conn
@@ -1547,25 +1524,13 @@ where
                     samples,
                     filters.has_post_filters(),
                 )?;
-                let brute_force = plan.limit > SQLITE_VEC_MAX_K;
-                let search_query =
-                    match build_search_query_parts(query_vec, filters, plan.limit, brute_force) {
-                        Ok(query) => query,
-                        Err(error) => return Ok(Err(error)),
-                    };
-                let where_clause = search_query.vector_where_clause;
-                let document_filter_clause = search_query.document_filter_clause;
-                let mut params = search_query.params;
-                params.push(result_limit);
-
-                // On the KNN path sqlite-vec already computes exact distance in
-                // `e.distance`, avoiding redundant scalar `vec_distance_*`
-                // recomputation per candidate row.
-                let row_score_expression = if brute_force {
-                    distance_metric.score_expression()
-                } else {
-                    distance_metric.knn_score_expression()
-                };
+                let SqliteSearchQuery {
+                    vector_where_clause: where_clause,
+                    document_filter_clause,
+                    row_score_expression,
+                    mut params,
+                } = build_search_query(query_vec, filters, plan.limit);
+                params.push(Value::Integer(result_limit));
 
                 let sql = if plan.has_multi_embedding_docs {
                     format!(
@@ -1615,17 +1580,14 @@ where
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(stmt);
                 snapshot.commit()?;
-                Ok(Ok(rows))
+                Ok(rows)
             })
             .await
-            .map_err(VectorStoreError::datastore)?
-            .map_err(VectorStoreError::from)
+            .map_err(VectorStoreError::datastore)
     }
 }
 
-fn sqlite_distance_metric_from_schema(schema_sql: &str) -> SqliteDistanceMetric {
-    let normalized = sqlite_normalized_schema(schema_sql);
-
+fn sqlite_distance_metric_from_schema(normalized: &str) -> SqliteDistanceMetric {
     if normalized.contains("distance_metric=cosine") {
         SqliteDistanceMetric::Cosine
     } else if normalized.contains("distance_metric=l1") {
@@ -1735,8 +1697,7 @@ fn sqlite_normalized_schema(schema_sql: &str) -> String {
         .collect()
 }
 
-fn sqlite_schema_contains_metadata_column(schema_sql: &str, column: &SqliteMetadataColumn) -> bool {
-    let normalized = sqlite_normalized_schema(schema_sql);
+fn sqlite_schema_contains_metadata_column(normalized: &str, column: &SqliteMetadataColumn) -> bool {
     let column_sql = format!(
         ",{}{}",
         column.name.to_ascii_lowercase(),
@@ -1747,6 +1708,7 @@ fn sqlite_schema_contains_metadata_column(schema_sql: &str, column: &SqliteMetad
 }
 
 struct SqliteSearchQuery {
+    row_score_expression: &'static str,
     vector_where_clause: String,
     document_filter_clause: String,
     params: Vec<Value>,
@@ -1757,7 +1719,11 @@ fn render_search_filters(
     distance_metric: SqliteDistanceMetric,
     metadata_columns: &[SqliteMetadataColumn],
 ) -> Result<SqliteRenderedFilters, FilterError> {
-    let mut filters = SqliteRenderedFilters::default();
+    let mut filters = SqliteRenderedFilters {
+        distance_metric,
+        native: Vec::new(),
+        post: Vec::new(),
+    };
     if let Some(threshold) = req.threshold() {
         filters.native.push(SqlCondition::binary(
             distance_metric.score_expression(),
@@ -1773,34 +1739,24 @@ fn render_search_filters(
     Ok(filters)
 }
 
-#[cfg(test)]
 fn build_search_query(
     query_vec: Vec<u8>,
     filters: SqliteRenderedFilters,
     candidate_limit: u64,
-) -> Result<SqliteSearchQuery, FilterError> {
-    build_search_query_parts(query_vec, filters, candidate_limit, true)
-}
-
-fn build_search_query_parts(
-    query_vec: Vec<u8>,
-    filters: SqliteRenderedFilters,
-    candidate_limit: u64,
-    duplicate_query_for_score: bool,
-) -> Result<SqliteSearchQuery, FilterError> {
+) -> SqliteSearchQuery {
     // Above vec0's k cap the scalar scan uses ?1 directly. Otherwise MATCH
     // binds the query and threshold expressions reuse that same parameter.
     let mut vector_where_clause = String::new();
     let mut document_filter_clause = String::new();
     let mut params = vec![Value::Blob(query_vec)];
-    if candidate_limit <= SQLITE_VEC_MAX_K {
+    let row_score_expression = if candidate_limit <= SQLITE_VEC_MAX_K {
         vector_where_clause.push_str("WHERE e.embedding MATCH ? AND k = ?");
-        if duplicate_query_for_score {
-            // A scalar SELECT before MATCH would occupy ?1 as well.
-            params.extend_from_within(..);
-        }
-        params.push(sqlite_limit_param(candidate_limit, "candidate limit")?);
-    }
+        const { assert!(SQLITE_VEC_MAX_K <= i64::MAX as u64) };
+        params.push(Value::Integer(candidate_limit as i64));
+        filters.distance_metric.knn_score_expression()
+    } else {
+        filters.distance_metric.score_expression()
+    };
 
     // Emit each predicate and its bindings together in statement order.
     for (clause, first, conditions) in [
@@ -1817,11 +1773,12 @@ fn build_search_query_parts(
         }
     }
 
-    Ok(SqliteSearchQuery {
+    SqliteSearchQuery {
         vector_where_clause,
         document_filter_clause,
+        row_score_expression,
         params,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -1833,14 +1790,8 @@ fn build_where_clause(
     candidate_limit: u64,
 ) -> Result<(String, Vec<Value>), FilterError> {
     let filters = render_search_filters(req, distance_metric, metadata_columns)?;
-    let query = build_search_query(query_vec, filters, candidate_limit)?;
+    let query = build_search_query(query_vec, filters, candidate_limit);
     Ok((query.vector_where_clause, query.params))
-}
-
-fn sqlite_limit_param(value: u64, name: &str) -> Result<Value, FilterError> {
-    i64::try_from(value)
-        .map(Value::Integer)
-        .map_err(|_| FilterError::TypeError(format!("SQLite {name} `{value}` exceeds i64::MAX")))
 }
 
 fn sqlite_column_value_error(
@@ -1887,50 +1838,34 @@ impl DecodedColumn {
             affinity,
         }
     }
-}
 
-#[cfg(test)]
-fn sqlite_column_value_to_json(
-    index: usize,
-    column: &Column,
-    value: ValueRef<'_>,
-) -> rusqlite::Result<serde_json::Value> {
-    let is_json = sqlite_column_declares_json(column.col_type);
-    let affinity = if is_json {
-        SqliteColumnAffinity::Text
-    } else {
-        SqliteColumnAffinity::from_column_type(column.col_type)
-    };
-    sqlite_column_value_to_json_precomputed(index, column, is_json, affinity, value)
-}
-
-fn sqlite_column_value_to_json_precomputed(
-    index: usize,
-    column: &Column,
-    is_json: bool,
-    column_affinity: SqliteColumnAffinity,
-    value: ValueRef<'_>,
-) -> rusqlite::Result<serde_json::Value> {
-    let invalid = |message| sqlite_column_value_error(index, value.data_type(), column, message);
-    match value {
-        ValueRef::Null => Ok(serde_json::Value::Null),
-        ValueRef::Integer(n @ (0 | 1)) if column_affinity == SqliteColumnAffinity::Boolean => {
-            Ok(serde_json::Value::Bool(n == 1))
+    fn decode(&self, index: usize, value: ValueRef<'_>) -> rusqlite::Result<serde_json::Value> {
+        let invalid =
+            |message| sqlite_column_value_error(index, value.data_type(), &self.column, message);
+        match value {
+            ValueRef::Null => Ok(serde_json::Value::Null),
+            ValueRef::Integer(n @ (0 | 1)) if self.affinity == SqliteColumnAffinity::Boolean => {
+                Ok(serde_json::Value::Bool(n == 1))
+            }
+            _ if self.affinity == SqliteColumnAffinity::Boolean => Err(invalid(
+                "stored SQLite boolean value must be 0 or 1".to_string(),
+            )),
+            ValueRef::Integer(n) => Ok(serde_json::Value::Number(n.into())),
+            ValueRef::Real(n) => serde_json::Number::from_f64(n)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| invalid("non-finite float value".to_string())),
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) if self.is_json => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| invalid(format!("invalid UTF-8 JSON text: {e}")))?;
+                serde_json::from_str(text).map_err(|e| invalid(format!("invalid JSON text: {e}")))
+            }
+            ValueRef::Text(bytes) => {
+                sqlite_text(index, &self.column, bytes).map(serde_json::Value::String)
+            }
+            ValueRef::Blob(bytes) => {
+                serde_json::to_value(bytes).map_err(|e| invalid(e.to_string()))
+            }
         }
-        _ if column_affinity == SqliteColumnAffinity::Boolean => Err(invalid(
-            "stored SQLite boolean value must be 0 or 1".to_string(),
-        )),
-        ValueRef::Integer(n) => Ok(serde_json::Value::Number(n.into())),
-        ValueRef::Real(n) => serde_json::Number::from_f64(n)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| invalid("non-finite float value".to_string())),
-        ValueRef::Text(bytes) | ValueRef::Blob(bytes) if is_json => {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|e| invalid(format!("invalid UTF-8 JSON text: {e}")))?;
-            serde_json::from_str(text).map_err(|e| invalid(format!("invalid JSON text: {e}")))
-        }
-        ValueRef::Text(bytes) => sqlite_text(index, column, bytes).map(serde_json::Value::String),
-        ValueRef::Blob(bytes) => serde_json::to_value(bytes).map_err(|e| invalid(e.to_string())),
     }
 }
 
@@ -1961,20 +1896,32 @@ fn sqlite_id_value_to_string(index: usize, value: ValueRef<'_>) -> rusqlite::Res
     }
 }
 
-impl<T: SqliteVectorStoreTable> VectorStoreIndex for SqliteVectorIndex<T> {
+impl<T: SqliteVectorStoreTable> ProjectedIndex for SqliteVectorIndex<T> {
     type Filter = SqliteSearchFilter;
 
-    async fn top_n<D>(
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<SqliteSearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<D>>, VectorStoreError>
-    where
-        D: serde::de::DeserializeOwned,
-    {
-        tracing::debug!("Finding top {} matches for query", req.samples() as usize);
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        tracing::debug!("Finding top {} matches for query", req.samples());
         if req.samples() == 0 {
             return Ok(Vec::new());
         }
+        let documents = match P::COLUMNS {
+            Columns::Ids(ids) => {
+                let rows = self
+                    .search_rows(&req, "d.id".to_string(), |row| {
+                        Ok(VectorSearchIdResult::new(
+                            row.get(1)?,
+                            sqlite_id_value_to_string(0, row.get_ref(0)?)?,
+                        ))
+                    })
+                    .await?;
+                debug!("Found {} matching document IDs", rows.len());
+                return Ok(ids(rows));
+            }
+            Columns::Documents(documents) => documents,
+        };
 
         let columns: Vec<DecodedColumn> = T::schema()
             .into_iter()
@@ -1999,13 +1946,7 @@ impl<T: SqliteVectorStoreTable> VectorStoreIndex for SqliteVectorIndex<T> {
             .search_rows(&req, outer_select_cols, move |row| {
                 let mut map = serde_json::Map::with_capacity(columns.len());
                 for (i, decoded) in columns.iter().enumerate() {
-                    let value = sqlite_column_value_to_json_precomputed(
-                        i,
-                        &decoded.column,
-                        decoded.is_json,
-                        decoded.affinity,
-                        row.get_ref(i)?,
-                    )?;
+                    let value = decoded.decode(i, row.get_ref(i)?)?;
                     map.insert(decoded.column.name.to_string(), value);
                 }
                 let score: f64 = row.get(columns.len())?;
@@ -2018,14 +1959,8 @@ impl<T: SqliteVectorStoreTable> VectorStoreIndex for SqliteVectorIndex<T> {
         debug!("Found {} potential matches", rows.len());
         let mut top_n = Vec::with_capacity(rows.len());
         for (id, doc_value, score) in rows {
-            match rig_core::json_utils::from_value::<D>(&doc_value) {
-                Ok(doc) => {
-                    top_n.push(VectorSearchResult {
-                        score,
-                        id,
-                        document: doc,
-                    });
-                }
+            match rig_core::json_utils::from_value(&doc_value) {
+                Ok(doc) => top_n.push(VectorSearchResult::new(score, id, doc)),
                 Err(e) => {
                     debug!("Failed to deserialize document {}: {}", id, e);
                     continue;
@@ -2034,32 +1969,7 @@ impl<T: SqliteVectorStoreTable> VectorStoreIndex for SqliteVectorIndex<T> {
         }
 
         debug!("Returning {} matches", top_n.len());
-        Ok(top_n)
-    }
-
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<SqliteSearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        tracing::debug!(
-            "Finding top {} document IDs for query",
-            req.samples() as usize
-        );
-        if req.samples() == 0 {
-            return Ok(Vec::new());
-        }
-
-        let results = self
-            .search_rows(&req, "d.id".to_string(), |row| {
-                Ok(VectorSearchIdResult {
-                    score: row.get::<_, f64>(1)?,
-                    id: sqlite_id_value_to_string(0, row.get_ref(0)?)?,
-                })
-            })
-            .await?;
-
-        debug!("Found {} matching document IDs", results.len());
-        Ok(results)
+        Ok(documents(top_n))
     }
 }
 

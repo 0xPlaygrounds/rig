@@ -15,14 +15,13 @@ use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::http_client::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
 
 use crate::harness::{
-    Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer, ToolChannel, blocks,
+    Controls, Event, Harness, Launch, Part, Prompt, Running, ToolChannel, blocks,
     clear_nested_tmpdir, env_path, failure, link_auth, note, provider_failure, spawn_driver,
     sum_io,
 };
-use crate::rpc::{RpcCodec, RpcError, Wire, method_not_found};
+use crate::rpc::{RpcCodec, RpcError, TurnCodec, Wire, method_not_found, startup};
 
 #[cfg(test)]
 mod tests;
@@ -99,9 +98,8 @@ impl Harness for Muse {
         };
         let tools = ToolChannel::mcp(entry, calls, true);
         spawn_driver(Some("muse"), command, tools, |ends| async move {
-            let mut wire = Wire::new(ends.stdout, ends.stdin, ends.events);
-            let (prompts, steers, stops) = (ends.prompted, ends.steered, ends.stopped);
-            converse(&mut wire, opening, prompts, steers, stops).await
+            let mut wire = Wire::new(ends.stdout, ends.stdin, ends.events, Codec::default());
+            converse(&mut wire, opening, ends.controls).await
         })
     }
 }
@@ -145,8 +143,7 @@ pub(crate) struct Codec {
     ended: Option<Event>,
 }
 
-impl RpcCodec for Codec {
-    const VERSIONED: bool = true;
+impl TurnCodec for Codec {
     const TURN_ID: &'static str = "/turnId";
     const NEEDS_TURN_ID: bool = false;
 
@@ -167,6 +164,11 @@ impl RpcCodec for Codec {
     fn take_end(&mut self) -> Option<Event> {
         self.ended.take()
     }
+}
+
+impl RpcCodec for Codec {
+    const VERSIONED: bool = true;
+    type Events = Option<Event>;
 
     /// Refuses unexpected server requests (`userInput/request` or non-Rig approvals).
     fn decide(&mut self, _: &Value, method: &str, params: &Value) -> Option<Value> {
@@ -198,9 +200,9 @@ impl RpcCodec for Codec {
         })
     }
 
-    fn step(&mut self, method: &str, params: &Value) -> Vec<Event> {
+    fn step(&mut self, method: &str, params: &Value) -> Option<Event> {
         let text = |name: &str| params.get(name).and_then(Value::as_str);
-        let event = match method {
+        match method {
             "item/started" => {
                 let item = params.get("item").unwrap_or(&Value::Null);
                 let text = |name: &str| item.get(name).and_then(Value::as_str);
@@ -241,8 +243,7 @@ impl RpcCodec for Codec {
                 None
             }
             _ => None,
-        };
-        event.into_iter().collect()
+        }
     }
 }
 
@@ -301,15 +302,13 @@ fn input(parts: &[Part]) -> Vec<Value> {
 pub(crate) async fn converse<R, W>(
     wire: &mut Wire<R, W, Codec>,
     opening: Opening,
-    prompts: mpsc::UnboundedReceiver<Prompt>,
-    steers: mpsc::UnboundedReceiver<Steer>,
-    stops: mpsc::UnboundedReceiver<u64>,
+    controls: Controls,
 ) -> Result<(), ErrorReport>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let session_id = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let session_id = startup(async {
         let init = wire
             .request(
                 "initialize",
@@ -322,13 +321,13 @@ where
                 }),
             )
             .await
-            .map_err(|why| format!("it did not start: {why}"))?;
+            .map_err(|why| failure(format!("it did not start: {why}")))?;
         let has_mcp = init
             .get("grantedCapabilities")
             .and_then(Value::as_array)
             .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("sessionMcp")));
         if !has_mcp {
-            return Err("muse did not grant the `sessionMcp` capability".to_owned());
+            return Err(failure("muse did not grant the `sessionMcp` capability"));
         }
         let initialized = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
         wire.write(&initialized).await?;
@@ -369,20 +368,20 @@ where
             (_, None) => "session/start",
         };
         let started = wire.request(open, session).await.map_err(|why| {
-            format!("it opened no session (run `muse login` if signed out): {why}")
+            failure(format!(
+                "it opened no session (run `muse login` if signed out): {why}"
+            ))
         })?;
         started
             .pointer("/session/sessionId")
             .or_else(|| started.get("sessionId"))
             .and_then(Value::as_str)
-            .ok_or_else(|| "it opened a session without an id".to_owned())
+            .ok_or_else(|| failure("it opened a session without an id"))
             .map(str::to_owned)
     })
-    .await
-    .map_err(|_| failure("it did not finish starting in time"))?
-    .map_err(failure)?;
+    .await?;
 
-    wire.turns(session_id, prompts, steers, stops, |parts| Ok(input(parts)))
+    wire.turns(session_id, controls, |parts| Ok(input(parts)))
         .await
 }
 

@@ -28,8 +28,3 @@ pub use model::{
 };
 pub use profile::{ConversationProtocol, ModelArchitecture, Quantization};
 pub use types::{CandleCompletionResponse, CandleError, FinishReason};
-
-pub(crate) use profile::{
-    BEGIN_OF_TEXT, END_HEADER, END_OF_TURN, IM_END, IM_START, SMOLLM2_DEFAULT_SYSTEM_PROMPT,
-    START_HEADER,
-};

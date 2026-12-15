@@ -26,7 +26,7 @@ use tokio::sync::oneshot;
 
 use crate::harness::{
     Event, Harness, Launch, LossyLines, Part, Running, ToolChannel, blocks, effort_wire, failure,
-    normalized, note, provider_failure, refusal, spawn_driver,
+    normalized, note, provider_failure, spawn_driver, stop_reason,
 };
 
 #[cfg(test)]
@@ -123,13 +123,12 @@ impl Harness for Claude {
             command.env_remove(name);
         }
         let tools = ToolChannel::mcp(entry, calls, true);
-        spawn_driver(None, command, tools, |mut ends| async move {
+        spawn_driver(None, command, tools, |ends| async move {
             let mut stdin = ends.stdin;
             let mut reader = Reader::default();
             let mut lines = LossyLines::new(ends.stdout);
-            // The number of the prompt last written, whether the program is
-            // answering it, and the number of the last prompt stopped.
-            let (mut turn, mut answering, mut stopped_to) = (0u64, false, 0u64);
+            let mut controls = ends.controls;
+            let mut answering = false;
             // The line that asks the program to stop its turn: the turn's
             // end is the stop's once the program has answered it.
             let interrupts = |reader: &mut Reader| {
@@ -144,24 +143,21 @@ impl Harness for Claude {
                 // A prompt is taken before a stop, which may be the one for it.
                 let line = tokio::select! {
                     biased;
-                    prompt = ends.prompted.recv() => {
+                    prompt = controls.prompts.recv() => {
                         let Some(prompt) = prompt else {
                             return Ok(());
                         };
-                        turn += 1;
                         answering = true;
                         reader.stop = StopState::Idle;
                         let id = uuid::Uuid::new_v4().to_string();
                         let mut line = user_message(&prompt.parts, &id, false).to_string();
                         line.push('\n');
-                        // Stopped before it came: it is stopped once the
-                        // program has it.
-                        if turn <= stopped_to {
+                        if controls.advance() {
                             line.push_str(&interrupts(&mut reader));
                         }
                         line
                     }
-                    Some(steer) = ends.steered.recv() => {
+                    Some(steer) = controls.steers.recv() => {
                         // A program that does not say when it holds a line
                         // cannot say whether its turn took this one.
                         if !reader.reports {
@@ -175,10 +171,8 @@ impl Harness for Claude {
                         reader.offered.insert(id, steer.taken);
                         line
                     }
-                    Some(stop) = ends.stopped.recv() => {
-                        stopped_to = stopped_to.max(stop);
-                        // A stop for a turn that is over stops nothing.
-                        if stop != turn || !answering {
+                    Some(stop) = controls.stops.recv() => {
+                        if !controls.stop(stop) || !answering {
                             continue;
                         }
                         // Whether the program drops a line it holds or
@@ -546,7 +540,7 @@ impl Reader {
             }
             Line::Result {
                 is_error,
-                stop_reason,
+                stop_reason: reason,
                 result,
                 errors,
             } => {
@@ -572,11 +566,7 @@ impl Reader {
                         false => result_failure(why),
                     })
                 } else {
-                    match stop_reason.as_deref() {
-                        Some("max_tokens") => Ok(FinishReason::Length),
-                        Some("refusal") => Err(refusal()),
-                        _ => Ok(FinishReason::Stop),
-                    }
+                    stop_reason(reason.as_deref())
                 };
                 if done.is_ok() && !self.held.is_empty() {
                     self.ended = Some(done);

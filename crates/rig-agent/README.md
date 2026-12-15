@@ -1,8 +1,7 @@
 # rig-agent
 
-`rig-agent` contains Rig's classic agent runtime: builders, the serializable
-sans-I/O run state, blocking and streaming drivers, typed hooks, contextual
-tools, extraction, and runtime integrations.
+`rig-agent` provides direct conversations with completion models and a
+configurable agent runtime with hooks, tools, memory, and serializable run state.
 
 Most applications should use the root `rig` facade, where this runtime is
 enabled by default. Low-level provider and backend contracts live in
@@ -15,17 +14,23 @@ use rig_agent::prelude::*;
 use rig_core::{Model, providers::openai::{self, OpenAI}};
 
 let model = OpenAI::from_env()?.completion(openai::GPT_5_2);
-let agent = AgentBuilder::new(model).build();
-let answer = agent.prompt("Explain ownership briefly.").await?;
+let answer = model.ask("Explain ownership briefly.").await?;
+println!("{}", answer.output);
 ```
+
+`ModelExt` works on concrete and erased completion models. `model.ask(input)` and `model.extract::<T>(input)` send one logical request without an agent. Both require a normal stop and nonblank text. Extraction requests a native schema and checks it locally before deserialization, with no automatic correction. Use `model.call(input)` to inspect other finish reasons or non-text content.
+
+For hooks, tools and policy use an agent. `model.instruct(system)` starts a builder with a system prompt. `builder.prompt(input)` registers the agent immediately and moves its settings into one run. Dropping the run before polling sends nothing but does not undo registration in a shared table. To prompt repeatedly, use `let agent = builder.build();` once.
+
+`agent.prompt(input).stream_text(display).await?` borrows each provisional fragment, including text that a later tool call or retry may supersede. For retry boundaries or tool events, consume `.stream()` instead.
 
 `AgentBuilder::tool` accepts a typed `Tool`, a `DynamicTool` or a `RegisteredTool`. Use `tools` for an iterator. The live server and `ToolSet` accept the same inputs through `add_tool`. A retrievable tool still needs `add_retrieved_tool` to capture its embedding.
 
-`builder.extractor::<T>()` requires the `submit` tool and places the builder's preamble after the extraction instructions. Use `builder.without_preamble().extractor::<T>()` to start with just the extraction instructions.
+`builder.extractor::<T>()` requests the `submit` tool and places the builder's preamble after the extraction instructions. Use `builder.without_preamble().extractor::<T>()` to start with just the extraction instructions. Without a `submit` call, the entire response text must decode as `T`.
 
 ## Reusable settings
 
-Use the same function for a builder and an individual prompt. The type of the input keeps the operations available at that stage. A run changes only its own copy.
+Use the same function for a builder and an individual prompt. The type of the input keeps the operations available at that stage. Run overrides never change a reusable agent's defaults.
 
 ```rust
 use rig_agent::agent::AgentBuilder;
@@ -36,6 +41,20 @@ fn brief<S>(settings: AgentBuilder<S>) -> AgentBuilder<S> {
 ```
 
 `brief(AgentBuilder::new(model)).build()` sets defaults. `brief(agent.prompt(input)).await?` applies the policy once. Whole option sets still replace defaults on the builder and overlay them on the run.
+
+## Local chat
+
+Use `model.chat()` for a direct conversation or `builder.build_chat()` to use a configured agent. `chat.prompt`, `chat.prompt_typed` and `chat.stream_text` append the canonical exchange only on success. A failed or dropped turn can still have displayed text or caused external effects. Explicit history bypasses automatic memory, even when empty. For caller-managed conversations, `agent.prompt(input).shared_history(conversation.messages())` copies the handles instead of cloning each message.
+
+```rust,ignore
+let mut chat = model.with_tool(lookup).max_turns(2).build_chat();
+chat.prompt("Find the order").await?;
+let decision: Decision = chat.prompt_typed("Classify the issue").await?.output;
+let mut chat = chat.on(specialist);
+let answer = chat.stream_text("Explain the next step", |s| eprint!("{s}")).await?;
+```
+
+`chat.on(model)` switches to direct requests. `chat.delegate(agent)` uses that agent's tools, hooks and budgets. Both move the transcript, **including prior tool calls and results**, without transferring registrations. Only switch to a destination authorized to see that history. Use `agent.prompt` for per-run overrides and full final content.
 
 ## Conversation memory
 
@@ -95,6 +114,24 @@ entries.
 
 ## The run protocol
 
+For a queue or a human decision, `ModelExt::drive` handles the unary model steps
+without executing local tools. Provider-hosted tools may still run during inference.
+Give it an `AgentRun` and the `RunSpec`
+you created it from, plus the definitions to advertise. `ControlFlow::Continue`
+contains the unanswered calls in proposal order. Validate arguments and authority,
+then use `run.answer(call.answer(result))` for each result, in any order. You can
+persist the run between answers. Drive again to get outstanding work or, once all
+answers are in, continue inference. `ControlFlow::Break` holds the final response.
+This driver does not run agent hooks, retrieval or automatic memory. It uses
+the run's invalid-call policy, and rejects a batch with malformed arguments.
+Use the stepper for custom recovery. An interrupted attempt can be reissued;
+persisting a run does not make external effects idempotent. Keep tickets bound
+to their originating run and resume only trusted, single-use checkpoints. Answers
+must match the original turn, position, kind, ID, name and decoded arguments.
+Keep the issued ticket even if a dispatch hook changes the execution arguments.
+Use a lossless checkpoint codec for both sides. For JSON with floating-point
+arguments, enable `serde_json`'s `float_roundtrip` feature in the application.
+
 `rig_agent::run::AgentRun` is a steppable, serializable state machine: it owns
 every *decision* the agent loop makes — turn budget, tool-call validation and
 recovery, history threading, structured-output policy, usage accounting, final
@@ -110,18 +147,34 @@ so its sensitivity and size grow with the run. Hosts must apply their persistenc
 and redaction policy before storing it. Constructing a run directly does not
 execute an agent's configured hooks, tools, or retrieval.
 
-Everything an agent loop *is* sits beside it in `rig_agent::run`: the
-`RunSpec` it is configured by, `prepare_request` (the pure `(RunSpec,
-capabilities, prompt, history, tools, patch) → PreparedRequest` step whose
-`CompletionRequest` every driver sends unchanged, so all drivers send the same
-bytes), the output policy, the per-turn `RequestPatch`, the run's response and
-error types, the invalid-call decisions, the streamed-turn assembler and the
-loop-side transcript helpers. All of it is sans-IO and serializable.
+`rig_agent::run` provides request preparation, output policy, `RequestPatch`,
+invalid-call decisions and streamed-turn assembly. `ModelExt::drive` uses
+`prepare_request`, which keeps the host's forced tool choices. A configured
+agent can instead relax a forced output-tool choice for a model that rejects
+it. Dispatch hooks can also change what is sent.
+
 rig-core keeps only the message-model invariants (`conversation::pairing`, the
 `tool::feedback` constructors). A host that drives runs itself (an ECS schedule, a
 job system) depends on this crate with default features off: that graph
 carries no async runtime, transport or MCP client (a dependency guard pins it),
 and `tests/fixtures/agent_run_stepper` is that host in miniature.
+
+When stepping a unary reply, use `ModelTurn::from_response(response, policy)`
+or `ModelTurn::from_policy(&response, policy)` if you still need the reply.
+Both retain the IDs of cut-off calls. Even a valid JSON argument object can
+be incomplete. No cut-off call gets an execution ticket. On an otherwise
+successful output-limit turn, completed siblings can still run. Use
+`ModelTurn::new` only for hand-built turns with no cut-off calls.
+
+A hand-written streaming driver passes owned items to `StreamedTurnAssembler::ingest`.
+On `ControlFlow::Continue(items)`, iterate the `(item, tool_name)` pairs before
+the next input. On `Break(invalid)`, check whether the provider ended the reply
+with this call in `cut_off_calls()`. In that case use `keep_pending_cut_off()`
+and never execute the incomplete call. Otherwise resolve it on the same
+assembler with `AgentRun::resolve_streamed_invalid_tool_call`. Forward items
+from a repair or cut-off through the same observer path. `Forwarded` and
+`StreamedResolution` borrow the assembler. Persist the assembler, not those
+transient values. Its checkpoint can include held argument fragments.
 
 ## Runtime model routing
 

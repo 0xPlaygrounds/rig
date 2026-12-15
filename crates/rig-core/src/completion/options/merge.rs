@@ -17,7 +17,7 @@ use super::{CacheRetention, OnUnsupported, UnsupportedOption};
 use crate::completion::provider_options::{SHARED, expand};
 use crate::completion::{CompletionRequest, ReplayTarget};
 use crate::error::EncodeError;
-use crate::json_utils::{deep_merge, remove_preserving_order};
+use crate::json_utils::{deep_merge, merge_value, needs_text, remove_preserving_order};
 use crate::providers::openai::wire::BodyRewrite;
 use crate::wire::Body;
 
@@ -97,12 +97,8 @@ impl FinalBody {
         // Read in place: a `Value` of the body would copy the whole history.
         // A body holding an integer beyond u64 or i64 is read as
         // `json_utils::from_value` reads it.
-        if self
-            .fields
-            .values()
-            .any(crate::json_utils::holds_wide_integer)
-        {
-            return crate::json_utils::from_value(&Value::Object(self.fields.clone()));
+        if needs_text(self.fields.values()) {
+            return serde_json::from_str(&serde_json::to_string(&self.fields)?);
         }
         let fields = self.fields.iter().map(|(key, value)| (key.as_str(), value));
         T::deserialize(serde::de::value::MapDeserializer::new(fields))
@@ -261,7 +257,7 @@ impl BaseInput<'_> {
             return Some(top);
         }
         self.merged
-            .get_or_init(|| overlay(Map::new(), layers().cloned()))
+            .get_or_init(|| overlay(layers().cloned()))
             .get(key)
     }
 
@@ -491,60 +487,32 @@ pub(crate) struct CatalogRefusal {
     pub(crate) reason: String,
 }
 
-/// A part of a final body that a model's catalog entry says the API
-/// rejects: a top-level body key, or `tools` for the request's tools, and
-/// why. Found on the final body, because `additional_params` can set the
-/// same keys.
-pub(crate) struct BodyRefusal {
-    pub(crate) field: &'static str,
-    pub(crate) reason: String,
-}
-
-/// `body` after the refusals `target`'s catalog entry for the model makes
-/// of it. A request that sets no [`GenerationOptions`] is sent as built,
-/// and the provider decides. Otherwise each refusal goes through the
-/// request's policy under the name of its body key: an error under
-/// [`OnUnsupported::Error`]; under [`OnUnsupported::Ignore`] a warning, and
-/// a field rig wrote from a typed source (a request field such as
-/// `temperature`, a generation option, a provider option) is left out of
-/// the body. A key whose value `additional_params` sets, and the request's
-/// `tools`, are sent as written.
-///
-/// Inside [`collect_refusals`], every refusal is collected and handled as
-/// under [`OnUnsupported::Ignore`], so a dry run lists them all.
-///
-/// # Errors
-///
-/// Under [`OnUnsupported::Error`], for the first refusal.
-///
-/// [`GenerationOptions`]: super::GenerationOptions
-pub(crate) fn catalog_refusals(
-    target: &dyn ReplayTarget,
-    request: &CompletionRequest,
-    body: FinalBody,
-    refusals: Vec<BodyRefusal>,
-) -> Result<FinalBody, EncodeError> {
-    if request.options.is_default() {
-        let provider = target.provider();
-        let model = model_of(target, request);
-        for refusal in &refusals {
+impl FinalBody {
+    /// Apply one catalog refusal after all rewrites. Only a typed field can
+    /// be skipped. Tools and a value supplied verbatim by `additional_params`
+    /// survive, and without generation options every refusal is diagnostic only.
+    pub(crate) fn catalog_refusal(
+        mut self,
+        target: &dyn ReplayTarget,
+        request: &CompletionRequest,
+        field: &'static str,
+        reason: String,
+    ) -> Result<Self, EncodeError> {
+        if request.options.is_default() {
             tracing::debug!(
-                option = refusal.field,
-                provider,
-                model,
-                reason = refusal.reason.as_str(),
+                option = field,
+                provider = target.provider(),
+                model = model_of(target, request),
+                reason = reason.as_str(),
                 "catalog refusal not applied: the request sets no generation options"
             );
+            return Ok(self);
         }
-        return Ok(body);
-    }
-    let mut body = body;
-    for BodyRefusal { field, reason } in refusals {
         let raw = request
             .additional_params
             .as_ref()
             .and_then(|params| params.get(field));
-        let typed = field != "tools" && raw.is_none_or(|raw| body.get(field) != Some(raw));
+        let typed = field != "tools" && raw.is_none_or(|raw| self.get(field) != Some(raw));
         let warning = if typed {
             "option skipped: the model's catalog entry refuses it"
         } else {
@@ -552,10 +520,10 @@ pub(crate) fn catalog_refusals(
         };
         report(target, request, field, reason, warning)?;
         if typed {
-            remove_preserving_order(&mut body.fields, field);
+            remove_preserving_order(&mut self.fields, field);
         }
+        Ok(self)
     }
-    Ok(body)
 }
 
 /// Name each refusal by the winning section before clearing either section.
@@ -605,12 +573,10 @@ fn provider_layer(
             "provider options section skipped: the request takes another route"
         );
     }
-    let mut fields = sections.get(SHARED).map(expand).unwrap_or_default();
-    if api.as_str() != SHARED
-        && let Some(route) = sections.get(api.as_str())
-    {
-        deep_merge(&mut fields, expand(route));
-    }
+    let route = sections
+        .get(api.as_str())
+        .filter(|_| api.as_str() != SHARED);
+    let mut fields = overlay(sections.get(SHARED).into_iter().chain(route).map(expand));
     let mut refused = target.refused_fields(request, &fields);
     // The rewrite drops raw `background`, but a typed one must be reported.
     if rewrites.contains(&Rewrite::NoBackground) && fields.contains_key("background") {
@@ -646,9 +612,9 @@ fn placed(raw: Map<String, Value>, raw_at: RawAt) -> Map<String, Value> {
                 }
             }
             if !under.is_empty() {
-                deep_merge(
-                    &mut body,
-                    Map::from_iter([(rest.to_owned(), Value::Object(under))]),
+                merge_value(
+                    body.entry(rest).or_insert(Value::Null),
+                    Value::Object(under),
                 );
             }
             body
@@ -672,42 +638,73 @@ fn layers<T>(
 }
 
 /// Pre-merging would lose scalar replacements between objects at the same key.
-fn overlay(
-    mut base: Map<String, Value>,
-    layers: impl Iterator<Item = Map<String, Value>>,
-) -> Map<String, Value> {
-    for layer in layers {
-        deep_merge(&mut base, layer);
-    }
-    base
+fn overlay(layers: impl Iterator<Item = Map<String, Value>>) -> Map<String, Value> {
+    layers
+        .reduce(|mut lower, upper| {
+            deep_merge(&mut lower, upper);
+            lower
+        })
+        .unwrap_or_default()
 }
 
-/// The value top-level `key` gets from the mapped options, the provider
-/// options and `additional_params`, merged as [`request_params`] merges
-/// them, with no base. For a reader that runs before encoding and must
-/// agree with the body. Read only, so it cannot rank anything, and it
-/// reports nothing: a refused option adds nothing here. The one sanctioned
-/// reader of these layers on the completion path outside the merge. A
-/// wire's `map_options` must not call it, since it calls `map_options`.
-pub fn param(target: &dyn ReplayTarget, request: &CompletionRequest, key: &str) -> Option<Value> {
+/// Read-only layers before encoding. A refused option contributes nothing.
+/// `map_options` and `refused_fields` cannot query these layers recursively.
+fn param_layers<'a>(
+    target: &dyn ReplayTarget,
+    request: &'a CompletionRequest,
+) -> impl Iterator<Item = Cow<'a, Map<String, Value>>> {
     let map = target.map_options(request, request.options.fields());
     let sends = map
         .into_slots()
         .into_iter()
         .filter_map(|(_, mapping)| match mapping {
-            Mapping::Send(Value::Object(send)) => Some(send),
+            Mapping::Send(Value::Object(send)) => Some(Cow::Owned(send)),
             _ => None,
         });
     let (provider, _) = provider_layer(target, request, &[]);
     let raw = request
         .additional_params
         .as_ref()
-        .and_then(|params| params.get(key))
-        .map(|value| (key.to_owned(), value.clone()))
-        .into_iter()
-        .collect();
-    let mut upper = overlay(Map::new(), layers(sends, provider, raw));
-    remove_preserving_order(&mut upper, key)
+        .and_then(Value::as_object)
+        .map(Cow::Borrowed)
+        .unwrap_or_default();
+    layers(sends, Cow::Owned(provider), raw)
+}
+
+/// Whether any of `keys` has a non-null value. Object merges always leave
+/// objects, so each key needs only its last write, even for a long `input`.
+pub(crate) fn any_param<const N: usize>(
+    target: &dyn ReplayTarget,
+    request: &CompletionRequest,
+    keys: [&str; N],
+) -> bool {
+    let mut present = [false; N];
+    for layer in param_layers(target, request) {
+        for (key, set) in keys.into_iter().zip(&mut present) {
+            if let Some(value) = layer.get(key) {
+                *set = !value.is_null();
+            }
+        }
+    }
+    present.contains(&true)
+}
+
+/// The value top-level `key` gets from the mapped options, the provider
+/// options and `additional_params`, merged as [`request_params`] merges
+/// them, with no base. For a reader that runs before encoding and must
+/// agree with the body. Read only, so it cannot rank anything, and it
+/// reports nothing: a refused option adds nothing here. A wire's
+/// `map_options` must not call it, since it calls `map_options`.
+pub fn param(target: &dyn ReplayTarget, request: &CompletionRequest, key: &str) -> Option<Value> {
+    param_layers(target, request)
+        .filter_map(|layer| match layer {
+            Cow::Owned(mut map) => map.get_mut(key).map(Value::take),
+            Cow::Borrowed(map) => map.get(key).cloned(),
+        })
+        .reduce(|mut lower, upper| {
+            merge_value(&mut lower, upper);
+            lower
+        })
 }
 
 /// The body `target` sends for `request`. Reports each refused option
@@ -788,7 +785,7 @@ pub fn request_params(
         remove_preserving_order(&mut provider, key);
     }
     let mut body = FinalBody {
-        fields: overlay(body, layers(sends.into_iter(), provider, raw)),
+        fields: overlay(std::iter::once(body).chain(layers(sends.into_iter(), provider, raw))),
         last: Vec::new(),
     };
     for rewrite in rewrites {

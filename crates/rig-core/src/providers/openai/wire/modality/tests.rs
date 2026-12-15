@@ -217,6 +217,33 @@ fn embedding_decoder_is_stateless_across_classify_and_direct_decode() {
         Some(vec![vec![10.0], vec![20.0]])
     );
 
+    // This cycle needs several swaps at its first position. A duplicate
+    // encountered after some moves must not overwrite a settled entry.
+    for indices in [[1, 2, 3, 0], [1, 2, 3, 1]] {
+        let mut event = CompatibleEmbeddingResponse {
+            object: "list".to_owned(),
+            data: Vec::new(),
+            model: "m".to_owned(),
+            usage: Some(EmbeddingUsage::default()),
+        };
+        for index in indices {
+            event.data.push(EmbeddingData {
+                object: "embedding".to_owned(),
+                embedding: vec![index as f64],
+                index,
+            });
+        }
+        let ordered = decode_one(&mut fresh, event);
+        if indices.contains(&0) {
+            assert_eq!(
+                ordered.ok(),
+                Some(vec![vec![0.0], vec![1.0], vec![2.0], vec![3.0]])
+            );
+        } else {
+            assert!(ordered.is_err());
+        }
+    }
+
     let mut dup_decoder = wire.decoder();
     let duplicate = CompatibleEmbeddingResponse {
         object: "list".to_owned(),

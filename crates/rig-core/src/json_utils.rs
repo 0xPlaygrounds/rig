@@ -201,16 +201,13 @@ pub fn remove_preserving_order(
 
 /// `b`'s top-level keys over `a`'s when both are objects, each replacing the
 /// whole value it covers; otherwise `a`. [`deep_merge`] merges nested objects.
-pub fn merge(a: serde_json::Value, b: serde_json::Value) -> serde_json::Value {
-    match (a, b) {
-        (serde_json::Value::Object(mut a_map), serde_json::Value::Object(b_map)) => {
-            b_map.into_iter().for_each(|(key, value)| {
-                a_map.insert(key, value);
-            });
-            serde_json::Value::Object(a_map)
+pub fn merge(mut a: serde_json::Value, b: serde_json::Value) -> serde_json::Value {
+    if let (serde_json::Value::Object(lower), serde_json::Value::Object(upper)) = (&mut a, b) {
+        for (key, value) in upper {
+            lower.insert(key, value);
         }
-        (a, _) => a,
     }
+    a
 }
 
 /// Merges `upper` into `body` in place: objects key by key, recursively; any
@@ -220,14 +217,17 @@ pub fn deep_merge(
     upper: serde_json::Map<String, serde_json::Value>,
 ) {
     for (key, value) in upper {
-        match (body.get_mut(&key), value) {
-            (Some(serde_json::Value::Object(lower)), serde_json::Value::Object(upper)) => {
-                deep_merge(lower, upper)
-            }
-            (_, value) => {
-                body.insert(key, value);
-            }
+        merge_value(body.entry(key).or_insert(serde_json::Value::Null), value);
+    }
+}
+
+/// Apply one layer at a single body key.
+pub(crate) fn merge_value(lower: &mut serde_json::Value, upper: serde_json::Value) {
+    match (lower, upper) {
+        (serde_json::Value::Object(lower), serde_json::Value::Object(upper)) => {
+            deep_merge(lower, upper)
         }
+        (lower, upper) => *lower = upper,
     }
 }
 
@@ -276,12 +276,10 @@ impl<'de> Deserializer<'de> for FieldNames<'_> {
         self,
         _: &'static str,
         fields: &'static [&'static str],
-        _: V,
+        visitor: V,
     ) -> Result<V::Value, Self::Error> {
         *self.0 = fields;
-        Err(serde::de::Error::custom(
-            "only a struct's field names are read",
-        ))
+        self.deserialize_any(visitor)
     }
 
     serde::forward_to_deserialize_any! {
@@ -309,10 +307,7 @@ pub(crate) fn merge_params(
 /// This deliberately unwraps [`serde_json::Value::String`] and is only for
 /// provider decoding, before a value enters Rig's canonical message model.
 pub fn value_to_json_string(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
+    value_to_json_cow(value).into_owned()
 }
 
 /// Borrow a provider-wire field as JSON text when it is already a string, or
@@ -663,7 +658,7 @@ pub fn from_value_seed<S, V>(seed: S, value: &serde_json::Value) -> serde_json::
 where
     S: for<'de> serde::de::DeserializeSeed<'de, Value = V>,
 {
-    if !holds_literals() || !holds_wide_integer(value) {
+    if !needs_text(std::iter::once(value)) {
         return seed.deserialize(value);
     }
     let text = value.to_string();
@@ -673,8 +668,12 @@ where
     Ok(read)
 }
 
-/// Whether `value` holds an integer beyond u64 and i64.
-pub(crate) fn holds_wide_integer(value: &serde_json::Value) -> bool {
+/// Only arbitrary-precision builds can hold integers requiring text decoding.
+pub(crate) fn needs_text<'a>(mut values: impl Iterator<Item = &'a serde_json::Value>) -> bool {
+    holds_literals() && values.any(holds_wide_integer)
+}
+
+fn holds_wide_integer(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Number(number) => {
             !number.is_u64()

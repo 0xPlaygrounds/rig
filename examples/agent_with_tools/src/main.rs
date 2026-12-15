@@ -3,8 +3,8 @@
 //! Run it to see the model use arithmetic tools instead of answering from scratch.
 
 use anyhow::Result;
-use rig::prelude::*;
-use rig::providers::openai::{self, OpenAI};
+use rig::ModelExt;
+use rig::providers::openai::{GPT_4O, OpenAI};
 use rig::tool::DynamicTool;
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -15,8 +15,9 @@ struct OperationArgs {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let agent = AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_4O))
-        .preamble(
+    let response = OpenAI::from_env()?
+        .completion(GPT_4O)
+        .instruct(
             "You are a calculator here to help the user perform arithmetic operations. \
              You must use the provided tools before answering.",
         )
@@ -32,9 +33,8 @@ async fn main() -> Result<()> {
         ])
         .max_tokens(1024)
         .max_turns(2)
-        .build();
-
-    let response = agent.prompt("Calculate 2 - 5.").await?.output();
+        .prompt("Calculate 2 - 5.")
+        .await?;
     println!("{response}");
 
     Ok(())

@@ -6,7 +6,11 @@
 //! carries the agent's tool registry alongside the `rig-core` tool contracts,
 //! which are always available. `use rig::prelude::*;` brings in
 //! [`Model`], [`DynModel`] and, with `agent`, the common agent types. The
-//! default `cli` feature adds no library items: on native targets it builds
+//! `ModelExt` trait adds direct questions, typed output, local conversation and
+//! agent configuration to completion models with `agent`. Use
+//! `model.instruct(system).prompt(input)` for one run or build for reuse.
+//! The default `cli` feature adds no library items:
+//! on native targets it builds
 //! the `rig` binary, the coding agent's launcher from `rig-cli`.
 //!
 //! Companion provider and vector-store crates are feature-gated modules, named
@@ -67,7 +71,9 @@ pub mod http_client {
 
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub use rig_agent::{Agent, AgentBuilder, AgentRun, TypedPromptResponse};
+pub use rig_agent::{
+    Agent, AgentBuilder, AgentRun, Chat, ChatReply, ModelExt, TypedPromptResponse,
+};
 
 #[doc(hidden)]
 pub use rig_core as __core;
@@ -130,8 +136,8 @@ pub mod prelude {
     pub use crate::tool::{Tool, ToolContext};
     #[cfg(feature = "agent")]
     pub use rig_agent::prelude::{
-        Agent, AgentBuilder, MultiTurnStreamItem, PromptError, RunEvents, StructuredOutputError,
-        ToolSet,
+        Agent, AgentBuilder, ModelExt, MultiTurnStreamItem, PromptError, RunEvents,
+        StructuredOutputError, ToolSet,
     };
     pub use rig_core::prelude::*;
 }

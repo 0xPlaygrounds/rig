@@ -18,7 +18,7 @@ use rig_harness::rig_core::completion::ToolDefinition;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
-use crate::harness::{Call, Outcome, lock, mcp_blocks};
+use crate::harness::{Call, Outcome, lock};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -279,7 +279,7 @@ async fn call(
     } else {
         Outcome::error(format!("No tool named `{name}`."))
     };
-    json!({ "content": mcp_blocks(&outcome.content), "isError": outcome.is_error })
+    json!({ "content": outcome.content, "isError": outcome.is_error })
 }
 
 /// A JSON-RPC error response.

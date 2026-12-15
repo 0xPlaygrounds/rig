@@ -17,7 +17,7 @@
 //! # }
 //! ```
 
-use rig_core::catalog::Catalog;
+use rig_core::catalog::{Catalog, ModelFacts};
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Opening, Transport};
 use rig_core::error::EncodeError;
@@ -31,7 +31,8 @@ use std::sync::OnceLock;
 
 use crate::VertexAi;
 use crate::client::{
-    host_for_location, validate_https_or_loopback_origin, validate_resource_segment,
+    VertexAiClientError, regional_origin, validate_https_or_loopback_origin, validate_location,
+    validate_resource_segment,
 };
 
 /// The `anthropic_version` Vertex AI takes in the request body.
@@ -55,57 +56,52 @@ impl RawPredict {
     /// multi-regions have endpoints of their own; any other location is a
     /// region (`us-east5`).
     pub fn new(project: &str, location: &str, model: impl Into<String>) -> Self {
-        let mut provider = AnthropicConfig::with_key(&ANTHROPIC, Secret::default())
-            .with_version(ANTHROPIC_VERSION_VERTEX);
+        let origin = (validate_resource_segment("project", project).is_ok()
+            && validate_location(location).is_ok())
+        .then(|| regional_origin(location));
+        Self::at(project, location, model.into(), origin)
+    }
+
+    /// An invalid resource has no origin and fails at encoding.
+    pub(crate) fn at(project: &str, location: &str, model: String, origin: Option<String>) -> Self {
+        let mut provider =
+            AnthropicConfig::new(Secret::default()).with_version(ANTHROPIC_VERSION_VERTEX);
         provider.addressing = Addressing::Url;
-        provider.base_url = match (
-            validate_resource_segment("project", project),
-            host_for_location(location),
-        ) {
-            (Ok(()), Ok(host)) => format!(
-                "https://{host}/v1/projects/{project}/locations/{location}/publishers/anthropic/models"
-            ),
-            _ => String::new(),
-        };
-        let model = model.into();
-        let messages = provider.completion(model.as_str());
-        let messages = match ProviderId::catalog(ANTHROPIC.name) {
-            Some(anthropic) => messages.with_facts(catalog().facts(anthropic, &model)),
-            None => messages,
-        };
+        provider.base_url = origin.map_or_else(String::new, |origin| {
+            format!(
+                "{origin}/v1/projects/{project}/locations/{location}/publishers/anthropic/models"
+            )
+        });
+        let mut messages = provider.completion(model);
+        if let Some(facts) = claude_facts(&messages.model) {
+            messages = messages.with_facts(facts);
+        }
         Self { messages }
     }
 }
 
-/// The built-in catalog with every Claude model Vertex AI names by a dated
-/// id (`claude-haiku-4-5@20251001`) also listed as Anthropic's model under
-/// that id, so its output limit, reasoning modes and pricing apply to a
-/// wire or a request that names it.
-fn catalog() -> &'static Catalog {
+/// Anthropic facts for `model`, including dated Vertex AI ids such as
+/// `claude-haiku-4-5@20251001`. Keep every alias in the catalog so request
+/// overrides also inherit the base model's limits, reasoning modes and pricing.
+fn claude_facts(model: &str) -> Option<ModelFacts> {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
-    CATALOG.get_or_init(|| {
+    let anthropic = ProviderId::catalog(ANTHROPIC.name)?;
+    let catalog = CATALOG.get_or_init(|| {
         let builtin = Catalog::builtin();
         let mut catalog = builtin.clone();
-        let Some(anthropic) = ProviderId::catalog(ANTHROPIC.name) else {
-            return catalog;
-        };
-        let dated = builtin
-            .iter()
-            .filter(|spec| {
-                spec.provider.vendor() == crate::types::completion_response::PROVIDER_NAME
-            })
-            .filter_map(|spec| {
-                let (base, _) = spec.id.split_once('@')?;
-                let mut claude = builtin.get_exact(anthropic, base)?.clone();
-                claude.id = spec.id.clone();
-                Some(claude)
-            })
-            .collect::<Vec<_>>();
-        for claude in dated {
-            catalog.insert(claude);
+        for spec in builtin.iter() {
+            if spec.provider.vendor() == crate::types::completion_response::PROVIDER_NAME
+                && let Some((base, _)) = spec.id.split_once('@')
+                && let Some(claude) = builtin.get_exact(anthropic, base)
+            {
+                let mut dated = claude.clone();
+                dated.id = spec.id.clone();
+                catalog.insert(dated);
+            }
         }
         catalog
-    })
+    });
+    Some(catalog.facts(anthropic, model))
 }
 
 impl Wire for RawPredict {
@@ -122,13 +118,12 @@ impl Wire for RawPredict {
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         let provider = &self.messages.provider;
         let base_url = validate_https_or_loopback_origin(&provider.base_url)
-            .map_err(|err| EncodeError::request(err.to_string()))?;
+            .map_err(VertexAiClientError::encode)?;
         self.messages.encode_with(request, mode, |prepared| {
             let Prepared {
                 model, body, betas, ..
             } = prepared;
-            validate_resource_segment("model", &model)
-                .map_err(|err| EncodeError::request(err.to_string()))?;
+            validate_resource_segment("model", &model).map_err(VertexAiClientError::encode)?;
             let method = match mode {
                 Mode::Unary => "rawPredict",
                 Mode::Streaming => "streamRawPredict",

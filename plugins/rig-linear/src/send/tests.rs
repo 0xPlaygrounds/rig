@@ -33,10 +33,7 @@ fn action(parameter: &str) -> Job {
 }
 
 fn plan_job(plan: Value) -> Job {
-    Job::Plan {
-        plan,
-        external: false,
-    }
+    Job::Plan(PlanUpdate::Static(plan))
 }
 
 fn link(label: &str) -> Job {
@@ -57,7 +54,9 @@ fn kinds(queue: &VecDeque<Job>) -> Vec<String> {
                 Activity::Note(body) => format!("note {body}"),
                 activity => format!("{activity:?}"),
             },
-            Job::Plan { plan, .. } => format!("plan {plan}"),
+            Job::Plan(PlanUpdate::Static(plan) | PlanUpdate::External(plan)) => {
+                format!("plan {plan}")
+            }
             Job::Links(links) => {
                 let labels: Vec<&str> = links.iter().map(|link| link.label.as_str()).collect();
                 format!("links {}", labels.join(","))
@@ -117,6 +116,26 @@ fn coalesce_collapses_passing_runs_keeps_actions_keeps_last_plan_merges_links_an
             .iter()
             .any(|job| matches!(job, Job::Activity(act) if act.outcome().is_some()))
     );
+}
+
+#[test]
+fn coalescing_twice_preserves_first_link_position_and_external_plan_ownership() {
+    let mut queue = VecDeque::from([
+        Job::Links(Vec::new()),
+        note("before"),
+        plan_job(json!([1])),
+        link("one"),
+        Job::Plan(PlanUpdate::External(json!([]))),
+        link("two"),
+    ]);
+    for _ in 0..2 {
+        coalesce(&mut queue);
+        assert_eq!(kinds(&queue), ["links one,two", "note before", "plan []"]);
+        assert!(matches!(
+            queue.back(),
+            Some(Job::Plan(PlanUpdate::External(_)))
+        ));
+    }
 }
 
 /// A config for the stand-in at `url`, sending as soon as it may.
@@ -246,7 +265,7 @@ fn an_issue_gets_a_session_then_the_plan_then_the_coalesced_activities() {
         Credentials::Token("lin_api_key".to_owned()),
         Target::Issue("ENG-1".to_owned()),
     );
-    config.plan = Some(InitialPlan::Static(
+    config.plan = Some(PlanUpdate::Static(
         json!([{ "content": "Fix it", "status": "pending" }]),
     ));
     let started = run_with(config, vec![note("Looking."), action("ls"), action("make")]);
@@ -259,7 +278,11 @@ fn an_issue_gets_a_session_then_the_plan_then_the_coalesced_activities() {
         )),
         Some((SESSION_ID, Some(SESSION_URL), Some("ENG-1"), false))
     );
-    assert!(started.and_then(|s| s.issue_details).is_some());
+    assert!(
+        started
+            .and_then(|s| s.issue_section)
+            .is_some_and(|section| section.contains("Fix widget crash"))
+    );
     let expected = vec![
         json!({
             "query": format!("query Issue($id: String!) {{ viewer {{ id }} issue(id: $id) {{ {} }} }}", crate::api::ISSUE_FIELDS),
@@ -515,7 +538,7 @@ fn token_is_redacted_from_both_plan_and_activities() {
         Credentials::Token("lin_api_key_of_the_test".to_owned()),
         Target::Issue("ENG-1".to_owned()),
     );
-    config.plan = Some(InitialPlan::Static(
+    config.plan = Some(PlanUpdate::Static(
         json!([{ "content": "use lin_api_key_of_the_test", "status": "pending" }]),
     ));
     let jobs = vec![
@@ -568,7 +591,7 @@ fn attaching_initializes_plan_only_when_remote_session_has_none() {
         Credentials::Token("lin_api_key".to_owned()),
         Target::Session(SESSION_ID.to_owned()),
     );
-    keep_cfg.plan = Some(InitialPlan::Static(
+    keep_cfg.plan = Some(PlanUpdate::Static(
         json!([{ "content": "Reset step", "status": "pending" }]),
     ));
     let started = run_with(
@@ -594,7 +617,7 @@ fn attaching_initializes_plan_only_when_remote_session_has_none() {
         Credentials::Token("lin_api_key".to_owned()),
         Target::Session(SESSION_ID.to_owned()),
     );
-    init_cfg.plan = Some(InitialPlan::Static(
+    init_cfg.plan = Some(PlanUpdate::Static(
         json!([{ "content": "Initial step", "status": "pending" }]),
     ));
     init_cfg.model = Some("gcp.gemini/gemini-4-neon".to_owned());
@@ -635,7 +658,7 @@ fn attaching_initializes_plan_only_when_remote_session_has_none() {
         Credentials::Token("lin_api_key".to_owned()),
         Target::Session(SESSION_ID.to_owned()),
     );
-    clear_cfg.plan = Some(InitialPlan::External(json!([])));
+    clear_cfg.plan = Some(PlanUpdate::External(json!([])));
     run_with(clear_cfg, Vec::new());
     assert_eq!(
         clear_remote
@@ -752,21 +775,18 @@ fn a_claimed_issue_is_delegated_and_moved_to_its_first_started_state() {
             .any(|request| adds(request, "Looking."))
     );
 
+    let states = [crate::api::TeamState {
+        id: "state-progress".to_owned(),
+        name: "In Progress".to_owned(),
+        state_type: "started".to_owned(),
+        position: 1.0,
+    }];
     let details =
-        |delegate_id: Option<&str>, state_type: &str, started: bool| crate::api::IssueDetails {
-            viewer_id: Some(APP_USER.to_owned()),
+        |delegate_id: Option<&str>, state_type: &str, started: bool| crate::api::Workflow {
+            viewer_id: Some(APP_USER),
             delegate_id: delegate_id.map(str::to_owned),
             state_type: Some(state_type.to_owned()),
-            team_states: if started {
-                vec![crate::api::TeamState {
-                    id: "state-progress".to_owned(),
-                    name: "In Progress".to_owned(),
-                    state_type: "started".to_owned(),
-                    position: 1.0,
-                }]
-            } else {
-                Vec::new()
-            },
+            team_states: if started { &states } else { &[] },
             ..Default::default()
         };
     assert_eq!(
@@ -1248,13 +1268,13 @@ fn workflow_claim_respects_protected_and_terminal_states() {
     }
 
     // Without started_state configured, an issue already in a `started` state type is left alone.
-    let no_started_cfg_details = crate::api::IssueDetails {
-        viewer_id: Some(APP_USER.to_owned()),
+    let no_started_cfg_details = crate::api::Workflow {
+        viewer_id: Some(APP_USER),
         delegate_id: Some(APP_USER.to_owned()),
         state_id: Some("state-diagnostic".to_owned()),
         state_name: Some("Diagnostic Done".to_owned()),
         state_type: Some("started".to_owned()),
-        team_states: serde_json::from_value::<Vec<Value>>(stand_in::team_states())
+        team_states: &serde_json::from_value::<Vec<Value>>(stand_in::team_states())
             .unwrap_or_default()
             .into_iter()
             .filter_map(|v| {
@@ -1265,8 +1285,7 @@ fn workflow_claim_respects_protected_and_terminal_states() {
                     position: v.get("position")?.as_f64()?,
                 })
             })
-            .collect(),
-        ..Default::default()
+            .collect::<Vec<_>>(),
     };
     assert_eq!(no_started_cfg_details.claim_input(None, &[]), None);
     // Without protected_states matching, a non-protected `started` state moves when started_state is set.
@@ -1280,7 +1299,7 @@ fn workflow_claim_respects_protected_and_terminal_states() {
         None
     );
     // Putting "triage" in protected_states also leaves Triage untouched on claim.
-    let triage_details = crate::api::IssueDetails {
+    let triage_details = crate::api::Workflow {
         state_id: Some("state-triage".to_owned()),
         state_name: Some("Triage".to_owned()),
         state_type: Some("triage".to_owned()),

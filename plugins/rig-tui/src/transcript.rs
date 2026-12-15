@@ -21,8 +21,8 @@ use rig_core::message::{AssistantMessage, ToolFunction, ToolName, ToolResult, Us
 
 use super::render::{Lights, light};
 use super::renderers::{
-    CallState, ChildCall, ContentRender, EntryRender, LookLine, Pass, RenderContent, RenderInput,
-    RenderKey, Renderers, ToolRender, plugin_name, reasoning_lines, reply_lines, result_style,
+    CallState, ChildCall, ContentRender, EntryRender, LookLine, RenderContent, RenderInput,
+    RenderKey, RenderRequest, Renderers, ToolRender, plugin_name, reasoning_lines, result_style,
     result_text, text_rows, user_lines,
 };
 use super::theme::Theme;
@@ -70,9 +70,9 @@ impl CallFacts {
     /// How long the call `at` of the agent with the id `agent` ran, as far
     /// as known.
     fn took(&self, agent: Option<&str>, at: CallRef) -> Option<Duration> {
-        let key = (Arc::from(agent?), at);
+        let agent = agent?;
         let mut known = [&self.run, &*self.past].into_iter();
-        known.find_map(|settled| settled.ran.get(&key).copied().flatten())
+        known.find_map(|settled| *settled.ran.get(agent)?.get(&at)?)
     }
 
     /// Notes that the agent with the id `agent` is called `name`; whether
@@ -214,8 +214,7 @@ impl ChildCalls {
     /// The calls under the tool call `at`, if it started any: the drawn
     /// agent's own, or with `from`, those of the agent with that id it was
     /// forked from.
-    pub(crate) fn get(&self, at: Option<CallRef>, from: Option<&str>) -> Option<&Vec<ChildCall>> {
-        let at = at?;
+    fn get(&self, at: CallRef, from: Option<&str>) -> Option<&Vec<ChildCall>> {
         let Some(from) = from else {
             return self.live.get(&at).or_else(|| self.settled.get(&at));
         };
@@ -229,7 +228,7 @@ impl ChildCalls {
 #[derive(Clone, Default)]
 struct Settled {
     known: HashSet<EffectId>,
-    ran: HashMap<(Arc<str>, CallRef), Option<Duration>>,
+    ran: HashMap<Arc<str>, HashMap<CallRef, Option<Duration>>>,
     calls: CallTree,
 }
 
@@ -255,7 +254,10 @@ impl Settled {
                         .finished_ms
                         .zip(record.started_ms)
                         .map(|(end, start)| Duration::from_millis(end.saturating_sub(start)));
-                    self.ran.insert((Arc::clone(agent), at), took);
+                    self.ran
+                        .entry(Arc::clone(agent))
+                        .or_default()
+                        .insert(at, took);
                 }
                 let args = serde_json::from_str(args).unwrap_or_default();
                 let call = ToolName::new(tool.as_str())
@@ -461,11 +463,13 @@ pub(crate) struct Look<'a> {
     pub(crate) outputs: &'a BTreeMap<CallRef, String>,
     /// The notices and notes drawn inside a message, by its index, each
     /// with the content item it goes before.
-    pub(crate) inside: HashMap<usize, Vec<(usize, Annotation<'a>)>>,
+    pub(crate) inside: BTreeMap<usize, Vec<(usize, Annotation<'a>)>>,
     /// How long settled calls ran, and the calls they started.
     pub(crate) facts: &'a CallFacts,
     /// The transcript's colors.
     pub(crate) theme: &'a Theme,
+    /// The usable width, at least one column.
+    pub(crate) width: usize,
     /// The calls under each tool call that started any.
     pub(crate) children: &'a ChildCalls,
     /// The labels drawn inside replies' text.
@@ -509,16 +513,6 @@ impl Stops {
         }
         stops
     }
-
-    /// Whether a stop is drawn under the entry `id`.
-    fn under(&self, id: Option<MessageId>) -> bool {
-        id.is_some_and(|id| self.at.contains(&id))
-    }
-
-    /// Whether a stop answered the call `at`.
-    fn answered(&self, at: Option<CallRef>) -> bool {
-        at.is_some_and(|at| self.calls.contains(&at))
-    }
 }
 
 /// A notice or aside, between messages or before a block inside one.
@@ -526,6 +520,18 @@ impl Stops {
 pub(crate) enum Annotation<'a> {
     Notice(usize, &'a ShownNotice),
     Aside(AsideId, &'a Aside),
+}
+
+impl Hash for Annotation<'_> {
+    fn hash<H: Hasher>(&self, hasher: &mut H) {
+        std::mem::discriminant(self).hash(hasher);
+        match self {
+            Self::Notice(at, notice) => (at, &notice.level, &notice.text).hash(hasher),
+            Self::Aside(id, aside) => {
+                (id, serde_json::to_vec(aside).unwrap_or_default()).hash(hasher)
+            }
+        }
+    }
 }
 
 impl Annotation<'_> {
@@ -574,119 +580,99 @@ impl<'a> Look<'a> {
         }
     }
 
-    /// The marks in `text`, each with the span it draws.
-    pub(crate) fn marks_in(&self, text: MarkIn) -> Vec<(usize, ratatui::text::Span<'static>)> {
-        let marks = self.marks.iter().filter(|mark| mark.r#in == text);
+    /// Draw a recorded or streaming reply with its inline marks.
+    pub(crate) fn reply<'m>(
+        &self,
+        text: &str,
+        marks: impl Iterator<Item = &'m TextMark>,
+        lines: &mut Vec<LookLine>,
+    ) {
         let span = |mark: &TextMark| ratatui::text::Span::styled(mark.label.clone(), mark.style);
-        marks.map(|mark| (mark.at, span(mark))).collect()
+        let marks: Vec<_> = marks.map(|mark| (mark.at, span(mark))).collect();
+        lines.push(LookLine::default());
+        lines.extend(crate::markdown::render_marked(
+            text,
+            &marks,
+            self.theme,
+            Some(self.width),
+        ));
     }
 
-    /// The notices and notes inside message `index`.
-    fn inside(&self, index: usize) -> &[(usize, Annotation<'_>)] {
-        self.inside.get(&index).map_or(&[], Vec::as_slice)
-    }
-
-    /// Hashes the notices and notes inside message `index`.
-    fn hash_inside(&self, index: usize, hasher: &mut DefaultHasher) {
-        for (item, inside) in self.inside(index) {
-            item.hash(hasher);
-            match inside {
-                Annotation::Notice(at, notice) => {
-                    at.hash(hasher);
-                    notice.level.hash(hasher);
-                    notice.text.hash(hasher);
-                }
-                Annotation::Aside(id, aside) => {
-                    id.hash(hasher);
-                    (&aside.kind, plugin_name(&aside.author)).hash(hasher);
-                    serde_json::to_vec(&aside.value)
-                        .unwrap_or_default()
-                        .hash(hasher);
-                }
-            }
+    /// Resolve a call once, against the agent that made the reply. Only
+    /// the adjacent result can turn a missing state into Done.
+    fn call(&self, at: CallRef) -> CallLook<'a> {
+        let from = self.forked_from.and_then(|fork| fork.made_by(at.reply));
+        CallLook {
+            item: Some(CallItem::Reply(at)),
+            state: if self.stops.calls.contains(&at) {
+                Some(&CallState::Stopped)
+            } else {
+                self.calls.get(&at)
+            },
+            output: self.outputs.get(&at),
+            took: self.facts.took(from.or(self.agent), at),
+            children: Children(self.children.get(at, from).map_or(&[], Vec::as_slice)),
         }
     }
 
-    /// The id of the agent the drawn one was forked from whose effect
-    /// records say how the call `at` ran, its running time and the calls
-    /// it started: the one that made its reply, for a call the fork took
-    /// over ([`ForkedFrom::made_by`]). `None` for the drawn agent's own.
-    fn forked_call(&self, at: CallRef) -> Option<&'a str> {
-        self.forked_from?.made_by(at.reply)
+    fn recorded_marks(&self) -> impl Iterator<Item = (MessageId, &TextMark)> {
+        self.marks.iter().filter_map(|mark| match mark.r#in {
+            MarkIn::Message { id, .. } => Some((id, mark)),
+            MarkIn::Streaming(_) => None,
+        })
     }
 
-    /// Where the call `at` stands: stopped when a stop answered it, else
-    /// as its effect says while it has one, else done once it has
-    /// `result`.
-    fn state(&self, at: Option<CallRef>, result: Option<&ToolResult>) -> CallState {
-        if self.stops.answered(at) {
-            return CallState::Stopped;
-        }
-        match at.and_then(|at| self.calls.get(&at)) {
-            Some(state) => state.clone(),
-            None if result.is_some() => CallState::Done,
-            None => CallState::Running(None),
-        }
-    }
-
-    /// A hash of what entry `index` looks like besides its message: its
-    /// notices, a stop under it, and its calls' states, output so far and
-    /// running times.
-    fn hash_message(&self, index: usize, entry: &ShownEntry<'_>) -> u64 {
-        let (id, message) = (entry.id, &**entry.message);
-        let hasher = &mut DefaultHasher::new();
-        (id, entry.author, entry.archived).hash(hasher);
-        self.hash_inside(index, hasher);
-        self.stops.under(id).hash(hasher);
-        let marks = self.marks.iter();
-        marks
-            .filter(|mark| matches!(mark.r#in, MarkIn::Message { id: of, .. } if Some(of) == id))
-            .for_each(|mark| mark.hash(hasher));
-        if let (Message::Assistant(assistant), Some(id)) = (message, id) {
-            for (at, _) in CallRef::calls(id, assistant) {
-                self.stops.answered(Some(at)).hash(hasher);
-                self.calls.get(&at).hash(hasher);
-                self.outputs.get(&at).hash(hasher);
-                let from = self.forked_call(at);
-                self.facts.took(from.or(self.agent), at).hash(hasher);
-                hash_children(self.children.get(Some(at), from), hasher);
-            }
-        }
-        hasher.finish()
-    }
-
-    /// A hash of all of it but the render systems and the theme, whose
-    /// changes [`Transcript::clear`] handles.
+    /// Whole-frame gate. Settled trees and timings share one revision;
+    /// changing the fork boundary can select another tree at that revision.
     fn digest(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        let mut indices: Vec<&usize> = self.inside.keys().collect();
-        indices.sort();
-        for index in indices {
-            index.hash(&mut hasher);
-            self.hash_inside(*index, &mut hasher);
+        let mut h = DefaultHasher::new();
+        (&self.inside, self.stops).hash(&mut h);
+        for mark in self.recorded_marks() {
+            mark.hash(&mut h);
         }
-        self.calls.hash(&mut hasher);
-        self.outputs.hash(&mut hasher);
-        self.marks.hash(&mut hasher);
-        self.stops.hash(&mut hasher);
-        // The settled calls' running times and children change only with it.
-        self.facts.changes.hash(&mut hasher);
-        for (call, children) in &self.children.live {
-            call.hash(&mut hasher);
-            hash_children(Some(children), &mut hasher);
+        (self.calls, self.outputs, self.agent, self.facts.changes).hash(&mut h);
+        for ancestor in self.forked_from.into_iter().flat_map(|fork| &fork.0) {
+            (&ancestor.agent, ancestor.since).hash(&mut h);
         }
-        hasher.finish()
+        for (at, children) in &self.children.live {
+            (at, Children(children)).hash(&mut h);
+        }
+        h.finish()
     }
 }
 
-/// Hashes what a call's look draws of `children`.
-fn hash_children(children: Option<&Vec<ChildCall>>, hasher: &mut DefaultHasher) {
-    for child in children.into_iter().flatten() {
-        (child.depth, &child.name, &child.agent, &child.state).hash(hasher);
-        (child.failed, &child.answer).hash(hasher);
-        let call = child.call.as_ref();
-        call.map(|call| (&call.name, call.raw_arguments()))
-            .hash(hasher);
+/// A message's changing inputs, shared by its fingerprint and draw.
+#[derive(Hash)]
+struct EntryLook<'a> {
+    inside: &'a [(usize, Annotation<'a>)],
+    stopped: bool,
+    calls: &'a [CallLook<'a>],
+    labels: &'a [&'a TextMark],
+}
+
+/// Inputs besides the immutable call and its adjacent answer. An archived
+/// call without a message id has only those two.
+#[derive(Clone, Copy, Default, Hash)]
+struct CallLook<'a> {
+    item: Option<CallItem>,
+    state: Option<&'a CallState>,
+    output: Option<&'a String>,
+    took: Option<Duration>,
+    children: Children<'a>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Children<'a>(&'a [ChildCall]);
+
+impl Hash for Children<'_> {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.0.len().hash(h);
+        for child in self.0 {
+            (child.depth, &child.name, &child.agent, &child.state).hash(h);
+            (child.failed, &child.answer).hash(h);
+            let call = child.call.as_ref();
+            call.map(|call| (&call.name, call.raw_arguments())).hash(h);
+        }
     }
 }
 
@@ -724,7 +710,7 @@ pub(crate) struct ShownEntry<'a> {
 /// after the ones it stands for in turn.
 #[derive(Default)]
 pub(crate) struct ShownEntries<'a> {
-    entries: Vec<ShownEntry<'a>>,
+    pub(crate) ordered: Vec<ShownEntry<'a>>,
     /// Where each entry of the conversation is among them.
     live: Vec<usize>,
     /// Where each entry with an id is among them.
@@ -742,9 +728,9 @@ impl<'a> ShownEntries<'a> {
         let mut expanded = HashSet::new();
         for (message, entry) in conversation.messages().iter().zip(conversation.entries()) {
             let stands_for = shown.archive(replaced, entry.id, &mut expanded);
-            shown.live.push(shown.entries.len());
-            shown.ids.insert(entry.id, shown.entries.len());
-            shown.entries.push(ShownEntry {
+            shown.live.push(shown.ordered.len());
+            shown.ids.insert(entry.id, shown.ordered.len());
+            shown.ordered.push(ShownEntry {
                 message,
                 id: Some(entry.id),
                 author: entry.author,
@@ -778,9 +764,9 @@ impl<'a> ShownEntries<'a> {
             count += below.max(1);
             let stop = entry.is_stop_marker();
             if let Some(id) = entry.id {
-                self.ids.insert(id, self.entries.len());
+                self.ids.insert(id, self.ordered.len());
             }
-            self.entries.push(ShownEntry {
+            self.ordered.push(ShownEntry {
                 message: &entry.message,
                 id: entry.id,
                 author: entry.author.as_ref(),
@@ -793,16 +779,6 @@ impl<'a> ShownEntries<'a> {
         count
     }
 
-    /// How many entries it draws.
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Entry `at` of them.
-    pub(crate) fn get(&self, at: usize) -> Option<&ShownEntry<'a>> {
-        self.entries.get(at)
-    }
-
     /// Where entry `index` of the conversation is among them.
     pub(crate) fn of_live(&self, index: usize) -> Option<usize> {
         self.live.get(index).copied()
@@ -812,12 +788,6 @@ impl<'a> ShownEntries<'a> {
     pub(crate) fn of_id(&self, id: MessageId) -> Option<usize> {
         self.ids.get(&id).copied()
     }
-
-    /// Where the archived entry `id` is among them.
-    pub(crate) fn of_archived(&self, id: MessageId) -> Option<usize> {
-        let at = self.of_id(id)?;
-        self.entries.get(at)?.archived.then_some(at)
-    }
 }
 
 /// One message's look: its lines and where its items are in them, and
@@ -825,9 +795,8 @@ impl<'a> ShownEntries<'a> {
 struct Cached {
     /// The message as it was laid out.
     message: Arc<Message>,
-    /// Its facts then, which the calls of the message before it draw.
-    facts: ResultFacts,
-    /// [`Look::hash_message`] of it then.
+    /// The other half of a call/result pair, if present.
+    adjacent: Option<(Arc<Message>, ResultFacts)>,
     look: u64,
     wrapped: Wrapped,
 }
@@ -931,9 +900,15 @@ impl Wrapped {
 /// any of them changes.
 #[derive(Default)]
 pub(crate) struct Transcript {
+    #[cfg(test)]
+    visits: usize,
     /// The [`Look::digest`] the rows were made with.
     look: u64,
     messages: Vec<Cached>,
+    /// The last layout, including transient parts interleaved with cached messages.
+    parts: Vec<Part>,
+    /// Render requests for items outside messages.
+    pub(crate) rendered: HashMap<RenderKey, RenderRequest>,
 }
 
 /// A part of the transcript, in order: a message's cached rows, or rows
@@ -948,8 +923,8 @@ impl Part {
     /// `lines`, with the items `marks` says are in them, wrapped to
     /// `width`.
     pub(crate) fn rows(
-        lines: &[LookLine],
-        marks: &[(TranscriptItem, Range<usize>)],
+        lines: Vec<LookLine>,
+        marks: Vec<(TranscriptItem, Range<usize>)>,
         width: usize,
     ) -> Self {
         Self::Rows(wrap_marked(lines, marks, width))
@@ -971,71 +946,103 @@ pub(crate) struct Visible {
 
 impl Transcript {
     /// Brings the rows up to date with `entries`, those its agent's
-    /// transcript draws, and `look` at `width`.
+    /// transcript draws, and `look`.
     /// `changed` says whether the entries may have changed since the last
     /// call; when neither they nor the look did, it costs nothing.
-    pub(crate) fn update(
-        &mut self,
-        entries: &ShownEntries<'_>,
-        changed: bool,
-        look: &Look<'_>,
-        width: u16,
-    ) {
-        let usable = usize::from(width.max(1));
-        let draw = |index: usize, entry: &ShownEntry<'_>, hash| {
-            let previous = index
-                .checked_sub(1)
-                .and_then(|at| entries.get(at))
-                .map(|entry| &**entry.message);
-            let neighbors = (previous, entries.get(index + 1));
-            let (lines, marks) = message_lines((entry, index), neighbors, (look, usable));
-            Cached {
-                message: entry.message.clone(),
-                facts: entry.facts.clone(),
-                look: hash,
-                wrapped: wrap_marked(&lines, &marks, usable),
+    pub(crate) fn update(&mut self, entries: &ShownEntries<'_>, changed: bool, look: &Look<'_>) {
+        let entries = &entries.ordered;
+        let finish = look.renderers.finish.as_ref();
+        if let Some(messages) = finish {
+            if messages.is_empty() {
+                return;
             }
-        };
-        if look.renderers.pass == Pass::Finish {
-            for &index in &look.renderers.messages {
-                if let Some((slot, entry)) = self.messages.get_mut(index).zip(entries.get(index)) {
-                    *slot = draw(index, entry, slot.look);
-                }
+        } else {
+            let digest = look.digest();
+            let same = std::mem::replace(&mut self.look, digest) == digest;
+            if !changed && same && self.messages.len() == entries.len() {
+                return;
             }
-            return;
+            self.messages.truncate(entries.len());
         }
-        let digest = look.digest();
-        let looks_alike = std::mem::replace(&mut self.look, digest) == digest;
-        if !changed && looks_alike && self.messages.len() == entries.len() {
-            return;
+        let mut labels = HashMap::new();
+        for (id, mark) in look.recorded_marks() {
+            labels.entry(id).or_insert_with(Vec::new).push(mark);
         }
-        // A message's look depends on it and its neighbours, so each is
-        // compared once with the one laid out last time, before any is
-        // replaced; a message past either end matches only another.
-        let same: Vec<bool> = (0..=entries.len())
-            .map(|at| match (self.messages.get(at), entries.get(at)) {
-                (Some(cached), Some(entry)) => {
-                    Arc::ptr_eq(&cached.message, entry.message) && cached.facts == *entry.facts
-                }
-                (cached, entry) => cached.is_none() && entry.is_none(),
-            })
-            .collect();
-        self.messages.truncate(entries.len());
-        for (index, entry) in entries.entries.iter().enumerate() {
-            let look_hash = look.hash_message(index, entry);
-            if self
-                .messages
-                .get(index)
-                .is_some_and(|cached| cached.look == look_hash)
-                && (index.saturating_sub(1)..=index + 1).all(|at| same.get(at) == Some(&true))
+        let mut calls = Vec::new();
+        let update = |index: usize| {
+            let Some(entry) = entries.get(index) else {
+                return;
+            };
+            #[cfg(test)]
             {
-                continue;
+                self.visits += 1;
             }
-            let cached = draw(index, entry, look_hash);
-            match self.messages.get_mut(index) {
+            let id = entry.id;
+            calls.clear();
+            let adjacent = match &**entry.message {
+                Message::Assistant(reply) => {
+                    if let Some(id) = id {
+                        calls.extend(CallRef::calls(id, reply).map(|(at, _)| look.call(at)));
+                    }
+                    entries.get(index + 1).filter(|next| {
+                        (id.is_none() || !calls.is_empty())
+                            && (!next.facts.is_empty()
+                                || matches!(&**next.message, Message::User { .. }))
+                    })
+                }
+                Message::User { .. } => index
+                    .checked_sub(1)
+                    .and_then(|i| entries.get(i))
+                    .filter(|prev| matches!(&**prev.message, Message::Assistant(_))),
+                Message::System { .. } => None,
+            };
+            let inputs = EntryLook {
+                inside: look.inside.get(&index).map_or(&[], Vec::as_slice),
+                stopped: id.is_some_and(|id| look.stops.at.contains(&id)),
+                calls: &calls,
+                labels: id.and_then(|id| labels.get(&id)).map_or(&[], Vec::as_slice),
+            };
+            let draw = || message_rows((entry, index), adjacent, look, &inputs);
+            let mut slot = self.messages.get_mut(index);
+            if finish.is_some() {
+                if let Some(slot) = slot {
+                    slot.wrapped = draw();
+                }
+                return;
+            }
+            let mut h = DefaultHasher::new();
+            (id, entry.author, entry.stop, entry.archived).hash(&mut h);
+            inputs.hash(&mut h);
+            let hash = h.finish();
+            let adjacent = if let Some(cached) = slot.as_deref_mut()
+                && match (&cached.adjacent, adjacent) {
+                    (Some((message, facts)), Some(other)) => {
+                        Arc::ptr_eq(message, other.message) && facts == other.facts
+                    }
+                    (cached, other) => cached.is_none() && other.is_none(),
+                } {
+                if cached.look == hash && Arc::ptr_eq(&cached.message, entry.message) {
+                    return;
+                }
+                // A change to this row need not copy the other entry's facts.
+                cached.adjacent.take()
+            } else {
+                adjacent.map(|other| (other.message.clone(), other.facts.clone()))
+            };
+            let cached = Cached {
+                message: entry.message.clone(),
+                adjacent,
+                look: hash,
+                wrapped: draw(),
+            };
+            match slot {
                 Some(slot) => *slot = cached,
                 None => self.messages.push(cached),
             }
+        };
+        match finish {
+            Some(messages) => messages.iter().copied().for_each(update),
+            None => (0..entries.len()).for_each(update),
         }
     }
 
@@ -1043,6 +1050,12 @@ impl Transcript {
     /// renderers changed.
     pub(crate) fn clear(&mut self) {
         self.messages.clear();
+        self.rendered.clear();
+    }
+
+    /// Replace the layout consulted by scrolling, export and selection.
+    pub(crate) fn commit(&mut self, parts: Vec<Part>) {
+        self.parts = parts;
     }
 
     /// A part's wrapped rows; `None` for a message not cached.
@@ -1054,12 +1067,9 @@ impl Transcript {
     }
 
     /// Cached and transient parts in transcript coordinates.
-    fn positioned<'a>(
-        &'a self,
-        parts: &'a [Part],
-    ) -> impl Iterator<Item = (Range<usize>, &'a Wrapped)> + 'a {
+    fn positioned(&self) -> impl Iterator<Item = (Range<usize>, &Wrapped)> {
         let mut start = 0;
-        parts
+        self.parts
             .iter()
             .filter_map(|part| self.wrapped(part))
             .map(move |part| {
@@ -1069,13 +1079,10 @@ impl Transcript {
             })
     }
 
-    /// Every item's rows in the whole transcript `parts` make, top to
+    /// Every item's rows in the whole transcript, top to
     /// bottom; a call's are within its message's.
-    pub(crate) fn marks_in<'a>(
-        &'a self,
-        parts: &'a [Part],
-    ) -> impl Iterator<Item = (&'a TranscriptItem, Range<usize>)> + 'a {
-        self.positioned(parts).flat_map(|(range, part)| {
+    pub(crate) fn marks_in(&self) -> impl Iterator<Item = (&TranscriptItem, Range<usize>)> {
+        self.positioned().flat_map(|(range, part)| {
             let at = range.start;
             part.marks
                 .iter()
@@ -1083,32 +1090,32 @@ impl Transcript {
         })
     }
 
-    /// The rows of `item` in the transcript `parts` make.
-    pub(crate) fn rows_of(&self, parts: &[Part], item: &TranscriptItem) -> Option<Range<usize>> {
-        self.marks_in(parts)
+    /// The rows of `item` in the transcript.
+    pub(crate) fn rows_of(&self, item: &TranscriptItem) -> Option<Range<usize>> {
+        self.marks_in()
             .find(|(marked, _)| *marked == item)
             .map(|(_, rows)| rows)
     }
 
-    /// The rows of `parts` that fit `height` rows at `width`, where
+    /// The rows that fit `height` rows at `width`, where
     /// `scroll` places them, what is below them, and where the items are.
     /// A view scrolled up shows [`Below::text_rows`] rows.
     /// A jump to an item's match counts the matches of `highlights`.
     pub(crate) fn visible(
         &self,
-        parts: &[Part],
         (width, height): (u16, usize),
         scroll: &mut Scroll,
         highlights: &[Highlight],
     ) -> Visible {
-        let counts: Vec<usize> = parts
+        let counts: Vec<usize> = self
+            .parts
             .iter()
             .map(|part| self.wrapped(part).map_or(0, |w| w.rows.len()))
             .collect();
-        let lights = self.lights(parts, highlights);
+        let lights = self.lights(highlights);
         let jump = scroll.jump.take();
         let top_at = match &jump {
-            Some((item, ItemRow::Top(line))) => self.rows_of(parts, item).map(|rows| {
+            Some((item, ItemRow::Top(line))) => self.rows_of(item).map(|rows| {
                 let last = rows.end.saturating_sub(1).max(rows.start);
                 (rows.start + line).min(last)
             }),
@@ -1120,7 +1127,7 @@ impl Transcript {
         // where it is.
         let held_at = scroll.held.as_ref().and_then(|held| {
             let (item, row, of) = held.item.as_ref()?;
-            let rows = self.rows_of(parts, item).filter(|rows| !rows.is_empty())?;
+            let rows = self.rows_of(item).filter(|rows| !rows.is_empty())?;
             let row = match held.width == width {
                 true => *row,
                 false => row.saturating_mul(rows.len()) / (*of).max(1),
@@ -1133,8 +1140,8 @@ impl Transcript {
         });
         let (mut top, mut below) = scroll.place(&counts, height, width, (top_at, held_at));
         if let Some((item, to @ (ItemRow::Reveal | ItemRow::Lit(_)))) = jump {
-            let row = self.rows_of(parts, &item).map(|rows| match to {
-                ItemRow::Lit(n) => self.lit_row(parts, &rows, &lights, n).unwrap_or(rows.start),
+            let row = self.rows_of(&item).map(|rows| match to {
+                ItemRow::Lit(n) => self.lit_row(&rows, &lights, n).unwrap_or(rows.start),
                 ItemRow::Reveal | ItemRow::Top(_) => rows.start,
             });
             let shown = top..top + below.text_rows(height);
@@ -1144,7 +1151,7 @@ impl Transcript {
         }
         let rows = below.text_rows(height);
         let mut shown = Vec::with_capacity(rows);
-        for (range, part) in self.positioned(parts) {
+        for (range, part) in self.positioned() {
             if range.start >= top + rows {
                 break;
             }
@@ -1156,7 +1163,7 @@ impl Transcript {
         }
         let at_top = scroll.held.as_mut().and_then(|held| {
             // The innermost item there: the one that starts last.
-            let holding = self.marks_in(parts).filter(|(_, rows)| rows.contains(&top));
+            let holding = self.marks_in().filter(|(_, rows)| rows.contains(&top));
             let (item, rows) = holding.max_by_key(|(_, rows)| rows.start)?;
             let row = top - rows.start;
             held.item = Some((item.clone(), row, rows.len()));
@@ -1170,27 +1177,26 @@ impl Transcript {
         }
     }
 
-    /// The transcript of `agent` as `parts` lay it out, with the matches of
+    /// The transcript of `agent` as laid out, with the matches of
     /// `highlights` in each row, counted only when one is set, and
     /// `on_screen` on screen.
     pub(crate) fn laid_out(
         &self,
         agent: Option<Entity>,
-        parts: &[Part],
         highlights: &[Highlight],
         on_screen: Range<usize>,
     ) -> DrawnTranscript {
         let items = self
-            .marks_in(parts)
+            .marks_in()
             .map(|(item, rows)| (item.clone(), rows))
             .collect();
-        let lights = self.lights(parts, highlights);
-        let rows = lights.rows(self.joined(parts), 0, None);
+        let lights = self.lights(highlights);
+        let rows = lights.rows(self.joined(), 0, None);
         DrawnTranscript::new(agent, rows, items, on_screen)
     }
 
-    /// `highlights`, with where in `parts` their spans are.
-    fn lights<'a>(&self, parts: &[Part], highlights: &'a [Highlight]) -> Lights<'a> {
+    /// `highlights`, with the placement of their spans.
+    fn lights<'a>(&self, highlights: &'a [Highlight]) -> Lights<'a> {
         let mut lights = Lights {
             highlights,
             placed: HashMap::new(),
@@ -1202,12 +1208,12 @@ impl Transcript {
             return lights;
         }
         let starts: Vec<usize> = self
-            .joined(parts)
+            .joined()
             .enumerate()
             .filter(|(_, (_, joint))| joint.is_none())
             .map(|(row, _)| row)
             .collect();
-        let items: HashMap<&TranscriptItem, Range<usize>> = self.marks_in(parts).collect();
+        let items: HashMap<&TranscriptItem, Range<usize>> = self.marks_in().collect();
         for (index, highlight) in highlights.iter().enumerate() {
             for span in &highlight.spans {
                 let rows = match &span.item {
@@ -1228,16 +1234,10 @@ impl Transcript {
         lights
     }
 
-    /// The row among `rows` of `parts` with match `n` of `lights`.
-    fn lit_row(
-        &self,
-        parts: &[Part],
-        rows: &Range<usize>,
-        lights: &Lights<'_>,
-        n: usize,
-    ) -> Option<usize> {
+    /// The row among `rows` with match `n` of `lights`.
+    fn lit_row(&self, rows: &Range<usize>, lights: &Lights<'_>, n: usize) -> Option<usize> {
         // An item's rows are whole lines, so its matches are all in them.
-        let drawn = lights.rows(self.rows_in(parts, rows.clone()), rows.start, None);
+        let drawn = lights.rows(self.rows_in(rows.clone()), rows.start, None);
         let mut before = 0;
         drawn
             .iter()
@@ -1249,22 +1249,20 @@ impl Transcript {
     }
 
     /// The wrapped part containing a row, its offset, and the local row.
-    fn part_at<'a>(&'a self, parts: &'a [Part], row: usize) -> Option<(&'a Wrapped, usize, usize)> {
-        let (range, part) = self
-            .positioned(parts)
-            .find(|(range, _)| range.contains(&row))?;
+    fn part_at(&self, row: usize) -> Option<(&Wrapped, usize, usize)> {
+        let (range, part) = self.positioned().find(|(range, _)| range.contains(&row))?;
         Some((part, range.start, row - range.start))
     }
 
-    pub(crate) fn logical_rows(&self, parts: &[Part], row: usize) -> Option<Range<usize>> {
-        let (part, start, local) = self.part_at(parts, row)?;
+    pub(crate) fn logical_rows(&self, row: usize) -> Option<Range<usize>> {
+        let (part, start, local) = self.part_at(row)?;
         let line = part.logical_rows(local);
         Some(start + line.start..start + line.end)
     }
 
     /// The nonblank block at `row`, without crossing the innermost item.
-    pub(crate) fn block_rows(&self, parts: &[Part], row: usize) -> Option<Range<usize>> {
-        let (part, start, local) = self.part_at(parts, row)?;
+    pub(crate) fn block_rows(&self, row: usize) -> Option<Range<usize>> {
+        let (part, start, local) = self.part_at(row)?;
         let line = part.logical_rows(local);
         if part.blank(&line) {
             return None;
@@ -1297,20 +1295,16 @@ impl Transcript {
     }
 
     /// Borrows the requested range of wrapped rows.
-    pub(crate) fn rows_in<'a>(
-        &'a self,
-        parts: &'a [Part],
+    pub(crate) fn rows_in(
+        &self,
         range: Range<usize>,
-    ) -> impl Iterator<Item = (&'a Line<'static>, Option<&'a RowWrap>)> + 'a {
-        self.joined(parts).skip(range.start).take(range.len())
+    ) -> impl Iterator<Item = (&Line<'static>, Option<&RowWrap>)> {
+        self.joined().skip(range.start).take(range.len())
     }
 
-    /// Every row of `parts`, with how it continues the row before it.
-    fn joined<'a>(
-        &'a self,
-        parts: &'a [Part],
-    ) -> impl Iterator<Item = (&'a Line<'static>, Option<&'a RowWrap>)> + 'a {
-        parts
+    /// Every row, with how it continues the row before it.
+    fn joined(&self) -> impl Iterator<Item = (&Line<'static>, Option<&RowWrap>)> {
+        self.parts
             .iter()
             .filter_map(|part| self.wrapped(part))
             .flat_map(|w| w.rows.iter().zip(&w.continues))
@@ -1321,8 +1315,8 @@ impl Transcript {
 /// `lines` wrapped to `width`, and `marks` of lines moved to the rows
 /// they wrap to.
 fn wrap_marked(
-    lines: &[LookLine],
-    marks: &[(TranscriptItem, Range<usize>)],
+    lines: Vec<LookLine>,
+    mut marks: Vec<(TranscriptItem, Range<usize>)>,
     width: usize,
 ) -> Wrapped {
     let mut rows = Vec::with_capacity(lines.len());
@@ -1338,15 +1332,14 @@ fn wrap_marked(
             continues.push(joint);
         }
         if line.code.is_some() {
-            code.push((start..rows.len(), line.clone()));
+            code.push((start..rows.len(), line));
         }
     }
     starts.push(rows.len());
     let row = |line: usize| starts.get(line).copied().unwrap_or(rows.len());
-    let marks = marks
-        .iter()
-        .map(|(item, lines)| (item.clone(), row(lines.start)..row(lines.end)))
-        .collect();
+    for (_, lines) in &mut marks {
+        *lines = row(lines.start)..row(lines.end);
+    }
     Wrapped {
         rows,
         continues,
@@ -1510,46 +1503,63 @@ fn answers<'a>(
     answered_by(calls, results.map(|result| (&result.call, result)))
 }
 
-/// Draws `entry`, the `at`-th of those shown, with the notices and notes
-/// inside it before their items, and says which lines are the message and
-/// which each of its calls and notes; an archived entry has no items. A
-/// tool call's result, which comes in the `next` message, is drawn with the
-/// call, so the results of a reply's calls are not drawn after all of its
-/// calls.
-fn message_lines(
+/// Wrap the entry with its annotations and item ranges. The adjacent
+/// message supplies results for a reply or calls whose results to skip
+/// for a user message. Archived entries have no item ranges.
+fn message_rows(
     (entry, at): (&ShownEntry<'_>, usize),
-    (previous, next): (Option<&Message>, Option<&ShownEntry<'_>>),
-    (look, width): (&Look<'_>, usize),
-) -> (Vec<LookLine>, Vec<(TranscriptItem, Range<usize>)>) {
+    adjacent: Option<&ShownEntry<'_>>,
+    look: &Look<'_>,
+    inputs: &EntryLook<'_>,
+) -> Wrapped {
     let mut lines = Vec::new();
     let mut marks = Vec::new();
     let (message, id, author) = (&**entry.message, entry.id, entry.author);
     // The note a stop leaves for the model; the stop is drawn under the
     // turn it cut off.
     let note = entry.stop;
-    let inside = look.inside(at);
     let inside_before = |item: usize,
                          lines: &mut Vec<LookLine>,
                          marks: &mut Vec<(TranscriptItem, Range<usize>)>| {
-        for (_, inside) in inside.iter().filter(|(before, _)| *before == item) {
+        for (_, inside) in inputs.inside.iter().filter(|(before, _)| *before == item) {
             marks.extend(inside.draw(look, Some(at), lines));
+        }
+    };
+    let media = |index,
+                 content: &dyn Fn() -> RenderContent,
+                 lines: &mut Vec<LookLine>,
+                 marks: &mut Vec<(TranscriptItem, Range<usize>)>| {
+        let key = RenderKey::Content(at, index);
+        let (drawn, _) = look.renderers.block(key, || {
+            RenderInput::Content(ContentRender {
+                message: id,
+                index,
+                content: content(),
+                assistant: matches!(message, Message::Assistant(_)),
+            })
+        });
+        let start = lines.len();
+        lines.extend(drawn);
+        if let Some(id) = id {
+            marks.push((TranscriptItem::Content(id, index), start..lines.len()));
         }
     };
     match message {
         Message::System { .. } => {}
         Message::User { content } => {
-            let drawn = match previous {
+            let mut drawn = match adjacent.map(|prev| &**prev.message) {
                 Some(Message::Assistant(reply)) => answers(reply, Some(message)),
                 _ => Vec::new(),
             };
-            let drawn: Vec<&ToolResult> = drawn.into_iter().flatten().collect();
+            // Skip unanswered calls once, not on every result lookup.
+            drawn.retain(Option::is_some);
             // Text beside tool results is no one's typing, such as a compaction note.
             let results = message.results().next().is_some();
             let delivered =
                 author.filter(|author| author.kind != AuthorKind::User || author.title.is_some());
             for (item_at, item) in content.iter().enumerate() {
                 inside_before(item_at, &mut lines, &mut marks);
-                match item {
+                let block: &dyn Fn() -> RenderContent = match item {
                     UserContent::Text(text) => {
                         if let Some((label, body)) = attached_file(&text.text) {
                             let count = body.lines().count();
@@ -1577,24 +1587,32 @@ fn message_lines(
                             )),
                             None => lines.extend(on_band(user_lines(&text.text), look.theme.user)),
                         }
+                        continue;
                     }
-                    // Drawn under its call already.
-                    UserContent::ToolResult(result)
-                        if drawn.iter().any(|drawn| std::ptr::eq(*drawn, result)) => {}
                     UserContent::ToolResult(result) => {
+                        // Results paired by occurrence were drawn under their calls.
+                        if drawn
+                            .iter()
+                            .flatten()
+                            .any(|prior| std::ptr::eq(*prior, result))
+                        {
+                            continue;
+                        }
                         let style = result_style(result.is_error);
                         let rows = text_rows(&result_text(result), style);
                         lines.extend(on_band(rows, look.theme.tool));
+                        continue;
                     }
-                    other => {
-                        if let Some(block) = RenderContent::of_user(other) {
-                            let view = (id, item_at, block, false);
-                            content_lines(at, view, look, (&mut lines, &mut marks));
-                        }
+                    UserContent::Image(image) => &move || RenderContent::Image(image.clone()),
+                    UserContent::Audio(audio) => &move || RenderContent::Audio(audio.clone()),
+                    UserContent::Video(video) => &move || RenderContent::Video(video.clone()),
+                    UserContent::Document(document) => {
+                        &move || RenderContent::Document(document.clone())
                     }
-                }
+                };
+                media(item_at, block, &mut lines, &mut marks);
             }
-            if look.stops.under(id) {
+            if inputs.stopped {
                 let band = if results {
                     look.theme.tool
                 } else {
@@ -1608,56 +1626,64 @@ fn message_lines(
         }
         Message::Assistant(assistant) => {
             // Each call's result and facts, by its place in the reply.
-            let results = answers(assistant, next.map(|next| &**next.message));
-            let facts = next.zip(id).map(|(next, id)| {
+            let results = answers(assistant, adjacent.map(|next| &**next.message));
+            let facts = adjacent.zip(id).map(|(next, id)| {
                 let calls = CallRef::calls(id, assistant).map(|(at, call)| (at, &call.id));
                 next.facts.of(calls)
             });
             let facts = facts.into_iter().flatten().chain(std::iter::repeat(None));
-            let mut calls = (0..).zip(results).zip(facts);
+            let mut calls = results.into_iter().zip(facts);
+            let mut projected = inputs.calls.iter().copied();
             for (item_at, item) in assistant.content.iter().enumerate() {
                 inside_before(item_at, &mut lines, &mut marks);
                 match item {
                     AssistantContent::Text(text) => {
-                        lines.push(LookLine::default());
-                        let marks =
-                            id.map(|id| look.marks_in(MarkIn::Message { id, block: item_at }));
-                        let marks = marks.unwrap_or_default();
-                        lines.extend(reply_lines(&text.text, &marks, width, look.theme));
+                        let source = id.map(|id| MarkIn::Message { id, block: item_at });
+                        let labels = inputs
+                            .labels
+                            .iter()
+                            .copied()
+                            .filter(|mark| Some(mark.r#in) == source);
+                        look.reply(&text.text, labels, &mut lines);
                     }
                     AssistantContent::Reasoning(reasoning) => {
-                        lines.extend(reasoning_lines(&reasoning.text, width, look.theme));
+                        lines.extend(reasoning_lines(&reasoning.text, look.width, look.theme));
                     }
                     AssistantContent::ToolCall(call) => {
-                        let ((index, result), facts) = calls.next().unwrap_or_default();
+                        let (result, facts) = calls.next().unwrap_or_default();
                         let key = RenderKey::Tool(at, item_at);
-                        let at = id.map(|reply| CallRef { reply, index });
-                        let from = at.and_then(|at| look.forked_call(at));
-                        // Only an archived entry has no id, and no items.
-                        let item = at.map(CallItem::Reply);
+                        let projected = projected.next().unwrap_or_default();
+                        let item = projected.item;
                         let call = || ToolRender {
                             call: call.clone(),
                             result: result.cloned(),
-                            state: look.state(at, result),
+                            state: match projected.state {
+                                Some(state) => state.clone(),
+                                None if result.is_some() => CallState::Done,
+                                None => CallState::Running(None),
+                            },
                             theme: *look.theme,
                             facts: facts.cloned(),
-                            took: at.and_then(|at| look.facts.took(from.or(look.agent), at)),
-                            output: at.and_then(|at| look.outputs.get(&at)).cloned(),
-                            children: look.children.get(at, from).cloned().unwrap_or_default(),
+                            took: projected.took,
+                            output: projected.output.cloned(),
+                            children: projected.children.0.to_vec(),
                             item,
                         };
                         look.call_lines(key, item, call, (&mut lines, &mut marks));
                     }
-                    // A provider item with no meaning here shows nothing.
-                    other => {
-                        if let Some(block) = RenderContent::of_assistant(other) {
-                            let view = (id, item_at, block, true);
-                            content_lines(at, view, look, (&mut lines, &mut marks));
-                        }
+                    AssistantContent::Image(image) => {
+                        media(
+                            item_at,
+                            &|| RenderContent::Image(image.clone()),
+                            &mut lines,
+                            &mut marks,
+                        );
                     }
+                    // A provider item with no meaning here shows nothing.
+                    _ => {}
                 }
             }
-            if look.stops.under(id) {
+            if inputs.stopped {
                 lines.push(Line::from("[stopped]").dim().into());
             }
         }
@@ -1667,31 +1693,7 @@ fn message_lines(
     } else if let Some(id) = id {
         marks.insert(0, (TranscriptItem::Message(id), 0..lines.len()));
     }
-    (lines, marks)
-}
-
-/// Draws the content block `block`, the `index`-th of the message `id`
-/// (by `assistant` or not), by its kind's look, and marks its rows when
-/// the message has an id.
-fn content_lines(
-    message: usize,
-    (id, index, block, assistant): (Option<MessageId>, usize, RenderContent, bool),
-    look: &Look<'_>,
-    (lines, marks): (&mut Vec<LookLine>, &mut Vec<(TranscriptItem, Range<usize>)>),
-) {
-    let start = lines.len();
-    let key = RenderKey::Content(message, index);
-    let content = ContentRender {
-        message: id,
-        index,
-        content: block,
-        assistant,
-    };
-    let (drawn, _) = look.renderers.block(key, || RenderInput::Content(content));
-    lines.extend(drawn);
-    if let Some(id) = id {
-        marks.push((TranscriptItem::Content(id, index), start..lines.len()));
-    }
+    wrap_marked(lines, marks, look.width)
 }
 
 /// Text an agent or a plugin sent, without the header the model reads:

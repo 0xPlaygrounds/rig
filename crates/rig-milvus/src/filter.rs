@@ -1,5 +1,5 @@
 use rig_core::vector_store::request::{
-    DynamicSearchFilter, Filter as CoreFilter, FilterError, SearchFilter,
+    DynamicSearchFilter, Filter as CoreFilter, FilterError, InfixFilter, SearchFilter,
 };
 use serde::{Deserialize, Serialize};
 
@@ -122,27 +122,16 @@ where
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Filter(String);
 
-impl SearchFilter for Filter {
-    type Value = MilvusValue;
+impl InfixFilter for Filter {
+    type Operand = MilvusValue;
+    const EQUALS: &'static str = "==";
 
-    fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("{} == {}", key.as_ref(), value.escaped()))
+    fn compare(key: impl AsRef<str>, op: &'static str, value: Self::Operand) -> Self {
+        Self(format!("{} {op} {}", key.as_ref(), value.escaped()))
     }
 
-    fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("{} > {}", key.as_ref(), value.escaped()))
-    }
-
-    fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("{} < {}", key.as_ref(), value.escaped()))
-    }
-
-    fn and(self, rhs: Self) -> Self {
-        Self(format!("({}) AND ({})", self.0, rhs.0))
-    }
-
-    fn or(self, rhs: Self) -> Self {
-        Self(format!("({}) OR ({})", self.0, rhs.0))
+    fn join(self, op: &'static str, rhs: Self) -> Self {
+        Self(format!("({}) {op} ({})", self.0, rhs.0))
     }
 }
 
@@ -152,23 +141,21 @@ impl Filter {
     }
 
     pub fn gte(key: &str, value: <Self as SearchFilter>::Value) -> Self {
-        Self(format!("{key} >= {}", value.escaped()))
+        Self::compare(key, ">=", value)
     }
 
     pub fn lte(key: &str, value: <Self as SearchFilter>::Value) -> Self {
-        Self(format!("{key} <= {}", value.escaped()))
+        Self::compare(key, "<=", value)
     }
 
     /// Matches fields equal to one of `values`.
     pub fn in_values(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        let values = MilvusValue::Array(values).escaped();
-        Self(format!("{key} in {values}"))
+        Self::compare(key, "in", MilvusValue::Array(values))
     }
 
     /// Matches fields equal to none of `values`.
     pub fn not_in(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        let values = MilvusValue::Array(values).escaped();
-        Self(format!("{key} not in {values}"))
+        Self::compare(key, "not in", MilvusValue::Array(values))
     }
 
     /// Matches fields against a Milvus `LIKE` pattern.

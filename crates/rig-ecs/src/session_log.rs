@@ -120,34 +120,14 @@ impl<T: Component + Reflect + TypePath> CreateTypeData<T, Never> for ReflectSave
     }
 }
 
-/// The log a saved value of an entity goes in.
-#[derive(SystemParam)]
-struct Owners<'w, 's> {
-    agents: Query<'w, 's, &'static AgentId, With<Agent>>,
-    resources: Query<'w, 's, (), With<IsResource>>,
-    spawned: Query<'w, 's, (), Added<Agent>>,
-}
-
-impl Owners<'_, '_> {
-    /// The log of `entity`'s saved values, and whether a change starts it:
-    /// an agent's own, which a change starts unless the agent was spawned
-    /// with it, so a session nobody used is not kept; the [`SESSION`] log
-    /// for a resource, which no change starts. `None` for another entity.
-    fn of(&self, entity: Entity) -> Option<(&str, bool)> {
-        match self.agents.get(entity) {
-            Ok(id) => Some((id.0.as_str(), !self.spawned.contains(entity))),
-            Err(_) => self.resources.contains(entity).then_some((SESSION, false)),
-        }
-    }
-}
-
 /// Logs each change of the saved component `T` on the agents or as a
-/// resource, and each removal, in the log of its owner ([`Owners`]);
+/// resource, and each removal, in the log of its owner;
 /// reflection runs only for a change.
 fn log_changed<T: Component + Reflect + TypePath>(
     changed: Query<(Entity, &T), (Or<(With<Agent>, With<IsResource>)>, Changed<T>)>,
     mut removed: RemovedComponents<T>,
-    owners: Owners,
+    agents: Query<(&AgentId, Ref<Agent>)>,
+    resources: Query<(), With<IsResource>>,
     log: Res<SessionLog>,
     registry: Res<AppTypeRegistry>,
     keys: Res<SavedKeys>,
@@ -155,11 +135,16 @@ fn log_changed<T: Component + Reflect + TypePath>(
     if !log.0.is_live() {
         return;
     }
+    // Neither resource changes nor initial components start an unused session.
+    let owner = |entity| match agents.get(entity) {
+        Ok((id, agent)) => Some((id.0.as_str(), !agent.is_added())),
+        Err(_) => resources.contains(entity).then_some((SESSION, false)),
+    };
     let path = T::type_path();
     let name = keys.key(path).unwrap_or(path);
     let registry = registry.read();
     for (entity, component) in &changed {
-        let Some((owner, starts)) = owners.of(entity) else {
+        let Some((owner, starts)) = owner(entity) else {
             continue;
         };
         let value = TypedReflectSerializer::new(component.as_partial_reflect(), &registry);
@@ -169,7 +154,7 @@ fn log_changed<T: Component + Reflect + TypePath>(
         }
     }
     for entity in removed.read() {
-        if let Some((owner, starts)) = owners.of(entity)
+        if let Some((owner, starts)) = owner(entity)
             && !changed.contains(entity)
         {
             log.0.save_value(owner, name, None, starts);
@@ -294,10 +279,11 @@ pub(crate) fn save_conversation(
     agent: Entity,
     id: &AgentId,
     conversation: &mut Mut<Conversation>,
-) -> Vec<ConversationChanged> {
+) -> impl ExactSizeIterator<Item = ConversationChanged> + use<> {
     let saved = log.0.save(&id.0, conversation.bypass_change_detection());
-    let committed = |change| ConversationChanged { agent, change };
-    saved.into_iter().map(committed).collect()
+    saved
+        .into_iter()
+        .map(move |change| ConversationChanged { agent, change })
 }
 
 /// Saves every agent conversation changed since it last ran, without
@@ -316,7 +302,7 @@ impl Drain<'_, '_> {
         let mut changed = None;
         for (agent, id, mut conversation) in &mut self.agents {
             let saved = save_conversation(&self.log, agent, id, &mut conversation);
-            if !saved.is_empty() {
+            if saved.len() > 0 {
                 changed = Some(agent);
                 self.committed.write_batch(saved);
             }

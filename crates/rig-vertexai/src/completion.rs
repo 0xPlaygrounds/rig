@@ -34,7 +34,7 @@ use rig_core::providers::gemini::completion as rest;
 use rig_core::providers::gemini::streaming::document::GenerateContentResponse;
 use rig_core::providers::gemini::streaming::{GenerateContentChunk, GenerateContentDecoder};
 use rig_core::wire::{Descriptor, Mode, Wire};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 pub use rig_core::providers::gemini::completion::GEMINI_3_8_FLASH;
 
@@ -106,24 +106,22 @@ impl Wire for GenerateContent {
 
 /// Adapt each Gemini part to the SDK, numbering media across the request.
 fn vertex_parts(contents: &mut [Value]) {
+    let field = |key: &str, value| Value::Object(Map::from_iter([(key.to_owned(), value)]));
     let mut images = 0usize;
     let parts = contents
         .iter_mut()
         .filter_map(|content| content.get_mut("parts")?.as_array_mut());
     for part in parts.flatten() {
         // Google's placeholder signature uses URL-safe base64. The SDK requires standard base64.
-        if let Some(signature) = part.get_mut("thoughtSignature")
-            && let Some(text) = signature.as_str()
-            && BASE64.decode(text).is_err()
-            && let Ok(bytes) = URL_SAFE.decode(text)
+        if let Some(Value::String(signature)) = part.get_mut("thoughtSignature")
+            && signature.contains(['-', '_'])
+            && let Ok(bytes) = URL_SAFE.decode(signature.as_bytes())
         {
-            *signature = Value::String(BASE64.encode(bytes));
+            signature.clear();
+            BASE64.encode_string(bytes, signature);
         }
         // A media-only function result needs a response referring to each blob by display name.
-        let Some(response) = part
-            .get_mut("functionResponse")
-            .and_then(Value::as_object_mut)
-        else {
+        let Some(Value::Object(response)) = part.get_mut("functionResponse") else {
             continue;
         };
         if response.contains_key("response") {
@@ -132,27 +130,23 @@ fn vertex_parts(contents: &mut [Value]) {
         let mut refs = Vec::new();
         let media = response.get_mut("parts").and_then(Value::as_array_mut);
         for media in media.into_iter().flatten() {
-            let key = ["inlineData", "fileData"]
-                .into_iter()
-                .find(|key| media.get(*key).is_some());
-            let blob = key
-                .and_then(|key| media.get_mut(key))
-                .and_then(Value::as_object_mut);
-            if let Some(blob) = blob {
+            let key = if media.get("inlineData").is_some() {
+                "inlineData"
+            } else {
+                "fileData"
+            };
+            if let Some(Value::Object(blob)) = media.get_mut(key) {
                 let name = format!("rig_tool_result_image_{images}");
                 images += 1;
                 blob.insert("displayName".to_owned(), name.clone().into());
-                refs.push(serde_json::json!({ "$ref": name }));
+                refs.push(field("$ref", name.into()));
             }
         }
         let output = match refs.len() {
             1 => refs.pop().unwrap_or_default(),
             _ => Value::Array(refs),
         };
-        response.insert(
-            "response".to_owned(),
-            serde_json::json!({ "output": output }),
-        );
+        response.insert("response".to_owned(), field("output", output));
     }
 }
 
@@ -218,16 +212,14 @@ impl Transport<GenerateContent> for VertexAi {
                     .send()
                     .await
                 {
-                    Ok(stream) => Ok(Opened::new(futures::stream::unfold(
-                        Some(stream),
-                        |chunks| async move {
-                            let mut chunks = chunks?;
-                            let chunk = match chunks.next().await? {
-                                Ok(response) => rest_chunk(&response),
-                                Err(error) => Err(rpc_error(&error)),
+                    Ok(stream) => Ok(Opened::new(futures::stream::try_unfold(
+                        stream,
+                        |mut chunks| async move {
+                            let Some(response) = chunks.next().await else {
+                                return Ok(None);
                             };
-                            let rest = chunk.is_ok().then_some(chunks);
-                            Some((chunk, rest))
+                            let response = response.map_err(|error| rpc_error(&error))?;
+                            Ok(Some((rest_chunk(&response)?, chunks)))
                         },
                     ))),
                     Err(error) => Ok(Opened::failed(rpc_error(&error))),

@@ -25,7 +25,7 @@ mod merge;
 pub(crate) use mapping::OptionName;
 pub use mapping::{Mapping, OptionFields, OptionMap, OptionPolicy};
 pub use merge::{BaseInput, FinalBody, RawAt, Rewrite, check, param, request_params};
-pub(crate) use merge::{BodyRefusal, CatalogRefusal, catalog_refusals, collect_refusals};
+pub(crate) use merge::{CatalogRefusal, any_param, collect_refusals};
 
 /// Provider-neutral generation knobs for one request. An unset field leaves
 /// the provider's default. A field the wire or model cannot honour is
@@ -39,46 +39,41 @@ pub(crate) use merge::{BodyRefusal, CatalogRefusal, catalog_refusals, collect_re
 /// options.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GenerationOptions {
     /// How much the model reasons before answering.
-    #[serde(default)]
     pub reasoning: Option<Reasoning>,
     /// How long the provider keeps the prompt prefix cached.
-    #[serde(default)]
     pub cache: Option<CacheRetention>,
     /// Whether the provider manages prompt cache breakpoints implicitly or
     /// only at explicit breakpoints.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_mode: Option<CacheMode>,
     /// The processing tier the request asks for.
-    #[serde(default)]
     pub service_tier: Option<ServiceTier>,
     /// How long the answer should be.
-    #[serde(default)]
     pub verbosity: Option<Verbosity>,
     /// Whether the model may call several tools in one turn.
-    #[serde(default)]
     pub parallel_tool_calls: Option<bool>,
     /// Nucleus sampling probability mass.
-    #[serde(default, deserialize_with = "crate::json_utils::floats")]
+    #[serde(deserialize_with = "crate::json_utils::floats")]
     pub top_p: Option<f64>,
     /// Sampling seed, for providers that offer best-effort determinism.
-    #[serde(default)]
     pub seed: Option<u64>,
     /// Sequences that end generation. Empty means none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stop: Vec<String>,
     /// A key the provider routes prompt-cache lookups by, such as a
     /// conversation's id: requests with the same key reach the server that
     /// holds their prefix. A hint: providers that route without one send
     /// nothing for it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_key: Option<String>,
     /// What happens to an option the wire or model cannot honour. `None`
     /// leaves the policy unset, which acts as [`OnUnsupported::Error`]
     /// ([`Self::unsupported_policy`]); a set policy counts as setting an
     /// option.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub on_unsupported: Option<OnUnsupported>,
 }
 

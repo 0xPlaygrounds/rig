@@ -133,7 +133,7 @@ pub fn placed<T: Copy>(
     calls: &[(CallRef, &CallId)],
     items: &[(&CallId, Option<CallRef>, T)],
 ) -> Vec<Option<T>> {
-    let kept: Vec<Option<usize>> = calls
+    let mut kept: Vec<Option<usize>> = calls
         .iter()
         .map(|(place, call)| {
             let here =
@@ -141,20 +141,20 @@ pub fn placed<T: Copy>(
             items.iter().position(here)
         })
         .collect();
-    let rest = (0..)
-        .zip(items)
-        .filter(|(at, _)| !kept.contains(&Some(*at)));
-    let waiting = calls.iter().zip(&kept).filter(|(_, kept)| kept.is_none());
-    let mut paired = answered_by(
-        waiting.map(|((_, id), _)| *id),
-        rest.map(|(_, &(id, _, item))| (id, item)),
-    )
-    .into_iter();
+    // Reserve exact places first, then give each unused occurrence to the
+    // earliest open slot for its id. Assigned indices are always behind us.
+    for (at, (id, ..)) in items.iter().enumerate() {
+        if !kept.contains(&Some(at))
+            && let Some((slot, _)) = kept
+                .iter_mut()
+                .zip(calls)
+                .find(|(slot, (_, call))| slot.is_none() && id == call)
+        {
+            *slot = Some(at);
+        }
+    }
     kept.into_iter()
-        .map(|kept| match kept {
-            Some(at) => items.get(at).map(|&(.., item)| item),
-            None => paired.next().flatten(),
-        })
+        .map(|at| items.get(at?).map(|&(.., item)| item))
         .collect()
 }
 
@@ -259,7 +259,15 @@ pub struct Paired {
 /// share an origin and ended the same way, and an empty turn before a tool
 /// result is left out; `repairs` reports the input as [`pair`] read it.
 pub fn repair(messages: Vec<Message>) -> Paired {
-    shape(messages, true).paired()
+    let omitted = parting_turns(messages.iter()).unzip();
+    let mut paired = walk(
+        messages.into_iter().map(Some),
+        Pairing::canonical(),
+        None,
+        omitted,
+    );
+    paired.messages.dedup_by(merge_turns);
+    paired
 }
 
 /// `entries` repaired as [`repair`] repairs messages, keeping ids: what
@@ -286,39 +294,36 @@ pub struct Normalized {
 /// entries side by side stay apart: an assistant entry directly after
 /// another is merged into it as [`repair`] says (the later stop
 /// standing) and keeps the first's id, author and made-time; a result no
-/// call waits for is dropped, and an entry left empty with it; a made-up
-/// result for a call nothing answered goes into the next user entry, else
-/// a new entry by [`Author::rig`]; a system entry arriving while calls wait
-/// moves after the entries that answer them. A list [`repair`] leaves as it
-/// is comes back unchanged.
+/// call waits for is dropped, and an entry left empty with it. Missing
+/// results go together in the first user entry that keeps them after real
+/// answers with the same ids, or a new entry by [`Author::rig`] if needed.
+/// A system entry arriving while calls wait moves after their answers.
+/// A list [`repair`] leaves as it is comes back unchanged.
 pub fn normalize(entries: Vec<Entry>) -> Normalized {
-    let (messages, mut metas): (Vec<Message>, Vec<_>) = entries
-        .into_iter()
-        .map(|entry| {
-            let message = Arc::unwrap_or_clone(entry.message);
-            (
-                message,
-                Some((entry.author, entry.id, entry.made, entry.facts)),
-            )
-        })
-        .unzip();
-    let shaped = shape(messages, false);
+    let omitted = parting_turns(entries.iter().map(|entry| entry.message.as_ref())).unzip();
+    let mut metas = Vec::with_capacity(entries.len());
+    let mut sources = Vec::with_capacity(entries.len());
+    let messages = entries.into_iter().map(|entry| {
+        metas.push(Some((entry.author, entry.id, entry.made, entry.facts)));
+        Some(Message::from(entry.message))
+    });
+    let paired = walk(messages, Pairing::canonical(), Some(&mut sources), omitted);
     let mut merged = Vec::new();
-    let mut entries = Vec::with_capacity(shaped.messages.len());
-    for (message, sources) in shaped.messages.into_iter().zip(shaped.sources) {
-        // Normalization never splits a source. Its metadata moves with the message,
-        // leaving only dropped entries in the input slots.
-        let mut origins = sources
-            .into_iter()
-            .filter_map(|at| metas.get_mut(at)?.take());
-        let (author, id, made, mut facts) = origins
-            .next()
+    let mut entries: Vec<Entry> = Vec::with_capacity(paired.messages.len());
+    for (mut message, source) in paired.messages.into_iter().zip(sources) {
+        // Normalization never splits a source. Only dropped metadata stays behind.
+        let (author, id, made, facts) = source
+            .and_then(|at| metas.get_mut(at)?.take())
             .unwrap_or_else(|| (Some(Author::rig()), None, None, ResultFacts::default()));
-        for (_, gone, _, more) in origins {
-            facts = facts.and(&more);
-            if let (Some(into), Some(gone)) = (id, gone) {
+        if matches!(message, Message::Assistant(_))
+            && let Some(previous) = entries.last_mut()
+            && merge_turns(&mut message, Arc::make_mut(&mut previous.message))
+        {
+            previous.facts = std::mem::take(&mut previous.facts).and(&facts);
+            if let (Some(into), Some(gone)) = (previous.id, id) {
                 merged.push((into, gone));
             }
+            continue;
         }
         entries.push(Entry {
             message: Arc::new(message),
@@ -331,55 +336,10 @@ pub fn normalize(entries: Vec<Entry>) -> Normalized {
     let dropped = metas.into_iter().flatten().filter_map(|(_, id, ..)| id);
     Normalized {
         entries,
-        repairs: shaped.repairs,
+        repairs: paired.repairs,
         merged,
         dropped: dropped.collect(),
     }
-}
-
-/// Messages after pairing, with the first walk's repairs. Only normalization
-/// tracks the input indices each message holds anything of.
-#[derive(Default)]
-struct Shaped {
-    messages: Vec<Message>,
-    sources: Vec<Vec<usize>>,
-    repairs: Vec<PairingError>,
-}
-
-impl Shaped {
-    fn paired(self) -> Paired {
-        Paired {
-            messages: self.messages,
-            repairs: self.repairs,
-        }
-    }
-}
-
-/// `messages` read as a canonical conversation and paired, with adjacent
-/// user messages made one when `merge_users`, then adjacent turns merged,
-/// paired again until none is left.
-fn shape(messages: Vec<Message>, merge_users: bool) -> Shaped {
-    let canonical = |messages: Vec<Message>| {
-        let omitted = parting_turns(messages.iter()).unzip();
-        walk(
-            messages.into_iter().map(Some),
-            Pairing::canonical(),
-            merge_users,
-            omitted,
-        )
-    };
-    let mut shaped = canonical(messages);
-    // Each merge removes a turn, so this ends.
-    while merge_turns(&mut shaped) {
-        let again = canonical(std::mem::take(&mut shaped.messages));
-        let sources = again.sources.iter().map(|sources| {
-            let earlier = sources.iter().filter_map(|at| shaped.sources.get(*at));
-            earlier.flatten().copied().collect()
-        });
-        shaped.sources = sources.collect();
-        shaped.messages = again.messages;
-    }
-    shaped
 }
 
 /// Whether two assistant turns in a row can be one. Replay trusts a turn's
@@ -412,41 +372,23 @@ fn turns_merge(first: &AssistantMessage, later: &AssistantMessage) -> bool {
             && share_origin(first.origin.as_ref(), later.origin.as_ref()))
 }
 
-/// Merge every assistant turn directly after another that
-/// [`turns_merge`] says can merge into it, the later turn's stop standing;
-/// whether any was merged. An empty turn changes nothing about the turn it
-/// merges with: an empty first turn gives way to the later's origin, and an
-/// empty later turn's stop is dropped.
-fn merge_turns(shaped: &mut Shaped) -> bool {
-    let before = shaped.messages.len();
-    let mut messages: Vec<Message> = Vec::with_capacity(before);
-    let mut sources: Vec<Vec<usize>> = Vec::with_capacity(shaped.sources.len());
-    let mut origins = std::mem::take(&mut shaped.sources).into_iter();
-    for mut message in shaped.messages.drain(..) {
-        let from = origins.next();
-        if let Message::Assistant(turn) = &mut message
-            && let Some(Message::Assistant(previous)) = messages.last_mut()
-            && turns_merge(previous, turn)
-        {
-            let first_empty = previous.content.is_empty();
-            if first_empty {
-                previous.origin = turn.origin.take();
-            }
-            if first_empty || !turn.content.is_empty() {
-                previous.stop = turn.stop.take();
-            }
-            previous.content.append(&mut turn.content);
-            if let (Some(into), Some(from)) = (sources.last_mut(), from) {
-                into.extend(from);
-            }
-            continue;
-        }
-        messages.push(message);
-        sources.extend(from);
+/// Merge adjacent turns after canonical pairing. The first cannot owe results:
+/// those would separate the turns. Merging preserves the outcome of nonempty
+/// turns, so only the later turn can expect results and they stay paired.
+fn merge_turns(later: &mut Message, first: &mut Message) -> bool {
+    let (Message::Assistant(first), Message::Assistant(later)) = (first, later) else {
+        return false;
+    };
+    if !turns_merge(first, later) {
+        return false;
     }
-    shaped.messages = messages;
-    shaped.sources = sources;
-    shaped.messages.len() < before
+    if first.content.is_empty() {
+        std::mem::swap(first, later);
+    } else if !later.content.is_empty() {
+        first.stop = later.stop.take();
+        first.content.append(&mut later.content);
+    }
+    true
 }
 
 /// The one rule for when a tool call is answered.
@@ -462,28 +404,38 @@ fn merge_turns(shaped: &mut Shaped) -> bool {
 /// - Adjacent non-empty user messages become one, and a system message
 ///   arriving while calls wait is held until they are answered.
 pub fn pair(history: Vec<Option<Message>>, pairing: Pairing) -> Paired {
-    walk(history.into_iter(), pairing, true, Default::default()).paired()
+    pairing.project(history.into_iter())
 }
 
-/// [`pair`]'s walk. Without `merge_users`, adjacent user messages answer
+impl Pairing {
+    /// Pair an adapting history directly, without materializing its dropped turns.
+    pub(crate) fn project(self, history: impl Iterator<Item = Option<Message>>) -> Paired {
+        walk(history, self, None, Default::default())
+    }
+}
+
+/// [`pair`]'s walk. With `sources`, adjacent user messages answer
 /// calls as one but stay in the messages they came from, and a held system
 /// message goes after them whole.
 fn walk(
-    history: impl ExactSizeIterator<Item = Option<Message>>,
+    history: impl Iterator<Item = Option<Message>>,
     pairing: Pairing,
-    merge_users: bool,
+    sources: Option<&mut Vec<Option<usize>>>,
     (mut parting, repairs): (Vec<usize>, Vec<PairingError>),
-) -> Shaped {
+) -> Paired {
     let mut walk = Walk {
         stored: pairing.stored.then(Vec::new),
         answers: pairing.answers,
-        merge_users,
-        output: Shaped {
-            messages: Vec::with_capacity(history.len()),
-            sources: Vec::with_capacity(if merge_users { 0 } else { history.len() }),
+        sources,
+        output: Paired {
+            messages: Vec::with_capacity(history.size_hint().0),
             repairs,
         },
-        ..Walk::default()
+        waiting: Waiting::default(),
+        held: Vec::new(),
+        gap: false,
+        pending: Vec::new(),
+        after_turn: None,
     };
     // The reverse scan left the earliest omitted turn on top.
     let mut iter = history
@@ -491,18 +443,19 @@ fn walk(
         .filter(|(index, _)| parting.pop_if(|at| *at == *index).is_none())
         .peekable();
 
+    let mut kept = false;
+    let mut saw_non_result = false;
     while let Some((index, message)) = iter.next() {
+        let previous = walk.after_turn.take();
         match message {
             None => {
                 walk.close();
                 walk.stored = None;
                 walk.gap = true;
-                walk.after_turn = None;
             }
             Some(Message::Assistant(turn)) => {
-                let prev_after = walk.after_turn;
-                if let Some(prev_idx) = prev_after
-                    && let Some(Message::Assistant(before)) = walk.output.messages.get(prev_idx)
+                if let Some(Message::Assistant(before)) =
+                    previous.and_then(|at| walk.output.messages.get(at))
                     && turns_merge(before, &turn)
                 {
                     walk.output
@@ -513,52 +466,41 @@ fn walk(
                 walk.stored = None;
                 walk.gap = false;
                 walk.waiting.start(index, &turn);
-                if !turn.content.is_empty() || prev_after.is_none() {
-                    walk.after_turn = Some(walk.output.messages.len());
-                }
+                walk.after_turn = if turn.content.is_empty() && previous.is_some() {
+                    previous
+                } else {
+                    Some(walk.output.messages.len())
+                };
                 walk.put(Message::Assistant(turn), Some(index));
             }
-            Some(system @ Message::System { .. }) => {
-                walk.after_turn = None;
-                if walk.waiting.is_empty() {
-                    walk.gap = false;
-                    walk.put(system, Some(index));
-                } else {
-                    walk.held.push((index, system));
-                }
+            Some(system @ Message::System { .. }) if !walk.waiting.is_empty() => {
+                walk.held.push((index, system));
             }
-            Some(Message::User { content }) if content.is_empty() => {
-                walk.after_turn = None;
-                walk.close();
-                walk.put(Message::User { content }, Some(index));
-                walk.gap = false;
-            }
-            Some(Message::User { mut content }) => {
-                walk.after_turn = None;
-                let mut source = index;
-                let mut kept = false;
-                let mut saw_non_result = false;
-                loop {
-                    saw_non_result |= walk.resolve(source, &mut content);
-                    if !content.is_empty() {
-                        kept = true;
-                        if merge_users && let Some((_, first)) = walk.pending.first_mut() {
-                            first.extend(content);
-                        } else {
-                            walk.pending.push((Some(source), content));
-                        }
+            Some(Message::User { mut content }) if !content.is_empty() => {
+                saw_non_result |= walk.resolve(index, &mut content);
+                if !content.is_empty() {
+                    kept = true;
+                    if walk.sources.is_none()
+                        && let Some((_, first)) = walk.pending.first_mut()
+                    {
+                        first.extend(content);
+                    } else {
+                        walk.pending.push((Some(index), content));
                     }
-                    let next = iter.next_if(|(_, next)| continues_step(next.as_ref()));
-                    let Some((at, Some(Message::User { content: more }))) = next else {
-                        break;
-                    };
-                    source = at;
-                    content = more;
                 }
-                // Only a non-empty batch of results can continue across a system.
-                if !kept || saw_non_result || walk.waiting.is_empty() {
-                    walk.close();
+                if !continues_step(iter.peek().and_then(|(_, next)| next.as_ref())) {
+                    // Only a non-empty batch of results can continue across a system.
+                    if !kept || saw_non_result || walk.waiting.is_empty() {
+                        walk.close();
+                    }
+                    kept = false;
+                    saw_non_result = false;
                 }
+            }
+            Some(message) => {
+                walk.close();
+                walk.put(message, Some(index));
+                walk.gap = false;
             }
         }
     }
@@ -647,7 +589,7 @@ impl Waiting {
     fn start(&mut self, index: usize, turn: &AssistantMessage) {
         debug_assert!(self.is_empty());
         self.at = index;
-        if !turn.stop.as_ref().is_some_and(|stop| stop.is_failure()) {
+        if !turn.stop.as_ref().is_some_and(StopReason::is_failure) {
             let blocks = turn.content.iter().enumerate();
             let calls = blocks.filter_map(|(at, part)| part.as_tool_call().map(|_| at));
             self.blocks.extend(calls);
@@ -692,14 +634,13 @@ impl Waiting {
 }
 
 /// The state of [`pair`]'s walk.
-#[derive(Default)]
-struct Walk {
+struct Walk<'a> {
     /// Before the first stored turn, accept each result id once.
     stored: Option<Vec<CallId>>,
     answers: bool,
-    /// Whether the content of adjacent user messages becomes one message.
-    merge_users: bool,
-    output: Shaped,
+    /// Normalization keeps user messages separate and records their input indices.
+    sources: Option<&'a mut Vec<Option<usize>>>,
+    output: Paired,
     waiting: Waiting,
     /// System messages that arrived while calls waited, with their indices.
     held: Vec<(usize, Message)>,
@@ -712,11 +653,11 @@ struct Walk {
     after_turn: Option<usize>,
 }
 
-impl Walk {
+impl Walk<'_> {
     fn put(&mut self, message: Message, source: Option<usize>) {
         self.output.messages.push(message);
-        if !self.merge_users {
-            self.output.sources.push(source.into_iter().collect());
+        if let Some(sources) = &mut self.sources {
+            sources.push(source);
         }
     }
 
@@ -754,9 +695,8 @@ impl Walk {
     /// call, then the held system messages. The results go before its first
     /// non-result part, in call order. Nothing is pushed for empty content,
     /// and content after a gap is appended to a user message that ends
-    /// `output.messages`. Without `merge_users`, each message's content stays its
-    /// own, the made-up results go into the first, and the held system
-    /// messages follow them all.
+    /// `output.messages`. With `sources`, each message's content stays its
+    /// own and the held system messages follow them all.
     fn close(&mut self) {
         if self.pending.is_empty() && self.waiting.is_empty() && self.held.is_empty() {
             return;
@@ -774,19 +714,38 @@ impl Walk {
         };
         self.waiting.blocks.clear();
         if !missing.is_empty() {
-            if let Some((_, parts)) = pending.first_mut() {
-                let at = parts.iter().position(|part| !is_result(part));
-                let at = at.unwrap_or(parts.len());
-                parts.splice(at..at, missing);
-            } else {
+            // Insert at the first text boundary, but after the last real
+            // answer that would otherwise lose its occurrence to a repair.
+            let overlaps = |part: &UserContent| {
+                part.as_tool_result().is_some_and(|answer| {
+                    missing
+                        .iter()
+                        .filter_map(UserContent::as_tool_result)
+                        .any(|result| result.call == answer.call)
+                })
+            };
+            if pending.is_empty() {
                 pending.push((None, missing));
+            } else {
+                for (i, (_, parts)) in pending.iter_mut().enumerate().rev() {
+                    let prefix = parts
+                        .iter()
+                        .take_while(|part| i == 0 && is_result(part))
+                        .count();
+                    let conflict = parts.iter().skip(prefix).rposition(overlaps);
+                    if i == 0 || conflict.is_some() {
+                        let at = prefix + conflict.map_or(0, |pos| pos + 1);
+                        parts.splice(at..at, missing);
+                        break;
+                    }
+                }
             }
         }
         let mut text = Vec::new();
         for (source, mut content) in pending.drain(..) {
             content.sort_by_key(|part| !is_result(part));
             // Only merged messages split around a held system message.
-            if self.merge_users
+            if self.sources.is_none()
                 && !self.held.is_empty()
                 && let Some(at) = content.iter().position(|part| !is_result(part))
             {
@@ -835,18 +794,21 @@ pub(crate) fn pending<M: Borrow<Message>>(
             Message::Assistant(reply) => Some((at, reply)),
             _ => None,
         })?;
-    if reply.stop.as_ref().is_some_and(|stop| stop.is_failure()) {
+    if reply.stop.as_ref().is_some_and(StopReason::is_failure) {
         return None;
     }
+    let mut waiting: Vec<_> = (0..).zip(reply.tool_calls()).collect();
     let results = messages
         .iter()
         .skip(at + 1)
-        .flat_map(|message| message.borrow().results())
-        .map(|result| (&result.call, ()));
-    let answered = answered_by(reply.tool_calls().map(|call| &call.id), results);
-    let calls = (0..).zip(reply.tool_calls()).zip(answered);
-    let calls = calls.filter_map(|(call, answer)| answer.is_none().then_some(call));
-    Some((at, calls.collect()))
+        .flat_map(|message| message.borrow().results());
+    for result in results {
+        if waiting.is_empty() {
+            break;
+        }
+        let _ = take(&mut waiting, |(_, call)| call.id == result.call);
+    }
+    Some((at, waiting))
 }
 
 /// The first index at or after `at` a request may start `messages` from:

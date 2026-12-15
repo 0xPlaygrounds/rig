@@ -16,8 +16,6 @@ use std::task::{Context, Poll, Waker};
 
 use rig_core::wasm_compat::WasmCompatSend;
 
-use crate::SessionError;
-
 /// Why a log write wrote nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum LogWriteError {
@@ -307,9 +305,7 @@ forward!(Arc, Box);
 /// The output of `work`, polled once. A [`Store`]'s calls through
 /// [`AsyncStore`] are done when made, so its saves finish on the first
 /// poll: the synchronous API runs the one asynchronous implementation.
-pub(crate) fn now<T>(
-    work: impl Future<Output = Result<T, SessionError>>,
-) -> Result<T, SessionError> {
+pub(crate) fn now<T, E: From<io::Error>>(work: impl Future<Output = Result<T, E>>) -> Result<T, E> {
     match pin!(work).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => output,
         Poll::Pending => Err(io::Error::other("a local store's call did not finish").into()),
@@ -421,7 +417,40 @@ struct Memory {
     files: BTreeMap<String, Vec<u8>>,
 }
 
+impl Memory {
+    /// A failed length check must not even create an empty log.
+    fn log(&mut self, name: &str, len: u64) -> Result<&mut Vec<u8>, LogWriteError> {
+        check_log_name(name)?;
+        if self.logs.get(name).map_or(0, Vec::len) as u64 != len {
+            return Err(LogWriteError::Changed);
+        }
+        Ok(self.logs.entry(name.to_owned()).or_default())
+    }
+}
+
 impl MemoryStore {
+    /// Check all listed items before decoding, even files outside the projection.
+    pub(crate) async fn hydrate(
+        remote: &(impl AsyncStore + ?Sized),
+        keep: impl Fn(&str) -> bool,
+    ) -> io::Result<Self> {
+        let mut memory = Memory::default();
+        for name in remote.logs_async().await? {
+            let bytes = remote.read_log_async(&name).await?;
+            *memory.log(&name, 0)? = bytes.into_boxed_slice().into_vec();
+        }
+        for name in remote.files_async().await? {
+            let bytes = remote.read_file_async(&name).await?;
+            check_name(&name)?;
+            if keep(&name) {
+                memory
+                    .files
+                    .insert(name, bytes.into_boxed_slice().into_vec());
+            }
+        }
+        Ok(Self(Arc::new(Mutex::new(memory))))
+    }
+
     fn memory(&self) -> MutexGuard<'_, Memory> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -473,23 +502,14 @@ impl Store for MemoryStore {
     }
 
     fn append_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
-        check_log_name(name)?;
-        let mut memory = self.memory();
-        if memory.logs.get(name).map_or(0, Vec::len) as u64 != len {
-            return Err(LogWriteError::Changed);
-        }
-        let log = memory.logs.entry(name.to_owned()).or_default();
-        log.extend_from_slice(bytes);
+        self.memory().log(name, len)?.extend_from_slice(bytes);
         Ok(())
     }
 
     fn replace_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
-        check_log_name(name)?;
         let mut memory = self.memory();
-        if memory.logs.get(name).map_or(0, Vec::len) as u64 != len {
-            return Err(LogWriteError::Changed);
-        }
-        memory.logs.insert(name.to_owned(), bytes.to_vec());
+        let log = memory.log(name, len)?;
+        *log = bytes.to_vec();
         Ok(())
     }
 

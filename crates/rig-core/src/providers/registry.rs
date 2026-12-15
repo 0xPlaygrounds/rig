@@ -21,7 +21,7 @@ use std::hash::{Hash, Hasher};
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::catalog::{Catalog, ModelFacts, ModelSpec, NotFound, Reference};
+use crate::catalog::{Catalog, ModelFacts, ModelSpec, NotFound, Reference, Transport};
 use crate::client::env::{self, EnvError};
 use crate::driver::{DynModel, Model};
 use crate::http_client::{DynHttpClient, HttpClientExt};
@@ -99,11 +99,7 @@ impl Format {
 
     /// Every family's name, for an error message.
     fn names() -> String {
-        Self::ALL
-            .iter()
-            .map(|format| format.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+        Self::ALL.map(Self::as_str).join(", ")
     }
 }
 
@@ -260,6 +256,12 @@ impl ProviderId {
         Self::vendor_selections(vendor).find(|id| id.format() == Some(format))
     }
 
+    /// The declared primary of a dual-family vendor. For any other vendor
+    /// an existing catalog id is already primary.
+    pub(crate) fn declared_primary(vendor: &str) -> Option<Self> {
+        Self::new(vendor, primary(vendor)?)
+    }
+
     /// The id the model catalog files `vendor`'s models under: its
     /// primary selection, or a catalog-only id for a provider the registry
     /// cannot configure (`aws_bedrock`, `vertexai`, `gemini-grpc`, `candle`,
@@ -272,8 +274,7 @@ impl ProviderId {
     /// is reached by its catalog row's, which is the primary unless the row
     /// says otherwise.
     pub fn catalog(vendor: &str) -> Option<Self> {
-        let primary = primary(vendor).and_then(|format| Self::new(vendor, format));
-        primary
+        Self::declared_primary(vendor)
             .or_else(|| Self::vendor_selections(vendor).next())
             .or_else(|| {
                 CATALOG_ONLY
@@ -398,22 +399,18 @@ impl ProviderId {
         let malformed = || SelectionError::Malformed {
             selection: selection.to_owned(),
         };
-        let (vendor, format) = match selection.split_once('/') {
-            Some((_, rest)) if rest.contains('/') => return Err(malformed()),
-            Some((vendor, format)) => (vendor, Some(format)),
-            None => (selection, None),
-        };
-        if vendor.is_empty() {
-            return Err(malformed());
+        match selection.split_once('/') {
+            None if selection.is_empty() => Err(malformed()),
+            None => Self::selection(selection, None),
+            Some((vendor, format)) if vendor.is_empty() || format.contains('/') => Err(malformed()),
+            Some((vendor, format)) => {
+                let family =
+                    Format::named(format).ok_or_else(|| SelectionError::UnknownFormat {
+                        format: format.to_owned(),
+                    })?;
+                Self::selection(vendor, Some(family))
+            }
         }
-        let family = format
-            .map(|format| {
-                Format::named(format).ok_or_else(|| SelectionError::UnknownFormat {
-                    format: format.to_owned(),
-                })
-            })
-            .transpose()?;
-        Self::selection(vendor, family)
     }
 
     /// Build this selection's preset with `api_key`, or `None` for a
@@ -439,13 +436,10 @@ impl ProviderId {
     /// credentials, and for a declared one.
     pub fn api_key_envs(&self) -> Vec<&'static str> {
         match &self.0 {
-            Kind::OpenAi(dialect) => std::iter::once(dialect.api_key_env)
-                .chain(
-                    dialect
-                        .alternate_auth
-                        .map(|alternative| alternative.api_key_env),
-                )
-                .collect(),
+            Kind::OpenAi(dialect) => match dialect.alternate_auth {
+                Some(alt) => vec![dialect.api_key_env, alt.api_key_env],
+                None => vec![dialect.api_key_env],
+            },
             Kind::Anthropic(dialect) => vec![dialect.api_key_env],
             Kind::Gemini => vec![gemini::API_KEY_ENV],
             Kind::CatalogOnly(_) | Kind::Declared(_) => Vec::new(),
@@ -513,6 +507,10 @@ impl ProviderId {
         if let Some(config) = api_key.and_then(|key| self.config(key)) {
             return Ok(config);
         }
+        let catalog_only = |served_by| ConnectError::CatalogOnly {
+            vendor: self.vendor().to_owned(),
+            served_by,
+        };
         let credential = || {
             key_from_env(
                 self.vendor(),
@@ -536,17 +534,11 @@ impl ProviderId {
                 )?,
             ),
             Kind::Gemini => ProviderConfig::Gemini(gemini::GeminiConfig::new(credential()?.0)),
-            Kind::CatalogOnly(provider) => {
-                return Err(ConnectError::CatalogOnly {
-                    vendor: provider.vendor.to_owned(),
-                    served_by: provider.home,
-                });
-            }
-            Kind::Declared(vendor) => {
-                return Err(ConnectError::CatalogOnly {
-                    vendor: vendor.to_owned(),
-                    served_by: "whoever declared it: provide it with `Connector::provide`",
-                });
+            Kind::CatalogOnly(provider) => return Err(catalog_only(provider.home)),
+            Kind::Declared(_) => {
+                return Err(catalog_only(
+                    "whoever declared it: provide it with `Connector::provide`",
+                ));
             }
         })
     }
@@ -1044,11 +1036,7 @@ impl Catalog {
         options: ConnectOptions,
     ) -> Result<DynModel<Completion>, ConnectError> {
         let (provider, model, facts) = match model.into() {
-            ModelSelector::Spec(spec) => (
-                spec.provider,
-                spec.id.as_str(),
-                ModelFacts::new(spec.clone()).with_catalog(self),
-            ),
+            ModelSelector::Spec(spec) => (spec.provider, spec.id.as_str(), self.bind_spec(spec)),
             ModelSelector::Reference(text) => {
                 let reference = Reference::parse(text).ok_or_else(|| ConnectError::Malformed {
                     reference: text.to_owned(),
@@ -1064,37 +1052,22 @@ impl Catalog {
                 )
             }
         };
-        let config = provider
+        let mut config = provider
             .selecting(options.format)?
             .preset(options.api_key)?;
-        let config = match (config, options.account_id) {
-            (ProviderConfig::OpenAi(provider), Some(account_id)) => {
-                ProviderConfig::OpenAi(provider.with_account_id(account_id))
-            }
-            (config, _) => config,
-        };
-        let config = match options.base_url {
-            Some(base_url) => config.with_base_url(base_url),
-            None => config,
-        };
-        let http = match options.http {
-            Some(http) => http,
-            None => shared_http()?,
-        };
+        if let (ProviderConfig::OpenAi(provider), Some(account)) = (&mut config, options.account_id)
+        {
+            provider.account_id = Some(account);
+        }
+        if let Some(base_url) = options.base_url {
+            config = config.with_base_url(base_url);
+        }
+        let http = options
+            .http
+            .or_else(|| Transport::default().shared())
+            .ok_or(ConnectError::NoHttpClient)?;
         Ok(config.completion_model(model, http, facts))
     }
-}
-
-/// The shared reqwest client.
-#[cfg(feature = "reqwest")]
-fn shared_http() -> Result<DynHttpClient, ConnectError> {
-    Ok(rig_reqwest::shared())
-}
-
-/// No shared client without the `reqwest` feature.
-#[cfg(not(feature = "reqwest"))]
-fn shared_http() -> Result<DynHttpClient, ConnectError> {
-    Err(ConnectError::NoHttpClient)
 }
 
 #[cfg(test)]

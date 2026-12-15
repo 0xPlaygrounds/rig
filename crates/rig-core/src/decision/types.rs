@@ -219,9 +219,13 @@ impl ChoiceValue {
 
     /// Convert to a serde JSON value preserving boolean vs string type.
     pub fn to_json_value(&self) -> Value {
+        self.clone().into_json_value()
+    }
+
+    pub(crate) fn into_json_value(self) -> Value {
         match self {
-            Self::Boolean(value) => Value::Bool(*value),
-            Self::String(value) => Value::String(value.clone()),
+            Self::Boolean(value) => Value::Bool(value),
+            Self::String(value) => Value::String(value),
         }
     }
 
@@ -562,19 +566,16 @@ impl DecisionSources {
     // Only run after canonical decoding has accepted the document, including
     // duplicate checks. Never use an evidence read to decide validity.
     fn http(body: Bytes, answers: &[Answer]) -> Option<Self> {
+        let row = |r: &RawValue| body.slice_ref(r.get().as_bytes());
         let rows = if let Ok(tokens) = serde_json::from_slice::<Tokens<Vec<&RawValue>>>(&body) {
-            tokens.answers
+            tokens.answers.into_iter().map(row).collect()
         } else {
             let tokens: Tokens<BTreeMap<String, &RawValue>> = serde_json::from_slice(&body).ok()?;
             answers
                 .iter()
-                .map(|a| tokens.answers.get(a.name()?).copied())
-                .collect::<Option<Vec<_>>>()?
+                .map(|a| tokens.answers.get(a.name()?).copied().map(row))
+                .collect::<Option<_>>()?
         };
-        let rows = rows
-            .into_iter()
-            .map(|r| body.slice_ref(r.get().as_bytes()))
-            .collect();
         Some(Self {
             document: Some(body),
             rows,
@@ -729,8 +730,11 @@ impl CheckedAnswers {
             ));
         }
         let mut positions = BTreeMap::new();
-        for (index, question) in questions.iter().enumerate() {
-            if let Some(name) = question.name()
+        let mut ordered = true;
+        for (index, (question, answer)) in questions.iter().zip(&self.values).enumerate() {
+            let name = question.name();
+            ordered = ordered && name == answer.name();
+            if let Some(name) = name
                 && (name.is_empty() || positions.insert(name, index).is_some())
             {
                 return Err(ProviderError::Response(
@@ -739,7 +743,7 @@ impl CheckedAnswers {
             }
         }
         let all_named = positions.len() == questions.len();
-        if all_named {
+        if all_named && !ordered {
             let position = |a: &Answer| a.name().and_then(|id| positions.get(id).copied());
             if let Some(source) = &mut self.sources {
                 let mut paired: Vec<_> = self.values.drain(..).zip(source.rows.drain(..)).collect();
@@ -754,7 +758,8 @@ impl CheckedAnswers {
         }
         for (question, answer) in questions.iter().zip(&mut self.values) {
             // Mixed batches are positional. Providers may omit an ID, but never substitute one.
-            if (all_named || answer.name().is_some()) && answer.name() != question.name() {
+            let id = answer.name();
+            if !ordered && (all_named || id.is_some()) && id != question.name() {
                 return Err(ProviderError::Response(
                     "response question IDs differ from request".into(),
                 ));
@@ -779,21 +784,18 @@ impl Answer {
             return Ok(());
         };
         // Object keys lose type information. An explicitly declared string always wins.
-        for flag in [true, false] {
-            let boolean = ChoiceValue::Boolean(flag);
-            if !choices.iter().any(|opt| opt.value == boolean) {
+        for (flag, label) in [(true, "true"), (false, "false")] {
+            if !choices.iter().any(|opt| opt.value.as_bool() == Some(flag))
+                || choices.iter().any(|opt| opt.value.as_str() == Some(label))
+            {
                 continue;
             }
-            let label = ChoiceValue::String(flag.to_string());
-            if choices.iter().any(|opt| opt.value == label) {
-                continue;
-            }
-            if *choice == label {
-                *choice = boolean.clone();
+            if choice.as_str() == Some(label) {
+                *choice = flag.into();
             }
             if let Some(dist) = distribution
-                && let Some(p) = dist.remove(&label)
-                && dist.insert(boolean, p).is_some()
+                && let Some(p) = dist.remove(&ChoiceValue::from(label))
+                && dist.insert(flag.into(), p).is_some()
             {
                 return Err(ProviderError::Response(
                     "choice distribution contains duplicate alternatives".into(),
@@ -842,7 +844,16 @@ impl Answer {
     }
 }
 
-pub(super) fn valid_content(value: &Value) -> bool {
+pub(super) fn validate_content(value: Option<&Value>, field: &str) -> Result<(), ProviderError> {
+    if value.is_none_or(valid_content) {
+        return Ok(());
+    }
+    Err(ProviderError::request(format!(
+        "{field} must be a string, object, array, or null"
+    )))
+}
+
+fn valid_content(value: &Value) -> bool {
     matches!(
         value,
         Value::String(_) | Value::Object(_) | Value::Array(_) | Value::Null
@@ -895,11 +906,7 @@ pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
         | Question::Choice { instructions, .. }
         | Question::Score { instructions, .. } => instructions,
     };
-    if !valid_content(instructions) {
-        return Err(ProviderError::request(
-            "question instructions must be a string, object, array, or null",
-        ));
-    }
+    validate_content(Some(instructions), "question instructions")?;
     match question {
         Question::Predicate { criteria, .. } => {
             if let Some(criteria) = criteria
@@ -927,30 +934,18 @@ pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
                 if !seen.insert(&option.value) {
                     return Err(ProviderError::request("choice alternatives must be unique"));
                 }
-                if let Some(description) = &option.description
-                    && !valid_content(description)
-                {
-                    return Err(ProviderError::request(
-                        "choice description must be a string, object, array, or null",
-                    ));
-                }
+                validate_content(option.description.as_ref(), "choice description")?;
             }
             Ok(())
         }
         Question::Score { levels, .. } => {
             validate_level_count(levels.len())?;
-            let mut seen = BTreeSet::new();
-            for level in levels {
-                if !seen.insert(level.value) {
+            // At most ten levels. Check the prefix to keep the first diagnostic in order.
+            for (i, level) in levels.iter().enumerate() {
+                if levels.iter().take(i).any(|old| old.value == level.value) {
                     return Err(ProviderError::request("score level values must be unique"));
                 }
-                if let Some(description) = &level.description
-                    && !valid_content(description)
-                {
-                    return Err(ProviderError::request(
-                        "score description must be a string, object, array, or null",
-                    ));
-                }
+                validate_content(level.description.as_ref(), "score description")?;
             }
             Ok(())
         }
@@ -977,10 +972,7 @@ pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), Provi
                     "choice answer is not among the requested alternatives".into(),
                 ));
             }
-            if distribution
-                .as_ref()
-                .is_some_and(|dist| !dist.keys().all(known))
-            {
+            if !distribution.iter().flat_map(BTreeMap::keys).all(known) {
                 return Err(ProviderError::Response(
                     "choice distribution contains an unknown alternative".into(),
                 ));
@@ -1003,31 +995,27 @@ pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), Provi
                     "score is outside the requested rubric".into(),
                 ));
             }
-            if let Some(dist) = distribution {
-                if dist
-                    .keys()
-                    .any(|k| !levels.iter().any(|level| level.value == *k))
-                {
-                    return Err(ProviderError::Response(
-                        "score distribution contains an unknown level".into(),
-                    ));
-                }
-                if legend.is_some() && dist.len() != levels.len() {
+            let known = |k: &i64| levels.iter().any(|level| level.value == *k);
+            if !distribution.iter().flat_map(BTreeMap::keys).all(known) {
+                return Err(ProviderError::Response(
+                    "score distribution contains an unknown level".into(),
+                ));
+            }
+            if let Some(legend) = legend {
+                if distribution.iter().any(|dist| dist.len() != levels.len()) {
                     return Err(ProviderError::Response(
                         "score levels differ from the requested rubric".into(),
                     ));
                 }
-            }
-            if let Some(legend) = legend
-                && (legend.len() != levels.len()
-                    || levels.iter().enumerate().any(|(idx, level)| {
-                        let fallback = Value::from(level.value);
-                        legend.get(&idx) != Some(level.description.as_ref().unwrap_or(&fallback))
-                    }))
-            {
-                return Err(ProviderError::Response(
-                    "score legend differs from the requested rubric".into(),
-                ));
+                let matches = |(idx, level): (usize, &ScoreLevel)| match &level.description {
+                    Some(desc) => legend.get(&idx) == Some(desc),
+                    None => legend.get(&idx) == Some(&Value::from(level.value)),
+                };
+                if legend.len() != levels.len() || !levels.iter().enumerate().all(matches) {
+                    return Err(ProviderError::Response(
+                        "score legend differs from the requested rubric".into(),
+                    ));
+                }
             }
         }
         _ => {

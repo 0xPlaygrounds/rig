@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::MultipartForm;
 use crate::streaming::Item;
+use crate::telemetry::{GenAiOperation, SpanBuilder};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 
 pub use crate::http_client::framing::{Framing, WireFrame};
@@ -287,10 +288,21 @@ impl<'a> Call<'a> {
         }
     }
 
-    /// Existing call span to reuse instead of creating a new GenAI span, when
-    /// building a secondary attempt or placeholder fold.
-    pub(crate) fn reused_span(&self) -> Option<tracing::Span> {
-        self.reuse_span.clone()
+    /// Share one span with the fold. Secondary attempts reuse the caller's
+    /// span without building another or collecting request content again.
+    pub(crate) fn start_span<'m>(
+        &'m mut self,
+        model: &'m str,
+        default: GenAiOperation,
+        configure: impl FnOnce(SpanBuilder<'m>) -> SpanBuilder<'m>,
+    ) -> tracing::Span {
+        let operation = self.wire.telemetry.map_or(default, |op| op(self.mode));
+        debug_assert_eq!(operation.is_completion(), default.is_completion());
+        let span = self.reuse_span.clone().unwrap_or_else(|| {
+            configure(SpanBuilder::new(self.wire.name, model, operation)).build()
+        });
+        self.instrument(span.clone());
+        span
     }
 
     /// Run the call under `span`: a unary call sends under it and a stream
@@ -359,14 +371,13 @@ pub(crate) mod reply {
         /// The usage the provider reported before the end that no relay
         /// has forwarded yet.
         pub(crate) usage: Option<crate::completion::Usage>,
-        pub(crate) raw: Option<serde_json::Value>,
+        raw: Option<serde_json::Value>,
+        whole: bool,
         /// The response a relayed reply's origin already folded.
         pub(crate) response: Option<Op::Response>,
-        /// What the transport reported: the reply's request id, HTTP status,
-        /// its whole document and its request path.
+        /// The transport's request id, HTTP status and request path.
         pub(crate) request_id: Option<String>,
         pub(crate) status: Option<u16>,
-        pub(crate) document: Option<serde_json::Value>,
         pub(crate) route: String,
         /// What the steps reported for the log, until an item is next asked for.
         pub(crate) notes: Vec<Note>,
@@ -440,13 +451,29 @@ pub(crate) mod reply {
                 end: None,
                 usage: None,
                 raw: None,
+                whole: false,
                 response: None,
                 request_id: None,
                 status: None,
-                document: None,
                 route: String::new(),
                 notes: Vec::new(),
             }
+        }
+
+        /// A whole transport document outranks every decoder or reassembler write.
+        pub(crate) fn set_whole(&mut self, document: serde_json::Value) {
+            self.raw = Some(document);
+            self.whole = true;
+        }
+
+        pub(crate) fn record_raw(&mut self, document: serde_json::Value) {
+            if !self.whole {
+                self.raw = Some(document);
+            }
+        }
+
+        pub(crate) fn raw(&self) -> Option<&serde_json::Value> {
+            self.raw.as_ref()
         }
 
         /// Deliver `item`: an event is absorbed by the fold before
@@ -485,24 +512,24 @@ pub(crate) mod reply {
 
         /// What the driver learned about the reply so far, from `provider`.
         pub(crate) fn reply(&self, provider: &str) -> Reply {
-            reply(
-                provider,
-                self.document.clone().or_else(|| self.raw.clone()),
-                self.request_id.clone(),
-            )
+            reply(provider, self.raw.clone(), self.request_id.clone())
         }
 
-        /// Fold the absorbed reply with the provider's end into the
-        /// response, or return the response a relay's origin folded. A
-        /// reply the provider did not end is [`ProviderError::Truncated`].
-        pub(crate) fn conclude(mut self, provider: &str) -> Result<Op::Response, ProviderError> {
+        /// A failed drain outranks even an end in the same turn. Otherwise
+        /// use the origin's response or fold the provider's end.
+        pub(crate) fn conclude(
+            mut self,
+            provider: &str,
+            drained: Result<(), ProviderError>,
+        ) -> Result<Op::Response, ProviderError> {
+            drained?;
             self.notes.drain(..).for_each(Note::log);
             if let Some(response) = self.response {
                 return Ok(response);
             }
-            let reply = reply(provider, self.document.or(self.raw), self.request_id);
             let end = self.end.ok_or(ProviderError::Truncated)?;
-            self.fold.finish(end, reply)
+            self.fold
+                .finish(end, reply(provider, self.raw, self.request_id))
         }
     }
 
@@ -569,29 +596,6 @@ impl Capabilities {
     pub const fn declaring(mut self, declared: Option<usize>) -> Self {
         self.declared = declared;
         self
-    }
-
-    /// Returns [`ProviderError::MismatchedDimensions`] for the first width
-    /// differing from a positive caller declaration. Otherwise succeeds.
-    pub(crate) fn honour_declaration(
-        &self,
-        provider: &str,
-        widths: impl IntoIterator<Item = usize>,
-    ) -> Result<(), ProviderError> {
-        // Zero is rig's sentinel for an unknown width, never a claim about
-        // one: a model absent from every table this build knows resolves to
-        // it, and treating that as a declaration would fail every reply.
-        let Some(requested) = self.declared.filter(|declared| *declared > 0) else {
-            return Ok(());
-        };
-        let Some(returned) = widths.into_iter().find(|width| *width != requested) else {
-            return Ok(());
-        };
-        Err(ProviderError::MismatchedDimensions {
-            provider: provider.to_owned(),
-            requested,
-            returned,
-        })
     }
 }
 
@@ -797,7 +801,7 @@ impl<Op: Operation<Emit = Free>> Out<'_, Op> {
     /// }
     /// ```
     pub fn raw(&mut self, raw: serde_json::Value) {
-        self.state.raw = Some(raw);
+        self.state.record_raw(raw);
     }
 
     /// One event of the reply.

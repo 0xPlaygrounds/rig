@@ -20,12 +20,14 @@ use crate::live::{
     validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 use crate::message::{ToolChoice, ToolName};
+use crate::providers::internal::{object, set_fields};
 use crate::providers::openai::decisions::{
     Members, decode_response, encode_question, validate_questions,
 };
 use crate::providers::openai::encode_audio_format;
-use crate::providers::openai::realtime::{ResponseItem, parse_provider_error};
-use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choice};
+use crate::providers::openai::realtime::{ParsedProviderError, ResponseItem, parse_provider_error};
+use crate::providers::openai::responses_api::ResponsesToolDefinition;
+use crate::providers::openai::wire::Route;
 
 /// Internal GPT Live–specific session configuration attached to [`super::GptLive`].
 #[derive(Clone, Debug, Default)]
@@ -53,17 +55,17 @@ fn validate_voice(voice: &VoiceId) -> Result<(), SetupError> {
 }
 
 fn session_audio(voice: Option<&VoiceId>, format: Option<AudioFormat>) -> Option<Value> {
-    let mut audio = Map::new();
-    if let Some(format) = format {
-        audio.insert("format".to_owned(), encode_audio_format(format));
-    }
-    if let Some(voice) = voice {
+    let output = voice.map(|voice| {
         let voice = match voice {
             VoiceId::Named(name) => Value::String(name.clone()),
             VoiceId::Custom { id } => json!({"id": id}),
         };
-        audio.insert("output".to_owned(), json!({"voice": voice}));
-    }
+        object! {"voice": voice}
+    });
+    let audio = set_fields([
+        ("format", format.map(encode_audio_format)),
+        ("output", output),
+    ]);
     (!audio.is_empty()).then_some(Value::Object(audio))
 }
 
@@ -322,7 +324,8 @@ fn missing_tool<'a>(names: &'a [ToolName], tools: &[ToolDefinition]) -> Option<&
 }
 
 fn encode_backend_choice(choice: &ToolChoice) -> Result<Value, SetupError> {
-    tool_choice(choice.clone())
+    Route::Responses
+        .tool_choice(choice)
         .map_err(|err| SetupError::new("delegation.tool_choice", "invalid", err.to_string()))
 }
 
@@ -365,48 +368,47 @@ fn encode_backend_tools(
         .collect()
 }
 
+fn reasoning(effort: Option<Value>, summary: Option<Value>) -> Option<Value> {
+    match (effort, summary) {
+        (None, None) => None,
+        (Some(Value::Null), Some(Value::Null)) => Some(Value::Null),
+        (effort, summary) => Some(Value::Object(set_fields([
+            ("effort", effort),
+            ("summary", summary),
+        ]))),
+    }
+}
+
 fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupError> {
-    let mut obj = Map::new();
-    obj.insert("type".to_owned(), Value::String("responses".to_owned()));
-    obj.insert("model".to_owned(), Value::String(backend.model.clone()));
-    if let Some(instructions) = &backend.instructions {
-        obj.insert(
-            "instructions".to_owned(),
-            Value::from(instructions.as_str()),
-        );
-    }
-    if !backend.tools.is_empty() {
-        obj.insert(
-            "tools".to_owned(),
-            Value::Array(encode_backend_tools(&backend.tools, "delegation.tools")?),
-        );
-    }
-    if let Some(choice) = &backend.tool_choice {
-        obj.insert("tool_choice".to_owned(), encode_backend_choice(choice)?);
-    }
-    if let Some(parallel) = backend.parallel_tool_calls {
-        obj.insert("parallel_tool_calls".to_owned(), Value::Bool(parallel));
-    }
-    if let Some(max_tokens) = backend.max_output_tokens {
-        obj.insert("max_output_tokens".to_owned(), json!(max_tokens.get()));
-    }
-    if let Some(tier) = backend.service_tier {
-        obj.insert("service_tier".to_owned(), Value::from(tier.as_str()));
-    }
-    if backend.reasoning.is_some() || backend.reasoning_summary.is_some() {
-        let mut reasoning = Map::new();
-        if let Some(r) = &backend.reasoning {
-            reasoning.insert("effort".to_owned(), Value::from(backend_effort(r)?));
-        }
-        if let Some(summary) = &backend.reasoning_summary {
-            reasoning.insert("summary".to_owned(), Value::String(summary.clone()));
-        }
-        obj.insert("reasoning".to_owned(), Value::Object(reasoning));
-    }
-    if let Some(verbosity) = backend.verbosity {
-        obj.insert("text".to_owned(), json!({"verbosity": verbosity.as_str()}));
-    }
-    Ok(merged(Value::Object(obj), backend.extra.clone()))
+    let tools = (!backend.tools.is_empty())
+        .then(|| encode_backend_tools(&backend.tools, "delegation.tools"))
+        .transpose()?
+        .map(Value::Array);
+    let choice = backend
+        .tool_choice
+        .as_ref()
+        .map(encode_backend_choice)
+        .transpose()?;
+    let effort = backend.reasoning.as_ref().map(backend_effort).transpose()?;
+    let summary = backend.reasoning_summary.clone().map(Value::String);
+    let instructions = backend.instructions.clone().map(Value::String);
+    let parallel = backend.parallel_tool_calls.map(Value::Bool);
+    let tokens = backend.max_output_tokens.map(|n| n.get().into());
+    let tier = backend.service_tier.map(|tier| tier.as_str().into());
+    let text = backend.verbosity.map(|v| object! {"verbosity": v.as_str()});
+    let fields = set_fields([
+        ("type", Some("responses".into())),
+        ("model", Some(backend.model.clone().into())),
+        ("instructions", instructions),
+        ("tools", tools),
+        ("tool_choice", choice),
+        ("parallel_tool_calls", parallel),
+        ("max_output_tokens", tokens),
+        ("service_tier", tier),
+        ("reasoning", reasoning(effort.map(Value::from), summary)),
+        ("text", text),
+    ]);
+    Ok(merged(Value::Object(fields), backend.extra.clone()))
 }
 
 fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Value>, SetupError> {
@@ -422,11 +424,11 @@ fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Val
                 })?;
                 encoded.push(q);
             }
-            Ok(Some(json!({
+            Ok(Some(object! {
                 "type": "decisions",
-                "model": model,
-                "questions": encoded,
-            })))
+                "model": model.as_str(),
+                "questions": Value::Array(encoded),
+            }))
         }
         Delegation::Responses(backend) => encode_responses_backend(backend).map(Some),
     }
@@ -443,33 +445,26 @@ pub(super) fn startup_session<W: LiveWire>(
     input_format: AudioFormat,
 ) -> Result<Value, SetupError> {
     validate_setup_for_wire::<W>(setup, config, input_format)?;
-    let mut session = Map::new();
-    session.insert("model".to_owned(), Value::String(setup.model.clone()));
-    session.insert(
-        "instructions".to_owned(),
-        Value::String(setup.instructions.clone()),
-    );
-    session.insert(
-        "store".to_owned(),
-        Value::Bool(config.store.unwrap_or(false)),
-    );
     // A track's codec is its offer's: the format is named only where audio is in the events.
     let format = (W::AUDIO == AudioRoute::Events).then_some(input_format);
-    if let Some(audio) = session_audio(setup.voice.as_ref(), format) {
-        session.insert("audio".to_owned(), audio);
-    }
-    if let Some(delegation) = encode_delegation(setup, config)? {
-        session.insert("delegation".to_owned(), delegation);
-    }
-    if let Some(perms) = &config.client {
-        let client = json!({
-            "data_channel": {
-                "allowed_client_events": permissions_json(&perms.send),
-                "allowed_server_events": permissions_json(&perms.receive),
-            }
-        });
-        session.insert("client".to_owned(), client);
-    }
+    let session = set_fields([
+        ("model", Some(setup.model.clone().into())),
+        ("instructions", Some(setup.instructions.clone().into())),
+        ("store", Some(config.store.unwrap_or(false).into())),
+        ("audio", session_audio(setup.voice.as_ref(), format)),
+        ("delegation", encode_delegation(setup, config)?),
+        (
+            "client",
+            config.client.as_ref().map(|perms| {
+                object! {
+                    "data_channel": object! {
+                        "allowed_client_events": permissions_json(&perms.send),
+                        "allowed_server_events": permissions_json(&perms.receive),
+                    }
+                }
+            }),
+        ),
+    ]);
     Ok(merged(Value::Object(session), setup.extra.clone()))
 }
 
@@ -477,50 +472,39 @@ pub(super) fn startup_session<W: LiveWire>(
 /// `session.input`, plus any backend history items to queue via
 /// `response.item.create` once the session starts.
 pub(super) fn start_with_history<W: LiveWire>(
-    setup: &LiveSetup,
+    setup: LiveSetup,
     config: &GptConfig,
     input_format: AudioFormat,
 ) -> Result<(Value, Vec<Value>), SetupError> {
-    let mut session = startup_session::<W>(setup, config, input_format)?;
+    let mut session = startup_session::<W>(&setup, config, input_format)?;
+    let encode = |v: &Value| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_owned());
     let mut frontend = Vec::new();
     let mut backend = Vec::new();
-    for item in &setup.history {
+    for item in setup.history {
         match item {
-            HistoryItem::Person(text) => frontend.push(json!({
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": text}],
-            })),
-            HistoryItem::Assistant(text) => frontend.push(json!({
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": text}],
-            })),
+            HistoryItem::Person(text) => frontend.push(message(DecisionItemRole::User, text)),
+            HistoryItem::Assistant(text) => {
+                frontend.push(message(DecisionItemRole::Assistant, text))
+            }
             HistoryItem::ToolCall {
                 id,
                 name,
                 arguments,
-            } => {
-                let args = serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_owned());
-                backend.push(json!({
-                    "type": "function_call",
-                    "call_id": id,
-                    "name": name,
-                    "arguments": args,
-                }));
-            }
-            HistoryItem::ToolResult { id, output, .. } => {
-                let out_str = match output {
-                    Value::String(s) => s.clone(),
-                    other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
-                };
-                backend.push(json!({
-                    "type": "function_call_output",
-                    "call_id": id,
-                    "output": out_str,
-                }));
-            }
-            HistoryItem::Backend(value) => backend.push(value.clone()),
+            } => backend.push(object! {
+                "type": "function_call",
+                "call_id": id,
+                "name": name,
+                "arguments": encode(&arguments),
+            }),
+            HistoryItem::ToolResult { id, output, .. } => backend.push(object! {
+                "type": "function_call_output",
+                "call_id": id,
+                "output": match output {
+                    Value::String(s) => s,
+                    other => encode(&other),
+                },
+            }),
+            HistoryItem::Backend(value) => backend.push(value),
         }
     }
     if !frontend.is_empty()
@@ -529,6 +513,17 @@ pub(super) fn start_with_history<W: LiveWire>(
         obj.insert("input".to_owned(), Value::Array(frontend));
     }
     Ok((session, backend))
+}
+
+fn text_part(role: DecisionItemRole, text: String) -> Value {
+    match role {
+        DecisionItemRole::System | DecisionItemRole::User => Route::Responses.text_part(text),
+        DecisionItemRole::Assistant => object! {"type": "output_text", "text": text},
+    }
+}
+
+fn message(role: DecisionItemRole, text: String) -> Value {
+    object! {"type": "message", "role": role.as_str(), "content": vec![text_part(role, text)]}
 }
 
 #[derive(Default, Deserialize)]
@@ -604,9 +599,8 @@ pub(super) struct ContextAppend<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "type", rename = "decision.item.delete")]
 pub(super) struct DecisionItemDelete<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
     pub(super) client_event_id: &'a str,
     pub(super) item_id: &'a str,
 }
@@ -666,61 +660,51 @@ pub(super) const fn context_channel_event(channel: ContextChannel) -> &'static s
 }
 
 /// Encode a [`DecisionItem`] as a `decision.item.create` wire payload.
-pub(super) fn encode_decision_item(wire_id: &str, item: &DecisionItem) -> Result<Value, LiveError> {
+pub(super) fn encode_decision_item(wire_id: &str, item: DecisionItem) -> Result<Value, LiveError> {
+    let invalid =
+        |value, why| LiveError::Invalid(SetupError::new("decision_item.content", value, why));
     if item.content.is_empty() {
-        return Err(LiveError::Invalid(SetupError::new(
-            "decision_item.content",
+        return Err(invalid(
             "[]",
             "decision item must contain at least one content part",
-        )));
+        ));
     }
-    let text_part_type = match item.role {
-        DecisionItemRole::System | DecisionItemRole::User => "input_text",
-        DecisionItemRole::Assistant => "output_text",
-    };
     let mut parts = Vec::with_capacity(item.content.len());
-    for part in &item.content {
-        match part {
-            DecisionItemPart::Text(text) => {
-                parts.push(json!({"type": text_part_type, "text": text}));
-            }
+    for part in item.content {
+        parts.push(match part {
+            DecisionItemPart::Text(text) => text_part(item.role, text),
             DecisionItemPart::Image { url, detail } => {
                 if item.role == DecisionItemRole::Assistant {
-                    return Err(LiveError::Invalid(SetupError::new(
-                        "decision_item.content",
+                    return Err(invalid(
                         "assistant+image",
                         "assistant decision items support text parts only",
-                    )));
+                    ));
                 }
                 if url.trim().is_empty() {
-                    return Err(LiveError::Invalid(SetupError::new(
+                    return Err(SetupError::new(
                         "decision_item.image_url",
                         "<empty>",
                         "decision item image url must not be empty",
-                    )));
+                    )
+                    .into());
                 }
-                let mut obj = Map::new();
-                obj.insert("type".to_owned(), Value::String("input_image".to_owned()));
-                obj.insert("image_url".to_owned(), Value::String(url.clone()));
-                if let Some(detail) = detail {
-                    obj.insert(
-                        "detail".to_owned(),
-                        Value::String(detail.as_str().to_owned()),
-                    );
-                }
-                parts.push(Value::Object(obj));
+                Value::Object(set_fields([
+                    ("type", Some("input_image".into())),
+                    ("image_url", Some(url.into())),
+                    ("detail", detail.map(|d| d.as_str().into())),
+                ]))
             }
-        }
+        });
     }
-    Ok(json!({
+    Ok(object! {
         "type": "decision.item.create",
         "client_event_id": wire_id,
-        "item": {
+        "item": object! {
             "type": "message",
             "role": item.role.as_str(),
-            "content": parts,
+            "content": Value::Array(parts),
         },
-    }))
+    })
 }
 
 const TYPED_PATCH_DELEGATION_KEYS: &[&str] = &[
@@ -755,19 +739,17 @@ fn patch_object<'a>(
         .ok_or_else(|| SetupError::new(field, json_value_kind(value), why))
 }
 
-fn apply_patch<T>(
-    obj: &mut Map<String, Value>,
-    key: &str,
-    patch: &Patch<T>,
-    encode: impl FnOnce(&T) -> Result<Value, LiveError>,
-) -> Result<(), LiveError> {
-    let encoded = match patch {
-        Patch::Keep => return Ok(()),
-        Patch::Clear => Value::Null,
-        Patch::Set(value) => encode(value)?,
-    };
-    obj.insert(key.to_owned(), encoded);
-    Ok(())
+impl<T> Patch<T> {
+    fn encode(
+        &self,
+        set: impl FnOnce(&T) -> Result<Value, LiveError>,
+    ) -> Result<Option<Value>, LiveError> {
+        match self {
+            Self::Set(value) => set(value).map(Some),
+            Self::Clear => Ok(Some(Value::Null)),
+            Self::Keep => Ok(None),
+        }
+    }
 }
 
 /// Encode a [`SessionPatch`] into the `session` object of a `session.update`
@@ -801,18 +783,14 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
         }
     }
 
-    let mut obj = Map::new();
-    apply_patch(&mut obj, "instructions", &patch.instructions, |s| {
-        Ok(Value::String(s.clone()))
-    })?;
-    apply_patch(&mut obj, "tools", &patch.tools, |tools| {
+    let tools = patch.tools.encode(|tools| {
         for tool in tools {
             validate_tool_object_schema(tool, "tools", false)?;
         }
         let tools = encode_backend_tools(tools, "session_update.tools")?;
         Ok(Value::Array(tools))
     })?;
-    apply_patch(&mut obj, "tool_choice", &patch.tool_choice, |choice| {
+    let choice = patch.tool_choice.encode(|choice| {
         let field = "session_update.tool_choice";
         if let ToolChoice::Specific { function_names } = choice {
             match &patch.tools {
@@ -830,66 +808,47 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
                 }
             }
         }
-        tool_choice(choice.clone())
+        Route::Responses
+            .tool_choice(choice)
             .map_err(|err| SetupError::new(field, format!("{choice:?}"), err.to_string()).into())
     })?;
-    apply_patch(
-        &mut obj,
-        "parallel_tool_calls",
-        &patch.parallel_tool_calls,
-        |&parallel| Ok(Value::Bool(parallel)),
-    )?;
-    apply_patch(
-        &mut obj,
-        "max_output_tokens",
-        &patch.max_output_tokens,
-        |n| Ok(json!(n.get())),
-    )?;
-    apply_patch(&mut obj, "service_tier", &patch.service_tier, |tier| {
-        Ok(Value::from(tier.as_str()))
+    let effort = patch.reasoning.encode(|r| {
+        encode_reasoning_effort(r)
+            .map(Value::from)
+            .map_err(LiveError::Unsupported)
     })?;
-    match (&patch.reasoning, &patch.reasoning_summary) {
-        (Patch::Keep, Patch::Keep) => {}
-        (Patch::Clear, Patch::Clear) => {
-            obj.insert("reasoning".to_owned(), Value::Null);
-        }
-        (reasoning_patch, summary_patch) => {
-            let mut reasoning = Map::new();
-            apply_patch(&mut reasoning, "effort", reasoning_patch, |r| {
-                encode_reasoning_effort(r)
-                    .map(Value::from)
-                    .map_err(LiveError::Unsupported)
-            })?;
-            apply_patch(&mut reasoning, "summary", summary_patch, |summary| {
-                validate_summary(summary, "session_update.reasoning_summary")?;
-                Ok(Value::String(summary.clone()))
-            })?;
-            obj.insert("reasoning".to_owned(), Value::Object(reasoning));
-        }
-    }
-    match patch.verbosity {
-        Patch::Keep => {}
-        Patch::Clear => {
-            obj.insert("text".to_owned(), json!({"verbosity": null}));
-        }
-        Patch::Set(verbosity) => {
-            obj.insert("text".to_owned(), json!({"verbosity": verbosity.as_str()}));
-        }
-    }
-
-    let mut session = Map::new();
-    if !obj.is_empty() {
-        session.insert("delegation".to_owned(), Value::Object(obj));
-    }
-    if let Some(instructions) = &patch.session_instructions {
-        session.insert(
-            "instructions".to_owned(),
-            Value::from(instructions.as_str()),
-        );
-    }
-    if let Some(audio) = session_audio(patch.voice.as_ref(), None) {
-        session.insert("audio".to_owned(), audio);
-    }
+    let summary = patch.reasoning_summary.encode(|s| {
+        validate_summary(s, "session_update.reasoning_summary")?;
+        Ok(Value::String(s.clone()))
+    })?;
+    let instructions = patch
+        .instructions
+        .encode(|s| Ok(Value::String(s.clone())))?;
+    let parallel = patch.parallel_tool_calls.encode(|&p| Ok(p.into()))?;
+    let tokens = patch.max_output_tokens.encode(|n| Ok(n.get().into()))?;
+    let tier = patch.service_tier.encode(|tier| Ok(tier.as_str().into()))?;
+    let verbosity = patch.verbosity.encode(|v| Ok(v.as_str().into()))?;
+    let obj = set_fields([
+        ("instructions", instructions),
+        ("tools", tools),
+        ("tool_choice", choice),
+        ("parallel_tool_calls", parallel),
+        ("max_output_tokens", tokens),
+        ("service_tier", tier),
+        ("reasoning", reasoning(effort, summary)),
+        ("text", verbosity.map(|v| object! {"verbosity": v})),
+    ]);
+    let session = set_fields([
+        (
+            "delegation",
+            (!obj.is_empty()).then_some(Value::Object(obj)),
+        ),
+        (
+            "instructions",
+            patch.session_instructions.clone().map(Value::String),
+        ),
+        ("audio", session_audio(patch.voice.as_ref(), None)),
+    ]);
     Ok(merged(Value::Object(session), patch.extra.clone()))
 }
 
@@ -953,14 +912,13 @@ pub(super) fn decode_usage_event(
             let detail = details.and_then(|d| d.get(key)).and_then(Value::as_u64);
             detail.or_else(|| flat(fallback))
         };
-        let input = obj
-            .get("input_token_details")
-            .or_else(|| obj.get("input_tokens_details"))
-            .and_then(Value::as_object);
-        let output = obj
-            .get("output_token_details")
-            .or_else(|| obj.get("output_tokens_details"))
-            .and_then(Value::as_object);
+        let details = |key: &str, alias: &str| {
+            obj.get(key)
+                .or_else(|| obj.get(alias))
+                .and_then(Value::as_object)
+        };
+        let input = details("input_token_details", "input_tokens_details");
+        let output = details("output_token_details", "output_tokens_details");
         Some(LiveUsage {
             input_tokens: flat("input_tokens"),
             output_tokens: flat("output_tokens"),
@@ -983,10 +941,7 @@ pub(super) fn decode_usage_event(
         Some(ContextFill { ratio })
     });
 
-    if usage.is_none() && context.is_none() {
-        return None;
-    }
-    Some((usage.unwrap_or_default(), context))
+    (usage.is_some() || context.is_some()).then(|| (usage.unwrap_or_default(), context))
 }
 
 /// A trigger describes why a decision ran, not which evaluation finished.
@@ -1007,9 +962,7 @@ pub(super) enum DecodedDecision {
     Failed {
         id: DecisionId,
         // Only local decode failures lack a provider code.
-        code: Option<String>,
-        message: String,
-        param: Option<String>,
+        error: ParsedProviderError,
     },
     Ignore,
 }
@@ -1072,33 +1025,31 @@ fn decode_decision_source(
         return None;
     }
     let lookup = |key: &str| field(outer, key).or_else(|| field(inner?, key));
-    if let Some(src) =
-        lookup("source").and_then(|s| serde_json::from_str::<Members<&RawValue>>(s.get()).ok())
+    let source = lookup("source");
+    if let Some(src) = source.and_then(|s| serde_json::from_str::<Members<&RawValue>>(s.get()).ok())
     {
         if repeated(&src, &["type", "event", "event_id"]) {
             return None;
         }
         let kind = non_empty_str(&src, "type")?;
-        let event = non_empty_str(&src, "event")
-            .or_else(|| non_empty_str(&src, "event_id"))
-            .unwrap_or_else(|| kind.clone());
-        return classify_decision_source(&kind, event);
+        let event = non_empty_str(&src, "event").or_else(|| non_empty_str(&src, "event_id"));
+        return classify_decision_source(kind, event);
     }
     let kind = lookup("source_event_type")
         .or_else(|| lookup("source_type"))
-        .or_else(|| lookup("source"))
+        .or(source)
         .and_then(raw_string)?;
     let event = lookup("source_event_id")
         .or_else(|| lookup("source_event"))
         .or_else(|| lookup("event_id"))
         .and_then(raw_string)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| kind.clone());
-    classify_decision_source(&kind, event)
+        .filter(|s| !s.is_empty());
+    classify_decision_source(kind, event)
 }
 
-fn classify_decision_source(kind: &str, event: String) -> Option<DecisionSource> {
+fn classify_decision_source(kind: String, event: Option<String>) -> Option<DecisionSource> {
     let lower = kind.to_ascii_lowercase();
+    let event = event.unwrap_or(kind);
     if lower == "input" || lower.starts_with("input_") || lower.contains("input_transcript") {
         Some(DecisionSource::InputTranscript { event })
     } else if lower == "output"
@@ -1134,9 +1085,12 @@ fn decode_decision_failure(id: DecisionId, obj: &Members<&RawValue>) -> DecodedD
     };
     DecodedDecision::Failed {
         id,
-        code: code.or_else(|| Some("decision_failed".to_owned())),
-        message: message.unwrap_or_else(|| "decision failed".to_owned()),
-        param,
+        error: ParsedProviderError {
+            code: code.or_else(|| Some("decision_failed".to_owned())),
+            message: message.unwrap_or_else(|| "decision failed".to_owned()),
+            param,
+            ..Default::default()
+        },
     }
 }
 
@@ -1144,9 +1098,10 @@ impl DecodedDecision {
     fn decode_error(id: DecisionId, error: impl ToString) -> Self {
         Self::Failed {
             id,
-            code: None,
-            message: error.to_string(),
-            param: None,
+            error: ParsedProviderError {
+                message: error.to_string(),
+                ..Default::default()
+            },
         }
     }
 }

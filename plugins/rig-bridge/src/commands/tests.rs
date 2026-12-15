@@ -335,9 +335,7 @@ fn drain_signals_emits_notice_and_releases_keep_running_holder() {
     let agent = app.world_mut().spawn_empty().id();
     let holder = app.world_mut().spawn(KeepRunning).id();
     let _ = tx.send(BridgeSignal::Notice {
-        agent: Some(agent),
-        warn: false,
-        text: "usage report".to_owned(),
+        notice: Notice::info(agent, "usage report"),
         release: Some(holder),
     });
     app.update();
@@ -354,7 +352,6 @@ fn drain_signals_emits_notice_and_releases_keep_running_holder() {
 
 #[tokio::test]
 async fn format_status_footer_lists_all_four_subcommands() {
-    let (tx, _rx) = mpsc::unbounded_channel();
     let root = std::env::temp_dir().join(format!("rig-bridge-status-{}", std::process::id()));
     let bridge = Arc::new(crate::session::Bridge::new(
         tokio::runtime::Handle::current(),
@@ -366,9 +363,7 @@ async fn format_status_footer_lists_all_four_subcommands() {
     ));
     let handle = super::BridgeHandle {
         bridge,
-        processes: Processes::default(),
         installed: Vec::new(),
-        signals: tx,
     };
     let status = super::format_status(&handle);
     let footer = status.lines().last().unwrap_or_default();

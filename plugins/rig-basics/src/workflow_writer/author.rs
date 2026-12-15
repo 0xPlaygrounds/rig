@@ -6,7 +6,7 @@ use rig_harness::prelude::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::RUN;
+use super::REQUIRED_TOOLS;
 use super::build::{Checked, Work};
 use super::draft::{Draft, base};
 use crate::reload::ReloadStatus;
@@ -66,26 +66,32 @@ pub(super) fn add(app: &mut App) {
         .add_observer(answered);
 }
 
-fn fail(commands: &mut Commands, call: Entity, error: impl ToString) {
+fn fail(commands: &mut Commands, call: Entity, error: impl Into<String>) {
     commands
         .entity(call)
-        .try_insert_if_new(Outcome::refused(error.to_string()));
+        .try_insert_if_new(Outcome::refused(error));
 }
 
-fn ask(
-    commands: &mut Commands,
-    agent: Entity,
-    call: Entity,
-    work: Work,
-    title: &str,
-    detail: &str,
-) {
-    let package = work.package();
-    let mut body = format!("{detail}\n{}", package.preview());
-    if let Work::Check(_, examples) = &work {
-        body.push_str("\nSynthetic inputs and replies:\n");
-        body.push_str(&String::from_utf8_lossy(examples));
-    }
+fn ask(commands: &mut Commands, agent: Entity, call: Entity, work: Work) {
+    let (package, title, body) = match &work {
+        Work::Check(package, examples) => (
+            package,
+            "Compile and test native Rust",
+            format!(
+                "This executes native code with synthetic worker replies. It does not install the workflow.\n{}\nSynthetic inputs and replies:\n{examples}",
+                package.preview()
+            ),
+        ),
+        Work::Stage(checked) => (
+            &checked.package,
+            "Install and reload",
+            format!(
+                "{} synthetic examples passed. Select this version in [plugins] for this home after a successful reload, replacing any previous version of this workflow. It will be available to the main agent via run_workflow. Resume the current request after reload.\n{}",
+                checked.examples,
+                checked.package.preview()
+            ),
+        ),
+    };
     let request = Ask::new(format!("{title} `{}`?", package.name))
         .body(body)
         .choice("deny", "Deny")
@@ -109,40 +115,26 @@ fn write(
     mut commands: Commands,
 ) {
     let (call, agent) = (called.call, called.agent);
+    let mut refuse = |why: String| fail(&mut commands, call, why);
     if main_agent(&main) != Some(agent) || harness_protocol::launcher().is_none() {
-        return fail(
-            &mut commands,
-            call,
-            "Only the main agent under the Rig launcher may author workflows",
-        );
+        return refuse("Only the main agent under the Rig launcher may author workflows".into());
     }
     let package = match called.args.package(&home.0) {
         Ok(value) => value,
-        Err(error) => return fail(&mut commands, call, error),
+        Err(error) => return refuse(error.to_string()),
     };
-    let examples = match serde_json::to_vec(&called.args.examples) {
-        Ok(bytes) if bytes.len() <= 128 * 1024 => bytes,
-        Ok(_) => return fail(&mut commands, call, "Examples exceed 128 KiB"),
-        Err(error) => return fail(&mut commands, call, error),
+    let examples = match serde_json::to_string(&called.args.examples) {
+        Ok(text) if text.len() <= 128 * 1024 => text,
+        Ok(_) => return refuse("Examples exceed 128 KiB".into()),
+        Err(error) => return refuse(error.to_string()),
     };
     let work = Work::Check(package, examples);
     if trust.trust_native_checks {
         work.start(call, &home.0, &processes, &wake, &mut commands);
     } else if answerers.can_answer(Some(agent)) {
-        ask(
-            &mut commands,
-            agent,
-            call,
-            work,
-            "Compile and test native Rust",
-            "This executes native code with synthetic worker replies. It does not install the workflow.",
-        );
+        ask(&mut commands, agent, call, work);
     } else {
-        fail(
-            &mut commands,
-            call,
-            "Native execution needs a person to approve this revision",
-        );
+        refuse("Native execution needs a person to approve this revision".into());
     }
 }
 
@@ -156,69 +148,36 @@ fn activate(
     mut commands: Commands,
 ) {
     let (agent, call) = (called.agent, called.call);
+    let mut refuse = |why: String| fail(&mut commands, call, why);
     if main_agent(&main) != Some(agent) || !answerers.can_answer(Some(agent)) {
-        return fail(
-            &mut commands,
-            call,
-            "Activation needs the main agent and a person to approve it",
-        );
+        return refuse("Activation needs the main agent and a person to approve it".into());
     }
     if !matches!(
         status.as_deref(),
         Some(ReloadStatus::Idle | ReloadStatus::Failed)
     ) {
-        return fail(
-            &mut commands,
-            call,
-            "Reload is unavailable or already pending",
-        );
+        return refuse("Reload is unavailable or already pending".into());
     }
     let Ok((checked, access)) = checked.get(agent) else {
-        return fail(&mut commands, call, "No passing check in this conversation");
+        return refuse("No passing check in this conversation".into());
     };
-    if let Some(tool) = [RUN, "task", "read"]
-        .into_iter()
-        .find(|name| !access.allows(name))
-    {
-        return fail(
-            &mut commands,
-            call,
-            format!("Activation requires `{tool}` access"),
-        );
+    if let Some(tool) = REQUIRED_TOOLS.into_iter().find(|name| !access.allows(name)) {
+        return refuse(format!("Activation requires `{tool}` access"));
     }
     let package = &checked.package;
     if called.args.revision != package.revision.as_str() {
-        return fail(&mut commands, call, "Not the latest checked revision");
+        return refuse("Not the latest checked revision".into());
     }
     if let Err(error) = package.verify(&home.0) {
-        return fail(&mut commands, call, error);
+        return refuse(error.to_string());
     }
     let Ok(settings) = config::SettingsFile::read(&home.0.settings()) else {
-        return fail(&mut commands, call, "Could not check active settings");
+        return refuse("Could not check active settings".into());
     };
     if base(&settings) != checked.settings {
-        return fail(
-            &mut commands,
-            call,
-            "Settings changed. Check the workflow again.",
-        );
+        return refuse("Settings changed. Check the workflow again.".into());
     }
-    let count = checked
-        .evidence
-        .get("cases")
-        .and_then(serde_json::Value::as_array)
-        .map_or(0, Vec::len);
-    let detail = format!(
-        "{count} synthetic examples passed. Select this version in [plugins] for this home after a successful reload, replacing any previous version of this workflow. It will be available to the main agent via run_workflow. Resume the current request after reload."
-    );
-    ask(
-        &mut commands,
-        agent,
-        call,
-        Work::Stage(checked.clone()),
-        "Install and reload",
-        &detail,
-    );
+    ask(&mut commands, agent, call, Work::Stage(checked.clone()));
 }
 
 fn answered(

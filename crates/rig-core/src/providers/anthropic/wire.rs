@@ -21,8 +21,8 @@ use crate::wire::{Body, Capabilities, Descriptor, Encoded, Framing, Mode, Secret
 use serde::{Deserialize, Serialize};
 
 use super::completion::{
-    CacheTtl, default_max_tokens_for_model, document_source, image_source,
-    rejects_forced_tool_choice,
+    CacheTtl, FINE_GRAINED_TOOL_STREAMING_BETA, THINKING_BINDING_BETA,
+    default_max_tokens_for_model, document_source, image_source, rejects_forced_tool_choice,
 };
 use super::streaming::MessagesDecoder;
 
@@ -489,18 +489,6 @@ impl AnthropicConfig {
             builder.header("anthropic-beta", betas.join(","))
         }
     }
-
-    /// The configured `anthropic-beta` flags, then each of `extra` not
-    /// among them.
-    fn betas_with(&self, extra: impl IntoIterator<Item = &'static str>) -> Vec<String> {
-        let mut betas = self.betas.clone();
-        for extra in extra {
-            if !betas.iter().any(|beta| beta == extra) {
-                betas.push(extra.to_owned());
-            }
-        }
-        betas
-    }
 }
 
 /// Trim the suffixes a user may paste from the API docs, so a base URL that
@@ -678,23 +666,26 @@ impl Messages {
         mode: Mode,
         envelope: impl FnOnce(Prepared) -> Result<http::Request<Body>, EncodeError>,
     ) -> Result<Encoded, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
+        let body = super::completion::body(self, &request, mode)?;
+        let binding = body
+            .get("thinking")
+            .and_then(|thinking| thinking.get("block_binding"))
+            .is_some_and(serde_json::Value::is_object);
         let fine_grained = !request.tools.is_empty()
             && self.tool_input_streaming == ToolInputStreaming::BetaHeader;
-        let body = super::completion::body(self, &request, mode)?;
-        let betas = [
-            body.get("thinking")
-                .and_then(|thinking| thinking.get("block_binding"))
-                .is_some_and(serde_json::Value::is_object)
-                .then_some(super::completion::THINKING_BINDING_BETA),
-            fine_grained.then_some(super::completion::FINE_GRAINED_TOOL_STREAMING_BETA),
-        ]
-        .into_iter()
-        .flatten();
+        let mut betas = self.provider.betas.clone();
+        for (needed, flag) in [
+            (binding, THINKING_BINDING_BETA),
+            (fine_grained, FINE_GRAINED_TOOL_STREAMING_BETA),
+        ] {
+            if needed && !betas.iter().any(|beta| beta == flag) {
+                betas.push(flag.to_owned());
+            }
+        }
         let request = envelope(Prepared {
-            model,
+            model: request.model.unwrap_or_else(|| self.model.clone()),
             body,
-            betas: self.provider.betas_with(betas),
+            betas,
         })?;
         Ok(Encoded::new(
             request,
@@ -813,18 +804,17 @@ impl crate::completion::ReplayTarget for Messages {
     /// them, or for a model the catalog does not list each dialect's
     /// documented vision naming.
     fn accepts(&self, model: &str) -> crate::completion::Accepts {
-        let rule: Option<fn(&str) -> bool> = match self.provider.dialect.name {
-            name if name == ANTHROPIC.name => None,
-            name if name == ZAI.name => Some(crate::providers::zai::reads_images),
-            name if name == MOONSHOT.name => Some(crate::providers::moonshot::reads_images),
-            name if name == MINIMAX.name => Some(crate::providers::minimax::reads_images),
-            name if name == XIAOMIMIMO.name => Some(crate::providers::xiaomimimo::reads_images),
-            _ => Some(|_| true),
+        use crate::providers::{minimax, moonshot, xiaomimimo, zai};
+        let provider = self.provider.dialect.name;
+        let fallback = |model: &str| match provider {
+            zai::PROVIDER_NAME => zai::reads_images(model),
+            moonshot::PROVIDER_NAME => moonshot::reads_images(model),
+            minimax::PROVIDER_NAME => minimax::reads_images(model),
+            xiaomimimo::PROVIDER_NAME => xiaomimimo::reads_images(model),
+            _ => true,
         };
-        let images = rule.is_none_or(|rule| {
-            self.facts
-                .reads_images_or(self.provider.dialect.name, model, rule)
-        });
+        let images =
+            provider == ANTHROPIC.name || self.facts.reads_images_or(provider, model, fallback);
         crate::completion::Accepts {
             user_images: images,
             assistant_images: false,

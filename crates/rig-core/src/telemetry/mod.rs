@@ -369,15 +369,9 @@ impl<'a> SpanBuilder<'a> {
             }
         };
         if self.operation.is_completion() {
-            self.record_streaming(&span);
+            record_if_some(&span, "gen_ai.request.stream", self.streaming);
         }
         span
-    }
-
-    fn record_streaming(&self, span: &tracing::Span) {
-        if let Some(streaming) = self.streaming {
-            span.record("gen_ai.request.stream", streaming);
-        }
     }
 
     /// The current span, enriched with this request, when it is a conforming
@@ -397,10 +391,12 @@ impl<'a> SpanBuilder<'a> {
         current.record("gen_ai.operation.name", self.operation.as_str());
         current.record("gen_ai.provider.name", self.provider);
         current.record("gen_ai.request.model", self.request_model);
-        self.record_streaming(&current);
-        if let Some(system_instructions) = self.system_instructions.as_deref() {
-            current.record("gen_ai.system_instructions", system_instructions);
-        }
+        record_if_some(&current, "gen_ai.request.stream", self.streaming);
+        record_if_some(
+            &current,
+            "gen_ai.system_instructions",
+            self.system_instructions.as_deref(),
+        );
         Some(current)
     }
 }
@@ -647,34 +643,34 @@ pub fn record_model_output(span: &tracing::Span, content: &[AssistantContent], e
 /// when it encodes the request. Records nothing when the request has no tools.
 pub fn record_tool_definitions(span: &tracing::Span, request: &CompletionRequest, enabled: bool) {
     record_content(span, enabled, "gen_ai.tool.definitions", || {
-        let functions = request.tools.iter().map(|tool| {
-            serde_json::json!({
+        let mut definitions = Vec::with_capacity(request.tools.len());
+        for tool in &request.tools {
+            definitions.push(serde_json::json!({
                 "type": "function",
                 "name": tool.name.as_str(),
                 "description": tool.description,
                 "parameters": tool.parameters,
-            })
-        });
-        let hosted = crate::completion::history::raw_tools(request)
+            }));
+        }
+        for tool in crate::completion::history::raw_tools(request)
             .iter()
             .filter_map(serde_json::Value::as_object)
-            .flat_map(|tool| {
-                let kinds: Vec<&str> = match (tool.get("type"), tool.get("name")) {
-                    (Some(kind), _) => kind.as_str().into_iter().collect(),
-                    (None, Some(_)) => vec!["function"],
-                    (None, None) => tool.keys().map(String::as_str).collect(),
-                };
-                kinds.into_iter().map(move |kind| {
-                    let name = [
-                        tool.get("name"),
-                        tool.get(kind).and_then(|body| body.get("name")),
-                    ]
-                    .into_iter()
-                    .find_map(|name| name?.as_str());
-                    serde_json::json!({ "type": kind, "name": name.unwrap_or(kind) })
-                })
-            });
-        let definitions: Vec<_> = functions.chain(hosted).collect();
+        {
+            let mut add = |kind: &str| {
+                let name = tool
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| tool.get(kind)?.get("name")?.as_str())
+                    .unwrap_or(kind);
+                definitions.push(serde_json::json!({ "type": kind, "name": name }));
+            };
+            match tool.get("type") {
+                Some(serde_json::Value::String(kind)) => add(kind),
+                Some(_) => {}
+                None if tool.contains_key("name") => add("function"),
+                None => tool.keys().for_each(|key| add(key)),
+            }
+        }
         (!definitions.is_empty()).then_some(definitions)
     });
 }
@@ -688,12 +684,10 @@ pub trait SpanCombinator {
     fn record_response(&self, response_id: Option<&str>, model: Option<&str>, usage: &Usage);
 }
 
-// A missing counter leaves its field unset. A reported zero is recorded.
-fn record_counts(span: &tracing::Span, counts: &[(&str, Option<u64>)]) {
-    for &(field, value) in counts {
-        if let Some(value) = value {
-            span.record(field, value);
-        }
+// Absent fields must not trigger subscriber callbacks. A reported zero is recorded.
+fn record_if_some(span: &tracing::Span, field: &str, value: Option<impl tracing::field::Value>) {
+    if let Some(value) = value {
+        span.record(field, value);
     }
 }
 
@@ -703,38 +697,30 @@ impl SpanCombinator for tracing::Span {
             return;
         }
 
-        record_counts(
-            self,
-            &[
-                ("gen_ai.usage.input_tokens", usage.input_tokens),
-                ("gen_ai.usage.output_tokens", usage.output_tokens),
-                (
-                    "gen_ai.usage.cache_read.input_tokens",
-                    usage.cached_input_tokens,
-                ),
-                (
-                    "gen_ai.usage.cache_creation.input_tokens",
-                    usage.cache_creation_input_tokens,
-                ),
-                (
-                    "gen_ai.usage.tool_use_prompt_tokens",
-                    usage.tool_use_prompt_tokens,
-                ),
-                ("gen_ai.usage.reasoning_tokens", usage.reasoning_tokens),
-            ],
+        let count = |field: &str, value| record_if_some(self, field, value);
+        count("gen_ai.usage.input_tokens", usage.input_tokens);
+        count("gen_ai.usage.output_tokens", usage.output_tokens);
+        count(
+            "gen_ai.usage.cache_read.input_tokens",
+            usage.cached_input_tokens,
         );
+        count(
+            "gen_ai.usage.cache_creation.input_tokens",
+            usage.cache_creation_input_tokens,
+        );
+        count(
+            "gen_ai.usage.tool_use_prompt_tokens",
+            usage.tool_use_prompt_tokens,
+        );
+        count("gen_ai.usage.reasoning_tokens", usage.reasoning_tokens);
     }
 
     fn record_response(&self, response_id: Option<&str>, model: Option<&str>, usage: &Usage) {
         if self.is_disabled() {
             return;
         }
-        if let Some(id) = response_id {
-            self.record("gen_ai.response.id", id);
-        }
-        if let Some(model) = model {
-            self.record("gen_ai.response.model", model);
-        }
+        record_if_some(self, "gen_ai.response.id", response_id);
+        record_if_some(self, "gen_ai.response.model", model);
         self.record_token_usage(usage);
     }
 }

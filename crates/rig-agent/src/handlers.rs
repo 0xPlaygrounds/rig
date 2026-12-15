@@ -154,6 +154,32 @@ impl Table {
     fn descriptors(&self) -> Vec<HandlerDescriptor> {
         self.handlers.values().map(|(_, d)| (**d).clone()).collect()
     }
+
+    /// Recheck the registered kind at dispatch: a replacement may serve a
+    /// different custom kind under the same key.
+    fn lookup(&self, key: &HandlerKey, kind: &EffectKind) -> Result<ErasedHandler, ErrorReport> {
+        let (handler, descriptor) = self
+            .handlers
+            .get(key)
+            .ok_or_else(|| handler_unavailable(key))?;
+        if let EffectKind::Custom { kind: wanted, .. } = kind
+            && !handler.checks_requests()
+        {
+            let served = match &descriptor.family {
+                FamilyDescriptor::Custom { kind } if **kind == **wanted => {
+                    return Ok(handler.clone());
+                }
+                FamilyDescriptor::Custom { kind } => format!("the custom kind `{kind}`"),
+                other => format!("the {} family", other.family()),
+            };
+            return Err(ErrorReport::new(
+                ErrorKind::HandlerUnavailable,
+                format!("handler `{key}` serves {served}, not the custom kind `{wanted}`"),
+            )
+            .with_retryable(false));
+        }
+        Ok(handler.clone())
+    }
 }
 
 impl std::fmt::Debug for Handlers {
@@ -306,38 +332,6 @@ impl Handlers {
         EffectId::from_raw(self.shared.next_id.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
-    /// The handler under `key` and the recorder, read under one lock. A
-    /// custom `kind` that differs from the registered descriptor (unless the
-    /// handler [checks requests](Serve::checks_requests) itself) is refused
-    /// here, so a handle bound before a replacement cannot reach a handler of
-    /// another kind.
-    fn lookup(
-        &self,
-        key: &HandlerKey,
-        kind: &EffectKind,
-    ) -> Result<(ErasedHandler, Option<Arc<dyn Recorder + Send + Sync>>), ErrorReport> {
-        let table = self.read();
-        let (handler, descriptor) = table
-            .handlers
-            .get(key)
-            .ok_or_else(|| handler_unavailable(key))?;
-        if let EffectKind::Custom { kind: wanted, .. } = kind
-            && !handler.checks_requests()
-            && !matches!(&descriptor.family, FamilyDescriptor::Custom { kind } if **kind == **wanted)
-        {
-            let served = match &descriptor.family {
-                FamilyDescriptor::Custom { kind } => format!("the custom kind `{kind}`"),
-                other => format!("the {} family", other.family()),
-            };
-            return Err(ErrorReport::new(
-                ErrorKind::HandlerUnavailable,
-                format!("handler `{key}` serves {served}, not the custom kind `{wanted}`"),
-            )
-            .with_retryable(false));
-        }
-        Ok((handler.clone(), table.recorder.clone()))
-    }
-
     /// The dispatch `id` of `kind`, with the scopes it is served with and,
     /// when the table records, its record begun and the recorder.
     fn open(
@@ -347,10 +341,13 @@ impl Handlers {
         kind: &EffectKind,
         beside: Beside,
     ) -> Result<OpenedDispatch, ErrorReport> {
-        let (handler, recorder) = match &beside.handler {
-            Some(handler) => (handler.clone(), self.read().recorder.clone()),
-            None => self.lookup(key, kind)?,
+        let table = self.read();
+        let handler = match beside.handler {
+            Some(pinned) => pinned,
+            None => table.lookup(key, kind)?,
         };
+        let recorder = table.recorder.clone();
+        drop(table);
         let mut dispatch = Dispatch::new(id, kind.streams());
         #[cfg(not(target_family = "wasm"))]
         {
@@ -700,27 +697,20 @@ impl<F: Family> Handle<F> {
 }
 
 impl Handle<CompletionRequest> {
-    fn family(&self) -> Option<(ModelRef, ProviderCapabilities)> {
-        match &self.snapshot().family {
-            FamilyDescriptor::Completion {
-                model,
-                capabilities,
-            } => Some((model.clone(), *capabilities)),
-            _ => None,
-        }
-    }
-
     /// The capability snapshot the handler advertises now.
     pub fn capabilities(&self) -> ProviderCapabilities {
-        self.family()
-            .map(|(_, capabilities)| capabilities)
-            .unwrap_or_default()
+        match &self.snapshot().family {
+            FamilyDescriptor::Completion { capabilities, .. } => *capabilities,
+            _ => ProviderCapabilities::default(),
+        }
     }
 
     /// The model's label as the handler advertises it now.
     pub fn label(&self) -> ModelRef {
-        self.family()
-            .map_or_else(|| ModelRef::new(self.key().as_str()), |(model, _)| model)
+        match &self.snapshot().family {
+            FamilyDescriptor::Completion { model, .. } => model.clone(),
+            _ => ModelRef::new(self.key().as_str()),
+        }
     }
 
     /// A unary completion.

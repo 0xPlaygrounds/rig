@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 use rig_core::json_utils::Lenient;
 use rig_core::wire::document::Reassemble;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
-use super::{Open, Projection, member};
+use super::{Open, Projection, field, member};
 use crate::completion::ConverseFrame;
 
 /// A null only fills an absent key. Only event envelopes carry padding.
@@ -29,7 +29,7 @@ impl Open {
     /// The block a `contentBlockStart` opens.
     fn started(kind: &str, body: &Value) -> Self {
         if kind == "toolUse" {
-            return Self::call(body);
+            return Self::call(body, String::new());
         }
         let fields = body.as_object().cloned().unwrap_or_default();
         match kind {
@@ -130,7 +130,7 @@ impl Reassemble<ConverseFrame> for ConverseOutput {
         }
         let mut document = Map::new();
         if !message.is_empty() {
-            document.insert("output".to_owned(), json!({ "message": message }));
+            document.insert("output".to_owned(), field("message", message));
         }
         document.extend(self.top);
         if document.is_empty() {

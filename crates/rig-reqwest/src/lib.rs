@@ -168,11 +168,6 @@ fn with_bundled_roots(
     Ok(client)
 }
 
-/// The error every send on an unbuilt client reports.
-fn unbuilt(error: &Arc<reqwest::Error>) -> Error {
-    Error::permanent(TransportBuildError(Arc::clone(error)))
-}
-
 impl From<reqwest::Client> for ReqwestClient {
     fn from(client: reqwest::Client) -> Self {
         Self(Built::Client(Arc::new(client)))
@@ -250,22 +245,18 @@ fn into_response(
     if expected.is_some_and(|url| response.url() != &url) {
         return Err(Error::permanent("redirect refused for no-redirect request"));
     }
-    let mut res = Response::builder().status(response.status());
+    let mut reply = Response::new(());
+    *reply.status_mut() = response.status();
+    *reply.headers_mut() = std::mem::take(response.headers_mut());
     #[cfg(not(target_family = "wasm"))]
     {
-        res = res.version(response.version());
+        *reply.version_mut() = response.version();
     }
-    if let Some(headers) = res.headers_mut() {
-        *headers = std::mem::take(response.headers_mut());
-    }
-    use futures::StreamExt;
-    let stream = response
-        .bytes_stream()
-        .map(|chunk| chunk.map_err(from_reqwest));
+    use futures::TryStreamExt;
+    let stream = response.bytes_stream().map_err(from_reqwest);
     #[cfg(not(target_family = "wasm"))]
     let stream = rig_http::runtime::bind_stream(stream)?;
-    res.body(ResponseBody::stream(stream))
-        .map_err(Error::Protocol)
+    Ok(reply.map(|()| ResponseBody::stream(stream)))
 }
 
 /// A part's content type was not a MIME type reqwest would accept.
@@ -327,7 +318,9 @@ impl HttpClientExt for ReqwestClient {
         send_with(req, |parts, body, no_redirects| {
             let client = match &self.0 {
                 Built::Shared(client) | Built::Client(client) => client,
-                Built::Failed(error) => return Err(unbuilt(error)),
+                Built::Failed(error) => {
+                    return Err(Error::permanent(TransportBuildError(error.clone())));
+                }
             };
             #[cfg(not(target_family = "wasm"))]
             let follow =

@@ -181,7 +181,7 @@ fn fields<const N: usize>(items: [(&str, Value); N]) -> Map<String, Value> {
         .collect()
 }
 
-fn object<const N: usize>(items: [(&str, Value); N]) -> Value {
+pub(crate) fn object<const N: usize>(items: [(&str, Value); N]) -> Value {
     Value::Object(fields(items))
 }
 

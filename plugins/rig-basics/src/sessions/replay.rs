@@ -27,7 +27,7 @@ use rig_ecs::restore::project_session;
 use rig_harness::harness_protocol::end::FailCode;
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::prelude::{AppCliExt, Exit, ExitReason, Front, Invoked, RigHome, StoreOpener};
-use rig_memory::{Files, MemoryStore, Session, SessionError, Store, excerpt};
+use rig_memory::{BLOBS, Files, MemoryStore, Session, SessionError, Store, check_name, excerpt};
 use serde::{Deserialize, Serialize};
 
 /// The command that users invoke.
@@ -119,33 +119,23 @@ pub struct AgentState {
     pub last_message: Option<String>,
 }
 
-/// What the command reads from the app.
-#[derive(bevy_ecs::system::SystemParam)]
-struct Sources<'w> {
-    invoked: Option<Res<'w, Invoked>>,
-    home: Option<Res<'w, RigHome>>,
-    stores: Option<Res<'w, StoreOpener>>,
-    registry: Option<Res<'w, AppTypeRegistry>>,
-    keys: Option<Res<'w, SavedKeys>>,
-}
-
 /// Runs the command, prints what it made and exits with its status.
-fn replay_command(sources: Sources, mut commands: Commands) {
-    let words = (sources.invoked.as_ref())
+fn replay_command(
+    invoked: Option<Res<Invoked>>,
+    home: Option<Res<RigHome>>,
+    stores: Option<Res<StoreOpener>>,
+    registry: Option<Res<AppTypeRegistry>>,
+    keys: Option<Res<SavedKeys>>,
+    mut commands: Commands,
+) {
+    let words = invoked
+        .as_ref()
         .and_then(|invoked| invoked.command())
         .map_or(&[][..], |(_, words)| words);
-    let home = sources
-        .home
-        .map_or_else(Home::from_env, |home| home.0.clone());
-    let stores = sources
-        .stores
-        .map(|stores| stores.clone())
-        .unwrap_or_default();
-    let registry = sources
-        .registry
-        .map(|registry| registry.clone())
-        .unwrap_or_default();
-    let keys = sources.keys.map(|keys| keys.clone()).unwrap_or_default();
+    let home = home.map_or_else(Home::from_env, |home| home.0.clone());
+    let stores = stores.as_deref().cloned().unwrap_or_default();
+    let registry = registry.as_deref().cloned().unwrap_or_default();
+    let keys = keys.as_deref().cloned().unwrap_or_default();
     let mut run = run(words, &home, &stores, &registry, &keys);
     let wrote = [
         emit(io::stdout().lock(), &run.stdout),
@@ -248,33 +238,24 @@ pub fn run(
         }
         Err(why) => return failed(2, format!("{why}\n\n{HELP}")),
     };
-    let replay_of = |id: &SessionId| {
-        (stores.open(&home.session(id)))
-            .and_then(|store| replay(&*store, id.as_str(), options.at, registry, keys))
-    };
     let wanted = options.session.trim();
     if wanted.is_empty() {
         return failed(1, format!("`{}` names no saved session", options.session));
     }
     // An exact SessionId held by the store wins over local session names and prefixes.
-    let exact = wanted.parse::<SessionId>().ok().map(|id| {
-        let replayed = replay_of(&id);
-        (id, replayed)
-    });
-    let (id, replayed) = match exact {
-        Some((id, Ok(Some(replay)))) => (id, Ok(Some(replay))),
-        other => match home.find(wanted) {
-            Ok(id) => {
-                let replayed = replay_of(&id);
-                (id, replayed)
-            }
-            Err(found) => match (other, locate(home, wanted, found)) {
-                (_, Ok(id)) => {
-                    let replayed = replay_of(&id);
-                    (id, replayed)
-                }
-                (Some((id, Err(failure))), Err(_)) => (id, Err(failure)),
-                (_, Err(why)) => return failed(1, why),
+    let read = |id: SessionId| {
+        let result = stores
+            .open(&home.session(&id))
+            .and_then(|store| replay(&*store, id.as_str(), options.at, registry, keys));
+        (id, result)
+    };
+    let (id, replayed) = match wanted.parse().ok().map(read) {
+        Some(hit @ (_, Ok(Some(_)))) => hit,
+        exact => match home.find(wanted).or_else(|why| locate(home, wanted, why)) {
+            Ok(id) => read(id),
+            Err(why) => match exact {
+                Some(failed @ (_, Err(_))) => failed,
+                _ => return failed(1, why),
             },
         },
     };
@@ -341,21 +322,58 @@ pub fn replay(
     registry: &AppTypeRegistry,
     keys: &SavedKeys,
 ) -> Result<Option<Replay>, SessionError> {
-    let Some((snapshot, stamps)) = snapshot(store)? else {
+    #[derive(Deserialize)]
+    struct Head {
+        n: u64,
+    }
+    let logs = store.logs()?;
+    if logs.is_empty() {
         return Ok(None);
-    };
-    let session = match at {
-        // Records made before `at + 1`; no record comes after `u64::MAX`.
-        Some(at) if at < u64::MAX => Session::as_of(&snapshot, at + 1)?,
-        _ => Session::read(&snapshot)?,
-    };
-    let all = || stamps.iter().map(|(n, _)| *n);
-    let records = || stamps.iter().filter(|(_, header)| !header).map(|(n, _)| *n);
-    let (min, max) = (all().min(), all().max());
-    let last = records().max();
-    let replayed_at = match at {
-        Some(at) => last.map(|last| at.min(last)),
-        None => last,
+    }
+    let copy = MemoryStore::default();
+    let through = at.unwrap_or(u64::MAX);
+    let mut min_stamp = None;
+    let mut max_stamp = None;
+    let mut replayed_at = None;
+    let mut total_records = 0;
+    let mut replayed_records = 0;
+    for log in &logs {
+        let bytes = match store.read_log(log) {
+            Ok(bytes) => bytes,
+            Err(failure) if failure.kind() == io::ErrorKind::NotFound => continue,
+            Err(failure) => return Err(failure.into()),
+        };
+        copy.append_log(log, 0, &bytes)
+            .map_err(|failure| io::Error::other(failure.to_string()))?;
+        let complete = bytes.split_inclusive(|byte| *byte == b'\n');
+        let lines = complete
+            .filter(|line| line.ends_with(b"\n"))
+            .filter(|line| !line.iter().all(u8::is_ascii_whitespace));
+        for (index, line) in lines.enumerate() {
+            // Count complete lines, leaving unreadable stamps to the session reader.
+            let Ok(Head { n }) = serde_json::from_slice(line) else {
+                continue;
+            };
+            min_stamp = Some(n.min(min_stamp.unwrap_or(n)));
+            max_stamp = max_stamp.max(Some(n));
+            if index != 0 {
+                total_records += 1;
+                replayed_at = replayed_at.max(Some(n.min(through)));
+                replayed_records += usize::from(n <= through);
+            }
+        }
+    }
+    for file in store.files()? {
+        match store.read_file(&file) {
+            Ok(bytes) if file.starts_with(BLOBS) => copy.write_file(&file, &bytes)?,
+            Ok(_) => check_name(&file)?,
+            Err(failure) if failure.kind() == io::ErrorKind::NotFound => {}
+            Err(failure) => return Err(failure.into()),
+        }
+    }
+    let session = match through.checked_add(1) {
+        Some(until) => Session::as_of(&copy, until)?,
+        None => Session::read(&copy)?,
     };
     let mut world = World::new();
     world.insert_resource(registry.clone());
@@ -371,60 +389,13 @@ pub fn replay(
         session_id: session_id.to_owned(),
         requested_at: at,
         replayed_at,
-        min_stamp: min,
-        max_stamp: max,
-        total_records: records().count(),
-        replayed_records: records()
-            .filter(|n| replayed_at.is_some_and(|at| *n <= at))
-            .count(),
+        min_stamp,
+        max_stamp,
+        total_records,
+        replayed_records,
         agents,
         repairs: repairs(&session, registry, keys),
     }))
-}
-
-/// The record counter of one line of a log.
-#[derive(Deserialize)]
-struct Head {
-    n: u64,
-}
-
-/// A copy of `store`'s logs and files, each read once, with the stamp of
-/// every complete line of its logs and whether it is a log's header;
-/// `None` when it holds no log. A line whose stamp cannot be read is left
-/// to the session's own read to refuse.
-fn snapshot(store: &dyn Store) -> Result<Option<(MemoryStore, Vec<(u64, bool)>)>, SessionError> {
-    let logs = store.logs()?;
-    if logs.is_empty() {
-        return Ok(None);
-    }
-    let copy = MemoryStore::default();
-    let mut stamps = Vec::new();
-    for log in &logs {
-        let bytes = match store.read_log(log) {
-            Ok(bytes) => bytes,
-            Err(failure) if failure.kind() == io::ErrorKind::NotFound => continue,
-            Err(failure) => return Err(failure.into()),
-        };
-        copy.append_log(log, 0, &bytes)
-            .map_err(|failure| io::Error::other(failure.to_string()))?;
-        let complete = bytes.split_inclusive(|byte| *byte == b'\n');
-        let lines = complete
-            .filter(|line| line.ends_with(b"\n"))
-            .filter(|line| !line.iter().all(u8::is_ascii_whitespace));
-        for (index, line) in lines.enumerate() {
-            if let Ok(head) = serde_json::from_slice::<Head>(line) {
-                stamps.push((head.n, index == 0));
-            }
-        }
-    }
-    for file in store.files()? {
-        match store.read_file(&file) {
-            Ok(bytes) => copy.write_file(&file, &bytes)?,
-            Err(failure) if failure.kind() == io::ErrorKind::NotFound => {}
-            Err(failure) => return Err(failure.into()),
-        }
-    }
-    Ok(Some((copy, stamps)))
 }
 
 /// The agent `id` with `conversation`, as projected, with what `session`

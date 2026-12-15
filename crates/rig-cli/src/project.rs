@@ -13,7 +13,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use rig_harness_protocol::Home;
-use rig_harness_protocol::config::toml_edit::{Document, Item, TableLike, Value};
+use rig_harness_protocol::config::toml_edit::{Document, Item, Value};
 use rig_harness_protocol::config::{BUILT_IN, Extra, Plugins, Source, built_in};
 use rig_harness_protocol::fs;
 
@@ -30,12 +30,16 @@ pub const PACKAGE: &str = "rig-harness-agent";
 /// `crates/rig-cli` is two folders below its root.
 pub(super) const CHECKOUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-/// The plugins on that the agent builds: without the terminal view, none
-/// of its crate, so nothing builds rig-tui.
-fn built(plugins: &Plugins) -> impl Iterator<Item = &str> {
+/// The dependencies and registrations share the same terminal-view gate.
+fn built(plugins: &Plugins) -> impl Iterator<Item = (&str, &str, Option<&Source>)> {
     let view = plugins.on.iter().any(|plugin| plugin == TUI);
-    let part = |plugin: &str| built_in(plugin).is_some_and(|it| it.krate == "rig-tui");
-    (plugins.on.iter().map(String::as_str)).filter(move |plugin| view || !part(plugin))
+    plugins.on.iter().filter_map(move |plugin| {
+        if let Some(it) = built_in(plugin) {
+            return (view || it.krate != "rig-tui").then_some((it.plugin, it.krate, None));
+        }
+        let extra = plugins.extra.iter().find(|extra| extra.plugin == *plugin)?;
+        Some((plugin.as_str(), extra.krate.as_str(), Some(&extra.source)))
+    })
 }
 
 /// rig's own plugins that are on by default and build on this target, with
@@ -204,17 +208,36 @@ impl Manifest {
         kinds: &[&str],
         mut visit: impl FnMut(&Self, &str, &str, &Item),
     ) {
-        for (table, dependencies) in self.dependency_tables(kinds) {
-            for (key, item) in dependencies.iter() {
-                if item.get("workspace").and_then(Item::as_bool) != Some(true) {
-                    visit(self, &table, key, item);
-                } else if let Some(workspace) = self.workspace()
-                    && let Some(item) = workspace.item(&["workspace", "dependencies", key])
-                {
-                    visit(&workspace, "workspace.dependencies", key, item);
-                }
+        let workspace = std::cell::LazyCell::new(|| self.workspace());
+        self.dependencies(kinds, |table, key, item| {
+            if item.get("workspace").and_then(Item::as_bool) != Some(true) {
+                visit(self, table, key, item);
+            } else if let Some(workspace) = workspace.as_ref()
+                && let Some(item) = workspace.item(&["workspace", "dependencies", key])
+            {
+                visit(workspace, "workspace.dependencies", key, item);
             }
-        }
+        });
+    }
+
+    /// Visit named path dependencies depth first. The caller decides which
+    /// packages are new, by package name or directory. Cargo reports unreadable ones.
+    pub fn walk(&self, kinds: &[&str], new: &mut dyn FnMut(String, PathBuf, &Manifest) -> bool) {
+        self.visit_dependencies(kinds, |origin, _, _, item| {
+            let Some(path) = item.get("path").and_then(Item::as_str) else {
+                return;
+            };
+            let Some(base) = origin.file.parent() else {
+                return;
+            };
+            let dir = lexical(&base.join(path));
+            if let Ok(child) = Self::read(&dir)
+                && let Some(name) = child.string(&["package", "name"])
+                && new(name, dir, &child)
+            {
+                child.walk(kinds, new);
+            }
+        });
     }
 
     fn workspace(&self) -> Option<Self> {
@@ -228,21 +251,23 @@ impl Manifest {
             .find(|manifest| manifest.document.get("workspace").is_some())
     }
 
-    /// Its tables of each of `kinds`, such as `dependencies`, every
-    /// target's too, each with its name as a header writes it.
-    fn dependency_tables(&self, kinds: &[&str]) -> Vec<(String, &dyn TableLike)> {
-        let mut tables: Vec<(String, &dyn TableLike)> = (kinds.iter())
-            .filter_map(|kind| Some((kind.to_string(), self.document.get(kind)?.as_table_like()?)))
-            .collect();
+    /// Root declarations followed by target declarations, including every target.
+    fn dependencies(&self, kinds: &[&str], mut visit: impl FnMut(&str, &str, &Item)) {
         let targets = self.document.get("target").and_then(Item::as_table_like);
-        for (target, item) in targets.into_iter().flat_map(|targets| targets.iter()) {
-            for kind in kinds {
-                if let Some(table) = item.get(kind).and_then(Item::as_table_like) {
-                    tables.push((format!("target.{}.{kind}", quoted_key(target)), table));
+        let targets = targets.into_iter().flat_map(|table| table.iter());
+        for (target, item) in std::iter::once((None, self.document.as_item()))
+            .chain(targets.map(|(name, item)| (Some(name), item)))
+        {
+            for &kind in kinds {
+                let Some(table) = item.get(kind).and_then(Item::as_table_like) else {
+                    continue;
+                };
+                let header = target.map(|name| format!("target.{}.{kind}", quoted_key(name)));
+                for (key, value) in table.iter() {
+                    visit(header.as_deref().unwrap_or(kind), key, value);
                 }
             }
         }
-        tables
     }
 }
 
@@ -263,15 +288,13 @@ fn quoted_key(key: &str) -> String {
 /// without the optional ones.
 fn dependencies(directory: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     let manifest = Manifest::read(directory)?;
-    let required = |item: &Item| item.get("optional").and_then(Item::as_bool) != Some(true);
-    Ok((manifest.dependency_tables(&["dependencies"]).into_iter())
-        .flat_map(|(_, table)| {
-            (table.iter())
-                .filter(|(_, item)| required(item))
-                .map(|(name, _)| name.to_owned())
-                .collect::<Vec<_>>()
-        })
-        .collect())
+    let mut names = Vec::new();
+    manifest.dependencies(&["dependencies"], |_, name, item| {
+        if item.get("optional").and_then(Item::as_bool) != Some(true) {
+            names.push(name.to_owned());
+        }
+    });
+    Ok(names)
 }
 
 /// What is wrong with `extra` when it is a crate of a rig checkout listed
@@ -449,8 +472,7 @@ fn named_manifest(
         home.settings()
     );
     let built_ins: BTreeSet<_> = built(plugins)
-        .filter_map(built_in)
-        .map(|it| it.krate)
+        .filter_map(|(_, krate, extra)| extra.is_none().then_some(krate))
         .collect();
     for name in ["rig-harness"].into_iter().chain(built_ins.iter().copied()) {
         let mut from = rig_source(source, name)?;
@@ -458,7 +480,7 @@ fn named_manifest(
         // view alone.
         if name == "rig-basics" {
             from.push_str(", default-features = false");
-            if plugins.on.iter().any(|plugin| plugin == TUI) {
+            if built_ins.contains("rig-tui") {
                 from.push_str(", features = [\"tui\"]");
             }
         }
@@ -492,41 +514,48 @@ fn named_manifest(
         text.push_str(&format!("{} = {{ {from} }}\n", extra.krate));
     }
     let used = rig_crates(built_ins, plugins, source)?;
-    let edited = if let RigSource::Local(checkout) = source {
-        // A plugin naming the crates.io releases builds against the checkout.
-        text.push('\n');
-        text.push_str(&rig_patch(checkout, &used));
-        used.clone()
-    } else {
-        BTreeSet::new()
-    };
-    text.push_str(&profile(plugins, edited));
+    profile(&mut text, plugins, source, &used);
     Ok((text, used))
 }
 
-/// Keep line tables and fast rebuilds for checkout and editable dependencies.
-pub(super) fn profile(plugins: &Plugins, mut edited: BTreeSet<String>) -> String {
+/// Patch checkout packages and keep line tables for all editable dependencies.
+pub(super) fn profile(
+    text: &mut String,
+    plugins: &Plugins,
+    source: &RigSource,
+    used: &BTreeSet<String>,
+) {
+    let empty = BTreeSet::new();
+    let patched = if let RigSource::Local(checkout) = source {
+        text.push('\n');
+        text.push_str(&rig_patch(checkout, used));
+        used
+    } else {
+        &empty
+    };
+    let mut edited = BTreeSet::new();
     for extra in plugins.extras_on() {
-        if !matches!(extra.source, Source::Version(_)) {
+        if !matches!(extra.source, Source::Version(_)) && !patched.contains(&extra.krate) {
             edited.insert(extra.krate.clone());
         }
-        if let Source::Path(directory) = &extra.source {
-            path_crates(directory, &["dependencies"], &mut |name, _| {
-                edited.insert(name.to_owned())
+        if let Source::Path(directory) = &extra.source
+            && let Ok(root) = Manifest::read(directory)
+        {
+            root.walk(&["dependencies"], &mut |name, _, _| {
+                !patched.contains(&name) && edited.insert(name)
             });
         }
     }
-    let mut text = String::from(
+    text.push_str(
         "\n[profile.dev]\ndebug = \"line-tables-only\"\n\
          \n[profile.dev.package.\"*\"]\nopt-level = 3\ndebug = false\n\
          debug-assertions = false\noverflow-checks = false\n",
     );
-    for name in edited {
+    for name in patched.union(&edited) {
         text.push_str(&format!(
             "\n[profile.dev.package.{name}]\nopt-level = 1\ndebug = \"line-tables-only\"\n"
         ));
     }
-    text
 }
 
 /// `path` with each `..` taking out the component before it, as a
@@ -540,32 +569,6 @@ pub fn lexical(path: &Path) -> PathBuf {
         }
     }
     clean
-}
-
-/// Gives `new` the name and directory of each package the crate in
-/// `directory` depends on by path in its tables of `kinds`, written out or
-/// inherited from its workspace, and of theirs in turn where `new` answers
-/// that it had not seen the package. A manifest that cannot be read is
-/// skipped; cargo names it.
-pub fn path_crates(directory: &Path, kinds: &[&str], new: &mut dyn FnMut(&str, &Path) -> bool) {
-    let Ok(manifest) = Manifest::read(directory) else {
-        return;
-    };
-    manifest.visit_dependencies(kinds, |origin, _, _, item| {
-        let Some(path) = item.get("path").and_then(Item::as_str) else {
-            return;
-        };
-        let Some(base) = origin.file.parent() else {
-            return;
-        };
-        let dependency = lexical(&base.join(path));
-        if let Ok(manifest) = Manifest::read(&dependency)
-            && let Some(name) = manifest.string(&["package", "name"])
-            && new(&name, &dependency)
-        {
-            path_crates(&dependency, kinds, new);
-        }
-    });
 }
 
 /// The dependency source of the rig crate `name`: its directory in the
@@ -626,14 +629,8 @@ fn main_rs(home: &Home, plugins: &Plugins, source: &RigSource) -> String {
                  rig_harness::PluginGroupBuilder::start::<Self>()\n",
         home.settings(),
     );
-    for plugin in built(plugins) {
-        let (krate, from) = match built_in(plugin) {
-            Some(built_in) => (built_in.krate, rig_origin(source, built_in.krate)),
-            None => match plugins.extra.iter().find(|extra| extra.plugin == *plugin) {
-                Some(extra) => (extra.krate.as_str(), extra.source.to_string()),
-                None => continue,
-            },
-        };
+    for (plugin, krate, extra) in built(plugins) {
+        let from = extra.map_or_else(|| rig_origin(source, krate), Source::to_string);
         text.push_str(&format!(
             "            .add(rig_harness::Loaded::<{plugin}>::new({krate:?}, {from:?}))\n"
         ));

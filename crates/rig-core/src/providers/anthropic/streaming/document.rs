@@ -56,11 +56,7 @@ impl Message {
         }
     }
 
-    fn delta(&mut self, index: usize, delta: &Map<String, Value>) {
-        let kind = delta
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+    fn delta(&mut self, index: usize, kind: &str, delta: &Map<String, Value>) {
         if kind == "input_json_delta" {
             if let Some(fragment) = delta.get("partial_json").and_then(Value::as_str) {
                 self.inputs.entry(index).or_default().push_str(fragment);
@@ -142,10 +138,10 @@ impl Reassemble<MessagesEvent> for Message {
             "content_block_start" => {
                 // Only a closed index can be replayed. A block still open
                 // keeps its first start, as the decoder's does.
-                if let Ok((index, block)) = event.item("content_block") {
+                if let Ok((index, _, block)) = event.item("content_block") {
                     let closed = self.closed.contains(&index);
                     if (!closed && self.block(index).is_some())
-                        || self.replays.start(index, block, closed).is_none()
+                        || !self.replays.start(index, block, closed)
                     {
                         return;
                     }
@@ -154,10 +150,10 @@ impl Reassemble<MessagesEvent> for Message {
                 }
             }
             "content_block_delta" => {
-                if let Ok((index, delta)) = event.item("delta")
+                if let Ok((index, kind, delta)) = event.item("delta")
                     && !self.replays.replayed.contains(&index)
                 {
-                    self.delta(index, delta);
+                    self.delta(index, kind, delta);
                 }
             }
             "content_block_stop" => {

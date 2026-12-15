@@ -374,13 +374,8 @@ impl DynamicTool {
 
 impl crate::serve::Serve for DynamicTool {
     fn descriptor(&self) -> crate::effect::HandlerDescriptor {
-        let ToolDefinition {
-            name,
-            description,
-            parameters,
-            ..
-        } = &self.definition;
-        crate::effect::HandlerDescriptor::tool(name, description, parameters.clone())
+        let def = &self.definition;
+        crate::effect::HandlerDescriptor::tool(&def.name, &def.description, def.parameters.clone())
     }
 
     fn key(&self) -> crate::effect::HandlerKey {

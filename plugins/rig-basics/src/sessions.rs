@@ -441,9 +441,8 @@ fn name(
         return;
     }
     let name = title_of(&args.args);
-    let session = paths.as_ref().and_then(|paths| paths.id());
     let mine = paths.as_ref().map(|paths| &paths.0);
-    if let Err(refusal) = claim_name(&home.0, session.as_ref(), mine, &name) {
+    if let Err(refusal) = claim_name(&home.0, mine, &name) {
         notices.write(refusal);
         return;
     }
@@ -472,7 +471,7 @@ fn write_name(
         return;
     }
     let claimed = match title.name.as_deref().map(title_of) {
-        Some(name) => claim_name(&home.0, paths.id().as_ref(), Some(&paths.0), &name),
+        Some(name) => claim_name(&home.0, Some(&paths.0), &name),
         None => (paths.set_name(None)).map_err(|failure| {
             Notice::error(None, format!("Could not unname the session: {failure}."))
         }),
@@ -497,9 +496,9 @@ fn name_session(
     mut notices: MessageWriter<Notice>,
 ) {
     let name = title_of(&named.name);
-    let this = paths.as_ref().and_then(|paths| paths.id()).as_ref() == Some(&named.session);
+    let this = paths.filter(|paths| paths.id().as_ref() == Some(&named.session));
     let dir = home.0.session(&named.session);
-    if !this && !dir.path().is_dir() {
+    if this.is_none() && !dir.path().is_dir() {
         let why = format!(
             "Could not name session {}: there is no such session.",
             named.session
@@ -507,36 +506,23 @@ fn name_session(
         notices.write(Notice::error(None, why));
         return;
     }
-    let target = match this {
-        true => paths.as_ref().map(|paths| &paths.0),
-        false => Some(&dir),
-    };
-    if let Err(refusal) = claim_name(&home.0, Some(&named.session), target, &name) {
+    let target = this.as_ref().map_or(&dir, |paths| &paths.0);
+    if let Err(refusal) = claim_name(&home.0, Some(target), &name) {
         notices.write(refusal);
-        return;
-    }
-    if this {
+    } else if this.is_some() {
         title.name = Some(name);
     }
 }
 
-/// Gives `target`, the directory of `session`, the name `name` unless
-/// another session holds it ([`name_conflict`]): checked and written while
-/// holding the home's name lock, so two rigs naming sessions at once never
-/// both take one name. An error notice says why not.
-fn claim_name(
-    home: &Home,
-    session: Option<&SessionId>,
-    target: Option<&SessionDir>,
-    name: &str,
-) -> Result<(), Notice> {
+/// Checks and writes under one lock so two sessions cannot claim the same name.
+fn claim_name(home: &Home, target: Option<&SessionDir>, name: &str) -> Result<(), Notice> {
     let failed = |failure: std::io::Error| {
         let why = format!("Could not name the session “{name}”: {failure}.");
         Notice::error(None, why)
     };
     let lock = lock_file(&home.root().join(NAMES_LOCK), true).map_err(failed)?;
     lock.lock().map_err(failed)?;
-    if let Some(refusal) = name_conflict(home, session, name) {
+    if let Some(refusal) = name_conflict(home, target, name) {
         return Err(refusal);
     }
     match target {
@@ -551,14 +537,16 @@ const NAMES_LOCK: &str = "names.lock";
 
 /// Refuses a name another session's name file holds, of a session that
 /// is saved or that another rig runs, which may be saved later.
-fn name_conflict(home: &Home, session: Option<&SessionId>, name: &str) -> Option<Notice> {
-    let entries = std::fs::read_dir(home.sessions()).into_iter().flatten();
-    let ids = entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
-    let mut sessions = ids.map(|id: SessionId| (home.session(&id), id));
-    let (_, other) = sessions.find(|(dir, id)| {
-        if Some(id) == session {
+fn name_conflict(home: &Home, target: Option<&SessionDir>, name: &str) -> Option<Notice> {
+    let mine = target.and_then(|dir| dir.path().file_name()?.to_str());
+    let entries = std::fs::read_dir(home.sessions()).ok()?;
+    let mut ids =
+        entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<SessionId>().ok());
+    let other = ids.find(|id| {
+        if Some(id.as_str()) == mine {
             return false;
         }
+        let dir = home.session(id);
         // The name first: probing the lock of every session would race a
         // launcher taking one.
         let named = dir

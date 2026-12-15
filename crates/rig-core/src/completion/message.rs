@@ -65,11 +65,9 @@ impl AssistantMessage {
     /// `origin`, stopped to call tools, since the runtime answers its calls.
     /// `content` keeps only the provider items its fold kept.
     pub fn rolled_back(origin: Option<Origin>, content: Vec<AssistantContent>) -> Self {
-        Self {
-            content,
-            origin,
-            stop: Some(StopReason::ToolUse),
-        }
+        Self::new(content)
+            .with_origin(origin)
+            .with_stop(StopReason::ToolUse)
     }
 
     /// The turn a run stopped before the reply ended: kept in history as no
@@ -79,11 +77,9 @@ impl AssistantMessage {
         content: Vec<AssistantContent>,
         reason: impl Into<String>,
     ) -> Self {
-        Self {
-            content,
-            origin,
-            stop: Some(StopReason::Aborted(reason.into())),
-        }
+        Self::new(content)
+            .with_origin(origin)
+            .with_stop(StopReason::Aborted(reason.into()))
     }
 
     /// This turn holding `content` in place of its blocks.
@@ -145,12 +141,8 @@ pub fn turn_failure(
     stop: Option<&StopReason>,
     finish: Option<&crate::completion::FinishReason>,
 ) -> Option<String> {
-    let failed = stop.filter(|stop| stop.is_failure());
-    let calls = choice
-        .iter()
-        .any(|block| matches!(block, AssistantContent::ToolCall(_)));
-    if let Some(StopReason::Error(reason) | StopReason::Aborted(reason)) = failed
-        && calls
+    if let Some(StopReason::Error(reason) | StopReason::Aborted(reason)) = stop
+        && choice.iter().any(|block| block.as_tool_call().is_some())
     {
         return Some(format!(
             "the turn failed, so none of its tool calls ran: {reason}"
@@ -160,7 +152,7 @@ pub fn turn_failure(
     if !answered && let Some(finish) = finish.filter(|finish| finish.truncated_output()) {
         return Some(finish.no_answer_message());
     }
-    match failed {
+    match stop {
         Some(StopReason::Error(reason)) if answered => {
             Some(format!("the provider failed the turn: {reason}"))
         }
@@ -284,11 +276,17 @@ impl AssistantContent {
     /// replay.
     pub fn is_blank(&self) -> bool {
         match self {
-            Self::Text(Text { text, .. }) => text.trim().is_empty() && self.native_item().is_none(),
-            Self::Reasoning(Reasoning { text, redacted, .. }) => {
-                (*redacted || text.trim().is_empty()) && self.native_item().is_none()
-            }
             Self::Opaque(opaque) => !opaque.replay,
+            _ => self.canonical_blank() && self.native_item().is_none(),
+        }
+    }
+
+    /// Whether the block has nothing to send outside its native wire.
+    pub(super) fn canonical_blank(&self) -> bool {
+        match self {
+            Self::Text(text) => text.text.trim().is_empty(),
+            Self::Reasoning(reasoning) => reasoning.redacted || reasoning.text.trim().is_empty(),
+            Self::Opaque(_) => true,
             Self::ToolCall(_) | Self::Image(_) => false,
         }
     }
@@ -350,16 +348,21 @@ impl AssistantContent {
         self
     }
 
-    /// The provider item the block holds, and whether it is still current
-    /// (the block is what it was decoded from).
-    pub(crate) fn native(&self) -> Option<(&serde_json::Value, bool)> {
-        let native = match self {
+    /// The provider item, including stale data that must not cross wires.
+    pub(super) fn provider_item(&self) -> Option<&Native> {
+        match self {
             Self::Text(text) => text.native.as_ref(),
             Self::ToolCall(call) => call.native.as_ref(),
             Self::Reasoning(reasoning) => reasoning.native.as_ref(),
             Self::Image(image) => image.native.as_ref(),
             Self::Opaque(_) => None,
-        }?;
+        }
+    }
+
+    /// The provider item the block holds, and whether it is still current
+    /// (the block is what it was decoded from).
+    pub(crate) fn native(&self) -> Option<(&serde_json::Value, bool)> {
+        let native = self.provider_item()?;
         let current = match self {
             Self::ToolCall(call) => call.native_is_current(native),
             _ => !native.edited && native.fingerprint == self.fingerprint(),
@@ -515,10 +518,7 @@ impl ToolCall {
     /// The id the fingerprint and the projection see: every local id is one
     /// placeholder.
     fn fingerprint_id(&self) -> &str {
-        match &self.id {
-            CallId::Provider(id) => id.as_str(),
-            CallId::Local(_) => "~local",
-        }
+        self.id.provider().map_or("~local", ProviderCallId::as_str)
     }
 
     fn fingerprint(&self) -> Fingerprint {
@@ -625,18 +625,18 @@ impl Serialize for ToolCall {
             id: &'a CallId,
             function: &'a ToolFunction,
             #[serde(skip_serializing_if = "Option::is_none")]
-            native: Option<std::borrow::Cow<'a, Native>>,
+            native: Option<Cow<'a, Native>>,
         }
 
         let native = self.native.as_ref().map(|native| {
             // Record staleness before parsing can collapse adjacent floats.
             // The attachment baseline itself is never regenerated on save.
-            if self.native_is_current(native) {
-                std::borrow::Cow::Borrowed(native)
+            if native.edited || self.native_is_current(native) {
+                Cow::Borrowed(native)
             } else {
                 let mut stale = native.clone();
                 stale.edited = true;
-                std::borrow::Cow::Owned(stale)
+                Cow::Owned(stale)
             }
         });
         Stored {
@@ -762,15 +762,9 @@ impl<'de> Deserialize<'de> for ToolFunction {
             #[serde(default)]
             invalid_arguments: Option<String>,
         }
-        let Repr {
-            name,
-            arguments,
-            invalid_arguments,
-        } = Repr::deserialize(deserializer)?;
-        let mut function = Self::new(name, arguments);
-        if invalid_arguments.is_some() {
-            function.invalid_arguments = invalid_arguments;
-        }
+        let stored = Repr::deserialize(deserializer)?;
+        let mut function = Self::new(stored.name, stored.arguments);
+        function.invalid_arguments = stored.invalid_arguments.or(function.invalid_arguments);
         Ok(function)
     }
 }
@@ -820,15 +814,10 @@ struct TextRepr {
 
 impl From<TextRepr> for Text {
     fn from(repr: TextRepr) -> Self {
-        let TextRepr {
-            text,
-            citations,
-            native,
-        } = repr;
         Self {
-            text,
-            citations,
-            native,
+            text: repr.text,
+            citations: repr.citations,
+            native: repr.native,
         }
         .checked()
     }
@@ -1252,27 +1241,19 @@ impl Message {
 
     /// Creates a user message containing one text block.
     pub fn user(text: impl Into<String>) -> Self {
-        Message::User {
-            content: vec![UserContent::text(text)],
-        }
+        UserContent::text(text).into()
     }
 
     /// Creates a hand-built assistant message containing one text block.
     pub fn assistant(text: impl Into<String>) -> Self {
-        Message::Assistant(AssistantMessage::new(vec![AssistantContent::text(text)]))
+        AssistantContent::text(text).into()
     }
 
     /// Creates a user message containing a text tool result answering the
     /// call `call` to the tool `name`. To answer a call you hold, prefer
     /// [`ToolCall::result`] with [`Self::tool_results`].
     pub fn tool_result(call: CallId, name: ToolName, content: impl Into<String>) -> Self {
-        Message::User {
-            content: vec![UserContent::tool_result(
-                call,
-                name,
-                vec![ToolResultContent::text(content)],
-            )],
-        }
+        UserContent::tool_result(call, name, vec![ToolResultContent::text(content)]).into()
     }
 
     /// Creates a user message carrying `results`, in order.
@@ -1416,7 +1397,7 @@ impl UserContent {
 
     /// Creates user text content.
     pub fn text(text: impl Into<String>) -> Self {
-        UserContent::Text(text.into().into())
+        UserContent::Text(Text::new(text))
     }
 
     media_ctors! {
@@ -1464,7 +1445,7 @@ impl UserContent {
 impl AssistantContent {
     /// Creates assistant text content.
     pub fn text(text: impl Into<String>) -> Self {
-        AssistantContent::Text(text.into().into())
+        AssistantContent::Text(Text::new(text))
     }
 
     media_ctors! {
@@ -1487,7 +1468,7 @@ impl AssistantContent {
 impl ToolResultContent {
     /// Creates literal text tool-result content.
     pub fn text(text: impl Into<String>) -> Self {
-        ToolResultContent::Text(text.into().into())
+        ToolResultContent::Text(Text::new(text))
     }
 
     /// Creates structured JSON tool-result content.
@@ -1608,27 +1589,16 @@ text_content_from_string!(ToolResultContent, AssistantContent, UserContent);
 /// One-line `From<T> for Message` forwards: convert the value, wrap it in the
 /// named content variant, and build a single-content message.
 macro_rules! single_content_message_from {
-    (User { $($src:ty => $variant:ident),+ $(,)? }) => {$(
+    ($($src:ty => $variant:ident),+ $(,)?) => {$(
         impl From<$src> for Message {
             fn from(value: $src) -> Self {
-                Message::User {
-                    content: vec![UserContent::$variant(value.into())],
-                }
-            }
-        }
-    )+};
-    (Assistant { $($src:ty => $variant:ident),+ $(,)? }) => {$(
-        impl From<$src> for Message {
-            fn from(value: $src) -> Self {
-                Message::Assistant(AssistantMessage::new(vec![AssistantContent::$variant(
-                    value.into(),
-                )]))
+                UserContent::$variant(value.into()).into()
             }
         }
     )+};
 }
 
-single_content_message_from!(User {
+single_content_message_from!(
     String => Text,
     &str => Text,
     &String => Text,
@@ -1637,11 +1607,13 @@ single_content_message_from!(User {
     Audio => Audio,
     DocumentContent => Document,
     ToolResult => ToolResult,
-});
+);
 
-single_content_message_from!(Assistant {
-    ToolCall => ToolCall,
-});
+impl From<ToolCall> for Message {
+    fn from(call: ToolCall) -> Self {
+        AssistantContent::ToolCall(call).into()
+    }
+}
 
 impl FromStr for Text {
     type Err = Infallible;

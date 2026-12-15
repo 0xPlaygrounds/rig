@@ -12,9 +12,13 @@ use super::{
     turn_failure,
 };
 use crate::harness::{
-    ContextSnapshot, Event, Harness, Listed, Outcome, Part, Prompt, Steer, failure,
+    ContextSnapshot, Controls, Event, Harness, Listed, Outcome, Part, Prompt, Steer, failure,
 };
 use crate::rpc::{RpcCodec, Wire};
+
+fn without_tools() -> Codec {
+    Codec::new(Default::default(), mpsc::unbounded_channel().0)
+}
 
 #[test]
 fn the_catalog_lists_the_shown_models_and_gives_none_of_them_tools() {
@@ -190,11 +194,11 @@ async fn conversation(prompts: &[&str], signed_in: bool) -> (Vec<Event>, Vec<Val
     let scripted = tokio::spawn(server(theirs, received.clone(), signed_in));
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
-    let mut wire = Wire::<_, _, Codec>::new(reader, writer, events);
+    let mut wire = Wire::new(reader, writer, events, without_tools());
     let (sender, prompted) = mpsc::unbounded_channel();
     for prompt in prompts {
         let _ = sender.send(Prompt {
-            parts: vec![Part::Text((*prompt).to_owned())],
+            parts: vec![Part::text(*prompt)],
             effort: Some(Effort::High),
         });
     }
@@ -207,7 +211,7 @@ async fn conversation(prompts: &[&str], signed_in: bool) -> (Vec<Event>, Vec<Val
         dynamic_tools: Vec::new(),
     };
     let (steers, stops) = (mpsc::unbounded_channel().1, mpsc::unbounded_channel().1);
-    let ended = converse(&mut wire, opening, prompted, steers, stops).await;
+    let ended = converse(&mut wire, opening, Controls::new(prompted, steers, stops)).await;
     drop(wire);
     let _ = scripted.await;
     let mut events = Vec::new();
@@ -355,7 +359,7 @@ fn token_usage_update_emits_runtime_model_context_window() {
             "modelContextWindow": 475_000,
         }
     });
-    let mut events = Codec::default()
+    let mut events = without_tools()
         .step("thread/tokenUsage/updated", &counted)
         .into_iter();
     assert_eq!(
@@ -369,7 +373,7 @@ fn token_usage_update_emits_runtime_model_context_window() {
     // A report with no counter in it is not an inference's.
     let empty = json!({ "tokenUsage": { "last": {} } });
     assert_eq!(
-        Codec::default().step("thread/tokenUsage/updated", &empty),
+        without_tools().step("thread/tokenUsage/updated", &empty),
         []
     );
 }
@@ -381,10 +385,10 @@ async fn a_steer_goes_into_the_running_turn_by_its_id() {
     let scripted = tokio::spawn(server(theirs, received.clone(), true));
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
-    let mut wire = Wire::<_, _, Codec>::new(reader, writer, events);
+    let mut wire = Wire::new(reader, writer, events, without_tools());
     let (prompts, prompted) = mpsc::unbounded_channel();
     let _ = prompts.send(Prompt {
-        parts: vec![Part::Text("wait".to_owned())],
+        parts: vec![Part::text("wait")],
         effort: None,
     });
     drop(prompts);
@@ -407,13 +411,13 @@ async fn a_steer_goes_into_the_running_turn_by_its_id() {
         while sent("turn/start").is_none() {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
-        let parts = vec![Part::Text("and b".to_owned())];
+        let parts = vec![Part::text("and b")];
         let _ = steers.send(Steer { parts, taken });
         drop(steers);
     };
 
     let stops = mpsc::unbounded_channel().1;
-    let conversed = converse(&mut wire, opening, prompted, steered, stops);
+    let conversed = converse(&mut wire, opening, Controls::new(prompted, steered, stops));
     let (ended, ()) = tokio::join!(conversed, steer);
     drop(wire);
     let _ = scripted.await;
@@ -436,11 +440,11 @@ async fn a_saved_thread_is_resumed_and_a_stop_interrupts_the_turn_it_names() {
     let scripted = tokio::spawn(server(theirs, received.clone(), true));
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
-    let mut wire = Wire::<_, _, Codec>::new(reader, writer, events);
+    let mut wire = Wire::new(reader, writer, events, without_tools());
     let (prompts, prompted) = mpsc::unbounded_channel();
     for text in ["one", "wait"] {
         let _ = prompts.send(Prompt {
-            parts: vec![Part::Text(text.to_owned())],
+            parts: vec![Part::text(text)],
             effort: None,
         });
     }
@@ -478,7 +482,7 @@ async fn a_saved_thread_is_resumed_and_a_stop_interrupts_the_turn_it_names() {
     };
 
     let steers = mpsc::unbounded_channel().1;
-    let conversed = converse(&mut wire, opening, prompted, steers, stopped);
+    let conversed = converse(&mut wire, opening, Controls::new(prompted, steers, stopped));
     let (ended, ()) = tokio::join!(conversed, stop);
     drop(wire);
     let _ = scripted.await;
@@ -517,7 +521,7 @@ async fn a_prompt_that_was_stopped_before_it_came_is_stopped_once_the_program_ha
     let scripted = tokio::spawn(server(theirs, received.clone(), true));
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
-    let mut wire = Wire::<_, _, Codec>::new(reader, writer, events);
+    let mut wire = Wire::new(reader, writer, events, without_tools());
     let (prompts, prompted) = mpsc::unbounded_channel();
     let (stops, stopped) = mpsc::unbounded_channel();
     let opening = Opening {
@@ -532,14 +536,14 @@ async fn a_prompt_that_was_stopped_before_it_came_is_stopped_once_the_program_ha
     let late = async {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         let _ = prompts.send(Prompt {
-            parts: vec![Part::Text("wait".to_owned())],
+            parts: vec![Part::text("wait")],
             effort: None,
         });
         drop(prompts);
     };
 
     let steers = mpsc::unbounded_channel().1;
-    let conversed = converse(&mut wire, opening, prompted, steers, stopped);
+    let conversed = converse(&mut wire, opening, Controls::new(prompted, steers, stopped));
     let (ended, ()) = tokio::join!(conversed, late);
     drop(wire);
     let _ = scripted.await;
@@ -635,9 +639,25 @@ fn dynamic_tool_mapping_preserves_valid_names_and_sanitizes_invalid_or_reserved_
         Some("mcp__ext__run")
     );
 
+    // An alias must also skip real names not yet emitted and earlier aliases.
+    let later: Vec<_> = ["ns.tool", "ns/tool", "ns.tool", "rig_tool_ns_tool"]
+        .into_iter()
+        .filter_map(def)
+        .collect();
+    let (names, specs) = build_dynamic_tools(&later);
+    assert_eq!(specs.len(), 3);
+    assert_eq!(
+        names.get("rig_tool_ns_tool_2").map(String::as_str),
+        Some("ns.tool")
+    );
+    assert_eq!(
+        names.get("rig_tool_ns_tool_3").map(String::as_str),
+        Some("ns/tool")
+    );
+
     let result = dynamic_tool_result(&Outcome {
         content: vec![
-            Part::Text("ok".to_owned()),
+            Part::text("ok"),
             Part::Image {
                 media_type: "image/png".to_owned(),
                 data: "AAAA".to_owned(),
@@ -748,12 +768,11 @@ async fn dynamic_tool_calls_run_in_parallel_and_reject_unknown_or_cancelled_call
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
     let (call_tx, mut call_rx) = mpsc::unbounded_channel();
-    let (reply_tx, reply_rx) = mpsc::unbounded_channel();
-    let codec = Codec::new(tool_map, call_tx, reply_tx);
-    let mut wire = Wire::with_codec(reader, writer, events, codec, Some(reply_rx));
+    let codec = Codec::new(tool_map, call_tx);
+    let mut wire = Wire::new(reader, writer, events, codec);
     let (prompts, prompted) = mpsc::unbounded_channel();
     let _ = prompts.send(Prompt {
-        parts: vec![Part::Text("go".to_owned())],
+        parts: vec![Part::text("go")],
         effort: None,
     });
     drop(prompts);
@@ -779,7 +798,7 @@ async fn dynamic_tool_calls_run_in_parallel_and_reject_unknown_or_cancelled_call
             assert_eq!(call.name, "read");
             assert_eq!(call.arguments.get("path"), Some(&json!("a.txt")));
             let _ = call.answer.send(Outcome {
-                content: vec![Part::Text("contents".to_owned())],
+                content: vec![Part::text("contents")],
                 is_error: false,
             });
         }
@@ -787,7 +806,7 @@ async fn dynamic_tool_calls_run_in_parallel_and_reject_unknown_or_cancelled_call
 
     let (steers, stops) = (mpsc::unbounded_channel().1, mpsc::unbounded_channel().1);
     let (ended, ()) = tokio::join!(
-        converse(&mut wire, opening, prompted, steers, stops),
+        converse(&mut wire, opening, Controls::new(prompted, steers, stops)),
         answer_calls,
     );
     drop(wire);

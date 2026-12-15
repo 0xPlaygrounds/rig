@@ -38,9 +38,8 @@ use rig_harness::main_agent::ShownAgent;
 use super::keys::{InputAction, KeyBinding, KeyPress, KeyScope};
 use super::panel::{PanelCanvas, Placement, TuiPanel};
 use super::render::{Showing, decorate, lay_out_rendered};
-use super::renderers::{RenderKey, RenderRequest, Renderers};
 use super::theme::Theme;
-use super::transcript::{Below, Part, Replaced, Scroll, Transcript};
+use super::transcript::{Below, Replaced, Scroll, Transcript};
 use super::view::{DrawnTranscript, TranscriptView};
 
 /// A transcript in a panel: `source`'s conversation, drawn as the default
@@ -94,6 +93,16 @@ pub enum TranscriptSource {
     Value(Conversation),
 }
 
+impl TranscriptSource {
+    pub(crate) fn agent(&self, shown: Option<Entity>) -> Option<Entity> {
+        match self {
+            Self::Shown => shown,
+            Self::Agent(agent) => Some(*agent),
+            Self::Value(_) => None,
+        }
+    }
+}
+
 /// Marks the transcript pane the keys scroll and select in while
 /// no other pane has the [`KeyFocus`](crate::KeyFocus): the default
 /// screen's. An app that builds its own screen marks its own.
@@ -138,13 +147,8 @@ pub(crate) struct PaneState {
     /// Whether its conversation changed since its rows were last brought
     /// up to date, also while it had no room to be laid out in.
     pub(crate) conversation_dirty: bool,
-    /// The outputs of its items outside any message.
-    pub(crate) rendered: std::collections::HashMap<RenderKey, RenderRequest>,
     /// Where it is scrolled.
     pub(crate) scroll: Scroll,
-    /// The parts laid out last, whose items, top to bottom, the selection
-    /// moves through.
-    pub(crate) parts: Vec<Part>,
     /// The rows to draw this frame, and what is below them.
     pub(crate) rows: Vec<Line<'static>>,
     /// The rows of the whole transcript on screen this frame.
@@ -166,41 +170,28 @@ impl PaneState {
 /// Binds [`PaneKeys`]' keys in the pane's scope.
 fn bind_pane_keys(mut world: DeferredWorld, context: HookContext) {
     let pane = context.entity;
-    let alt = KeyModifiers::ALT;
+    use InputAction::{PageDown, PageUp, ScrollDown, ScrollUp, SelectDown, SelectUp};
     let keys = [
+        (KeyCode::Up, KeyModifiers::NONE, ScrollUp, "Scroll up"),
+        (KeyCode::Down, KeyModifiers::NONE, ScrollDown, "Scroll down"),
+        (KeyCode::PageUp, KeyModifiers::NONE, PageUp, "Page up"),
+        (KeyCode::PageDown, KeyModifiers::NONE, PageDown, "Page down"),
         (
-            KeyPress::key(KeyCode::Up),
-            InputAction::ScrollUp,
-            "Scroll up",
-        ),
-        (
-            KeyPress::key(KeyCode::Down),
-            InputAction::ScrollDown,
-            "Scroll down",
-        ),
-        (
-            KeyPress::key(KeyCode::PageUp),
-            InputAction::PageUp,
-            "Page up",
-        ),
-        (
-            KeyPress::key(KeyCode::PageDown),
-            InputAction::PageDown,
-            "Page down",
-        ),
-        (
-            KeyPress::new(KeyCode::Up, alt),
-            InputAction::SelectUp,
+            KeyCode::Up,
+            KeyModifiers::ALT,
+            SelectUp,
             "Select the item above",
         ),
         (
-            KeyPress::new(KeyCode::Down, alt),
-            InputAction::SelectDown,
+            KeyCode::Down,
+            KeyModifiers::ALT,
+            SelectDown,
             "Select the item below",
         ),
     ];
     let mut commands = world.commands();
-    for (press, action, label) in keys {
+    for (code, modifiers, action, label) in keys {
+        let press = KeyPress::new(code, modifiers);
         let binding = KeyBinding::new(press, label).in_scope(KeyScope::Panel(pane));
         let name = Name::new(format!("key:{}", binding.keys));
         commands.spawn((name, binding, action, ChildOf(pane)));
@@ -216,48 +207,36 @@ fn bind_pane_keys(mut world: DeferredWorld, context: HookContext) {
 pub(crate) fn lay_out_panes(
     world: &mut World,
     changes: &mut bevy_ecs::system::SystemState<(
-        Query<Entity, Or<(Changed<AgentConversation>, Changed<Replaced>)>>,
-        Query<Entity, Changed<TranscriptPane>>,
+        Query<(), Or<(Changed<AgentConversation>, Changed<Replaced>)>>,
+        Query<(Entity, Ref<TranscriptPane>, &mut PaneState)>,
     )>,
 ) {
-    let Ok((agents, panes)) = changes.get(world) else {
-        return;
-    };
-    let changed_agents: std::collections::HashSet<Entity> = agents.iter().collect();
-    let changed_panes: std::collections::HashSet<Entity> = panes.iter().collect();
-    let entities: Vec<Entity> = world
-        .query_filtered::<Entity, With<TranscriptPane>>()
-        .iter(world)
-        .collect();
     let revision = world
         .get_resource::<crate::RenderRevision>()
         .copied()
         .unwrap_or_default()
         .0;
     let shown_agent = world.get_resource::<ShownAgent>().and_then(|shown| shown.0);
-    let agent_of = |pane: &TranscriptPane| match &pane.source {
-        TranscriptSource::Shown => shown_agent,
-        TranscriptSource::Agent(agent) => Some(*agent),
-        TranscriptSource::Value(_) => None,
+    let Ok((changed, mut panes)) = changes.get_mut(world) else {
+        return;
     };
+    let mut entities = Vec::with_capacity(panes.iter().len());
     // This run is the only one to see these changes, so every pane notes
     // them before any is passed over, for want of room or of a theme: those
     // of the agent it shows, and of the one its rows are kept from, which
     // may be shown again before it has room.
-    for &entity in &entities {
-        let agent = world.get::<TranscriptPane>(entity).and_then(agent_of);
-        let replaced = changed_panes.contains(&entity);
-        let Some(mut stored) = world.get_mut::<PaneState>(entity) else {
-            continue;
-        };
-        let mut agents = agent.into_iter().chain(stored.key.3);
-        if replaced || agents.any(|agent| changed_agents.contains(&agent)) {
-            let stored = stored.bypass_change_detection();
-            stored.conversation_dirty = true;
-            if replaced {
-                stored.transcript.clear();
-                stored.rendered.clear();
-            }
+    for (entity, pane, mut stored) in &mut panes {
+        entities.push(entity);
+        let state = stored.bypass_change_detection();
+        if pane.is_changed() {
+            state.transcript.clear();
+            state.conversation_dirty = true;
+        } else if !state.conversation_dirty {
+            let current = pane.source.agent(shown_agent);
+            state.conversation_dirty = current
+                .into_iter()
+                .chain(state.key.3)
+                .any(|agent| changed.contains(agent));
         }
     }
     let Some(theme) = world.get_resource::<Theme>().copied() else {
@@ -267,7 +246,7 @@ pub(crate) fn lay_out_panes(
         let Some(pane) = world.get::<TranscriptPane>(entity).cloned() else {
             continue;
         };
-        let agent = agent_of(&pane);
+        let agent = pane.source.agent(shown_agent);
         let Some(canvas) = world.get::<PanelCanvas>(entity) else {
             continue;
         };
@@ -275,7 +254,7 @@ pub(crate) fn lay_out_panes(
         if area.is_empty() {
             continue;
         }
-        let Some(mut view) = world.get::<TranscriptView>(entity).cloned() else {
+        let Some(view) = world.get::<TranscriptView>(entity).cloned() else {
             continue;
         };
         let Some(mut stored) = world.get_mut::<PaneState>(entity) else {
@@ -286,7 +265,6 @@ pub(crate) fn lay_out_panes(
         if state.key != key {
             state.transcript.clear();
             state.key = key;
-            state.rendered.clear();
         }
         let showing = match (&pane.source, agent) {
             (TranscriptSource::Value(conversation), _) => {
@@ -295,19 +273,17 @@ pub(crate) fn lay_out_panes(
             (_, Some(agent)) => Showing::Agent(agent, state.conversation_dirty),
             (_, None) => Showing::Nothing,
         };
-        let cached = std::mem::take(&mut state.rendered);
-        let mut renderers = Renderers::new((Some(entity), agent, area.width), cached);
-        let parts = lay_out_rendered(
-            world,
-            (&mut state.transcript, &mut renderers),
-            (&view, &showing, area.width),
-        );
         // Only a layout that read its sources brought the rows up to date.
-        state.conversation_dirty &= parts.is_none();
-        let parts = parts.unwrap_or_default();
-        state.rendered = renderers.cached;
+        let complete = lay_out_rendered(
+            world,
+            &mut state.transcript,
+            Some(entity),
+            &view,
+            &showing,
+            area.width,
+        );
+        state.conversation_dirty &= !complete;
         let visible = state.transcript.visible(
-            &parts,
             (area.width, usize::from(area.height)),
             &mut state.scroll,
             &view.highlights,
@@ -318,30 +294,22 @@ pub(crate) fn lay_out_panes(
         let drawn = world.get::<DrawnTranscript>(entity).is_some().then(|| {
             state
                 .transcript
-                .laid_out(agent, &parts, &view.highlights, on_screen.clone())
+                .laid_out(agent, &view.highlights, on_screen.clone())
                 .at(area)
         });
         let selected = view
             .selected
             .as_ref()
-            .and_then(|item| state.transcript.rows_of(&parts, item));
+            .and_then(|item| state.transcript.rows_of(item));
         state.rows = decorate(visible.rows, visible.first, selected, &theme);
         state.on_screen = on_screen;
         state.below = visible.below;
-        state.parts = parts;
         state.area = area;
-        view.set_top(visible.top);
-        view.set_width(area.width);
         if let Some(mut stored) = world.get_mut::<PaneState>(entity) {
             *stored.bypass_change_detection() = state;
         }
-        if let Some(mut old) = world.get_mut::<TranscriptView>(entity) {
-            if old.top() != view.top() {
-                old.set_top(view.top().cloned());
-            }
-            if old.width() != Some(area.width) {
-                old.set_width(area.width);
-            }
+        if let Some(view) = world.get_mut::<TranscriptView>(entity) {
+            TranscriptView::place(view, visible.top, area.width);
         }
         if let Some((mut old, drawn)) = world.get_mut::<DrawnTranscript>(entity).zip(drawn) {
             old.set_if_neq(drawn);

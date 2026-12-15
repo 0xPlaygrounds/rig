@@ -45,7 +45,7 @@ fn a_repeated_split_updates_the_previous_checkpoint() {
         plan.previous.as_ref().map(|state| state.summary.as_str()),
         Some("keep the export")
     );
-    assert!(plan.next("updated".to_owned()).is_none());
+    assert!(plan.next("updated").is_none());
 }
 
 /// Bound each request, not the whole prefix: no message in the middle may disappear.
@@ -68,15 +68,30 @@ fn a_large_split_turn_includes_its_middle_in_a_chunk() {
     };
     let mut plan = Some(Summarizing::of(prepared, CompactReason::Threshold));
     let mut sent = Vec::new();
+    let mut offset = 0;
     while let Some(chunk) = plan.take() {
         let chunk = chunk.fit(&spec);
+        let end = offset + chunk.messages.len();
+        assert_eq!(
+            chunk.replaces.get(offset..end),
+            Some(chunk.messages.as_ref())
+        );
+        if sent.len() == 1 {
+            let retry = chunk.overflowed(&spec);
+            assert!(
+                retry.is_some_and(
+                    |retry| chunk.replaces.get(offset..) == Some(retry.messages.as_ref())
+                )
+            );
+        }
+        offset = end;
         let request = chunk.request(&spec, None);
         assert!(request.is_ok());
         if let Ok(request) = request {
             sent.push(request);
         }
         assert!(sent.len() <= 12);
-        plan = chunk.next("checkpoint".to_owned());
+        plan = chunk.next("checkpoint");
     }
     assert!(sent.len() > 1);
     let sent = bodies(&sent);

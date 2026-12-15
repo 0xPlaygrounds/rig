@@ -85,23 +85,16 @@ impl CommandIds {
         let non_zero = NonZeroU64::new(raw).unwrap_or(NonZeroU64::MAX);
         CommandId::new(non_zero)
     }
-
-    pub(crate) fn parse_wire_id(&self, wire: &str) -> Option<CommandId> {
-        parse_prefixed_wire_id(self.prefix, wire)
-    }
 }
 
 /// Parse a canonical `"{prefix}-{n}"` wire identifier back into a [`CommandId`].
 /// Rejects leading zeros, signs, and non-digit characters.
 pub(crate) fn parse_prefixed_wire_id(prefix: &str, wire: &str) -> Option<CommandId> {
     let rest = wire.strip_prefix(prefix)?.strip_prefix('-')?;
-    let bytes = rest.as_bytes();
-    let first = *bytes.first()?;
-    if !first.is_ascii_digit() || first == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+    if !matches!(*rest.as_bytes().first()?, b'1'..=b'9') {
         return None;
     }
-    let raw = rest.parse::<u64>().ok()?;
-    NonZeroU64::new(raw).map(CommandId::new)
+    rest.parse().ok().map(CommandId::new)
 }
 
 /// Provider acknowledgment metadata carried by [`super::LiveEvent::Accepted`].
@@ -134,7 +127,8 @@ impl<M> Default for Receipts<M> {
 
 impl<M> Receipts<M> {
     /// Reserve admission without evicting anything until the caller commits.
-    /// Dropping the reservation leaves every pending receipt intact.
+    /// Dropping the reservation leaves every pending receipt intact. Use the
+    /// same allocator for the lifetime of the table, even across prefix changes.
     pub(crate) fn prepare<'a>(
         &'a mut self,
         ids: &'a mut CommandIds,
@@ -142,27 +136,27 @@ impl<M> Receipts<M> {
         now: Duration,
         deadline: Option<Duration>,
     ) -> Result<(String, impl FnOnce(M) + 'a), LiveError> {
-        if self.0.iter().any(|entry| entry.command == command) {
-            return Err(LiveError::Invalid(SetupError::new(
-                "client_event_id",
-                command.to_string(),
-                "duplicate pending command id",
-            )));
-        }
         if Some(command) <= ids.last_receipted {
-            return Err(LiveError::Invalid(SetupError::new(
-                "client_event_id",
-                command.to_string(),
-                "receipted command ids must increase",
-            )));
+            let why = if self.0.iter().any(|entry| entry.command == command) {
+                "duplicate pending command id"
+            } else {
+                "receipted command ids must increase"
+            };
+            return Err(SetupError::new("client_event_id", command.to_string(), why).into());
         }
         let evict = if self.0.len() == MAX_PENDING_RECEIPTS {
-            let oldest = self.0.iter().position(|entry| entry.due.is_none());
-            Some(oldest.filter(|_| deadline.is_none()).ok_or(
-                LiveError::TooManyPendingCommands {
-                    limit: MAX_PENDING_RECEIPTS,
-                },
-            )?)
+            let full = LiveError::TooManyPendingCommands {
+                limit: MAX_PENDING_RECEIPTS,
+            };
+            if deadline.is_some() {
+                return Err(full);
+            }
+            Some(
+                self.0
+                    .iter()
+                    .position(|entry| entry.due.is_none())
+                    .ok_or(full)?,
+            )
         } else {
             None
         };
@@ -180,8 +174,8 @@ impl<M> Receipts<M> {
         Ok((wire, register))
     }
 
-    /// Outstanding commands and their admission metadata, without settling them.
-    pub(crate) fn pending(&self) -> impl Iterator<Item = (CommandId, &M)> {
+    /// Outstanding commands in increasing id order, without settling them.
+    pub(crate) fn pending(&self) -> impl DoubleEndedIterator<Item = (CommandId, &M)> {
         self.0.iter().map(|entry| (entry.command, &entry.meta))
     }
 
@@ -198,6 +192,17 @@ impl<M> Receipts<M> {
         let pos = self.0.iter().position(|e| matches(e.command, &e.meta))?;
         let entry = self.0.remove(pos);
         Some((entry.command, entry.meta))
+    }
+
+    /// Correlate an acknowledgment without consuming a mismatched receipt.
+    pub(crate) fn take_wire(
+        &mut self,
+        ids: &CommandIds,
+        wire: &str,
+        matches: impl Fn(&M) -> bool,
+    ) -> Option<(CommandId, M)> {
+        let id = parse_prefixed_wire_id(ids.prefix, wire)?;
+        self.take(|cmd, meta| cmd == id && matches(meta))
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Duration> {

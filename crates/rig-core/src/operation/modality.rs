@@ -8,6 +8,7 @@
 //! ```
 
 use std::convert::Infallible;
+use std::num::NonZeroUsize;
 
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
 use crate::embeddings::{EmbeddingResponse, image_document};
@@ -15,9 +16,9 @@ use crate::error::ProviderError;
 use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
 use crate::provider_response::reported;
 use crate::rerank::RerankResponse;
-use crate::telemetry::{GenAiOperation, SpanBuilder, SpanCombinator};
+use crate::telemetry::{GenAiOperation, SpanCombinator};
 use crate::transcription::{TranscriptionRequest, TranscriptionResponse};
-use crate::wire::{Call, Capabilities, Fold, Free, Operation, Reply};
+use crate::wire::{Call, Fold, Free, Operation, Reply};
 
 /// A reranking request: the query, the documents to order, and the batch
 /// limit's subject.
@@ -78,24 +79,6 @@ impl<R> Buffer<R> for () {
     }
 }
 
-fn instrument(call: &mut Call<'_>, default: GenAiOperation) -> tracing::Span {
-    let telemetry = call
-        .wire
-        .telemetry
-        .map_or(default, |telemetry| telemetry(call.mode));
-    debug_assert!(!telemetry.is_completion());
-    let span = call.reused_span().unwrap_or_else(|| {
-        SpanBuilder::new(
-            call.wire.name,
-            call.wire.model.unwrap_or_default(),
-            telemetry,
-        )
-        .build()
-    });
-    call.instrument(span.clone());
-    span
-}
-
 macro_rules! modality_operation {
     (
         $(#[$doc:meta])*
@@ -115,8 +98,9 @@ macro_rules! modality_operation {
             type Emit = Free;
 
             fn fold($input: &Self::Request, $call: &mut Call<'_>) -> Self::Fold {
+                let model = $call.wire.model.unwrap_or_default();
                 Buffered {
-                    span: instrument($call, GenAiOperation::$telemetry),
+                    span: $call.start_span(model, GenAiOperation::$telemetry, std::convert::identity),
                     state: $seed,
                     stamp: |response, reply, span| {
                         response.provider = reply.provider;
@@ -208,19 +192,19 @@ impl Buffer<AudioGenerationResponse> for Vec<u8> {
 /// contradict the width the caller declared.
 pub struct Embedded {
     documents: Vec<String>,
-    /// The provider and capabilities the reply is checked against.
-    provider: String,
-    capabilities: Capabilities,
+    /// The declared width and the provider to name on a mismatch.
+    declared: Option<(NonZeroUsize, String)>,
 }
 
 impl Embedded {
     /// A fold that will zip its vectors onto `documents`, for the model
     /// `call` describes.
     pub fn over(documents: Vec<String>, call: &Call<'_>) -> Self {
+        // Zero means an unknown width, not a declaration.
+        let width = call.wire.capabilities.declared.and_then(NonZeroUsize::new);
         Self {
             documents,
-            provider: call.wire.name.to_owned(),
-            capabilities: call.wire.capabilities,
+            declared: width.map(|width| (width, call.wire.name.to_owned())),
         }
     }
 }
@@ -234,10 +218,17 @@ impl Buffer<EmbeddingResponse> for Embedded {
 
     fn assemble(self, response: &mut EmbeddingResponse) -> Result<(), ProviderError> {
         let vectors = &mut response.embeddings;
-        self.capabilities.honour_declaration(
-            &self.provider,
-            vectors.iter().map(|vector| vector.vec.len()),
-        )?;
+        if let Some((width, provider)) = self.declared
+            && let Some(vector) = vectors
+                .iter()
+                .find(|vector| vector.vec.len() != width.get())
+        {
+            return Err(ProviderError::MismatchedDimensions {
+                provider,
+                requested: width.get(),
+                returned: vector.vec.len(),
+            });
+        }
         if vectors.len() != self.documents.len() {
             return Err(ProviderError::Response(format!(
                 "provider returned {} embeddings for {} documents",
@@ -251,3 +242,6 @@ impl Buffer<EmbeddingResponse> for Embedded {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -106,8 +106,10 @@ listed with what covers it.
   that is an opaque call, and the guard does not see it. On the SDK-backed
   wires and Candle the copy can be sent directly. In both cases nothing but
   review stops it.
-- **Guarantee 2.** Code reads raw keys through `options::param` and
-  `BaseInput::param`. Reading cannot change rank,
+- **Guarantee 2.** Code reads raw keys through `options::param`,
+  `options::any_param` and `BaseInput::param`. `any_param` checks whether
+  any named key has a non-null value in the same layers as `param`.
+  Reading cannot change rank,
   `BaseInput::raw_tools` can take out only `tools`, which every wire
   appends, and `BaseInput::claim` takes a field out of the provider
   layer only, for the base to place itself (Responses `input`).
@@ -800,9 +802,11 @@ A provider's request options are typed keys, each a `pub const` in its
 `extension` module. `OptionKey<Schema<S>, V>` is the value of type `V` at one body path,
 and `MapOptionKey<Schema<S>, K, V>` an object whose entries are set one at a time. `S` is
 a schema marker, such as `OpenAiChat`: a struct with a private field,
-`pub struct OpenAiChat(());`. A key is declared with a value of its schema,
-`OptionKey::new(OpenAiChat(()), &["logprobs"])`. The private witness prevents
-another crate from declaring keys for the `OpenAiChat` schema. It does not reserve
+`pub struct OpenAiChat(());`. The declaring module makes a private
+`const CHAT: Schema<OpenAiChat> = Schema::new(OpenAiChat(()));` and publishes
+only keys, such as `CHAT.option(&["logprobs"])` and `CHAT.map(&["logit_bias"])`.
+The private witness and factory prevent another crate from declaring keys for
+`OpenAiChat`. They do not reserve
 the destination: another crate can declare its own schema targeting the
 same provider, section and path. A provider takes a schema's keys by
 implementing `Supports<S>`, whose `SECTION` (no default)
@@ -867,8 +871,8 @@ A provider's reply fields are reply keys, each a `pub const` in the
 request key's name: `openrouter::extension::PROVIDER` sets routing
 preferences, and `openrouter::extension::reply::PROVIDER` reads the
 upstream that served the reply. `ExtraKey<Schema<S>, V>` is the value of type `V` at
-one path of a reply's `raw` document, declared like a request key with a
-value of its schema, `ExtraKey::new(OpenAiChat(()), &["system_fingerprint"])`,
+one path of a reply's `raw` document, declared like a request key with the
+same private factory, `CHAT.extra(&["system_fingerprint"])`,
 so no other crate forges a built-in reply key either. A path segment is an
 object key, or a list index where the value is a list. `.on::<P>()` gives a
 `ExtraKey<On<P>, V>`, and a provider that reads another provider's reply

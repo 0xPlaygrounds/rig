@@ -27,14 +27,10 @@ impl CacheBook {
     {
         let mut survived = 0;
         for lease in self.leases() {
-            let alive = match caches.get(&lease.name).await {
-                Ok(resource) => resource
-                    .display_name
-                    .as_deref()
-                    .is_some_and(|name| name.ends_with(short_digest(&lease.digest))),
-                Err(_) => false,
-            };
-            if alive {
+            if let Ok(resource) = caches.get(&lease.name).await
+                && let Some(name) = resource.display_name
+                && name.ends_with(short_digest(&lease.digest))
+            {
                 survived += 1;
             } else {
                 self.lost(&lease);
@@ -109,7 +105,6 @@ impl<T> Model<GenerateContent, T> {
 fn model_of(path: &str) -> Option<&str> {
     let rest = path.split("/models/").nth(1)?;
     let (model, verb) = rest.split_once(':')?;
-    let verb = verb.split('?').next()?;
     matches!(verb, "generateContent" | "streamGenerateContent").then_some(model)
 }
 
@@ -124,14 +119,14 @@ impl<T> Caching<T>
 where
     T: Transport<GenerateContent>,
 {
-    /// Send one `cachedContents` request through the inner transport. Returns
-    /// the reply's body.
+    /// Drain one `cachedContents` reply. Only a create reads the body.
     async fn resource(
         &self,
         method: http::Method,
         path: &str,
         body: Vec<u8>,
     ) -> Result<String, ProviderError> {
+        let create = method == http::Method::POST;
         let request = self
             .config
             .request(method, path)
@@ -143,7 +138,13 @@ where
         let mut frames = self.inner.send(request, exchange).await?.frames;
         let mut body = String::new();
         while let Some(frame) = frames.next_frame().await {
-            body.push_str(&frame?.as_str());
+            let frame = frame?;
+            if create {
+                match frame {
+                    WireFrame::Text(text) if body.is_empty() => body = text,
+                    frame => body.push_str(&frame.as_str()),
+                }
+            }
         }
         Ok(body)
     }
@@ -280,11 +281,12 @@ fn final_cached(frame: &WireFrame) -> Option<u64> {
         candidates: Vec<Candidate>,
     }
     let reply: Reply = decode_known(frame.as_str().as_bytes()).ok()?;
-    let finished = reply
+    let usage = reply.usage_metadata?;
+    reply
         .candidates
         .iter()
-        .any(|candidate| candidate.finish_reason.is_some());
-    finished.then_some(reply.usage_metadata?.cached_content_token_count)
+        .any(|candidate| candidate.finish_reason.is_some())
+        .then_some(usage.cached_content_token_count)
 }
 
 impl<T> Transport<GenerateContent> for Caching<T>
@@ -294,14 +296,13 @@ where
     fn send(&self, payload: Encoded, exchange: Exchange) -> Opening<WireFrame> {
         let this = self.clone();
         Opening::new(async move {
-            let Some(model) = model_of(payload.request.uri().path()) else {
-                return this.inner.send(payload, exchange).await;
-            };
-            let parsed = match payload.request.body() {
-                Body::Bytes(bytes) => parse(bytes),
-                Body::Multipart(_) => None,
-            };
-            let Some(parsed) = parsed.filter(|p| !p.has_cached_content) else {
+            let (model, parsed) = if let Some(model) = model_of(payload.request.uri().path())
+                && let Body::Bytes(bytes) = payload.request.body()
+                && let Some(parsed) = parse(bytes)
+                && !parsed.has_cached_content
+            {
+                (model, parsed)
+            } else {
                 return this.inner.send(payload, exchange).await;
             };
 

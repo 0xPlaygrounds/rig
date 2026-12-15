@@ -104,6 +104,11 @@ impl<F> VectorSearchRequest<F> {
         self.filter.as_ref()
     }
 
+    /// Consume the request and move its filter into a backend query.
+    pub fn into_filter(self) -> Option<F> {
+        self.filter
+    }
+
     /// Transforms the filter type using the provided function.
     ///
     /// This is useful for converting between filter representations, such as
@@ -210,6 +215,45 @@ pub trait SearchFilter {
     fn or(self, rhs: Self) -> Self;
 }
 
+/// Implements [`SearchFilter`] for predicates with infix comparisons and joins.
+/// Operators are trusted syntax, never user input. Each implementation owns
+/// identifier handling, value escaping or binding, and grouping.
+pub trait InfixFilter: Sized {
+    /// The backend's comparison values.
+    type Operand;
+    /// The equality token for this dialect.
+    const EQUALS: &'static str = "=";
+
+    /// Compares a field to a value using a static operator.
+    fn compare(key: impl AsRef<str>, op: &'static str, value: Self::Operand) -> Self;
+    /// Combines two predicates, grouping each and retaining left-to-right bind order.
+    fn join(self, op: &'static str, rhs: Self) -> Self;
+}
+
+impl<F: InfixFilter> SearchFilter for F {
+    type Value = F::Operand;
+
+    fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
+        Self::compare(key, Self::EQUALS, value)
+    }
+
+    fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
+        Self::compare(key, ">", value)
+    }
+
+    fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
+        Self::compare(key, "<", value)
+    }
+
+    fn and(self, rhs: Self) -> Self {
+        self.join("AND", rhs)
+    }
+
+    fn or(self, rhs: Self) -> Self {
+        self.join("OR", rhs)
+    }
+}
+
 /// A rendered SQL-style condition together with its positional bind parameters.
 ///
 /// Parameters retain left-to-right placeholder order. Keys, operators, and
@@ -310,7 +354,9 @@ impl<P> SqlCondition<P> {
         this
     }
 
-    fn combine(self, joiner: &str, rhs: Self) -> Self {
+    /// Combines grouped conditions using a trusted static operator. The operator
+    /// is spliced verbatim and must not contain placeholders.
+    pub fn combine(self, joiner: &'static str, rhs: Self) -> Self {
         let mut this = Self::raw("(");
         this.append(self);
         this.condition.push_str(&format!(") {joiner} ("));

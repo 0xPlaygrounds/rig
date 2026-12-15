@@ -96,22 +96,15 @@ fn claude_reasoning(
         Reasoning::Effort(Effort::Minimal) => {
             Mapping::unsupported("Claude has no `minimal` effort level")
         }
-        Reasoning::Effort(effort) => match spec {
-            Some(spec) if spec.reasoning.levels().is_some_and(<[Effort]>::is_empty) => {
+        Reasoning::Effort(effort) => match support.and_then(|support| support.levels()) {
+            Some([]) => {
                 Mapping::unsupported("this model takes a thinking budget, not an effort level")
             }
-            Some(spec)
-                if spec
-                    .reasoning
-                    .levels()
-                    .is_some_and(|levels| !levels.contains(effort)) =>
-            {
-                Mapping::unsupported(format!(
-                    "this model has no `{}` effort level",
-                    effort.as_str()
-                ))
-            }
-            Some(spec) if !spec.compat.adaptive_thinking => {
+            Some(levels) if !levels.contains(effort) => Mapping::unsupported(format!(
+                "this model has no `{}` effort level",
+                effort.as_str()
+            )),
+            _ if spec.is_some_and(|spec| !spec.compat.adaptive_thinking) => {
                 Mapping::Send(json!({"output_config": {"effort": effort.as_str()}}))
             }
             _ => Mapping::Send(json!({
@@ -160,13 +153,12 @@ fn claude_top_p(
 
 /// `parallel_tool_calls` on the Messages API: `false` sets
 /// `disable_parallel_tool_use` on the request's tool choice, the default
-/// `auto` when it names none. `has_tools` counts the request's tools and the
-/// raw `additional_params.tools` the base appends to them.
-fn parallel_tool_calls(request: &CompletionRequest, has_tools: bool, parallel: bool) -> Mapping {
+/// `auto` when it names none. Count raw tools as well as declared functions.
+fn parallel_tool_calls(request: &CompletionRequest, parallel: bool) -> Mapping {
     if parallel {
         return Mapping::Omit("parallel tool use is the default");
     }
-    if !has_tools {
+    if !declares_tools(request) {
         return Mapping::Omit("the request declares no tools to call in parallel");
     }
     match &request.tool_choice {
@@ -192,7 +184,7 @@ pub(super) static MINIMAX: OptionPolicy<Messages> = OptionPolicy(|wire, request,
     minimax(request.model.as_deref().unwrap_or(&wire.model), fields)
 });
 pub(super) static XIAOMIMIMO: OptionPolicy<Messages> =
-    OptionPolicy(|_, request, fields| xiaomimimo(request, declares_tools(request), fields));
+    OptionPolicy(|_, request, fields| xiaomimimo(request, fields));
 pub(super) static OLLAMA: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| ollama(fields));
 pub(super) static IMPLICIT_CACHE: OptionPolicy<Messages> =
     OptionPolicy(|_, _, fields| implicit_cache_gateway(fields));
@@ -208,14 +200,11 @@ pub(super) static GATEWAY: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| 
 /// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).
 fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
     let model = request.model.as_deref().unwrap_or(&wire.model);
-    let max_tokens = wire.max_tokens(request, model);
-    // Not `options::param`, which calls `map_options`.
-    let has_tools = declares_tools(request);
-    let spec = super::completion::spec(&wire.facts, model);
+    let spec = std::cell::LazyCell::new(|| super::completion::spec(&wire.facts, model));
     let places = wire.prompt_caching || wire.static_prefix_cache_ttl.is_some();
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| {
-            claude_reasoning(spec, reasoning, max_tokens)
+            claude_reasoning(*spec, reasoning, wire.max_tokens(request, model))
         }),
         cache: Mapping::of(fields.cache, |cache| match cache {
             CacheRetention::None if places => Mapping::unsupported(
@@ -243,10 +232,15 @@ fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<
         }),
         verbosity: Mapping::refuse(fields.verbosity, "Anthropic has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| {
-            parallel_tool_calls(request, has_tools, parallel)
+            parallel_tool_calls(request, parallel)
         }),
         top_p: Mapping::of(fields.top_p, |top_p| {
-            claude_top_p(spec, fields.reasoning, top_p, request.temperature.is_some())
+            claude_top_p(
+                *spec,
+                fields.reasoning,
+                top_p,
+                request.temperature.is_some(),
+            )
         }),
         seed: Mapping::refuse(fields.seed, "Anthropic has no seed parameter"),
         stop: Mapping::of_stop(fields.stop, stop_sequences),
@@ -305,7 +299,7 @@ fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
 }
 
 /// Xiaomi MiMo's Messages endpoint: thinking on or off, implicit caching.
-fn xiaomimimo(request: &CompletionRequest, has_tools: bool, fields: OptionFields<'_>) -> OptionMap {
+fn xiaomimimo(request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
             Reasoning::Off => Mapping::Send(json!({"thinking": {"type": "disabled"}})),
@@ -316,7 +310,7 @@ fn xiaomimimo(request: &CompletionRequest, has_tools: bool, fields: OptionFields
         service_tier: Mapping::refuse(fields.service_tier, "unverified for xiaomimimo"),
         verbosity: Mapping::refuse(fields.verbosity, "unverified for xiaomimimo"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| {
-            parallel_tool_calls(request, has_tools, parallel)
+            parallel_tool_calls(request, parallel)
         }),
         top_p: Mapping::of(fields.top_p, |top_p| {
             if (0.01..=1.0).contains(&top_p) {

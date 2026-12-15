@@ -104,34 +104,31 @@ impl Approvals {
             lock,
             answers: BTreeMap::new(),
         };
-        match approvals.kept() {
-            Ok(Some(answers)) => {
-                approvals.answers = answers;
-                (approvals, None)
-            }
-            Ok(None) => (approvals, None),
-            Err(error) => (approvals, Some(error)),
-        }
+        let error = approvals
+            .kept()
+            .map(|answers| approvals.answers = answers)
+            .err();
+        (approvals, error)
     }
 
-    /// The answers the file holds now: `Ok(None)` when the file does not
-    /// exist, `Ok(Some(empty))` for a readable file kept for another project,
-    /// and `Err` when reading or parsing an existing file fails.
-    fn kept(&self) -> Result<Option<BTreeMap<String, Answer>>, String> {
+    /// The answers for this project. Missing files are empty, unreadable ones fail.
+    fn kept(&self) -> Result<BTreeMap<String, Answer>, String> {
         let Some(files) = self.files.as_ref() else {
-            return Ok(None);
+            return Ok(BTreeMap::new());
         };
         let bytes = match files.read_file(FILE) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new());
+            }
             Err(error) => return Err(format!("could not read {FILE}: {error}")),
         };
         let kept: Kept = serde_json::from_slice(&bytes)
             .map_err(|error| format!("could not read {FILE}: {error}"))?;
         if kept.project != self.project {
-            return Ok(Some(BTreeMap::new()));
+            return Ok(BTreeMap::new());
         }
-        Ok(Some(kept.servers))
+        Ok(kept.servers)
     }
 
     /// Whether the server `name`, written as `server`, was approved
@@ -151,22 +148,21 @@ impl Approvals {
     /// cannot be written.
     fn set(&mut self, name: &str, server: Value, approved: bool) -> Result<(), String> {
         let answer = Answer { approved, server };
-        let Some(files) = self.files.clone() else {
+        let Some(files) = &self.files else {
             self.answers.insert(name.to_owned(), answer);
             return Ok(());
         };
         let _lock = crate::config::lock(&self.lock)?;
-        let mut next = self.kept()?.unwrap_or_default();
-        next.insert(name.to_owned(), answer);
-        let kept = Kept {
+        let mut kept = Kept {
             project: self.project.clone(),
-            servers: next.clone(),
+            servers: self.kept()?,
         };
+        kept.servers.insert(name.to_owned(), answer);
         let bytes = serde_json::to_vec_pretty(&kept).map_err(|error| error.to_string())?;
         files
             .write_file(FILE, &bytes)
             .map_err(|error| format!("could not keep the approval: {error}"))?;
-        self.answers = next;
+        self.answers = kept.servers;
         Ok(())
     }
 }
@@ -200,21 +196,15 @@ fn hold_unapproved(
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
-    let Ok((
-        McpServer {
-            name,
-            scope: Scope::Project,
-            written,
-        },
-        status,
-    )) = servers.get(added.entity)
-    else {
+    let Ok((server, status)) = servers.get(added.entity) else {
         return;
     };
-    // A disabled or invalid entry never starts anyway.
-    if matches!(status.state, McpState::Disabled | McpState::Invalid) {
+    if server.scope != Scope::Project
+        || matches!(status.state, McpState::Disabled | McpState::Invalid)
+    {
         return;
     }
+    let McpServer { name, written, .. } = server;
     let answer = approvals.and_then(|approvals| approvals.answer(name, written));
     if answer == Some(true) {
         return;
@@ -268,14 +258,14 @@ impl Answering<'_, '_> {
         let Some(approvals) = self.approvals.as_mut() else {
             return Err("The approvals are not read yet.".to_owned());
         };
-        let written = server.written.clone();
+        let written = &server.written;
         approvals.set(name, written.clone(), approved)?;
         let mut entity = self.commands.entity(entity);
         if approved {
             entity.remove::<McpHold>();
             Ok(format!("Approved `{name}` as written: {written}."))
         } else {
-            entity.insert(hold(name, &written, true));
+            entity.insert(hold(name, written, true));
             Ok(format!(
                 "Denied `{name}`: it does not run until /mcp approve {name}."
             ))

@@ -3,6 +3,8 @@
 //! part, so the decoder tracks where each part's text landed and places
 //! each segment in the block holding it.
 
+use std::ops::Range;
+
 use serde_json::Value;
 
 use crate::json_utils::Lenient;
@@ -37,6 +39,47 @@ impl AnswerText<'_, '_> {
             .blocks()
             .find(|(_, start, text)| at < *start + text.len())?;
         Some((index, at - start))
+    }
+
+    /// Return the last fragment, saving any earlier ones in answer order.
+    /// An invalid span goes to the fold unsplit so it reports the dropped citation.
+    pub(super) fn place(
+        &self,
+        recitation: Recitation,
+        earlier: &mut Vec<(usize, WireCitation)>,
+    ) -> Option<(usize, WireCitation)> {
+        let Recitation { bytes, source } = recitation;
+        let Some(bytes) = bytes else {
+            return Some((
+                *self.indices.first()?,
+                WireCitation::new(None, vec![source]),
+            ));
+        };
+        let mut blocks = self.blocks().filter(|(_, _, text)| !text.is_empty());
+        let (mut index, base, mut text) =
+            blocks.find(|(_, base, text)| bytes.start < base + text.len())?;
+        let mut start = bytes.start - base;
+        let mut end = bytes.end - base;
+        let cite = |start: usize, end: usize, source| {
+            let span = WireSpan::new(start as u64, end as u64, SpanUnit::Bytes);
+            WireCitation::new(Some(span), vec![source])
+        };
+        // Validate both endpoints before splitting. Otherwise a valid prefix
+        // could survive a truncated or misaligned range.
+        if end > text.len()
+            && text.is_char_boundary(start)
+            && self
+                .blocks()
+                .any(|(_, base, text)| bytes.end >= base && text.is_char_boundary(bytes.end - base))
+        {
+            while end > text.len() {
+                earlier.push((index, cite(start, text.len(), source.clone())));
+                end -= text.len();
+                start = 0;
+                (index, _, text) = blocks.next()?;
+            }
+        }
+        Some((index, cite(start, end, source)))
     }
 
     fn block(&self, index: usize) -> Option<(usize, &str)> {
@@ -175,14 +218,15 @@ fn chunk_source(chunk: &Value) -> Option<Source> {
     Some(source)
 }
 
-/// Each source of `metadata`, a `citationMetadata`, as a citation. The
-/// Gemini API's `citationSources` count bytes of the answer text. Vertex
-/// AI's `citations` do not state their unit, so each cites the first text
-/// block whole.
-pub(super) fn recitations(
-    metadata: &Value,
-    answer: &AnswerText<'_, '_>,
-) -> Vec<(usize, WireCitation)> {
+/// Gemini counts bytes of the answer. Vertex states no unit and cites
+/// the first text block whole.
+#[derive(Debug)]
+pub(super) struct Recitation {
+    bytes: Option<Range<usize>>,
+    source: Source,
+}
+
+pub(super) fn recitations(metadata: &Value) -> impl Iterator<Item = Recitation> {
     let source = |citation: &Value| {
         let mut source = Source::new(SourceLocation::Url {
             url: citation.str("uri")?.to_owned(),
@@ -195,23 +239,30 @@ pub(super) fn recitations(
     let gemini = metadata
         .arr("citationSources")
         .iter()
-        .filter_map(|citation| {
-            let start = usize::try_from(citation.u64("startIndex").unwrap_or(0)).ok()?;
+        .filter_map(move |citation| {
+            let start = match citation.get("startIndex") {
+                None | Some(Value::Null) => 0,
+                Some(value) => usize::try_from(value.as_u64_lenient()?).ok()?,
+            };
             let end = usize::try_from(citation.u64("endIndex")?).ok()?;
-            let len = end.checked_sub(start)?;
-            let (index, at) = answer.locate(start)?;
-            let span = WireSpan::new(at as u64, at.checked_add(len)? as u64, SpanUnit::Bytes);
-            Some((
-                index,
-                WireCitation::new(Some(span), vec![source(citation)?]),
-            ))
+            if start > end {
+                return None;
+            }
+            Some(Recitation {
+                bytes: Some(start..end),
+                source: source(citation)?,
+            })
         });
-    let first = answer.indices.first().copied();
     let vertex = metadata
         .arr("citations")
         .iter()
-        .filter_map(|citation| Some((first?, WireCitation::new(None, vec![source(citation)?]))));
-    gemini.chain(vertex).collect()
+        .filter_map(move |citation| {
+            Some(Recitation {
+                bytes: None,
+                source: source(citation)?,
+            })
+        });
+    gemini.chain(vertex)
 }
 
 #[cfg(test)]

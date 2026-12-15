@@ -49,6 +49,7 @@ mod policy;
 
 pub use auth::{HttpCredentialSource, Signed, StaticBearer};
 pub use dyn_model::DynModel;
+use dyn_model::ErasedModel;
 pub use local::{Local, Step};
 pub use policy::{
     AcquirePermit, Backoff, Deadline, Fallback, Hedge, Limits, Permit, PermitPool, PolicyClock,
@@ -141,9 +142,8 @@ impl<W, T> Model<W, T> {
 
     /// Apply response [`Limits`] (such as `max_response_bytes`) to this model.
     #[must_use]
-    pub fn with_limits(mut self, limits: Limits) -> Self {
-        limits.apply(&mut self.plan);
-        self
+    pub fn with_limits(self, limits: Limits) -> Self {
+        self.layer(limits)
     }
 
     /// Replace the [`PolicyClock`] used by request layers and stream stall
@@ -192,25 +192,25 @@ where
         &self,
         request: &crate::completion::CompletionRequest,
     ) -> Result<(), crate::completion::CheckError> {
-        check_with(request, |request| self.dry_run(request))
+        check_with(request, self)
     }
 }
 
-/// The answer of `run`, a dry run of `request` without its messages, for
+/// A dry run of `request` on `model` without its messages, for
 /// [`Model::check`]. The run goes on past each refusal as under
 /// [`OnUnsupported::Ignore`](crate::completion::OnUnsupported::Ignore), so
 /// it meets every one; a request whose options are default stays default,
 /// so it is not checked against the catalog, as when it is sent.
-pub(crate) fn check_with(
+fn check_with(
     request: &crate::completion::CompletionRequest,
-    run: impl FnOnce(crate::completion::CompletionRequest) -> Result<(), ProviderError>,
+    model: &(impl ErasedModel<crate::operation::Completion> + ?Sized),
 ) -> Result<(), crate::completion::CheckError> {
     use crate::completion::{CheckError, OnUnsupported};
     let mut request = without_messages(request);
     if !request.options.is_default() {
         request.options.on_unsupported = Some(OnUnsupported::Ignore);
     }
-    match crate::completion::options::collect_refusals(|| run(request)) {
+    match crate::completion::options::collect_refusals(|| model.dry_run(request)) {
         (Err(error), _) => Err(CheckError::Invalid(error)),
         (Ok(()), refusals) if refusals.is_empty() => Ok(()),
         (Ok(()), refusals) => Err(CheckError::Unsupported(refusals)),
@@ -669,17 +669,6 @@ where
             .await
     }
 
-    /// `request` prepared and encoded as [`Self::call`] would, with nothing
-    /// sent.
-    pub(crate) fn dry_run(
-        &self,
-        request: <W::Op as Operation>::Request,
-    ) -> Result<(), ProviderError> {
-        let request = <W::Op as Operation>::prepare(request, &self.descriptor(&self.wire))?;
-        self.wire.encode(request, Mode::Unary)?;
-        Ok(())
-    }
-
     fn descriptor<'a>(&'a self, wire: &'a W) -> Descriptor<'a> {
         Descriptor {
             prepared: Some(&self.prepared),
@@ -781,13 +770,16 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
                 state.request_id = meta.request_id;
                 state.status = meta.status.map(|status| status.as_u16());
                 state.route = meta.route.unwrap_or_default();
-                state.document = meta.document;
+                let whole = meta.document.is_some();
+                if let Some(document) = meta.document {
+                    state.set_whole(document);
+                }
                 self.http = self.http.take().map(|_| (meta.status, meta.headers));
                 if let Some(make) = self.make.take() {
-                    (self.reassembler, self.decoder) = make(state.document.is_some());
+                    (self.reassembler, self.decoder) = make(whole);
                 }
                 // A reply that came whole is its own document.
-                self.reassembler.take_if(|_| state.document.is_some());
+                self.reassembler.take_if(|_| whole);
                 return Ok(ControlFlow::Continue(()));
             }
             Input::Frame(Sole, frame) => {
@@ -840,7 +832,7 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
         // The reassembler's document is the reply's `raw`. Only a failure drops the decoder here.
         let rebuilt = self.reassembler.take().map(|document| document.finish());
         if let Some(document) = rebuilt.filter(|document| !document.is_null()) {
-            state.raw = Some(document);
+            state.record_raw(document);
         }
         (self.make, self.decoder) = (None, self.decoder.take().filter(|_| flow.is_ok()));
         // A unary reply's failure carries what the transport reported.
@@ -891,18 +883,19 @@ pub(crate) fn settle<Op: Operation>(
     provider: &str,
     raw: serde_json::Value,
 ) -> Decoded<Op> {
-    emitted.extend(fed.err().map(Err));
-    state.document = Some(raw).filter(|raw| !raw.is_null());
+    if !raw.is_null() {
+        state.set_whole(raw);
+    }
     #[cfg(any(test, feature = "test-utils"))]
     let mut items = Vec::new();
-    let outcome = state
-        .drain(&mut emitted, |item| {
-            #[cfg(any(test, feature = "test-utils"))]
-            items.push(Ok(item));
-            #[cfg(not(any(test, feature = "test-utils")))]
-            drop(item);
-        })
-        .and_then(|()| state.conclude(provider));
+    let drained = state.drain(&mut emitted, |item| {
+        #[cfg(any(test, feature = "test-utils"))]
+        items.push(Ok(item));
+        #[cfg(not(any(test, feature = "test-utils")))]
+        drop(item);
+    });
+    let drained = drained.and_then(|()| fed.map_err(|error| state.stamp(error)));
+    let outcome = state.conclude(provider, drained);
     #[cfg(any(test, feature = "test-utils"))]
     if let Err(error) = &outcome {
         items.push(Err(error.clone()));
@@ -954,27 +947,18 @@ where
         describe.name,
         serde_json::Value::Null,
     );
-    let origin = decoded
-        .outcome
+    // An error that ended the reply is already its last item.
+    let response = decoded.outcome.ok();
+    let origin = response
         .as_ref()
-        .map(|response| response.origin.clone())
-        .ok();
-    let relayed: Vec<Result<Relayed, ErrorReport>> = origin
-        .map(|origin| Ok(Relayed::Origin(origin)))
+        .map(|reply| Ok(Relayed::Origin(reply.origin.clone())));
+    let items = decoded
+        .items
         .into_iter()
-        .chain(decoded.items.into_iter().map(|item| match item {
-            Ok(item) => Ok(Relayed::Item(item)),
-            Err(error) => Err(ErrorReport::from(&error)),
-        }))
-        // An error that ended the reply is already its last item.
-        .chain(
-            decoded
-                .outcome
-                .ok()
-                .map(|response| Ok(Relayed::Done(std::sync::Arc::new(response)))),
-        )
-        .collect();
-    Box::pin(futures::stream::iter(relayed))
+        .map(|item| item.map(Relayed::Item).map_err(ErrorReport::from));
+    let end = response.map(|reply| Ok(Relayed::Done(Arc::new(reply))));
+    let frames: Vec<_> = origin.into_iter().chain(items).chain(end).collect();
+    Box::pin(futures::stream::iter(frames))
 }
 
 #[cfg(test)]

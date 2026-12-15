@@ -126,56 +126,43 @@ fn result_chars(content: &[ToolResultContent]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// Calls `visit` with the character count of each message pi would make of
-/// `message`: each tool result is a message of its own, beside the rest of a
-/// user message.
-fn for_each_message_chars(message: &Message, mut visit: impl FnMut(u64)) {
-    match message {
-        Message::System { content } => visit(chars(content)),
-        Message::User { content } => {
-            let mut rest = None::<u64>;
-            for item in content {
-                match item {
-                    UserContent::ToolResult(result) => visit(result_chars(&result.content)),
-                    UserContent::Text(text) => {
-                        rest = Some(rest.unwrap_or(0).saturating_add(chars(&text.text)));
-                    }
-                    UserContent::Image(_) => {
-                        rest = Some(rest.unwrap_or(0).saturating_add(ESTIMATED_IMAGE_CHARS));
-                    }
-                    _ => rest = Some(rest.unwrap_or(0)),
+/// Round each tool result apart from the rest of its user message.
+fn message_tokens(message: &Message, tokens: impl Fn(u64) -> u64) -> u64 {
+    let mut tools = 0u64;
+    let rest = match message {
+        Message::System { content } => chars(content),
+        Message::User { content } => content
+            .iter()
+            .map(|item| match item {
+                UserContent::ToolResult(result) => {
+                    tools = tools.saturating_add(tokens(result_chars(&result.content)));
+                    0
                 }
-            }
-            if let Some(rest) = rest {
-                visit(rest);
-            }
-        }
-        Message::Assistant(reply) => {
-            let total = reply
-                .content
-                .iter()
-                .map(|item| match item {
-                    AssistantContent::Text(text) => chars(&text.text),
-                    AssistantContent::Reasoning(reasoning) => chars(&reasoning.text),
-                    AssistantContent::ToolCall(call) => chars(call.function.name.as_str())
-                        .saturating_add(json_utf16_len(&call.function.arguments)),
-                    _ => 0,
-                })
-                .fold(0, u64::saturating_add);
-            visit(total);
-        }
-    }
+                UserContent::Text(text) => chars(&text.text),
+                UserContent::Image(_) => ESTIMATED_IMAGE_CHARS,
+                _ => 0,
+            })
+            .fold(0, u64::saturating_add),
+        Message::Assistant(reply) => reply
+            .content
+            .iter()
+            .map(|item| match item {
+                AssistantContent::Text(text) => chars(&text.text),
+                AssistantContent::Reasoning(reasoning) => chars(&reasoning.text),
+                AssistantContent::ToolCall(call) => chars(call.function.name.as_str())
+                    .saturating_add(json_utf16_len(&call.function.arguments)),
+                _ => 0,
+            })
+            .fold(0, u64::saturating_add),
+    };
+    tools.saturating_add(tokens(rest))
 }
 
 /// The estimated tokens of `message`, at four characters a token, rounded up: on the high side,
 /// as pi's compaction counts. Each tool result counts as a message of its own, rounded apart,
 /// beside the rest of a user message.
 pub fn estimate_message_tokens(message: &Message) -> u64 {
-    let mut total = 0u64;
-    for_each_message_chars(message, |count| {
-        total = total.saturating_add(count.div_ceil(4));
-    });
-    total
+    message_tokens(message, |count| count.div_ceil(4))
 }
 
 /// The estimated tokens of `messages` ([`estimate_message_tokens`]).
@@ -200,24 +187,23 @@ pub fn request_tokens(
     messages: &[impl Borrow<Message>],
     anchor: Option<(u64, usize)>,
 ) -> u64 {
-    let estimate = |messages: &[_]| {
-        let mut total = 0u64;
-        for message in messages {
-            for_each_message_chars(Borrow::<Message>::borrow(message), |count| {
-                total = total.saturating_add(provider_tokens(count));
-            });
+    let (base, messages) = match anchor {
+        Some((tokens, at)) => (
+            tokens,
+            messages.get(at.saturating_add(1)..).unwrap_or_default(),
+        ),
+        None => {
+            let fixed = system
+                .into_iter()
+                .chain(tools)
+                .map(|text| provider_tokens(chars(text)));
+            (fixed.fold(0, u64::saturating_add), messages)
         }
-        total
     };
-    if let Some((tokens, at)) = anchor {
-        let after = messages.get(at.saturating_add(1)..).unwrap_or_default();
-        return tokens.saturating_add(estimate(after));
-    }
-    let system = system.map_or(0, |text| provider_tokens(chars(text)));
-    let tools = tools.map_or(0, |json| provider_tokens(chars(json)));
-    system
-        .saturating_add(tools)
-        .saturating_add(estimate(messages))
+    messages
+        .iter()
+        .map(|message| message_tokens(message.borrow(), provider_tokens))
+        .fold(base, u64::saturating_add)
 }
 
 /// Whether `message` starts a turn: a user or system message that is no tool result.
@@ -305,7 +291,7 @@ fn split_turn_start(messages: &[Arc<Message>], start: usize, first_kept: usize) 
 }
 
 /// A compaction ready to summarize ([`prepare_compaction`]).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompactionPreparation {
     /// Every message the summary replaces, as the conversation holds them now: all before the
     /// first one kept, earlier summaries included.
@@ -419,13 +405,13 @@ fn is_listed(path: &str) -> bool {
     !path.is_empty() && !path.contains('\n')
 }
 
-/// The file lists as tags after a summary, or nothing when both are empty.
-pub(crate) fn format_file_operations(read_files: &[String], modified_files: &[String]) -> String {
+/// Replace any trailing file lists from the model with the recorded ones.
+pub(super) fn with_files(state: &SummaryState) -> String {
     let lists = [
-        ("read-files", read_files),
-        ("modified-files", modified_files),
+        ("read-files", &state.read_files),
+        ("modified-files", &state.modified_files),
     ];
-    let mut text = String::new();
+    let mut text = without_file_lists(&state.summary).to_owned();
     for (tag, files) in lists {
         let files = files.iter().map(String::as_str);
         let files: Vec<&str> = files.filter(|path| is_listed(path)).collect();
@@ -436,7 +422,7 @@ pub(crate) fn format_file_operations(read_files: &[String], modified_files: &[St
     text
 }
 
-/// `body` without the file list tagged `tag` that [`format_file_operations`] put at its end, and
+/// `body` without the file list tagged `tag` that [`with_files`] put at its end, and
 /// that list; all of `body` and no files when it ends in none.
 pub(crate) fn take_file_list<'t>(body: &'t str, tag: &str) -> (&'t str, Vec<String>) {
     let (open, close) = (format!("\n\n<{tag}>\n"), format!("\n</{tag}>"));
@@ -449,7 +435,7 @@ pub(crate) fn take_file_list<'t>(body: &'t str, tag: &str) -> (&'t str, Vec<Stri
 
 /// `summary` without the file lists a model wrote at its end, as one that copies the previous
 /// summary's does: rig lists the files itself, from the tool calls.
-pub(crate) fn without_file_lists(summary: &str) -> &str {
+fn without_file_lists(summary: &str) -> &str {
     let mut text = summary;
     loop {
         let end = text.trim_end();
@@ -496,20 +482,18 @@ fn budget_chars(budget: u64) -> u64 {
 /// message over the budget alone is a prefix of its own, which [`serialize_bounded`] shortens.
 pub fn fit_prefix(messages: &[impl Borrow<Message>], budget: u64) -> usize {
     let allowed = budget_chars(budget);
-    let mut used = None::<u64>;
+    let mut used = 0u64;
     for (at, message) in messages.iter().enumerate() {
         // Messages with nothing serialized before this one stay in its chunk.
-        let had_before = used.is_some();
+        let had_before = used > 0;
         for part in message_parts(message.borrow(), TOOL_RESULT_MAX_CHARS) {
-            let separator = used.map_or(0, |_| PART_SEPARATOR_CHARS);
-            let total = used
-                .unwrap_or(0)
-                .saturating_add(separator)
-                .saturating_add(chars(&part));
-            if total > allowed {
+            if used > 0 {
+                used = used.saturating_add(PART_SEPARATOR_CHARS);
+            }
+            used = used.saturating_add(chars(&part));
+            if used > allowed {
                 return if had_before { at } else { at + 1 };
             }
-            used = Some(total);
         }
     }
     messages.len()
@@ -530,21 +514,22 @@ pub fn serialize_bounded(messages: &[impl Borrow<Message>], budget: u64) -> Stri
     let cost = |cap: u64| {
         lengths
             .iter()
-            .map(|&length| match cuts(length, cap) {
-                true => cap.max(marker_chars(length)),
-                false => length,
-            })
+            .map(|&length| length.min(cap.max(marker_chars(length))))
             .fold(separators, u64::saturating_add)
     };
-    let longest = lengths.iter().copied().max().unwrap_or(0);
-    if cost(longest) <= allowed {
+    if lengths
+        .iter()
+        .copied()
+        .fold(separators, u64::saturating_add)
+        <= allowed
+    {
         return parts.join("\n\n");
     }
     if cost(0) > allowed {
         return head_and_tail(&parts.join("\n\n"), allowed);
     }
     // The largest common length every part is held to.
-    let (mut low, mut high) = (0, longest);
+    let (mut low, mut high) = (0, lengths.iter().copied().max().unwrap_or(0));
     while low < high {
         let middle = low + (high - low).div_ceil(2);
         match cost(middle) <= allowed {
@@ -553,17 +538,11 @@ pub fn serialize_bounded(messages: &[impl Borrow<Message>], budget: u64) -> Stri
         }
     }
     for (part, length) in parts.iter_mut().zip(lengths) {
-        if cuts(length, low) {
+        if length > low.max(marker_chars(length)) {
             *part = head_and_tail(part, low);
         }
     }
     parts.join("\n\n")
-}
-
-/// Whether a part `length` characters long is cut when parts are held to `cap`: when it is
-/// longer than both `cap` and its note.
-fn cuts(length: u64, cap: u64) -> bool {
-    length > cap && length > marker_chars(length)
 }
 
 /// `text` held to `allowed` UTF-16 code units: its head and tail around a note when at least one
@@ -573,7 +552,7 @@ fn head_and_tail(text: &str, allowed: u64) -> String {
     match allowed.checked_sub(note) {
         Some(keep) if keep > 0 => elide(text, to_usize(keep)),
         _ => text
-            .get(..head_end(text, to_usize(allowed)))
+            .get(..fitting(text.chars(), to_usize(allowed)))
             .unwrap_or_default()
             .to_owned(),
     }
@@ -584,29 +563,24 @@ fn to_usize(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
-/// The byte index where the longest head of `text` of at most `units` UTF-16 code units ends,
-/// never splitting a character.
-fn head_end(text: &str, units: usize) -> usize {
-    let mut counted = 0;
-    let mut end = 0;
-    for (at, character) in text.char_indices() {
-        counted += character.len_utf16();
-        if counted > units {
-            break;
-        }
-        end = at + character.len_utf8();
-    }
-    end
+/// Byte length of the characters that fit, walking from either end.
+fn fitting(chars: impl Iterator<Item = char>, mut units: usize) -> usize {
+    chars
+        .map_while(|ch| {
+            units = units.checked_sub(ch.len_utf16())?;
+            Some(ch.len_utf8())
+        })
+        .sum()
 }
 
-/// The note in place of `left_out` characters an elided part leaves out.
-fn marker(left_out: u64) -> String {
-    format!("\n[... {left_out} characters truncated ...]\n")
-}
+const MARKER_START: &str = "\n[... ";
+const MARKER_END: &str = " characters truncated ...]\n";
 
-/// The most characters the note of a part `length` characters long takes.
+/// The marker is ASCII. Price it without formatting at every candidate cap.
 fn marker_chars(length: u64) -> u64 {
-    chars(&marker(length))
+    (MARKER_START.len() + MARKER_END.len()) as u64
+        + 1
+        + u64::from(length.checked_ilog10().unwrap_or(0))
 }
 
 /// `text` cut to about `keep` UTF-16 code units, half from its head and half from its tail around
@@ -618,20 +592,12 @@ fn elide(text: &str, keep: usize) -> String {
     }
     let head_units = keep / 2;
     let tail_units = keep - head_units;
-    let head_bytes = head_end(text, head_units);
-    let mut units = 0;
-    let mut tail_start = text.len();
-    for (at, character) in text.char_indices().rev() {
-        units += character.len_utf16();
-        if units > tail_units || at < head_bytes {
-            break;
-        }
-        tail_start = at;
-    }
+    let head_bytes = fitting(text.chars(), head_units);
+    let tail_start = text.len() - fitting(text.chars().rev(), tail_units);
     let head = text.get(..head_bytes).unwrap_or_default();
     let tail = text.get(tail_start..).unwrap_or_default();
     let left_out = total.saturating_sub(chars(head) as usize + chars(tail) as usize);
-    format!("{head}{}{tail}", marker(left_out as u64))
+    format!("{head}{MARKER_START}{left_out}{MARKER_END}{tail}")
 }
 
 /// The labeled parts of `message` in a serialized conversation.
@@ -649,13 +615,7 @@ fn message_parts(message: &Message, tool_chars: usize) -> Vec<String> {
                     parts.push(format!("[Tool result]: {}", elide(&text, tool_chars)));
                 }
             }
-            let text: String = content
-                .iter()
-                .filter_map(|item| match item {
-                    UserContent::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                })
-                .collect();
+            let text: String = content.iter().filter_map(UserContent::as_text).collect();
             if !text.is_empty() {
                 parts.push(format!("[User]: {text}"));
             }
@@ -803,7 +763,7 @@ pub fn summary_input_budget(spec: &ModelSpec, overhead: u64) -> Option<u64> {
 
 /// The tokens a summary request with the user message `prompt` costs before its conversation: the
 /// system prompt and `prompt` by [`request_tokens`], and one for rounding the two apart.
-fn prompt_overhead(prompt: &str) -> u64 {
+fn prompt_overhead(prompt: String) -> u64 {
     let system = Some(SUMMARIZATION_SYSTEM_PROMPT);
     let tokens = request_tokens((system, None), &[Message::user(prompt)], None);
     tokens.saturating_add(1)
@@ -819,10 +779,7 @@ fn conversation_text(messages: &[impl Borrow<Message>], budget: Option<u64>) -> 
 
 /// The smaller of two budgets, either of which may be unbounded.
 fn tighter(spec: Option<u64>, asked: Option<u64>) -> Option<u64> {
-    match (spec, asked) {
-        (Some(spec), Some(asked)) => Some(spec.min(asked)),
-        (spec, asked) => spec.or(asked),
-    }
+    spec.into_iter().chain(asked).min()
 }
 
 /// A one-off summary request to `spec`: `system`, then `prompt` as the user's message, with the
@@ -865,13 +822,15 @@ pub fn summarization_request(
 }
 
 /// `prompt` followed by the user's `instructions`, when there are any.
-fn with_focus(prompt: &str, instructions: &str) -> String {
+fn with_focus(mut prompt: String, instructions: &str) -> String {
     let instructions = instructions.trim();
-    if instructions.is_empty() {
-        prompt.to_owned()
-    } else {
-        format!("{prompt}\n\nAdditional focus: {instructions}")
+    if !instructions.is_empty() {
+        let label = "\n\nAdditional focus: ";
+        prompt.reserve(label.len() + instructions.len());
+        prompt.push_str(label);
+        prompt.push_str(instructions);
     }
+    prompt
 }
 
 /// The history summary prompt around `conversation`, updating `previous` when there is one.
@@ -884,8 +843,8 @@ fn history_prompt(conversation: &str, previous: Option<&str>, instructions: &str
         prompt.push_str(UPDATE_SUMMARIZATION_PROMPT);
         prompt.push_str("\n\n");
     }
-    prompt.push_str(&with_focus(SUMMARIZATION_PROMPT, instructions));
-    prompt
+    prompt.push_str(SUMMARIZATION_PROMPT);
+    with_focus(prompt, instructions)
 }
 
 /// The split turn prompt around `conversation`.
@@ -893,7 +852,7 @@ fn turn_prefix_prompt(conversation: &str, instructions: &str) -> String {
     let prompt = format!(
         "# Conversation\n{conversation}\n\n# Instructions\n{TURN_PREFIX_SUMMARIZATION_PROMPT}"
     );
-    with_focus(&prompt, instructions)
+    with_focus(prompt, instructions)
 }
 
 /// The most tokens of serialized conversation a history summary request to `spec` carries
@@ -905,7 +864,7 @@ pub fn summary_budget(
 ) -> Option<u64> {
     let previous = previous.and_then(SummaryState::previous_summary);
     let empty = history_prompt("", previous.as_deref(), instructions);
-    summary_input_budget(spec, prompt_overhead(&empty))
+    summary_input_budget(spec, prompt_overhead(empty))
 }
 
 /// The most tokens of serialized conversation a split turn's summary request to `spec` carries
@@ -913,7 +872,7 @@ pub fn summary_budget(
 /// its input limit is known.
 pub fn turn_prefix_budget(instructions: &str, spec: &ModelSpec) -> Option<u64> {
     let empty = turn_prefix_prompt("", instructions);
-    summary_input_budget(spec, prompt_overhead(&empty))
+    summary_input_budget(spec, prompt_overhead(empty))
 }
 
 /// Limit plain checkpoints to the reserved space. Models that may reason by

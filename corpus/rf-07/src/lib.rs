@@ -641,7 +641,7 @@ fn place(log: &EffectLog, index: usize) -> (usize, usize) {
     (turn, step)
 }
 
-fn as_data(record: &EffectRecord) -> [(&'static str, Value); 4] {
+fn as_data(record: &EffectRecord) -> [(&'static str, Value); 5] {
     let value = |value: Result<Value, serde_json::Error>| {
         rig_cassette::effect_log::canonical_local_ids(value.unwrap_or(Value::Null))
     };
@@ -649,6 +649,10 @@ fn as_data(record: &EffectRecord) -> [(&'static str, Value); 4] {
         ("request", value(serde_json::to_value(&record.kind))),
         ("outcome", value(serde_json::to_value(&record.outcome))),
         ("stream items", value(serde_json::to_value(&record.events))),
+        (
+            "items after done",
+            value(serde_json::to_value(record.items_after_done)),
+        ),
         ("handler", Value::String(record.key.as_str().to_owned())),
     ]
 }

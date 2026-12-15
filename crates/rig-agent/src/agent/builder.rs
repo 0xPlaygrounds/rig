@@ -85,7 +85,7 @@ impl AgentHook for DynamicContext {
 
 /// Each pending handler owns the destination for its owner-qualified key.
 enum Binding {
-    Default(ModelRef),
+    Default,
     Route(ModelRef),
     Context(Arc<OnceLock<Key<RetrieveQuery>>>),
 }
@@ -97,12 +97,12 @@ enum Binding {
 /// build: `<owner>/model:<label>` and `<owner>/retrieve:context#<n>`. Hosts sharing a table must choose distinct
 /// owners to avoid replacing each other's bindings. The explicit owner takes
 /// precedence over the agent name, then a generated `agent#<n>` label.
+#[derive(Default)]
 pub struct Building {
     /// The tools added through the builder.
     tools: ToolServer,
     /// The shared registry, if any; the builder's tools join it at build.
     shared: Option<ToolServerHandle>,
-    owner: Option<String>,
     pending: Vec<(Binding, ErasedHandler)>,
     recorder: Option<Arc<dyn Recorder + Send + Sync>>,
 }
@@ -202,8 +202,8 @@ impl AgentBuilder {
     /// keeping its other fields. See
     /// [`Self::options`] for the order of calls.
     pub fn stop<S: Into<String>>(mut self, stop: impl IntoIterator<Item = S>) -> Self {
-        self.config.spec_mut().options =
-            std::mem::take(&mut self.config.spec_mut().options).stop(stop);
+        let options = &mut self.config.spec_mut().options;
+        *options = std::mem::take(options).stop(stop);
         self
     }
 
@@ -274,7 +274,7 @@ impl AgentBuilder {
     /// Defaults to the agent's name, or a process-local `agent#<n>` counter.
     /// Use stable, distinct owners for replay and agents sharing a table.
     pub fn owner(mut self, label: impl Into<String>) -> Self {
-        self.stage.owner = Some(label.into());
+        self.stage.tools = self.stage.tools.owner(label);
         self
     }
 
@@ -292,17 +292,16 @@ impl AgentBuilder {
     /// Build the agent.
     pub fn build(self) -> Agent {
         let Self { mut config, stage } = self;
-        // Named agents need stable keys across processes for replay.
-        config.owner = Arc::from(
-            stage
-                .owner
-                .or_else(|| config.name.clone())
-                .unwrap_or_else(default_owner),
-        );
+        // Named agents and their own tools need stable keys across processes.
+        let mut tools = stage.tools;
+        let owner = tools
+            .owner
+            .get_or_insert_with(|| config.name.clone().unwrap_or_else(default_owner));
+        config.owner = Arc::from(owner.as_str());
         for (binding, handler) in stage.pending {
             let key = match binding {
-                Binding::Default(label) => {
-                    config.model_key = config.model_key_for(label.as_str());
+                Binding::Default => {
+                    config.model_key = config.key(handler.key().as_str());
                     config.model_key.raw().clone()
                 }
                 Binding::Route(label) => {
@@ -325,12 +324,10 @@ impl AgentBuilder {
         }
         let tool_server_handle = match stage.shared {
             Some(handle) => {
-                handle.extend(stage.tools);
+                handle.extend(tools);
                 handle
             }
-            // The builder's own registry takes the agent's owner, so a
-            // named agent's tool keys are stable too.
-            None => stage.tools.owner(config.owner.to_string()).run(),
+            None => tools.run(),
         };
         tool_server_handle.attach(&config.handlers);
         Agent {
@@ -351,14 +348,10 @@ impl AgentBuilder {
         label: impl Into<ModelRef>,
         model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>,
     ) -> Self {
-        let label = label.into();
-        let handler = ErasedHandler::new(ModelAdapter::new(label.clone(), model.into()));
+        let handler = ErasedHandler::new(ModelAdapter::new(label, model));
         // Register first so an explicit route of the same name still wins.
-        let mut builder = Self::start(Handlers::default(), HandlerKey::from(label.as_str()));
-        builder
-            .stage
-            .pending
-            .push((Binding::Default(label), handler));
+        let mut builder = Self::start(Handlers::default(), handler.key().clone());
+        builder.stage.pending.push((Binding::Default, handler));
         builder
     }
 
@@ -372,13 +365,7 @@ impl AgentBuilder {
     fn start(handlers: Handlers, model: HandlerKey) -> Self {
         Self {
             config: AgentConfig::new(handlers, Key::new_unchecked(model)),
-            stage: Building {
-                tools: ToolServer::new(),
-                shared: None,
-                owner: None,
-                pending: Vec::new(),
-                recorder: None,
-            },
+            stage: Building::default(),
         }
     }
 
@@ -389,28 +376,26 @@ impl AgentBuilder {
         self
     }
 
-    fn map_tools(mut self, add: impl FnOnce(ToolServer) -> ToolServer) -> Self {
-        self.stage.tools = add(std::mem::take(&mut self.stage.tools));
+    /// Add a typed tool, dynamic tool or existing registration.
+    pub fn tool(mut self, tool: impl Into<RegisteredTool>) -> Self {
+        self.stage.tools = self.stage.tools.tool(tool);
         self
     }
 
-    /// Add a typed tool, dynamic tool or existing registration.
-    pub fn tool(self, tool: impl Into<RegisteredTool>) -> Self {
-        self.map_tools(|tools| tools.tool(tool))
-    }
-
     /// Add tools in iteration order.
-    pub fn tools<T: Into<RegisteredTool>>(self, tools: impl IntoIterator<Item = T>) -> Self {
-        self.map_tools(|server| server.tools(tools))
+    pub fn tools<T: Into<RegisteredTool>>(mut self, tools: impl IntoIterator<Item = T>) -> Self {
+        self.stage.tools = self.stage.tools.tools(tools);
+        self
     }
 
     /// Add retrievable tools chosen per request by `index`.
-    pub fn retrieved_tools<I, F>(self, sample: usize, index: I, toolset: ToolSet) -> Self
+    pub fn retrieved_tools<I, F>(mut self, sample: usize, index: I, toolset: ToolSet) -> Self
     where
         I: VectorStoreIndex<Filter = F> + 'static,
         F: DynamicSearchFilter + WasmCompatSend + WasmCompatSync + 'static,
     {
-        self.map_tools(|tools| tools.retrieved_tools(sample, index, toolset))
+        self.stage.tools = self.stage.tools.retrieved_tools(sample, index, toolset);
+        self
     }
 }
 

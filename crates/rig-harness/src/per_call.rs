@@ -225,10 +225,12 @@ impl PerCallTool for PerCallShell {
                 filter: place.filter,
                 confine: place.confine,
                 spill: place.spill,
-                ..self.shell.clone()
+                launcher: self.shell.launcher.clone(),
+                cut: self.shell.cut,
             },
             dir: Some(place.base),
-            ..self.clone()
+            processes: self.processes.clone(),
+            output: self.output.clone(),
         }
     }
 }
@@ -289,16 +291,15 @@ impl AppPerCallExt for App {
         let definition = tool_definition(&tool);
         // The annotations are the tool's own code's, so they give its default
         // footprint, as `add_tool_with` takes them, not as hints.
-        let own = Touches::from_annotations(&definition.annotations);
-        let own = options.footprint.is_none().then_some(Footprint(own));
-        let handler = ErasedHandler::new(ToolAdapter::new(tool.clone()));
-        let build = Arc::new(move |place| {
-            CallHandler(Handler(ErasedHandler::new(ToolAdapter::new(
-                tool.at(place),
-            ))))
-        });
+        let own = options
+            .footprint
+            .is_none()
+            .then(|| Footprint(Touches::from_annotations(&definition.annotations)));
+        let handler = |tool: T| ErasedHandler::new(ToolAdapter::new(tool));
+        let initial = handler(tool.clone());
+        let build = Arc::new(move |place| CallHandler(Handler(handler(tool.at(place)))));
         let world = self.world_mut();
-        if let Some(entity) = world.spawn_tool(definition, handler, options) {
+        if let Some(entity) = world.spawn_tool(definition, initial, options) {
             let mut entity = world.entity_mut(entity);
             entity.insert(PerCall {
                 live: T::LIVE,

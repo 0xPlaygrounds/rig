@@ -4,8 +4,6 @@
 
 use std::time::Duration;
 
-use serde_json::json;
-
 use super::track::TrackAt;
 use crate::wasm_compat::WasmCompatSend;
 
@@ -166,7 +164,7 @@ pub(crate) struct AdmissionOutcome {
     /// caption arrived.
     pub(crate) closed_before: Option<(String, UtteranceClose)>,
     pub(crate) admitted: bool,
-    pub(crate) note: serde_json::Value,
+    pub(crate) reason: &'static str,
 }
 
 #[derive(Clone, Copy)]
@@ -281,28 +279,21 @@ impl UtteranceTracker {
                 Detector::Ended(_) => (false, "unheard"),
             },
         };
-        if admitted {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                if !self.text.is_empty() {
-                    self.text.push(' ');
-                }
-                self.text.push_str(trimmed);
-                self.last_fragment_session = Some(now);
-                if !matches!(self.detector, Detector::Speaking) {
-                    self.ended_at_session.get_or_insert(now);
-                }
+        let trimmed = text.trim();
+        if admitted && !trimmed.is_empty() {
+            if !self.text.is_empty() {
+                self.text.push(' ');
+            }
+            self.text.push_str(trimmed);
+            self.last_fragment_session = Some(now);
+            if !matches!(self.detector, Detector::Speaking) {
+                self.ended_at_session.get_or_insert(now);
             }
         }
-        let note = json!({
-            "admitted": admitted,
-            "reason": reason,
-            "track_ms": u64::try_from(track_at.0.as_millis()).unwrap_or(u64::MAX),
-        });
         AdmissionOutcome {
             closed_before,
             admitted,
-            note,
+            reason,
         }
     }
 

@@ -197,13 +197,15 @@ impl Wire for JevConfig {
             }
         };
         let mut questions = BTreeMap::new();
-        for question in request.questions {
+        for mut question in request.questions {
             validate_question(&question)
                 .map_err(|error| EncodeError::request(error.to_string()))?;
-            let id = question
-                .name()
-                .ok_or_else(|| EncodeError::request("Jev requires every question to have a name"))?
-                .to_owned();
+            let id = match &mut question {
+                Question::Predicate { name, .. }
+                | Question::Choice { name, .. }
+                | Question::Score { name, .. } => name.take(),
+            }
+            .ok_or_else(|| EncodeError::request("Jev requires every question to have a name"))?;
             let encoded_q = convert_question(question)?;
             if questions.insert(id, encoded_q).is_some() {
                 return Err(EncodeError::request(
@@ -247,15 +249,15 @@ impl Wire for JevConfig {
 }
 
 fn convert_question(question: Question) -> Result<types::Question, EncodeError> {
-    match question {
+    Ok(match question {
         Question::Predicate {
             instructions,
             criteria,
             ..
-        } => Ok(types::Question::Noul {
+        } => types::Question::Noul {
             instructions,
             criteria,
-        }),
+        },
         Question::Choice {
             instructions,
             choices,
@@ -263,17 +265,20 @@ fn convert_question(question: Question) -> Result<types::Question, EncodeError> 
         } => {
             let mut criteria = BTreeMap::new();
             for option in choices {
-                let key = option.value.wire_key();
+                let key = match option.value {
+                    ChoiceValue::String(key) => key,
+                    ChoiceValue::Boolean(flag) => flag.to_string(),
+                };
                 if criteria.insert(key, option.description).is_some() {
                     return Err(EncodeError::request(
                         "Jev choice wire labels must be unique",
                     ));
                 }
             }
-            Ok(types::Question::Choice {
+            types::Question::Choice {
                 instructions,
                 criteria,
-            })
+            }
         }
         Question::Score {
             instructions,
@@ -289,12 +294,12 @@ fn convert_question(question: Question) -> Result<types::Question, EncodeError> 
                 }
                 criteria.push(level.description.unwrap_or_else(|| Value::from(index)));
             }
-            Ok(types::Question::Score {
+            types::Question::Score {
                 instructions,
                 criteria,
-            })
+            }
         }
-    }
+    })
 }
 
 // Jev rounds weights independently. Use the same rounding decision for mass and mean.

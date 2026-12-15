@@ -29,7 +29,7 @@ use crate::MAX_FILE_BYTES;
 use crate::workspace::{Listed, Listing, Stat, Workspace};
 
 /// How often the default watch looks.
-const EVERY: Duration = Duration::from_secs(1);
+pub(crate) const EVERY: Duration = Duration::from_secs(1);
 /// How long a batch waits for the next event before it is sent.
 const QUIET: Duration = Duration::from_millis(50);
 /// The longest a batch waits, however many events come.
@@ -320,18 +320,8 @@ impl Baseline {
 }
 
 /// The default watch: lists what `workspace` lists under `root` at once
-/// and then every second, on a thread of its own, and tells what changed.
-pub(crate) fn poll<W: Workspace + ?Sized>(
-    workspace: Arc<W>,
-    root: &Path,
-    recursive: bool,
-    listing: Listing,
-) -> io::Result<Watch> {
-    poll_every(workspace, root, recursive, listing, EVERY)
-}
-
-/// [`poll`], listing every `every`.
-fn poll_every<W: Workspace + ?Sized>(
+/// and then at intervals of `every` on a dedicated thread.
+pub(crate) fn poll_every<W: Workspace + ?Sized>(
     workspace: Arc<W>,
     root: &Path,
     recursive: bool,
@@ -391,11 +381,12 @@ fn look<W: Workspace + ?Sized>(
 /// # Errors
 ///
 /// When the system's watcher cannot be made.
-pub(crate) fn notified(root: &Path, recursive: bool, listing: Listing) -> io::Result<Watch> {
-    notified_every(root, recursive, listing, EVERY)
-}
-
-fn notified_every(root: &Path, rec: bool, listing: Listing, every: Duration) -> io::Result<Watch> {
+pub(crate) fn notified_every(
+    root: &Path,
+    rec: bool,
+    listing: Listing,
+    every: Duration,
+) -> io::Result<Watch> {
     let Ok(meta) = fs::metadata(root) else {
         return poll_every(Arc::new(crate::workspace::Local), root, rec, listing, every);
     };
@@ -443,40 +434,24 @@ fn notified_every(root: &Path, rec: bool, listing: Listing, every: Duration) -> 
     Ok(Watch::new(events, watcher))
 }
 
-/// Which directory a path is: where the system tells it, its device,
-/// inode and birth time, so one put in its place is another even when it
-/// reuses the inode.
+/// A birth time distinguishes a reused inode when the system has one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Identity {
     #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(unix)]
-    created: Option<SystemTime>,
+    node: (u64, u64, Option<SystemTime>),
 }
 
-/// The [`Identity`] of what is at `path`; none when nothing is.
 fn identity(path: &Path) -> io::Result<Option<Identity>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
     match fs::metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        meta => Ok(Some(identity_of(&meta?))),
+        Err(error) => Err(error),
+        Ok(_meta) => Ok(Some(Identity {
+            #[cfg(unix)]
+            node: (_meta.dev(), _meta.ino(), _meta.created().ok()),
+        })),
     }
-}
-
-#[cfg(unix)]
-fn identity_of(meta: &fs::Metadata) -> Identity {
-    use std::os::unix::fs::MetadataExt as _;
-    Identity {
-        device: meta.dev(),
-        inode: meta.ino(),
-        created: meta.created().ok(),
-    }
-}
-
-#[cfg(not(unix))]
-fn identity_of(_: &fs::Metadata) -> Identity {
-    Identity {}
 }
 
 /// The system's watch of a directory, which watches that directory and not
@@ -643,14 +618,11 @@ impl Tree {
         let above = self.top().into_iter().flat_map(|top| {
             (self.root.ancestors().skip(1)).take_while(move |dir| dir.starts_with(top))
         });
-        let mut dirs: Vec<PathBuf> = above.map(Path::to_path_buf).collect();
-        dirs.extend(
-            wide.iter()
-                .filter_map(|rules| rules.parent())
-                .map(Path::to_path_buf),
-        );
-        dirs.retain(|dir| !watched(dir) && dir.is_dir());
-        dirs
+        above
+            .chain(wide.iter().filter_map(|rules| rules.parent()))
+            .filter(|dir| !watched(dir) && dir.is_dir())
+            .map(Path::to_path_buf)
+            .collect()
     }
 
     /// The files under `scopes` that [`Workspace::files`] would list for

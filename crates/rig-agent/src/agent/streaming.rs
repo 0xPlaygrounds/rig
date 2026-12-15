@@ -12,7 +12,7 @@ use rig_core::{
 };
 
 use crate::{
-    agent::engine::{DriveItem, LiveTool, Medium, drive_agent},
+    agent::engine::{Accept, DriveItem, LiveTool, Medium, drive_agent},
     agent::{AgentBuilder, Running},
     streaming::{Item, StreamEvent},
 };
@@ -230,6 +230,35 @@ impl AgentBuilder<Running> {
         Box::pin(events.map(|item| item.map_err(|(err, _)| err)))
     }
 
+    /// Stream provisional text to `display` and return the complete response.
+    /// Each fragment is borrowed synchronously, before reading the next event.
+    /// Text can precede tools, a rejected turn or an error. Use [`Self::stream`]
+    /// for retry boundaries, tool progress or asynchronous backpressure.
+    ///
+    /// ```no_run
+    /// # async fn example(agent: &rig_agent::Agent) -> Result<(), rig_agent::completion::PromptError> {
+    /// let reply = agent.prompt("Explain ownership").stream_text(|s| eprint!("{s}")).await?;
+    /// let usage = reply.usage;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn stream_text(
+        self,
+        mut display: impl FnMut(&str),
+    ) -> impl Future<Output = Result<PromptResponse, PromptError>> {
+        let events = self
+            .stream_under(tracing::Span::current())
+            .inspect(move |event| {
+                if let Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(
+                    StreamEvent::Text { text, .. },
+                ))) = event
+                {
+                    display(text);
+                }
+            });
+        Self::collect_run(Box::pin(events), None).map(|result| result.map_err(|(err, _)| err))
+    }
+
     fn stream_under(
         self,
         ambient: tracing::Span,
@@ -241,7 +270,7 @@ impl AgentBuilder<Running> {
     /// Keep failure usage until the consumer chooses whether to retain it.
     fn events(
         self,
-        medium: Medium,
+        medium: Medium<'_>,
         ambient: tracing::Span,
     ) -> impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> {
         let driver = future::lazy(move |_| {
@@ -271,13 +300,14 @@ impl AgentBuilder<Running> {
     pub(super) async fn run_under(
         self,
         ambient: tracing::Span,
+        reader: Option<&mut dyn Accept>,
     ) -> Result<PromptResponse, (PromptError, Usage)> {
-        Self::collect_run(Box::pin(self.events(Medium::Unary, ambient)), None).await
+        Self::collect_run(Box::pin(self.events(Medium::Unary(reader), ambient)), None).await
     }
 
     /// Drain through terminal yields so spans and dispatch lineage close before returning.
     async fn collect_run(
-        mut events: WasmBoxedStream<'static, Result<MultiTurnStreamItem, (PromptError, Usage)>>,
+        mut events: impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> + Unpin,
         mut feed: Option<mpsc::Sender<MultiTurnStreamItem>>,
     ) -> Result<PromptResponse, (PromptError, Usage)> {
         while let Some(event) = events.next().await {

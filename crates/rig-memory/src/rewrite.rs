@@ -1,7 +1,7 @@
 //! Rewriting a session's saved history in place ([`rewrite`]) through a
 //! [`Rewrite`]: [`Strings`] maps every string, [`Messages`] only messages.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 
@@ -178,16 +178,22 @@ fn rename_keys(
     map: &mut serde_json::Map<String, Value>,
     rename: impl Fn(&str) -> Option<String>,
 ) -> bool {
-    let mut edits: HashMap<_, _> = map
+    let edits: Vec<_> = map
         .keys()
-        .filter_map(|key| rename(key).map(|new| (key.clone(), new)))
+        .enumerate()
+        .filter_map(|(i, key)| rename(key).map(|new| (i, new)))
         .collect();
     if edits.is_empty() {
         return false;
     }
+    let mut edits = edits.into_iter().peekable();
     *map = std::mem::take(map)
         .into_iter()
-        .map(|(key, value)| (edits.remove(&key).unwrap_or(key), value))
+        .enumerate()
+        .map(|(i, (key, value))| {
+            let edit = edits.next_if(|(at, _)| *at == i);
+            (edit.map_or(key, |(_, new)| new), value)
+        })
         .collect();
     true
 }
@@ -318,20 +324,23 @@ fn map_file<R: Rewrite + ?Sized>(with: &R, name: &str, bytes: &mut Vec<u8>) -> b
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
-    let lines: Vec<(&str, &str, Option<Value>)> = text
-        .split_inclusive('\n')
-        .map(|line| {
-            let (body, end) = line
-                .strip_suffix('\n')
-                .map_or((line, ""), |body| (body, "\n"));
-            (body, end, serde_json::from_str(body).ok())
-        })
-        .collect();
-    let mut complete = lines
-        .iter()
-        .filter(|(body, end, _)| !end.is_empty() && !body.trim().is_empty())
-        .peekable();
-    if complete.peek().is_none() || complete.any(|line| line.2.is_none()) {
+    let mut lines = Vec::new();
+    let mut json_lines = false;
+    for line in text.split_inclusive('\n') {
+        let (body, end) = line
+            .strip_suffix('\n')
+            .map_or((line, ""), |body| (body, "\n"));
+        let value = serde_json::from_str(body).ok();
+        // A torn last line does not disqualify an otherwise valid JSON-lines file.
+        if !end.is_empty() && !body.trim().is_empty() {
+            json_lines = value.is_some();
+            if !json_lines {
+                break;
+            }
+        }
+        lines.push((body, end, value));
+    }
+    if !json_lines {
         let mut text = text.to_owned();
         let changed = with.text(&at, &mut text);
         if changed {
@@ -342,20 +351,17 @@ fn map_file<R: Rewrite + ?Sized>(with: &R, name: &str, bytes: &mut Vec<u8>) -> b
     let mut out = String::with_capacity(text.len());
     let mut changed = false;
     for (body, end, value) in lines {
-        match value {
-            Some(mut value) => {
-                if with.value(&at, name, &mut value) {
-                    changed = true;
-                    out.push_str(serde_json::to_string(&value).as_deref().unwrap_or(body));
-                } else {
-                    out.push_str(body);
-                }
+        if let Some(mut value) = value {
+            if with.value(&at, name, &mut value) {
+                changed = true;
+                out.push_str(serde_json::to_string(&value).as_deref().unwrap_or(body));
+            } else {
+                out.push_str(body);
             }
-            None => {
-                let mut line = body.to_owned();
-                changed |= with.text(&at, &mut line);
-                out.push_str(&line);
-            }
+        } else {
+            let mut line = body.to_owned();
+            changed |= with.text(&at, &mut line);
+            out.push_str(&line);
         }
         out.push_str(end);
     }
@@ -388,14 +394,14 @@ pub struct RewrittenLog {
 /// Encode changed records in place of their originals, leaving all other lines verbatim.
 fn map_log(
     name: &str,
-    lines: &LogLines,
+    lines: &mut LogLines,
     with: &dyn Rewrite,
     blobs: &dyn Store,
     rewrite: &LogRewrite,
-) -> Result<Option<(LogLines, usize)>, SessionError> {
+) -> Result<usize, SessionError> {
     let mut records = lines.iter();
     let Some((_, _, first)) = records.next() else {
-        return Ok(None);
+        return Ok(0);
     };
     let (started, mut header) = read_header(name, first)?;
     let mut body = Vec::new();
@@ -411,14 +417,15 @@ fn map_log(
         }
     }
     if changed == 0 {
-        return Ok(None);
+        return Ok(0);
     }
     header.lineage = Lineage::fresh();
     header.rewrites.push(rewrite.clone());
     let mut bytes = Vec::with_capacity(body.len() + 256);
     write(&mut bytes, started, None, Out::Meta(&Meta::Header(header))).map_err(io::Error::from)?;
     bytes.extend_from_slice(&body);
-    Ok(Some((LogLines::split(bytes), changed)))
+    *lines = LogLines::split(bytes);
+    Ok(changed)
 }
 
 /// Append a replacement to `out` only if the record changed.
@@ -574,18 +581,18 @@ pub fn rewrite(
     let mut named = BTreeSet::new();
     let mut replacements = Vec::new();
     let mut repairs = Vec::new();
-    for (name, lines) in logs {
+    for (name, mut lines) in logs {
         repairs.extend(torn(&name, &lines));
-        let Some((mut new, records)) = map_log(&name, &lines, with, &blobs, &attribution)? else {
-            named_blobs(lines.prefix(u64::MAX), &mut named);
-            continue;
-        };
-        if Fold::Whole.lines(&name, &mut new, Some(&blob))?.is_none() {
-            let why = "the rewritten log is empty".to_owned();
-            return Err(SessionError::record(&name, 1, why));
+        let len = lines.len();
+        let records = map_log(&name, &mut lines, with, &blobs, &attribution)?;
+        if records > 0 {
+            // A replacement always starts with the freshly encoded header.
+            Fold::Whole.lines(&name, &mut lines, Some(&blob))?;
         }
-        named_blobs(new.prefix(u64::MAX), &mut named);
-        replacements.push((RewrittenLog { log: name, records }, lines.len(), new));
+        named_blobs(lines.prefix(u64::MAX), &mut named);
+        if records > 0 {
+            replacements.push((RewrittenLog { log: name, records }, len, lines));
+        }
     }
 
     // Nothing was written so far.

@@ -43,6 +43,7 @@ pub(crate) struct Prefix<'a> {
     pub header: Stamp,
     pub lineage: Lineage,
     pub seq: u64,
+    pub has_retirement: bool,
     pub records: &'a [u8],
 }
 
@@ -62,6 +63,7 @@ pub(crate) fn prefix<'a>(
     }
     let mut conversation = Conversation::new();
     let mut held = false;
+    let mut first_retirement = None;
     let (mut cut, mut seq) = (start, stamp.seq);
     for (line, end, bytes) in records {
         if matches!(point, ForkPoint::Checkpoint { seq: target, .. } if seq == target) {
@@ -69,6 +71,9 @@ pub(crate) fn prefix<'a>(
         }
         let refuse = |why| SessionError::record(name, line, why);
         let (at, body) = parse(bytes).map_err(refuse)?;
+        if matches!(body, Body::Meta(Meta::Retired)) {
+            first_retirement.get_or_insert(end);
+        }
         if let Body::Change(change) = body {
             conversation
                 .apply(&change)
@@ -115,6 +120,7 @@ pub(crate) fn prefix<'a>(
         },
         lineage: header.lineage,
         seq,
+        has_retirement: first_retirement.is_some_and(|end| end <= cut),
         records,
     })
 }
@@ -155,35 +161,34 @@ pub fn extract(
     let header = Meta::Header(Header::new(to, None));
     let mut bytes = Vec::new();
     write(&mut bytes, stamp, None, Out::Meta(&header)).map_err(io::Error::from)?;
-    let blobs = std::cell::RefCell::new(BTreeSet::new());
-    for (line, _, record) in LogLines::parse(records.to_vec()).iter() {
+    let mut blobs = BTreeSet::new();
+    for (line, _, record) in crate::format::records(records) {
         let (at, body) = parse(record).map_err(|why| SessionError::record(from, line + 1, why))?;
-        let Body::Change(original) = body else {
+        let Body::Change(mut record) = body else {
             continue;
         };
-        let mut change = original.clone();
-        messages_mut(&mut change.change, &mut |message| {
-            load_images_with(message, &|name| {
-                // The visitor only needs to collect the referenced names.
-                if !blobs.borrow().contains(name) {
-                    let data = read_blob(source, name)?;
-                    put_blob(destination, name, &data)?;
-                    blobs.borrow_mut().insert(name.to_owned());
-                }
-                Ok(Vec::new())
-            })
-        })?;
         stamp = Stamp {
             seq: stamp.seq + 1,
             ..at
         };
-        write(
+        // Serialize the original before visiting its images in place. Blob
+        // failures still take precedence and the log is published last.
+        let written = write(
             &mut bytes,
             stamp,
-            original.by.as_ref(),
-            Out::Change(&original.change),
-        )
-        .map_err(io::Error::from)?;
+            record.by.as_ref(),
+            Out::Change(&record.change),
+        );
+        messages_mut(&mut record.change, &mut |message| {
+            load_images_with(message, |name| {
+                if !blobs.contains(name) {
+                    put_blob(destination, name, &read_blob(source, name)?)?;
+                    blobs.insert(name.to_owned());
+                }
+                Ok(Vec::new())
+            })
+        })?;
+        written.map_err(io::Error::from)?;
     }
     for (key, value) in settings.into_iter().filter(|(_, value)| !value.is_null()) {
         stamp.seq += 1;

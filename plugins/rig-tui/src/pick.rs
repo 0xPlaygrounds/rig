@@ -335,13 +335,18 @@ impl Listing<'_> {
     /// the branches above them, and those under an open branch found
     /// through open branches.
     fn shown(&self, open: &[usize], finds: Option<&dyn Fn(&Item<'_>) -> bool>) -> Vec<bool> {
-        let Some(finds) = finds else {
-            return (0..self.items.len())
-                .map(|index| self.branches(index).all(|branch| open.contains(&branch)))
-                .collect();
-        };
-        let found: Vec<bool> = self.items.iter().map(finds).collect();
-        let mut shown = found.clone();
+        // A parent always precedes its children. Propagate through open
+        // branches before revealing ancestors so siblings stay hidden.
+        let mut shown = Vec::with_capacity(self.items.len());
+        for (index, item) in self.items.iter().enumerate() {
+            let inherited = self.parent(index).map_or(finds.is_none(), |parent| {
+                shown.get(parent) == Some(&true) && open.contains(&parent)
+            });
+            shown.push(inherited || finds.is_some_and(|finds| finds(item)));
+        }
+        if finds.is_none() {
+            return shown;
+        }
         for index in (0..self.items.len()).rev() {
             if shown.get(index) == Some(&true)
                 && let Some(parent) = self.parent(index)
@@ -349,12 +354,6 @@ impl Listing<'_> {
             {
                 *above = true;
             }
-        }
-        for (index, shown) in shown.iter_mut().enumerate() {
-            let mut branches = self.branches(index);
-            *shown |= branches
-                .find(|branch| !open.contains(branch) || found.get(*branch) == Some(&true))
-                .is_some_and(|branch| open.contains(&branch));
         }
         shown
     }
@@ -549,12 +548,10 @@ pub(crate) fn queue_choices(
     for slot in state.queue.iter_mut().chain(state.inline.iter_mut()) {
         *slot = successor(slot).unwrap_or(*slot);
     }
-    let mut seen = Vec::new();
-    state.queue.retain(|entity| {
-        let first = !seen.contains(entity);
-        seen.push(*entity);
-        first
-    });
+    if state.queue.len() > 1 {
+        let mut seen = std::collections::HashSet::new();
+        state.queue.retain(|entity| seen.insert(*entity));
+    }
     // The one shown, and whether it is answered in the input.
     let mut before = None;
     for (entity, shown) in &showing {
@@ -689,10 +686,12 @@ fn moved(was: &[(String, String)], now: &[(String, String)]) -> Vec<Option<usize
         let alike = alike.entry((id.as_str(), label.as_str()));
         alike.or_default().push_back(index);
     }
-    let mut moved = Vec::with_capacity(was.len());
-    for (id, label) in was {
-        let alike = alike.get_mut(&(id.as_str(), label.as_str()));
-        moved.push(alike.and_then(VecDeque::pop_front));
+    let mut moved: Vec<_> = was
+        .iter()
+        .map(|(id, label)| alike.get_mut(&(id.as_str(), label.as_str()))?.pop_front())
+        .collect();
+    if moved.iter().all(Option::is_some) {
+        return moved;
     }
     let mut left: Vec<usize> = alike.into_values().flatten().collect();
     left.sort_unstable();
@@ -1081,7 +1080,7 @@ fn window(
         if aside.kind == TURN {
             continue;
         }
-        match TranscriptSlot::of_aside(aside, conversation) {
+        match TranscriptSlot::of_aside(aside, conversation, None) {
             TranscriptSlot::Top if start == 0 => {}
             TranscriptSlot::After(index) if index.saturating_add(1) == start => {
                 let top = Aside {

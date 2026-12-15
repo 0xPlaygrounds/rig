@@ -10,8 +10,9 @@
 use serde_json::{Map, Value};
 
 use crate::completion::Cost;
-use crate::json_utils::Lenient;
+use crate::json_utils::{Lenient, value_to_json_string};
 use crate::message::{Source, SourceLocation};
+use crate::providers::openai::stated;
 use crate::wire::WireCitation;
 
 /// Top-level reply fields read at the end of a reply, each as last stated:
@@ -50,7 +51,7 @@ pub(super) fn annotation(annotation: &Value) -> Option<WireCitation> {
         return None;
     }
     let cited = annotation.get("url_citation").unwrap_or(annotation);
-    let url = cited.str("url").filter(|url| !url.is_empty())?;
+    let url = stated(cited, "url")?;
     let source = url_source(url, cited.str("title"), cited.str("content"));
     Some(WireCitation::new(None, vec![source]))
 }
@@ -64,10 +65,7 @@ pub(super) fn reference(part: &Value) -> Option<WireCitation> {
     let sources: Vec<Source> = part
         .arr("reference_ids")
         .iter()
-        .map(|id| match id {
-            Value::String(id) => id.clone(),
-            id => id.to_string(),
-        })
+        .map(value_to_json_string)
         .map(|id| {
             Source::new(SourceLocation::Document {
                 index: None,
@@ -96,25 +94,25 @@ pub(super) fn listed(fields: &Map<String, Value>) -> Vec<WireCitation> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .filter(|url| !url.is_empty())
         .map(|url| url_source(url, title(url), None));
     let venice = fields
         .get("venice_parameters")
         .map_or(&[][..], |parameters| parameters.arr("web_search_citations"))
         .iter()
         .filter_map(|result| {
-            let url = result.str("url")?;
+            let url = stated(result, "url")?;
             Some(url_source(url, result.str("title"), result.str("content")))
         });
     let zai = field("web_search")
         .into_iter()
         .flatten()
         .filter_map(|result| {
-            let url = result.str("link")?;
+            let url = stated(result, "link")?;
             Some(url_source(url, result.str("title"), result.str("content")))
         });
     urls.chain(venice)
         .chain(zai)
-        .filter(|source| !matches!(&source.location, SourceLocation::Url { url } if url.is_empty()))
         .map(|source| WireCitation::new(None, vec![source]))
         .collect()
 }

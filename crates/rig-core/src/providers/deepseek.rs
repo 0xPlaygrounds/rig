@@ -57,22 +57,26 @@ pub(crate) fn strict_schema(schema: &mut Value) -> Result<(), &'static str> {
     // keywords beside a `$ref` DeepSeek takes and joins a `oneOf` into an
     // `anyOf` beside it; before the definitions are copied, so the ones
     // written out below are closed too.
-    close(schema)?;
-    let definitions = schema.clone();
+    let definitions = if close(schema)? {
+        schema.clone()
+    } else {
+        Value::Null
+    };
     strict_node(schema, &definitions, &mut Vec::new(), true)
 }
 
 /// Close every object schema at or below `node`, through every keyword
 /// that holds schemas: `additionalProperties: false`, every property
 /// required, and `oneOf` read as `anyOf`, as OpenAI's strict mode wants.
+/// Returns whether a `$ref` could need the closed tree during inlining.
 ///
 /// # Errors
 ///
 /// A type list naming `object` or `array` beside an `anyOf` of its own, and
 /// a `oneOf` beside one, which joining would loosen.
-fn close(node: &mut Value) -> Result<(), &'static str> {
+fn close(node: &mut Value) -> Result<bool, &'static str> {
     let Value::Object(object) = node else {
-        return Ok(());
+        return Ok(false);
     };
     split_type_list(object)?;
     if object.get("type").and_then(Value::as_str) == Some("object")
@@ -96,20 +100,25 @@ fn close(node: &mut Value) -> Result<(), &'static str> {
         }
         object.insert("anyOf".to_owned(), one_of);
     }
+    let mut references = object.contains_key("$ref");
     for key in ["properties", "$defs", "$def", "definitions"] {
         if let Some(Value::Object(children)) = object.get_mut(key) {
-            children.values_mut().try_for_each(close)?;
+            for child in children.values_mut() {
+                references |= close(child)?;
+            }
         }
     }
     for key in ["anyOf", "allOf"] {
         if let Some(Value::Array(members)) = object.get_mut(key) {
-            members.iter_mut().try_for_each(close)?;
+            for member in members {
+                references |= close(member)?;
+            }
         }
     }
-    match object.get_mut("items") {
-        Some(items) => close(items),
-        None => Ok(()),
+    if let Some(items) = object.get_mut("items") {
+        references |= close(items)?;
     }
+    Ok(references)
 }
 
 /// The keywords that constrain only one type, by that type.
@@ -175,13 +184,13 @@ fn split_type_list(object: &mut Map<String, Value>) -> Result<(), &'static str> 
     let Some(Value::Array(types)) = remove_preserving_order(object, "type") else {
         return Ok(());
     };
-    let mut members: Vec<Value> = Vec::new();
+    let mut members = Vec::with_capacity(types.len());
     for kind in types {
-        let mut member = Map::from_iter([("type".to_owned(), kind.clone())]);
         let keywords = TYPE_KEYWORDS
             .iter()
             .find(|(name, _)| kind.as_str() == Some(*name))
             .map_or(&[][..], |(_, keywords)| *keywords);
+        let mut member = Map::from_iter([("type".to_owned(), kind)]);
         for keyword in keywords {
             if let Some(value) = object.get(*keyword) {
                 member.insert((*keyword).to_owned(), value.clone());
@@ -266,8 +275,7 @@ fn strict_node(
             // Written out to the end: a merged `allOf` or a definition may
             // itself be a reference.
             while let Value::Object(fields) = member {
-                if let Some(all_of) = remove_preserving_order(fields, "allOf") {
-                    fields.insert("allOf".to_owned(), all_of);
+                if fields.contains_key("allOf") {
                     strict_node(member, root, inlining, false)?;
                     continue;
                 }

@@ -467,7 +467,7 @@ fn a_recorder_is_asked_to_keep_events_only_where_it_decides() {
         item(),
         Err(ErrorReport::new(crate::error::ErrorKind::Internal, "item")),
     ] {
-        observed.item(&relayed, None);
+        observed.item(&relayed);
     }
     assert_eq!(asked.0.load(std::sync::atomic::Ordering::SeqCst), 3);
 }

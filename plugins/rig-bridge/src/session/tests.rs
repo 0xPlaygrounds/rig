@@ -190,7 +190,7 @@ impl Harness for Scripted {
                     .parts
                     .iter()
                     .map(|part| match part {
-                        Part::Text(text) => text.as_str(),
+                        Part::Text { text } => text.as_str(),
                         Part::Image { .. } => "[image]",
                     })
                     .collect::<Vec<_>>()
@@ -279,7 +279,7 @@ impl Harness for Scripted {
             tokio::spawn(async move {
                 while let Some(steer) = steered.recv().await {
                     let taken = match (takes, steer.parts.as_slice()) {
-                        (true, [Part::Text(text)]) => {
+                        (true, [Part::Text { text }]) => {
                             let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
                             seen.steered.push(text.clone());
                             Ok(())
@@ -1115,19 +1115,19 @@ fn cold_replay_keeps_unanswered_images_in_tool_order() {
         .iter()
         .filter_map(|part| match part {
             Part::Image { data, .. } => Some(data.as_str()),
-            Part::Text(_) => None,
+            Part::Text { .. } => None,
         })
         .collect();
     assert_eq!(images, ["USER", "BBBB", "BBBB", "CCCC", "CCCC"]);
     assert!(
         !parts
             .iter()
-            .any(|part| matches!(part, Part::Text(text) if text.trim().is_empty()))
+            .any(|part| matches!(part, Part::Text { text } if text.trim().is_empty()))
     );
     assert!(
-        matches!(parts.first(), Some(Part::Text(text)) if text.contains("## Tool result of `screen`"))
+        matches!(parts.first(), Some(Part::Text { text }) if text.contains("## Tool result of `screen`"))
     );
-    assert!(matches!(parts.last(), Some(Part::Text(text)) if text == "compare"));
+    assert!(matches!(parts.last(), Some(Part::Text { text }) if text == "compare"));
 }
 
 /// A new session's opening replays the whole history, however large, the
@@ -1142,7 +1142,7 @@ fn a_cold_opening_replays_the_whole_history() {
     let texts: Vec<&str> = parts
         .iter()
         .filter_map(|part| match part {
-            Part::Text(text) => Some(text.as_str()),
+            Part::Text { text } => Some(text.as_str()),
             Part::Image { .. } => None,
         })
         .collect();
@@ -1330,7 +1330,7 @@ fn a_reply_s_context_is_its_last_inference_s_not_the_sum() {
 fn a_reply_with_a_call_open_always_has_a_time_to_be_over_by() {
     let now = tokio::time::Instant::now();
     let (settle, count) = (now + super::SETTLE, now + super::COUNT_SETTLE);
-    let idle = SettleState::Idle { counting: false };
+    let idle = SettleState::default();
     assert_eq!(idle.deadline(), None);
     assert_eq!(idle.began(now).deadline(), None);
     assert_eq!(idle.began(now).counted(), idle);
@@ -1345,6 +1345,9 @@ fn a_reply_with_a_call_open_always_has_a_time_to_be_over_by() {
         assert_eq!(counting.deadline(), Some(count));
         assert_eq!(counting.began(count).called(count), counting);
         assert_eq!(counting.counted(), waiting);
+    }
+    for counting in [idle.began(now).called(count), idle.called(now).began(count)] {
+        assert_eq!(counting.deadline(), Some(count + super::COUNT_SETTLE));
     }
 }
 
@@ -1418,7 +1421,7 @@ async fn a_prompt_the_harness_refuses_fails_alone_and_its_session_takes_the_next
                         .parts
                         .into_iter()
                         .filter_map(|part| match part {
-                            Part::Text(text) => Some(text),
+                            Part::Text { text } => Some(text),
                             Part::Image { .. } => None,
                         })
                         .collect();
@@ -1487,7 +1490,7 @@ async fn a_refused_prompt_after_reopening_a_saved_session_restores_its_stand() {
                         .parts
                         .into_iter()
                         .filter_map(|part| match part {
-                            Part::Text(text) => Some(text),
+                            Part::Text { text } => Some(text),
                             Part::Image { .. } => None,
                         })
                         .collect();
@@ -1805,7 +1808,7 @@ async fn warm_prompt_failing_before_output_recovers_on_fresh_session() {
                         .parts
                         .into_iter()
                         .filter_map(|p| match p {
-                            Part::Text(t) => Some(t),
+                            Part::Text { text: t } => Some(t),
                             Part::Image { .. } => None,
                         })
                         .collect();

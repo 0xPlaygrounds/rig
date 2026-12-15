@@ -9,15 +9,13 @@
 //! assert_eq!(wire.model, COMMAND_A_03_2025);
 //! ```
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::CohereConfig;
 use super::streaming::ChatDecoder;
 use crate::catalog::ModelFacts;
-use crate::completion::options::{BaseInput, FinalBody, RawAt, request_params};
+use crate::completion::options::{BaseInput, RawAt, request_params};
 use crate::completion::{CompletionRequest, Document, ProviderCapabilities, Replay};
 use crate::error::EncodeError;
 use crate::json_utils::Lenient;
@@ -29,9 +27,8 @@ use crate::message::{
     UserContent,
 };
 use crate::operation::Completion;
-use crate::providers::internal::chat;
-use crate::providers::internal::object;
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{chat, object, set_fields};
 use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
 
 /// Where the native chat endpoint sits under the API root.
@@ -80,22 +77,11 @@ impl NativeChat {
         self
     }
 
-    /// The request body: the wire's encoding of `request`, then the mapped
-    /// options, then `additional_params`, merged key by key.
-    fn body(&self, request: &CompletionRequest, mode: Mode) -> Result<FinalBody, EncodeError> {
-        request_params(
-            self,
-            request,
-            |input| self.base(request, mode, input),
-            RawAt::Top,
-            &[],
-        )
-    }
-
     /// The wire's own encoding of `request`.
     fn base(
         &self,
         request: &CompletionRequest,
+        documents: Vec<Document>,
         mode: Mode,
         input: &mut BaseInput<'_>,
     ) -> Result<Map<String, Value>, EncodeError> {
@@ -127,24 +113,20 @@ impl NativeChat {
             Some(ToolChoice::Required | ToolChoice::Specific { .. }) => Some("REQUIRED"),
         }
         .filter(|_| !tools.is_empty());
-        let documents: Vec<Value> = request
-            .documents
-            .iter()
+        let documents = documents
+            .into_iter()
             .enumerate()
             .map(|(position, document)| document_value(position, document))
             .collect();
         let response_format = request
             .output_schema
-            .clone()
-            .map(|schema| json!({"type": "json_object", "schema": schema.to_value()}));
-        Ok(crate::providers::internal::set_fields([
+            .as_ref()
+            .map(|schema| json!({"type": "json_object", "schema": schema.as_value()}));
+        Ok(set_fields([
             ("model", Some(Value::String(model))),
             ("messages", Some(Value::Array(messages))),
-            (
-                "documents",
-                (!documents.is_empty()).then_some(Value::Array(documents)),
-            ),
-            ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
+            ("documents", chat::nonempty(documents)),
+            ("tools", chat::nonempty(tools)),
             ("tool_choice", tool_choice.map(Value::from)),
             (
                 "strict_tools",
@@ -182,17 +164,15 @@ impl NativeChat {
                 Some(Value::Array(cited)) => cited,
                 _ => Vec::new(),
             };
-            let part = match block {
-                AssistantContent::Text(text) if !text.text.is_empty() => {
-                    json!({"type": "text", "text": text.text})
-                }
+            let (kind, text) = match block {
+                AssistantContent::Text(text) if !text.text.is_empty() => ("text", &text.text),
                 AssistantContent::Reasoning(reasoning) if plan_block => {
                     citations.extend(cited);
                     plan.push_str(&reasoning.text);
                     continue;
                 }
                 AssistantContent::Reasoning(reasoning) if !reasoning.text.is_empty() => {
-                    json!({"type": "thinking", "thinking": reasoning.text})
+                    ("thinking", &reasoning.text)
                 }
                 AssistantContent::Opaque(opaque)
                     if opaque.replay && opaque.item.get("type").is_some() =>
@@ -220,7 +200,7 @@ impl NativeChat {
                 citations.push(citation);
             }
             content.push(if item.is_empty() {
-                part
+                json!({"type": kind, (kind): text})
             } else {
                 Value::Object(item)
             });
@@ -228,24 +208,15 @@ impl NativeChat {
         if content.is_empty() && calls.is_empty() {
             return None;
         }
-        Some(Value::Object(crate::providers::internal::set_fields([
+        Some(Value::Object(set_fields([
             ("role", Some(Value::from("assistant"))),
-            (
-                "content",
-                (!content.is_empty()).then_some(Value::Array(content)),
-            ),
+            ("content", chat::nonempty(content)),
             (
                 "tool_plan",
                 (!plan.is_empty()).then_some(Value::String(plan)),
             ),
-            (
-                "tool_calls",
-                (!calls.is_empty()).then_some(Value::Array(calls)),
-            ),
-            (
-                "citations",
-                (!citations.is_empty()).then_some(Value::Array(citations)),
-            ),
+            ("tool_calls", chat::nonempty(calls)),
+            ("citations", chat::nonempty(citations)),
         ])))
     }
 }
@@ -266,32 +237,32 @@ fn is_plan(replay: &Replay<'_>) -> bool {
 /// `document` as a Cohere document: its metadata and `text` under `data`,
 /// keys sorted so the same document always sends the same bytes, under its
 /// id, or `doc_<position>` when it has none.
-fn document_value(position: usize, document: &Document) -> Value {
-    let mut data: BTreeMap<&str, &str> = document
-        .additional_props
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
-    data.insert("text", &document.text);
+fn document_value(position: usize, document: Document) -> Value {
+    let mut data = Map::with_capacity(document.additional_props.len() + 1);
+    for (key, value) in document.additional_props {
+        data.insert(key, Value::String(value));
+    }
+    data.insert("text".to_owned(), Value::String(document.text));
+    data.sort_keys();
     let id = if document.id.is_empty() {
         format!("doc_{position}")
     } else {
-        document.id.clone()
+        document.id
     };
-    json!({"id": id, "data": data})
+    object! {"id": id, "data": Value::Object(data)}
 }
 
 /// One user content part as Cohere carries it: text, a text document's
 /// text, or an image by URL. Replay leaves no other part.
 fn user_part(part: &UserContent) -> Result<Value, EncodeError> {
     Ok(match part {
-        UserContent::Text(text) => json!({"type": "text", "text": text.text}),
+        UserContent::Text(text) => chat::text(&text.text),
         UserContent::Image(image) => {
             let url = image.link().ok_or_else(|| unsendable("an image"))?.url();
             object! {"type": "image_url", "image_url": object! {"url": url}}
         }
         UserContent::Document(document) => match &document.data {
-            DocumentData::Text(text) => json!({"type": "text", "text": text}),
+            DocumentData::Text(text) => chat::text(text),
             DocumentData::File(_) => return Err(unsendable("a document")),
         },
         UserContent::Audio(_) => return Err(unsendable("audio")),
@@ -317,10 +288,8 @@ fn tool_message(result: &ToolResult, ids: &WireIds) -> Value {
         .content
         .iter()
         .filter_map(|part| match part {
-            ToolResultContent::Text(text) => Some(json!({"type": "text", "text": text.text})),
-            ToolResultContent::Json { value } => {
-                Some(json!({"type": "text", "text": value.to_string()}))
-            }
+            ToolResultContent::Text(text) => Some(chat::text(&text.text)),
+            ToolResultContent::Json { value } => Some(chat::text(value.to_string())),
             ToolResultContent::Image(_) => None,
         })
         .collect();
@@ -344,8 +313,19 @@ impl Wire for NativeChat {
             .replay(self)
     }
 
-    fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
-        let body = self.body(&request, mode)?;
+    /// The wire's encoding of `request`, then the mapped options, then
+    /// `additional_params`, merged key by key.
+    fn encode(&self, mut request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
+        // Only the native body reads these, not the option or history layers.
+        let documents = std::mem::take(&mut request.documents);
+        let body = request_params(
+            self,
+            &request,
+            |input| self.base(&request, documents, mode, input),
+            RawAt::Top,
+            &[],
+        )?;
+        drop(request);
         let request = self.provider.post(CHAT_PATH).body(body.into_body())?;
         let framing = match mode {
             Mode::Streaming => Framing::Sse,
@@ -404,13 +384,12 @@ impl crate::completion::ReplayTarget for NativeChat {
                 }
             }),
             cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-            service_tier: Mapping::of(fields.service_tier, |_| {
-                Mapping::unsupported("Cohere's `priority` is a queue position, not a tier")
-            }),
-            verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(NO_FIELD)),
-            parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-                Mapping::unsupported(NO_FIELD)
-            }),
+            service_tier: Mapping::refuse(
+                fields.service_tier,
+                "Cohere's `priority` is a queue position, not a tier",
+            ),
+            verbosity: Mapping::refuse(fields.verbosity, NO_FIELD),
+            parallel_tool_calls: Mapping::refuse(fields.parallel_tool_calls, NO_FIELD),
             top_p: Mapping::of(fields.top_p, |top_p| {
                 if (0.01..=0.99).contains(&top_p) {
                     Mapping::Send(json!({ "p": top_p }))

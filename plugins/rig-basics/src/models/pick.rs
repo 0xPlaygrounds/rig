@@ -6,17 +6,26 @@ use rig_harness::rig_core::catalog::{Connector, ModelSpec, ModelStatus};
 
 use super::ModelItem;
 
-/// What a catalog model is to `/model`: its reference, and its line.
-pub(super) struct Listed {
-    pub(super) reference: String,
-    pub(super) line: String,
+/// The same plugin choices in the picker and the editor.
+pub(super) fn contributions<'a>(items: impl Iterator<Item = &'a ModelItem>) -> Vec<&'a ModelItem> {
+    let mut items: Vec<_> = items.collect();
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
 }
 
-/// The catalog models that can be used now, as rig-core orders them, and
-/// those of a signed-in plan still being checked.
-pub(super) fn catalog(models: &Connector) -> Vec<Listed> {
-    let statuses = models.statuses().into_iter();
-    let listed = statuses.filter_map(|(spec, status)| {
+/// List usable and pending models in catalog order. Only the picker also
+/// names a current model it cannot use, first and with the reason.
+pub(super) fn catalog<'a>(
+    models: &'a Connector,
+    current: Option<&ModelChoice>,
+) -> Vec<(&'a ModelSpec, String)> {
+    let identity = |spec: &'a ModelSpec| (spec.provider.vendor(), spec.id.as_str());
+    let current = current
+        .and_then(|choice| models.catalog().resolve(&choice.0).ok())
+        .map(|found| identity(found.spec));
+    let mut listed = Vec::new();
+    for (spec, status) in models.statuses() {
+        let available = matches!(status, ModelStatus::Usable | ModelStatus::Checking);
         let note = match status {
             ModelStatus::Usable => match models.plan(spec) {
                 Some(plan) => format!("  ({plan} plan)"),
@@ -24,24 +33,21 @@ pub(super) fn catalog(models: &Connector) -> Vec<Listed> {
                 None => "  (no key needed)".to_owned(),
             },
             ModelStatus::Checking => "  (checking your plan)".to_owned(),
-            ModelStatus::NotOffered(_)
-            | ModelStatus::NoKey(_)
-            | ModelStatus::Unconfigured
-            | ModelStatus::NoTools
-            | ModelStatus::Unavailable(_) => return None,
+            _ if current != Some(identity(spec)) => continue,
+            ModelStatus::NoKey(tried) => format!("  (no key: set {})", tried.join(" or ")),
+            ModelStatus::Unconfigured => "  (at its default address)".to_owned(),
+            ModelStatus::NoTools => "  (calls no tools)".to_owned(),
+            ModelStatus::Unavailable(why) | ModelStatus::NotOffered(why) => {
+                format!("  (unavailable: {why})")
+            }
         };
-        Some(listing(spec, &note))
-    });
-    listed.collect()
-}
-
-/// `spec` listed with `note`.
-fn listing(spec: &ModelSpec, note: &str) -> Listed {
-    let reference = spec.reference();
-    Listed {
-        line: format!("{reference}  {}{note}", spec.display_name),
-        reference,
+        if available {
+            listed.push((spec, note));
+        } else {
+            listed.insert(0, (spec, note));
+        }
     }
+    listed
 }
 
 /// The `/model` picker, whose lines follow the catalog's models.
@@ -51,71 +57,38 @@ pub(super) struct ModelList;
 /// The [`ModelItem`]s, then the catalog's models that can be used, after
 /// the agent's `current` model when it is not one of them, such as one
 /// whose key is gone; the current one says so. Returns the lines and the
-/// one to select at first.
-fn model_items(
+/// one to select at first, or tells the agent why there is no choice.
+pub(super) fn model_items(
     models: &Models,
     contributed: &Query<&ModelItem>,
-    current: Option<&ModelChoice>,
-) -> (Vec<PickItem>, usize) {
-    let mut contributed: Vec<&ModelItem> = contributed.iter().collect();
-    contributed.sort_by(|a, b| a.name.cmp(&b.name));
-    let contributed = contributed
+    agent: Option<Entity>,
+    chosen: &Query<&ModelChoice>,
+    notices: &mut MessageWriter<Notice>,
+) -> Option<(Vec<PickItem>, usize)> {
+    let current = agent.and_then(|agent| chosen.get(agent).ok());
+    let contributed = contributions(contributed.iter())
         .into_iter()
         .map(|item| PickItem::new(item.label.clone(), item.command.clone()));
-    let mut listed = catalog(&models.0);
-    let chosen = current.and_then(|current| models.0.catalog().resolve(&current.0).ok());
-    if let Some(chosen) = chosen
-        && !listed
-            .iter()
-            .any(|it| it.reference == chosen.spec.reference())
-    {
-        // Why it cannot be used, as it is listed anyway.
-        let note = match models.0.status(chosen.spec) {
-            ModelStatus::NoKey(tried) => format!("  (no key: set {})", tried.join(" or ")),
-            ModelStatus::Unconfigured => "  (at its default address)".to_owned(),
-            ModelStatus::NoTools => "  (calls no tools)".to_owned(),
-            ModelStatus::Unavailable(why) | ModelStatus::NotOffered(why) => {
-                format!("  (unavailable: {why})")
-            }
-            ModelStatus::Usable | ModelStatus::Checking => String::new(),
-        };
-        listed.insert(0, listing(chosen.spec, &note));
-    }
+    let listed = catalog(&models.0, current).into_iter().map(|(spec, note)| {
+        let reference = spec.reference();
+        PickItem::new(
+            format!("{reference}  {}{note}", spec.display_name),
+            format!("model {reference}"),
+        )
+    });
     let current = current.map(|current| format!("model {}", current.0));
-    let listed = listed
-        .into_iter()
-        .map(|listed| PickItem::new(listed.line, format!("model {}", listed.reference)));
     let mut items: Vec<PickItem> = contributed.chain(listed).collect();
-    let at = items
-        .iter()
-        .position(|item| Some(&item.command) == current.as_ref());
+    if items.is_empty() {
+        if let Some(agent) = agent {
+            notices.write(Notice::error(agent, nothing_usable(models)));
+        }
+        return None;
+    }
+    let at = current.and_then(|command| items.iter().position(|item| item.command == command));
     if let Some(item) = at.and_then(|at| items.get_mut(at)) {
         item.detail = Some("current".to_owned());
     }
-    (items, at.unwrap_or(0))
-}
-
-/// Lets the user pick one of the [`model_items`], selecting the agent's
-/// `current` model at first; with none, says how to make one usable.
-pub(super) fn pick_model(
-    agent: Entity,
-    (models, contributed, current): (&Models, &Query<&ModelItem>, Option<&ModelChoice>),
-    notices: &mut MessageWriter<Notice>,
-    commands: &mut Commands,
-) {
-    let (items, selected) = model_items(models, contributed, current);
-    if items.is_empty() {
-        notices.write(Notice::error(agent, nothing_usable(models)));
-        return;
-    }
-    commands.spawn((
-        Picker {
-            items,
-            selected,
-            ..Picker::new("Model").for_agent(agent)
-        },
-        ModelList,
-    ));
+    Some((items, at.unwrap_or(0)))
 }
 
 /// Why no model can be used, when an unreadable saved key file or a
@@ -177,14 +150,13 @@ pub(super) fn relist(
         return;
     }
     for (list, mut picker) in &mut lists {
-        let current = picker.agent.and_then(|agent| chosen.get(agent).ok());
-        let (items, selected) = model_items(&models, &contributed, current);
-        if items.is_empty() {
+        let Some((items, selected)) =
+            model_items(&models, &contributed, picker.agent, &chosen, &mut notices)
+        else {
             commands.entity(list).despawn();
-            if let Some(agent) = picker.agent {
-                notices.write(Notice::error(agent, nothing_usable(&models)));
-            }
-        } else if picker.items != items {
+            continue;
+        };
+        if picker.items != items {
             // Read only by a picker not shown yet, such as one queued behind
             // another; a shown one keeps its own selection.
             picker.items = items;

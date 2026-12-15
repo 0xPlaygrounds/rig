@@ -33,14 +33,16 @@ struct Shared {
 #[derive(Default)]
 struct Writers(Mutex<[Option<Waker>; 2]>);
 
+impl Writers {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, [Option<Waker>; 2]> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl Wake for Writers {
     fn wake(self: Arc<Self>) {
         // Woken with the lock released: a waker may run its task at once.
-        let waiting = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let waiting = self.waiting().clone();
         waiting.iter().flatten().for_each(Waker::wake_by_ref);
     }
 }
@@ -60,12 +62,7 @@ impl Shared {
     /// Note that the half `me` waits on a write without cloning the waker if
     /// the stored one already wakes the same task.
     fn register(&self, me: usize, cx: &Context<'_>) -> &Waker {
-        let mut writers = self
-            .writers
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(mine) = writers.get_mut(me)
+        if let Some(mine) = self.writers.waiting().get_mut(me)
             && !mine.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
         {
             *mine = Some(cx.waker().clone());
@@ -87,12 +84,7 @@ impl Shared {
         let both = self.register(me, cx);
         let polled = self.poll(|socket| poll(socket, &mut Context::from_waker(both)));
         if polled.is_ready() {
-            let mut writers = self
-                .writers
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            writers.get_mut(me).map(Option::take);
+            self.writers.waiting().get_mut(me).map(Option::take);
         }
         polled
     }
@@ -187,7 +179,10 @@ fn into_message(frame: Frame) -> Message {
         Frame::Binary(bytes) => Message::binary(bytes),
         Frame::Ping(bytes) => Message::Ping(bytes),
         Frame::Pong(bytes) => Message::Pong(bytes),
-        Frame::Close(frame) => Message::Close(frame.map(into_close_frame)),
+        Frame::Close(frame) => Message::Close(frame.map(|frame| TungsteniteCloseFrame {
+            code: frame.code.into(),
+            reason: frame.reason.into(),
+        })),
     }
 }
 
@@ -196,14 +191,8 @@ fn into_message(frame: Frame) -> Message {
 fn from_message(message: Message) -> Option<Frame> {
     Some(match message {
         Message::Text(text) => {
-            // Transfer the underlying Bytes buffer into a String without
-            // copying when uniquely owned (the common case for incoming frames).
             let bytes: tungstenite::Bytes = text.into();
-            let text = match String::from_utf8(bytes.into()) {
-                Ok(text) => text,
-                Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-            };
-            Frame::Text(text)
+            Frame::Text(crate::http_client::lossy_text(bytes.into()))
         }
         Message::Binary(bytes) => Frame::Binary(bytes),
         Message::Ping(bytes) => Frame::Ping(bytes),
@@ -214,13 +203,6 @@ fn from_message(message: Message) -> Option<Frame> {
         })),
         Message::Frame(_) => return None,
     })
-}
-
-fn into_close_frame(frame: CloseFrame) -> TungsteniteCloseFrame {
-    TungsteniteCloseFrame {
-        code: tungstenite::protocol::frame::coding::CloseCode::from(frame.code),
-        reason: frame.reason.into(),
-    }
 }
 
 #[cfg(test)]

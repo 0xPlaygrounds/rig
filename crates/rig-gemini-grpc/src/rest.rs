@@ -96,15 +96,7 @@ macro_rules! rest_messages {
 
             fn descriptor() -> Result<MessageDescriptor, TranscodeError> {
                 static DESCRIPTOR: LazyLock<Option<MessageDescriptor>> = LazyLock::new(|| {
-                    DESCRIPTORS
-                        .as_ref()
-                        .ok()
-                        .and_then(|pool| {
-                            pool.get_message_by_name(concat!(
-                                "google.ai.generativelanguage.v1beta.",
-                                stringify!($message)
-                            ))
-                        })
+                    DESCRIPTORS.as_ref().ok()?.get_message_by_name(<proto::$message as Rest>::NAME)
                 });
                 DESCRIPTOR
                     .as_ref()
@@ -146,18 +138,6 @@ pub(crate) fn to_rest_dynamic<M: Rest>(message: &M) -> Result<Value, TranscodeEr
     let mut json = serde_json::to_value(&dynamic)?;
     integral_numbers(&mut json);
     Ok(json)
-}
-
-/// `response` as its REST JSON object map, using the direct serializer for
-/// standard streaming/unary payloads and falling back to descriptor-driven
-/// transcoding when rare fields are present.
-pub(crate) fn response_to_rest_map(
-    response: &proto::GenerateContentResponse,
-) -> Result<Map<String, Value>, TranscodeError> {
-    Ok(match to_rest(response)? {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    })
 }
 
 /// Proto3 omits defaults for implicit fields, but keeps explicit optional
@@ -207,16 +187,17 @@ fn direct_response_to_map(response: &proto::GenerateContentResponse) -> Option<M
     let candidates = candidates
         .iter()
         .map(direct_candidate)
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Option<_>>()?;
     Some(fields([
-        (
-            "candidates",
-            (!candidates.is_empty()).then_some(Value::Array(candidates)),
-        ),
+        ("candidates", repeated(candidates)),
         ("usageMetadata", usage_metadata.as_ref().map(direct_usage)),
         ("modelVersion", text(model_version)),
         ("responseId", text(response_id)),
     ]))
+}
+
+fn repeated(items: Vec<Value>) -> Option<Value> {
+    (!items.is_empty()).then_some(Value::Array(items))
 }
 
 fn direct_candidate(candidate: &proto::Candidate) -> Option<Value> {
@@ -242,9 +223,9 @@ fn direct_candidate(candidate: &proto::Candidate) -> Option<Value> {
     }
     let content = match content {
         Some(proto::Content { parts, role }) => {
-            let parts = parts.iter().map(direct_part).collect::<Option<Vec<_>>>()?;
+            let parts = parts.iter().map(direct_part).collect::<Option<_>>()?;
             Some(Value::Object(fields([
-                ("parts", (!parts.is_empty()).then_some(Value::Array(parts))),
+                ("parts", repeated(parts)),
                 ("role", text(role)),
             ])))
         }
@@ -278,7 +259,7 @@ fn direct_part(part: &proto::Part) -> Option<Value> {
         Some(Data::Text(value)) => ("text", Some(value.as_str().into())),
         Some(Data::FunctionCall(proto::FunctionCall { name, args, id })) => {
             let args = match args {
-                Some(args) => Some(Value::Object(direct_struct_to_map(args)?)),
+                Some(args) => Some(direct_struct(args)?),
                 None => None,
             };
             (
@@ -312,32 +293,24 @@ fn direct_part(part: &proto::Part) -> Option<Value> {
     ])))
 }
 
-fn direct_struct_to_map(s: &Struct) -> Option<Map<String, Value>> {
-    let Struct { fields } = s;
+fn direct_struct(Struct { fields }: &Struct) -> Option<Value> {
     let mut map = Map::with_capacity(fields.len());
     for (key, value) in fields {
         map.insert(key.clone(), direct_proto_value_to_json(value)?);
     }
-    Some(map)
+    Some(Value::Object(map))
 }
 
 fn direct_proto_value_to_json(value: &ProtoValue) -> Option<Value> {
     let ProtoValue { kind } = value;
     match kind {
         None | Some(Kind::NullValue(_)) => Some(Value::Null),
-        Some(Kind::NumberValue(float)) => {
-            if !float.is_finite() {
-                return None;
-            }
-            if float.fract() == 0.0 && float.abs() <= EXACT {
-                Some(Value::Number((*float as i64).into()))
-            } else {
-                serde_json::Number::from_f64(*float).map(Value::Number)
-            }
-        }
+        Some(Kind::NumberValue(float)) => integral(*float)
+            .or_else(|| serde_json::Number::from_f64(*float))
+            .map(Value::Number),
         Some(Kind::StringValue(text)) => Some(Value::String(text.clone())),
         Some(Kind::BoolValue(flag)) => Some(Value::Bool(*flag)),
-        Some(Kind::StructValue(s)) => Some(Value::Object(direct_struct_to_map(s)?)),
+        Some(Kind::StructValue(s)) => direct_struct(s),
         Some(Kind::ListValue(list)) => list
             .values
             .iter()
@@ -348,24 +321,21 @@ fn direct_proto_value_to_json(value: &ProtoValue) -> Option<Value> {
 }
 
 fn direct_usage(usage: &proto::UsageMetadata) -> Value {
+    fn detail(entry: &proto::ModalityTokenCount) -> Value {
+        let proto::ModalityTokenCount {
+            modality,
+            token_count,
+        } = entry;
+        Value::Object(fields([
+            (
+                "modality",
+                enum_field(*modality, proto::Modality::as_str_name),
+            ),
+            ("tokenCount", count(token_count)),
+        ]))
+    }
     fn details(entries: &[proto::ModalityTokenCount]) -> Option<Value> {
-        (!entries.is_empty()).then(|| {
-            let counts = entries.iter().map(
-                |proto::ModalityTokenCount {
-                     modality,
-                     token_count,
-                 }| {
-                    Value::Object(fields([
-                        (
-                            "modality",
-                            enum_field(*modality, proto::Modality::as_str_name),
-                        ),
-                        ("tokenCount", count(token_count)),
-                    ]))
-                },
-            );
-            Value::Array(counts.collect())
-        })
+        repeated(entries.iter().map(detail).collect())
     }
 
     let proto::UsageMetadata {
@@ -412,14 +382,17 @@ fn encode_base64(input: &[u8]) -> String {
 /// The largest magnitude a double holds every integer up to.
 const EXACT: f64 = 9_007_199_254_740_992.0;
 
+fn integral(float: f64) -> Option<serde_json::Number> {
+    (float.fract() == 0.0 && float.abs() <= EXACT).then(|| (float as i64).into())
+}
+
 fn integral_numbers(value: &mut Value) {
     match value {
         Value::Number(number) => {
-            if let Some(float) = number.as_f64().filter(|_| number.is_f64())
-                && float.fract() == 0.0
-                && float.abs() <= EXACT
+            if number.is_f64()
+                && let Some(integer) = number.as_f64().and_then(integral)
             {
-                *number = (float as i64).into();
+                *number = integer;
             }
         }
         Value::Array(values) => values.iter_mut().for_each(integral_numbers),

@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -341,9 +342,8 @@ fn remove(home: &Home, type_path: &str) -> Result<(), Box<dyn Error>> {
             config::forget(document, branch, ["off"]);
         }
         let prefix = removed.decor().prefix().and_then(|it| it.as_str());
-        let kept = kept_comments(prefix.unwrap_or_default());
-        if !kept.is_empty() {
-            put_before_next(document, removed.position(), &kept);
+        if let Some(kept) = prefix.and_then(kept_comments) {
+            put_before_next(document, removed.position(), kept);
         }
         // Only a list that names it changes; an empty one of the user's stays.
         if let Some(plugins) = document
@@ -376,17 +376,15 @@ fn remove(home: &Home, type_path: &str) -> Result<(), Box<dyn Error>> {
 /// The part of a removed table's `prefix` that is not its own: everything
 /// up to the last blank line, when it holds a comment. The comment block
 /// touching the header goes with the table.
-fn kept_comments(prefix: &str) -> String {
-    let lines: Vec<&str> = prefix.split_inclusive('\n').collect();
-    let Some(last) = lines.iter().rposition(|line| line.trim().is_empty()) else {
-        return String::new();
-    };
-    let kept: String = lines.iter().take(last + 1).copied().collect();
-    if kept.contains('#') {
-        kept
-    } else {
-        String::new()
-    }
+fn kept_comments(prefix: &str) -> Option<&str> {
+    let attached: usize = prefix
+        .split_inclusive('\n')
+        .rev()
+        .take_while(|line| !line.trim().is_empty())
+        .map(str::len)
+        .sum();
+    let kept = prefix.get(..prefix.len() - attached)?;
+    kept.contains('#').then_some(kept)
 }
 
 /// Puts `text` in front of what follows the table at `after` in
@@ -521,7 +519,7 @@ fn uninline(file: &mut config::SettingsFile, key: &str) -> Result<(), Box<dyn Er
         )
         .into());
     }
-    let mut table = inline.clone().into_table();
+    let mut table = inside.into_table();
     let suffix = inline
         .decor()
         .suffix()
@@ -566,7 +564,7 @@ fn listing(home: &Home) -> Result<String, Box<dyn Error>> {
     for built_in in BUILT_IN {
         let own = chosen.own.iter().any(|plugin| plugin == built_in.plugin);
         let default = if built_in.on { "on" } else { "off" };
-        let mut about = built_in.about.to_owned();
+        let about = built_in.about;
         let note = if !built_in.available() {
             format!("; builds on {} only", built_in.targets.join(" and "))
         } else if own != built_in.on {
@@ -574,7 +572,7 @@ fn listing(home: &Home) -> Result<String, Box<dyn Error>> {
         } else {
             String::new()
         };
-        about.push_str(&format!(" (default {default}{note})"));
+        let about = format!("{about} (default {default}{note})");
         rigs.push((built_in.krate, built_in.plugin, about));
     }
     let yours: Vec<_> = (chosen.extra.iter())
@@ -587,7 +585,7 @@ fn listing(home: &Home) -> Result<String, Box<dyn Error>> {
         })
         .collect();
     let mut lines = vec![(String::from("rig's plugins:"), None)];
-    lines.extend(tree(&chosen, rigs));
+    tree(&chosen, rigs, &mut lines);
     lines.push((String::new(), None));
     if yours.is_empty() {
         lines.push((
@@ -598,15 +596,9 @@ fn listing(home: &Home) -> Result<String, Box<dyn Error>> {
         ));
     } else {
         lines.push(("your plugins (extras):".to_owned(), None));
-        lines.extend(tree(&chosen, yours));
+        tree(&chosen, yours, &mut lines);
     }
-    lines.push((String::new(), None));
-    let last = if chosen.on.iter().any(|plugin| plugin == PLUGINS_COMMAND) {
-        format!("{TURNS_ON}; {SHOWS_RUNNING}")
-    } else {
-        format!("{TURNS_ON}.")
-    };
-    lines.push((last, None));
+
     let width = (lines.iter())
         .filter(|(_, about)| about.is_some())
         .map(|(head, _)| head.len())
@@ -614,12 +606,17 @@ fn listing(home: &Home) -> Result<String, Box<dyn Error>> {
         .unwrap_or_default();
     let mut text = String::new();
     for (head, about) in lines {
-        let line = match about {
-            Some(about) => format!("{head:<width$}  {about}"),
-            None => head,
-        };
-        text.push_str(line.trim_end());
-        text.push('\n');
+        if let Some(about) = about {
+            let _ = writeln!(text, "{head:<width$}  {}", about.trim_end());
+        } else {
+            let _ = writeln!(text, "{}", head.trim_end());
+        }
+    }
+    let running = chosen.on.iter().any(|plugin| plugin == PLUGINS_COMMAND);
+    if running {
+        let _ = writeln!(text, "\n{TURNS_ON}; {SHOWS_RUNNING}");
+    } else {
+        let _ = writeln!(text, "\n{TURNS_ON}.");
     }
     Ok(text)
 }
@@ -629,7 +626,11 @@ fn listing(home: &Home) -> Result<String, Box<dyn Error>> {
 /// heading for each crate, in it a heading for each area of more than one
 /// plugin or in `off`, and each plugin under them with its state, its
 /// line's head apart from what it adds.
-fn tree(chosen: &Plugins, plugins: Vec<(&str, &str, String)>) -> Vec<(String, Option<String>)> {
+fn tree(
+    chosen: &Plugins,
+    plugins: Vec<(&str, &str, String)>,
+    lines: &mut Vec<(String, Option<String>)>,
+) {
     let heading = |depth: usize, branch: &str| {
         let mut line = format!("{:indent$}{branch}", "", indent = depth * 2);
         if chosen.off.iter().any(|off| off == branch) {
@@ -637,14 +638,13 @@ fn tree(chosen: &Plugins, plugins: Vec<(&str, &str, String)>) -> Vec<(String, Op
         }
         (line, None)
     };
-    let plugins = config::tree_order(plugins, |(krate, plugin, _)| (*krate, *plugin));
-    let mut lines = Vec::new();
-    for group in plugins.chunk_by(|a, b| a.0 == b.0) {
+    let mut plugins = config::tree_order(plugins, |(krate, plugin, _)| (*krate, *plugin));
+    for group in plugins.chunk_by_mut(|a, b| a.0 == b.0) {
         let Some(&(krate, _, _)) = group.first() else {
             continue;
         };
         lines.push(heading(0, krate));
-        for section in group.chunk_by(|a, b| area(a.1) == area(b.1)) {
+        for section in group.chunk_by_mut(|a, b| area(a.1) == area(b.1)) {
             let branch = section
                 .first()
                 .and_then(|entry| area(entry.1))
@@ -653,31 +653,23 @@ fn tree(chosen: &Plugins, plugins: Vec<(&str, &str, String)>) -> Vec<(String, Op
             if let Some(branch) = &branch {
                 lines.push(heading(1, branch));
             }
-            let depth = if branch.is_some() { 2 } else { 1 };
-            lines.extend(
-                section
-                    .iter()
-                    .map(|(_, plugin, about)| row(chosen, depth, plugin, about)),
-            );
+            let indent = if branch.is_some() { 4 } else { 2 };
+            for (_, plugin, about) in section {
+                let on = chosen.on.iter().any(|it| it == *plugin);
+                let state = if on { "on" } else { "off" };
+                if chosen.own.iter().any(|it| it == *plugin)
+                    && let Some(branch) = chosen.off_with(plugin)
+                {
+                    let _ = write!(about, " (off with its branch {branch})");
+                }
+                if !on && let Some(what) = essential(plugin) {
+                    let _ = write!(about, " (warning: off, which takes away {what})");
+                }
+                let head = format!("{:indent$}{state:<3} {plugin}", "");
+                lines.push((head, Some(std::mem::take(about))));
+            }
         }
     }
-    lines
-}
-
-/// The line of `plugin` at `depth` in [`tree`], `about` what it adds.
-fn row(chosen: &Plugins, depth: usize, plugin: &str, about: &str) -> (String, Option<String>) {
-    let on = chosen.on.iter().any(|it| it == plugin);
-    let own = chosen.own.iter().any(|it| it == plugin);
-    let state = if on { "on" } else { "off" };
-    let mut about = about.to_owned();
-    if let Some(branch) = chosen.off_with(plugin).filter(|_| own) {
-        about.push_str(&format!(" (off with its branch {branch})"));
-    }
-    if !on && let Some(what) = essential(plugin) {
-        about.push_str(&format!(" (warning: off, which takes away {what})"));
-    }
-    let head = format!("{:indent$}{state:<3} {plugin}", "", indent = depth * 2);
-    (head, Some(about))
 }
 
 /// `rig plugin enable <name>` and `rig plugin disable <name>`: names the
@@ -693,29 +685,29 @@ fn row(chosen: &Plugins, depth: usize, plugin: &str, about: &str) -> (String, Op
 fn enable(home: &Home, name: &str, on: bool) -> Result<(), Box<dyn Error>> {
     let path = home.settings();
     let (changed, forgot) = config::edit(&path, |file| -> Result<_, Box<dyn Error>> {
-        if !on && let Err(failure) = config::plugins(file) {
-            let plugin = built_in(name).is_some() || extra(file, name);
-            let branch = holds_any(file, name);
-            let wrong = [("enable", plugin), ("disable", plugin), ("off", branch)]
-                .into_iter()
-                .filter(|(_, fits)| !fits)
-                .map(|(list, _)| list);
-            if config::forget(&mut file.document, name, wrong) {
-                return Ok((true, true));
-            }
-            if !plugin && !branch {
-                return Err(failure.into());
-            }
-            // Turning off the plugin the file cannot run here is its fix.
-            if let config::Error::Unavailable { plugin, .. } = &failure
-                && plugin == name
-            {
-                let by_default = built_in(name).is_some_and(|built_in| built_in.on);
-                let changed = set_on(&mut file.document, name, false, by_default);
-                return Ok((changed, false));
-            }
+        // A single disable can only take plugins out. On a valid file it
+        // either succeeds or rejects an unknown name before changing it.
+        let failure = match config::turn(file, &[(name, on)]) {
+            Ok(changed) => return Ok((changed, false)),
+            Err(failure) if on => return Err(failure.into()),
+            Err(failure) => failure,
+        };
+        let plugin = built_in(name).is_some() || extra(file, name);
+        let branch = holds_any(file, name);
+        let wrong = [("enable", plugin), ("disable", plugin), ("off", branch)]
+            .into_iter()
+            .filter_map(|(list, fits)| (!fits).then_some(list));
+        if config::forget(&mut file.document, name, wrong) {
+            return Ok((true, true));
         }
-        Ok((config::turn(file, &[(name, on)])?, false))
+        // Turning off the plugin the file cannot run here is its fix.
+        if let config::Error::Unavailable { plugin, .. } = &failure
+            && plugin == name
+        {
+            let by_default = built_in(name).is_some_and(|built_in| built_in.on);
+            return Ok((set_on(&mut file.document, name, false, by_default), false));
+        }
+        Err(failure.into())
     })?;
     if forgot {
         println!(
@@ -761,15 +753,15 @@ fn enable(home: &Home, name: &str, on: bool) -> Result<(), Box<dyn Error>> {
         vec![name]
     };
     if on {
-        let mut keeping: Vec<&str> = Vec::new();
-        for plugin in &plugins {
-            if let Some(off) = chosen.off_with(plugin)
-                && !keeping.contains(&off)
-            {
-                keeping.push(off);
+        let mut keeping = Vec::new();
+        for off in plugins
+            .into_iter()
+            .filter_map(|plugin| chosen.off_with(plugin))
+        {
+            if keeping.contains(&off) {
+                continue;
             }
-        }
-        for off in keeping {
+            keeping.push(off);
             println!(
                 "The branch `{off}` is still off, which keeps {} off; \
                  `rig plugin enable {off}` turns it on.",
@@ -833,15 +825,14 @@ fn validate_name(name: &str, source: &RigSource) -> Result<(), Box<dyn Error>> {
 
 /// The plugin type of the crate `name`: `agent-viz` makes `AgentVizPlugin`.
 fn type_name(name: &str) -> String {
-    let mut type_name: String = name
-        .split(['-', '_'])
-        .map(|word| {
-            let mut chars = word.chars();
-            chars.next().map_or_else(String::new, |first| {
-                first.to_ascii_uppercase().to_string() + chars.as_str()
-            })
-        })
-        .collect();
+    let mut type_name = String::with_capacity(name.len() + "Plugin".len());
+    for word in name.split(['-', '_']) {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            type_name.push(first.to_ascii_uppercase());
+            type_name.push_str(chars.as_str());
+        }
+    }
     if !type_name.ends_with("Plugin") {
         type_name.push_str("Plugin");
     }

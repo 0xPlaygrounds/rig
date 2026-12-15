@@ -148,20 +148,17 @@ impl Agent for Grok {
         // discarding `systemPromptOverride` and prepending Grok's default prompt.
         // Skip it when `session/new` already opened on the requested model
         // (effort was already applied via `--reasoning-effort`).
-        let current = opened
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str);
-        if current == Some(opening.model.as_str()) {
+        if opening.current(opened) {
             return Vec::new();
         }
-        let mut chosen = json!({ "sessionId": session, "modelId": opening.model });
+        let (method, mut chosen) = opening.select(session);
         if let (Some(effort), Some(chosen)) = (opening.effort, chosen.as_object_mut()) {
             chosen.insert(
                 "_meta".to_owned(),
                 json!({ "reasoningEffort": effort_wire(effort, false) }),
             );
         }
-        vec![("session/set_model", chosen)]
+        vec![(method, chosen)]
     }
 
     /// As an editor extension Grok asks the client for each permission; as
@@ -180,7 +177,7 @@ impl Agent for Grok {
         let text = parts
             .iter()
             .map(|part| match part {
-                Part::Text(text) => Some(text.as_str()),
+                Part::Text { text } => Some(text.as_str()),
                 Part::Image { .. } => None,
             })
             .collect::<Option<Vec<_>>>()?
@@ -200,29 +197,32 @@ impl Agent for Grok {
     /// Grok says a prompt ended in notifications of its own, and may then
     /// never answer the request.
     fn ended(&self, method: &str, params: &Value, prompt: &str) -> Option<Value> {
-        let text = |value: &Value, names: [&str; 2]| {
-            let named = names.iter().find_map(|name| value.get(name)?.as_str());
-            named.map(str::to_owned)
-        };
-        let (named, stopped) = if method.ends_with("x.ai/session/prompt_complete") {
+        let (result, ids, reasons) = if method.ends_with("x.ai/session/prompt_complete") {
             (
-                text(params, ["promptId", "prompt_id"]),
-                text(params, ["stopReason", "stop_reason"]),
+                params,
+                ["promptId", "prompt_id"],
+                ["stopReason", "stop_reason"],
             )
         } else if method.ends_with("x.ai/session_notification") || method == "_x.ai/session/update"
         {
             let update = params.get("update")?;
-            let completed =
-                update.get("sessionUpdate").and_then(Value::as_str) == Some("turn_completed");
+            if update.get("sessionUpdate")?.as_str()? != "turn_completed" {
+                return None;
+            }
             (
-                text(update, ["prompt_id", "promptId"]).filter(|_| completed),
-                text(update, ["stop_reason", "stopReason"]),
+                update,
+                ["prompt_id", "promptId"],
+                ["stop_reason", "stopReason"],
             )
         } else {
             return None;
         };
-        (named.as_deref() == Some(prompt))
-            .then(|| json!({ "stopReason": stopped.unwrap_or_else(|| "end_turn".to_owned()) }))
+        let text = |names: [&str; 2]| {
+            names
+                .into_iter()
+                .find_map(|name| result.get(name)?.as_str())
+        };
+        (text(ids)? == prompt).then(|| json!({ "stopReason": text(reasons).unwrap_or("end_turn") }))
     }
 
     fn effort_value(&self, effort: Effort) -> Option<&'static str> {

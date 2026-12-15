@@ -1916,6 +1916,17 @@ async fn a_waiting_call_lets_a_later_independent_call_start() {
     assert!(at("end 1") < at("start 2"), "{log:?}");
 }
 
+/// A queued directory write holds back a sibling path, even though the
+/// running write would not. Only the fourth call may use the spare slot.
+#[tokio::test]
+async fn a_waiting_directory_write_reserves_the_whole_directory() {
+    let log = touch_log(&["/work/a.rs", "/work", "/work/b.rs", "/other"], true).await;
+    let mut events = log.iter();
+    for expected in ["start 4", "end 1", "start 2", "end 2", "start 3"] {
+        assert!(events.any(|event| event == expected), "{log:?}");
+    }
+}
+
 /// With ordering off, as by default, calls on one file run side by side as
 /// before.
 #[tokio::test]

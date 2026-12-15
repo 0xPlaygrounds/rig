@@ -17,17 +17,19 @@
 //! assert_eq!(finish.reason, Some(FinishReason::Stop));
 //! ```
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use crate::completion::{CompletionRequest, CompletionResponse, FinishReason, Usage};
+use crate::completion::{CachePoint, CompletionRequest, CompletionResponse, FinishReason, Usage};
 use crate::error::ProviderError;
 use crate::message::citation;
 use crate::message::{
     Api, AssistantContent, CallId, CallIds, Image, Opaque, Origin, Reasoning, Text, ToolCall,
     ToolFunction, ToolName,
 };
+use crate::provider_response::reported;
 use crate::streaming::{Item, Part, PartKind, StreamEvent};
-use crate::telemetry::{GenAiOperation, SpanBuilder, SpanCombinator};
+use crate::telemetry::{GenAiOperation, SpanCombinator};
 use crate::wire::reply::Note;
 use crate::wire::{
     Assembled, Call, Descriptor, Emit, Fold, Mode, Operation, Out, Reply, State, WireCitation,
@@ -48,11 +50,7 @@ impl Operation for Completion {
     /// The call's span names the model the request overrides to, when it
     /// names one: every wire honours the override on encode.
     fn fold(request: &Self::Request, call: &mut Call<'_>) -> Self::Fold {
-        let telemetry = call
-            .wire
-            .telemetry
-            .map_or(GenAiOperation::Chat, |telemetry| telemetry(call.mode));
-        debug_assert!(telemetry.is_completion());
+        let streaming = matches!(call.mode, Mode::Streaming);
         let replay = call.wire.replay;
         let model = request
             .model
@@ -60,28 +58,21 @@ impl Operation for Completion {
             .or(call.wire.model)
             .or_else(|| replay.map(|target| target.model()))
             .unwrap_or_default();
-        let span = if let Some(existing) = call.reused_span() {
-            existing
-        } else {
-            SpanBuilder::new(call.wire.name, model, telemetry)
-                .streaming(matches!(call.mode, Mode::Streaming))
-                .system_instructions(
-                    request.system_instructions(),
-                    request.record_telemetry_content,
-                )
-                .build()
-        };
-        call.instrument(span.clone());
+        let span = call.start_span(model, GenAiOperation::Chat, |builder| {
+            builder.streaming(streaming).system_instructions(
+                request.system_instructions(),
+                request.record_telemetry_content,
+            )
+        });
         let api = replay.map_or_else(
             || Api::from(call.wire.name.to_owned()),
             |target| target.api(),
         );
         let mut origin = Origin::new(api, call.wire.name, model);
         // Only a wire that binds items to the context needs it recorded.
-        if replay.is_some_and(|target| target.binds_context(model)) {
-            origin.context =
-                replay.map(|target| crate::completion::history::context_of(request, target, model));
-        }
+        origin.context = replay
+            .filter(|target| target.binds_context(model))
+            .map(|target| crate::completion::history::context_of(request, target, model));
         ReplyFold {
             span,
             facts: call.wire.facts.cloned().unwrap_or_default(),
@@ -117,27 +108,18 @@ impl Operation for Completion {
         request.validate_message_content()?;
         // A wire that addresses no model (an interaction read back) leaves
         // it to the reply, which names the model the turn is from.
-        request.model = request
-            .model
-            .take()
-            .filter(|model| !model.is_empty())
-            .or_else(|| Some(target.model().to_owned()).filter(|model| !model.is_empty()));
+        request.model =
+            reported(request.model).or_else(|| reported(Some(target.model().to_owned())));
         // Every option the wire cannot honour is reported here, before
         // any wire encodes, whatever its encoder does.
         crate::completion::options::check(target, &mut request)?;
         // Message cache points name the history as written; they are moved
         // with it once it is adapted.
-        let has_message_cache_points = request.cache_points.iter().any(|point| {
-            matches!(
-                point,
-                crate::completion::CachePoint::Messages(_)
-                    | crate::completion::CachePoint::Within { .. }
-            )
-        });
-        let mut documents = (!target.takes_documents())
-            .then(|| request.normalized_documents())
-            .flatten();
-        let written = has_message_cache_points.then(|| request.chat_history.clone());
+        let written = request
+            .cache_points
+            .iter()
+            .any(|point| matches!(point, CachePoint::Messages(_) | CachePoint::Within { .. }))
+            .then(|| request.chat_history.clone());
         let stored = target.continues_stored(&request);
         let model = request.model.as_deref().unwrap_or(target.model());
         // Only a target that binds items to the context reads it.
@@ -155,15 +137,12 @@ impl Operation for Completion {
         // the adapter's rules apply to them, unless the encoder sends them
         // itself.
         let mut history = std::mem::take(&mut request.chat_history);
-        if !target.takes_documents() {
-            let docs = if has_message_cache_points {
-                documents.clone()
-            } else {
-                documents.take()
-            };
-            if let Some(docs) = docs {
-                crate::completion::request::insert_after_leading_system(&mut history, docs);
-            }
+        let mut documents = None;
+        if !target.takes_documents()
+            && let Some(docs) = request.normalized_documents()
+        {
+            documents = written.as_ref().map(|_| docs.clone());
+            crate::completion::request::insert_after_leading_system(&mut history, docs);
             request.documents.clear();
         }
         // What the model's last request left; another request waits for it.
@@ -210,8 +189,8 @@ impl Operation for Completion {
     }
 
     fn response_telemetry(state: &State<Self>) -> crate::telemetry::ResponseTelemetry {
-        let doc = state.document.as_ref().or(state.raw.as_ref());
-        let served_tier = doc
+        let served_tier = state
+            .raw()
             .and_then(|value| {
                 value
                     .get("service_tier")
@@ -321,11 +300,13 @@ pub struct ReplyFold {
     /// (which a later item may reuse), held until the reply ends so that
     /// their ends come with it. A reply that never ends leaves them out of
     /// its partial reply, as it does the items still open.
-    held: Vec<(usize, Draft)>,
+    held: Vec<(usize, Draft, Closing)>,
     /// The position of the block each wire index last closed, whose item
     /// [`Out::edit`] may still amend until the reply ends.
     ended: HashMap<usize, usize>,
     next_part: u32,
+    /// Ends written, excluding drafts suppressed at close.
+    emitted: usize,
     call_ids: HashSet<CallId>,
     /// Where the ids rig issues for this reply's calls come from.
     ids: CallIds,
@@ -366,14 +347,10 @@ pub struct ReplyFold {
     next_auto: usize,
     /// The wire index of each position, for a wire whose choice follows
     /// its indices ([`Out::order_by_index`]).
-    by_index: Option<BTreeMap<usize, usize>>,
+    by_index: Option<Vec<usize>>,
     /// The position of the block the choice holds first ([`Out::lead`]).
     lead: Option<usize>,
-    // The fold.
-    choice: Vec<Option<AssistantContent>>,
-    /// The text the consumer took of text and reasoning parts still open,
-    /// by position.
-    open_text: BTreeMap<usize, (PartKind, String)>,
+    delivery: Delivery<AssistantContent>,
 }
 
 /// One open provider item.
@@ -384,8 +361,6 @@ struct Draft {
     /// The provider's item as assembled so far; `Null` for none.
     item: serde_json::Value,
     body: Body,
-    /// The citations of a text item, resolved when it closes.
-    citations: Vec<WireCitation>,
 }
 
 /// Whether a closing item keeps its provider item as the block's native.
@@ -396,14 +371,19 @@ enum Closing {
     /// The item never completed: the block has no native, and an opaque
     /// item does not replay.
     Incomplete,
+    /// Incomplete, and a tool call also counts towards `unfinished_calls`.
+    Unfinished,
 }
 
 enum Body {
-    Text(String),
+    /// Citations resolve against the final text at close.
+    Text(String, Vec<WireCitation>),
     Image(Image),
-    Reasoning { text: String, redacted: bool },
+    Reasoning(Reasoning),
     Call(PendingCall),
-    Opaque { replay: bool },
+    Opaque {
+        replay: bool,
+    },
 }
 
 /// A tool call as it arrives, possibly before it has an id or name.
@@ -495,6 +475,12 @@ pub struct CallFragment<'a> {
 /// provider's wire indices stay below it.
 pub const AUTO_INDEX: usize = 1 << 30;
 
+fn next_part(next: &mut u32) -> Part {
+    let part = Part::new(*next);
+    *next += 1;
+    part
+}
+
 fn not_open(index: usize) -> ProviderError {
     ProviderError::Response(format!(
         "the reply wrote to item {index}, which is not open"
@@ -514,17 +500,21 @@ fn stream_call(items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>, d
         start(items, part, PartKind::ToolCall, Some(name.clone()));
     }
     if call.not_placeholder
-        && call.streamed < call.text.len()
-        && let Some(json) = call.text.get(call.streamed..)
+        && let Some(fragment) = call.text.get(call.streamed..)
+        && !fragment.is_empty()
     {
-        emit(
-            items,
-            StreamEvent::Arguments {
-                part,
-                json: json.to_owned(),
-            },
-        );
+        let json = fragment.to_owned();
+        emit(items, StreamEvent::Arguments { part, json });
         call.streamed = call.text.len();
+    }
+}
+
+impl Draft {
+    fn call(&self) -> Option<&PendingCall> {
+        match &self.body {
+            Body::Call(call) => Some(call),
+            _ => None,
+        }
     }
 }
 
@@ -554,6 +544,7 @@ impl ReplyFold {
             held: Vec::new(),
             ended: HashMap::new(),
             next_part: 0,
+            emitted: 0,
             call_ids: HashSet::new(),
             ids: CallIds::random(),
             wire: false,
@@ -568,8 +559,7 @@ impl ReplyFold {
             next_auto: AUTO_INDEX,
             by_index: None,
             lead: None,
-            choice: Vec::new(),
-            open_text: BTreeMap::new(),
+            delivery: Delivery::new(),
         }
     }
 
@@ -586,28 +576,23 @@ impl ReplyFold {
         self.origin = origin;
     }
 
-    /// The pricing `facts` give `origin`'s model (the spec the wire was
-    /// connected to, else its catalog's entry), or `None` when they list
-    /// none or the catalog does not price the wire.
-    fn pricing(&self, origin: &Origin) -> Option<crate::catalog::Pricing> {
+    /// Price the requested model, or the `reported` one if none was requested.
+    /// The wire's bound spec takes priority over its catalog.
+    fn pricing(&self, reported: Option<&str>) -> Option<&crate::catalog::Pricing> {
+        let provider = &self.origin.provider;
         let priced = self.catalog_priced.unwrap_or_else(|| {
-            crate::providers::registry::ProviderId::catalog(&origin.provider)
+            crate::providers::registry::ProviderId::catalog(provider)
                 .is_none_or(|id| id.catalog_priced())
         });
         if !priced {
             return None;
         }
-        self.facts
-            .for_model(&origin.provider, &origin.model)?
-            .pricing
-            .clone()
-    }
-
-    /// The next position in the choice.
-    fn next(&mut self) -> Part {
-        let part = Part::new(self.next_part);
-        self.next_part += 1;
-        part
+        let model = if self.origin.model.is_empty() {
+            reported.unwrap_or_default()
+        } else {
+            &self.origin.model
+        };
+        self.facts.for_model(provider, model)?.pricing.as_ref()
     }
 
     fn fresh_index(&mut self) -> usize {
@@ -627,50 +612,56 @@ impl ReplyFold {
         block: Block,
         item: serde_json::Value,
     ) -> Result<(), ProviderError> {
-        if self.open.contains_key(&index) {
-            return Err(ProviderError::Response(format!(
-                "the reply opened item {index} twice"
-            )));
-        }
+        let draft = self.begin(index, Some(block), item)?;
+        stream_call(items, draft);
+        Ok(())
+    }
+
+    /// Explicit opens must be fresh. A call fragment can continue a draft
+    /// or reserve a part before its name and id are known.
+    fn begin(
+        &mut self,
+        index: usize,
+        block: Option<Block>,
+        item: serde_json::Value,
+    ) -> Result<&mut Draft, ProviderError> {
+        use std::collections::btree_map::Entry;
+        let slot = match self.open.entry(index) {
+            Entry::Vacant(slot) => slot,
+            Entry::Occupied(slot) if block.is_none() => return Ok(slot.into_mut()),
+            Entry::Occupied(_) => {
+                return Err(ProviderError::Response(format!(
+                    "the reply opened item {index} twice"
+                )));
+            }
+        };
         let body = match block {
-            Block::Text => Body::Text(String::new()),
-            Block::Image(image) => Body::Image(image),
-            Block::Reasoning { redacted } => Body::Reasoning {
-                text: String::new(),
+            Some(Block::Text) => Body::Text(String::new(), Vec::new()),
+            Some(Block::Image(image)) => Body::Image(image),
+            Some(Block::Reasoning { redacted }) => Body::Reasoning(Reasoning {
                 redacted,
-            },
-            Block::Call { id, name } => Body::Call(PendingCall {
+                ..Reasoning::default()
+            }),
+            Some(Block::Call { id, name }) => Body::Call(PendingCall {
                 id: Some(id),
                 name: Some(name),
                 ..PendingCall::default()
             }),
-            Block::Opaque { replay } => Body::Opaque { replay },
+            Some(Block::Opaque { replay }) => Body::Opaque { replay },
+            None => Body::Call(PendingCall::default()),
         };
-        self.insert(items, index, body, item);
-        Ok(())
-    }
-
-    fn insert(
-        &mut self,
-        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
-        index: usize,
-        body: Body,
-        item: serde_json::Value,
-    ) {
         self.ended.remove(&index);
-        let part = self.next();
+        let part = next_part(&mut self.next_part);
         if let Some(by_index) = &mut self.by_index {
-            by_index.insert(part.index(), index);
+            by_index.resize(part.index(), usize::MAX);
+            by_index.push(index);
         }
-        let mut draft = Draft {
+        Ok(slot.insert(Draft {
             part,
             started: false,
             item,
             body,
-            citations: Vec::new(),
-        };
-        stream_call(items, &mut draft);
-        self.open.insert(index, draft);
+        }))
     }
 
     pub(crate) fn push_item(
@@ -686,13 +677,13 @@ impl ReplyFold {
         let draft = self.draft(index)?;
         let part = draft.part;
         let event = match &mut draft.body {
-            Body::Text(body) => {
+            Body::Text(body, _) => {
                 body.push_str(fragment);
                 let text = fragment.to_owned();
                 StreamEvent::Text { part, text }
             }
-            Body::Reasoning { text: body, .. } => {
-                body.push_str(fragment);
+            Body::Reasoning(body) => {
+                body.text.push_str(fragment);
                 let text = fragment.to_owned();
                 StreamEvent::Reasoning { part, text }
             }
@@ -768,9 +759,9 @@ impl ReplyFold {
             self.run = None;
         }
         if closing == Closing::Incomplete && matches!(draft.body, Body::Call(_)) {
-            self.held.push((index, draft));
+            self.held.push((index, draft, closing));
         } else {
-            self.settle(items, notes, index, draft, (closing, false));
+            self.settle(items, notes, index, draft, closing);
         }
         Ok(())
     }
@@ -782,7 +773,7 @@ impl ReplyFold {
         notes: &mut Vec<Note>,
         index: usize,
         draft: Draft,
-        (closing, unfinished): (Closing, bool),
+        closing: Closing,
     ) {
         self.ended.insert(index, draft.part.index());
         let Draft {
@@ -790,18 +781,17 @@ impl ReplyFold {
             started,
             item,
             body,
-            citations,
         } = draft;
         let item = match (closing, &body) {
-            (Closing::Complete, _) | (Closing::Incomplete, Body::Opaque { .. }) => item,
-            (Closing::Incomplete, _) => {
+            (Closing::Complete, _) | (_, Body::Opaque { .. }) => item,
+            _ => {
                 let first = self.first_incomplete.get_or_insert(part.index());
                 *first = (*first).min(part.index());
                 serde_json::Value::Null
             }
         };
         let content = match body {
-            Body::Text(text) => {
+            Body::Text(text, citations) => {
                 if text.is_empty() && item.is_null() {
                     return;
                 }
@@ -815,15 +805,10 @@ impl ReplyFold {
                 }));
                 self.with_item(AssistantContent::Text(text), item)
             }
-            Body::Reasoning { text, redacted } => {
-                if text.is_empty() && !redacted && item.is_null() {
+            Body::Reasoning(reasoning) => {
+                if reasoning.text.is_empty() && !reasoning.redacted && item.is_null() {
                     return;
                 }
-                let reasoning = Reasoning {
-                    text,
-                    redacted,
-                    native: None,
-                };
                 self.with_item(AssistantContent::Reasoning(reasoning), item)
             }
             Body::Image(image) => self.with_item(AssistantContent::Image(image), item),
@@ -842,7 +827,7 @@ impl ReplyFold {
                     return;
                 };
                 let (id, item) = self.distinct_call_id(notes, id, item);
-                if unfinished {
+                if closing == Closing::Unfinished {
                     self.unfinished.push(id.clone());
                 }
                 let call = ToolCall::new(id, function);
@@ -862,6 +847,7 @@ impl ReplyFold {
             start(items, part, PartKind::of(&content), None);
         }
         emit(items, StreamEvent::End { part, content });
+        self.emitted += 1;
     }
 
     /// `block` holding `item` as its native, with where it keeps its blob,
@@ -894,12 +880,14 @@ impl ReplyFold {
         let dropped = |what, reason| Note::Citation(what, provider.clone(), index, reason);
         const NOT_TEXT: &str = "dropped citations of an item that is not text";
         if let Some(draft) = self.open.get_mut(&index) {
-            if !matches!(draft.body, Body::Text(_)) {
-                notes.push(dropped(NOT_TEXT, None));
-            } else if replace {
-                draft.citations = citations;
+            if let Body::Text(_, held) = &mut draft.body {
+                if replace {
+                    *held = citations;
+                } else {
+                    held.extend(citations);
+                }
             } else {
-                draft.citations.extend(citations);
+                notes.push(dropped(NOT_TEXT, None));
             }
             return;
         }
@@ -908,7 +896,7 @@ impl ReplyFold {
             notes.push(dropped(what, None));
             return;
         };
-        let content = ended_content(&mut self.choice, items, position);
+        let content = ended_content(&mut self.delivery.choice, items, position);
         match content {
             Some(AssistantContent::Text(text)) => {
                 let reasons = citation::attach_in_place(text, replace, citations);
@@ -926,30 +914,20 @@ impl ReplyFold {
         block: Block,
         fragment: &str,
     ) -> Result<usize, ProviderError> {
-        let current = self.run.filter(|index| {
-            self.open.get(index).is_some_and(|draft| {
-                matches!(
-                    (&draft.body, &block),
-                    (Body::Text(_), Block::Text)
-                        | (
-                            Body::Reasoning {
-                                redacted: false,
-                                ..
-                            },
-                            Block::Reasoning { redacted: false }
-                        )
-                )
-            })
-        });
-        let index = match current {
-            Some(index) => index,
-            None => {
-                self.end_run(items, notes)?;
-                let index = self.fresh_index();
-                self.open_item(items, index, block, serde_json::Value::Null)?;
-                self.run = Some(index);
-                index
-            }
+        let index = if let Some(index) = self.run
+            && let Some(draft) = self.open.get(&index)
+            && match (&draft.body, &block) {
+                (Body::Text(..), Block::Text) => true,
+                (Body::Reasoning(body), Block::Reasoning { redacted: false }) => !body.redacted,
+                _ => false,
+            } {
+            index
+        } else {
+            self.end_run(items, notes)?;
+            let index = self.fresh_index();
+            self.open_item(items, index, block, serde_json::Value::Null)?;
+            self.run = Some(index);
+            index
         };
         self.push_item(items, notes, index, fragment)?;
         Ok(index)
@@ -971,9 +949,8 @@ impl ReplyFold {
         &mut self,
         items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         notes: &mut Vec<Note>,
-        content: AssistantContent,
+        mut content: AssistantContent,
     ) -> Result<(), ProviderError> {
-        let mut content = content;
         if let AssistantContent::ToolCall(call) = &mut content {
             let (id, _) =
                 self.distinct_call_id(notes, Some(call.id.clone()), serde_json::Value::Null);
@@ -982,9 +959,11 @@ impl ReplyFold {
                 call.id = id;
             }
         }
-        for event in StreamEvent::whole_owned(self.next(), content) {
+        let part = next_part(&mut self.next_part);
+        for event in StreamEvent::whole_owned(part, content) {
             emit(items, event);
         }
+        self.emitted += 1;
         Ok(())
     }
 
@@ -1002,22 +981,23 @@ impl ReplyFold {
         notes: &mut Vec<Note>,
         cut: bool,
     ) {
-        let mut closing: Vec<(usize, Draft, (Closing, bool))> = std::mem::take(&mut self.held)
-            .into_iter()
-            .map(|(index, draft)| (index, draft, (Closing::Incomplete, cut)))
-            .collect();
+        let mut closing = std::mem::take(&mut self.held);
+        let run = self.run.take();
         for (index, draft) in std::mem::take(&mut self.open) {
-            let complete = self.run.take_if(|run| *run == index).is_some();
-            let how = if complete {
-                (Closing::Complete, false)
+            let how = if Some(index) == run {
+                Closing::Complete
             } else {
-                (Closing::Incomplete, true)
+                Closing::Unfinished
             };
             closing.push((index, draft, how));
         }
-        closing.sort_by_key(|(_, draft, _)| draft.part);
+        closing.sort_unstable_by_key(|(_, draft, _)| draft.part);
         for (index, draft, how) in closing {
-            self.settle(items, notes, index, draft, how);
+            let disposition = match how {
+                Closing::Incomplete if cut => Closing::Unfinished,
+                _ => how,
+            };
+            self.settle(items, notes, index, draft, disposition);
         }
     }
 
@@ -1049,29 +1029,21 @@ impl ReplyFold {
     pub(crate) fn partial(
         &self,
         end: Option<&Finish>,
-        reply: &Reply,
+        reply: Reply,
         failure: Option<&ProviderError>,
     ) -> CompletionResponse {
-        // An unfinished turn can lack a partner required by an earlier native item.
-        let unfinished =
-            end.is_none() || !self.open.is_empty() || self.choice.iter().any(Option::is_none);
-        let parts = self.choice.iter().enumerate().map(|(index, part)| {
-            if let Some(content) = part {
-                return Some(if unfinished {
-                    content.canonical()
-                } else {
-                    content.clone()
-                });
-            }
-            let (kind, text) = self.open_text.get(&index)?;
-            Some(if *kind == PartKind::Text {
-                AssistantContent::text(text.clone())
-            } else {
-                AssistantContent::reasoning(text.clone())
-            })
-        });
-        let choice = self.ordered(parts, unfinished);
-        let mut response = self.response(end.cloned().unwrap_or_default(), reply.clone(), choice);
+        // A missing partner makes the entire unfinished turn canonical.
+        let cut = if end.is_none()
+            || !self.open.is_empty()
+            || self.delivery.choice.len() < self.emitted
+            || self.delivery.choice.iter().any(Option::is_none)
+        {
+            0
+        } else {
+            self.first_incomplete.unwrap_or(usize::MAX)
+        };
+        let choice = self.ordered(self.delivery.visible(cut));
+        let mut response = self.response(end.cloned().unwrap_or_default(), reply, choice);
         if end.is_none() {
             // No end arrived to state an error, so the one the fold gives a
             // wire's end with no finish reason does not stand.
@@ -1089,28 +1061,16 @@ impl ReplyFold {
     /// wire moves a block to the front. Only sort blocks that survived.
     fn ordered(
         &self,
-        parts: impl Iterator<Item = Option<AssistantContent>>,
-        unfinished: bool,
+        parts: impl Iterator<Item = (usize, AssistantContent)>,
     ) -> Vec<AssistantContent> {
-        let parts = parts.enumerate().filter_map(|(index, part)| {
-            let mut part = part?;
-            if unfinished || self.first_incomplete.is_some_and(|first| index >= first) {
-                part = canonical(part);
-            }
-            Some((index, part))
-        });
         if self.by_index.is_none() && self.lead.is_none() {
             return parts.map(|(_, part)| part).collect();
         }
         let mut parts: Vec<_> = parts.collect();
-        parts.sort_by_key(|(position, _)| {
-            let index = self
-                .by_index
-                .as_ref()
-                .and_then(|wire| wire.get(position))
-                .copied()
-                .unwrap_or(usize::MAX);
-            (Some(*position) != self.lead, index)
+        let wire = self.by_index.as_deref().unwrap_or_default();
+        parts.sort_unstable_by_key(|(position, _)| {
+            let index = wire.get(*position).copied().unwrap_or(usize::MAX);
+            (Some(*position) != self.lead, index, *position)
         });
         parts.into_iter().map(|(_, part)| part).collect()
     }
@@ -1122,31 +1082,25 @@ impl ReplyFold {
         reply: Reply,
         choice: Vec<AssistantContent>,
     ) -> CompletionResponse {
-        let Finish {
-            usage,
-            reason,
-            response_id,
-            model,
-            error,
-        } = end;
-        use crate::provider_response::reported;
         let mut origin = self.origin.clone();
-        let response_model = reported(model);
-        named_by_reply(&mut origin, response_model.as_deref());
-        origin.response_model = response_model;
-        origin.response_id = reported(response_id);
-        let usage = match usage.cost {
-            Some(_) => usage,
-            None => usage.cost(
-                self.pricing(&origin)
-                    .and_then(|pricing| pricing.cost(&usage)),
-            ),
-        };
-        let error = error.or_else(|| {
+        origin.response_model = reported(end.model);
+        origin.response_id = reported(end.response_id);
+        if origin.model.is_empty()
+            && let Some(model) = &origin.response_model
+        {
+            origin.model.clone_from(model);
+        }
+        let mut usage = end.usage;
+        if usage.cost.is_none()
+            && let Some(pricing) = self.pricing(origin.response_model.as_deref())
+        {
+            usage.cost = pricing.cost(&usage);
+        }
+        let error = end.error.or_else(|| {
             if !self.wire {
                 return None;
             }
-            match &reason {
+            match &end.reason {
                 None => Some("the provider ended the reply without a finish reason".to_owned()),
                 Some(FinishReason::Length) => None,
                 Some(_) if !self.unfinished.is_empty() => Some(
@@ -1156,22 +1110,12 @@ impl ReplyFold {
             }
         });
         let mut response = CompletionResponse::new(choice, usage, origin, reply.raw)
-            .with_optional_finish_reason(reason)
+            .with_optional_finish_reason(end.reason)
             .accept_unknown_finish_reasons(self.accept_unknown_finish)
             .with_unfinished_calls(self.unfinished.clone());
         response.error = error;
         response.provider_request_id = reported(reply.provider_request_id);
         response
-    }
-}
-
-/// `origin` with the model the reply names, `reported`, when the request
-/// named none.
-fn named_by_reply(origin: &mut Origin, reported: Option<&str>) {
-    if origin.model.is_empty()
-        && let Some(model) = reported
-    {
-        model.clone_into(&mut origin.model);
     }
 }
 
@@ -1193,15 +1137,15 @@ fn ended_content<'a>(
     items: &'a mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
     position: usize,
 ) -> Option<&'a mut AssistantContent> {
-    items
-        .iter_mut()
-        .find_map(|item| match item {
-            Ok(Item::Event(StreamEvent::End { part, content })) if part.index() == position => {
-                Some(content)
-            }
-            _ => None,
-        })
-        .or_else(|| choice.get_mut(position).and_then(Option::as_mut))
+    if let Some(Some(content)) = choice.get_mut(position) {
+        return Some(content);
+    }
+    items.iter_mut().find_map(|item| match item {
+        Ok(Item::Event(StreamEvent::End { part, content })) if part.index() == position => {
+            Some(content)
+        }
+        _ => None,
+    })
 }
 
 fn emit(items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>, event: StreamEvent) {
@@ -1248,17 +1192,31 @@ pub fn merge(item: &mut serde_json::Value, delta: &serde_json::Map<String, serde
     }
 }
 
-impl Fold<Completion> for ReplyFold {
-    fn absorb(&mut self, event: &StreamEvent) -> Result<(), ProviderError> {
+/// The consumer's side of a reply. Live delivery owns completed blocks;
+/// projecting a recorded prefix borrows them from their end events.
+struct Delivery<T> {
+    choice: Vec<Option<T>>,
+    open_text: BTreeMap<usize, (PartKind, String)>,
+}
+
+impl<T: Borrow<AssistantContent>> Delivery<T> {
+    fn new() -> Self {
+        Self {
+            choice: Vec::new(),
+            open_text: BTreeMap::new(),
+        }
+    }
+
+    fn take<'a>(&mut self, event: &'a StreamEvent, keep: impl FnOnce(&'a AssistantContent) -> T) {
         let index = event.part().index();
         match event {
             StreamEvent::Start { .. } | StreamEvent::End { .. } => {
                 if self.choice.len() <= index {
-                    self.choice.resize(index + 1, None);
+                    self.choice.resize_with(index + 1, || None);
                 }
                 if let StreamEvent::End { content, .. } = event {
                     if let Some(slot) = self.choice.get_mut(index) {
-                        *slot = Some(content.clone());
+                        *slot = Some(keep(content));
                     }
                     self.open_text.remove(&index);
                 }
@@ -1272,12 +1230,61 @@ impl Fold<Completion> for ReplyFold {
             }
             StreamEvent::Arguments { .. } => {}
         }
+    }
+
+    /// Keep native items only before `cut`, in the original part order.
+    fn visible(&self, cut: usize) -> impl Iterator<Item = (usize, AssistantContent)> {
+        self.choice
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, part)| {
+                let content = if let Some(part) = part {
+                    let part: &AssistantContent = part.borrow();
+                    match part {
+                        _ if index < cut => part.clone(),
+                        AssistantContent::Opaque(_) => canonical(part.clone()),
+                        _ => part.canonical(),
+                    }
+                } else {
+                    let (kind, text) = self.open_text.get(&index)?;
+                    if *kind == PartKind::Text {
+                        AssistantContent::text(text.clone())
+                    } else {
+                        AssistantContent::reasoning(text.clone())
+                    }
+                };
+                Some((index, content))
+            })
+    }
+}
+
+/// The assistant content a stream's `items` delivered, as its partial reply
+/// holds it: every part that ended, in start order, and the text of a text
+/// or reasoning part still open. The items hold no provider end, so no
+/// block keeps its provider item and the content replays canonically.
+pub fn delivered(items: &[Item<StreamEvent>]) -> Vec<AssistantContent> {
+    let mut delivery = Delivery::new();
+    for item in items {
+        if let Item::Event(event) = item {
+            delivery.take(event, std::convert::identity);
+        }
+    }
+    delivery.visible(0).map(|(_, part)| part).collect()
+}
+
+impl Fold<Completion> for ReplyFold {
+    fn absorb(&mut self, event: &StreamEvent) -> Result<(), ProviderError> {
+        self.delivery.take(event, Clone::clone);
         Ok(())
     }
 
     fn finish(mut self, end: Finish, reply: Reply) -> Result<CompletionResponse, ProviderError> {
-        let parts = std::mem::take(&mut self.choice);
-        let choice = self.ordered(parts.into_iter(), false);
+        let parts = std::mem::take(&mut self.delivery.choice);
+        let cut = self.first_incomplete.unwrap_or(usize::MAX);
+        let choice = self.ordered(parts.into_iter().enumerate().filter_map(|(index, part)| {
+            let part = part?;
+            Some((index, if index < cut { part } else { canonical(part) }))
+        }));
         let response = self.response(end, reply, choice);
         self.span
             .record_response(response.response_id(), response.model(), &response.usage);
@@ -1294,17 +1301,15 @@ impl<'id> Out<'id, Completion> {
             Ok(Item::Event(StreamEvent::End { content, .. })) => Some(content),
             _ => None,
         });
-        let closed =
-            fold.choice
-                .iter()
-                .flatten()
-                .chain(queued)
-                .filter_map(|content| match content {
-                    AssistantContent::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                });
+        let closed = fold
+            .delivery
+            .choice
+            .iter()
+            .flatten()
+            .chain(queued)
+            .filter_map(AssistantContent::as_text);
         closed.chain(fold.open.values().filter_map(|draft| match &draft.body {
-            Body::Text(text) => Some(text.as_str()),
+            Body::Text(text, _) => Some(text.as_str()),
             _ => None,
         }))
     }
@@ -1317,9 +1322,7 @@ impl<'id> Out<'id, Completion> {
         &self,
         reported: Option<&str>,
     ) -> Option<crate::catalog::Pricing> {
-        let mut origin = self.state.fold.origin.clone();
-        named_by_reply(&mut origin, reported);
-        self.state.fold.pricing(&origin)
+        self.state.fold.pricing(reported).cloned()
     }
 
     /// The id of a call the provider named `id`: the provider's, or the
@@ -1364,11 +1367,11 @@ impl<'id> Out<'id, Completion> {
         let fold = &mut self.state.fold;
         if let Some(draft) = fold.open.get_mut(&index) {
             edit(&mut draft.item);
-        } else if let Some((_, draft)) = fold.held.iter_mut().rev().find(|(at, _)| *at == index) {
+        } else if let Some((_, draft, _)) = fold.held.iter_mut().rfind(|(at, ..)| *at == index) {
             edit(&mut draft.item);
         } else {
             let position = *fold.ended.get(&index).ok_or_else(|| not_open(index))?;
-            if let Some(content) = ended_content(&mut fold.choice, self.items, position) {
+            if let Some(content) = ended_content(&mut fold.delivery.choice, self.items, position) {
                 if let AssistantContent::Opaque(opaque) = content {
                     edit(&mut opaque.item);
                 } else if let Some(Some(native)) = content.native_slot() {
@@ -1408,7 +1411,7 @@ impl<'id> Out<'id, Completion> {
             .iter()
             .map(|(index, draft)| (draft.part, *index))
             .collect();
-        open.sort();
+        open.sort_unstable();
         for (_, index) in open {
             fold.close_item(self.items, notes, index, Closing::Complete)?;
         }
@@ -1456,7 +1459,8 @@ impl<'id> Out<'id, Completion> {
     pub fn restate(&mut self, index: usize, text: &str) -> Result<(), ProviderError> {
         let draft = self.state.fold.draft(index)?;
         match &mut draft.body {
-            Body::Text(body) | Body::Reasoning { text: body, .. } => text.clone_into(body),
+            Body::Text(body, _) => text.clone_into(body),
+            Body::Reasoning(body) => text.clone_into(&mut body.text),
             Body::Call(call) => call.restate(text, draft.started),
             Body::Image(_) | Body::Opaque { .. } => {}
         }
@@ -1480,62 +1484,46 @@ impl<'id> Out<'id, Completion> {
         index: Option<usize>,
         fragment: CallFragment<'_>,
     ) -> Result<(), ProviderError> {
-        let State {
-            fold: turn, notes, ..
-        } = &mut *self.state;
+        let State { fold, notes, .. } = &mut *self.state;
         // Some providers spell a missing id as an empty string or `null`.
         let new_id = fragment.id.filter(|id| !matches!(*id, "" | "null"));
         let name = fragment.name.filter(|name| !name.is_empty());
         let index = if let Some(index) = index {
-            if let Some(Draft {
-                body: Body::Call(call),
-                ..
-            }) = turn.open.get(&index)
+            if let Some(call) = fold.open.get(&index).and_then(Draft::call)
                 && let (Some(id), Some(new)) = (&call.id, new_id)
                 && id.wire() != new
             {
                 let complete = call.complete();
                 if complete || name.is_some() {
                     // Keep the old call addressable separately from its replacement.
-                    let moved = turn.fresh_index();
-                    let previous = turn.open.remove(&index).ok_or_else(|| not_open(index))?;
-                    turn.open.insert(moved, previous);
+                    let moved = fold.fresh_index();
+                    let previous = fold.open.remove(&index).ok_or_else(|| not_open(index))?;
+                    fold.open.insert(moved, previous);
                     let closing = if complete {
                         Closing::Complete
                     } else {
                         Closing::Incomplete
                     };
-                    turn.close_item(self.items, notes, moved, closing)?;
+                    fold.close_item(self.items, notes, moved, closing)?;
                 }
             }
             index
         } else {
             let owner = match new_id {
-                Some(new) => turn.open.iter().find_map(|(&index, draft)| {
-                    let Body::Call(call) = &draft.body else {
-                        return None;
-                    };
-                    (call.id.as_ref()?.wire() == new).then_some(index)
+                Some(new) => fold.open.iter().find_map(|(&index, draft)| {
+                    (draft.call()?.id.as_ref()?.wire() == new).then_some(index)
                 }),
-                None => turn.last_call.filter(|last| {
-                    let Some(draft) = turn.open.get(last) else {
-                        return false;
-                    };
-                    matches!(&draft.body, Body::Call(call) if !call.complete())
+                None => fold.last_call.filter(|last| {
+                    fold.open
+                        .get(last)
+                        .and_then(Draft::call)
+                        .is_some_and(|call| !call.complete())
                 }),
             };
-            owner.unwrap_or_else(|| turn.fresh_index())
+            owner.unwrap_or_else(|| fold.fresh_index())
         };
-        turn.last_call = Some(index);
-        if !turn.open.contains_key(&index) {
-            turn.insert(
-                self.items,
-                index,
-                Body::Call(PendingCall::default()),
-                serde_json::Value::Null,
-            );
-        }
-        let draft = turn.draft(index)?;
+        fold.last_call = Some(index);
+        let draft = fold.begin(index, None, serde_json::Value::Null)?;
         let Body::Call(call) = &mut draft.body else {
             return Err(ProviderError::Response(format!(
                 "the reply sent a call fragment for item {index}, which is not a call"

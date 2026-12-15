@@ -159,16 +159,16 @@ fn update_activity(
     partials: Query<&Partial, (Without<Settled>, Without<SupersededBy>)>,
 ) {
     for (mut activity, turn, work) in &mut agents {
-        let work: Vec<Entity> = work.map(|work| work.iter().collect()).unwrap_or_default();
+        let work = || work.into_iter().flat_map(AgentWork::iter);
         // An inline question leaves a running turn its status: the turn
         // does not wait for it.
-        let asks = work.iter().filter_map(|effect| asks.get(*effect).ok());
-        let mut asks = asks.filter(|ask| turn.is_none() || !ask.inline);
         let asking = asks
-            .next()
+            .iter_many(work())
+            .flatten()
+            .find(|ask| turn.is_none() || !ask.inline)
             .map(|ask| ActivityStatus::Asking(ask.title.clone()));
         let Some(turn) = turn else {
-            let named = work.iter().find_map(|effect| others.get(*effect).ok());
+            let named = work().find_map(|effect| others.get(effect).ok());
             let status = asking
                 .or_else(|| named.map(|name| ActivityStatus::Busy(name.as_str().to_owned())))
                 .unwrap_or_default();
@@ -178,14 +178,12 @@ fn update_activity(
             });
             continue;
         };
-        let calls: Vec<Entity> = turns
-            .get(turn.turn())
-            .map(|calls| calls.iter().collect())
-            .unwrap_or_default();
+        let calls = turns.get(turn.turn()).ok();
+        let calls = || calls.into_iter().flat_map(Calls::iter);
         // A failed model call waits for its retry, held by its backoff.
-        let backoff = calls
-            .iter()
-            .filter_map(|call| holds.get(*call).ok())
+        let backoff = holds
+            .iter_many(calls())
+            .flatten()
             .find_map(|held| held.iter().find_map(|hold| waits.get(hold).ok()));
         let status = if let Some(asking) = asking {
             asking
@@ -194,22 +192,22 @@ fn update_activity(
                 attempt: wait.attempt,
                 seconds: wait.seconds_left(),
             }
-        } else if let Some(name) = calls.iter().find_map(|call| others.get(*call).ok()) {
+        } else if let Some(name) = calls().find_map(|call| others.get(call).ok()) {
             ActivityStatus::Busy(name.as_str().to_owned())
-        } else if calls.iter().any(|call| tools.contains(*call)) {
+        } else if calls().any(|call| tools.contains(call)) {
             ActivityStatus::RunningTools
-        } else if calls
-            .iter()
-            .filter_map(|call| partials.get(*call).ok())
+        } else if partials
+            .iter_many(calls())
+            .flatten()
             .any(|partial| !partial.text.trim().is_empty() || !partial.calls.is_empty())
         {
             ActivityStatus::Writing
         } else {
             ActivityStatus::Thinking
         };
-        let open_tools = calls
-            .iter()
-            .filter_map(|call| tools.get(*call).ok())
+        let open_tools = tools
+            .iter_many(calls())
+            .flatten()
             .filter(|(.., done)| !done)
             .map(|(request, waiting, held, progress, _)| ToolActivity {
                 name: request.call.function.name.as_str().to_owned(),

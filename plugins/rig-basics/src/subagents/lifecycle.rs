@@ -372,9 +372,10 @@ fn report_when_finished(
         {
             continue;
         }
-        from.request = Some(last.clone());
+        let mut author = from.clone();
+        author.request = Some(last.clone());
         agents.commands.spawn((
-            Incoming::new(text.as_str(), mode).with_author(from.clone()),
+            Incoming::new(text.as_str(), mode).with_author(author),
             ForAgent(asker.entity),
             Report,
         ));
@@ -497,16 +498,20 @@ fn report_after_restore(
         agents.iter().map(|(entity, id)| (id, entity)).collect();
     let mut owing = bevy_ecs::entity::EntityHashSet::default();
     for (conversation, mut awaiting) in &mut ledgers {
-        if awaiting.0.is_empty() {
+        let before = awaiting.0.len();
+        if before == 0 {
             continue;
         }
-        let mut open = awaiting.clone();
+        // Restoration can only remove requests. Mark the ledger only when it shrank.
+        let open = awaiting.bypass_change_detection();
         for author in conversation.entries().filter_map(|entry| entry.author) {
             open.settle(author);
         }
         open.0.retain(|r| ids.contains_key(&r.to));
         owing.extend(open.0.iter().filter_map(|r| ids.get(&r.to).copied()));
-        awaiting.set_if_neq(open);
+        if open.0.len() != before {
+            awaiting.set_changed();
+        }
     }
     for (agent, conversation) in &idle {
         let waiting = ledgers.get(agent).is_ok_and(|(_, a)| !a.0.is_empty());
@@ -530,9 +535,10 @@ pub(super) fn final_answer(log: &Conversation) -> Option<String> {
 /// answer, or why there is none and what it said last, and whether a stop
 /// ended the turn, worded as rig-core's [`not_finished`].
 fn finished(conversation: &Conversation) -> (String, bool) {
-    let said = last_words(conversation).map(|said| format!("\n\nIt had said: {said}\n\n"));
-    let said = said.unwrap_or_else(|| " ".to_owned());
-    let failed = |why: &str| format!("{why}{said}{NO_ANSWER}");
+    let failed = |why: &str| match last_words(conversation) {
+        Some(said) => format!("{why}\n\nIt had said: {said}\n\n{NO_ANSWER}"),
+        None => format!("{why} {NO_ANSWER}"),
+    };
     let end = conversation
         .turns()
         .next_back()
@@ -575,12 +581,8 @@ fn last_words(conversation: &Conversation) -> Option<String> {
                     return Some(text.join("\n\n"));
                 }
             }
-            Message::User { content } => {
-                let results = |part: &UserContent| matches!(part, UserContent::ToolResult(_));
-                if !content.iter().all(results) {
-                    return None;
-                }
-            }
+            Message::User { content }
+                if content.iter().all(|part| part.as_tool_result().is_some()) => {}
             _ => return None,
         }
     }

@@ -29,7 +29,7 @@
 //! as after its call was stopped, spent nothing. With a
 //! [`budget`](crate::budget), a child is started with what is left of it.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,11 +125,11 @@ impl Plugin for HelpersPlugin {
             .init_resource::<ProjectRoot>()
             .init_resource::<Reported>()
             .add_open_tool(HELPER, &description, ToolOptions::default(), start)
-            .add_systems(AgentPass, record.in_set(Stage::Review))
-            .add_systems(Update, record.before(AgentLoop))
+            .add_systems(AgentPass, record::<false>.in_set(Stage::Review))
+            .add_systems(Update, record::<false>.before(AgentLoop))
             .add_systems(
                 Last,
-                record_at_exit
+                record::<true>
                     .after(rig_ecs::StopTurnsOnExit)
                     .run_if(on_message::<AppExit>),
             );
@@ -179,50 +179,32 @@ impl Default for Reported {
 /// which comes after everything its children reported, so the spend is
 /// in before the next model call; and before the agent loop, for what came
 /// while no call ended, such as from a stopped call's children.
-fn record(reported: Res<Reported>, mut unknown: ResMut<UnknownSpend>, mut commands: Commands) {
-    let unknowns = drain(&reported, &mut commands);
-    if unknowns > 0 {
-        unknown.0 += unknowns;
-    }
-}
-
-/// On the exit, before the session is saved and the `exit` line written:
-/// records what came, such as from the turns the exit stopped, then counts
-/// each child that has not settled what it spent, which it would report
-/// after this run is gone, as spend unknown: each child once.
-fn record_at_exit(
+/// At exit, before saving the session and writing the `exit` line, count
+/// each child whose end has not reached us yet as unknown, once.
+fn record<const EXIT: bool>(
     reported: Res<Reported>,
     mut unknown: ResMut<UnknownSpend>,
     mut commands: Commands,
 ) {
-    let unknowns = drain(&reported, &mut commands);
-    unknown.0 += unknowns + reported.unsettled.swap(0, Ordering::SeqCst);
-}
-
-/// Records each report that came: a spend, or how a child ended, which
-/// settles it; so at the exit a child whose end was not recorded yet,
-/// with the spend it reported before it, is counted as unknown. How many
-/// children ended with some of their spend unknown.
-fn drain(reported: &Reported, commands: &mut Commands) -> u64 {
     let mut unknowns = 0;
     while let Ok(heard) = reported.receiver.try_recv() {
         match heard {
             Heard::Spent(spent) => commands.trigger(spent),
             Heard::Ended { known } => {
                 unknowns += u64::from(!known);
-                settle(&reported.unsettled);
+                let fewer = |count: u64| count.checked_sub(1);
+                reported
+                    .unsettled
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, fewer)
+                    .ok();
             }
         }
     }
-    unknowns
-}
-
-/// One child fewer that has not settled what it spent.
-fn settle(unsettled: &AtomicU64) {
-    let fewer = |count: u64| count.checked_sub(1);
-    unsettled
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, fewer)
-        .ok();
+    if EXIT {
+        unknown.0 += unknowns + reported.unsettled.swap(0, Ordering::SeqCst);
+    } else if unknowns > 0 {
+        unknown.0 += unknowns;
+    }
 }
 
 /// The tools a child has: those registered as the app started.
@@ -273,22 +255,22 @@ const STDERR_LINES: usize = 5;
 
 /// What the caller lends its helpers: its model, and its access to the
 /// tools a helper may have.
-struct Lent {
-    model: Option<String>,
-    access: ToolAccess,
-    lendable: Vec<String>,
-    base: PathBuf,
+struct Lent<'a> {
+    model: Option<&'a str>,
+    access: &'a ToolAccess,
+    lendable: &'a [String],
+    base: &'a Path,
 }
 
-impl Lent {
-    /// The arguments and directory of `job`'s child, or why it cannot run.
+impl Lent<'_> {
+    /// The flags and directory of `job`'s child. The runner supplies the task text.
     fn child(&self, job: &Job) -> Result<(Vec<OsString>, PathBuf), String> {
         let lendable = self.lendable.iter().map(String::as_str);
-        let tools: Vec<String> = match &job.tools {
+        let tools = match &job.tools {
             None => lendable
                 .filter(|tool| *tool != HELPER && self.access.allows(tool))
-                .map(str::to_owned)
-                .collect(),
+                .collect::<Vec<_>>()
+                .join(","),
             Some(asked) => {
                 let granted = self.access.grant(asked, lendable);
                 let granted = granted.map_err(|refused| refused.to_string())?;
@@ -298,29 +280,24 @@ impl Lent {
                         "`{tool}` is not one of this run's tools (`--tools`)"
                     ));
                 }
-                granted.names().unwrap_or_default().to_vec()
+                granted.names().unwrap_or_default().join(",")
             }
         };
-        let dir = Local.join(&self.base, Path::new(job.dir.as_deref().unwrap_or(".")));
+        let dir = Local.join(self.base, Path::new(job.dir.as_deref().unwrap_or(".")));
         let dir = dir
             .canonicalize()
             .map_err(|error| format!("no directory {}: {error}", dir.display()))?;
         // Resolved as `dir` is, so a base reached through a symlink holds it.
-        let base = self
-            .base
-            .canonicalize()
-            .unwrap_or_else(|_| self.base.clone());
-        if !dir.starts_with(base) {
+        let base = self.base.canonicalize();
+        if !dir.starts_with(base.as_deref().unwrap_or(self.base)) {
             return Err(format!("{} is outside your directory", dir.display()));
         }
         let mut args: Vec<OsString> = vec!["-p".into(), "--json".into()];
-        args.extend(
-            self.model
-                .as_ref()
-                .map(|model| format!("--model={model}").into()),
-        );
-        args.push(format!("--tools={}", tools.join(",")).into());
-        args.extend(["--".into(), job.task.clone().into()]);
+        if let Some(model) = self.model {
+            args.push(format!("--model={model}").into());
+        }
+        args.push(format!("--tools={tools}").into());
+        args.push("--".into());
         Ok((args, dir))
     }
 }
@@ -345,13 +322,12 @@ fn start(
     let Ok((model, access, dir)) = agents.get(called.agent) else {
         return;
     };
+    let default = ToolAccess::default();
     let lent = Lent {
-        model: model.map(|model| model.0.clone()),
-        access: access.cloned().unwrap_or_default(),
-        lendable: lendable
-            .map(|lendable| lendable.0.clone())
-            .unwrap_or_default(),
-        base: dir.map_or(&root.0, |dir| &dir.0).clone(),
+        model: model.map(|model| model.0.as_str()),
+        access: access.unwrap_or(&default),
+        lendable: lendable.as_ref().map_or(&[], |tools| tools.0.as_slice()),
+        base: dir.map_or(&root.0, |dir| &dir.0),
     };
     let args = called.args.clone();
     let top_scoped = args.dir.is_some() || args.tools.is_some();
@@ -374,8 +350,8 @@ fn start(
         timeout.as_ref().map_err(Clone::clone)?;
         jobs.into_iter()
             .map(|job| {
-                let child = lent.child(&job)?;
-                Ok((job.task, child))
+                let (args, dir) = lent.child(&job)?;
+                Ok((job.task, args, dir))
             })
             .collect()
     });
@@ -473,11 +449,6 @@ impl Reports {
         }));
     }
 
-    /// Records that a child ended with all its spend `known`, or not.
-    fn ended(&self, known: bool) {
-        self.push(Heard::Ended { known });
-    }
-
     fn push(&self, heard: Heard) {
         if self.sender.try_send(heard).is_ok() {
             self.wake.wake();
@@ -490,15 +461,13 @@ impl Runner {
     fn run(
         &self,
         chain: bool,
-        jobs: Vec<(String, (Vec<OsString>, PathBuf))>,
+        jobs: Vec<(String, Vec<OsString>, PathBuf)>,
     ) -> Result<String, String> {
         if chain {
             let (mut previous, mut notes) = (String::new(), String::new());
-            for (step, (task, (mut args, dir))) in jobs.into_iter().enumerate() {
-                if let Some(last) = args.last_mut() {
-                    *last = task.replace("{previous}", &previous).into();
-                }
-                let (answer, note) = self.child(&args, &dir);
+            for (step, (task, args, dir)) in jobs.into_iter().enumerate() {
+                let task = task.replace("{previous}", &previous);
+                let (answer, note) = self.child(&task, &args, &dir);
                 notes.push_str(&note);
                 previous =
                     answer.map_err(|why| format!("step {} failed: {why}{notes}", step + 1))?;
@@ -515,8 +484,8 @@ impl Runner {
             let next = || queue.lock().ok()?.next();
             std::thread::scope(|scope| {
                 let worker = || {
-                    while let Some(((_, (args, dir)), slot)) = next() {
-                        *slot = Some(call.enter(|| self.child(args, dir)));
+                    while let Some(((task, args, dir), slot)) = next() {
+                        *slot = Some(call.enter(|| self.child(task, args, dir)));
                     }
                 };
                 let workers: Vec<_> = (0..self.at_once.get().min(jobs.len()))
@@ -539,7 +508,7 @@ impl Runner {
         let reports = done.iter().flatten();
         let answered = reports.filter(|(answer, _)| answer.is_ok()).count();
         let mut text = format!("{answered} of {} helpers answered.", jobs.len());
-        for (index, ((task, _), slot)) in jobs.iter().zip(done).enumerate() {
+        for (index, ((task, ..), slot)) in jobs.iter().zip(done).enumerate() {
             let (answer, note) = slot.unwrap_or_else(crashed);
             let task: String = task
                 .lines()
@@ -561,8 +530,9 @@ impl Runner {
     }
 
     /// Runs one child to its end.
-    fn child(&self, args: &[OsString], dir: &Path) -> (Result<String, String>, String) {
+    fn child(&self, task: &str, args: &[OsString], dir: &Path) -> (Result<String, String>, String) {
         let args = self.command.args.iter().chain(args);
+        let args = args.map(OsString::as_os_str).chain([OsStr::new(task)]);
         let launcher = self.launcher.clone().in_dir(dir);
         let how = Spawn {
             grace: Some(STOP_WINDOW),
@@ -587,7 +557,7 @@ impl Runner {
                         | std::io::ErrorKind::ArgumentListTooLong
                         | std::io::ErrorKind::Interrupted
                 );
-                self.reports.ended(!ran);
+                self.reports.push(Heard::Ended { known: !ran });
                 let why = format!("it could not start: {error}");
                 let note = if ran { "\n[helper spend unknown]" } else { "" };
                 return (Err(why), note.to_owned());
@@ -602,7 +572,9 @@ impl Runner {
         let note = read.note();
         // It stays unsettled until how it ended is recorded, after the
         // spend it reported.
-        self.reports.ended(read.known());
+        self.reports.push(Heard::Ended {
+            known: read.known(),
+        });
         let answer = match ended {
             Ok(Ended::Exited(status) | Ended::EndedJobs(status)) => read.answer(status.code()),
             Ok(Ended::TimedOut) => Err(format!(

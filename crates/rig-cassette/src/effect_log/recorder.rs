@@ -74,14 +74,11 @@ impl EffectLogRecorder {
     /// resolves.
     #[must_use = "the log is a copy of the recorder's state"]
     pub fn log(&self) -> EffectLog {
-        let header = self.lock_state();
-        let mut log = EffectLog {
-            header: header.0.clone(),
-            records: self.records.records(),
-        };
-        drop(header);
-        log.retain_recorded_errors();
-        log
+        let state = self.lock_state();
+        let header = state.0.clone();
+        let records = self.records.records();
+        drop(state);
+        EffectLog::snapshot(header, records)
     }
 
     /// Take the resolved dispatches, leaving the recorder holding only the
@@ -89,20 +86,19 @@ impl EffectLogRecorder {
     #[must_use = "the taken log is the only copy"]
     pub fn take(&self) -> EffectLog {
         let mut state = self.lock_state();
-        let taken = self.records.take_resolved();
-        let taken_ids: std::collections::BTreeSet<_> = taken.iter().map(|r| r.id).collect();
-        let taken_header = state.0.clone();
-        state
-            .0
-            .stream_errors
-            .retain(|id, _| !taken_ids.contains(id));
-        drop(state);
-        let mut log = EffectLog {
-            header: taken_header,
-            records: taken,
-        };
-        log.retain_recorded_errors();
-        log
+        let records = self.records.take_resolved();
+        // Errors belong to the records, unlike the cumulative metadata.
+        let mut errors = std::mem::take(&mut state.0.stream_errors);
+        let mut header = state.0.clone();
+        if !errors.is_empty() {
+            for record in &records {
+                if let Some(items) = errors.remove(&record.id) {
+                    header.stream_errors.insert(record.id, items);
+                }
+            }
+            state.0.stream_errors = errors;
+        }
+        EffectLog { header, records }
     }
 
     /// Stamp one program's identity under its scope
@@ -185,13 +181,14 @@ impl Recorder for EffectLogRecorder {
         };
         let (header, touched) = &mut *state;
         header.stream_errors.remove(&id);
-        let remaining = touched.get(&key).copied().unwrap_or(0).saturating_sub(1);
-        if remaining == 0 {
-            touched.remove(&key);
-            header.signature.remove(&key);
-        } else {
-            touched.insert(key, remaining);
+        if let Some(count) = touched.get_mut(&key)
+            && *count > 1
+        {
+            *count -= 1;
+            return;
         }
+        touched.remove(&key);
+        header.signature.remove(&key);
     }
 
     fn patch(&self, id: EffectId, kind: EffectKind) {

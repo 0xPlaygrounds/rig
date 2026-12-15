@@ -114,17 +114,10 @@ async fn main() -> Result<(), anyhow::Error> {
     let samples = 1;
     let req = VectorSearchRequest::new(query, samples);
 
-    // Query the index
-    let results = index
-        .top_n::<Document>(req.clone())
-        .await?
-        .into_iter()
-        .collect::<Vec<_>>();
-
+    let results = index.top_n::<Document>(req.clone()).await?;
     println!("Results: {results:?}");
 
-    let id_results = index.top_n_ids(req).await?.into_iter().collect::<Vec<_>>();
-
+    let id_results = index.top_n_ids(req).await?;
     println!("ID results: {id_results:?}");
 
     Ok(())

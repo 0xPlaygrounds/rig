@@ -186,7 +186,9 @@ fn responses_tool_choice_modes_serialize_as_plain_strings() {
         (message::ToolChoice::Required, json!("required")),
     ] {
         assert_eq!(
-            super::tool_choice(choice).expect("mode should convert"),
+            Route::Responses
+                .tool_choice(&choice)
+                .expect("mode should convert"),
             expected
         );
     }
@@ -194,10 +196,11 @@ fn responses_tool_choice_modes_serialize_as_plain_strings() {
 
 #[test]
 fn responses_tool_choice_specific_single_name_serializes_as_named_function() {
-    let converted = super::tool_choice(message::ToolChoice::Specific {
-        function_names: vec![crate::message::ToolName::new("get_weather").expect("tool name")],
-    })
-    .expect("single specific tool should convert");
+    let converted = Route::Responses
+        .tool_choice(&message::ToolChoice::Specific {
+            function_names: vec![crate::message::ToolName::new("get_weather").expect("tool name")],
+        })
+        .expect("single specific tool should convert");
 
     assert_eq!(
         converted,
@@ -207,13 +210,14 @@ fn responses_tool_choice_specific_single_name_serializes_as_named_function() {
 
 #[test]
 fn responses_tool_choice_specific_multiple_names_serialize_as_allowed_tools() {
-    let converted = super::tool_choice(message::ToolChoice::Specific {
-        function_names: vec![
-            crate::message::ToolName::new("add").expect("tool name"),
-            crate::message::ToolName::new("subtract").expect("tool name"),
-        ],
-    })
-    .expect("multiple specific tools should convert");
+    let converted = Route::Responses
+        .tool_choice(&message::ToolChoice::Specific {
+            function_names: vec![
+                crate::message::ToolName::new("add").expect("tool name"),
+                crate::message::ToolName::new("subtract").expect("tool name"),
+            ],
+        })
+        .expect("multiple specific tools should convert");
 
     assert_eq!(
         converted,
@@ -230,7 +234,7 @@ fn responses_tool_choice_specific_multiple_names_serialize_as_allowed_tools() {
 
 #[test]
 fn responses_tool_choice_specific_empty_names_error() {
-    let converted = super::tool_choice(message::ToolChoice::Specific {
+    let converted = Route::Responses.tool_choice(&message::ToolChoice::Specific {
         function_names: vec![],
     });
 

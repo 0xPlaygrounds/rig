@@ -15,7 +15,7 @@ use crate::attach::is_image_path;
 use crate::fs::{Previous, io_error};
 use crate::workspace::Root;
 use crate::workspace::{Contents, Workspace};
-use crate::{MAX_FILE_BYTES, Seen, blocking};
+use crate::{MAX_FILE_BYTES, Seen};
 
 /// Writes a whole file, creating its parent directories. An existing file
 /// is replaced only while it holds the text [`Seen`] last noted of it, so
@@ -71,10 +71,7 @@ impl Tool for Write {
     }
 
     fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations::default()
-            .with_destructive(true)
-            .with_idempotent(true)
-            .with_open_world(false)
+        crate::changing(true)
     }
 
     fn footprint(&self, args: &WriteArgs) -> Touches {
@@ -86,19 +83,17 @@ impl Tool for Write {
         context: &mut ToolContext,
         args: WriteArgs,
     ) -> Result<String, ToolExecutionError> {
-        let resolved = self.root.place(&args.path)?;
-        let workspace = self.root.workspace.clone();
+        let (workspace, path) = self.root.plan(&args.path)?;
         let seen = self.seen.clone();
-        let (output, change) = blocking(move || {
-            let path = resolved.to_string_lossy();
-            let before = write(&*workspace, &seen, &resolved, &args.path, &args.content)?;
-            seen.saw_whole(&resolved, &args.content);
-            let change = Previous::change(before, &path, Some(args.content.as_bytes()));
+        let (output, change) = crate::blocking(move || {
+            let before = write(&*workspace, &seen, &path, &args.path, &args.content)?;
+            seen.saw_whole(&path, &args.content);
+            let after = Some(args.content.as_bytes());
+            let change = Previous::change(before, &path.to_string_lossy(), after);
             Ok::<_, ToolExecutionError>((wrote(&args.path, &change), change))
         })
         .await?;
-        context.insert_result(FilesChanged(vec![change]))?;
-        Ok(output)
+        crate::publish(context, output, FilesChanged(vec![change]), None)
     }
 }
 
@@ -121,25 +116,25 @@ fn write(
     };
     let bytes = content.as_bytes();
     let (held, before) = match (seen.text(resolved), seen.hash(resolved)) {
-        (Some((hash, text)), _) => (Some(hash), Some(Previous::of(text.as_bytes().to_vec()))),
+        (Some((hash, text)), _) => (Some(hash), Some(Previous::Read(text.as_bytes().to_vec()))),
         // Seen in part: what it holds is read for the diff.
         (None, Some(hash)) => match workspace.read(resolved, MAX_FILE_BYTES) {
             Err(error) if error.kind() == ErrorKind::NotFound => (None, None),
-            now => (Some(hash), Previous::read(Ok(now.map_err(failed)?))),
+            now => (Some(hash), Some(Previous::read(now.map_err(failed)?))),
         },
         (None, None) => (None, None),
     };
-    match workspace.write_if(resolved, bytes, held.as_ref()) {
-        Ok(None) => Ok(before),
-        Ok(Some(now)) => Err(refused(asked, resolved, &now, held.is_some())),
-        // Gone since it was seen: nothing is lost by writing it anew.
+    let result = workspace.write_if(resolved, bytes, held.as_ref());
+    // Gone since it was seen: nothing is lost by writing it anew.
+    let (result, before) = match result {
         Err(error) if error.kind() == ErrorKind::NotFound && held.is_some() => {
-            match workspace.write_if(resolved, bytes, None).map_err(failed)? {
-                None => Ok(None),
-                Some(now) => Err(refused(asked, resolved, &now, true)),
-            }
+            (workspace.write_if(resolved, bytes, None), None)
         }
-        Err(error) => Err(failed(error)),
+        _ => (result, before),
+    };
+    match result.map_err(failed)? {
+        None => Ok(before),
+        Some(now) => Err(refused(asked, resolved, &now, held.is_some())),
     }
 }
 

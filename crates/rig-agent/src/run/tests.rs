@@ -259,6 +259,68 @@ fn expect_needs_resolution(outcome: ModelTurnOutcome) -> InvalidToolCallContext 
 }
 
 #[test]
+fn terminal_ownership_does_not_change_the_receipt_or_checkpoint() {
+    let mut ready = AgentRun::new("question").max_turns(2);
+    expect_call_model(&mut ready);
+    expect_continue(
+        ready
+            .model_response(tool_call_turn("q", "add"))
+            .expect("call"),
+    );
+    answer_calls(&mut ready, "five").expect("result");
+    expect_call_model(&mut ready);
+    expect_continue(
+        ready
+            .model_response(text_turn("accepted").with_usage_for_test(usage(3, 4)))
+            .expect("answer"),
+    );
+
+    let mut checkpoint = ready.clone();
+    let expected = expect_done(&mut checkpoint);
+    let saved = serde_json::to_value(&checkpoint).expect("save");
+    let receipt = serde_json::to_value(&expected).expect("receipt");
+    assert_eq!(
+        saved.get("state").and_then(|state| state.get("Done")),
+        Some(&receipt)
+    );
+    let mut restored: AgentRun = serde_json::from_value(saved).expect("reload");
+    for run in [&mut checkpoint, &mut restored] {
+        assert!(run.is_done());
+        assert_eq!(run.completion_calls(), expected.completion_calls());
+        assert_eq!(run.full_history(), expected.messages);
+        assert_eq!(
+            serde_json::to_value(expect_done(run)).expect("repeat"),
+            receipt
+        );
+    }
+
+    for settlement in [Settlement::Consume, Settlement::Observe] {
+        // Clone through serde so no other run shares this one's prompt.
+        let mut run: AgentRun =
+            serde_json::from_value(serde_json::to_value(&ready).expect("save ready"))
+                .expect("reload ready");
+        let calls = run.completion_calls().as_ptr();
+        let Message::User { content } = run.messages().first().expect("prompt").as_ref() else {
+            panic!("expected user prompt");
+        };
+        let prompt = content.as_ptr();
+        let AgentRunStep::Done(answer) = run.advance(settlement).expect("terminal step") else {
+            panic!("expected completion");
+        };
+        assert_eq!(serde_json::to_value(&answer).expect("one-shot"), receipt);
+        assert_eq!(answer.completion_calls.as_ptr(), calls);
+        if settlement == Settlement::Observe {
+            assert_eq!(run.full_history(), expected.messages);
+        } else {
+            let Some(Message::User { content }) = answer.messages.first() else {
+                panic!("missing prompt");
+            };
+            assert_eq!(content.as_ptr(), prompt);
+        }
+    }
+}
+
+#[test]
 fn repeated_model_turn_reuses_prompt_without_recording_rejected_response() {
     let first_usage = usage(10, 3);
     let second_usage = usage(7, 2);
@@ -417,6 +479,122 @@ fn a_length_turn_with_a_complete_call_runs_it() {
     let calls = expect_call_tools(&mut run);
     assert_eq!(calls.len(), 1);
     assert_eq!(pending(&calls[0]).function.name, "add");
+}
+
+fn cut_reply(choice: Vec<AssistantContent>) -> CompletionResponse {
+    let mut reply = CompletionResponse::new(
+        choice,
+        usage(5, 3),
+        rig_core::message::Origin::new("test.api", "mock", "model"),
+        hand_raw(),
+    )
+    .with_unfinished_calls([CallId::from_wire("cut")])
+    .with_finish_reason(FinishReason::Length);
+    reply.origin.response_id = Some("reply".into());
+    reply.provider_request_id = Some("request".into());
+    reply
+}
+
+#[test]
+fn cuts_follow_repeated_ids_across_reordering_ignores_and_checkpoints() {
+    let reply = cut_reply(vec![
+        tool_call("cut", "add"),
+        tool_call("second", "unknown"),
+        AssistantContent::text("working"),
+        tool_call("cut", "unknown"),
+        tool_call("done", "add"),
+        tool_call("first", "unknown"),
+    ]);
+    let mut turn = ModelTurn::from_policy(&reply, policy(&["add"]));
+    turn.choice.rotate_right(1);
+    let turn = serde_json::from_value(serde_json::to_value(turn).expect("save turn"))
+        .expect("restore turn");
+    let mut run = AgentRun::new("go").max_turns(2);
+    expect_call_model(&mut run);
+    let mut outcome = run.model_response(turn).expect("admit");
+    for id in ["first", "second"] {
+        let invalid = expect_needs_resolution(outcome);
+        assert_eq!(invalid.tool_call_id, Some(CallId::from_wire(id)));
+        run = persist_and_resume(run);
+        outcome = run.ignore_invalid_tool_call().expect("ignore");
+    }
+    expect_continue(outcome);
+    let mut run = persist_and_resume(run);
+    let calls = expect_call_tools(&mut run);
+    assert!(
+        matches!(calls.as_slice(), [PendingToolCall::Execute(call)] if call.tool_call().id == CallId::from_wire("done"))
+    );
+    let mut run = persist_and_resume(run);
+    answer_calls(&mut run, "ok").expect("only the complete sibling runs");
+    let answers = last_result_texts(&run.full_history());
+    assert!(matches!(answers.as_slice(), [known, unknown, done]
+        if known.contains("output limit") && unknown.contains("output limit") && done == "ok"));
+    let [call] = run.completion_calls() else {
+        panic!("one attempt")
+    };
+    assert_eq!(call.identity, reply.identity());
+    assert_eq!(call.finish_reason, reply.finish_reason());
+    assert_eq!(call.usage, reply.usage);
+    assert_eq!(call.raw, reply.raw);
+    assert!(
+        matches!(run.messages().get(1).map(AsRef::as_ref), Some(Message::Assistant(message))
+        if message.stop == Some(StopReason::Length) && message.origin.as_ref() == Some(&reply.origin))
+    );
+}
+
+#[test]
+fn a_cut_output_submission_reprompts_instead_of_accepting_valid_json() {
+    let reply = cut_reply(vec![
+        tool_call("cut", "final_result"),
+        tool_call("done", "add"),
+    ]);
+    let policy =
+        TurnPolicy::new(tool_names(&["add"]), None, Some("final_result".into())).expect("policy");
+    let mut run = AgentRun::new("go")
+        .max_turns(2)
+        .with_output_validation(None, 1);
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(ModelTurn::from_response(reply, policy))
+            .expect("admit"),
+    );
+    expect_call_model(&mut run);
+    let answers = last_result_texts(&run.full_history());
+    assert!(
+        matches!(answers.as_slice(), [cut, peer] if cut.contains("output limit")
+        && peer == rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER)
+    );
+}
+
+#[test]
+fn rollback_closes_a_cut_peer_without_carrying_its_id_into_the_retry() {
+    let reply = cut_reply(vec![tool_call("cut", "add"), tool_call("bad", "unknown")]);
+    let mut run = AgentRun::new("go")
+        .max_turns(2)
+        .max_invalid_tool_call_retries(1);
+    expect_call_model(&mut run);
+    let turn = ModelTurn::from_response(reply, policy(&["add"]));
+    expect_needs_resolution(run.model_response(turn).expect("admit"));
+    assert!(matches!(
+        run.resolve_invalid_tool_call(InvalidToolCallAction::retry("fix")),
+        Ok(ModelTurnOutcome::TurnRetried)
+    ));
+    assert_eq!(
+        last_result_texts(&run.full_history()),
+        [
+            rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER,
+            "fix"
+        ]
+    );
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(tool_call_turn("cut", "add"))
+            .expect("retry"),
+    );
+    assert!(matches!(
+        expect_call_tools(&mut run).as_slice(),
+        [PendingToolCall::Execute(_)]
+    ));
 }
 
 #[test]
@@ -1866,6 +2044,55 @@ fn call_ids(calls: &[PendingToolCall]) -> Vec<String> {
 }
 
 #[test]
+fn a_saved_ticket_for_a_different_name_rejects_the_whole_submission() {
+    let mut run = persist_and_resume(drive_to_two_pending_calls());
+    let first = exec_call(expect_call_tools(&mut run).remove(0));
+    let saved = |name: &str| {
+        serde_json::from_value::<ExecCall>(json!({
+            "turn": 1, "index": 1,
+            "tool_call": {
+                "id": {"provider": "call_2"},
+                "function": {"name": name, "arguments": {"x": 1}}
+            }
+        }))
+        .expect("saved executable ticket")
+    };
+    run.answer_all([
+        first.clone().answer(success("2")),
+        saved("subtract").answer(success("0")),
+    ])
+    .expect_err("same position, id and arguments but a different tool");
+    assert!(!run.effect_committed());
+    assert_eq!(call_ids(&expect_call_tools(&mut run)), ["call_1", "call_2"]);
+    run.answer_all([
+        first.answer(success("2")),
+        saved("add").answer(success("2")),
+    ])
+    .expect("the original tickets still close both calls");
+}
+
+#[test]
+fn a_malformed_answer_must_match_the_raw_text_not_just_the_salvaged_object() {
+    let mut run = AgentRun::new("add").max_turns(2);
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(malformed_call_turn("c1"))
+            .expect("proposal"),
+    );
+    let ticket = expect_call_tools(&mut run).remove(0);
+    let mut saved = serde_json::to_value(&ticket).expect("save malformed ticket");
+    saved["Malformed"]["tool_call"]["function"]["invalid_arguments"] =
+        json!(r#"{"private-marker":"#);
+    let wrong = serde_json::from_value(saved).expect("restore malformed ticket");
+    let answer = answer_open(wrong, "unused");
+    assert!(!format!("{answer:?}").contains("private-marker"));
+    let err = run.answer(answer).expect_err("different malformed text");
+    assert!(!format!("{err:?}").contains("private-marker"));
+    run.answer(answer_open(ticket, "unused"))
+        .expect("original text");
+}
+
+#[test]
 fn a_run_persisted_mid_batch_resumes_with_only_the_unanswered_calls() {
     let mut run = drive_to_two_pending_calls();
     let second = expect_call_tools(&mut run).remove(1);
@@ -2548,11 +2775,14 @@ fn recording_before_or_after_stream_rollback_matches_a_buffered_retry() {
     let Some(AssistantContent::ToolCall(call)) = turn.choice.first() else {
         panic!("expected a tool call");
     };
-    let invalid = StreamedInvalidToolCall {
-        tool_call: call.clone(),
-        args: None,
-        policy: turn.policy.clone(),
-    };
+    use rig_core::streaming::{Item, Part, StreamEvent};
+    let mut assembler = StreamedTurnAssembler::new(turn.policy.clone());
+    let _ = assembler
+        .ingest(Item::Event(StreamEvent::End {
+            part: Part::new(0),
+            content: AssistantContent::ToolCall(call.clone()),
+        }))
+        .expect("invalid end");
     let partial = PartialStreamedTurn {
         head: turn.head.clone(),
         content: turn.choice.clone(),
@@ -2579,7 +2809,7 @@ fn recording_before_or_after_stream_rollback_matches_a_buffered_retry() {
             assert!(record(&mut run).is_ok());
         }
         assert!(matches!(
-            run.resolve_streamed_invalid_tool_call(&partial, &invalid, retry()),
+            run.resolve_streamed_invalid_tool_call(&mut assembler.clone(), &partial, Some(retry())),
             Ok(StreamedResolution::TurnAbandoned)
         ));
         let mut run = persist_and_resume(run);
@@ -2868,4 +3098,29 @@ fn retry_model_turn_feedback_preserves_correction_on_failed_output_tool_turn() {
         "failed assistant tool turn must not enter history with feedback: {history:?}"
     );
     expect_call_model(&mut run);
+}
+
+#[test]
+fn a_result_for_different_arguments_cannot_close_the_same_position() {
+    let mut run = AgentRun::new("add").max_turns(2);
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(tool_call_turn("same", "add"))
+            .expect("proposal"),
+    );
+    let correct = exec_call(expect_call_tools(&mut run).remove(0));
+    let mut changed = serde_json::to_value(&correct).expect("save ticket");
+    *changed
+        .pointer_mut("/tool_call/function/arguments/x")
+        .expect("argument") = json!(2);
+    let wrong: ExecCall = serde_json::from_value(changed).expect("restore changed ticket");
+    let mut restored = persist_and_resume(run);
+    assert_eq!(wrong.id(), correct.id());
+    assert_ne!(wrong.arguments(), correct.arguments());
+    assert!(restored.answer(wrong.answer(success("ok"))).is_err());
+    assert!(!restored.effect_committed());
+    assert_eq!(expect_call_tools(&mut restored).len(), 1);
+    restored
+        .answer(correct.answer(success("ok")))
+        .expect("correct call after rejection");
 }

@@ -66,13 +66,9 @@ impl PolicyClock for WallClock {
     }
 
     fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
-        let clock = self.clone();
+        let origin = self.origin;
         Box::pin(async move {
-            loop {
-                let remaining = at.saturating_sub(clock.now());
-                if remaining.is_zero() {
-                    break;
-                }
+            while let Some(remaining) = at.checked_sub(origin.elapsed()).filter(|d| !d.is_zero()) {
                 // Cap each native/WASM timer slice to `LONGEST_TIMER` so huge
                 // deadlines or server-supplied `Retry-After` values never
                 // overflow `Instant + dur` on native or fire early on WASM.
@@ -437,7 +433,7 @@ impl RetryPolicy {
         retry_index: u32,
         system_time: std::time::SystemTime,
     ) -> Duration {
-        self.delay_for_report(&error.report(), retry_index, system_time)
+        self.delay(error.retry_after(system_time), retry_index)
     }
 
     /// Delay before retry attempt `retry_index` (`0` for the first retry) for
@@ -451,9 +447,11 @@ impl RetryPolicy {
         retry_index: u32,
         system_time: std::time::SystemTime,
     ) -> Duration {
-        report
-            .retry_after(system_time)
-            .unwrap_or_else(|| self.backoff.delay(retry_index))
+        self.delay(report.retry_after(system_time), retry_index)
+    }
+
+    fn delay(&self, hint: Option<Duration>, retry_index: u32) -> Duration {
+        hint.unwrap_or_else(|| self.backoff.delay(retry_index))
             .min(LONGEST_TIMER)
     }
 
@@ -464,9 +462,7 @@ impl RetryPolicy {
         if duration.is_zero() {
             return;
         }
-        let clock = WallClock::default();
-        let target = clock.now().saturating_add(duration);
-        clock.sleep_until(target).await;
+        WallClock::default().sleep_until(duration).await;
     }
 
     /// Wall-clock `SystemTime` usable on both native and WASM targets.
@@ -645,17 +641,13 @@ pub struct RequestPlan {
 
 impl RequestPlan {
     fn effective_deadline(&self) -> Option<Duration> {
-        match (self.deadline, self.hedge.and_then(|h| h.total)) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        let hedge = self.hedge.and_then(|h| h.total);
+        self.deadline.into_iter().chain(hedge).min()
     }
 
-    fn needs_request_clone(&self) -> bool {
+    fn repeats_model(&self) -> bool {
         self.retry.as_ref().is_some_and(|r| r.retries > 0)
             || self.hedge.is_some()
-            || self.fallback.is_some()
             || self.stall.is_some_and(|s| s.resend_before_output > 0)
     }
 }
@@ -675,10 +667,7 @@ impl RequestLayer for PermitPool {
 
 impl RequestLayer for Deadline {
     fn apply(self, plan: &mut RequestPlan) {
-        plan.deadline = Some(match plan.deadline {
-            Some(existing) => existing.min(self.total),
-            None => self.total,
-        });
+        plan.deadline = plan.deadline.into_iter().chain([self.total]).min();
     }
 }
 
@@ -708,12 +697,8 @@ impl RequestLayer for Fallback {
 
 impl RequestLayer for Limits {
     fn apply(self, plan: &mut RequestPlan) {
-        if let Some(limit) = self.max_response_bytes {
-            plan.limits.max_response_bytes = Some(match plan.limits.max_response_bytes {
-                Some(existing) => existing.min(limit),
-                None => limit,
-            });
-        }
+        let current = plan.limits.max_response_bytes;
+        plan.limits.max_response_bytes = current.into_iter().chain(self.max_response_bytes).min();
     }
 }
 
@@ -803,7 +788,7 @@ impl<W: Wire> ActiveAttempt<W> {
         self.guard.finish(
             now,
             state.status,
-            &<W::Op as Operation>::response_telemetry(state),
+            &W::Op::response_telemetry(state),
             outcome,
         );
     }
@@ -825,7 +810,7 @@ impl<W: Wire> ActiveAttempt<W> {
         self.guard.finish(
             self.guard.clock.now(),
             state.status,
-            &<W::Op as Operation>::response_telemetry(state),
+            &W::Op::response_telemetry(state),
             outcome,
         );
         true
@@ -838,7 +823,8 @@ struct Timer {
 }
 
 impl Timer {
-    fn new(clock: &SharedClock, due: Duration) -> Self {
+    fn after(clock: &SharedClock, now: Duration, delay: Duration) -> Self {
+        let due = now.saturating_add(delay);
         Self {
             due,
             sleep: clock.0.sleep_until(due),
@@ -908,8 +894,7 @@ struct Dispatch<W: Wire, T: Transport<W>> {
     model: Model<W, T>,
     exchange: Exchange,
     call_span: tracing::Span,
-    call_id: CallId,
-    next_attempt: u32,
+    next: AttemptMeta,
     first: Option<(W::Payload, State<W::Op>)>,
     raw_request: Option<<W::Op as Operation>::Request>,
     prepared_request: Option<<W::Op as Operation>::Request>,
@@ -924,46 +909,75 @@ struct Dispatch<W: Wire, T: Transport<W>> {
     deadline: Option<Timer>,
 }
 
-impl<W: Wire, T: Transport<W>> Model<W, T> {
+impl<W: Wire, T: Transport<W>> super::ErasedModel<W::Op> for Model<W, T> {
+    fn describe(&self) -> crate::wire::Descriptor<'_> {
+        self.wire.describe()
+    }
+
+    /// `request` prepared and encoded as [`Model::call`] would, with nothing
+    /// sent.
+    fn dry_run(&self, request: <W::Op as Operation>::Request) -> Result<(), ProviderError> {
+        let request = W::Op::prepare(request, &self.descriptor(&self.wire))?;
+        self.wire.encode(request, Mode::Unary)?;
+        Ok(())
+    }
+
     /// Prepare and encode the first attempt now. Sending waits for the first poll.
-    pub(super) fn open(
+    fn open(
         &self,
         request: <W::Op as Operation>::Request,
         exchange: Exchange,
     ) -> Result<Streamed<W::Op>, ProviderError> {
         let mode = exchange.mode;
         let describe = self.descriptor(&self.wire);
-        let raw_request = if self.plan.fallback.is_some() {
-            <W::Op as Operation>::clone_request(&request)
+        let fallback = self
+            .plan
+            .fallback
+            .as_ref()
+            .is_some_and(|f| !f.models.is_empty());
+        let raw_request = if fallback {
+            W::Op::clone_request(&request)
         } else {
             None
         };
-        let request = <W::Op as Operation>::prepare(request, &describe)?;
+        let request = W::Op::prepare(request, &describe)?;
         let provider = describe.name.to_owned();
-        let primary_model = <W::Op as Operation>::request_model(&request)
+        let primary_model = W::Op::request_model(&request)
             .or(describe.model)
             .unwrap_or_default()
             .to_owned();
-        let request_telemetry = <W::Op as Operation>::request_telemetry(&request);
-        let prepared_request = if self.plan.needs_request_clone() {
-            <W::Op as Operation>::clone_request(&request)
+        let request_telemetry = W::Op::request_telemetry(&request);
+        // A fallback starts from the raw request when available. Only a
+        // repeat on the primary needs another copy after preparation.
+        let prepared_request = if self.plan.repeats_model() || (fallback && raw_request.is_none()) {
+            W::Op::clone_request(&request)
         } else {
             None
         };
         let mut call = Call::new(&describe, mode);
-        let fold = <W::Op as Operation>::fold(&request, &mut call);
+        let fold = W::Op::fold(&request, &mut call);
         let span = call.span;
         // The caller needs pristine state while attempts race and after a unary
         // attempt consumes its own fold to produce the response.
         let mut placeholder_call = Call::with_span(&describe, mode, span.clone());
-        let placeholder_fold = <W::Op as Operation>::fold(&request, &mut placeholder_call);
+        let placeholder_fold = W::Op::fold(&request, &mut placeholder_call);
         let payload = self.wire.encode(request, mode)?;
+        let mut model = self.clone();
+        model.plan.deadline = model.plan.effective_deadline();
+        model.idle_timeout = model
+            .plan
+            .stall
+            .map(|stall| stall.idle)
+            .or(model.idle_timeout)
+            .filter(|idle| mode == Mode::Streaming && *idle <= LONGEST_TIMER);
         let dispatch = Dispatch {
-            model: self.clone(),
+            model,
             exchange,
             call_span: span.clone(),
-            call_id: CallId::next(),
-            next_attempt: 1,
+            next: AttemptMeta {
+                call: CallId::next(),
+                attempt: 1,
+            },
             first: Some((payload, State::new(fold))),
             raw_request,
             prepared_request,
@@ -991,13 +1005,13 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
         let Some(base) = self.raw_request.as_ref().or(self.prepared_request.as_ref()) else {
             return false;
         };
-        <W::Op as Operation>::with_model_override(base, model).is_some()
+        W::Op::with_model_override(base, model).is_some()
             || self.model.wire.with_model(model).is_some()
     }
 
     fn expired(&self) -> Option<ProviderError> {
         let deadline = self.deadline.as_ref()?.due;
-        let total = self.model.plan.effective_deadline()?;
+        let total = self.model.plan.deadline?;
         (self.model.clock.0.now() >= deadline).then_some(ProviderError::TimedOut(total))
     }
 
@@ -1013,6 +1027,8 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
             (self.model.wire.clone(), payload, state)
         } else {
             let raw = fallback.and(self.raw_request.as_ref());
+            // Both a replay and a hedge require a saved request. Fallback
+            // alone may use a raw request when preparation prevents cloning.
             let source = raw.or(self.prepared_request.as_ref()).ok_or_else(|| {
                 ProviderError::request(if fallback.is_some() {
                     "this operation does not support cloning requests for fallback"
@@ -1020,18 +1036,14 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
                     "this operation does not support cloning requests for retry, hedge, or fallback"
                 })
             })?;
-            let clone = || {
-                <W::Op as Operation>::clone_request(source).ok_or_else(|| {
-                    ProviderError::request(if fallback.is_some() {
-                        "request cannot be cloned for fallback"
-                    } else {
-                        "request cannot be cloned for retry or hedge"
-                    })
-                })
-            };
+            let clone =
+                |reason| W::Op::clone_request(source).ok_or_else(|| ProviderError::request(reason));
             let (wire, mut request) = match fallback {
-                None => (self.model.wire.clone(), clone()?),
-                Some(name) => match <W::Op as Operation>::with_model_override(source, name) {
+                None => (
+                    self.model.wire.clone(),
+                    clone("request cannot be cloned for retry or hedge")?,
+                ),
+                Some(name) => match W::Op::with_model_override(source, name) {
                     Some(req) => (self.model.wire.clone(), req),
                     None => {
                         let wire = self.model.wire.with_model(name).ok_or_else(|| {
@@ -1039,26 +1051,22 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
                                 "model fallback to `{name}` is not supported by this operation or wire"
                             ))
                         })?;
-                        (wire, clone()?)
+                        (wire, clone("request cannot be cloned for fallback")?)
                     }
                 },
             };
-            if raw.is_some() {
-                request = <W::Op as Operation>::prepare(request, &self.model.descriptor(&wire))?;
-            }
             let describe = self.model.descriptor(&wire);
+            if raw.is_some() {
+                request = W::Op::prepare(request, &describe)?;
+            }
             let mut call = Call::with_span(&describe, self.exchange.mode, self.call_span.clone());
-            let fold = <W::Op as Operation>::fold(&request, &mut call);
+            let fold = W::Op::fold(&request, &mut call);
             let payload = wire.encode(request, self.exchange.mode)?;
             (wire, payload, State::new(fold))
         };
 
-        let attempt_num = self.next_attempt;
         let mut exchange = self.exchange.clone();
-        exchange.extensions.insert(AttemptMeta {
-            call: self.call_id,
-            attempt: attempt_num,
-        });
+        exchange.extensions.insert(self.next);
         if let Some(limit) = self.model.plan.limits.max_response_bytes {
             exchange.extensions.insert(MaxResponseBytes(limit));
         }
@@ -1068,13 +1076,7 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
         }
         let telemetry =
             ProviderRequestSpan::open(&self.provider, model_name, &self.request_telemetry);
-        let idle = self
-            .model
-            .plan
-            .stall
-            .map(|stall| stall.idle)
-            .or(self.model.idle_timeout)
-            .filter(|idle| exchange.mode == Mode::Streaming && *idle <= LONGEST_TIMER);
+        let idle = self.model.idle_timeout;
         let provisional = idle.map(|_| Arc::default());
         exchange.provisional = provisional.clone();
         let opening = {
@@ -1085,8 +1087,8 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
             }
             self.model.transport.send(payload, exchange)
         };
-        self.next_attempt = attempt_num.saturating_add(1);
-        telemetry.span().record("attempt", attempt_num);
+        telemetry.span().record("attempt", self.next.attempt);
+        self.next.attempt = self.next.attempt.saturating_add(1);
         let mut reply = Reply::<W::Op, W::Frame, W::Decoder, W::Reassembler>::with_state(
             state, None, None, now,
         );
@@ -1126,16 +1128,19 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
         };
         let now = self.model.clock.now();
         // The first queued item precedes even a failure in the same turn.
-        let (visible, turn) = match attempt.session.tx.events.front() {
-            Some(Ok(_)) => (true, turn),
-            Some(Err(error)) => (false, Err(error.clone())),
-            None => (false, turn),
+        let items = &mut attempt.session.tx.events;
+        let visible = items.front().is_some_and(Result::is_ok);
+        let turn = if visible {
+            turn
+        } else {
+            items.pop_front().transpose().and(turn)
         };
+        let racing = sibling.is_some();
         let winner = match turn {
             Err(error) if !visible => {
                 attempt.finish(now, Err(&error));
                 let state = attempt.session.into_machine().state;
-                if sibling.is_some() {
+                if racing {
                     if error
                         .provider_response_status()
                         .is_some_and(|s| !s.is_success())
@@ -1148,41 +1153,31 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
                     (ProviderError::Stalled(_), Some(saved)) => *saved,
                     (error, _) => (error, state),
                 };
-                if let Some(replay) = self.replay(&error) {
-                    return Poll::Ready(replay);
-                }
-                *output = state;
-                return Poll::Ready(Decision::Publish(None, Err(error)));
+                return self.reject(error, false, || *output = state);
             }
             Ok(_) if self.exchange.mode == Mode::Unary => {
-                // Only routing metadata and the concluded response can escape the fold.
                 let ActiveAttempt { session, mut guard } = attempt;
                 let mut state = session.into_machine().state;
-                let response = <W::Op as Operation>::response_telemetry(&state);
+                let response = W::Op::response_telemetry(&state);
                 let status = state.status;
                 let route = std::mem::take(&mut state.route);
                 let request_id = state.request_id.clone();
-                let result = state.conclude(&self.provider);
+                let publish = |response| {
+                    output.status = status;
+                    output.route = route;
+                    output.request_id = request_id;
+                    output.response = response;
+                };
+                let result = state.conclude(&self.provider, Ok(()));
                 guard.finish(
                     self.model.clock.now(),
                     status,
                     &response,
                     result.as_ref().map(|_| "ok"),
                 );
-                if let Err(error) = &result {
-                    if sibling.is_some() {
-                        return Poll::Pending;
-                    }
-                    if let Some(replay) = self.replay(error) {
-                        return Poll::Ready(replay);
-                    }
-                }
-                output.status = status;
-                output.route = route;
-                output.request_id = request_id;
                 match result {
-                    Ok(response) => output.response = Some(response),
-                    Err(error) => return Poll::Ready(Decision::Publish(None, Err(error))),
+                    Ok(response) => publish(Some(response)),
+                    Err(error) => return self.reject(error, racing, || publish(None)),
                 }
                 None
             }
@@ -1196,10 +1191,7 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
 
     fn launch(&mut self, now: Duration, wait: Duration) -> Result<Stage<W>, ProviderError> {
         if !wait.is_zero() {
-            return Ok(Stage::Backoff(Timer::new(
-                &self.model.clock,
-                now.saturating_add(wait),
-            )));
+            return Ok(Stage::Backoff(Timer::after(&self.model.clock, now, wait)));
         }
         let primary = self.build_attempt(now)?;
         let launch = self
@@ -1207,7 +1199,7 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
             .plan
             .hedge
             .filter(|_| self.prepared_request.is_some())
-            .map(|hedge| Timer::new(&self.model.clock, now.saturating_add(hedge.after)));
+            .map(|hedge| Timer::after(&self.model.clock, now, hedge.after));
         Ok(Stage::Racing {
             primary: Some(primary),
             hedge: None,
@@ -1216,51 +1208,61 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
         })
     }
 
+    // Publish the failure's evidence only once its sibling and replay are ruled out.
+    fn reject(
+        &mut self,
+        error: ProviderError,
+        racing: bool,
+        publish: impl FnOnce(),
+    ) -> Poll<Decision<W>> {
+        if racing {
+            return Poll::Pending;
+        }
+        Poll::Ready(self.replay(&error).unwrap_or_else(|| {
+            publish();
+            Decision::Publish(None, Err(error))
+        }))
+    }
+
     /// Select a replay and its delay, or return `None` to surface the original failure.
     fn replay(&mut self, error: &ProviderError) -> Option<Decision<W>> {
+        let plan = &self.model.plan;
         let now = self.model.clock.now();
         let replay = |wait| Some(Decision::Replay { now, wait });
-        // 1. Pre-output stall resend (`T3`).
-        if self.prepared_request.is_some()
-            && matches!(error, ProviderError::Stalled(_))
-            && let Some(stall) = self.model.plan.stall
-            && self.stall_resends_used < stall.resend_before_output
-        {
-            self.stall_resends_used = self.stall_resends_used.saturating_add(1);
-            return replay(Duration::ZERO);
-        }
-
-        // 2. Typed retry policy (`X2`).
-        if self.prepared_request.is_some()
-            && let Some(retry) = &self.model.plan.retry
-            && self.retries_used < retry.retries
-            && retry.allows(error.failure_class())
-        {
-            let retry_idx = self.retries_used;
-            self.retries_used = self.retries_used.saturating_add(1);
-            let wait = retry.delay_for(error, retry_idx, self.model.clock.0.system_time());
-            if let Some(deadline) = &self.deadline
-                && now.saturating_add(wait) >= deadline.due
+        if self.prepared_request.is_some() {
+            if matches!(error, ProviderError::Stalled(_))
+                && let Some(stall) = plan.stall
+                && self.stall_resends_used < stall.resend_before_output
             {
-                self.omitted_retry_delay = Some(wait);
-                return None;
+                self.stall_resends_used += 1;
+                return replay(Duration::ZERO);
             }
-            return replay(wait);
+            if let Some(retry) = &plan.retry
+                && self.retries_used < retry.retries
+                && retry.allows(error.failure_class())
+            {
+                let wait =
+                    retry.delay_for(error, self.retries_used, self.model.clock.0.system_time());
+                self.retries_used += 1;
+                if let Some(deadline) = &self.deadline
+                    && now.saturating_add(wait) >= deadline.due
+                {
+                    self.omitted_retry_delay = Some(wait);
+                    return None;
+                }
+                return replay(wait);
+            }
         }
 
-        // 3. Fallback model (`T8`).
-        if let Some(fallback) = &self.model.plan.fallback
-            && let Some(next_model) = fallback.models.get(self.model_index)
-            && fallback.matches(error)
-            && self.can_fallback_to(next_model)
-        {
-            self.model_index = self.model_index.saturating_add(1);
-            self.retries_used = 0;
-            self.stall_resends_used = 0;
-            return replay(Duration::ZERO);
+        let fallback = plan.fallback.as_ref()?;
+        let next_model = fallback.models.get(self.model_index)?;
+        if !fallback.matches(error) || !self.can_fallback_to(next_model) {
+            return None;
         }
-
-        None
+        self.model_index += 1;
+        self.retries_used = 0;
+        self.stall_resends_used = 0;
+        replay(Duration::ZERO)
     }
 }
 
@@ -1286,12 +1288,11 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
     fn advance(&mut self, cx: &mut Context<'_>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         let call = &mut self.dispatch;
         if matches!(self.stage, Stage::Init) {
-            call.deadline = call.model.plan.effective_deadline().map(|total| {
-                Timer::new(
-                    &call.model.clock,
-                    call.model.clock.now().saturating_add(total),
-                )
-            });
+            call.deadline = call
+                .model
+                .plan
+                .deadline
+                .map(|total| Timer::after(&call.model.clock, call.model.clock.now(), total));
             if let Some(pool) = &call.model.plan.permits {
                 self.stage = Stage::WaitingPermit(pool.acquire());
             }
@@ -1299,8 +1300,9 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         loop {
             if let Some(deadline) = &mut call.deadline
                 && deadline.poll(cx, &call.model.clock).is_ready()
-                && let Some(error) = call.expired()
+                && let Some(total) = call.model.plan.deadline
             {
+                let error = ProviderError::TimedOut(total);
                 self.stop(Err(&error));
                 return Poll::Ready(Err(error));
             }
@@ -1354,11 +1356,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
 }
 
 impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
-    fn poll_turn(
-        &mut self,
-        cx: &mut Context<'_>,
-        _clock: &Instant,
-    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+    fn poll_turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         let turn = ready!(self.advance(cx));
         if let Stage::Committed(attempt) = &mut self.stage {
             if !attempt.finish_stream_turn(&turn) {
@@ -1375,7 +1373,13 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
 
     fn take(&mut self, usage: bool) -> Option<Taken<<W::Op as Operation>::Event>> {
         match &mut self.stage {
-            Stage::Committed(attempt) => Reading::take(&mut attempt.session, usage),
+            Stage::Committed(attempt) => {
+                let session = &mut attempt.session;
+                session
+                    .machine
+                    .state
+                    .take_next(usage, || session.tx.events.pop_front())
+            }
             _ => self.output.take_next(usage, || None),
         }
     }
@@ -1387,18 +1391,14 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
         }
     }
 
-    fn omitted_retry_delay(&self) -> Option<Duration> {
-        self.dispatch.omitted_retry_delay
-    }
-
     fn abort(&mut self) {
         if !matches!(self.stage, Stage::Done) {
             self.stop(Ok(FailureClass::Cancelled.as_str()));
         }
     }
 
-    fn into_state(self: Box<Self>) -> State<W::Op> {
+    fn into_state(self: Box<Self>) -> (State<W::Op>, Option<Duration>) {
         // The drain has already detached any committed session in `abort`.
-        self.output
+        (self.output, self.dispatch.omitted_retry_delay)
     }
 }

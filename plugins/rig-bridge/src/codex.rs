@@ -20,11 +20,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 use crate::harness::{
-    Call, ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Listed, Outcome, Part,
-    Prompt, Running, Steer, ToolChannel, effort_wire, env_path, failure, link_auth, parse_effort,
+    Call, ContextSnapshot, Controls, Event, Harness, Launch, Listed, Outcome, Part, Prompt,
+    Running, ToolChannel, effort_wire, env_path, failure, link_auth, parse_effort,
     parse_reasoning_levels, parse_usage, provider_failure, signed_out, spawn_driver,
 };
-use crate::rpc::{RpcCodec, RpcError, Wire, method_not_found, positive_u32};
+use crate::rpc::{RpcCodec, RpcError, TurnCodec, Wire, method_not_found, positive_u32, startup};
 
 #[cfg(test)]
 mod tests;
@@ -212,25 +212,16 @@ impl Harness for Codex {
             command,
             ToolChannel::Direct(call_rx),
             |ends| async move {
-                let (reply_tx, reply_rx) = mpsc::unbounded_channel();
-                let codec = Codec::new(tool_map, call_tx, reply_tx);
-                let mut wire =
-                    Wire::with_codec(ends.stdout, ends.stdin, ends.events, codec, Some(reply_rx));
-                let (prompts, steers, stops) = (ends.prompted, ends.steered, ends.stopped);
-                converse(&mut wire, opening, prompts, steers, stops).await
+                let codec = Codec::new(tool_map, call_tx);
+                let mut wire = Wire::new(ends.stdout, ends.stdin, ends.events, codec);
+                converse(&mut wire, opening, ends.controls).await
             },
         )
     }
 }
 
-/// Whether `name` is accepted verbatim as a Codex dynamic tool name
-/// (`^[a-zA-Z0-9_-]+$` and not in the reserved `mcp__` prefix).
-fn is_valid_dynamic_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with("mcp__")
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+fn invalid_dynamic_char(c: char) -> bool {
+    !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-')
 }
 
 /// Deterministic, collision-free mapping between Codex dynamic tool wire names
@@ -238,49 +229,39 @@ fn is_valid_dynamic_name(name: &str) -> bool {
 pub(crate) fn build_dynamic_tools(
     tools: &[Arc<ToolDefinition>],
 ) -> (HashMap<String, String>, Vec<Value>) {
-    let mut seen = HashSet::new();
-    let unique: Vec<&ToolDefinition> = tools
-        .iter()
-        .map(Arc::as_ref)
-        .filter(|tool| seen.insert(tool.name.as_str()))
-        .collect();
-    // Reserve already-valid names first so a sanitized alias never steals one.
-    let mut used: HashSet<String> = unique
-        .iter()
-        .map(|tool| tool.name.as_str())
-        .filter(|name| is_valid_dynamic_name(name))
-        .map(str::to_owned)
-        .collect();
-    let mut wire_to_rig = HashMap::with_capacity(unique.len());
-    let mut specs = Vec::with_capacity(unique.len());
-    for tool in unique {
+    // An alias must avoid names we have yet to emit as well as those already
+    // on the wire. Removing a name also makes its first definition win.
+    let mut remaining: HashSet<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    let mut wire_to_rig = HashMap::with_capacity(remaining.len());
+    let mut specs = Vec::with_capacity(remaining.len());
+    for tool in tools {
         let rig_name = tool.name.as_str();
-        let wire_name = if is_valid_dynamic_name(rig_name) {
+        if !remaining.remove(rig_name) {
+            continue;
+        }
+        let wire_name = if !rig_name.is_empty()
+            && !rig_name.starts_with("mcp__")
+            && !rig_name.contains(invalid_dynamic_char)
+        {
             rig_name.to_owned()
         } else {
-            let cleaned: String = rig_name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
+            let cleaned = rig_name.replace(invalid_dynamic_char, "_");
             let base = format!("rig_tool_{cleaned}");
-            std::iter::once(base.clone())
-                .chain((2usize..).map(|n| format!("{base}_{n}")))
-                .find(|candidate| used.insert(candidate.clone()))
-                .unwrap_or(base)
+            let mut candidate = base.clone();
+            let mut suffix = 2usize;
+            while remaining.contains(candidate.as_str()) || wire_to_rig.contains_key(&candidate) {
+                candidate = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            candidate
         };
-        wire_to_rig.insert(wire_name.clone(), rig_name.to_owned());
         specs.push(json!({
             "type": "function",
             "name": wire_name,
             "description": tool.description,
             "inputSchema": tool.parameters,
         }));
+        wire_to_rig.insert(wire_name, rig_name.to_owned());
     }
     (wire_to_rig, specs)
 }
@@ -291,7 +272,7 @@ pub(crate) fn dynamic_tool_result(outcome: &Outcome) -> Value {
         .content
         .iter()
         .map(|part| match part {
-            Part::Text(text) => json!({ "type": "inputText", "text": text }),
+            Part::Text { text } => json!({ "type": "inputText", "text": text }),
             Part::Image { media_type, data } => json!({
                 "type": "inputImage",
                 "imageUrl": format!("data:{media_type};base64,{data}"),
@@ -325,40 +306,30 @@ pub(crate) struct Opening {
     pub dynamic_tools: Vec<Value>,
 }
 
-/// Wired dynamic-tool state held together so channels and map always agree.
-struct DynamicTools {
+/// What the program said that a turn waits for, and where dynamic tool calls go.
+pub(crate) struct Codec {
     tools: HashMap<String, String>,
     calls: mpsc::UnboundedSender<Call>,
     replies: mpsc::UnboundedSender<(Value, Value)>,
-}
-
-/// What the program said that a turn waits for, and where dynamic tool calls go.
-#[derive(Default)]
-pub(crate) struct Codec {
-    dynamic: Option<DynamicTools>,
+    ready: mpsc::UnboundedReceiver<(Value, Value)>,
     /// How the turn being answered ended, once it did.
     ended: Option<Event>,
 }
 
 impl Codec {
-    pub(crate) fn new(
-        tools: HashMap<String, String>,
-        calls: mpsc::UnboundedSender<Call>,
-        replies: mpsc::UnboundedSender<(Value, Value)>,
-    ) -> Self {
+    pub(crate) fn new(tools: HashMap<String, String>, calls: mpsc::UnboundedSender<Call>) -> Self {
+        let (replies, ready) = mpsc::unbounded_channel();
         Self {
-            dynamic: Some(DynamicTools {
-                tools,
-                calls,
-                replies,
-            }),
+            tools,
+            calls,
+            replies,
+            ready,
             ended: None,
         }
     }
 }
 
-impl RpcCodec for Codec {
-    const VERSIONED: bool = false;
+impl TurnCodec for Codec {
     const TURN_ID: &'static str = "/turn/id";
     const NEEDS_TURN_ID: bool = true;
 
@@ -381,6 +352,11 @@ impl RpcCodec for Codec {
     fn take_end(&mut self) -> Option<Event> {
         self.ended.take()
     }
+}
+
+impl RpcCodec for Codec {
+    const VERSIONED: bool = false;
+    type Events = Vec<Event>;
 
     /// Forwards `item/tool/call` for registered Rig tools asynchronously, and
     /// refuses any other server request.
@@ -392,27 +368,26 @@ impl RpcCodec for Codec {
             .get("tool")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let Some(dynamic) = &self.dynamic else {
-            return Some(dynamic_tool_result(&Outcome::error(
-                "The call was cancelled.",
-            )));
-        };
-        let Some(rig_name) = dynamic.tools.get(wire_name) else {
+        let Some(rig_name) = self.tools.get(wire_name) else {
             return Some(dynamic_tool_result(&Outcome::error(format!(
                 "No tool named `{wire_name}`."
             ))));
         };
         let arguments = call_arguments(params.get("arguments"));
-        let answered = match Call::send(&dynamic.calls, rig_name, arguments) {
+        let answered = match Call::send(&self.calls, rig_name, arguments) {
             Ok(answer) => answer,
             Err(cancelled) => return Some(dynamic_tool_result(&cancelled)),
         };
-        let (req_id, replies) = (id.clone(), dynamic.replies.clone());
+        let (req_id, replies) = (id.clone(), self.replies.clone());
         tokio::spawn(async move {
             let outcome = answered.await;
             let _ = replies.send((req_id, dynamic_tool_result(&outcome)));
         });
         None
+    }
+
+    fn replies(&mut self) -> Option<&mut mpsc::UnboundedReceiver<(Value, Value)>> {
+        Some(&mut self.ready)
     }
 
     fn step(&mut self, method: &str, params: &Value) -> Vec<Event> {
@@ -535,7 +510,7 @@ fn input(prompt: &[Part], dir: &Path, images: &mut usize) -> Result<Vec<Value>, 
     let mut items = Vec::new();
     for part in prompt {
         items.push(match part {
-            Part::Text(text) => json!({ "type": "text", "text": text }),
+            Part::Text { .. } => json!(part),
             Part::Image { media_type, data } => {
                 let bytes = base64::engine::general_purpose::STANDARD.decode(data);
                 let bytes = bytes.map_err(|why| format!("an image is not base 64: {why}"))?;
@@ -560,15 +535,13 @@ fn input(prompt: &[Part], dir: &Path, images: &mut usize) -> Result<Vec<Value>, 
 pub(crate) async fn converse<R, W>(
     wire: &mut Wire<R, W, Codec>,
     opening: Opening,
-    prompts: mpsc::UnboundedReceiver<Prompt>,
-    steers: mpsc::UnboundedReceiver<Steer>,
-    stops: mpsc::UnboundedReceiver<u64>,
+    controls: Controls,
 ) -> Result<(), ErrorReport>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let thread = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let thread = startup(async {
         let hello = json!({
             "clientInfo": { "name": "rig", "title": "Rig", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": { "experimentalApi": true },
@@ -610,11 +583,10 @@ where
             .to_owned();
         Ok::<_, ErrorReport>(thread)
     })
-    .await
-    .map_err(|_| failure("it did not finish starting in time"))??;
+    .await?;
 
     let mut images = 0;
-    wire.turns(thread, prompts, steers, stops, |parts| {
+    wire.turns(thread, controls, |parts| {
         input(parts, &opening.dir, &mut images)
     })
     .await

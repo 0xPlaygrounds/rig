@@ -7,7 +7,7 @@
 //! fixture needs and a log of live traffic must not have. New captures retain
 //! only size and content type when a complete body cannot be inspected.
 
-use rig_core::http_client::framing::{SseBatch, SseField, SseFramer};
+use rig_core::http_client::framing::{SseEvent as Dispatch, SseField, SseFramer, SseLine};
 use rig_core::http_client::{
     Bytes, HeaderMap, MultipartForm,
     multipart::{Part, PartContent},
@@ -240,27 +240,15 @@ pub(crate) enum HeaderInspection {
 pub(crate) struct PreparedExchange {
     pub(crate) request_body: Option<PreparedBody>,
     pub(crate) response_body: Option<PreparedBody>,
-    pub(crate) header_inspection: HeaderInspection,
 }
 
 impl PreparedExchange {
     pub(crate) fn request_withheld(&self) -> Option<&OpaqueBody> {
-        self.request_body
-            .as_ref()
-            .and_then(|body| match self.header_inspection {
-                HeaderInspection::UnknownCredential => Some(body.summary()),
-                HeaderInspection::Readable => body.opaque(),
-            })
+        self.request_body.as_ref()?.opaque()
     }
 
     pub(crate) fn response_withheld(&self) -> Option<&OpaqueBody> {
-        self.response_body.as_ref().and_then(|body| {
-            if self.request_withheld().is_some() {
-                Some(body.summary())
-            } else {
-                body.opaque()
-            }
-        })
+        self.response_body.as_ref()?.opaque()
     }
 
     pub(crate) fn scrub_response_header(
@@ -377,18 +365,17 @@ impl PreparedBody {
     }
 
     #[cfg(feature = "http")]
-    pub(crate) fn fixture(raw: &[u8], headers: &[(&str, &str)]) -> Self {
+    pub(crate) fn fixture(raw: Bytes, headers: &[(&str, &str)]) -> Self {
         let content_type = header_value(headers, "content-type");
-        if content_type.is_some_and(is_multipart) {
-            return Self::new(raw, headers, false);
-        }
-        let format = if content_type.is_some_and(|value| compressed_media(media_type(value))) {
+        let format = if content_type.is_some_and(is_multipart) {
+            capture_format(&raw, headers, false)
+        } else if content_type.is_some_and(|value| compressed_media(media_type(value))) {
             BodyFormat::Opaque
-        } else if std::str::from_utf8(raw).is_ok() {
+        } else if std::str::from_utf8(&raw).is_ok() {
             BodyFormat::Legacy
         } else {
             #[cfg(feature = "bedrock")]
-            if event_stream_messages(raw).is_some() {
+            if event_stream_messages(&raw).is_some() {
                 BodyFormat::EventStream
             } else {
                 BodyFormat::Binary
@@ -396,10 +383,14 @@ impl PreparedBody {
             #[cfg(not(feature = "bedrock"))]
             BodyFormat::Binary
         };
+        let metadata = OpaqueBody::new(raw.len(), content_type);
+        if matches!(format, BodyFormat::Opaque) {
+            return Self::withheld(metadata);
+        }
         Self {
-            bytes: Bytes::copy_from_slice(raw),
             format,
-            metadata: OpaqueBody::new(raw.len(), content_type),
+            metadata,
+            bytes: raw,
         }
     }
 
@@ -594,22 +585,24 @@ pub(crate) fn decode_json(text: &str) -> Result<Value, JsonFailure> {
 
 /// Classify new captures once for both sinks; legacy fixture normalization bypasses it.
 fn capture_format(raw: &[u8], headers: &[(&str, &str)], is_part: bool) -> BodyFormat {
-    let repeats = |event: &SseEvent| {
-        let data = event.data.as_deref();
-        data.is_some_and(|data| decode_json(data) == Err(JsonFailure::DuplicateKey))
-    };
-    let events = || parse_sse(std::str::from_utf8(raw).ok()?, true);
-    match framed_format(raw, headers, is_part) {
-        // An event with a repeated key cannot be scrubbed, though the stream ended whole.
-        BodyFormat::Sse if events().is_none_or(|events| events.iter().any(repeats)) => {
-            BodyFormat::Opaque
+    let format = framed_format(raw, headers, is_part);
+    if matches!(format, BodyFormat::Sse) {
+        // A repeated key withholds even a complete stream. Learn none of it.
+        let mut repeated = false;
+        SseFramer::visit_recording(std::str::from_utf8(raw).unwrap_or_default(), |_, event| {
+            repeated = repeated
+                || event.is_some_and(|event| {
+                    decode_json(&event.data) == Err(JsonFailure::DuplicateKey)
+                });
+        });
+        if repeated {
+            return BodyFormat::Opaque;
         }
-        format => format,
     }
+    format
 }
 
-/// [`capture_format`] before it refuses an event stream an event of which
-/// repeats a key: whether the body ended whole is a matter of its frames.
+/// Frame completeness is independent of whether event payloads can be inspected.
 fn framed_format(raw: &[u8], headers: &[(&str, &str)], is_part: bool) -> BodyFormat {
     if encoded(headers) {
         return BodyFormat::Opaque;
@@ -729,7 +722,7 @@ fn framed_format(raw: &[u8], headers: &[(&str, &str)], is_part: bool) -> BodyFor
         };
     }
     let untyped = media.is_empty() || media == "text/plain";
-    if media == "text/event-stream" || (untyped && parse_sse(text, false).is_some()) {
+    if media == "text/event-stream" || (untyped && has_data_field(text)) {
         return if ends_at_frame_boundary(rig_core::http_client::framing::Framing::Sse, raw) {
             BodyFormat::Sse
         } else {
@@ -854,40 +847,52 @@ impl Scrubber {
         };
         let response_body =
             response_body.map(|bytes| PreparedBody::new(bytes, &response_headers, false));
-        for body in request_body.iter().chain(&response_body) {
-            self.learn_body_parts(body);
-        }
-        let mut prepared = PreparedExchange {
-            request_body,
-            response_body,
-            header_inspection,
-        };
-        self.finish_preparing(&mut prepared);
+        let mut prepared = self.learn_bodies(request_body, response_body);
+        self.finish_preparing(&mut prepared, header_inspection);
         prepared
     }
 
-    pub(crate) fn finish_preparing(&mut self, prepared: &mut PreparedExchange) {
-        for body in prepared
-            .request_body
-            .iter_mut()
-            .chain(&mut prepared.response_body)
-        {
-            if self.body_requires_withholding(body) {
+    /// Fixtures learn every exchange before rendering the first.
+    pub(crate) fn learn_bodies(
+        &mut self,
+        request_body: Option<PreparedBody>,
+        response_body: Option<PreparedBody>,
+    ) -> PreparedExchange {
+        for body in request_body.iter().chain(&response_body) {
+            self.learn_body_parts(body);
+        }
+        PreparedExchange {
+            request_body,
+            response_body,
+        }
+    }
+
+    /// Resolve withholding on the bodies themselves. An unreadable request can
+    /// make even a readable response unsafe, but both teach us before this step.
+    pub(crate) fn finish_preparing(
+        &mut self,
+        prepared: &mut PreparedExchange,
+        headers: HeaderInspection,
+    ) {
+        let mut finish = |body: &mut PreparedBody, force: bool| {
+            if force || self.body_requires_withholding(body) {
                 body.format = BodyFormat::Opaque;
                 body.bytes = Bytes::new();
             }
-            body.metadata.content_type = body
-                .metadata
-                .content_type
-                .as_deref()
-                .map(|text| self.scrub_text(text));
+            if let Some(value) = &mut body.metadata.content_type {
+                *value = self.scrub_text(value);
+            }
+        };
+        if let Some(body) = &mut prepared.request_body {
+            finish(body, matches!(headers, HeaderInspection::UnknownCredential));
         }
-        if prepared.request_withheld().is_some()
-            && let Some(body) = &mut prepared.response_body
-        {
-            body.metadata.content_type = body.metadata.content_type.as_deref().map(|value| {
-                protocol_header("content-type", value).unwrap_or_else(|| REDACTED.to_owned())
-            });
+        let withheld = prepared.request_withheld().is_some();
+        if let Some(body) = &mut prepared.response_body {
+            finish(body, withheld);
+            if withheld && let Some(value) = &mut body.metadata.content_type {
+                *value =
+                    protocol_header("content-type", value).unwrap_or_else(|| REDACTED.to_owned());
+            }
         }
     }
 
@@ -921,7 +926,7 @@ impl Scrubber {
         })
     }
 
-    pub(crate) fn learn_body_parts(&mut self, body: &PreparedBody) {
+    fn learn_body_parts(&mut self, body: &PreparedBody) {
         match (&body.format, std::str::from_utf8(&body.bytes).ok()) {
             (BodyFormat::TypedMultipart(parts), _) => {
                 for part in parts {
@@ -952,9 +957,7 @@ impl Scrubber {
                 }
             }
             (BodyFormat::Form, Some(text)) => self.learn_form(text, SecretSource::Wire),
-            (BodyFormat::Sse, Some(text)) => {
-                self.learn_sse(&parse_sse(text, true).unwrap_or_default());
-            }
+            (BodyFormat::Sse, Some(text)) => self.learn_sse(text),
             #[cfg(feature = "http")]
             (BodyFormat::Legacy, Some(text)) => self.learn_body(text),
             (BodyFormat::Text, Some(text)) => self.learn_text(text),
@@ -1003,12 +1006,10 @@ impl Scrubber {
                 Bytes::from(output)
             }
             BodyFormat::Json(json) => Bytes::from(self.scrub_json_body(json).to_string()),
-            BodyFormat::Sse => Bytes::from(
-                self.scrub_sse_body(
-                    parse_sse(std::str::from_utf8(&body.bytes).unwrap_or_default(), true)
-                        .unwrap_or_default(),
-                ),
-            ),
+            BodyFormat::Sse => {
+                let text = std::str::from_utf8(&body.bytes).unwrap_or_default();
+                Bytes::from(self.scrub_sse_body(text))
+            }
             BodyFormat::Text => {
                 Bytes::from(self.scrub_text(std::str::from_utf8(&body.bytes).unwrap_or_default()))
             }
@@ -1249,28 +1250,24 @@ impl Scrubber {
     pub(crate) fn learn_body(&mut self, body: &str) {
         match classify_body(body) {
             TextBody::Json(json) => self.learn_json(&json),
-            TextBody::Sse(events) => self.learn_sse(&events),
+            TextBody::Sse => self.learn_sse(body),
             TextBody::Form => self.learn_form(body, SecretSource::Wire),
             TextBody::Text => self.learn_text(body),
         }
     }
 
-    fn learn_sse(&mut self, events: &[SseEvent<'_>]) {
-        for event in events {
-            for line in event
-                .lines
-                .iter()
-                .filter(|line| line.field != SseField::Data)
-            {
-                self.learn_text(line.text);
+    fn learn_sse(&mut self, text: &str) {
+        SseFramer::visit_recording(text, |lines, event| {
+            for line in (SseBlock { text, lines }).metadata() {
+                self.learn_text(line);
             }
-            if let Some(data) = &event.data {
-                match canonical_json(data) {
+            if let Some(event) = event {
+                match canonical_json(&event.data) {
                     Some(json) => self.learn_json(&json),
-                    None => self.learn_text(data),
+                    None => self.learn_text(&event.data),
                 }
             }
-        }
+        });
     }
 
     fn learn_text(&mut self, text: &str) {
@@ -1431,7 +1428,7 @@ impl Scrubber {
                 self.scrub_json_in(None, &mut json, JsonContext::Value);
                 json.to_string()
             }
-            TextBody::Sse(events) => self.scrub_sse_body(events),
+            TextBody::Sse => self.scrub_sse_body(body),
             TextBody::Form => self.scrub_text(&mask_form(body, &self.learned)),
             TextBody::Text => self.scrub_text(body),
         }
@@ -1441,23 +1438,29 @@ impl Scrubber {
     /// stable placeholder numbering, even when only one view is requested.
     fn scrub_sse_event(
         &mut self,
-        source: &SseEvent<'_>,
+        source: SseBlock<'_>,
+        dispatch: Option<&Dispatch>,
         output: Option<&mut String>,
     ) -> Option<ScrubbedEvent> {
-        let event = source.event.as_deref().map(|text| self.scrub_text(text));
-        let id = source.id.as_deref().map(|text| self.scrub_text(text));
-        let data = source.data.as_deref().map(|text| self.scrub_data(text));
+        let event = source
+            .explicit(SseField::Event)
+            .filter(|name| dispatch.is_none() || !name.is_empty())
+            .map(|name| self.scrub_text(name));
+        let id = source
+            .explicit(SseField::Id)
+            .or_else(|| dispatch.map(|d| d.id.as_str()).filter(|id| !id.is_empty()))
+            .map(|id| self.scrub_text(id));
+        let raw = dispatch.map(|d| d.data.as_str());
+        let data = raw.map(|text| self.scrub_data(text));
         if let Some(output) = output {
-            self.write_sse_lines(source, data.as_ref(), output);
+            self.write_sse_lines(&source, raw, data.as_ref(), output);
         } else {
-            for line in &source.lines {
-                if line.field != SseField::Data {
-                    self.scrub_text(line.text);
-                }
+            for text in source.metadata() {
+                self.scrub_text(text);
             }
         }
         Some(ScrubbedEvent {
-            end: source.end,
+            end: source.dispatch_end(),
             event,
             id,
             data: data?,
@@ -1471,21 +1474,26 @@ impl Scrubber {
         }
     }
 
-    fn scrub_sse_body(&mut self, events: Vec<SseEvent<'_>>) -> String {
+    fn scrub_sse_body(&mut self, text: &str) -> String {
         let mut output = String::new();
-        for source in events {
-            let _ = self.scrub_sse_event(&source, Some(&mut output));
-        }
+        SseFramer::visit_recording(text, |lines, dispatch| {
+            if output.is_empty()
+                && let Some(first) = lines.first()
+            {
+                output.push_str(text.get(..first.span.start).unwrap_or_default());
+            }
+            let _ = self.scrub_sse_event(SseBlock { text, lines }, dispatch, Some(&mut output));
+        });
         output
     }
 
     fn write_sse_lines(
         &mut self,
-        source: &SseEvent<'_>,
+        source: &SseBlock<'_>,
+        raw: Option<&str>,
         data: Option<&Value>,
         output: &mut String,
     ) {
-        let raw = source.data.as_deref();
         let original = raw.and_then(canonical_json);
         let mut lines = source
             .lines
@@ -1496,13 +1504,17 @@ impl Scrubber {
             None => data.and_then(Value::as_str) == raw,
         };
         let mut wrote_data = false;
-        for line in &source.lines {
-            output.push_str(line.prefix);
+        for line in source.lines {
+            let text = source.text.get(line.content.clone()).unwrap_or_default();
+            let ending = source
+                .text
+                .get(line.content.end..line.span.end)
+                .unwrap_or_default();
             if line.field != SseField::Data {
-                output.push_str(&self.scrub_text(line.text));
+                output.push_str(&self.scrub_text(text));
             } else if let Some(data) = data {
                 if preserve {
-                    output.push_str(line.text);
+                    output.push_str(text);
                 } else if wrote_data {
                     continue;
                 } else {
@@ -1510,11 +1522,7 @@ impl Scrubber {
                         .as_str()
                         .filter(|_| original.is_none())
                         .map_or_else(|| data.to_string(), str::to_owned);
-                    let ending = if line.ending.is_empty() {
-                        "\n"
-                    } else {
-                        line.ending
-                    };
+                    let ending = if ending.is_empty() { "\n" } else { ending };
                     for part in text.split('\n') {
                         if wrote_data {
                             output.push_str(ending);
@@ -1525,7 +1533,7 @@ impl Scrubber {
                     }
                 }
             }
-            output.push_str(line.ending);
+            output.push_str(ending);
         }
     }
 
@@ -1538,11 +1546,7 @@ impl Scrubber {
     }
 
     /// Scrub inspected stream events; offsets refer to the original bytes.
-    pub(crate) fn scrub_stream(
-        &mut self,
-        body: PreparedBody,
-        chunk_ends: impl IntoIterator<Item = usize>,
-    ) -> Vec<ScrubbedEvent> {
+    pub(crate) fn scrub_stream(&mut self, body: PreparedBody) -> Vec<ScrubbedEvent> {
         let plain = |end, data| ScrubbedEvent {
             end,
             event: None,
@@ -1575,11 +1579,11 @@ impl Scrubber {
             return vec![plain(body.bytes.len(), body.metadata.value())];
         };
         let mut out = if sse {
-            let events = parse_sse_chunks(text, true, chunk_ends).unwrap_or_default();
+            let mut events = Vec::new();
+            SseFramer::visit_recording(text, |lines, dispatch| {
+                events.extend(self.scrub_sse_event(SseBlock { text, lines }, dispatch, None));
+            });
             events
-                .iter()
-                .filter_map(|event| self.scrub_sse_event(event, None))
-                .collect::<Vec<_>>()
         } else {
             let mut end = 0;
             text.split_inclusive('\n')
@@ -2519,19 +2523,19 @@ fn mask_urls(text: &str, learned: &[LearnedSecret]) -> String {
 }
 
 #[cfg(any(feature = "http", test))]
-enum TextBody<'a> {
+enum TextBody {
     Json(Value),
-    Sse(Vec<SseEvent<'a>>),
+    Sse,
     Form,
     Text,
 }
 
 #[cfg(any(feature = "http", test))]
-fn classify_body(text: &str) -> TextBody<'_> {
+fn classify_body(text: &str) -> TextBody {
     if let Some(json) = canonical_json(text) {
         TextBody::Json(json)
-    } else if let Some(events) = parse_sse(text, false) {
-        TextBody::Sse(events)
+    } else if has_data_field(text) {
+        TextBody::Sse
     } else if is_form(text) {
         TextBody::Form
     } else {
@@ -2579,12 +2583,11 @@ pub(crate) fn stopped_at_frame_boundary<'a>(
 ) -> bool {
     use rig_core::http_client::framing::Framing;
     let headers: Vec<_> = headers.into_iter().collect();
-    let framing = match framed_format(body, &headers, false) {
-        BodyFormat::Sse => Framing::Sse,
-        BodyFormat::JsonLines => Framing::Ndjson,
-        _ => return false,
-    };
-    ends_at_frame_boundary(framing, body)
+    match framed_format(body, &headers, false) {
+        BodyFormat::Sse => true,
+        BodyFormat::JsonLines => ends_at_frame_boundary(Framing::Ndjson, body),
+        _ => false,
+    }
 }
 
 /// How a reply is framed, by its content type alone: an event stream or JSON
@@ -2629,100 +2632,46 @@ pub(crate) fn is_sse(content_type: &str) -> bool {
     media_type(content_type).eq_ignore_ascii_case("text/event-stream")
 }
 
-/// An SSE event with its ending byte offset, metadata and joined data.
-#[derive(Default)]
-pub(crate) struct SseEvent<'a> {
-    pub(crate) end: usize,
-    pub(crate) event: Option<String>,
-    pub(crate) id: Option<String>,
-    pub(crate) data: Option<String>,
-    lines: Vec<SseLine<'a>>,
+// Sniff only the explicit `data:` prefix. Bare `data` dispatches in a
+// declared stream but is not evidence that an untyped body is SSE.
+fn has_data_field(text: &str) -> bool {
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .split(['\r', '\n'])
+        .any(|line| line.starts_with("data:"))
 }
 
-struct SseLine<'a> {
-    prefix: &'a str,
+struct SseBlock<'a> {
     text: &'a str,
-    ending: &'a str,
-    field: SseField,
+    lines: &'a [SseLine],
 }
 
-impl SseEvent<'_> {
-    fn parsed(&mut self, event: rig_core::http_client::framing::SseEvent) {
-        let explicit_type = self.event.as_deref().is_some_and(|name| !name.is_empty());
-        self.event = (explicit_type || event.event != "message").then(|| event.event.into_owned());
-        self.id = (!event.id.is_empty() || self.id.is_some()).then_some(event.id);
-        self.data = Some(event.data);
+impl SseBlock<'_> {
+    fn explicit(&self, field: SseField) -> Option<&str> {
+        let line = self.lines.iter().rfind(|line| line.field == field)?;
+        Some(
+            line.value
+                .clone()
+                .and_then(|range| self.text.get(range))
+                .unwrap_or_default(),
+        )
     }
-}
 
-/// Parse with the same grammar as provider framing, retaining a final tail.
-pub(crate) fn parse_sse(text: &str, content_type_hint: bool) -> Option<Vec<SseEvent<'_>>> {
-    parse_sse_chunks(text, content_type_hint, std::iter::once(text.len()))
-}
+    fn metadata(&self) -> impl Iterator<Item = &str> {
+        self.lines
+            .iter()
+            .filter(|line| line.field != SseField::Data)
+            .filter_map(|line| self.text.get(line.content.clone()))
+    }
 
-pub(crate) fn parse_sse_chunks<'a>(
-    text: &'a str,
-    content_type_hint: bool,
-    chunk_ends: impl IntoIterator<Item = usize>,
-) -> Option<Vec<SseEvent<'a>>> {
-    let mut framer = SseFramer::new();
-    let mut events = Vec::new();
-    let mut event = SseEvent::default();
-    let mut kept = 0;
-    let mut recognized = content_type_hint;
-    let mut absorb = |batch: SseBatch, eof: bool| {
-        // Dispatched events and source lines arrive in the same order. At EOF
-        // the last event can complete without another source line.
-        let mut parsed = batch.events.into_iter().peekable();
-        let mut push_event = |mut event: SseEvent<'a>| {
-            if let Some((parsed, _)) = parsed.next_if(|(_, end)| *end == event.end) {
-                event.parsed(parsed);
-            }
-            events.push(event);
-        };
-        for line in batch.lines {
-            recognized |= line.field == SseField::Data && line.value.is_some();
-            let value = line
-                .value
-                .as_ref()
-                .and_then(|range| text.get(range.clone()))
-                .unwrap_or_default();
-            match line.field {
-                SseField::Event => event.event = Some(value.to_owned()),
-                SseField::Id => event.id = Some(value.to_owned()),
-                _ => {}
-            }
-            event.lines.push(SseLine {
-                prefix: text.get(kept..line.content.start).unwrap_or_default(),
-                text: text.get(line.content.clone()).unwrap_or_default(),
-                ending: text
-                    .get(line.content.end..line.span.end)
-                    .unwrap_or_default(),
-                field: line.field,
-            });
-            kept = line.span.end;
-            event.end = kept;
-            if line.field == SseField::Blank {
-                push_event(std::mem::take(&mut event));
-            }
-        }
-        if eof && !event.lines.is_empty() {
-            push_event(std::mem::take(&mut event));
-        }
-    };
-    let mut start = 0;
-    for end in chunk_ends.into_iter().chain(std::iter::once(text.len())) {
-        let end = end.min(text.len());
-        if end > start {
-            absorb(
-                framer.push_recording(text.as_bytes().get(start..end).unwrap_or_default()),
-                false,
-            );
-            start = end;
+    // CR dispatches immediately, even if LF arrives in a later transport chunk.
+    fn dispatch_end(&self) -> usize {
+        match self.lines.last() {
+            Some(line) if line.field == SseField::Blank => line.span.start + 1,
+            Some(line) => line.span.end,
+            None => 0,
         }
     }
-    absorb(framer.finish_recording(), true);
-    recognized.then_some(events)
 }
 
 /// Valid text and the number of bytes of an incomplete UTF-8 character at EOF.

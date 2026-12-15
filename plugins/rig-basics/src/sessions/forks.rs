@@ -10,6 +10,7 @@ use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_ecs::fork::{ForkAgent, ForkBase, ForkResult, ForkedFrom};
 use rig_ecs::prelude::*;
 use rig_ecs::session_log::{SessionLog, SessionStore};
+#[cfg(test)]
 use rig_harness::harness_protocol::Home;
 use rig_harness::host::cli::Cli;
 use rig_harness::pick::{Highlighted, PickPreview, Picked, Picker};
@@ -47,7 +48,7 @@ impl Plugin for ForksPlugin {
     }
 }
 
-fn saved(world: &mut World, agent: Entity) -> Result<(), SessionError> {
+fn saved(world: &mut World, agent: Entity) -> Result<AgentId, SessionError> {
     let missing = || io::Error::other("the session is not logged or the agent is gone");
     let log = world
         .get_resource::<SessionLog>()
@@ -64,7 +65,7 @@ fn saved(world: &mut World, agent: Entity) -> Result<(), SessionError> {
             .into_iter()
             .map(|change| ConversationChanged { agent, change }),
     );
-    Ok(())
+    Ok(id)
 }
 
 fn snapshots(world: &mut World, agent: Entity) -> Result<Vec<Snapshot>, SessionError> {
@@ -75,26 +76,27 @@ fn snapshots(world: &mut World, agent: Entity) -> Result<Vec<Snapshot>, SessionE
     let mut members: Vec<_> = agents
         .iter(world)
         .filter(|(_, id, from)| tree::family(id, *from) == family)
-        .map(|(entity, id, _)| (id.0.clone(), entity))
+        .map(|(entity, id, _)| (&id.0, entity))
         .collect();
     // Prefer cuts in the shown branch when multiple logs hold the same node.
     members.sort_by(|a, b| (a.1 != agent, a).cmp(&(b.1 != agent, b)));
+    let members: Vec<_> = members.into_iter().map(|(_, entity)| entity).collect();
     let store = world
         .get_resource::<SessionStore>()
         .cloned()
         .ok_or_else(missing)?;
-    let mut snapshots = Vec::new();
-    for (id, entity) in members {
-        saved(world, entity)?;
+    let mut snapshots = Vec::with_capacity(members.len());
+    for entity in members {
+        let id = saved(world, entity)?;
         let live = world.get::<Conversation>(entity).ok_or_else(missing)?;
         snapshots.push(Snapshot {
             entity,
             base: world.get::<ForkBase>(entity).cloned(),
             from: world.get::<ForkedFrom>(entity).cloned(),
             live: live.0.clone(),
-            history: history(&*store.0, &id)?,
-            archives: summarized_in_log(&*store.0, &id)?,
-            id: AgentId(id),
+            history: history(&*store.0, &id.0)?,
+            archives: summarized_in_log(&*store.0, &id.0)?,
+            id,
         });
     }
     Ok(snapshots)
@@ -178,9 +180,7 @@ fn preview(
 }
 
 fn label(world: &mut World, agent: Entity, tree: &Tree, input: &str) {
-    let (first, rest) = input
-        .split_once(char::is_whitespace)
-        .map_or((input, ""), |pair| pair);
+    let (first, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     let (id, text) = first.parse::<MessageId>().map_or_else(
         |_| {
             (
@@ -326,10 +326,10 @@ fn allowed(world: &mut World, plan: &Plan) -> bool {
 }
 
 fn offer(world: &mut World, mut plan: Plan) {
-    if !allowed(world, &plan) {
-        return;
-    }
     if !plan.abandoned.is_empty() && world.get::<Connection>(plan.action.source()).is_some() {
+        if !allowed(world, &plan) {
+            return;
+        }
         let mut picker = Picker::new("Switch branches?").for_agent(plan.old);
         picker.items = ["Switch without summary", "Summarize abandoned branch"]
             .into_iter()
@@ -362,19 +362,18 @@ fn execute(world: &mut World, plan: Plan) {
     if !allowed(world, &plan) {
         return;
     }
-    let (cut, draft) = match &plan.action {
+    let cut = match &plan.action {
         Selection::SwitchToExistingTip(agent) => {
-            switched(world, *agent, plan, None);
+            switched(world, *agent, plan);
             return;
         }
-        Selection::BranchAfter { cut } => (*cut, None),
-        Selection::RewindUser { cut, draft } => (*cut, Some(draft.clone())),
+        Selection::Branch { cut, .. } => *cut,
         Selection::NotAtBoundary {
             fallback_target,
             notice,
         } => {
             world.write_message(Notice::info(plan.old, *notice));
-            (*fallback_target, None)
+            *fallback_target
         }
     };
     world
@@ -392,10 +391,10 @@ fn execute(world: &mut World, plan: Plan) {
                 match result {
                     Ok(target) => {
                         let target = *target;
-                        let (plan, draft) = (plan.clone(), draft.clone());
+                        let plan = plan.clone();
                         commands.queue(move |world: &mut World| {
                             if allowed(world, &plan) {
-                                switched(world, target, plan, draft);
+                                switched(world, target, plan);
                             } else {
                                 world.trigger(Retire { entity: target });
                             }
@@ -410,13 +409,16 @@ fn execute(world: &mut World, plan: Plan) {
         );
 }
 
-fn switched(world: &mut World, target: Entity, plan: Plan, draft: Option<String>) {
+fn switched(world: &mut World, target: Entity, plan: Plan) {
     let old = plan.old;
     if target == old {
         return;
     }
     show(target, &mut world.commands());
-    if let Some(text) = draft {
+    if let Selection::Branch {
+        draft: Some(text), ..
+    } = plan.action
+    {
         world.write_message(Recalled {
             agent: target,
             text,
@@ -506,44 +508,35 @@ fn fork(In(args): In<CommandArgs>, mut commands: Commands) {
     });
 }
 
+fn setting<T: TypePath + serde::Serialize>(
+    keys: Option<&SavedKeys>,
+    value: Option<&T>,
+) -> io::Result<Option<(String, serde_json::Value)>> {
+    let Some(value) = value else { return Ok(None) };
+    let path = T::type_path();
+    let key = keys.and_then(|keys| keys.key(path)).unwrap_or(path);
+    Ok(Some((key.to_owned(), serde_json::to_value(value)?)))
+}
+
 fn extract(
     world: &mut World,
     agent: Entity,
     through: Option<MessageId>,
 ) -> Result<rig_harness::harness_protocol::SessionId, SessionError> {
-    saved(world, agent)?;
+    let id = saved(world, agent)?;
     let missing = || io::Error::other("source agent or session store is unavailable");
     let source = world.get_resource::<SessionStore>().ok_or_else(missing)?;
-    let id = world.get::<AgentId>(agent).ok_or_else(missing)?;
     let opener = world.get_resource::<StoreOpener>().ok_or_else(missing)?;
     let keys = world.get_resource::<SavedKeys>();
-    let key = |path: &str| {
-        keys.and_then(|keys| keys.key(path))
-            .map_or_else(|| path.to_owned(), str::to_owned)
-    };
-    let mut settings = std::collections::BTreeMap::new();
-    if let Some(value) = world.get::<ModelChoice>(agent) {
-        settings.insert(
-            key(ModelChoice::type_path()),
-            serde_json::to_value(value).map_err(io::Error::from)?,
-        );
-    }
-    if let Some(value) = world.get::<ReasoningSetting>(agent) {
-        settings.insert(
-            key(ReasoningSetting::type_path()),
-            serde_json::to_value(value).map_err(io::Error::from)?,
-        );
-    }
-    if let Some(value) = world.get::<SystemPrompt>(agent) {
-        settings.insert(
-            key(SystemPrompt::type_path()),
-            serde_json::to_value(value).map_err(io::Error::from)?,
-        );
-    }
-    let home = world
-        .get_resource::<RigHome>()
-        .map_or_else(Home::from_env, |home| home.0.clone());
-    let (session_id, paths) = home.new_session()?;
+    let settings = [
+        setting(keys, world.get::<ModelChoice>(agent))?,
+        setting(keys, world.get::<ReasoningSetting>(agent))?,
+        setting(keys, world.get::<SystemPrompt>(agent))?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let (session_id, paths) = RigHome::of(world).new_session()?;
     let result = (|| {
         let destination = opener.open(&paths)?;
         rig_memory::fork::extract(

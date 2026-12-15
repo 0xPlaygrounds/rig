@@ -29,6 +29,8 @@
 //! inherits the variables as the child got them. An amount that is not a
 //! number allows nothing.
 
+use std::fmt::Write as _;
+
 use bevy_log::warn;
 use rig_core::completion::{UsageTotals, tokens_label};
 use rig_harness::prelude::*;
@@ -122,25 +124,30 @@ impl Limit {
             true if spent.unpriced > 0 => ("/", " ", "+"),
             true => ("/", " ", ""),
         };
-        let usd = self
-            .usd
-            .map(|usd| format!("${:.2}{more}{of}${usd:.2}", spent.cost));
-        let tokens = self.tokens.map(|tokens| {
+        let mut text = String::new();
+        if let Some(usd) = self.usd {
+            let _ = write!(text, "${:.2}{more}{of}${usd:.2}", spent.cost);
+        }
+        if let Some(tokens) = self.tokens {
+            if self.usd.is_some() {
+                text.push_str(and);
+            }
             let used = tokens_label(spent.total_tokens());
-            format!("{used}{of}{} tokens", tokens_label(tokens))
-        });
-        usd.into_iter().chain(tokens).collect::<Vec<_>>().join(and)
+            let _ = write!(text, "{used}{of}{} tokens", tokens_label(tokens));
+        }
+        text
     }
 
     /// The variables that hand it down, of those it sets, as `the limit in
     /// RIG_BUDGET_TOKENS` or `the limits in RIG_BUDGET_USD and
     /// RIG_BUDGET_TOKENS`.
     fn variables(&self) -> String {
-        let usd = self.usd.map(|_| USD_VARIABLE);
-        let tokens = self.tokens.map(|_| TOKENS_VARIABLE);
-        let names: Vec<&str> = usd.into_iter().chain(tokens).collect();
-        let limits = if names.len() > 1 { "limits" } else { "limit" };
-        format!("the {limits} in {}", names.join(" and "))
+        match (self.usd, self.tokens) {
+            (Some(_), Some(_)) => format!("the limits in {USD_VARIABLE} and {TOKENS_VARIABLE}"),
+            (Some(_), None) => format!("the limit in {USD_VARIABLE}"),
+            (None, Some(_)) => format!("the limit in {TOKENS_VARIABLE}"),
+            (None, None) => String::new(),
+        }
     }
 
     /// Whether 80% of it is spent.
@@ -354,21 +361,23 @@ fn budget(
 ) {
     let spent = &spending.0.total;
     let unknown = not_known(&stopped, &helpers);
-    let words: Vec<&str> = args.args.split_whitespace().collect();
+    let mut words = args.args.split_whitespace();
+    let amount = words.next();
     let positive = |usd: &f64| usd.is_finite() && *usd > 0.0;
-    let set = match words.as_slice() {
-        [] => Some(budget.0),
-        ["off"] => Some(Limit::default()),
-        [amount] => {
-            (amount.trim_start_matches('$').parse().ok().filter(positive)).map(|usd| Limit {
+    let set = match (amount, words.next(), words.next()) {
+        (None, _, _) => Some(budget.0),
+        (Some("off"), None, _) => Some(Limit::default()),
+        (Some(amount), None, _) => (amount.trim_start_matches('$').parse().ok().filter(positive))
+            .map(|usd| Limit {
                 usd: Some(usd),
+                ..budget.0
+            }),
+        (Some(amount), Some("tokens"), None) => {
+            (tokens(amount).filter(|tokens| *tokens > 0)).map(|tokens| Limit {
+                tokens: Some(tokens),
                 ..budget.0
             })
         }
-        [amount, "tokens"] => (tokens(amount).filter(|tokens| *tokens > 0)).map(|tokens| Limit {
-            tokens: Some(tokens),
-            ..budget.0
-        }),
         _ => None,
     };
     let Some(limit) = set else {
@@ -380,7 +389,7 @@ fn budget(
         return;
     };
     budget.set_if_neq(Budget(limit));
-    if !words.is_empty() {
+    if amount.is_some() {
         accepted.set_if_neq(Accepted(unknown));
     }
     let mut text = if limit == Limit::default() {
@@ -391,7 +400,7 @@ fn budget(
     if handed.0 != Limit::default() {
         let used = handed.0.against(spent, false);
         let variables = handed.0.variables();
-        text.push_str(&format!(" Against {variables}: {used} spent."));
+        let _ = write!(text, " Against {variables}: {used} spent.");
     }
     let bounded = limit.lower(handed.0);
     if let Some(note) = unknown_note(bounded, unknown, &accepted) {
@@ -399,11 +408,12 @@ fn budget(
         text.push_str(&note);
     }
     if bounded.usd.is_some() && spent.unpriced > 0 {
-        text.push_str(&format!(
+        let _ = write!(
+            text,
             " {} of {} calls had no price, such as a subscription model's, and are not in \
              the dollars: /budget 500000 tokens counts them.",
             spent.unpriced, spent.calls
-        ));
+        );
     }
     notices.write(Notice::info(args.agent, text));
 }

@@ -16,12 +16,12 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use super::chat::PLAN;
-use crate::completion::{FinishReason, Usage, token_sum};
+use crate::completion::{FinishReason, Usage};
 use crate::error::ProviderError;
 use crate::json_utils::{Lenient, is_whole_object};
-use crate::message::{Source, SourceLocation, ToolName};
-use crate::operation::{Block, CallFragment, Completion, Finish};
-use crate::providers::internal::wire;
+use crate::message::{Source, SourceLocation};
+use crate::operation::{Block, Completion, Finish};
+use crate::providers::internal::{chat, wire};
 use crate::wire::document::{list, slot};
 use crate::wire::reply::Note;
 use crate::wire::{Decoder, Flow, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
@@ -90,6 +90,11 @@ impl ChatEvent {
     fn message(&self) -> &Value {
         self.fields.at("/delta/message").unwrap_or(&Value::Null)
     }
+
+    fn take_start(&mut self, key: &str) -> Option<Map<String, Value>> {
+        let message = self.fields.get_mut("delta")?.get_mut("message")?;
+        Some(std::mem::take(message.get_mut(key)?.as_object_mut()?))
+    }
 }
 
 /// An open block, or the citation target left after it closes.
@@ -113,16 +118,32 @@ pub struct ChatDecoder {
 }
 
 impl ChatDecoder {
-    /// Open the content part at `index` as Cohere states it.
-    fn content(
+    /// Open a content part or call and return its checked wire index.
+    fn start(
         &mut self,
-        index: usize,
-        part: Map<String, Value>,
+        base: usize,
+        offset: usize,
+        fields: Map<String, Value>,
         out: &mut Out<'_, Completion>,
-    ) -> Result<(), ProviderError> {
-        let index = checked(index)?;
-        let part = Value::Object(part);
-        let (kind, block, key) = match part.str("type") {
+    ) -> Result<usize, ProviderError> {
+        // The plan is whole once the calls it plans begin.
+        if base == CALLS && matches!(self.blocks.get(&PLAN_INDEX), Some(Kind::Plan)) {
+            self.stop(PLAN_INDEX, out)?;
+        }
+        let index = base + checked(offset)?;
+        let item = Value::Object(fields);
+        if base == CALLS {
+            let arguments = item
+                .at("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            chat::open_call(out, index, item, |item| item.get("function")?.str("name"))?;
+            out.push(index, &arguments)?;
+            self.blocks.insert(index, Kind::Call(arguments));
+            return Ok(index);
+        }
+        let (kind, block, key) = match item.str("type") {
             Some("text") | None => (Kind::Text, Block::Text, "text"),
             Some("thinking") => (
                 Kind::Thinking,
@@ -131,10 +152,11 @@ impl ChatDecoder {
             ),
             Some(_) => (Kind::Opaque, Block::Opaque { replay: true }, ""),
         };
-        let text = part.str(key).unwrap_or_default().to_owned();
+        let text = item.str(key).unwrap_or_default().to_owned();
         self.blocks.insert(index, kind);
-        out.open(index, block, part)?;
-        out.push(index, &text)
+        out.open(index, block, item)?;
+        out.push(index, &text)?;
+        Ok(index)
     }
 
     /// A delta extends both the live block and its replay item. A plan has
@@ -201,57 +223,15 @@ impl ChatDecoder {
         })
     }
 
-    /// Open the tool call at `index` from its stated id, name and the
-    /// arguments it opens with.
-    fn call(
-        &mut self,
-        index: usize,
-        call: Map<String, Value>,
-        out: &mut Out<'_, Completion>,
-    ) -> Result<(), ProviderError> {
-        // The plan is whole once the calls it plans begin.
-        if matches!(self.blocks.get(&PLAN_INDEX), Some(Kind::Plan)) {
-            self.stop(PLAN_INDEX, out)?;
-        }
-        let index = CALLS + checked(index)?;
-        let item = Value::Object(call);
-        let id = item.str("id").unwrap_or_default();
-        let arguments = item
-            .at("/function/arguments")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        match ToolName::new(
-            item.at("/function/name")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        ) {
-            Ok(name) => {
-                let id = out.call_id(id);
-                out.open(index, Block::Call { id, name }, item)?;
-            }
-            // A nameless call: the writer drops it with a warning.
-            Err(_) => out.fragment(
-                Some(index),
-                CallFragment {
-                    id: Some(id),
-                    ..CallFragment::default()
-                },
-            )?,
-        }
-        out.push(index, &arguments)?;
-        self.blocks.insert(index, Kind::Call(arguments));
-        Ok(())
-    }
-
     /// A stream appends one citation. A whole reply can replace a block's
     /// citations together, editing the closed item only once.
     fn cite(
         &self,
-        citations: &[Value],
+        citations: impl ExactSizeIterator<Item = Value>,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
         let mut batched: BTreeMap<usize, (Vec<WireCitation>, Vec<Value>)> = BTreeMap::new();
+        let single = citations.len() == 1;
         for citation in citations {
             let index = if citation.str("type") == Some("PLAN") {
                 PLAN_INDEX
@@ -265,22 +245,22 @@ impl ChatDecoder {
                 continue;
             };
             let cited = match kind {
-                Kind::Text | Kind::Closed { text: true } => citation_of(citation),
+                Kind::Text | Kind::Closed { text: true } => citation_of(&citation),
                 _ => None,
             };
-            if citations.len() == 1 {
+            if single {
                 if let Some(cited) = cited {
                     out.cite(index, cited);
                 }
                 return out.edit(index, |item| {
                     if let Some(raw) = list(item, "citations") {
-                        raw.push(citation.clone());
+                        raw.push(citation);
                     }
                 });
             }
             let (wired, raw) = batched.entry(index).or_default();
             wired.extend(cited);
-            raw.push(citation.clone());
+            raw.push(citation);
         }
         for (index, (wired, raw)) in batched {
             if !wired.is_empty() {
@@ -378,7 +358,7 @@ impl ChatDecoder {
         Ok(out.end(Finish {
             usage,
             reason: reason.map(finish_of),
-            response_id: self.message_id.clone(),
+            response_id: self.message_id.take(),
             model: None,
             error,
         }))
@@ -406,23 +386,15 @@ impl ChatDecoder {
             self.stop(PLAN_INDEX, &mut out)?;
         }
         // A part or call that is not an object states nothing to keep.
-        if let Some(Value::Array(parts)) = message.get_mut("content") {
-            for (index, part) in parts.drain(..).enumerate() {
-                if let Value::Object(part) = part {
-                    self.content(index, part, &mut out)?;
+        for (key, base) in [("content", 0), ("tool_calls", CALLS)] {
+            for (index, item) in chat::take_array(&mut message, key).enumerate() {
+                if let Value::Object(fields) = item {
+                    let index = self.start(base, index, fields, &mut out)?;
                     self.stop(index, &mut out)?;
                 }
             }
         }
-        if let Some(Value::Array(calls)) = message.get_mut("tool_calls") {
-            for (index, call) in calls.drain(..).enumerate() {
-                if let Value::Object(call) = call {
-                    self.call(index, call, &mut out)?;
-                    self.stop(CALLS + index, &mut out)?;
-                }
-            }
-        }
-        self.cite(message.arr("citations"), &mut out)?;
+        self.cite(chat::take_array(&mut message, "citations"), &mut out)?;
         self.end(&reply, None, out)
     }
 }
@@ -481,9 +453,9 @@ fn citation_of(citation: &Value) -> Option<WireCitation> {
 /// output, which leave out the tokens Cohere adds and does not bill.
 /// `None` unless both are reported.
 fn billed_of(usage: Option<&Value>) -> Option<Usage> {
-    let count = |pointer: &str| usage?.at(pointer)?.as_u64_lenient();
-    let input = count("/billed_units/input_tokens")?;
-    let output = count("/billed_units/output_tokens")?;
+    let billed = usage?.get("billed_units")?;
+    let input = billed.u64("input_tokens")?;
+    let output = billed.u64("output_tokens")?;
     Some(Usage::new().input_tokens(input).output_tokens(output))
 }
 
@@ -491,21 +463,18 @@ fn billed_of(usage: Option<&Value>) -> Option<Usage> {
 /// else the `billed_units`, with `cached_tokens` among the input; an error
 /// when their sum overflows.
 fn usage_of(usage: Option<&Value>) -> Result<Usage, ProviderError> {
-    let count = |pointer: &str| usage?.at(pointer)?.as_u64_lenient();
-    let input = count("/tokens/input_tokens").or_else(|| count("/billed_units/input_tokens"));
-    let output = count("/tokens/output_tokens").or_else(|| count("/billed_units/output_tokens"));
-    let total = input
-        .zip(output)
-        .map(|(input, output)| token_sum([input, output]))
-        .transpose()?;
-    Ok(Usage {
-        input_tokens: input,
-        output_tokens: output,
-        cached_input_tokens: count("/cached_tokens"),
-        cache_creation_input_tokens: None,
-        reasoning_tokens: count("/tokens/reasoning_tokens"),
-        total_tokens: total,
-        tool_use_prompt_tokens: None,
+    let usage = usage.unwrap_or(&Value::Null);
+    let tokens = usage.get("tokens").unwrap_or(&Value::Null);
+    let count = |key| {
+        tokens
+            .u64(key)
+            .or_else(|| usage.get("billed_units")?.u64(key))
+    };
+    chat::with_total(Usage {
+        input_tokens: count("input_tokens"),
+        output_tokens: count("output_tokens"),
+        cached_input_tokens: usage.u64("cached_tokens"),
+        reasoning_tokens: tokens.u64("reasoning_tokens"),
         ..Usage::default()
     })
 }
@@ -540,32 +509,31 @@ impl Decoder<Completion> for ChatDecoder {
 
     fn decode(
         &mut self,
-        event: ChatEvent,
+        mut event: ChatEvent,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        let message = event.message();
-        let field = |key: &str| message.get(key).unwrap_or(&Value::Null);
+        let field = |key: &str| event.message().get(key).unwrap_or(&Value::Null);
         match event.kind() {
             "" => return self.whole(event.fields, out),
             "message-start" => self.message_id = event.fields.str("id").map(str::to_owned),
             "content-start" => {
-                let part = field("content").as_object().cloned().unwrap_or_default();
-                self.content(event.index()?, part, &mut out)?;
+                let part = event.take_start("content").unwrap_or_default();
+                self.start(0, event.index()?, part, &mut out)?;
             }
             "content-delta" => self.grow(event.index()?, field("content"), &mut out)?,
             "content-end" => self.stop(event.index()?, &mut out)?,
-            "tool-plan-delta" => self.grow(PLAN_INDEX, message, &mut out)?,
+            "tool-plan-delta" => self.grow(PLAN_INDEX, event.message(), &mut out)?,
             "tool-call-start" => {
-                let call = field("tool_calls").as_object().cloned().unwrap_or_default();
-                self.call(event.index()?, call, &mut out)?;
+                let call = event.take_start("tool_calls").unwrap_or_default();
+                self.start(CALLS, event.index()?, call, &mut out)?;
             }
             "tool-call-delta" => {
                 self.grow(CALLS + event.index()?, field("tool_calls"), &mut out)?
             }
             "tool-call-end" => self.stop(CALLS + event.index()?, &mut out)?,
             "citation-start" => {
-                if let Some(citation) = message.get("citations").filter(|value| value.is_object()) {
-                    self.cite(std::slice::from_ref(citation), &mut out)?;
+                if let Some(citation) = event.take_start("citations") {
+                    self.cite(std::iter::once(Value::Object(citation)), &mut out)?;
                 }
             }
             "message-end" => {
