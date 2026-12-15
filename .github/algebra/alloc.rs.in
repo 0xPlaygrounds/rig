@@ -88,3 +88,29 @@ async fn matched_requests() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn stored_continuation_projection() {
+    use rig_core::completion::{CompletionRequest, ReplayTarget};
+    use rig_core::providers::openai::{OpenAIConfig, responses_api::wire::Responses};
+
+    let wire = Responses::new(OpenAIConfig::new("test-key"), "gpt-5.4");
+    for (name, raw, present) in [
+        ("none", json!({}), false),
+        ("early", json!({"previous_response_id":"r"}), true),
+        ("null", json!({"input":null}), false),
+        ("empty", json!({"input":[]}), true),
+        ("large", json!({"input":["x".repeat(65536)]}), true),
+    ] {
+        let mut request = CompletionRequest::new("test");
+        request.additional_params = Some(raw);
+        assert_eq!(wire.continues_stored(&request), present);
+        for trial in 0..3 {
+            let before = ALLOCATED.get();
+            let actual = wire.continues_stored(std::hint::black_box(&request));
+            let bytes = ALLOCATED.get() - before;
+            assert_eq!(actual, present);
+            println!("presence {name} {trial} {bytes}");
+        }
+    }
+}
