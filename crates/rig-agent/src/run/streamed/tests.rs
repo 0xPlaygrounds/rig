@@ -356,7 +356,7 @@ fn an_invalid_end_in_read_ahead_still_reserves_its_earlier_peer() {
     let mut asm = assembler();
     let mut ahead = VecDeque::from([end(5), end(1)]);
     assert!(asm.ingest(end(u32::MAX)).expect("last end").is_break());
-    let first = asm.partial_with_buffered(&reply, ahead.iter());
+    let first = asm.partial_with_buffered(Cow::Owned(reply.clone()), ahead.iter());
     assert_eq!(first.content, [middle.clone(), later.clone(), typo.clone()]);
     ignore_pending(&mut asm);
     assert!(
@@ -364,7 +364,7 @@ fn an_invalid_end_in_read_ahead_still_reserves_its_earlier_peer() {
             .expect("second end")
             .is_break()
     );
-    let second = asm.partial_with_buffered(&reply, ahead.iter());
+    let second = asm.partial_with_buffered(Cow::Owned(reply.clone()), ahead.iter());
     assert_eq!(second.head, reply.continued(Vec::new()));
     assert_eq!(second.content, [middle, typo, later]);
     assert!(second.pending_tool_calls.is_empty());

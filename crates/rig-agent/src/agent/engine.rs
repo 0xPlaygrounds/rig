@@ -1,6 +1,7 @@
 //! Shared agent drive loop, tool dispatch, and turn settlement. The engine
 //! advances the sans-I/O [`AgentRun`] with unary or streamed model replies.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::{
@@ -347,11 +348,10 @@ pub(super) fn drive_agent(
                                         Ok(ControlFlow::Break(invalid)) => {
                                             // A rejected end can still be a cut-off proposal. Look only
                                             // through immediately available items, retaining their order.
-                                            while !matches!(ahead.back(), Some(None)) {
-                                                match futures::FutureExt::now_or_never(stream.next()) {
-                                                    Some(item) => ahead.push_back(item),
-                                                    None => break,
-                                                }
+                                            while !matches!(ahead.back(), Some(None))
+                                                && let Some(item) = futures::FutureExt::now_or_never(stream.next())
+                                            {
+                                                ahead.push_back(item);
                                             }
                                             let partial = stream.partial();
                                             let cut = matches!(ahead.back(), Some(None))
@@ -360,8 +360,7 @@ pub(super) fn drive_agent(
                                                 assembler.keep_pending_cut_off()
                                             } else {
                                                 let partial = assembler.partial_with_buffered(
-                                                    &partial,
-                                                    ahead.iter().flatten().filter_map(|item| item.as_ref().ok()),
+                                                    Cow::Owned(partial), ahead.iter().flatten().flatten(),
                                                 );
                                                 let action = if has_hooks {
                                                     let context = run.streamed_invalid_tool_call_context(&partial, &invalid);
@@ -399,7 +398,11 @@ pub(super) fn drive_agent(
                                 let Some(assembler) = assembler else { break 'attempt None };
                                 let turn = assembler.finish(response);
                                 last_response_id = response.response_id().map(str::to_owned);
-                                last_final_choice = std::mem::replace(&mut response.choice, turn.choice.clone());
+                                last_final_choice = std::mem::take(&mut response.choice);
+                                // Only hooks and content telemetry read the scope's resolved choice.
+                                if has_hooks || runner.config.record_telemetry_content {
+                                    response.choice = turn.choice.clone();
+                                }
                                 if let Err(err) = run.streamed_turn(turn) {
                                     break 'attempt Some(err);
                                 }
