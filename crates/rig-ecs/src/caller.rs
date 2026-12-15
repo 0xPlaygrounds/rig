@@ -160,7 +160,11 @@ impl AgentCaller {
     /// How the turn that answered `request` ended: the first turn of its
     /// agent to end once the request was sent, which reads it before it
     /// ends. Resolves at once when that turn already ended. The outcome is
-    /// kept for one `reply`; another for the same request fails.
+    /// kept for one `reply`; another for the same request fails with
+    /// [`CallerError::RequestNotFound`]. Pending calls get the first chance
+    /// in dispatch order. A dropped receiver skips its chance. After the
+    /// turn ends, dispatching a read consumes the stored outcome even if
+    /// the receiver was dropped.
     pub async fn reply(&self, request: RequestId) -> Result<TurnOutcome, CallerError> {
         self.ask(|answer| Job::Reply(request, answer)).await
     }
@@ -369,6 +373,7 @@ fn end_replies(
     turns: Query<(&TurnOutcome, &ForAgent)>,
     work: Query<&AgentWork>,
     mut receipts: Query<&mut Receipt>,
+    mut commands: Commands,
 ) {
     let Ok((outcome, &ForAgent(agent))) = turns.get(settled.entity) else {
         return;
@@ -376,14 +381,25 @@ fn end_replies(
     let Ok(work) = work.get(agent) else {
         return;
     };
-    for receipt in work.iter() {
-        let Ok(mut receipt) = receipts.get_mut(receipt) else {
+    for entity in work.iter() {
+        let Ok(mut receipt) = receipts.get_mut(entity) else {
             continue;
         };
-        if let ReplyState::Waiting(waiting) = &mut receipt.state {
-            for answer in waiting.drain(..) {
-                answer.send(Ok(outcome.clone())).ok();
+        let ReplyState::Waiting(waiting) = &mut receipt.state else {
+            continue;
+        };
+        // Skipping canceled calls saves the clone. Only send can decide the race.
+        let mut waiting = std::mem::take(waiting)
+            .into_iter()
+            .filter(|answer| !answer.is_canceled());
+        if waiting.any(|answer| answer.send(Ok(outcome.clone())).is_ok()) {
+            commands.entity(entity).try_despawn();
+            for answer in waiting {
+                answer
+                    .send(Err(CallerError::RequestNotFound(receipt.request.clone())))
+                    .ok();
             }
+        } else {
             receipt.state = ReplyState::Ended(outcome.clone());
         }
     }
