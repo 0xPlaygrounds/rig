@@ -1,0 +1,538 @@
+diff --git a/README.md b/README.md
+index c50ccc85f..c688b163e 100644
+--- a/README.md
++++ b/README.md
+@@ -137,7 +137,7 @@ model line becomes
+ `Anthropic::from_env()?.completion(anthropic::CLAUDE_SONNET_5_5)`. The agent
+ and the tool stay as they are.
+
+-- Prepare documents with `EmbeddingBatch::new(documents)?`, then call `batch.embed(model).await?`. Extraction errors are local and send no requests.
++- Prepare documents with `EmbeddingBatch::new(documents)?`. Extraction errors are local and send no requests. Use `batch.in_memory_index(model).await?` for a searchable index with automatic IDs or `batch.in_memory_index_with_id(model, |doc| doc.id.clone()).await?` for custom IDs. Both reuse the model for queries. For separate document and query models or another store, get the vectors with `batch.embed(model).await?`.
+ - A dozen vector stores behind one interface. Pass `rig::vector_store::VectorSearchRequest::new("guide", 5)` to `top_n_ids` for the five nearest matches.
+ - `.tool(...)` queues typed tools, runtime callbacks or existing registrations. The builder registers them at `.build()` or `.prompt(...)`. [`DynamicTool::typed`](examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
+ - Import `rig::ModelExt` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Use `model.instruct(system).prompt(input).await?` for one agent run or `model.instruct(system).build()` for reuse. Use `.prompt(input).stream()` for tool events and retry boundaries.
+diff --git a/crates/rig-core/README.md b/crates/rig-core/README.md
+index c107842be..779bb3ed6 100644
+--- a/crates/rig-core/README.md
++++ b/crates/rig-core/README.md
+@@ -146,6 +146,11 @@ Rig supports the following LLM providers out of the box:
+ The built-in `rig_core::vector_store::in_memory_store::InMemoryVectorStore`
+ stores serializable documents without requiring `Eq` or `Default`. Its custom
+ ID callbacks accept closures that capture and mutate application state.
++When the same model embeds documents and queries, use
++`batch.in_memory_index(model).await?` for automatic IDs or
++`batch.in_memory_index_with_id(model, |doc| doc.id.clone()).await?` for custom IDs.
++For asymmetric encoders, build the store from `batch.embed(document_model).await?`
++and call `store.index(query_model)`.
+
+ Backends that can share a query between full and ID-only searches can implement
+ `ProjectedIndex`. Select fields with `SearchProjection::WITH_DOCUMENT` and pass
+diff --git a/crates/rig-core/src/embeddings/batch.rs b/crates/rig-core/src/embeddings/batch.rs
+index 983b3f0f5..f23522020 100644
+--- a/crates/rig-core/src/embeddings/batch.rs
++++ b/crates/rig-core/src/embeddings/batch.rs
+@@ -16,14 +16,17 @@
+ use std::cmp::max;
+
+ use futures::{StreamExt, stream};
++use serde::Serialize;
+
+ use crate::driver::DynModel;
+ use crate::embeddings::{Embed, EmbedError, Embedding, EmbeddingResponse, to_texts};
+ use crate::error::ProviderError;
+ use crate::operation::Embedding as EmbeddingOp;
++use crate::vector_store::in_memory_store::{InMemoryVectorIndex, InMemoryVectorStore};
++use crate::wasm_compat::WasmCompatSend;
+
+ /// Documents and their text fragments in insertion order, prepared without a model.
+-#[must_use = "call embed to send this batch to an embedding model"]
++#[must_use = "embed or index this batch to send it to an embedding model"]
+ pub struct EmbeddingBatch<T> {
+     documents: Vec<(T, usize)>,
+     texts: Vec<String>,
+@@ -66,43 +69,78 @@ impl<T: Embed> EmbeddingBatch<T> {
+     pub fn embed(
+         self,
+         model: impl Into<DynModel<EmbeddingOp>>,
+-    ) -> impl Future<Output = Result<Vec<(T, Vec<Embedding>)>, ProviderError>>
+-    + crate::wasm_compat::WasmCompatSend
++    ) -> impl Future<Output = Result<Vec<(T, Vec<Embedding>)>, ProviderError>> + WasmCompatSend
+     where
+-        T: crate::wasm_compat::WasmCompatSend,
++        T: WasmCompatSend,
+     {
+         let model = model.into();
+-        async move {
+-            use stream::TryStreamExt;
+-            let Self { documents, texts } = self;
+-            if let Some(index) = documents.iter().position(|(_, len)| *len == 0) {
+-                return Err(ProviderError::Response(format!(
+-                    "document {index} produced no text to embed, so it has no \
++        async move { Ok(self.pairs(&model).await?.collect()) }
++    }
++
++    async fn pairs(
++        self,
++        model: &DynModel<EmbeddingOp>,
++    ) -> Result<impl Iterator<Item = (T, Vec<Embedding>)>, ProviderError> {
++        use stream::TryStreamExt;
++        let Self { documents, texts } = self;
++        if let Some(index) = documents.iter().position(|(_, len)| *len == 0) {
++            return Err(ProviderError::Response(format!(
++                "document {index} produced no text to embed, so it has no \
+                      embeddings to return; an empty collection in an `#[embed]` \
+                      field embeds nothing"
+-                )));
+-            }
+-            // Batches finish in any order; numbering them keeps a document that
+-            // spans batches in order. Every reply holds one embedding per text.
+-            let model = &model;
+-            let max_documents = max(1, model.capabilities().max_documents);
+-            let mut batches: Vec<(usize, Vec<Embedding>)> = stream::iter(texts)
+-                .chunks(max_documents)
+-                .enumerate()
+-                .map(|(at, batch)| async move {
+-                    let response: EmbeddingResponse = model.call(batch).await?;
+-                    Ok::<_, ProviderError>((at, response.embeddings))
+-                })
+-                .buffer_unordered(max(1, 1024 / max_documents))
+-                .try_collect()
+-                .await?;
+-            batches.sort_unstable_by_key(|(at, _)| *at);
+-            let mut embeddings = batches.into_iter().flat_map(|(_, batch)| batch);
++            )));
++        }
++        // Batches finish in any order; numbering them keeps a document that
++        // spans batches in order. Every reply holds one embedding per text.
++        let max_documents = max(1, model.capabilities().max_documents);
++        let mut batches: Vec<(usize, Vec<Embedding>)> = stream::iter(texts)
++            .chunks(max_documents)
++            .enumerate()
++            .map(|(at, batch)| async move {
++                let response: EmbeddingResponse = model.call(batch).await?;
++                Ok::<_, ProviderError>((at, response.embeddings))
++            })
++            .buffer_unordered(max(1, 1024 / max_documents))
++            .try_collect()
++            .await?;
++        batches.sort_unstable_by_key(|(at, _)| *at);
++        let mut embeddings = batches.into_iter().flat_map(|(_, batch)| batch);
+
+-            Ok(documents
+-                .into_iter()
+-                .map(|(doc, len)| (doc, embeddings.by_ref().take(len).collect()))
+-                .collect())
++        Ok(documents
++            .into_iter()
++            .map(move |(doc, len)| (doc, embeddings.by_ref().take(len).collect())))
++    }
++}
++
++impl<T: Embed + Serialize + WasmCompatSend> EmbeddingBatch<T> {
++    /// Embed this batch and use the same model for in-memory search.
++    /// Assigns IDs `doc0`, `doc1`, ... in input order. Returns the errors of
++    /// [`Self::embed`]. For separate document and query models, use
++    /// [`Self::embed`] followed by [`InMemoryVectorStore::index`].
++    pub fn in_memory_index(
++        self,
++        model: impl Into<DynModel<EmbeddingOp>>,
++    ) -> impl Future<Output = Result<InMemoryVectorIndex<T>, ProviderError>> + WasmCompatSend {
++        let model = model.into();
++        async move {
++            let store = InMemoryVectorStore::from_documents(self.pairs(&model).await?);
++            Ok(store.index(model))
++        }
++    }
++
++    /// Like [`Self::in_memory_index`], calling `id` once per document in input
++    /// order after embedding succeeds. A duplicate ID replaces the document
++    /// without moving its slot. The future holds `id` across embedding requests.
++    pub fn in_memory_index_with_id(
++        self,
++        model: impl Into<DynModel<EmbeddingOp>>,
++        id: impl FnMut(&T) -> String,
++    ) -> impl Future<Output = Result<InMemoryVectorIndex<T>, ProviderError>> {
++        let model = model.into();
++        async move {
++            let store =
++                InMemoryVectorStore::from_documents_with_id_f(self.pairs(&model).await?, id);
++            Ok(store.index(model))
+         }
+     }
+ }
+diff --git a/crates/rig-core/src/embeddings/batch/tests.rs b/crates/rig-core/src/embeddings/batch/tests.rs
+index 46e85ed8f..3f31083e8 100644
+--- a/crates/rig-core/src/embeddings/batch/tests.rs
++++ b/crates/rig-core/src/embeddings/batch/tests.rs
+@@ -96,6 +96,64 @@ impl Transport<Local<crate::operation::Embedding>> for Counted {
+     }
+ }
+
++#[tokio::test]
++async fn index_embeds_borrowed_documents_once_and_reuses_the_model_for_search() -> anyhow::Result<()>
++{
++    use crate::vector_store::{VectorStoreIndex, request::VectorSearchRequest};
++    use std::sync::atomic::Ordering::SeqCst;
++
++    let sent = Counted::default();
++    let text = String::from("first");
++    let index = EmbeddingBatch::new([text.as_str(), "second", "third"])?
++        .in_memory_index(Model::new(batches(2), sent.clone()))
++        .await?;
++    anyhow::ensure!(sent.0.load(SeqCst) == 2);
++    let hits = index
++        .top_n_ids(VectorSearchRequest::new("query", 3))
++        .await?;
++    anyhow::ensure!(sent.0.load(SeqCst) == 3);
++    anyhow::ensure!(
++        hits.iter()
++            .map(|hit| hit.id.as_str())
++            .eq(["doc0", "doc1", "doc2"])
++    );
++    Ok(())
++}
++
++#[tokio::test]
++async fn derived_ids_follow_input_order_and_replace_in_place_across_batches() -> anyhow::Result<()>
++{
++    let mut seen = Vec::new();
++    let index = EmbeddingBatch::new([vec!["old"], vec!["other"], vec!["new", "more"]])?
++        .in_memory_index_with_id(Model::new(batches(1), MockEmbeddings).erase(), |doc| {
++            seen.push(doc.join(" "));
++            (seen.len() % 2).to_string()
++        })
++        .await?;
++    anyhow::ensure!(seen == ["old", "other", "new more"]);
++    let mut rows = Vec::new();
++    for (id, doc, vectors) in index.iter() {
++        anyhow::ensure!(returned(vectors) == *doc);
++        rows.push((id.as_str(), doc.join(" ")));
++    }
++    anyhow::ensure!(rows == [("1", "new more".to_owned()), ("0", "other".to_owned())]);
++    Ok(())
++}
++
++#[tokio::test]
++async fn invalid_batch_never_assigns_ids() -> anyhow::Result<()> {
++    let mut calls = 0;
++    let result = EmbeddingBatch::new([vec!["valid"], vec![]])?
++        .in_memory_index_with_id(MockEmbeddings::model(), |_| {
++            calls += 1;
++            calls.to_string()
++        })
++        .await;
++    anyhow::ensure!(matches!(result, Err(ProviderError::Response(_))));
++    anyhow::ensure!(calls == 0);
++    Ok(())
++}
++
+ /// The same, for a document that is not the first: the index in the
+ /// message is the document's own, and nothing is sent for the others.
+ #[tokio::test]
+diff --git a/examples/calculator_chatbot/src/main.rs b/examples/calculator_chatbot/src/main.rs
+index 5dfb3f7eb..002994069 100644
+--- a/examples/calculator_chatbot/src/main.rs
++++ b/examples/calculator_chatbot/src/main.rs
+@@ -2,11 +2,7 @@ use anyhow::Result;
+ use rig::integrations::cli_chatbot::ChatBot;
+ use rig::prelude::*;
+ use rig::providers::openai::{self, OpenAI};
+-use rig::{
+-    embeddings::EmbeddingBatch,
+-    tool::{Tool, ToolEmbedding, ToolSet},
+-    vector_store::in_memory_store::InMemoryVectorStore,
+-};
++use rig::tool::{Tool, ToolEmbedding, ToolSet};
+
+ use serde::{Deserialize, Serialize};
+ use serde_json::json;
+@@ -226,17 +222,11 @@ async fn main() -> Result<(), anyhow::Error> {
+     toolset.add_retrieved_tool(Subtract)?;
+     toolset.add_retrieved_tool(Multiply)?;
+     toolset.add_retrieved_tool(Divide)?;
+-    let embedding_model = openai_client
+-        .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
+-        .erase();
+-    let embeddings = EmbeddingBatch::new(toolset.schemas())?
+-        .embed(embedding_model.clone())
++    let embedding_model = openai_client.embedding(openai::TEXT_EMBEDDING_ADA_002, None);
++    let index = EmbeddingBatch::new(toolset.schemas())?
++        .in_memory_index_with_id(embedding_model, |tool| tool.name.clone())
+         .await?;
+
+-    let vector_store =
+-        InMemoryVectorStore::from_documents_with_id_f(embeddings, |tool| tool.name.clone());
+-    let index = vector_store.index(embedding_model);
+-
+     // Create RAG agent with a single context prompt and a dynamic tool source
+     let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4O))
+         .preamble(
+diff --git a/examples/chain/src/main.rs b/examples/chain/src/main.rs
+index 53c41e160..dda37fad3 100644
+--- a/examples/chain/src/main.rs
++++ b/examples/chain/src/main.rs
+@@ -7,7 +7,6 @@ use rig::prelude::*;
+ use rig::providers::openai::{self, OpenAI};
+ use rig::vector_store::request::VectorSearchRequest;
+ use rig::vector_store::{VectorSearchResult, VectorStoreIndex};
+-use rig::{embeddings::EmbeddingBatch, vector_store::in_memory_store::InMemoryVectorStore};
+
+ const QUERY: &str = "What does \"glarb-glarb\" mean?";
+
+@@ -44,15 +43,9 @@ fn lookup_context(docs: Vec<VectorSearchResult<String>>, prompt: &str) -> String
+ async fn main() -> Result<(), anyhow::Error> {
+     tracing_subscriber::fmt().init();
+     let client = OpenAI::from_env()?;
+-    let embedding_model = client
+-        .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
+-        .erase();
+-
+-    let embeddings = EmbeddingBatch::new(sample_definitions())?
+-        .embed(embedding_model.clone())
++    let index = EmbeddingBatch::new(sample_definitions())?
++        .in_memory_index(client.embedding(openai::TEXT_EMBEDDING_ADA_002, None))
+         .await?;
+-    let vector_store = InMemoryVectorStore::from_documents(embeddings);
+-    let index = vector_store.index(embedding_model);
+     let agent = build_dictionary_agent(client.completion(openai::GPT_4O));
+
+     // Retrieve the most relevant definition, fold it into the prompt, then
+diff --git a/examples/complex_agentic_loop_claude/src/main.rs b/examples/complex_agentic_loop_claude/src/main.rs
+index 550f7a74c..cdad04187 100644
+--- a/examples/complex_agentic_loop_claude/src/main.rs
++++ b/examples/complex_agentic_loop_claude/src/main.rs
+@@ -2,10 +2,7 @@ use anyhow::Result;
+ use rig::prelude::*;
+ use rig::providers::anthropic::{self, Anthropic};
+ use rig::providers::openai;
+-use rig::{
+-    Embed, embeddings::EmbeddingBatch, message::Message, tool::builtin::ThinkTool,
+-    vector_store::in_memory_store::InMemoryVectorStore,
+-};
++use rig::{message::Message, tool::builtin::ThinkTool};
+ use serde::{Deserialize, Serialize};
+ use std::env;
+
+@@ -33,9 +30,7 @@ async fn main() -> Result<(), anyhow::Error> {
+     // Create the embedding model for our vector store
+     // We'll use OpenAI's embedding model for this example
+     let openai_client = openai::OpenAI::from_env()?;
+-    let embedding_model = openai_client
+-        .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
+-        .erase();
++    let embedding_model = openai_client.embedding(openai::TEXT_EMBEDDING_ADA_002, None);
+
+     // Create a knowledge base with sample entries
+     let knowledge_entries = vec![
+@@ -69,18 +64,10 @@ async fn main() -> Result<(), anyhow::Error> {
+         },
+     ];
+
+-    // Create embeddings for our knowledge base
+-    let embeddings = EmbeddingBatch::new(knowledge_entries)?
+-        .embed(embedding_model.clone())
++    let vector_index = EmbeddingBatch::new(knowledge_entries)?
++        .in_memory_index_with_id(embedding_model, |entry| entry.id.clone())
+         .await?;
+
+-    // Create vector store with the embeddings
+-    let vector_store =
+-        InMemoryVectorStore::from_documents_with_id_f(embeddings, |entry| entry.id.clone());
+-
+-    // Create vector store index
+-    let vector_index = vector_store.index(embedding_model);
+-
+     // One Claude model serves every agent below: erase it once, clone the handle.
+     let claude = anthropic_client
+         .completion(anthropic::completion::CLAUDE_SONNET_4_6)
+diff --git a/examples/gemini_extractor_with_rag/src/main.rs b/examples/gemini_extractor_with_rag/src/main.rs
+index 8ad9279d3..92766ead8 100644
+--- a/examples/gemini_extractor_with_rag/src/main.rs
++++ b/examples/gemini_extractor_with_rag/src/main.rs
+@@ -1,6 +1,6 @@
+ use rig::AgentBuilder;
+ use rig::providers::gemini::{self, Gemini};
+-use rig::{Embed, embeddings::EmbeddingBatch, vector_store::in_memory_store::InMemoryVectorStore};
++use rig::{Embed, embeddings::EmbeddingBatch};
+ use schemars::JsonSchema;
+ use serde::{Deserialize, Serialize};
+ use std::vec;
+@@ -61,10 +61,9 @@ async fn main() -> Result<(), anyhow::Error> {
+
+     // Create the Gemini provider
+     let gemini_client = Gemini::from_env()?;
+-    let embedding_model = gemini_client.embedding(gemini::EMBEDDING_001, None).erase();
++    let embedding_model = gemini_client.embedding(gemini::EMBEDDING_001, None);
+
+-    // Generate embeddings for the definitions of all the documents using the specified embedding model.
+-    let embeddings = EmbeddingBatch::new(vec![
++    let index = EmbeddingBatch::new(vec![
+         Question {
+             id: "question_1".to_string(),
+             text: "Complete name".to_string(),
+@@ -83,13 +82,8 @@ async fn main() -> Result<(), anyhow::Error> {
+             answer_options: "Open question. Examples are: Python, SQL, Excel, Git, CI, PLC/HMI troubleshooting (Siemens/Allen-Bradley basics)".to_string(),
+         },
+     ])?
+-        .embed(embedding_model.clone())
++        .in_memory_index(embedding_model)
+         .await?;
+-
+-    // Create vector store with the embeddings
+-    let vector_store = InMemoryVectorStore::from_documents(embeddings);
+-    // Create vector store index
+-    let index = vector_store.index(embedding_model);
+     let rag_extractor = AgentBuilder::new(gemini_client.completion("gemini-2.5-flash"))
+         .dynamic_context(3, index) // Samples should match the number of questions
+         .extractor::<QuestionnaireResponses>()
+diff --git a/examples/pdf_agent/src/main.rs b/examples/pdf_agent/src/main.rs
+index 88763e8de..de336529d 100644
+--- a/examples/pdf_agent/src/main.rs
++++ b/examples/pdf_agent/src/main.rs
+@@ -1,11 +1,8 @@
+ use anyhow::{Context, Result};
+ use rig::integrations::cli_chatbot::ChatBot;
++use rig::loaders::PdfFileLoader;
+ use rig::prelude::*;
+ use rig::providers::ollama::OllamaConfig;
+-use rig::{
+-    Embed, embeddings::EmbeddingBatch, loaders::PdfFileLoader,
+-    vector_store::in_memory_store::InMemoryVectorStore,
+-};
+ use serde::{Deserialize, Serialize};
+ use std::path::Path;
+
+@@ -67,7 +64,7 @@ async fn main() -> Result<()> {
+     println!("Successfully loaded and chunked PDF documents");
+
+     // Create embedding model
+-    let model = client.embedding("bge-m3", None).erase();
++    let model = client.embedding("bge-m3", None);
+
+     let documents = pdf_chunks
+         .into_iter()
+@@ -76,12 +73,10 @@ async fn main() -> Result<()> {
+             id: format!("pdf_document_{i}"),
+             content,
+         });
+-    let embeddings = EmbeddingBatch::new(documents)?.embed(model.clone()).await?;
++    let index = EmbeddingBatch::new(documents)?
++        .in_memory_index(model)
++        .await?;
+     println!("Successfully generated embeddings");
+-
+-    // Create vector store and index
+-    let vector_store = InMemoryVectorStore::from_documents(embeddings);
+-    let index = vector_store.index(model);
+     println!("Successfully created vector store and index");
+
+     // Create RAG agent
+diff --git a/examples/rag/src/main.rs b/examples/rag/src/main.rs
+index 657679879..3c23e284e 100644
+--- a/examples/rag/src/main.rs
++++ b/examples/rag/src/main.rs
+@@ -4,7 +4,6 @@
+ use rig::prelude::*;
+ use rig::providers::ollama::Ollama;
+ use rig::providers::openai::{self, OpenAI};
+-use rig::{Embed, embeddings::EmbeddingBatch, vector_store::in_memory_store::InMemoryVectorStore};
+ use serde::Serialize;
+ use std::vec;
+
+@@ -45,8 +44,7 @@ async fn main() -> Result<(), anyhow::Error> {
+             )
+         };
+
+-    // Generate embeddings for the definitions of all the documents using the specified embedding model.
+-    let embeddings = EmbeddingBatch::new(vec![
++    let index = EmbeddingBatch::new(vec![
+         WordDefinition {
+             id: "doc0".to_string(),
+             word: "flurbo".to_string(),
+@@ -72,13 +70,8 @@ async fn main() -> Result<(), anyhow::Error> {
+             ]
+         },
+     ])?
+-        .embed(embedding_model.clone())
++        .in_memory_index(embedding_model)
+         .await?;
+-
+-    // Create vector store with the embeddings
+-    let vector_store = InMemoryVectorStore::from_documents(embeddings);
+-    // Create vector store index
+-    let index = vector_store.index(embedding_model);
+     let rag_agent = AgentBuilder::new(completion_model)
+         .preamble("
+             You are a dictionary assistant here to assist the user in understanding the meaning of words.
+diff --git a/examples/rag_dynamic_tools/src/main.rs b/examples/rag_dynamic_tools/src/main.rs
+index cfc66d15a..5eb71ac5e 100644
+--- a/examples/rag_dynamic_tools/src/main.rs
++++ b/examples/rag_dynamic_tools/src/main.rs
+@@ -1,11 +1,7 @@
+ use anyhow::Result;
+ use rig::prelude::*;
+ use rig::providers::openai::{self, OpenAI};
+-use rig::{
+-    embeddings::EmbeddingBatch,
+-    tool::{Tool, ToolEmbedding, ToolSet},
+-    vector_store::in_memory_store::InMemoryVectorStore,
+-};
++use rig::tool::{Tool, ToolEmbedding, ToolSet};
+ use serde::{Deserialize, Serialize};
+ use serde_json::json;
+
+@@ -121,23 +117,14 @@ async fn main() -> Result<(), anyhow::Error> {
+     // One OpenAI config serves both: completions go to the Responses API,
+     // embeddings to the shared REST surface.
+     let openai_client = OpenAI::from_env()?;
+-    let embedding_model = openai_client
+-        .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
+-        .erase();
++    let embedding_model = openai_client.embedding(openai::TEXT_EMBEDDING_ADA_002, None);
+     let mut toolset = ToolSet::default();
+     toolset.add_retrieved_tool(Add)?;
+     toolset.add_retrieved_tool(Subtract)?;
+-    let embeddings = EmbeddingBatch::new(toolset.schemas())?
+-        .embed(embedding_model.clone())
++    let index = EmbeddingBatch::new(toolset.schemas())?
++        .in_memory_index_with_id(embedding_model, |tool| tool.name.clone())
+         .await?;
+
+-    // Create vector store with the embeddings
+-    let vector_store =
+-        InMemoryVectorStore::from_documents_with_id_f(embeddings, |tool| tool.name.clone());
+-
+-    // Create vector store index
+-    let index = vector_store.index(embedding_model);
+-
+     // Create RAG agent with a single context prompt and a dynamic tool source
+     let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4O))
+         .preamble("You are a calculator here to help the user perform arithmetic operations.")
+diff --git a/examples/vector_search/src/main.rs b/examples/vector_search/src/main.rs
+index e3dcffe55..6cb8de1fa 100644
+--- a/examples/vector_search/src/main.rs
++++ b/examples/vector_search/src/main.rs
+@@ -74,20 +74,15 @@ async fn main() -> Result<(), anyhow::Error> {
+             .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
+             .erase()
+     };
+-    let embeddings = EmbeddingBatch::new(sample_documents())?
+-        .embed(embedding_model.clone())
+-        .await?;
+-
+     let namespace = String::from("dictionary");
+-    let vector_store = InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| {
+-        format!("{namespace}:{}", doc.id)
+-    });
++    let index = EmbeddingBatch::new(sample_documents())?
++        .in_memory_index_with_id(embedding_model, |doc| format!("{namespace}:{}", doc.id))
++        .await?;
+
+     let query =
+         "I need to buy something in a fictional universe. What type of money can I use for this?";
+     let req = VectorSearchRequest::new(query, 1);
+
+-    let index = vector_store.index(embedding_model);
+     let results = index.top_n::<WordDefinition>(req.clone()).await?;
+
+     let id_results = index.top_n_ids(req).await?;

@@ -134,3 +134,63 @@ jobs:
           path: ${{ runner.temp }}/out
           retention-days: 3
           if-no-files-found: error
+  indexing:
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'refactor/turn-algebra'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      RIG_PROVIDER_TEST_MODE: replay
+      BASE: dc4eaa2c3a7aecbc2df13c2a0ac1b0ca874e1589
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Exercise indexing designs against the same nine applications
+        shell: bash
+        run: |
+          src="$GITHUB_WORKSPACE/.github/algebra"
+          out="$RUNNER_TEMP/out"
+          mkdir "$out"
+          cp -R "$src/meter" "$RUNNER_TEMP/meter"
+          cp Cargo.lock "$RUNNER_TEMP/meter/"
+          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
+          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
+          git worktree add --detach "$RUNNER_TEMP/target-tree" "$BASE"
+          cd "$RUNNER_TEMP/target-tree"
+          apps=(calculator_chatbot chain complex_agentic_loop_claude gemini_extractor_with_rag pdf_agent rag rag_dynamic_tools vector_search vector_search_cohere)
+          packages=()
+          sources=()
+          for app in "${apps[@]}"; do
+            packages+=(-p "$app")
+            sources+=("examples/$app/src/main.rs")
+          done
+          fail=0
+          for arm in original control alpha beta; do
+            if [[ $arm != original ]]; then git apply --index "$src/index/$arm.patch"; fi
+            git ls-files -z '*.rs' ':!.github/**' | "$meter" --files-only --top=0 > "$out/$arm-library.tsv"
+            printf '%s\0' "${sources[@]}" | "$meter" --consumers --top=0 > "$out/$arm-client.tsv"
+            cargo check --locked --bins "${packages[@]}" 2>&1 | tee "$out/$arm-check.log" || fail=1
+            cargo test --locked -p rig-core --features kit,test-utils --lib -- embeddings::batch:: vector_store::in_memory_store:: 2>&1 | tee "$out/$arm.log" || fail=1
+            for suite in embeddings::batch vector_store::in_memory_store; do
+              grep -Eq "^test ${suite}::.* \.\.\. ok$" "$out/$arm.log" || fail=1
+            done
+            if [[ $arm != original ]]; then git apply --index -R "$src/index/$arm.patch"; fi
+            git diff --exit-code HEAD --
+          done
+          exit "$fail"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: indexing
+          path: ${{ runner.temp }}/out
+          retention-days: 3
+          if-no-files-found: error
