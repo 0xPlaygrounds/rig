@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_channel::{Receiver, Sender};
+use bevy_ecs::entity::{EntityHashSet, EntityIndexMap};
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::QueryData;
@@ -1977,11 +1978,15 @@ fn reply_slots<'a>(
             return None;
         }
         let asked = call.request;
-        for _ in 0..calls.len() {
-            let Some(by) = call.successor else { break };
+        // A replacement can be outside the turn. Only a repeated link is a cycle.
+        let mut path = EntityHashSet::new();
+        while let Some(by) = call.successor {
             let Ok(next) = replies.get(by.successor()) else {
                 break;
             };
+            if next.successor.is_some() && !path.insert(next.entity) {
+                break;
+            }
             call = next;
         }
         Some(ReplySlot {
@@ -2039,6 +2044,7 @@ pub(crate) fn wait_in_order(
     mut commands: Commands,
 ) {
     let anything = Touches::default();
+    let mut waits = EntityIndexMap::new();
     for (state, calls) in &turns {
         let Some(reply) = state.reply else {
             continue;
@@ -2051,18 +2057,24 @@ pub(crate) fn wait_in_order(
                 continue;
             }
             let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
-            if !call.started
-                && call.outcome.is_none()
-                && footprint.must_wait(earlier.iter().copied()) != call.waiting
-            {
-                let mut entity = commands.entity(call.entity);
-                if call.waiting {
-                    entity.try_remove::<Waiting>();
-                } else {
-                    entity.try_insert(Waiting);
+            if !call.started && call.outcome.is_none() {
+                // A shared writer is eligible only when every reply releases it.
+                let blocked = footprint.must_wait(earlier.iter().copied());
+                if call.waiting || blocked {
+                    let (_, required) = waits.entry(call.entity).or_insert((call.waiting, false));
+                    *required |= blocked;
                 }
             }
             earlier.push(footprint);
+        }
+    }
+    for (entity, (waiting, required)) in waits {
+        if waiting != required {
+            if required {
+                commands.entity(entity).try_insert(Waiting);
+            } else {
+                commands.entity(entity).try_remove::<Waiting>();
+            }
         }
     }
 }

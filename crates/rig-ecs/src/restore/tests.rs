@@ -1618,6 +1618,63 @@ fn each_write_sharing_an_id_that_a_crash_cut_short_is_answered_as_interrupted() 
     assert!(!said.contains("Not run"), "{said}");
 }
 
+#[test]
+fn a_shared_writer_waits_for_every_turn_even_through_detached_replacements() {
+    use crate::stage::{Admitted, Waiting};
+    use rig_core::effect::EffectId;
+
+    let mut world = World::new();
+    let name = ToolName::new("touch");
+    assert!(name.is_ok());
+    let Ok(name) = name else { return };
+    let request = |id: &str| ToolRequest {
+        call: ToolCall::from_wire(id, ToolFunction::new(name.clone(), serde_json::json!({}))),
+    };
+    let mut reply = |id| {
+        let agent = world.spawn(Agent::new()).id();
+        let reply = EffectId::from_raw(id);
+        let state = Turn {
+            reply: Some(reply),
+            ..Turn::default()
+        };
+        let turn = world.spawn((TurnOf(agent), state)).id();
+        (reply, turn, agent)
+    };
+    let first = reply(1);
+    let second = reply(2);
+    let mut slot = |(reply, turn, agent), index, id| {
+        let at = CallRef {
+            reply: MessageId::default(),
+            index,
+        };
+        world
+            .spawn((
+                request(id).in_reply(at, reply, turn, agent),
+                Admitted,
+                Footprint::default(),
+            ))
+            .id()
+    };
+    let blocker = slot(first, 0, "blocker");
+    let original = slot(first, 1, "original");
+    let writer = slot(second, 0, "writer");
+    let mut next = writer;
+    for _ in 0..3 {
+        next = world.spawn((request("retry"), SupersededBy(next))).id();
+    }
+    world.entity_mut(original).insert(SupersededBy(next));
+
+    let mut gate = Schedule::default();
+    gate.add_systems(crate::turn::wait_in_order);
+    for _ in 0..2 {
+        gate.run(&mut world);
+        assert!(world.get::<Waiting>(writer).is_some());
+    }
+    world.entity_mut(blocker).insert(Settled);
+    gate.run(&mut world);
+    assert!(world.get::<Waiting>(writer).is_none());
+}
+
 /// Restarts from just the log visible to the writer when it was invoked.
 fn check_writer_restart(asked: &[(&str, &str)], resume: bool, configure: impl FnOnce(&mut App)) {
     use crate::stage::Admitted;
