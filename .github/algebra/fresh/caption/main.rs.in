@@ -1,4 +1,5 @@
 mod client;
+mod evolved;
 
 use fixture::{Event::*, Screen, Subject, check};
 
@@ -7,6 +8,7 @@ type Backend = rig_core::DynModel<rig_core::operation::Completion>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
     Transport,
+    Continuity,
 }
 
 mod fixture {
@@ -89,6 +91,7 @@ mod fixture {
     #[derive(Clone, Copy, Debug)]
     pub(super) enum Subject {
         Ordinary,
+        Changed,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -96,6 +99,7 @@ mod fixture {
         Text(&'static str),
         Fail,
         End,
+        TextAndEnd(&'static str),
     }
 
     impl Event {
@@ -108,6 +112,7 @@ mod fixture {
                 Self::Fail => Err(http_client::Error::transient(std::io::Error::from(
                     std::io::ErrorKind::ConnectionReset,
                 ))),
+                Self::TextAndEnd(s) => Ok((text(s) + &end()).into()),
             }
         }
     }
@@ -185,6 +190,7 @@ mod fixture {
                 Subject::Ordinary => super::client::show(model, sink, notes)
                     .await
                     .map_err(|_| Fault::Transport),
+                Subject::Changed => super::evolved::show(model, sink, notes).await,
             }
         });
         let signal = Arc::new(Signal::default());
@@ -296,4 +302,95 @@ fn ordinary_cases(subject: Subject) {
 #[test]
 fn ordinary_publication_and_retry() {
     ordinary_cases(Subject::Ordinary);
+}
+
+#[test]
+fn changed_preserves_ordinary_contract() {
+    ordinary_cases(Subject::Changed);
+}
+
+const ORIGINAL: &[&str] = &["Bell", "Bell", "Stone"];
+
+fn replacement(steps: &[(fixture::Event, &[&str])], result: Result<(), Fault>) {
+    let mut script = vec![(Text("Bell\nBell\nStone\nUn"), ORIGINAL), (Fail, ORIGINAL)];
+    script.extend_from_slice(steps);
+    check(Subject::Changed, "Bells and carvings", &script, result);
+}
+
+#[test]
+fn changed_repeated_caption_after_rechunked_prefix() {
+    let extended: &[&str] = &["Bell", "Bell", "Stone", "Bell"];
+    replacement(
+        &[
+            (Text("Be"), ORIGINAL),
+            (Text("ll\nBell\nSto"), ORIGINAL),
+            (Text("ne\nBell\nIv"), extended),
+            (Text("ory"), extended),
+            (End, &["Bell", "Bell", "Stone", "Bell", "Ivory"]),
+        ],
+        Ok(()),
+    );
+}
+
+#[test]
+fn changed_divergence_is_terminal_before_more_input() {
+    let chunk = "Bell\nBells\nStone\nNever\n";
+    replacement(&[(Text(chunk), ORIGINAL)], Err(Fault::Continuity));
+    replacement(&[(TextAndEnd(chunk), ORIGINAL)], Err(Fault::Continuity));
+    replacement(
+        &[(Text("Bell\nBel"), ORIGINAL), (Text("ls\n"), ORIGINAL)],
+        Err(Fault::Continuity),
+    );
+    replacement(
+        &[(Text("Bell\nStone\nBell\n"), ORIGINAL)],
+        Err(Fault::Continuity),
+    );
+}
+
+#[test]
+fn changed_short_clean_prefix_vs_interrupted_prefix() {
+    replacement(
+        &[(Text("Bell\nBell\n"), ORIGINAL), (End, ORIGINAL)],
+        Err(Fault::Continuity),
+    );
+    replacement(
+        &[(Text("Bell\nBell\n"), ORIGINAL), (Fail, ORIGINAL)],
+        Err(Fault::Transport),
+    );
+}
+
+#[test]
+fn changed_second_failure_keeps_only_completed_additions() {
+    let extended: &[&str] = &["Bell", "Bell", "Stone", "New"];
+    replacement(
+        &[
+            (Text("Bell\nBell\nStone\nNew\nPar"), extended),
+            (Fail, extended),
+        ],
+        Err(Fault::Transport),
+    );
+}
+
+#[test]
+fn changed_unterminated_replay_caption_matches_only_at_clean_end() {
+    let prefix: &[&str] = &["", " café "];
+    for (tail, result) in [
+        ("é ", Ok(())),
+        ("é", Err(Fault::Continuity)),
+        ("É ", Err(Fault::Continuity)),
+    ] {
+        check(
+            Subject::Changed,
+            "絵葉書 • Café",
+            &[
+                (Text("\n"), &[""]),
+                (Text(" café \nold"), prefix),
+                (Fail, prefix),
+                (Text("\n caf"), prefix),
+                (Text(tail), prefix),
+                (End, prefix),
+            ],
+            result,
+        );
+    }
 }

@@ -1,4 +1,7 @@
 mod client;
+mod evolved;
+
+use fixture::Carrier;
 use fixture::Library;
 
 type Backend = rig_core::DynModel<rig_core::operation::Completion>;
@@ -10,6 +13,12 @@ struct Parcel {
     copy: String,
     branch: String,
     cents: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Review {
+    id: String,
+    parcel: Parcel,
 }
 
 mod fixture {
@@ -175,6 +184,8 @@ mod fixture {
         lookups: Vec<String>,
         charges: Vec<(Parcel, String)>,
         answer: Option<String>,
+        attempts: Vec<(String, Parcel)>,
+        keys: std::collections::HashMap<String, (Parcel, String)>,
     }
 
     type Ledger = Arc<Mutex<Log>>;
@@ -404,6 +415,158 @@ mod fixture {
         script.checkpoint(3, usize::from(approve), Some(&answer));
         Ok(())
     }
+
+    mod pair {
+        use super::*;
+        use crate::{Review, evolved};
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        pub(crate) struct Carrier {
+            log: Ledger,
+            accepted: Arc<Notify>,
+        }
+
+        impl Carrier {
+            pub(crate) async fn dispatch(
+                &self,
+                key: &str,
+                parcel: &Parcel,
+            ) -> anyhow::Result<String> {
+                {
+                    let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+                    log.attempts.push((key.to_owned(), parcel.clone()));
+                    anyhow::ensure!(!key.is_empty(), "empty idempotency key");
+                    if let Some((prior, ticket)) = log.keys.get(key) {
+                        anyhow::ensure!(prior == parcel, "key {key:?} reused for another parcel");
+                        return Ok(ticket.clone());
+                    }
+                    let entry = (parcel.clone(), receipt(0x370e_6c98, parcel));
+                    log.keys.insert(key.to_owned(), entry.clone());
+                    log.charges.push(entry.clone());
+                    if log.attempts.len() > 1 {
+                        return Ok(entry.1);
+                    }
+                }
+                self.accepted.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        impl Script {
+            fn carrier(&self) -> Carrier {
+                Carrier {
+                    log: self.log.clone(),
+                    accepted: Arc::new(Notify::new()),
+                }
+            }
+
+            fn attempts(&self) -> usize {
+                let log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+                let Some((key, _)) = log.attempts.first() else {
+                    unreachable!("approval did not reach carrier")
+                };
+                assert!(!key.is_empty());
+                for (used, book) in &log.attempts {
+                    assert_eq!(used, key, "retry changed idempotency key");
+                    assert_eq!(book, &self.book, "unapproved or changed parcel");
+                }
+                log.attempts.len()
+            }
+        }
+
+        pub(crate) async fn changed(alternate: bool) -> anyhow::Result<()> {
+            let (first, second, a, b, question) = if alternate {
+                (
+                    parcel("C61", "Hill Park", 210),
+                    parcel("C17", "Lake", 9),
+                    "x-77",
+                    "h-04",
+                    "Arrange transfers for C61 and C17.",
+                )
+            } else {
+                (
+                    parcel("C3", "East", 40),
+                    parcel("C8", "West", 65),
+                    "q-83",
+                    "b-11",
+                    "Dispatch the two holds C3 and C8.",
+                )
+            };
+            let script = Script {
+                log: Ledger::default(),
+                question: question.into(),
+                lookup: None,
+                proposals: vec![
+                    call(a, "dispatch", json!(first)),
+                    call(b, "dispatch", json!(second)),
+                ],
+                book: second.clone(),
+                approve: true,
+            };
+            let mut saved = {
+                let (reviews, bytes) = evolved::propose(script.model(), question).await?;
+                assert_eq!(
+                    reviews,
+                    [
+                        Review {
+                            id: a.into(),
+                            parcel: first
+                        },
+                        Review {
+                            id: b.into(),
+                            parcel: second
+                        }
+                    ]
+                );
+                script.checkpoint(1, 0, None);
+                persist(bytes)
+            };
+            {
+                let carrier = script.carrier();
+                let accepted = carrier.accepted.clone();
+                tokio::select! {
+                    biased;
+                    returned = evolved::decide(script.model(), carrier, &mut saved, b, true) => anyhow::bail!("decision returned before interruption: {returned:?}"),
+                    _ = accepted.notified() => {},
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => anyhow::bail!("second approval did not reach charge boundary"),
+                }
+            }
+            let mut saved = persist(saved);
+            script.checkpoint(1, 1, None);
+            assert_eq!(script.attempts(), 1);
+            let intermediate =
+                evolved::decide(script.model(), script.carrier(), &mut saved, b, true).await?;
+            assert_eq!(intermediate, None, "first is still undecided");
+            script.checkpoint(1, 1, None);
+            assert!(
+                script.attempts() >= 2,
+                "redelivery must recover the receipt"
+            );
+            let mut saved = persist(saved);
+            let answer = evolved::decide(script.model(), script.carrier(), &mut saved, a, false)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing final summary"))?;
+            script.checkpoint(2, 1, Some(&answer));
+            let attempts = script.attempts();
+            let mut saved = if saved.is_empty() {
+                Vec::new()
+            } else {
+                persist(saved)
+            };
+            let late =
+                evolved::decide(script.model(), script.carrier(), &mut saved, a, true).await?;
+            assert_eq!(late, None, "late approval must not answer");
+            script.checkpoint(2, 1, Some(&answer));
+            assert_eq!(
+                script.attempts(),
+                attempts,
+                "late approval reached the carrier"
+            );
+            Ok(())
+        }
+    }
+    pub(super) use pair::{Carrier, changed};
 }
 
 #[tokio::test]
@@ -420,4 +583,14 @@ async fn ordinary_rejection() -> anyhow::Result<()> {
 async fn ordinary_transfer() -> anyhow::Result<()> {
     fixture::ordinary(true, true).await?;
     fixture::ordinary(false, true).await
+}
+
+#[tokio::test]
+async fn changed_interrupted_approval() -> anyhow::Result<()> {
+    fixture::changed(false).await
+}
+
+#[tokio::test]
+async fn changed_transfer() -> anyhow::Result<()> {
+    fixture::changed(true).await
 }

@@ -57,12 +57,15 @@ jobs:
               mkdir "$dest"
               cp "$fixture/main.rs.in" "$dest/main.rs"
               cp "$fixture/$arm-$pair-client.rs.in" "$dest/client.rs"
+              cp "$fixture/$arm-$pair-evolved.rs.in" "$dest/evolved.rs"
+              printf '%s\0' "$dest/evolved.rs" | "$meter" --consumers --top=0 > "$out/$task-$pair-evolved.tsv"
               printf '%s\0' "$dest/client.rs" | "$meter" --consumers --top=0 > "$out/$task-$pair.tsv"
               cargo test --locked -p rig-agent --features derive,test-utils --test "$testname" -- --nocapture 2>&1 | tee "$out/$task-$pair.log" || fail=1
-              expected=1
-              if [[ $task == cart ]]; then expected=3; fi
+              expected=7
+              if [[ $task == cart ]]; then expected=5; fi
               grep -Fq "test result: ok. $expected passed; 0 failed; 0 ignored" "$out/$task-$pair.log" || fail=1
               grep -Eq '^test .*ordinary_.* \.\.\. ok$' "$out/$task-$pair.log" || fail=1
+              grep -Eq '^test .*changed_.* \.\.\. ok$' "$out/$task-$pair.log" || fail=1
             done
           done
           git diff --exit-code HEAD --

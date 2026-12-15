@@ -1,0 +1,95 @@
+use super::{Backend, Carrier, Parcel, Review};
+use anyhow::{Result, bail};
+use rig_agent::run::{
+    AgentRun, AgentRunStep, ModelTurn, PendingToolCall, RunSpec, prepare_request,
+};
+use rig_core::{
+    completion::ToolDefinition,
+    message::ToolName,
+    tool::{ToolOutput, ToolResult, args_schema},
+};
+use serde_json::{from_slice, from_value, to_vec};
+
+async fn advance(run: &mut AgentRun, model: Backend) -> Result<AgentRunStep> {
+    let step = run.next_step()?;
+    let AgentRunStep::CallModel {
+        prompt, history, ..
+    } = step
+    else {
+        return Ok(step);
+    };
+    let mut spec = RunSpec::new();
+    spec.preamble = Some(
+        "Propose all dispatches together. After review, summarize receipts and rejections.".into(),
+    );
+    let dispatch = ToolDefinition::new(
+        ToolName::new("dispatch")?,
+        "Request dispatch for human approval",
+        args_schema::<Parcel>(),
+    );
+    let turn = prepare_request(
+        &spec,
+        &model.capabilities().completion,
+        prompt,
+        &history,
+        vec![dispatch.into()],
+        None,
+        None,
+    )?;
+    let response = model.call(turn.request).await?;
+    run.model_response(ModelTurn::from_policy(&response, turn.policy))?;
+    Ok(run.next_step()?)
+}
+
+pub async fn propose(model: Backend, question: &str) -> Result<(Vec<Review>, Vec<u8>)> {
+    let mut run = AgentRun::new(question).max_turns(2);
+    let AgentRunStep::CallTools { calls } = advance(&mut run, model).await? else {
+        bail!("expected dispatch proposals")
+    };
+    let mut reviews = Vec::new();
+    for call in calls {
+        let PendingToolCall::Execute(call) = call else {
+            bail!("expected executable dispatch proposals")
+        };
+        reviews.push(Review {
+            id: call.id().to_string(),
+            parcel: from_value(call.arguments())?,
+        });
+    }
+    Ok((reviews, to_vec(&run)?))
+}
+
+pub async fn decide(
+    model: Backend,
+    carrier: Carrier,
+    saved: &mut Vec<u8>,
+    id: &str,
+    approve: bool,
+) -> Result<Option<String>> {
+    let mut run: AgentRun = from_slice(saved)?;
+    let AgentRunStep::CallTools { calls } = run.next_step()? else {
+        return Ok(None);
+    };
+    let Some(call) = calls.into_iter().find_map(|pending| match pending {
+        PendingToolCall::Execute(call) if call.id().wire() == id => Some(call),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let result = if approve {
+        // The saved call supplies both the stable key and payload on redelivery.
+        let parcel = from_value(call.arguments())?;
+        let receipt = carrier.dispatch(id, &parcel).await?;
+        ToolResult::success(ToolOutput::text(receipt))
+    } else {
+        ToolResult::skipped("Dispatch rejected. Nothing was sent.")
+    };
+    run.answer(call.answer(result))?;
+    let summary = match advance(&mut run, model).await? {
+        AgentRunStep::CallTools { .. } => None,
+        AgentRunStep::Done(response) => Some(response.output()),
+        AgentRunStep::CallModel { .. } => bail!("unexpected extra model turn"),
+    };
+    *saved = to_vec(&run)?;
+    Ok(summary)
+}
