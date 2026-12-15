@@ -305,6 +305,8 @@ pub struct ReplyFold {
     /// [`Out::edit`] may still amend until the reply ends.
     ended: HashMap<usize, usize>,
     next_part: u32,
+    /// Ends written, excluding drafts suppressed at close.
+    emitted: usize,
     call_ids: HashSet<CallId>,
     /// Where the ids rig issues for this reply's calls come from.
     ids: CallIds,
@@ -542,6 +544,7 @@ impl ReplyFold {
             held: Vec::new(),
             ended: HashMap::new(),
             next_part: 0,
+            emitted: 0,
             call_ids: HashSet::new(),
             ids: CallIds::random(),
             wire: false,
@@ -844,6 +847,7 @@ impl ReplyFold {
             start(items, part, PartKind::of(&content), None);
         }
         emit(items, StreamEvent::End { part, content });
+        self.emitted += 1;
     }
 
     /// `block` holding `item` as its native, with where it keeps its blob,
@@ -959,6 +963,7 @@ impl ReplyFold {
         for event in StreamEvent::whole_owned(part, content) {
             emit(items, event);
         }
+        self.emitted += 1;
         Ok(())
     }
 
@@ -1030,6 +1035,7 @@ impl ReplyFold {
         // A missing partner makes the entire unfinished turn canonical.
         let cut = if end.is_none()
             || !self.open.is_empty()
+            || self.delivery.choice.len() < self.emitted
             || self.delivery.choice.iter().any(Option::is_none)
         {
             0

@@ -184,6 +184,40 @@ fn empty_text_survives_only_with_a_provider_item() {
 }
 
 #[test]
+fn only_an_emitted_empty_tail_delays_native_replay() {
+    for tail in [Value::Null, json!({"signature": "signed"})] {
+        let emitted = !tail.is_null();
+        let mut state = crate::wire::State::<Completion>::new(wire_fold());
+        let mut items = std::collections::VecDeque::new();
+        Out::new(&mut state, &mut items)
+            .whole(0, Block::Text, json!({"text": "answer"}), "answer")
+            .expect("write answer");
+        state.drain(&mut items, |_| {}).expect("take answer");
+        let mut out = Out::new(&mut state, &mut items);
+        out.whole(0, Block::Text, tail, "").expect("reuse index");
+        let _ = out.end(Finish {
+            reason: Some(crate::completion::FinishReason::Stop),
+            ..Finish::default()
+        });
+        assert_eq!(!items.is_empty(), emitted);
+        let prefix = state.fold.partial(state.end.as_ref(), reply(), None);
+        let [answer] = prefix.choice.as_slice() else {
+            panic!("only the answer was delivered");
+        };
+        assert_eq!(answer.native_item().is_none(), emitted);
+        state.drain(&mut items, |_| {}).expect("take tail");
+        let complete = state.fold.partial(state.end.as_ref(), reply(), None);
+        assert_eq!(complete.choice.len(), 1 + usize::from(emitted));
+        assert!(
+            complete
+                .choice
+                .iter()
+                .all(|part| part.native_item().is_some())
+        );
+    }
+}
+
+#[test]
 fn a_reused_call_id_is_renamed_and_loses_its_item() {
     let decoded = write(|out| {
         for index in 0..2 {
@@ -1620,5 +1654,52 @@ fn a_wire_reply_the_caller_stopped_is_aborted() {
         matches!(response.stop(), crate::message::StopReason::Aborted(_)),
         "{:?}",
         response.stop()
+    );
+}
+
+#[test]
+fn a_queued_trailing_part_keeps_the_visible_prefix_canonical() {
+    let mut fold = wire_fold();
+    let finish = Finish {
+        reason: Some(crate::completion::FinishReason::Stop),
+        ..Default::default()
+    };
+    let (mut items, mut notes) = (std::collections::VecDeque::new(), Vec::new());
+    for text in ["first", "last"] {
+        let block = AssistantContent::text(text).with_native(json!({"text":text}));
+        fold.write_content(&mut items, &mut notes, block)
+            .expect("write");
+    }
+    let absorb = |fold: &mut ReplyFold, item| {
+        let Ok(Item::Event(event)) = item else {
+            panic!("event")
+        };
+        crate::wire::Fold::<Completion>::absorb(fold, &event).expect("absorb");
+        matches!(event, StreamEvent::End { .. })
+    };
+    while let Some(item) = items.pop_front() {
+        if absorb(&mut fold, item) {
+            break;
+        }
+    }
+    assert!(!items.is_empty());
+    let visible = fold.partial(Some(&finish), reply(), None);
+    assert_eq!(visible.text(), "first");
+    assert!(
+        visible
+            .choice
+            .iter()
+            .all(|block| block.native_item().is_none())
+    );
+    for item in items {
+        absorb(&mut fold, item);
+    }
+    let complete = fold.partial(Some(&finish), reply(), None);
+    assert_eq!(complete.choice.len(), 2);
+    assert!(
+        complete
+            .choice
+            .iter()
+            .all(|block| block.native_item().is_some())
     );
 }
