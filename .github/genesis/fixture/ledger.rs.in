@@ -1,0 +1,322 @@
+// Disposable CI probe. Append only to restore/tests.rs in an isolated test build.
+use crate::effects::Effects as LedgerEffects;
+use crate::stage::Published as LedgerPublished;
+use rig_core::conversation::{ChangeRecord, Conversation as LedgerConversation};
+use rig_core::tool::{ToolResult as LedgerAnswer, ToolResultContext as LedgerFacts};
+use std::alloc::{GlobalAlloc, Layout, System};
+
+const LEDGER_FACT_LEN: usize = 8191;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LedgerCost {
+    bytes: usize,
+    fact_sized: usize,
+}
+
+thread_local! {
+    static LEDGER_COST: std::cell::Cell<Option<LedgerCost>> = const { std::cell::Cell::new(None) };
+}
+
+fn ledger_charge(size: usize) {
+    let _ = LEDGER_COST.try_with(|cell| {
+        if let Some(mut cost) = cell.get() {
+            cost.bytes = cost.bytes.saturating_add(size);
+            cost.fact_sized = cost
+                .fact_sized
+                .saturating_add(usize::from(size == LEDGER_FACT_LEN));
+            cell.set(Some(cost));
+        }
+    });
+}
+
+struct LedgerAllocator;
+
+#[global_allocator]
+static LEDGER_ALLOC: LedgerAllocator = LedgerAllocator;
+
+// SAFETY: Only count requests in a constant-initialized, non-allocating TLS cell.
+// All four operations delegate the original arguments unchanged to System.
+unsafe impl GlobalAlloc for LedgerAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ledger_charge(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ledger_charge(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ledger_charge(new_size);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn ledger_measure<T>(run: impl FnOnce() -> T) -> (T, LedgerCost) {
+    LEDGER_COST.set(Some(LedgerCost::default()));
+    let result = run();
+    (result, LEDGER_COST.replace(None).unwrap_or_default())
+}
+
+struct LedgerSlot {
+    entity: Entity,
+    at: CallRef,
+    call: ToolCall,
+    result: LedgerAnswer,
+    facts: LedgerFacts,
+}
+
+impl LedgerSlot {
+    fn settle(&self, world: &mut World) {
+        world.entity_mut(self.entity).insert((
+            Outcome::from(self.result.clone()),
+            LedgerPublished(self.facts.clone()),
+            Settled,
+        ));
+    }
+}
+
+// Fold only newly emitted records, not a snapshot or a clone of the live state.
+fn ledger_fold(
+    world: &mut World,
+    agent: Entity,
+    saved: &mut LedgerConversation,
+) -> Option<Vec<ChangeRecord>> {
+    let mut live = world.get_mut::<Conversation>(agent)?;
+    let bytes = serde_json::to_vec(live.unsaved()).ok()?;
+    if !live.unsaved().is_empty() {
+        let _ = live.take_unsaved();
+    }
+    let changes: Vec<ChangeRecord> = serde_json::from_slice(&bytes).ok()?;
+    for record in &changes {
+        saved.apply(record).ok()?;
+    }
+    assert_eq!(&live.0, &*saved);
+    assert_eq!(live.revision(), saved.revision());
+    Some(changes)
+}
+
+fn ledger_restart(saved: &LedgerConversation, slots: &[LedgerSlot]) -> Option<()> {
+    let mut world = World::new();
+    world.init_resource::<LedgerEffects>();
+    let agent = world
+        .spawn((Agent::new(), Conversation(saved.clone())))
+        .id();
+    world
+        .run_system_cached_with(super::carry_on_restored, agent)
+        .ok()?;
+    let mut calls =
+        world.query_filtered::<(Entity, &crate::tools::InReply, &ToolRequest), With<Restored>>();
+    let mut restored: Vec<_> = calls.iter(&world).collect();
+    restored.sort_by_key(|(_, place, _)| place.at().index);
+    assert_eq!(restored.len(), slots.len());
+    for ((entity, place, request), expected) in restored.into_iter().zip(slots) {
+        assert_eq!(place.at(), expected.at);
+        assert_eq!(request.call, expected.call);
+        let answer = world.get::<Interrupted>(entity);
+        let kept = world.get::<super::KeptFacts>(entity);
+        if expected.at.index == 0 {
+            assert!(answer.is_none() && kept.is_none());
+        } else {
+            let Interrupted::Settled(result) = answer? else {
+                return None;
+            };
+            assert_eq!(
+                serde_json::to_value(result).ok()?,
+                serde_json::to_value(&expected.result).ok()?
+            );
+            assert_eq!(&kept?.0, &expected.facts);
+        }
+    }
+    assert!(world.get::<Conversation>(agent)?.unsaved().is_empty());
+    Some(())
+}
+
+fn ledger_trial(n: u32) -> Option<()> {
+    let mut world = World::new();
+    world.init_resource::<LedgerEffects>();
+    let agent = world.spawn(Agent::new()).id();
+    world
+        .get_mut::<Conversation>(agent)?
+        .push(Message::user("go"));
+    let reply = world.resource::<LedgerEffects>().next_id();
+    let turn = world
+        .spawn((
+            TurnOf(agent),
+            Turn {
+                reply: Some(reply),
+                ..Turn::default()
+            },
+        ))
+        .id();
+    let name = ToolName::new("look").ok()?;
+    let calls: Vec<_> = (0..=n)
+        .map(|index| {
+            let id = format!("dup-{}", index % 2);
+            ToolCall::from_wire(
+                id,
+                ToolFunction::new(name.clone(), serde_json::json!({"slot": index})),
+            )
+        })
+        .collect();
+    let response = CompletionResponse::new(
+        calls
+            .iter()
+            .cloned()
+            .map(AssistantContent::ToolCall)
+            .collect(),
+        Usage::default(),
+        Origin::new("test.api", "test", "model"),
+        Value::Null,
+    )
+    .with_finish_reason(FinishReason::ToolCalls);
+    let asked = world
+        .get_mut::<Conversation>(agent)?
+        .push(response.message()?);
+    let mut slots = Vec::new();
+    for (index, call) in (0..=n).zip(calls) {
+        let at = CallRef {
+            reply: asked,
+            index,
+        };
+        let entity = world
+            .spawn(ToolRequest { call: call.clone() }.in_reply(at, reply, turn, agent))
+            .id();
+        let result = LedgerAnswer::success(format!("answer-{index}").into());
+        let fact = format!("{index:0width$}", width = LEDGER_FACT_LEN);
+        let facts = serde_json::from_value(serde_json::json!({"ledger": fact})).ok()?;
+        slots.push(LedgerSlot {
+            entity,
+            at,
+            call,
+            result,
+            facts,
+        });
+    }
+    let (last, cohort) = slots.split_first()?;
+    let mut saved = LedgerConversation::new();
+    ledger_fold(&mut world, agent, &mut saved)?;
+    assert_eq!(saved.pending_calls().len(), slots.len());
+    world.run_system_cached(crate::turn::commit_replies).ok()?;
+    assert!(ledger_fold(&mut world, agent, &mut saved)?.is_empty());
+
+    let mut first = LedgerCost::default();
+    let mut growth = LedgerCost::default();
+    let mut ids = std::collections::HashSet::new();
+    // Opposite to reply order. Slot zero holds the reply open even on pass n.
+    for (k, slot) in (1..).zip(cohort.iter().rev()) {
+        slot.settle(&mut world);
+        let (committed, cost) =
+            ledger_measure(|| world.run_system_cached(crate::turn::commit_replies));
+        committed.ok()?;
+        if k == 1 {
+            first = cost;
+        }
+        growth.bytes += cost.bytes;
+        growth.fact_sized += cost.fact_sized;
+        let changes = ledger_fold(&mut world, agent, &mut saved)?;
+        assert_eq!(changes.len(), 1);
+        let Change::Aside {
+            id,
+            aside: Some(mark),
+        } = &changes.first()?.change
+        else {
+            return None;
+        };
+        assert!(ids.insert(*id));
+        assert!(mark.saved);
+        assert_eq!(mark.kind, "rig.call");
+        assert_eq!(mark.after, Some(asked));
+        assert_eq!(mark.author, Author::rig());
+        assert_eq!(
+            mark.value,
+            serde_json::json!({
+                "state": "settled", "at": slot.at, "call": slot.call.id,
+                "result": slot.result, "facts": slot.facts,
+            })
+        );
+        assert_eq!(
+            saved.asides().filter(|(_, a)| a.kind == "rig.call").count(),
+            k
+        );
+        assert_eq!(saved.entries().len(), 2);
+        assert_eq!(world.get::<Turn>(turn)?.reply, Some(reply));
+    }
+    let (committed, quiet) =
+        ledger_measure(|| world.run_system_cached(crate::turn::commit_replies));
+    committed.ok()?;
+    assert!(ledger_fold(&mut world, agent, &mut saved)?.is_empty());
+    assert_eq!(world.get::<Turn>(turn)?.reply, Some(reply));
+    let (_, sample) = saved.asides().find(|(_, a)| a.kind == "rig.call")?;
+    let (decoded, single) = ledger_measure(|| sample.read::<super::CallMark>("rig.call"));
+    assert!(matches!(decoded, Some(super::CallMark::Settled { .. })));
+    assert!(single.bytes > 0);
+    ledger_restart(&saved, &slots)?;
+
+    last.settle(&mut world);
+    let (committed, terminal) =
+        ledger_measure(|| world.run_system_cached(crate::turn::commit_replies));
+    committed.ok()?;
+    let changes = ledger_fold(&mut world, agent, &mut saved)?;
+    assert_eq!(changes.len(), cohort.len() + 1);
+    assert!(matches!(&changes.first()?.change, Change::Push { entries } if entries.len() == 1));
+    for record in changes.iter().skip(1) {
+        let Change::Aside { id, aside: None } = &record.change else {
+            return None;
+        };
+        assert!(ids.remove(id));
+    }
+    assert!(ids.is_empty());
+    assert!(saved.asides().all(|(_, a)| a.kind != "rig.call"));
+    assert!(saved.pending_calls().is_empty());
+    assert_eq!(saved.entries().len(), 3);
+    let entry = saved.entries().next_back()?;
+    let results = slots.iter().map(|s| s.call.answer(&s.result)).collect();
+    assert_eq!(entry.message, &Message::tool_results(results));
+    let facts: rig_core::conversation::ResultFacts = slots
+        .iter()
+        .map(|s| (s.call.id.clone(), s.facts.clone().with_at(s.at)))
+        .collect();
+    assert_eq!(entry.facts, &facts);
+    assert_eq!(world.get::<Turn>(turn)?.reply, None);
+    assert_eq!(
+        world
+            .query_filtered::<&CallOf, With<TurnCall>>()
+            .single(&world)
+            .ok()?
+            .0,
+        turn
+    );
+    let mut resumed = World::new();
+    resumed.init_resource::<LedgerEffects>();
+    let restored = resumed.spawn((Agent::new(), Conversation(saved))).id();
+    resumed
+        .run_system_cached_with(super::carry_on_restored, restored)
+        .ok()?;
+    assert_eq!(resumed.query::<&ToolRequest>().iter(&resumed).count(), 0);
+    assert_eq!(
+        resumed
+            .query_filtered::<&ForAgent, (With<TurnCall>, With<Restored>)>()
+            .single(&resumed)
+            .ok()?
+            .0,
+        restored
+    );
+    assert!(resumed.get::<Conversation>(restored)?.unsaved().is_empty());
+    eprintln!(
+        "ledger n={n} growth={growth:?} quiet={quiet:?} terminal={terminal:?} first={first:?} single={single:?}"
+    );
+    Some(())
+}
+
+#[test]
+fn ledger_staggered_open_reply() {
+    for n in [4, 8, 16, 32, 64] {
+        assert!(ledger_trial(n).is_some(), "failed ledger trial n={n}");
+    }
+}

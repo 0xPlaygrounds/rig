@@ -1,0 +1,199 @@
+diff --git a/crates/rig-ecs/src/restore.rs b/crates/rig-ecs/src/restore.rs
+index 9ace7b94b76685f6b2d9b30ae6a78372f5f93c69..06462c151d25ee516e450e8fca4b54e8599afe69 100644
+--- a/crates/rig-ecs/src/restore.rs
++++ b/crates/rig-ecs/src/restore.rs
+@@ -146,0 +147,85 @@ fn reconcile_marks(
++/// Only proofs of successful reads for the previous pass's waiting replies.
++/// A hit still has to win its place in the live aside order.
++#[derive(Default)]
++pub(crate) struct CheckedMarks(HashMap<(Entity, AsideId), (CallRef, Value)>);
++
++// JSON equality can ignore object order. Deserializers see the ordered stream.
++fn same_input(a: &Value, b: &Value) -> bool {
++    match (a, b) {
++        (Value::Object(a), Value::Object(b)) => {
++            a.len() == b.len()
++                && a.iter()
++                    .zip(b)
++                    .all(|((k, v), (l, w))| k == l && same_input(v, w))
++        }
++        (Value::Array(a), Value::Array(b)) => {
++            a.len() == b.len() && a.iter().zip(b).all(|(v, w)| same_input(v, w))
++        }
++        (Value::Number(a), Value::Number(b)) if a.is_f64() => {
++            a == b && a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
++        }
++        _ => a == b,
++    }
++}
++
++impl CheckedMarks {
++    /// Settles distinct places in reply order. Only an absent or started
++    /// place needs its answer. A start is replaced in place, keeping its author.
++    pub(crate) fn settle<'a, F: Fn() -> (ToolResult, ToolResultContext)>(
++        &mut self,
++        previous: &mut Self,
++        turn: Entity,
++        conversation: &mut rig_core::conversation::Conversation,
++        calls: impl Iterator<Item = (&'a CallId, CallRef, F)> + Clone,
++    ) {
++        let mut writes: HashMap<_, _> = calls.clone().map(|(_, at, _)| (at, None)).collect();
++        let mut left = writes.len();
++        let mut saturated = false;
++        for (id, aside) in conversation.asides() {
++            // With a saturated id counter even an append can replace a later mark.
++            if id.get() == u64::MAX {
++                saturated = true;
++                break;
++            }
++            if aside.kind != CALL_MARK {
++                continue;
++            }
++            let key = (turn, id);
++            let checked = previous
++                .0
++                .remove(&key)
++                .filter(|(_, value)| same_input(value, &aside.value));
++            let (at, started) = if let Some((at, _)) = &checked {
++                (*at, false)
++            } else if let Some(mark) = aside.read::<CallMark>(CALL_MARK)
++                && let Some(at) = mark.slot().1
++            {
++                (at, matches!(mark, CallMark::Started { .. }))
++            } else {
++                continue;
++            };
++            let Some(place @ None) = writes.get_mut(&at) else {
++                continue;
++            };
++            if started {
++                *place = Some(id);
++            } else {
++                writes.remove(&at);
++                self.0
++                    .insert(key, checked.unwrap_or_else(|| (at, aside.value.clone())));
++            }
++            left -= 1;
++            if left == 0 {
++                break;
++            }
++        }
++        for (call, at, answer) in calls {
++            if saturated {
++                mark_call(conversation, (call, at), Some(&answer));
++            } else if let Some(id) = writes.remove(&at) {
++                write_mark(conversation, (call, at), Some(&answer), id);
++            }
++        }
++    }
++}
++
+@@ -154,0 +240,12 @@ pub(crate) fn mark_call(
++    if settled.is_some() && matches!(had, Some((_, CallMark::Settled { .. }))) {
++        return;
++    }
++    write_mark(conversation, (call, at), settled, had.map(|(id, _)| id));
++}
++
++fn write_mark(
++    conversation: &mut rig_core::conversation::Conversation,
++    (call, at): (&CallId, CallRef),
++    settled: Option<&dyn Fn() -> (ToolResult, ToolResultContext)>,
++    had: Option<AsideId>,
++) {
+@@ -156 +252,0 @@ pub(crate) fn mark_call(
+-        Some(_) if matches!(had, Some((_, CallMark::Settled { .. }))) => return,
+@@ -172 +268 @@ pub(crate) fn mark_call(
+-    if let Some((id, _)) = had
++    if let Some(id) = had
+@@ -182 +278 @@ pub(crate) fn mark_call(
+-    if let Some((id, _)) = had {
++    if let Some(id) = had {
+diff --git a/crates/rig-ecs/src/restore/tests.rs b/crates/rig-ecs/src/restore/tests.rs
+index a928dabe62c725819efe5790bd431f6747e2b17e..e19bc0e60c90f2679e30e029b1d54bb5fa11b21f 100644
+--- a/crates/rig-ecs/src/restore/tests.rs
++++ b/crates/rig-ecs/src/restore/tests.rs
+@@ -55,0 +56,53 @@ use std::sync::Arc;
++#[test]
++fn a_settled_mark_must_still_be_readable_after_an_unrecorded_edit() {
++    let mut conversation = rig_core::conversation::Conversation::default();
++    let call = CallId::from_wire("same");
++    let at = CallRef {
++        reply: MessageId::default(),
++        index: 0,
++    };
++    super::mark_call(&mut conversation, (&call, at), None);
++    let start = conversation
++        .asides()
++        .next()
++        .map(|(id, aside)| (id, aside.clone().unsaved()));
++    assert!(start.is_some());
++    let Some((id, start)) = start else { return };
++    assert!(conversation.replace_aside(id, start));
++    let revision = conversation.revision();
++    let answered = std::cell::Cell::new(0);
++    let mut checked = super::CheckedMarks::default();
++    let mut settle = |conversation: &mut rig_core::conversation::Conversation| {
++        let answer = || {
++            answered.set(answered.get() + 1);
++            (
++                rig_core::tool::ToolResult::skipped("done"),
++                Default::default(),
++            )
++        };
++        let mut previous = std::mem::take(&mut checked);
++        checked.settle(
++            &mut previous,
++            Entity::PLACEHOLDER,
++            conversation,
++            std::iter::once((&call, at, answer)),
++        );
++    };
++    settle(&mut conversation);
++    settle(&mut conversation);
++    settle(&mut conversation);
++    assert_eq!(answered.get(), 1);
++    let aside = conversation.aside(id).cloned();
++    assert!(aside.is_some());
++    let Some(mut aside) = aside else { return };
++    let result = aside.value.get_mut("result");
++    assert!(result.is_some());
++    let Some(result) = result else { return };
++    *result = Value::Null;
++    assert!(conversation.replace_aside(id, aside));
++    assert_eq!(conversation.revision(), revision);
++    settle(&mut conversation);
++    assert_eq!(answered.get(), 2);
++    assert_eq!(conversation.asides().count(), 2);
++}
++
+diff --git a/crates/rig-ecs/src/turn.rs b/crates/rig-ecs/src/turn.rs
+index b5acc69cb54db1ea3825cbc541ee86e27fcc089b..202bebd009868e94e7962d90f3024684177e1f28 100644
+--- a/crates/rig-ecs/src/turn.rs
++++ b/crates/rig-ecs/src/turn.rs
+@@ -64 +64 @@ use super::requests::Requests;
+-use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_call};
++use super::restore::{CarryOn, CheckedMarks, Interrupted, KeptFacts, Restored, commit_results};
+@@ -2083,0 +2084 @@ pub(crate) fn commit_replies(
++    mut checked: Local<CheckedMarks>,
+@@ -2084,0 +2086 @@ pub(crate) fn commit_replies(
++    let mut previous = std::mem::take(&mut *checked);
+@@ -2094,4 +2096,6 @@ pub(crate) fn commit_replies(
+-            for slot in calls.iter().filter(|slot| slot.call.settled) {
+-                if let Some(outcome) = slot.call.outcome {
+-                    let at = (&slot.asked.call.id, slot.at.at());
+-                    let answer = || {
++            let mut answers = calls
++                .iter()
++                .filter(|slot| slot.call.settled)
++                .filter_map(|slot| {
++                    let outcome = slot.call.outcome?;
++                    let answer = move || {
+@@ -2101,2 +2105,5 @@ pub(crate) fn commit_replies(
+-                    mark_call(&mut conversation, at, Some(&answer));
+-                }
++                    Some((&slot.asked.call.id, slot.at.at(), answer))
++                })
++                .peekable();
++            if answers.peek().is_some() {
++                checked.settle(&mut previous, turn, &mut conversation, answers);

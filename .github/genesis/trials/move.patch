@@ -1,0 +1,303 @@
+diff --git a/crates/rig-core/src/driver.rs b/crates/rig-core/src/driver.rs
+index 10d6162d414ce2c137cb5c82d4a3e940b5f981be..574f9f6368f77c2643d47dd777ced9e4f94a5e92 100644
+--- a/crates/rig-core/src/driver.rs
++++ b/crates/rig-core/src/driver.rs
+@@ -891,6 +891,4 @@ pub(crate) fn settle<Op: Operation>(
+-    let drained = state.drain(&mut emitted, |item| {
+-        #[cfg(any(test, feature = "test-utils"))]
+-        items.push(Ok(item));
+-        #[cfg(not(any(test, feature = "test-utils")))]
+-        drop(item);
+-    });
++    #[cfg(any(test, feature = "test-utils"))]
++    let drained = state.drain(&mut emitted, |item| items.push(Ok(item)));
++    #[cfg(not(any(test, feature = "test-utils")))]
++    let drained = state.consume(&mut emitted);
+diff --git a/crates/rig-core/src/driver/policy.rs b/crates/rig-core/src/driver/policy.rs
+index 9e3d3c3dddf4ac1c685ef43bfab4640628c6fbcf..95ce2009e03fafcd380cb7234b0eee9d5c78331e 100644
+--- a/crates/rig-core/src/driver/policy.rs
++++ b/crates/rig-core/src/driver/policy.rs
+@@ -776 +776 @@ impl<W: Wire> ActiveAttempt<W> {
+-                self.session.machine.state.drain(items, drop)?;
++                self.session.machine.state.consume(items)?;
+@@ -1374 +1374 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
+-    fn take(&mut self, usage: bool) -> Option<Taken<<W::Op as Operation>::Event>> {
++    fn take(&mut self, forwarding: bool) -> Option<Taken<<W::Op as Operation>::Event>> {
+@@ -1381 +1381 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
+-                    .take_next(usage, || session.tx.events.pop_front())
++                    .take_next(forwarding, || session.tx.events.pop_front())
+@@ -1383 +1383,11 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
+-            _ => self.output.take_next(usage, || None),
++            _ => self.output.take_next(forwarding, || None),
++        }
++    }
++
++    fn drain(&mut self) -> Result<(), ProviderError> {
++        if let Stage::Committed(attempt) = &mut self.stage {
++            let session = &mut attempt.session;
++            session.machine.state.consume(&mut session.tx.events)
++        } else {
++            self.output.log_notes();
++            Ok(())
+diff --git a/crates/rig-core/src/operation/completion.rs b/crates/rig-core/src/operation/completion.rs
+index 8fcf440be83657c734566649b4a3fdf45081904c..4e2c03a7de9ec4de4cdb9c0fb759c030242f6a20 100644
+--- a/crates/rig-core/src/operation/completion.rs
++++ b/crates/rig-core/src/operation/completion.rs
+@@ -217,0 +218,12 @@ impl crate::wire::reply::Closing<Completion> for Assembled {
++    fn consume(fold: &mut ReplyFold, event: StreamEvent) -> Result<(), ProviderError> {
++        if let StreamEvent::End { part, content } = event {
++            fold.delivery.end(part.index(), content);
++        }
++        Ok(())
++    }
++
++    fn forward(fold: &mut ReplyFold, event: &StreamEvent) -> Result<(), ProviderError> {
++        fold.retain_end(event);
++        Ok(())
++    }
++
+@@ -1016,0 +1029,7 @@ impl ReplyFold {
++    /// A writer also sending the event needs only its finalized block.
++    pub(crate) fn retain_end(&mut self, event: &StreamEvent) {
++        if let StreamEvent::End { part, content } = event {
++            self.delivery.end(part.index(), content.clone());
++        }
++    }
++
+@@ -1209,0 +1229,14 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
++    fn reserve_part(&mut self, index: usize) {
++        if self.choice.len() <= index {
++            self.choice.resize_with(index + 1, || None);
++        }
++    }
++
++    fn end(&mut self, index: usize, content: T) {
++        self.reserve_part(index);
++        if let Some(slot) = self.choice.get_mut(index) {
++            *slot = Some(content);
++        }
++        self.open_text.remove(&index);
++    }
++
+@@ -1213,11 +1246,2 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
+-            StreamEvent::Start { .. } | StreamEvent::End { .. } => {
+-                if self.choice.len() <= index {
+-                    self.choice.resize_with(index + 1, || None);
+-                }
+-                if let StreamEvent::End { content, .. } = event {
+-                    if let Some(slot) = self.choice.get_mut(index) {
+-                        *slot = Some(keep(content));
+-                    }
+-                    self.open_text.remove(&index);
+-                }
+-            }
++            StreamEvent::Start { .. } => self.reserve_part(index),
++            StreamEvent::End { content, .. } => self.end(index, keep(content)),
+diff --git a/crates/rig-core/src/serve/writer.rs b/crates/rig-core/src/serve/writer.rs
+index 1e6c3e750909860b9cb510ef0ab22a187cacecb8..9c65cda1409a505efd5ded6baad38b431688f784 100644
+--- a/crates/rig-core/src/serve/writer.rs
++++ b/crates/rig-core/src/serve/writer.rs
+@@ -178 +178 @@ impl StreamWriter {
+-    /// Send what the writer emitted, folding each event as it leaves.
++    /// Send what the writer emitted, retaining the blocks for the response.
+@@ -186 +186 @@ impl StreamWriter {
+-                        let _ = self.turn.absorb(event);
++                        self.turn.retain_end(event);
+diff --git a/crates/rig-core/src/streaming/mod.rs b/crates/rig-core/src/streaming/mod.rs
+index 2b010f3ea070156b9d640b7d4244dab4ccc31b38..f4388e26927602848c27bb97bf432ee2d386aac2 100644
+--- a/crates/rig-core/src/streaming/mod.rs
++++ b/crates/rig-core/src/streaming/mod.rs
+@@ -24 +24,3 @@ use std::time::Duration;
+-use futures::{Stream, StreamExt};
++use futures::Stream;
++#[cfg(test)]
++use futures::StreamExt;
+@@ -34 +36 @@ use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+-use crate::wire::{Operation, State};
++use crate::wire::{Operation, State, reply::Closing};
+@@ -129,2 +131,13 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
+-    /// Take one report or item without advancing the transport.
+-    fn take(&mut self, usage: bool) -> Option<Taken<Op::Event>>;
++    /// Take one item for the prefix reader or forward one report or item.
++    fn take(&mut self, forwarding: bool) -> Option<Taken<Op::Event>>;
++    /// Consume the queued items for the response alone.
++    fn drain(&mut self) -> Result<(), ProviderError> {
++        while let Some(Taken::Item(item)) = self.take(false) {
++            item?;
++        }
++        Ok(())
++    }
++    /// A relay's authoritative reply stays shared until an owner needs it.
++    fn done(&self) -> Option<&Arc<Op::Response>> {
++        None
++    }
+@@ -148 +161 @@ impl<Op: Operation> State<Op> {
+-        usage: bool,
++        forwarding: bool,
+@@ -151,2 +164,8 @@ impl<Op: Operation> State<Op> {
+-        if usage && let Some(reported) = self.usage.take() {
+-            return Some(Taken::Usage(reported));
++        if forwarding {
++            if let Some(reported) = self.usage.take() {
++                return Some(Taken::Usage(reported));
++            }
++            self.publish(next(), <Op::Emit as Closing<Op>>::forward)
++                .map(Taken::Item)
++        } else {
++            self.deliver(next()).map(Taken::Item)
+@@ -154 +172,0 @@ impl<Op: Operation> State<Op> {
+-        self.deliver(next()).map(Taken::Item)
+@@ -174,3 +192 @@ impl<Op: Operation> Streamed<Op> {
+-    /// The one place an item is taken: an event is absorbed by the fold
+-    /// before it leaves, and an error, stamped with the request id, ends the
+-    /// stream.
++    /// The prefix reader absorbs each event before exposing it.
+@@ -187,3 +203,14 @@ impl<Op: Operation> Streamed<Op> {
+-    /// [`Self::poll_item`], or with `usage` the usage the provider reported
+-    /// since the last look, before the items.
+-    fn poll_taken(&mut self, cx: &mut Context<'_>, usage: bool) -> Poll<Option<Taken<Op::Event>>> {
++    /// Forwarding consumes the stream and also publishes usage before items.
++    fn poll_taken(
++        &mut self,
++        cx: &mut Context<'_>,
++        forwarding: bool,
++    ) -> Poll<Option<Taken<Op::Event>>> {
++        self.poll_with(cx, |reading| reading.take(forwarding))
++    }
++
++    fn poll_with(
++        &mut self,
++        cx: &mut Context<'_>,
++        mut take: impl FnMut(&mut dyn Reading<Op>) -> Option<Taken<Op::Event>>,
++    ) -> Poll<Option<Taken<Op::Event>>> {
+@@ -195 +222 @@ impl<Op: Operation> Streamed<Op> {
+-            match self.reading.take(usage) {
++            match take(&mut *self.reading) {
+@@ -253 +280,7 @@ impl<Op: Operation> Streamed<Op> {
+-        while self.next().await.is_some() {}
++        // A drain returns only a terminal error, saved in progress by poll_with.
++        let _ = std::future::poll_fn(|cx| {
++            self.poll_with(cx, |reading| {
++                reading.drain().err().map(|error| Taken::Item(Err(error)))
++            })
++        })
++        .await;
+@@ -283,0 +317 @@ impl Streamed<Completion> {
++            done: None,
+@@ -310,3 +344,5 @@ impl Streamed<Completion> {
+-                let origin = state
+-                    .response
+-                    .as_ref()
++                let origin = stream
++                    .reading
++                    .done()
++                    .map(Arc::as_ref)
++                    .or(state.response.as_ref())
+@@ -324,0 +361,3 @@ impl Streamed<Completion> {
++            if let Some(response) = done.reading.done() {
++                return Poll::Ready(Some(Ok(Relayed::Done(Arc::clone(response)))));
++            }
+@@ -340 +379,6 @@ impl Streamed<Completion> {
+-        if let Some(response) = &shared.response {
++        if let Some(response) = self
++            .reading
++            .done()
++            .map(Arc::as_ref)
++            .or(shared.response.as_ref())
++        {
+@@ -365,0 +410 @@ struct RelayedReading {
++    done: Option<Arc<CompletionResponse>>,
+@@ -378 +423 @@ impl Reading<Completion> for RelayedReading {
+-                self.state.response = Some(Arc::unwrap_or_clone(response));
++                self.done = Some(response);
+@@ -394,2 +439,20 @@ impl Reading<Completion> for RelayedReading {
+-    fn take(&mut self, usage: bool) -> Option<Taken<StreamEvent>> {
+-        self.state.take_next(usage, || self.item.take().map(Ok))
++    fn take(&mut self, forwarding: bool) -> Option<Taken<StreamEvent>> {
++        if forwarding {
++            // The origin supplies Done. No local response needs these items.
++            if let Some(usage) = self.state.usage.take() {
++                return Some(Taken::Usage(usage));
++            }
++            return self.item.take().map(|item| Taken::Item(Ok(item)));
++        }
++        self.state
++            .deliver(self.item.take().map(Ok))
++            .map(Taken::Item)
++    }
++
++    fn drain(&mut self) -> Result<(), ProviderError> {
++        self.item = None;
++        Ok(())
++    }
++
++    fn done(&self) -> Option<&Arc<CompletionResponse>> {
++        self.done.as_ref()
+@@ -407 +470,2 @@ impl Reading<Completion> for RelayedReading {
+-    fn into_state(self: Box<Self>) -> (State<Completion>, Option<Duration>) {
++    fn into_state(mut self: Box<Self>) -> (State<Completion>, Option<Duration>) {
++        self.state.response = self.done.map(Arc::unwrap_or_clone);
+diff --git a/crates/rig-core/src/wire.rs b/crates/rig-core/src/wire.rs
+index 3cdaaf08441d42a3594846ceba96d0c81f3f22b4..998ce20a8aa2ce02fb30a1b16b0c7ca342e860b1 100644
+--- a/crates/rig-core/src/wire.rs
++++ b/crates/rig-core/src/wire.rs
+@@ -376 +376 @@ pub(crate) mod reply {
+-        /// The response a relayed reply's origin already folded.
++        /// A response already folded by the unary attempt or relay origin.
+@@ -479,3 +479,6 @@ pub(crate) mod reply {
+-        /// Deliver `item`: an event is absorbed by the fold before
+-        /// it leaves. Only unscrubbed errors inherit the reply's request id.
+-        pub(crate) fn deliver(
++        pub(crate) fn log_notes(&mut self) {
++            self.notes.drain(..).for_each(Note::log);
++        }
++
++        /// Only errors from the queue inherit the request id, not failures of the fold.
++        pub(crate) fn publish(
+@@ -483,0 +487 @@ pub(crate) mod reply {
++            keep: impl FnOnce(&mut Op::Fold, &Op::Event) -> Result<(), ProviderError>,
+@@ -485 +489 @@ pub(crate) mod reply {
+-            self.notes.drain(..).for_each(Note::log);
++            self.log_notes();
+@@ -487 +491 @@ pub(crate) mod reply {
+-                Ok(Item::Event(event)) => self.fold.absorb(&event).map(|()| Item::Event(event)),
++                Ok(Item::Event(event)) => keep(&mut self.fold, &event).map(|()| Item::Event(event)),
+@@ -492,0 +497,21 @@ pub(crate) mod reply {
++        pub(crate) fn deliver(
++            &mut self,
++            item: Option<Result<Item<Op::Event>, ProviderError>>,
++        ) -> Option<Result<Item<Op::Event>, ProviderError>> {
++            self.publish(item, <Op::Fold as Fold<Op>>::absorb)
++        }
++
++        /// No reader gets the items. Give their ownership to the fold.
++        pub(crate) fn consume(
++            &mut self,
++            items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
++        ) -> Result<(), ProviderError> {
++            self.log_notes();
++            while let Some(item) = items.pop_front() {
++                if let Item::Event(event) = item.map_err(|error| self.stamp(error))? {
++                    <Op::Emit as Closing<Op>>::consume(&mut self.fold, event)?;
++                }
++            }
++            Ok(())
++        }
++
+@@ -501,0 +527 @@ pub(crate) mod reply {
++        #[cfg(any(test, feature = "test-utils"))]
+@@ -526 +552 @@ pub(crate) mod reply {
+-            self.notes.drain(..).for_each(Note::log);
++            self.log_notes();
+@@ -547 +573 @@ pub(crate) mod reply {
+-    /// What the reply's end closes, after it is recorded.
++    /// How a reply closes and what survives when no prefix can be read.
+@@ -548,0 +575,8 @@ pub(crate) mod reply {
++        fn consume(fold: &mut Op::Fold, event: Op::Event) -> Result<(), ProviderError> {
++            fold.absorb(&event)
++        }
++
++        fn forward(fold: &mut Op::Fold, event: &Op::Event) -> Result<(), ProviderError> {
++            fold.absorb(event)
++        }
++

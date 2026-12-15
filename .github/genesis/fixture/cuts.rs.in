@@ -1,0 +1,502 @@
+//! Black-box completion cuts. See design.md for the separate baseline diagnostic.
+use std::sync::Arc;
+
+use futures::{FutureExt, StreamExt, channel::mpsc, executor::block_on, stream};
+use rig_core::{
+    ErrorReport, Model, ProviderError,
+    completion::{CompletionRequest, CompletionResponse, FinishReason, Usage},
+    driver::{Exchange, Opened, Opening, Transport},
+    error::EncodeError,
+    message::{AssistantContent as Content, Origin},
+    operation::{Block, Completion, Finish},
+    providers::openai::{OpenAIConfig, responses_api::wire::Responses},
+    streaming::{Item, Part, Relayed, StreamEvent as Event, Streamed, delivered},
+    test_utils::{MockDocument, MockFrame, MockScript, MockStreamEvent, MockStreamingClient},
+    wire::{Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent},
+};
+use serde_json::{Value, json};
+
+type Reply = Streamed<Completion>;
+type Frame = Result<Relayed, ErrorReport>;
+
+// The first message releases the reasoning End. Only after both have been
+// read does the terminal add its ciphertext, insert a message and restate
+// the delta. The last two text blocks open in reverse provider order.
+fn responses() -> Reply {
+    let message = |id: &str, text: &str| {
+        json!({
+            "type":"message", "role":"assistant", "id":id,
+            "content":[{"type":"output_text","text":text}]
+        })
+    };
+    let reasoning = json!({"type":"reasoning", "id":"r",
+        "summary":[{"type":"summary_text","text":"why"}]});
+    let mut final_reasoning = reasoning.clone();
+    final_reasoning
+        .as_object_mut()
+        .expect("reasoning object")
+        .insert("encrypted_content".into(), json!("sealed"));
+    let first = message("a", "first");
+    let body: String = [
+        json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+        json!({"type":"response.output_item.done","output_index":1,"item":first}),
+        json!({"type":"response.output_text.delta","output_index":3,"delta":"draft"}),
+        json!({"type":"response.completed","response":{
+            "id":"resp_end", "status":"completed", "model":"reported",
+            "usage":{"output_tokens":17},
+            "output":[final_reasoning, first, message("b", "middle"), message("c", "revision")]
+        }}),
+    ]
+    .into_iter()
+    .map(|frame| format!("data: {frame}\n\n"))
+    .collect();
+    Model::new(
+        Responses::new(OpenAIConfig::new("mock"), "gpt-5.4"),
+        MockStreamingClient {
+            sse_bytes: body.into(),
+        },
+    )
+    .with_idle_timeout(None)
+    .stream("hello")
+    .expect("open scripted SSE")
+}
+
+fn next_event(reply: &mut Reply) -> Event {
+    let Some(Ok(Item::Event(event))) = block_on(reply.next()) else {
+        panic!("expected another decoded event");
+    };
+    event
+}
+
+fn cipher(content: &Content) -> Option<&str> {
+    content.native_item()?.get("encrypted_content")?.as_str()
+}
+
+#[test]
+fn a_terminal_frame_updates_metadata_before_delivery_but_not_unread_content() {
+    let mut reply = responses();
+    let mut prior = Vec::new();
+    loop {
+        let event = next_event(&mut reply);
+        let draft = matches!(&event, Event::Text { text, .. } if text == "draft");
+        prior.push(Item::Event(event));
+        if draft {
+            break;
+        }
+    }
+    let reasoning = prior
+        .iter()
+        .find_map(|item| match item {
+            Item::Event(Event::End {
+                content: block @ Content::Reasoning(_),
+                ..
+            }) => Some(block),
+            _ => None,
+        })
+        .expect("reasoning End before terminal");
+    assert!(reasoning.native_item().is_some());
+    assert_eq!(cipher(reasoning), None);
+    let before = vec![
+        Content::reasoning("why"),
+        Content::text("first"),
+        Content::text("draft"),
+    ];
+    assert_eq!(reply.partial().choice, before);
+    assert_eq!(reply.partial().response_id(), None);
+    for phase in ["Start", "Text", "End"] {
+        let event = next_event(&mut reply);
+        assert_eq!(event.name(), phase);
+        prior.push(Item::Event(event));
+        let partial = reply.partial();
+        assert_eq!(partial.response_id(), Some("resp_end"));
+        assert_eq!(partial.usage.output_tokens, Some(17));
+        let mut visible = before.clone();
+        if phase != "Start" {
+            visible.insert(2, Content::text("middle"));
+        }
+        assert_eq!(partial.choice, visible, "after inserted {phase}");
+    }
+    let event = next_event(&mut reply);
+    assert!(matches!(&event, Event::End { content, .. } if content.as_text() == Some("revision")));
+    prior.push(Item::Event(event));
+    let complete = reply.partial();
+    assert_eq!(complete.choice.first().and_then(cipher), Some("sealed"));
+    assert!(prior.iter().all(|item| match item {
+        Item::Event(Event::End { content, .. }) => cipher(content).is_none(),
+        _ => true,
+    }));
+    assert_eq!(complete.text(), "firstmiddlerevision");
+    assert_eq!(
+        delivered(&prior),
+        vec![
+            Content::reasoning("why"),
+            Content::text("first"),
+            Content::text("revision"),
+            Content::text("middle")
+        ]
+    );
+    assert_eq!(block_on(reply.finish()).expect("provider end"), complete);
+}
+
+#[test]
+fn every_handoff_keeps_the_unread_suffix_but_finishes_the_whole_reply() {
+    let mut control = responses();
+    let mut items = Vec::new();
+    while let Some(item) = block_on(control.next()) {
+        items.push(item.expect("decoded item"));
+    }
+    let whole = block_on(control.finish()).expect("terminal");
+    assert_eq!(whole.choice.first().and_then(cipher), Some("sealed"));
+    for cut in 0..=items.len() {
+        let mut local = responses();
+        let origin = local.partial().origin;
+        for item in items.iter().take(cut) {
+            assert_eq!(
+                &block_on(local.next()).expect("prefix").expect("decoded"),
+                item
+            );
+        }
+        let _ = local.partial();
+        let mut frames = local.into_relay();
+        assert_eq!(block_on(frames.next()), Some(Ok(Relayed::Origin(origin))));
+        for item in items.iter().skip(cut) {
+            assert_eq!(
+                block_on(frames.next()),
+                Some(Ok(Relayed::Item(item.clone()))),
+                "cut {cut}"
+            );
+        }
+        assert_eq!(
+            block_on(frames.next()),
+            Some(Ok(Relayed::Done(Arc::new(whole.clone())))),
+            "cut {cut}"
+        );
+        assert!(block_on(frames.next()).is_none());
+    }
+}
+
+// Probe the public writer with one step per reply. The stock mock decoder
+// cannot express an empty restatement or fail after writing an end.
+#[derive(Clone, Copy)]
+enum Step {
+    Gap,
+    Suppressed,
+    Fail,
+    EndThenFail,
+}
+
+#[derive(Clone)]
+struct Probe(MockScript, Step);
+
+impl Wire for Probe {
+    type Op = Completion;
+    type Payload = CompletionRequest;
+    type Frame = MockFrame;
+    type Decoder = Step;
+    type Reassembler = MockDocument;
+    fn describe(&self) -> Descriptor<'_> {
+        self.0.describe()
+    }
+    fn encode(
+        &self,
+        request: CompletionRequest,
+        mode: Mode,
+    ) -> Result<CompletionRequest, EncodeError> {
+        self.0.encode(request, mode)
+    }
+    fn decoder(&self) -> Step {
+        self.1
+    }
+}
+
+impl Transport<Probe> for Step {
+    fn send(&self, _: CompletionRequest, _: Exchange) -> Opening<MockFrame> {
+        let frame = MockFrame::Event(MockStreamEvent::text("step"));
+        Opening::ready(Opened::once(Ok(frame)).with_request_id(Some("req_probe".into())))
+    }
+}
+
+fn probe(step: Step) -> Reply {
+    Model::new(Probe(MockScript::default(), step), step)
+        .with_idle_timeout(None)
+        .stream("hello")
+        .expect("open probe")
+}
+
+fn signed() -> Value {
+    json!({"signature":"proof"})
+}
+fn unknown() -> Item<Event> {
+    Item::Unknown(json!({"future":[1,2]}).into())
+}
+fn interim() -> Usage {
+    Usage::new().input_tokens(6)
+}
+
+impl Decoder<Completion, MockFrame> for Step {
+    type Event = MockFrame;
+    fn classify(&self, frame: MockFrame) -> WireEvent<MockFrame> {
+        WireEvent::Known(frame)
+    }
+    fn decode(
+        &mut self,
+        _: MockFrame,
+        mut out: Out<'_, Completion>,
+    ) -> Result<Flow, ProviderError> {
+        let end = Finish {
+            reason: Some(FinishReason::Stop),
+            usage: interim().output_tokens(8),
+            ..Finish::default()
+        };
+        match self {
+            Step::Gap | Step::Suppressed => {
+                out.open(0, Block::Text, Value::Null)?;
+                if matches!(self, Step::Suppressed) {
+                    out.push(0, "visible")?;
+                    out.restate(0, "")?;
+                }
+                out.finish(0)?;
+                out.whole(1, Block::Text, signed(), "sibling")?;
+                Ok(out.end(end))
+            }
+            Step::Fail | Step::EndThenFail => {
+                out.usage(interim());
+                out.whole(0, Block::Text, signed(), "kept")?;
+                out.unknown(json!({"future":[1,2]}).into());
+                out.open(1, Block::Reasoning { redacted: false }, Value::Null)?;
+                out.push(1, "open")?;
+                if matches!(self, Step::EndThenFail) {
+                    let _ = out.end(end);
+                }
+                Err(ProviderError::from_provider_body("failed step"))
+            }
+        }
+    }
+}
+
+#[test]
+fn baseline_gap_drained_native_matches_finish() {
+    let mut reply = probe(Step::Gap);
+    let items = block_on(reply.by_ref().collect::<Vec<_>>());
+    assert!(
+        matches!(items.first(), Some(Ok(Item::Event(Event::Start {part, ..}))) if part.index() == 1)
+    );
+    let partial = reply.partial();
+    let finished = block_on(reply.finish()).expect("complete");
+    assert_eq!(
+        finished.choice.first().and_then(Content::native_item),
+        Some(&signed())
+    );
+    assert_eq!(
+        partial.choice, finished.choice,
+        "a never-emitted position is not an unread or unfinished part"
+    );
+}
+
+#[test]
+fn an_unmatched_visible_fragment_still_prevents_native_replay() {
+    let mut reply = probe(Step::Suppressed);
+    let mut events = Vec::new();
+    while let Some(item) = block_on(reply.next()) {
+        events.push(item.expect("item"));
+    }
+    assert!(
+        events
+            .iter()
+            .any(|item| matches!(item, Item::Event(Event::Text {text, ..}) if text == "visible"))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|item| matches!(item, Item::Event(Event::End {part, ..}) if part.index() == 0))
+    );
+    assert_eq!(
+        reply.partial().choice,
+        vec![Content::text("visible"), Content::text("sibling")]
+    );
+    let finished = block_on(reply.finish()).expect("complete");
+    assert_eq!(finished.text(), "sibling");
+    assert_eq!(
+        finished.choice.first().and_then(Content::native_item),
+        Some(&signed())
+    );
+}
+
+#[test]
+fn failing_step_delivers_queued_items_before_sticky_failure_even_with_an_end() {
+    for step in [Step::Fail, Step::EndThenFail] {
+        let mut reply = probe(step);
+        for phase in ["Start", "Text", "End"] {
+            let event = next_event(&mut reply);
+            assert_eq!(event.name(), phase);
+            assert!(reply.partial().error.is_none());
+        }
+        assert_eq!(
+            block_on(reply.next()).expect("payload").expect("ok"),
+            unknown()
+        );
+        assert!(matches!(next_event(&mut reply), Event::Start { .. }));
+        assert!(matches!(next_event(&mut reply), Event::Reasoning { .. }));
+        if matches!(step, Step::EndThenFail) {
+            assert!(matches!(next_event(&mut reply), Event::End { .. }));
+            assert_eq!(reply.partial().usage.output_tokens, Some(8));
+        }
+        let error = block_on(reply.next())
+            .expect("failure")
+            .expect_err("not success");
+        assert_eq!(error.provider_request_id(), Some("req_probe"));
+        assert_eq!(error.provider_response_body(), Some("failed step"));
+        assert!(block_on(reply.next()).is_none());
+        if matches!(step, Step::Fail) {
+            let failed = reply.partial();
+            assert_eq!(
+                failed.choice,
+                vec![Content::text("kept"), Content::reasoning("open")]
+            );
+            assert_eq!(failed.error, Some(error.to_string()));
+            assert!(failed.aborted.is_none());
+            assert_eq!(failed.usage, interim());
+            assert_eq!(failed.provider_request_id.as_deref(), Some("req_probe"));
+        }
+        let (again, delay) =
+            block_on(reply.finish_with_omitted_retry_delay()).expect_err("sticky failure");
+        assert_eq!(again.report(), error.report());
+        assert_eq!(delay, None);
+    }
+}
+
+#[test]
+fn forwarding_a_failing_step_before_and_after_its_error() {
+    for consumed_error in [false, true] {
+        let mut reply = probe(Step::Fail);
+        let origin = reply.partial().origin;
+        assert!(matches!(next_event(&mut reply), Event::Start { .. }));
+        let mut expected = vec![Ok(Relayed::Origin(origin))];
+        if !consumed_error {
+            expected.push(Ok(Relayed::Usage(interim())));
+        }
+        let mut reference = probe(Step::Fail);
+        let _ = next_event(&mut reference);
+        let report = loop {
+            match block_on(reference.next()).expect("step item") {
+                Ok(item) if !consumed_error => expected.push(Ok(Relayed::Item(item))),
+                Ok(_) => (),
+                Err(error) => break error.report(),
+            }
+        };
+        if consumed_error {
+            loop {
+                if let Err(error) = block_on(reply.next()).expect("failure must be delivered") {
+                    assert_eq!(error.report(), report);
+                    break;
+                }
+            }
+        }
+        expected.push(Err(report));
+        assert_eq!(block_on(reply.into_relay().collect::<Vec<_>>()), expected);
+    }
+}
+
+fn authoritative() -> Arc<CompletionResponse> {
+    Arc::new(CompletionResponse::new(
+        vec![Content::text("authority")],
+        interim().output_tokens(12),
+        Origin::new("final", "upstream", "resolved"),
+        json!({"only_at_origin":true}),
+    ))
+}
+
+#[test]
+fn first_terminal_wins_releases_source_and_overrides_local_fold_only_on_done() {
+    let shared = authoritative();
+    let error = ProviderError::from_provider_body("relay failure")
+        .with_provider_request_id(Some("req_up".into()))
+        .report();
+    for success in [false, true] {
+        let (tx, rx) = mpsc::unbounded::<Frame>();
+        let mut reply = Reply::relay("hop", Box::pin(rx));
+        for event in Event::whole(Part::new(0), &Content::text("provisional")) {
+            tx.unbounded_send(Ok(Relayed::Item(Item::Event(event.clone()))))
+                .expect("open");
+            let item = reply
+                .next()
+                .now_or_never()
+                .expect("input available")
+                .expect("event")
+                .expect("no failure");
+            assert_eq!(item, Item::Event(event));
+        }
+        assert_eq!(reply.partial().text(), "provisional");
+        let mut tails = [Ok(Relayed::Done(shared.clone())), Err(error.clone())];
+        if !success {
+            tails.reverse();
+        }
+        for tail in tails {
+            tx.unbounded_send(tail).expect("open");
+        }
+        let terminal = reply
+            .next()
+            .now_or_never()
+            .expect("first terminal must settle without EOF");
+        assert!(tx.is_closed());
+        if success {
+            assert!(terminal.is_none());
+            assert_eq!(reply.partial(), *shared);
+            assert_eq!(block_on(reply.finish()).expect("authoritative"), *shared);
+        } else {
+            assert_eq!(
+                terminal.expect("error").expect_err("no Done").report(),
+                error
+            );
+            assert_eq!(reply.partial().text(), "provisional");
+            assert_eq!(reply.partial().error, Some(error.message.clone()));
+            assert_eq!(
+                block_on(reply.finish()).expect_err("sticky").report(),
+                error
+            );
+        }
+    }
+}
+
+#[test]
+fn a_paused_hop_forwards_latest_unread_usage_and_drops_without_read_ahead() {
+    let (tx, rx) = mpsc::unbounded::<Frame>();
+    let mut reply = Reply::relay("fallback", Box::pin(rx));
+    let origin = Origin::new("api", "source", "model");
+    let latest = Usage::new().output_tokens(2);
+    for frame in [
+        Relayed::Origin(origin.clone()),
+        Relayed::Usage(interim()),
+        Relayed::Usage(latest),
+    ] {
+        tx.unbounded_send(Ok(frame)).expect("open");
+    }
+    assert!(reply.next().now_or_never().is_none());
+    assert_eq!(reply.partial().usage, latest);
+    let mut relay = reply.into_relay();
+    for frame in [Relayed::Origin(origin), Relayed::Usage(latest)] {
+        assert_eq!(relay.next().now_or_never(), Some(Some(Ok(frame))));
+    }
+    assert!(relay.next().now_or_never().is_none());
+    let payload = Relayed::Item(unknown());
+    tx.unbounded_send(Ok(payload.clone())).expect("open");
+    assert_eq!(relay.next().now_or_never(), Some(Some(Ok(payload))));
+    drop(relay);
+    assert!(tx.is_closed());
+}
+
+#[test]
+fn headerless_first_item_survives_two_hops_and_eof_is_not_done_or_error() {
+    let item = Relayed::Item(unknown());
+    let input = stream::iter([Ok(item.clone())]);
+    let first = Reply::relay("innermost", Box::pin(input));
+    let fallback = first.partial().origin;
+    let second = Reply::relay("outer", first.into_relay());
+    let frames = block_on(second.into_relay().collect::<Vec<_>>());
+    assert_eq!(frames, vec![Ok(Relayed::Origin(fallback)), Ok(item)]);
+    let received = Reply::relay("sink", Box::pin(stream::iter(frames)));
+    assert!(matches!(
+        block_on(received.finish()),
+        Err(ProviderError::Truncated)
+    ));
+}

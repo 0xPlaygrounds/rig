@@ -1,0 +1,574 @@
+diff --git a/crates/rig-core/src/driver.rs b/crates/rig-core/src/driver.rs
+index 10d6162d414ce2c137cb5c82d4a3e940b5f981be..842132f6ec17d85a5436867ebe23b175cc37f6eb 100644
+--- a/crates/rig-core/src/driver.rs
++++ b/crates/rig-core/src/driver.rs
+@@ -732,5 +732,3 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
+-    /// Step with `frames` already in hand, then with the link's end, up to
+-    /// the step that ends the reply, and fold it as a stream does. `raw` is the reply's whole document
+-    /// as a transport reports it; `Null` lets the reassembler's stand.
+-    pub(crate) fn decode(
+-        mut self,
++    /// Step with `frames` already in hand, then with the link's end.
++    fn feed(
++        &mut self,
+@@ -738,3 +736,4 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
+-        provider: &str,
+-        raw: serde_json::Value,
+-    ) -> Decoded<Op> {
++    ) -> (
++        VecDeque<Result<Item<Op::Event>, ProviderError>>,
++        Result<(), ProviderError>,
++    ) {
+@@ -748 +747,13 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
+-        settle(self.state, out.events, fed.unwrap_or(Ok(())), provider, raw)
++        (out.events, fed.unwrap_or(Ok(())))
++    }
++
++    /// Record the events as well as folding them for a relay or test.
++    #[cfg(any(test, feature = "test-utils"))]
++    pub(crate) fn decode(
++        mut self,
++        frames: impl IntoIterator<Item = F>,
++        provider: &str,
++        raw: serde_json::Value,
++    ) -> Decoded<Op> {
++        let (items, fed) = self.feed(frames);
++        record(self.state, items, fed, provider, raw)
+@@ -854,0 +866 @@ pub(crate) const LONGEST_TIMER: Duration = Duration::from_millis(2_147_483_647);
++#[cfg(any(test, feature = "test-utils"))]
+@@ -856,2 +867,0 @@ pub(crate) struct Decoded<Op: Operation> {
+-    /// Read only by relays and tests; a websocket session needs the outcome.
+-    #[cfg(any(test, feature = "test-utils"))]
+@@ -884,0 +895,16 @@ pub(crate) fn settle<Op: Operation>(
++) -> Result<Op::Response, ProviderError> {
++    if !raw.is_null() {
++        state.set_whole(raw);
++    }
++    state.consume(&mut emitted)?;
++    let fed = fed.map_err(|error| state.stamp(error));
++    state.conclude(provider, fed)
++}
++
++#[cfg(any(test, feature = "test-utils"))]
++fn record<Op: Operation>(
++    mut state: State<Op>,
++    mut emitted: VecDeque<Result<Item<Op::Event>, ProviderError>>,
++    fed: Result<(), ProviderError>,
++    provider: &str,
++    raw: serde_json::Value,
+@@ -889 +914,0 @@ pub(crate) fn settle<Op: Operation>(
+-    #[cfg(any(test, feature = "test-utils"))]
+@@ -891,6 +916 @@ pub(crate) fn settle<Op: Operation>(
+-    let drained = state.drain(&mut emitted, |item| {
+-        #[cfg(any(test, feature = "test-utils"))]
+-        items.push(Ok(item));
+-        #[cfg(not(any(test, feature = "test-utils")))]
+-        drop(item);
+-    });
++    let drained = state.drain(&mut emitted, |item| items.push(Ok(item)));
+@@ -899 +918,0 @@ pub(crate) fn settle<Op: Operation>(
+-    #[cfg(any(test, feature = "test-utils"))]
+@@ -903,5 +922 @@ pub(crate) fn settle<Op: Operation>(
+-    Decoded {
+-        #[cfg(any(test, feature = "test-utils"))]
+-        items,
+-        outcome,
+-    }
++    Decoded { items, outcome }
+@@ -922,3 +937,3 @@ pub(crate) fn decode_reply<W: Wire>(
+-    Reply::new(fold, wire.decoder(), Some(wire.reassembler()))
+-        .decode(frames, describe.name, raw)
+-        .outcome
++    let mut reply = Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
++    let (items, fed) = reply.feed(frames);
++    settle(reply.state, items, fed, describe.name, raw)
+@@ -1069 +1084 @@ pub(crate) fn decode_with<Op: Operation>(
+-    settle(state, items, fed, provider, serde_json::Value::Null)
++    record(state, items, fed, provider, serde_json::Value::Null)
+diff --git a/crates/rig-core/src/driver/policy.rs b/crates/rig-core/src/driver/policy.rs
+index 9e3d3c3dddf4ac1c685ef43bfab4640628c6fbcf..c02ec867b6b80bab9a83276c7397a9fea032df8b 100644
+--- a/crates/rig-core/src/driver/policy.rs
++++ b/crates/rig-core/src/driver/policy.rs
+@@ -26 +26 @@ use crate::session::{Clock as SessionClock, LinkSession};
+-use crate::streaming::{Reading, Streamed, Taken};
++use crate::streaming::{Item, Reading, Streamed, Taken};
+@@ -776 +776 @@ impl<W: Wire> ActiveAttempt<W> {
+-                self.session.machine.state.drain(items, drop)?;
++                self.session.machine.state.consume(items)?;
+@@ -889,0 +890,2 @@ struct PlannedReading<W: Wire, T: Transport<W>> {
++    /// Initial length of the batch now being taken, including unknown items.
++    batch: usize,
+@@ -997,0 +1000 @@ impl<W: Wire, T: Transport<W>> super::ErasedModel<W::Op> for Model<W, T> {
++            batch: 0,
+@@ -1361,0 +1365 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
++            self.batch = attempt.session.tx.events.len();
+@@ -1386,0 +1391,23 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
++    fn drain(&mut self) -> Result<(), ProviderError> {
++        match &mut self.stage {
++            Stage::Committed(attempt) => {
++                let session = &mut attempt.session;
++                session.machine.state.consume(&mut session.tx.events)
++            }
++            // A rejected attempt can leave notes on the selected failure.
++            _ => self.output.consume(&mut VecDeque::new()),
++        }
++    }
++
++    fn queued(&self, at: usize) -> Option<&<W::Op as Operation>::Event> {
++        let Stage::Committed(attempt) = &self.stage else {
++            return None;
++        };
++        let items = &attempt.session.tx.events;
++        let taken = self.batch.checked_sub(items.len())?;
++        match items.get(at.checked_sub(taken)?)? {
++            Ok(Item::Event(event)) => Some(event),
++            _ => None,
++        }
++    }
++
+diff --git a/crates/rig-core/src/operation/completion.rs b/crates/rig-core/src/operation/completion.rs
+index 8fcf440be83657c734566649b4a3fdf45081904c..92eccde15e373ccd2169764e8778d0f7df54e5da 100644
+--- a/crates/rig-core/src/operation/completion.rs
++++ b/crates/rig-core/src/operation/completion.rs
+@@ -20 +19,0 @@
+-use std::borrow::Borrow;
+@@ -217,0 +217,7 @@ impl crate::wire::reply::Closing<Completion> for Assembled {
++    fn consume(fold: &mut ReplyFold, event: StreamEvent) -> Result<(), ProviderError> {
++        if let StreamEvent::End { part, content } = event {
++            fold.delivery.end(part.index(), Slot::End(content));
++        }
++        Ok(())
++    }
++
+@@ -353 +359 @@ pub struct ReplyFold {
+-    delivery: Delivery<AssistantContent>,
++    delivery: Delivery<Slot>,
+@@ -678,0 +685,7 @@ impl ReplyFold {
++        // A restatement before the first push may have installed a silent prefix.
++        let track = !draft.started
++            && match &draft.body {
++                Body::Text(body, _) => body.is_empty(),
++                Body::Reasoning(body) => body.text.is_empty(),
++                _ => false,
++            };
+@@ -712,0 +726,3 @@ impl ReplyFold {
++            if track {
++                self.delivery.track(part, Source::Draft(index));
++            }
+@@ -848,0 +865,4 @@ impl ReplyFold {
++        if let Some(Some(Slot::Cursor { source, .. })) = self.delivery.choice.get_mut(part.index())
++        {
++            *source = Source::Queued(items.len());
++        }
+@@ -963,0 +984,6 @@ impl ReplyFold {
++            if matches!(
++                event,
++                StreamEvent::Text { .. } | StreamEvent::Reasoning { .. }
++            ) {
++                self.delivery.track(part, Source::Queued(items.len() + 1));
++            }
+@@ -1021,0 +1048,11 @@ impl ReplyFold {
++    /// A prefix after draining the queue.
++    #[cfg(any(test, feature = "test-utils"))]
++    pub(crate) fn partial(
++        &self,
++        end: Option<&Finish>,
++        reply: Reply,
++        failure: Option<&ProviderError>,
++    ) -> CompletionResponse {
++        self.snapshot(end, reply, failure, |_| None)
++    }
++
+@@ -1029,2 +1066,2 @@ impl ReplyFold {
+-    pub(crate) fn partial(
+-        &self,
++    pub(crate) fn snapshot<'a>(
++        &'a self,
+@@ -1033,0 +1071 @@ impl ReplyFold {
++        queued: impl Fn(usize) -> Option<&'a StreamEvent>,
+@@ -1038,2 +1076,5 @@ impl ReplyFold {
+-            || self.delivery.choice.len() < self.emitted
+-            || self.delivery.choice.iter().any(Option::is_none)
++            || self.delivery.extent < self.emitted
++            || self
++                .delivery
++                .observed()
++                .any(|slot| !matches!(slot, Some(Slot::End(_))))
+@@ -1045 +1086,28 @@ impl ReplyFold {
+-        let choice = self.ordered(self.delivery.visible(cut));
++        let lookup = |source| match source {
++            Source::Draft(index) => match &self.open.get(&index)?.body {
++                Body::Text(text, _) => Some((PartKind::Text, text.as_str())),
++                Body::Reasoning(body) => Some((PartKind::Reasoning, body.text.as_str())),
++                _ => None,
++            },
++            Source::Queued(at) => {
++                let StreamEvent::End { content, .. } = queued(at)? else {
++                    return None;
++                };
++                match content {
++                    AssistantContent::Text(text) => Some((PartKind::Text, text.text.as_str())),
++                    AssistantContent::Reasoning(body) => {
++                        Some((PartKind::Reasoning, body.text.as_str()))
++                    }
++                    _ => None,
++                }
++            }
++        };
++        let choice = self.ordered(self.delivery.visible(|index, slot| match slot {
++            Slot::End(part) if index < cut => Some(part.clone()),
++            Slot::End(part) => Some(project(part)),
++            Slot::Cursor { bytes: 0, .. } => None,
++            Slot::Cursor { source, bytes } => {
++                let (kind, text) = lookup(*source)?;
++                Some(prefix(kind, text.get(..*bytes)?))
++            }
++        }));
+@@ -1136 +1204 @@ fn ended_content<'a>(
+-    choice: &'a mut [Option<AssistantContent>],
++    choice: &'a mut [Option<Slot>],
+@@ -1140 +1208 @@ fn ended_content<'a>(
+-    if let Some(Some(content)) = choice.get_mut(position) {
++    if let Some(Some(Slot::End(content))) = choice.get_mut(position) {
+@@ -1195,2 +1263,14 @@ pub fn merge(item: &mut serde_json::Value, delta: &serde_json::Map<String, serde
+-/// The consumer's side of a reply. Live delivery owns completed blocks;
+-/// projecting a recorded prefix borrows them from their end events.
++/// The single owner of an uncorrected block's text. Queue offsets refer to
++/// the batch before any of its items were removed.
++#[derive(Clone, Copy)]
++enum Source {
++    Draft(usize),
++    Queued(usize),
++}
++
++enum Slot {
++    Cursor { source: Source, bytes: usize },
++    End(AssistantContent),
++}
++
++/// Live delivery owns completed blocks. Recorded delivery borrows them.
+@@ -1198,0 +1279,3 @@ struct Delivery<T> {
++    /// Only a taken start or end extends the observed positions.
++    extent: usize,
++    /// Relays, recordings and corrections have no matching source.
+@@ -1202 +1285 @@ struct Delivery<T> {
+-impl<T: Borrow<AssistantContent>> Delivery<T> {
++impl<T> Delivery<T> {
+@@ -1205,0 +1289 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
++            extent: 0,
+@@ -1209,0 +1294,15 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
++    fn reserve(&mut self, index: usize) {
++        if self.choice.len() <= index {
++            self.choice.resize_with(index + 1, || None);
++        }
++    }
++
++    fn end(&mut self, index: usize, content: T) {
++        self.reserve(index);
++        self.extent = self.extent.max(index + 1);
++        if let Some(slot) = self.choice.get_mut(index) {
++            *slot = Some(content);
++        }
++        self.open_text.remove(&index);
++    }
++
+@@ -1213,10 +1312,3 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
+-            StreamEvent::Start { .. } | StreamEvent::End { .. } => {
+-                if self.choice.len() <= index {
+-                    self.choice.resize_with(index + 1, || None);
+-                }
+-                if let StreamEvent::End { content, .. } = event {
+-                    if let Some(slot) = self.choice.get_mut(index) {
+-                        *slot = Some(keep(content));
+-                    }
+-                    self.open_text.remove(&index);
+-                }
++            StreamEvent::Start { .. } => {
++                self.reserve(index);
++                self.extent = self.extent.max(index + 1);
+@@ -1223,0 +1316 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
++            StreamEvent::End { content, .. } => self.end(index, keep(content)),
+@@ -1235,4 +1328,9 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
+-    /// Keep native items only before `cut`, in the original part order.
+-    fn visible(&self, cut: usize) -> impl Iterator<Item = (usize, AssistantContent)> {
+-        self.choice
+-            .iter()
++    fn observed(&self) -> impl Iterator<Item = &Option<T>> {
++        self.choice.iter().take(self.extent)
++    }
++
++    fn visible(
++        &self,
++        read: impl Fn(usize, &T) -> Option<AssistantContent>,
++    ) -> impl Iterator<Item = (usize, AssistantContent)> {
++        self.observed()
+@@ -1240,8 +1338,3 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
+-            .filter_map(move |(index, part)| {
+-                let content = if let Some(part) = part {
+-                    let part: &AssistantContent = part.borrow();
+-                    match part {
+-                        _ if index < cut => part.clone(),
+-                        AssistantContent::Opaque(_) => canonical(part.clone()),
+-                        _ => part.canonical(),
+-                    }
++            .filter_map(move |(index, slot)| {
++                let content = if let Some(slot) = slot {
++                    read(index, slot)?
+@@ -1250,5 +1343 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
+-                    if *kind == PartKind::Text {
+-                        AssistantContent::text(text.clone())
+-                    } else {
+-                        AssistantContent::reasoning(text.clone())
+-                    }
++                    prefix(*kind, text)
+@@ -1260,0 +1350,36 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
++impl Delivery<Slot> {
++    fn track(&mut self, part: Part, source: Source) {
++        self.reserve(part.index());
++        if let Some(slot) = self.choice.get_mut(part.index()) {
++            *slot = Some(Slot::Cursor { source, bytes: 0 });
++        }
++    }
++
++    /// Keep only what was taken. Outstanding fragments still arrive through
++    /// the queue, even when this replacement suppresses the end entirely.
++    fn detach(&mut self, part: Part, kind: PartKind, body: &mut String) {
++        let index = part.index();
++        if let Some(Slot::Cursor { bytes, .. }) = self.choice.get_mut(index).and_then(Option::take)
++            && bytes != 0
++        {
++            body.truncate(bytes);
++            self.open_text.insert(index, (kind, std::mem::take(body)));
++        }
++    }
++}
++
++fn prefix(kind: PartKind, text: &str) -> AssistantContent {
++    if kind == PartKind::Text {
++        AssistantContent::text(text)
++    } else {
++        AssistantContent::reasoning(text)
++    }
++}
++
++fn project(part: &AssistantContent) -> AssistantContent {
++    match part {
++        AssistantContent::Opaque(_) => canonical(part.clone()),
++        _ => part.canonical(),
++    }
++}
++
+@@ -1272 +1397,4 @@ pub fn delivered(items: &[Item<StreamEvent>]) -> Vec<AssistantContent> {
+-    delivery.visible(0).map(|(_, part)| part).collect()
++    delivery
++        .visible(|_, part| Some(project(part)))
++        .map(|(_, part)| part)
++        .collect()
+@@ -1277 +1405,9 @@ impl Fold<Completion> for ReplyFold {
+-        self.delivery.take(event, Clone::clone);
++        if let StreamEvent::Text { part, text } | StreamEvent::Reasoning { part, text } = event
++            && let Some(Some(Slot::Cursor { bytes, .. })) =
++                self.delivery.choice.get_mut(part.index())
++        {
++            *bytes += text.len();
++        } else {
++            self.delivery
++                .take(event, |content| Slot::End(content.clone()));
++        }
+@@ -1285 +1421,3 @@ impl Fold<Completion> for ReplyFold {
+-            let part = part?;
++            let Some(Slot::End(part)) = part else {
++                return None;
++            };
+@@ -1308 +1446,4 @@ impl<'id> Out<'id, Completion> {
+-            .flatten()
++            .filter_map(|slot| match slot {
++                Some(Slot::End(content)) => Some(content),
++                _ => None,
++            })
+@@ -1460 +1601,2 @@ impl<'id> Out<'id, Completion> {
+-        let draft = self.state.fold.draft(index)?;
++        let fold = &mut self.state.fold;
++        let draft = fold.open.get_mut(&index).ok_or_else(|| not_open(index))?;
+@@ -1462,2 +1604,9 @@ impl<'id> Out<'id, Completion> {
+-            Body::Text(body, _) => text.clone_into(body),
+-            Body::Reasoning(body) => text.clone_into(&mut body.text),
++            Body::Text(body, _) => {
++                fold.delivery.detach(draft.part, PartKind::Text, body);
++                text.clone_into(body);
++            }
++            Body::Reasoning(body) => {
++                fold.delivery
++                    .detach(draft.part, PartKind::Reasoning, &mut body.text);
++                text.clone_into(&mut body.text);
++            }
+@@ -1616,0 +1766,2 @@ pub(crate) fn events_of(response: &CompletionResponse) -> Vec<Item<StreamEvent>>
++#[cfg(test)]
++mod cursor_tests;
+diff --git a/crates/rig-core/src/providers/openai/responses_api/websocket.rs b/crates/rig-core/src/providers/openai/responses_api/websocket.rs
+index 3dded1c431dab04b81f655aecaf13b18dc460ebf..a230151ac36f4fe525eb05da18760cd84fa952f3 100644
+--- a/crates/rig-core/src/providers/openai/responses_api/websocket.rs
++++ b/crates/rig-core/src/providers/openai/responses_api/websocket.rs
+@@ -364 +364 @@ impl ResponsesReply {
+-        crate::driver::settle(reply.state, out.events, Ok(()), &self.provider, Value::Null).outcome
++        crate::driver::settle(reply.state, out.events, Ok(()), &self.provider, Value::Null)
+diff --git a/crates/rig-core/src/streaming/mod.rs b/crates/rig-core/src/streaming/mod.rs
+index 2b010f3ea070156b9d640b7d4244dab4ccc31b38..2baa82fde087836dbcf9f5649a56a23fb60af8e2 100644
+--- a/crates/rig-core/src/streaming/mod.rs
++++ b/crates/rig-core/src/streaming/mod.rs
+@@ -24 +24 @@ use std::time::Duration;
+-use futures::{Stream, StreamExt};
++use futures::Stream;
+@@ -130,0 +131,13 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
++    /// Consume the remainder of this batch with no observer.
++    fn drain(&mut self) -> Result<(), ProviderError> {
++        while let Some(taken) = self.take(false) {
++            if let Taken::Item(item) = taken {
++                item?;
++            }
++        }
++        Ok(())
++    }
++    /// An assembled event by its position in the current decoder batch.
++    fn queued(&self, _at: usize) -> Option<&Op::Event> {
++        None
++    }
+@@ -189,0 +203,8 @@ impl<Op: Operation> Streamed<Op> {
++        self.poll_with(cx, |reading| reading.take(usage))
++    }
++
++    fn poll_with(
++        &mut self,
++        cx: &mut Context<'_>,
++        read: impl Fn(&mut dyn Reading<Op>) -> Option<Taken<Op::Event>>,
++    ) -> Poll<Option<Taken<Op::Event>>> {
+@@ -195 +216 @@ impl<Op: Operation> Streamed<Op> {
+-            match self.reading.take(usage) {
++            match read(&mut *self.reading) {
+@@ -253 +274,6 @@ impl<Op: Operation> Streamed<Op> {
+-        while self.next().await.is_some() {}
++        let _ = futures::future::poll_fn(|cx| {
++            self.poll_with(cx, |reading| {
++                reading.drain().err().map(|error| Taken::Item(Err(error)))
++            })
++        })
++        .await;
+@@ -343 +369 @@ impl Streamed<Completion> {
+-        let mut partial = shared.fold.partial(
++        let mut partial = shared.fold.snapshot(
+@@ -349,0 +376 @@ impl Streamed<Completion> {
++            |at| self.reading.queued(at),
+@@ -397,0 +425,6 @@ impl Reading<Completion> for RelayedReading {
++    fn drain(&mut self) -> Result<(), ProviderError> {
++        // Only Done can supply a relayed response. No prefix remains observable.
++        self.item = None;
++        Ok(())
++    }
++
+diff --git a/crates/rig-core/src/wire.rs b/crates/rig-core/src/wire.rs
+index 3cdaaf08441d42a3594846ceba96d0c81f3f22b4..4349b4a478936da8275d346e2db3f9943daa0baa 100644
+--- a/crates/rig-core/src/wire.rs
++++ b/crates/rig-core/src/wire.rs
+@@ -500,0 +501,14 @@ pub(crate) mod reply {
++        /// The fold is the only remaining reader. Hand it ownership in order.
++        pub(crate) fn consume(
++            &mut self,
++            items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
++        ) -> Result<(), ProviderError> {
++            self.notes.drain(..).for_each(Note::log);
++            while let Some(item) = items.pop_front() {
++                if let Item::Event(event) = item.map_err(|error| self.stamp(error))? {
++                    <Op::Emit as Closing<Op>>::consume(&mut self.fold, event)?;
++                }
++            }
++            Ok(())
++        }
++
+@@ -501,0 +516 @@ pub(crate) mod reply {
++        #[cfg(any(test, feature = "test-utils"))]
+@@ -547 +562 @@ pub(crate) mod reply {
+-    /// What the reply's end closes, after it is recorded.
++    /// How the writer settles its events and closes the reply.
+@@ -548,0 +564,4 @@ pub(crate) mod reply {
++        fn consume(fold: &mut Op::Fold, event: Op::Event) -> Result<(), ProviderError> {
++            fold.absorb(&event)
++        }
++
+diff --git a/crates/rig-core/src/operation/completion/cursor_tests.rs b/crates/rig-core/src/operation/completion/cursor_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..33f6519f0b0d06193c92b1e5571bb9d9458b5e9d
+--- /dev/null
++++ b/crates/rig-core/src/operation/completion/cursor_tests.rs
+@@ -0,0 +1,72 @@
++use std::collections::VecDeque;
++
++use futures::StreamExt;
++use serde_json::Value;
++
++use super::{Block, Completion, Finish, ReplyFold, delivered};
++use crate::Model;
++use crate::test_utils::MockStreamEvent as Event;
++use crate::wire::{Out, State};
++
++#[tokio::test]
++async fn open_and_queued_blocks_show_only_the_fragments_taken() {
++    let model = Model::from_stream_turns([[
++        Event::text("a"),
++        Event::text("β"),
++        Event::reasoning("想"),
++        Event::FinalResponse(Finish::default()),
++    ]]);
++    let mut stream = model.stream("hi").expect("opens");
++    let mut prefix = Vec::new();
++    while let Some(item) = stream.next().await {
++        prefix.push(item.expect("an item"));
++        assert_eq!(stream.partial().choice, delivered(&prefix));
++    }
++    assert_eq!(stream.finish().await.expect("finished").choice.len(), 2);
++}
++
++#[test]
++fn a_correction_keeps_the_taken_prefix_and_pending_fragments_even_without_an_end() {
++    for final_text in ["fixed", ""] {
++        let mut state = State::<Completion>::new(ReplyFold::relayed("test"));
++        let mut items = VecDeque::new();
++        let mut out = Out::new(&mut state, &mut items);
++        out.open(0, Block::Text, Value::Null).expect("opens");
++        out.push(0, "α").expect("first fragment");
++        state.drain(&mut items, drop).expect("take first");
++        let mut out = Out::new(&mut state, &mut items);
++        out.push(0, "β").expect("queued fragment");
++        out.restate(0, "silent").expect("first correction");
++        out.push(0, "γ").expect("more after correction");
++        out.restate(0, final_text).expect("last correction");
++        out.finish(0).expect("close");
++        let _ = out.end(Finish::default());
++        let text = |state: &State<Completion>| {
++            state
++                .fold
++                .partial(state.end.as_ref(), state.reply("test"), None)
++                .text()
++        };
++        assert_eq!(text(&state), "α");
++        for expected in ["αβ", "αβγ"] {
++            let _ = state
++                .deliver(items.pop_front())
++                .expect("item")
++                .expect("fragment");
++            assert_eq!(text(&state), expected);
++        }
++        state.drain(&mut items, drop).expect("drain");
++        assert_eq!(
++            text(&state),
++            if final_text.is_empty() {
++                "αβγ"
++            } else {
++                final_text
++            }
++        );
++        assert_eq!(
++            state.conclude("test", Ok(())).expect("finish").text(),
++            final_text
++        );
++    }
++}

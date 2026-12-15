@@ -1,0 +1,22 @@
+diff --git a/crates/rig-core/src/streaming/mod.rs b/crates/rig-core/src/streaming/mod.rs
+index 2b010f3ea070156b9d640b7d4244dab4ccc31b38..efa70ba2aa038eb28b15f35a41259812b491b194 100644
+--- a/crates/rig-core/src/streaming/mod.rs
++++ b/crates/rig-core/src/streaming/mod.rs
+@@ -129,2 +129,3 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
+-    /// Take one report or item without advancing the transport.
+-    fn take(&mut self, usage: bool) -> Option<Taken<Op::Event>>;
++    /// Take one item without advancing the transport. Only a stream consumed
++    /// by `into_relay` forwards usage and relinquishes its partial reply.
++    fn take(&mut self, forwarding: bool) -> Option<Taken<Op::Event>>;
+@@ -394,2 +395,9 @@ impl Reading<Completion> for RelayedReading {
+-    fn take(&mut self, usage: bool) -> Option<Taken<StreamEvent>> {
+-        self.state.take_next(usage, || self.item.take().map(Ok))
++    fn take(&mut self, forwarding: bool) -> Option<Taken<StreamEvent>> {
++        if forwarding {
++            // The incoming Done supplies the answer. No prefix reader remains.
++            if let Some(usage) = self.state.usage.take() {
++                return Some(Taken::Usage(usage));
++            }
++            return self.item.take().map(|item| Taken::Item(Ok(item)));
++        }
++        self.state.take_next(false, || self.item.take().map(Ok))

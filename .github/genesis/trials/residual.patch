@@ -1,0 +1,260 @@
+diff --git a/crates/rig-core/src/conversation/mod.rs b/crates/rig-core/src/conversation/mod.rs
+index 996dc7fb332cd0343fff434e013b15a6185fca6e..00a8b892530f7fdffc909edb0db4ab51935beca0 100644
+--- a/crates/rig-core/src/conversation/mod.rs
++++ b/crates/rig-core/src/conversation/mod.rs
+@@ -119 +119 @@ pub struct Conversation {
+-    asides: Vec<(AsideId, Aside)>,
++    asides: Vec<(AsideId, Arc<Aside>)>,
+@@ -169 +169 @@ struct State {
+-    asides: Vec<(AsideId, Aside)>,
++    asides: Vec<(AsideId, Arc<Aside>)>,
+@@ -212 +212 @@ fn saved_asides<S: Serializer>(
+-    asides: &[(AsideId, Aside)],
++    asides: &[(AsideId, Arc<Aside>)],
+@@ -220 +220 @@ impl PartialEq for Conversation {
+-        let saved = |(_, aside): &&(AsideId, Aside)| aside.saved;
++        let saved = |(_, aside): &&(AsideId, Arc<Aside>)| aside.saved;
+@@ -711 +711,7 @@ impl Conversation {
+-        self.asides.iter().map(|(id, aside)| (*id, aside))
++        self.asides.iter().map(|(id, aside)| (*id, aside.as_ref()))
++    }
++
++    /// The asides in insertion order, shared with snapshots. A weak reference
++    /// to an aside identifies that exact value, not later edits under its id.
++    pub fn shared_asides(&self) -> &[(AsideId, Arc<Aside>)] {
++        &self.asides
+@@ -1022,0 +1029 @@ impl Conversation {
++        let aside = Arc::make_mut(aside);
+@@ -1038 +1045 @@ impl Conversation {
+-        Some(aside)
++        Some(Arc::unwrap_or_clone(aside))
+@@ -1044,0 +1052 @@ impl Conversation {
++        let aside = Arc::new(aside);
+diff --git a/crates/rig-ecs/src/restore.rs b/crates/rig-ecs/src/restore.rs
+index 9ace7b94b76685f6b2d9b30ae6a78372f5f93c69..7c64cf54a881380c2d5c93386cc4dc5df083088f 100644
+--- a/crates/rig-ecs/src/restore.rs
++++ b/crates/rig-ecs/src/restore.rs
+@@ -41,0 +42 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
++use std::sync::{Arc, Weak};
+@@ -147,2 +148 @@ fn reconcile_marks(
+-/// Writes a fresh start mark after the last entry, or settles a call in
+-/// place. An already settled call needs neither a rewrite nor its facts.
++/// Writes a fresh start mark after the last entry.
+@@ -152 +151,0 @@ pub(crate) fn mark_call(
+-    settled: Option<&dyn Fn() -> (ToolResult, ToolResultContext)>,
+@@ -155,3 +154,85 @@ pub(crate) fn mark_call(
+-    let mark = match settled {
+-        Some(_) if matches!(had, Some((_, CallMark::Settled { .. }))) => return,
+-        Some(answer) => {
++    let mark = CallMark::Started {
++        call: call.clone(),
++        at: Some(at),
++    };
++    let aside = fresh_mark(conversation, serde_json::to_value(mark).unwrap_or_default());
++    if let Some((id, _)) = had {
++        conversation.replace_aside(id, aside);
++    } else {
++        conversation.add_aside(aside);
++    }
++}
++
++fn fresh_mark(conversation: &rig_core::conversation::Conversation, value: Value) -> Aside {
++    let after = conversation.entries().next_back().map(|entry| entry.id);
++    Aside::new(CALL_MARK, Author::rig(), value).after(after)
++}
++
++#[derive(Clone, Copy)]
++enum Owner {
++    Started(AsideId),
++    Settled,
++}
++
++#[derive(Default)]
++struct ReadMark {
++    source: Weak<Aside>,
++    slot: Option<(CallRef, Owner)>,
++    used: bool,
++}
++
++/// Only the decoding of an immutable aside survives a pass. Never retain
++/// ownership of a position, which depends on the order of all live asides.
++#[derive(Default)]
++pub(crate) struct MarkReads(HashMap<(Entity, AsideId), ReadMark>);
++
++impl MarkReads {
++    fn read(&mut self, agent: Entity, id: AsideId, aside: &Arc<Aside>) -> Option<(CallRef, Owner)> {
++        if aside.kind != CALL_MARK {
++            return None;
++        }
++        let read = self.0.entry((agent, id)).or_default();
++        read.used = true;
++        // A weak reference prevents address reuse, and an edit splits the allocation.
++        if read.source.as_ptr() != Arc::as_ptr(aside) {
++            read.slot = match aside.read(CALL_MARK) {
++                Some(CallMark::Started { at: Some(at), .. }) => Some((at, Owner::Started(id))),
++                Some(CallMark::Settled { at: Some(at), .. }) => Some((at, Owner::Settled)),
++                _ => None,
++            };
++            read.source = Arc::downgrade(aside);
++        }
++        read.slot
++    }
++
++    pub(crate) fn finish(&mut self) {
++        self.0.retain(|_, read| std::mem::take(&mut read.used));
++        self.0.shrink_to(self.0.len().saturating_mul(2));
++    }
++
++    /// Settles distinct positions in reply order. Search only as far as the
++    /// current position needs and save first matches passed on the way.
++    pub(crate) fn settle<'a, F: FnOnce() -> (ToolResult, ToolResultContext)>(
++        &mut self,
++        agent: Entity,
++        conversation: &mut rig_core::conversation::Conversation,
++        calls: impl Iterator<Item = (&'a CallId, CallRef, F)>,
++    ) {
++        let mut passed = HashMap::new();
++        let mut next = 0;
++        for (call, at, answer) in calls {
++            let had = passed.remove(&at).or_else(|| {
++                while let Some((id, aside)) = conversation.shared_asides().get(next) {
++                    next += 1;
++                    if let Some((position, owner)) = self.read(agent, *id, aside) {
++                        if position == at {
++                            return Some(owner);
++                        }
++                        passed.entry(position).or_insert(owner);
++                    }
++                }
++                None
++            });
++            if matches!(had, Some(Owner::Settled)) {
++                continue;
++            }
+@@ -159 +240 @@ pub(crate) fn mark_call(
+-            CallMark::Settled {
++            let mark = CallMark::Settled {
+@@ -163,0 +245,15 @@ pub(crate) fn mark_call(
++            };
++            let value = serde_json::to_value(mark).unwrap_or_default();
++            if let Some(Owner::Started(id)) = had {
++                if let Some(aside) = conversation.aside(id).cloned() {
++                    conversation.replace_aside(id, Aside { value, ..aside });
++                }
++            } else {
++                conversation.add_aside(fresh_mark(conversation, value));
++                // At id saturation an add can replace an earlier owner instead of appending.
++                if conversation.shared_asides().len() == next {
++                    passed.clear();
++                    next = 0;
++                } else {
++                    next += 1;
++                }
+@@ -166,20 +261,0 @@ pub(crate) fn mark_call(
+-        None => CallMark::Started {
+-            call: call.clone(),
+-            at: Some(at),
+-        },
+-    };
+-    let value = serde_json::to_value(mark).unwrap_or_default();
+-    if let Some((id, _)) = had
+-        && settled.is_some()
+-    {
+-        if let Some(aside) = conversation.aside(id).cloned() {
+-            conversation.replace_aside(id, Aside { value, ..aside });
+-        }
+-        return;
+-    }
+-    let after = conversation.entries().next_back().map(|entry| entry.id);
+-    let aside = Aside::new(CALL_MARK, Author::rig(), value).after(after);
+-    if let Some((id, _)) = had {
+-        conversation.replace_aside(id, aside);
+-    } else {
+-        conversation.add_aside(aside);
+diff --git a/crates/rig-ecs/src/restore/tests.rs b/crates/rig-ecs/src/restore/tests.rs
+index a928dabe62c725819efe5790bd431f6747e2b17e..e5a9d365a624546cdc2e9c36004c72055e0c882a 100644
+--- a/crates/rig-ecs/src/restore/tests.rs
++++ b/crates/rig-ecs/src/restore/tests.rs
+@@ -417,0 +418,45 @@ impl Tool for Look {
++#[test]
++fn an_unsaved_edit_or_another_view_can_change_the_first_valid_mark() {
++    use super::{CALL_MARK, MarkReads};
++    use rig_core::conversation::Aside;
++    use rig_core::tool::ToolResult;
++
++    let agent = World::new().spawn_empty().id();
++    let call = CallId::from_wire("repeated");
++    let at = CallRef {
++        reply: MessageId::default(),
++        index: 0,
++    };
++    let mut reads = MarkReads::default();
++    let mut settle = |conversation: &mut Conversation| {
++        let mut needed = false;
++        let answer = || {
++            needed = true;
++            (ToolResult::skipped("answered"), Default::default())
++        };
++        reads.settle(agent, conversation, std::iter::once((&call, at, answer)));
++        reads.finish();
++        needed
++    };
++
++    let mut live = Conversation::default();
++    let value = serde_json::json!({"state": "started", "call": call, "at": at});
++    let started = Aside::new(CALL_MARK, Author::rig(), value).unsaved();
++    let id = live.add_aside(started.clone());
++    let mut other = live.clone();
++    assert!(settle(&mut live));
++    assert!(!settle(&mut live));
++    assert_eq!(other.revision(), live.revision());
++    assert!(settle(&mut other));
++    assert!(!settle(&mut other));
++
++    let duplicate = other.add_aside(started);
++    assert!(!settle(&mut other));
++    let malformed = Aside::new(CALL_MARK, Author::rig(), Value::Null).unsaved();
++    assert!(other.replace_aside(id, malformed));
++    assert!(settle(&mut other));
++    assert!(!settle(&mut other));
++    assert!(other.remove_aside(duplicate).is_some());
++    assert!(settle(&mut other));
++}
++
+diff --git a/crates/rig-ecs/src/stage.rs b/crates/rig-ecs/src/stage.rs
+index b4b8323d97aec7f7758bf8547818764c2fe21b83..57823bacce82865538a1c05383fa95fa8f8a2d1b 100644
+--- a/crates/rig-ecs/src/stage.rs
++++ b/crates/rig-ecs/src/stage.rs
+@@ -1363 +1363 @@ fn start(
+-                mark_call(&mut conversation, (&tool.call.id, at.at()), None);
++                mark_call(&mut conversation, (&tool.call.id, at.at()));
+diff --git a/crates/rig-ecs/src/turn.rs b/crates/rig-ecs/src/turn.rs
+index b5acc69cb54db1ea3825cbc541ee86e27fcc089b..9df304e39f98af92a9e334ce9eeebdce9023637e 100644
+--- a/crates/rig-ecs/src/turn.rs
++++ b/crates/rig-ecs/src/turn.rs
+@@ -64 +64 @@ use super::requests::Requests;
+-use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_call};
++use super::restore::{CarryOn, Interrupted, KeptFacts, MarkReads, Restored, commit_results};
+@@ -2082,0 +2083 @@ pub(crate) fn commit_replies(
++    mut reads: Local<MarkReads>,
+@@ -2094,4 +2095,6 @@ pub(crate) fn commit_replies(
+-            for slot in calls.iter().filter(|slot| slot.call.settled) {
+-                if let Some(outcome) = slot.call.outcome {
+-                    let at = (&slot.asked.call.id, slot.at.at());
+-                    let answer = || {
++            let mut answers = calls
++                .iter()
++                .filter(|slot| slot.call.settled)
++                .filter_map(|slot| {
++                    let outcome = slot.call.outcome?;
++                    let answer = move || {
+@@ -2101,2 +2104,5 @@ pub(crate) fn commit_replies(
+-                    mark_call(&mut conversation, at, Some(&answer));
+-                }
++                    Some((&slot.asked.call.id, slot.at.at(), answer))
++                })
++                .peekable();
++            if answers.peek().is_some() {
++                reads.settle(agent, &mut conversation, answers);
+@@ -2116,0 +2123 @@ pub(crate) fn commit_replies(
++    reads.finish();

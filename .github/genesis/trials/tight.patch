@@ -1,0 +1,27 @@
+diff --git a/crates/rig-agent/src/agent/engine.rs b/crates/rig-agent/src/agent/engine.rs
+index fe8fcf76d2af677a1af379b1bc7d2e5f4a5fcaeb..9e9abdb938672196b9f63e06d3fb755b38f03151 100644
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -124 +124 @@ pub(super) fn drive_agent(
+-        let mut last_final_choice = Vec::new();
++        let mut last_final_choice = None;
+@@ -401 +401 @@ pub(super) fn drive_agent(
+-                                last_final_choice = std::mem::take(&mut response.choice);
++                                last_final_choice = Some(std::mem::take(&mut response.choice));
+@@ -419 +419 @@ pub(super) fn drive_agent(
+-                                last_final_choice = choice;
++                                last_final_choice = Some(choice);
+@@ -865,2 +865,2 @@ fn finish_streaming(
+-    mut response: PromptResponse,
+-    choice: Vec<AssistantContent>,
++    response: PromptResponse,
++    choice: Option<Vec<AssistantContent>>,
+@@ -868,0 +869,5 @@ fn finish_streaming(
++    let mut response = response.with_output_tool_calls(0);
++    // A checkpoint can settle without a new stream. Its answer is already final.
++    let Some(choice) = choice else {
++        return DriveItem::Done(response);
++    };
+@@ -881 +886 @@ fn finish_streaming(
+-    DriveItem::Done(response.with_output_tool_calls(0))
++    DriveItem::Done(response)

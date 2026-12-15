@@ -1,0 +1,108 @@
+diff --git a/crates/rig-ecs/src/restore.rs b/crates/rig-ecs/src/restore.rs
+index 9ace7b94b76685f6b2d9b30ae6a78372f5f93c69..465ad5e5c2628caa96ce44f804b215d46ecc6cf3 100644
+--- a/crates/rig-ecs/src/restore.rs
++++ b/crates/rig-ecs/src/restore.rs
+@@ -146,0 +147,55 @@ fn reconcile_marks(
++#[derive(Clone, Copy)]
++struct Existing {
++    id: AsideId,
++    settled: bool,
++}
++
++fn positioned(
++    conversation: &rig_core::conversation::Conversation,
++) -> impl Iterator<Item = (CallRef, Existing)> {
++    marks(conversation).filter_map(|(id, mark)| {
++        let at = mark.slot().1?;
++        let settled = matches!(mark, CallMark::Settled { .. });
++        Some((at, Existing { id, settled }))
++    })
++}
++
++/// Settles distinct reply positions in order. Each position needs only
++/// its first valid mark, so look them up together.
++pub(crate) fn settle_calls<'a, F: Fn() -> (ToolResult, ToolResultContext)>(
++    conversation: Mut<'_, Conversation>,
++    calls: impl Iterator<Item = (&'a CallId, CallRef, F)> + Clone,
++) {
++    let mut probe = calls.clone();
++    let Some((call, at, answer)) = probe.next() else {
++        return;
++    };
++    let conversation = conversation.into_inner();
++    if probe.next().is_none() {
++        mark_call(conversation, (call, at), Some(&answer));
++        return;
++    }
++    let mut owners: HashMap<_, _> = calls.clone().map(|(_, at, _)| (at, None)).collect();
++    let mut missing = owners.len();
++    for (at, mark) in positioned(conversation) {
++        if let Some(slot) = owners.get_mut(&at)
++            && slot.is_none()
++        {
++            *slot = Some(mark);
++            missing -= 1;
++            if missing == 0 {
++                break;
++            }
++        }
++    }
++    for (call, at, answer) in calls {
++        let had = owners.remove(&at).flatten();
++        // Aside ids saturate. An earlier addition could have replaced this one.
++        if missing != 0 && had.is_some_and(|mark| mark.id.get() == u64::MAX) {
++            mark_call(conversation, (call, at), Some(&answer));
++        } else {
++            write_mark(conversation, (call, at), Some(&answer), had);
++        }
++    }
++}
++
+@@ -149,0 +205,9 @@ pub(crate) fn mark_call(
++    conversation: &mut rig_core::conversation::Conversation,
++    slot: (&CallId, CallRef),
++    settled: Option<&dyn Fn() -> (ToolResult, ToolResultContext)>,
++) {
++    let had = positioned(conversation).find_map(|(at, mark)| (at == slot.1).then_some(mark));
++    write_mark(conversation, slot, settled, had);
++}
++
++fn write_mark(
+@@ -152,0 +217 @@ pub(crate) fn mark_call(
++    had: Option<Existing>,
+@@ -154 +218,0 @@ pub(crate) fn mark_call(
+-    let had = marks(conversation).find(|(_, mark)| mark.slot().1 == Some(at));
+@@ -156 +220 @@ pub(crate) fn mark_call(
+-        Some(_) if matches!(had, Some((_, CallMark::Settled { .. }))) => return,
++        Some(_) if had.is_some_and(|mark| mark.settled) => return,
+@@ -172 +236 @@ pub(crate) fn mark_call(
+-    if let Some((id, _)) = had
++    if let Some(Existing { id, .. }) = had
+@@ -182 +246 @@ pub(crate) fn mark_call(
+-    if let Some((id, _)) = had {
++    if let Some(Existing { id, .. }) = had {
+diff --git a/crates/rig-ecs/src/turn.rs b/crates/rig-ecs/src/turn.rs
+index b5acc69cb54db1ea3825cbc541ee86e27fcc089b..d29a9e1722e73dbbaf204843c5e9521cef2ee555 100644
+--- a/crates/rig-ecs/src/turn.rs
++++ b/crates/rig-ecs/src/turn.rs
+@@ -64 +64 @@ use super::requests::Requests;
+-use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_call};
++use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, settle_calls};
+@@ -2094,4 +2094,6 @@ pub(crate) fn commit_replies(
+-            for slot in calls.iter().filter(|slot| slot.call.settled) {
+-                if let Some(outcome) = slot.call.outcome {
+-                    let at = (&slot.asked.call.id, slot.at.at());
+-                    let answer = || {
++            let settled = calls
++                .iter()
++                .filter(|slot| slot.call.settled)
++                .filter_map(|slot| {
++                    let outcome = slot.call.outcome?;
++                    let answer = move || {
+@@ -2101,3 +2103,3 @@ pub(crate) fn commit_replies(
+-                    mark_call(&mut conversation, at, Some(&answer));
+-                }
+-            }
++                    Some((&slot.asked.call.id, slot.at.at(), answer))
++                });
++            settle_calls(conversation, settled);
