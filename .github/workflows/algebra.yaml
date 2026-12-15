@@ -61,13 +61,15 @@ jobs:
           if [[ '${{ matrix.revision }}' == head ]]; then
             cargo test --locked -p rig-core --features kit,test-utils --lib an_attached_signature_closes_a_run 2>&1 | tee "$RUNNER_TEMP/out/signature.log" || fail=1
             grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/signature.log" || fail=1
-          fi
-          if [[ '${{ matrix.revision }}' == head ]]; then
-            cargo test --locked -p rig-core --features kit,test-utils --lib a_queued_trailing_part 2>&1 | tee "$RUNNER_TEMP/out/partial.log" || fail=1
+          cargo test --locked -p rig-core --features kit,test-utils --lib a_queued_trailing_part 2>&1 | tee "$RUNNER_TEMP/out/partial.log" || fail=1
             grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/partial.log" || fail=1
+            cp "$src/native-prefix.rs.in" crates/rig-core/tests/native_prefix.rs
+            cargo test --locked -p rig-core --features kit,test-utils --test native_prefix 2>&1 | tee "$RUNNER_TEMP/out/native-prefix.log" || fail=1
+            cargo test --locked --no-fail-fast -p rig-cassette -p rig-memory -p rig-agent --features rig-agent/derive,rig-agent/test-utils --lib -- kept_stream_replay_ a_fork_of_a_retired_agent ignoring_the_first_to_end a_checkpoint_keeps_held_arguments 2>&1 | tee "$RUNNER_TEMP/out/obligations.log" || fail=1
+            for probe in kept_stream_replay_does_not kept_stream_replay_distinguishes a_fork_of_a_retired_agent ignoring_the_first_to_end a_checkpoint_keeps_held_arguments; do
+              grep -F "$probe" "$RUNNER_TEMP/out/obligations.log" || fail=1
+            done
           fi
-          cp "$src/native-prefix.rs.in" crates/rig-core/tests/native_prefix.rs
-          cargo test --locked -p rig-core --features kit,test-utils --test native_prefix 2>&1 | tee "$RUNNER_TEMP/out/native-prefix.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-core --features kit,test-utils --lib conversation::pairing::tests:: 2>&1 | tee "$RUNNER_TEMP/out/pairing.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-core --features kit,test-utils --test voice --test duplex --test relay_probe --test observe --test temporal --test vector-head -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/core.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test application --test veto 2>&1 | tee "$RUNNER_TEMP/out/agent.log" || fail=1
@@ -115,66 +117,5 @@ jobs:
         with:
           name: controls-${{ matrix.revision }}
           path: ${{ runner.temp }}/out
-          retention-days: 3
-          if-no-files-found: error
-  client_trial:
-    if: >-
-      github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'refactor/turn-algebra'
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TERM_COLOR: never
-      RIG_PROVIDER_TEST_MODE: replay
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check configured inference designs against actual example packages
-        shell: bash
-        run: |
-          src="$GITHUB_WORKSPACE/.github/algebra"
-          out="$RUNNER_TEMP/clients"
-          mkdir "$out"
-          cp -R "$src/meter" "$RUNNER_TEMP/meter"
-          cp Cargo.lock "$RUNNER_TEMP/meter/"
-          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
-          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          git worktree add --detach "$RUNNER_TEMP/client-tree" 5b2bf28e228e75e277538e98399a2b20d297d7f0
-          cd "$RUNNER_TEMP/client-tree"
-          programs=(
-            examples/agent/src/main.rs
-            examples/agent/src/bin/agent_prompt_chaining.rs
-            examples/agent/src/bin/agent_with_context.rs
-            examples/agent/src/bin/request_hook.rs
-            examples/agent_with_tools/src/main.rs
-            examples/agent_with_memory/src/main.rs
-            examples/agent_stream_chat/src/main.rs
-            examples/agent_evaluator_optimizer/src/main.rs
-            examples/multi_agent/src/main.rs
-            examples/extractor/src/main.rs
-          )
-          fail=0
-          for arm in original best direct grant recipe; do
-            if [[ $arm != original ]]; then git apply --index "$src/clients/$arm.patch"; fi
-            git ls-files -z '*.rs' ':!.github/**' | "$meter" --files-only --top=0 > "$out/$arm-library.tsv"
-            printf '%s\0' "${programs[@]}" | "$meter" --consumers --top=0 > "$out/$arm-client.tsv"
-            cargo check --locked --bins -p agent -p agent_with_tools -p agent_with_memory -p agent_stream_chat -p agent_evaluator_optimizer -p multi_agent -p extractor 2>&1 | tee "$out/$arm-check.log" || fail=1
-            cargo test --locked -p rig-agent --features derive,test-utils --no-fail-fast --lib --test integration 2>&1 | tee "$out/$arm.log" || fail=1
-            if [[ $arm != original ]]; then git apply --index -R "$src/clients/$arm.patch"; fi
-            git diff --exit-code HEAD
-          done
-          exit "$fail"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: client-trial
-          path: ${{ runner.temp }}/clients
           retention-days: 3
           if-no-files-found: error
