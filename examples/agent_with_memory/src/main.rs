@@ -9,33 +9,34 @@
 //! Requires `OPENAI_API_KEY`.
 
 use anyhow::Result;
-use rig::prelude::*;
-use rig::providers::openai::{self, OpenAI};
+use rig::providers::openai::{GPT_4O, OpenAI};
+use rig::{ModelExt, memory};
+
+const USER: &str = "user-123";
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let streamed = std::env::args().any(|arg| arg == "--stream");
-    let agent = AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_4O))
-        .preamble("You are a helpful assistant with persistent memory.")
+    let agent = OpenAI::from_env()?
+        .completion(GPT_4O)
+        .instruct("You are a helpful assistant with persistent memory.")
         .build();
 
-    let store = rig::memory::MemoryStore::default();
-    let mut conversation = rig::memory::load(&store, "user-123")?;
+    let store = memory::MemoryStore::default();
+    let mut conversation = memory::load(&store, USER)?;
     for (turn, prompt) in ["My name is Alice.", "What's my name?"]
         .into_iter()
         .enumerate()
     {
-        let request = agent
-            .prompt(prompt)
-            .history(conversation.messages().to_vec());
+        let request = agent.prompt(prompt).shared_history(conversation.messages());
         let reply = if streamed {
             request.stream_text(|_| {}).await?
         } else {
             request.await?
         };
-        println!("turn {}: {}", turn + 1, reply.output());
+        println!("turn {}: {reply}", turn + 1);
         conversation.extend(reply.messages);
-        rig::memory::save(&store, "user-123", &mut conversation)?;
+        memory::save(&store, USER, &mut conversation)?;
     }
 
     Ok(())

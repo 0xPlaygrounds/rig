@@ -20,7 +20,9 @@ println!("{}", answer.output);
 
 `ModelExt` works on concrete and erased completion models. `model.ask(input)` and `model.extract::<T>(input)` send one logical request without an agent. Both require a normal stop and nonblank text. Extraction requests a native schema and checks it locally before deserialization, with no automatic correction. Use `model.call(input)` to inspect other finish reasons or non-text content.
 
-For hooks, tools and policy use an agent. `agent.prompt(input).stream_text(display).await?` borrows each provisional fragment, including text that a later tool call or retry may supersede. For retry boundaries or tool events, consume `.stream()` instead.
+For hooks, tools and policy use an agent. `model.instruct(system)` starts a builder with a system prompt. `builder.prompt(input)` registers the agent immediately and moves its settings into one run. Dropping the run before polling sends nothing but does not undo registration in a shared table. To prompt repeatedly, use `let agent = builder.build();` once.
+
+`agent.prompt(input).stream_text(display).await?` borrows each provisional fragment, including text that a later tool call or retry may supersede. For retry boundaries or tool events, consume `.stream()` instead.
 
 `AgentBuilder::tool` accepts a typed `Tool`, a `DynamicTool` or a `RegisteredTool`. Use `tools` for an iterator. The live server and `ToolSet` accept the same inputs through `add_tool`. A retrievable tool still needs `add_retrieved_tool` to capture its embedding.
 
@@ -28,7 +30,7 @@ For hooks, tools and policy use an agent. `agent.prompt(input).stream_text(displ
 
 ## Reusable settings
 
-Use the same function for a builder and an individual prompt. The type of the input keeps the operations available at that stage. A run changes only its own copy.
+Use the same function for a builder and an individual prompt. The type of the input keeps the operations available at that stage. Run overrides never change a reusable agent's defaults.
 
 ```rust
 use rig_agent::agent::AgentBuilder;
@@ -42,7 +44,7 @@ fn brief<S>(settings: AgentBuilder<S>) -> AgentBuilder<S> {
 
 ## Local chat
 
-Use `model.chat()` for a direct conversation or `builder.build_chat()` to use a configured agent. `chat.prompt`, `chat.prompt_typed` and `chat.stream_text` append the canonical exchange only on success. A failed or dropped turn can still have displayed text or caused external effects. Explicit history bypasses automatic memory, even when empty.
+Use `model.chat()` for a direct conversation or `builder.build_chat()` to use a configured agent. `chat.prompt`, `chat.prompt_typed` and `chat.stream_text` append the canonical exchange only on success. A failed or dropped turn can still have displayed text or caused external effects. Explicit history bypasses automatic memory, even when empty. For caller-managed conversations, `agent.prompt(input).shared_history(conversation.messages())` copies the handles instead of cloning each message.
 
 ```rust,ignore
 let mut chat = model.with_tool(lookup).max_turns(2).build_chat();

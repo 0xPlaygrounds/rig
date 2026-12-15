@@ -122,13 +122,12 @@ fn add(x: i64, y: i64) -> Result<i64, ToolExecutionError> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Reads OPENAI_API_KEY.
     let model = OpenAI::from_env()?.completion(openai::GPT_6_2_SOL);
-    let agent = model.with_tool(Add)
+    let response = model.with_tool(Add)
         .preamble("Use your tools to answer.")
         .max_turns(2)
-        .build();
-
-    let response = agent.prompt("What is 1234 + 4321?").await?;
-    println!("{}", response.output());
+        .prompt("What is 1234 + 4321?")
+        .await?;
+    println!("{response}");
     Ok(())
 }
 ```
@@ -140,8 +139,8 @@ and the tool stay as they are.
 
 - Prepare documents with `EmbeddingBatch::new(documents)?`, then call `batch.embed(model).await?`. Extraction errors are local and send no requests.
 - A dozen vector stores behind one interface. Pass `rig::vector_store::VectorSearchRequest::new("guide", 5)` to `top_n_ids` for the five nearest matches.
-- `.tool(...)` registers typed tools, runtime callbacks or existing registrations. [`DynamicTool::typed`](examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
-- Import `rig::ModelExt` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Use `model.with_tool(tool)` to configure an agent and `agent.prompt(input).stream()` for tool events and retry boundaries.
+- `.tool(...)` queues typed tools, runtime callbacks or existing registrations. The builder registers them at `.build()` or `.prompt(...)`. [`DynamicTool::typed`](examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
+- Import `rig::ModelExt` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Use `model.instruct(system).prompt(input).await?` for one agent run or `model.instruct(system).build()` for reuse. Use `.prompt(input).stream()` for tool events and retry boundaries.
 - Use `model.drive(&mut run, &spec, &definitions).await?` for [externally answered tool calls](crates/rig-agent/README.md#the-run-protocol). A definition advertises work without granting the model a local executor.
 - Use `model.chat()` or `builder.build_chat()` for [local chat](crates/rig-agent/README.md#local-chat) across text, typed and streamed prompts. Explicit history takes precedence over automatic memory.
 - Use `.max_turns(n)` on either the builder or a prompt. [Shared settings](crates/rig-agent/README.md#reusable-settings) let one policy configure either stage.

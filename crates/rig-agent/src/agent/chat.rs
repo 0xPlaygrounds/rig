@@ -27,8 +27,8 @@ use crate::run::{
     prepare_request,
 };
 
-/// Direct prompts and explicit tool grants for concrete and erased completion models.
-/// Only [`Self::with_tool`] installs an agent runtime.
+/// Direct prompts and agent configuration for concrete and erased completion models.
+/// [`Self::instruct`] and [`Self::with_tool`] start an agent builder.
 ///
 /// ```no_run
 /// use rig_agent::ModelExt;
@@ -111,6 +111,21 @@ pub trait ModelExt: Into<DynModel<Completion>> {
             destination: self.into(),
             history: Vec::new(),
         }
+    }
+
+    /// Configure an agent with a system prompt. Use [`AgentBuilder::prompt`]
+    /// for one run or [`AgentBuilder::build`] for reuse.
+    ///
+    /// ```no_run
+    /// use rig_agent::ModelExt;
+    /// # async fn example(model: impl ModelExt) -> Result<(), rig_agent::completion::PromptError> {
+    /// let reply = model.instruct("Speak French.").prompt("Hello!").await?;
+    /// println!("{reply}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn instruct(self, preamble: impl Into<String>) -> AgentBuilder {
+        AgentBuilder::new(self).preamble(preamble)
     }
 
     /// Grant a tool and configure an agent. Set [`AgentBuilder::max_turns`] to
@@ -375,9 +390,8 @@ impl AgentBuilder {
 }
 
 impl Chat<Agent> {
-    fn start<O>(&self, mut run: AgentBuilder<Running<O>>) -> AgentBuilder<Running<O>> {
-        run.stage.chat_history = Some(self.history.clone());
-        run
+    fn start<O>(&self, run: AgentBuilder<Running<O>>) -> AgentBuilder<Running<O>> {
+        run.shared_history(self.history.clone())
     }
 
     fn text(&mut self, reply: PromptResponse) -> ChatReply<String> {

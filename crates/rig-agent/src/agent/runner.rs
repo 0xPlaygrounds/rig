@@ -31,15 +31,15 @@ use crate::{
 
 use super::UNKNOWN_AGENT_NAME;
 
-/// The execution stage of an [`AgentBuilder`], created by [`Agent::prompt`]
-/// or [`Agent::resume`]. `O` selects the raw [`PromptResponse`] or a
+/// The execution stage of an [`AgentBuilder`], created by [`AgentBuilder::prompt`],
+/// [`Agent::prompt`] or [`Agent::resume`]. `O` selects the raw [`PromptResponse`] or a
 /// [`TypedOutput`](super::TypedOutput). Only raw runs expose streaming.
 #[derive(Clone)]
 pub struct Running<O = ()> {
     /// Where the run starts: a prompt ([`Agent::prompt`]) or a persisted
     /// run to continue ([`Agent::resume`]).
-    pub(crate) origin: RunOrigin,
-    pub(crate) chat_history: Option<Vec<Arc<Message>>>,
+    pub(super) origin: RunOrigin,
+    chat_history: Option<Vec<Arc<Message>>>,
     tools: RunTools,
     pub(crate) output: O,
 }
@@ -59,32 +59,29 @@ pub(crate) struct RunTools {
 /// Where a run starts. A prompt builds a fresh [`AgentRun`]; a persisted run
 /// is continued as it is, so neither a prompt nor a history applies to it.
 #[derive(Clone)]
-pub(crate) enum RunOrigin {
+pub(super) enum RunOrigin {
     Prompt(Message),
     Resume(AgentRun),
 }
 
-impl AgentBuilder<Running> {
-    /// Build a runner from an agent, seeding it with the agent's default hook
-    /// stack. The one construction site behind [`Agent::prompt`] and the
-    /// typed and extractor runs.
-    pub(crate) fn from_agent(agent: &Agent, prompt: impl Into<Message>) -> Self {
-        Self::start_run(agent, RunOrigin::Prompt(prompt.into()))
+impl AgentBuilder {
+    /// Build for one run, moving the settings and tool handle into the runner.
+    /// Registration happens here, even if the run is never polled. Use
+    /// [`Self::build`] and [`Agent::prompt`] to reuse the same registrations.
+    pub fn prompt(self, prompt: impl Into<Message>) -> AgentBuilder<Running> {
+        self.build().start_run(RunOrigin::Prompt(prompt.into()))
     }
+}
 
-    /// Build a runner that continues `run` ([`Agent::resume`]).
-    pub(crate) fn resuming(agent: &Agent, run: AgentRun) -> Self {
-        Self::start_run(agent, RunOrigin::Resume(run))
-    }
-
-    fn start_run(agent: &Agent, origin: RunOrigin) -> Self {
-        Self {
-            config: agent.config.clone(),
+impl Agent {
+    pub(super) fn start_run(self, origin: RunOrigin) -> AgentBuilder<Running> {
+        AgentBuilder {
+            config: self.config,
             stage: Running {
                 origin,
                 chat_history: None,
                 tools: RunTools {
-                    tool_server_handle: agent.tool_server_handle.clone(),
+                    tool_server_handle: self.tool_server_handle,
                     tool_context: ToolContext::new(),
                     concurrency: 1,
                     ordered: false,
@@ -93,7 +90,9 @@ impl AgentBuilder<Running> {
             },
         }
     }
+}
 
+impl AgentBuilder<Running> {
     /// Set the policy for invalid tool calls that no hook resolves. A resumed
     /// run keeps the policy it persisted.
     pub fn unhandled_invalid_tool_call(mut self, policy: UnhandledInvalidToolCall) -> Self {
@@ -104,7 +103,7 @@ impl AgentBuilder<Running> {
 
 impl<O> AgentBuilder<Running<O>> {
     /// The store and log this run keeps its conversation in: none without a
-    /// store, or with an explicit [`history`](AgentBuilder::history).
+    /// store, or with explicit [`history`](Self::history) or [`shared_history`](Self::shared_history).
     pub(crate) fn memory_log(&self) -> Option<(Arc<dyn super::memory::Persist>, String)> {
         let memory = self
             .config
@@ -149,13 +148,20 @@ impl<O> AgentBuilder<Running<O>> {
 
     /// Set the chat history preceding the prompt. The run then neither
     /// loads nor saves a memory store's conversation.
-    pub fn history<I, T>(mut self, history: I) -> Self
+    pub fn history<I, T>(self, history: I) -> Self
     where
         I: IntoIterator<Item = T>,
         T: Into<Message>,
     {
         let history = history.into_iter().map(|message| Arc::new(message.into()));
-        self.stage.chat_history = Some(history.collect());
+        self.shared_history(history.collect::<Vec<_>>())
+    }
+
+    /// Set history from shared messages, such as `conversation.messages()`.
+    /// A slice copies only the handles. As with [`Self::history`], even an
+    /// empty history bypasses the memory store.
+    pub fn shared_history(mut self, history: impl Into<Vec<Arc<Message>>>) -> Self {
+        self.stage.chat_history = Some(history.into());
         self
     }
 

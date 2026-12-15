@@ -121,7 +121,7 @@ where
     /// A native-mode typed run: the schema for `T` is the run's structured
     /// output schema and the model's final text is parsed as `T`.
     pub(crate) fn native(agent: &Agent, prompt: impl Into<Message>) -> Self {
-        let mut runner = AgentBuilder::from_agent(agent, prompt);
+        let mut runner = agent.prompt(prompt);
         runner.config.spec_mut().output_schema =
             Some(rig_core::completion::OutputSchema::new(schema_for!(T)));
         // Native typed prompting parses final text rather than requiring an output call.

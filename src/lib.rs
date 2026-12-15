@@ -6,8 +6,10 @@
 //! carries the agent's tool registry alongside the `rig-core` tool contracts,
 //! which are always available. `use rig::prelude::*;` brings in
 //! [`Model`], [`DynModel`] and, with `agent`, the common agent types. The
-//! `ModelExt` trait adds direct questions, typed output and local conversation to
-//! completion models with `agent`. The default `cli` feature adds no library items:
+//! `ModelExt` trait adds direct questions, typed output, local conversation and
+//! agent configuration to completion models with `agent`. Use
+//! `model.instruct(system).prompt(input)` for one run or build for reuse.
+//! The default `cli` feature adds no library items:
 //! on native targets it builds
 //! the `rig` binary, the coding agent's launcher from `rig-cli`.
 //!

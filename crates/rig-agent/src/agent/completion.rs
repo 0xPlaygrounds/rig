@@ -9,6 +9,7 @@
 //! ```
 
 use super::hook::{HookStack, RequestPatch};
+use super::runner::RunOrigin;
 use super::typed::TypedOutput;
 use super::{AgentBuilder, Running};
 use crate::handlers::{Handle, Handlers};
@@ -129,8 +130,7 @@ pub(crate) struct AgentConfig {
     pub(crate) anonymous_models: Arc<AtomicUsize>,
     /// The key of the default model in the table.
     pub(crate) model_key: Key<CompletionRequest>,
-    /// The request settings and run policy: the agent's
-    /// ([`Agent::run_spec`]), and a runner's overrides on a copy of it.
+    /// The request settings and run policy. Run overrides use copy-on-write.
     pub(crate) spec: Arc<RunSpec>,
     /// Whether to record sensitive request, response, and tool content on GenAI spans.
     ///
@@ -475,7 +475,8 @@ impl Agent {
     /// # }
     /// ```
     pub fn prompt(&self, prompt: impl Into<Message>) -> AgentBuilder<Running> {
-        AgentBuilder::from_agent(self, prompt)
+        let origin = RunOrigin::Prompt(prompt.into());
+        self.clone().start_run(origin)
     }
 
     /// Continue a persisted run instead of starting one from a prompt.
@@ -486,9 +487,11 @@ impl Agent {
     /// The run is authoritative for what it persisted: its prompt, its
     /// history, its turn budget, its invalid-tool-call retry budget and its
     /// unhandled-invalid-tool-call policy, so
-    /// [`history`](AgentBuilder::history), [`max_turns`](AgentBuilder::max_turns)
-    /// and [`unhandled_invalid_tool_call`](AgentBuilder::unhandled_invalid_tool_call)
-    /// on the returned runner have no effect. Everything else still comes
+    /// [`max_turns`](AgentBuilder::max_turns) and
+    /// [`unhandled_invalid_tool_call`](AgentBuilder::unhandled_invalid_tool_call)
+    /// on the returned runner have no effect. [`history`](AgentBuilder::history)
+    /// and [`shared_history`](AgentBuilder::shared_history) bypass automatic
+    /// memory but do not replace the saved history. Everything else still comes
     /// from the agent and the runner: the request shape (preamble, documents,
     /// sampling parameters, additional params, tool choice, output mode),
     /// [`add_hook`](AgentBuilder::add_hook),
@@ -517,7 +520,7 @@ impl Agent {
     /// # }
     /// ```
     pub fn resume(&self, run: AgentRun) -> AgentBuilder<Running> {
-        AgentBuilder::resuming(self, run)
+        self.clone().start_run(RunOrigin::Resume(run))
     }
 
     /// Run `prompt` against caller-owned history with the agent's defaults,
@@ -535,7 +538,8 @@ impl Agent {
         prompt: impl Into<Message> + WasmCompatSend,
         chat_history: &mut Vec<Message>,
     ) -> Result<PromptResponse, PromptError> {
-        let response = AgentBuilder::from_agent(self, prompt)
+        let response = self
+            .prompt(prompt)
             .history(chat_history.iter().cloned())
             .await?;
         chat_history.extend(response.messages.iter().cloned());

@@ -11,7 +11,9 @@
     )
 )]
 //! Direct model conversations and Rig's classic agent runtime. Import [`ModelExt`]
-//! for one-shot answers, caller-owned chat, external decisions and explicit tool grants.
+//! for direct answers, caller-owned chat, external decisions and agent configuration.
+//! `model.instruct(system).prompt(input)` builds for one run. Use
+//! `model.instruct(system).build()` to keep the agent for multiple runs.
 //!
 //! Portable contracts live in `rig_core`; recording accepts
 //! [`rig_core::serve::Recorder`], with concrete replay adapters in `rig-cassette`.
