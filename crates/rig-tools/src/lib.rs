@@ -74,7 +74,7 @@ pub use read::{Read, ReadArgs, Seen, show_lines};
 pub use search::{
     Found, Hit, MAX_FILES, MAX_MATCHES, Search, SearchArgs, SearchHits, Unread, find, render,
 };
-pub use shell::{Shell, ShellArgs, ShellRun, split_status};
+pub use shell::{Shell, ShellArgs, ShellCapture, ShellRun, split_status};
 pub use spill::Spill;
 pub use write::{Write, WriteArgs};
 

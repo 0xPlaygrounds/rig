@@ -253,6 +253,19 @@ impl Shell {
             })
     }
 
+    /// Collect local process output with this shell's filtering, live reporting,
+    /// output limits and spill policy. Feed one line or line fragment at a time.
+    pub fn capture(&self) -> ShellCapture {
+        ShellCapture {
+            spill: self.spill.clone(),
+            cut: self.cut,
+            live: self.live.clone(),
+            filter: self.filter.clone(),
+            local: true,
+            ..ShellCapture::default()
+        }
+    }
+
     /// Waits for `process` to end, at most `timeout`, keeping its output as
     /// the cut says.
     fn finish(
@@ -260,14 +273,8 @@ impl Shell {
         mut process: Process,
         timeout: Option<Duration>,
     ) -> Result<(ShellRun, Option<OutputCut>), ToolExecutionError> {
-        let mut kept = Kept {
-            spill: self.spill.clone(),
-            cut: self.cut,
-            live: self.live.clone(),
-            filter: self.filter.clone(),
-            local: process.remote().is_none(),
-            ..Kept::default()
-        };
+        let mut kept = self.capture();
+        kept.local = process.remote().is_none();
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let end = process
             .run(deadline, |line| {
@@ -423,7 +430,7 @@ pub fn split_status(text: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// The longest line [`Kept`] waits for the end of; a longer one is broken
+/// The longest line [`ShellCapture`] waits for the end of; a longer one is broken
 /// into lines of this length.
 const MAX_HELD: usize = 1024 * 1024;
 /// How many lines after a line that [`matters`] are kept with it, such as
@@ -506,7 +513,7 @@ fn plain(line: String) -> String {
     text
 }
 
-/// A line of the output [`Kept`] holds whole, or cut short once the
+/// A line of the output [`ShellCapture`] holds whole, or cut short once the
 /// output is cut.
 struct Line {
     /// Its number, from 0.
@@ -581,13 +588,13 @@ impl OutputLimit {
 
 /// What [`Shell`] keeps of a command's output while it runs, line by line:
 /// all of it while it fits the [`OutputLimit`]; past it, the first lines
-/// (half of the limit), the lines that [`matter`](matters) from the
+/// (half of the limit), the error lines from the
 /// middle with a few after each (at most a quarter: the first of them in
 /// one eighth, the last in the other) and the last lines (the rest), each
-/// cut at [`MAX_LINE_CHARS`]. The whole output goes to the spill file from
+/// shortened when necessary. The whole output goes to the spill file from
 /// the first cut on.
 #[derive(Default)]
-struct Kept {
+pub struct ShellCapture {
     /// Whether any bytes arrived before filtering.
     written: bool,
     /// How much is kept; `None` keeps everything.
@@ -626,11 +633,11 @@ struct Kept {
     local: bool,
 }
 
-impl Kept {
+impl ShellCapture {
     /// Takes `piece` of the output: a whole line goes in at once, one
     /// still being written waits for its end, so a line of one stream is
     /// never split by the other's.
-    fn push(&mut self, piece: &OutputLine) {
+    pub fn push(&mut self, piece: &OutputLine) {
         let text = piece.text();
         self.written |= !text.is_empty();
         let [stdout, stderr] = &mut self.held;
@@ -785,7 +792,7 @@ impl Kept {
     /// how to read it in the file that has it all, then the kept lines with
     /// a `[… n lines cut (lines a-b) …]` line where lines are missing,
     /// numbered as in that file; and that cut as a fact.
-    fn text(mut self) -> (String, Option<OutputCut>) {
+    pub fn text(mut self) -> (String, Option<OutputCut>) {
         self.flush();
         let kept_lines = self.kept_lines();
         let errors = match self.missed {

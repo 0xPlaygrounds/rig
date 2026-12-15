@@ -229,13 +229,19 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         &mut app,
         &wake,
         agent,
-        json!({"code": "fn main() -> Result<(), String> { println!(\"before\"); Err(\"main failed\".into()) }"}),
+        json!({"code": r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
+            rig_host::call_tool("echo", rig_host::json!({"text":"private argument"}))?;
+            println!("before");
+            Err("main failed".into())
+        }"#}),
     );
     assert!(
         !ok && text.contains("before") && text.contains("main failed"),
         "{text}"
     );
     assert!(text.contains("[exit code 1]"), "{text}");
+    assert!(text.contains("requests attempted: 1"), "{text}");
+    assert!(!text.contains("private argument"), "{text}");
 
     // A program that does not build answers with cargo's errors.
     let (ok, text) = ran(
@@ -290,6 +296,49 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         json!({"code": "fn main() { if cfg!(rig_run_rust_test) { println!(\"built with the user's flags\"); } }"}),
     );
     assert!(ok && text.contains("built with the user's flags"), "{text}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn inline_diagnostics_and_execution_output_spill_separately() {
+    let root = scratch_dir("rust-codemode-spill");
+    let (mut app, wake, agent) = app(&root, &no_model());
+    app.insert_resource(Scratch(Some(root.clone())));
+    app.finish();
+    app.update();
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"code": r#"
+            #![warn(deprecated)]
+            #[deprecated(note = "use the new function")]
+            fn old() {}
+            fn main() {
+                old();
+                for i in 0..500 { println!("row {i}"); }
+            }
+        "#, "max_output_bytes": 128}),
+    );
+    assert!(ok && text.contains("[exit code 0]"), "{text}");
+    assert!(!text.contains("row 250"), "{text}");
+    let logs: Vec<_> = std::fs::read_dir(root.join("spill"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|file| text.contains(file.path().to_string_lossy().as_ref()))
+        .filter_map(|file| std::fs::read_to_string(file.path()).ok())
+        .collect();
+    assert!(
+        logs.iter()
+            .any(|log| log.contains("use the new function") && log.contains("main.rs:")),
+        "{text}"
+    );
+    assert!(
+        logs.iter()
+            .any(|log| log.contains("row 250\n") && log.contains("row 499\n")),
+        "{text}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 

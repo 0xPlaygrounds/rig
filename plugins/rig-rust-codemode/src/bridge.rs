@@ -56,6 +56,7 @@ struct Open {
 /// The connections of the calls not yet answered, so the end closes what
 /// one still reads or writes. A call takes its own out when it is done.
 struct Calls {
+    requests: usize,
     /// Taking the sender closes admission and wakes every waiting call.
     cancel: Option<oneshot::Sender<()>>,
     streams: HashMap<RawFd, Arc<UnixStream>>,
@@ -99,6 +100,7 @@ impl Bridge {
             agent,
             cancelled: cancelled.shared(),
             calls: Mutex::new(Calls {
+                requests: 0,
                 cancel: Some(cancel),
                 streams: HashMap::new(),
             }),
@@ -119,6 +121,13 @@ impl Bridge {
         Ok(bridge)
     }
 
+    /// Stop accepting tool requests and count attempts, including calls without a reply.
+    pub(crate) fn close(&self) -> usize {
+        let mut calls = self.open.calls();
+        drop(calls.cancel.take());
+        calls.requests
+    }
+
     /// The socket the program connects to.
     pub(crate) fn socket(&self) -> &Path {
         &self.socket
@@ -127,11 +136,9 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
+        self.close();
         {
-            // Under the lock, so no call is made once the end began: a call
-            // made before it is answered by the cancellation.
-            let mut calls = self.open.calls();
-            drop(calls.cancel.take());
+            let calls = self.open.calls();
             // The calls' threads end once their connections close.
             for stream in calls.streams.values() {
                 let _ = stream.shutdown(Shutdown::Both);
@@ -219,10 +226,11 @@ impl Open {
         let mut call = Box::pin(self.caller.call_tool(self.agent.clone(), &name, args));
         // Only the first poll submits work. Serialize that poll with shutdown,
         // but never hold the lock while waiting for an answer.
-        let calls = self.calls();
+        let mut calls = self.calls();
         if calls.cancel.is_none() {
             return (false, ENDED.to_owned());
         }
+        calls.requests += 1;
         let answered = call.as_mut().now_or_never();
         drop(calls);
         if let Some(answered) = answered {

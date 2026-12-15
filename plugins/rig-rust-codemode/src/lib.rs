@@ -13,11 +13,12 @@
 #![cfg(unix)]
 
 mod bridge;
+mod build;
 mod project;
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use bevy_app::prelude::*;
@@ -29,14 +30,13 @@ use rig_ecs::caller::AgentCaller;
 use rig_ecs::tasks::{Running, Wake};
 use rig_ecs::tools::{AppToolsExt, ToolCalled, ToolOptions};
 use rig_harness::prelude::{Processes, ProjectRoot, RigHome, Scratch, ShellOutput, WorkDir};
-use rig_tools::Shell;
-use rig_tools::process::{Ended, Launcher, OutputLine, Spawn};
+use rig_tools::{OutputLimit, Shell, ShellRun};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::bridge::{Bridge, SOCKET_ENV};
-use crate::project::{Launched, Project, Slot, WriteError};
+use crate::project::{Project, WriteError};
 
 const RUN_RUST: &str = "run_rust";
 
@@ -55,9 +55,6 @@ const DESCRIPTION: &str = "Run native Rust or Cargo without a shell. Unsandboxed
 
 /// How long a run waits before it looks for a free slot again.
 const SLOT_POLL: Duration = Duration::from_millis(50);
-
-/// The most of a failed build's diagnostics the model is shown.
-const MAX_DIAGNOSTICS: usize = 64 * 1024;
 
 /// The plugin that adds the `run_rust` tool.
 #[derive(Default)]
@@ -99,6 +96,8 @@ struct RustArgs {
     /// ["full"]}`).
     #[serde(default)]
     dependencies: BTreeMap<String, Value>,
+    /// Lower the byte budget for each output preview (build and execution). Excess spills when available.
+    max_output_bytes: Option<NonZeroUsize>,
     /// Timeout for the Cargo command or the inline executable (excluding its build).
     timeout_secs: Option<u64>,
 }
@@ -118,6 +117,14 @@ fn on_call(
     mut commands: Commands,
 ) {
     let base = dirs.get(called.agent).map_or(&root.0, |dir| &dir.0);
+    let mut cut = output.cut();
+    if let Some(bytes) = called.args.max_output_bytes {
+        let limit = cut.get_or_insert(OutputLimit {
+            lines: usize::MAX,
+            bytes: usize::MAX,
+        });
+        limit.bytes = limit.bytes.min(bytes.get());
+    }
     let shell = Shell {
         launcher: processes.launcher().in_dir(
             called
@@ -127,7 +134,7 @@ fn on_call(
                 .map_or_else(|| base.clone(), |dir| base.join(dir)),
         ),
         spill: scratch.and_then(|scratch| scratch.spill()),
-        cut: output.cut(),
+        cut,
         ..Shell::default()
     };
     let project = Project::new(home.0.root().join("cache/rust-codemode"));
@@ -168,7 +175,11 @@ async fn run(
                     "`args` and `dependencies` only apply to `code`; use `cargo` with `--` for program arguments",
                 ));
             }
-            return execute(shell, "cargo".into(), argv, stdin, timeout).await;
+            let argv = argv.into_iter().map(OsString::from).collect();
+            let ran = shell
+                .run_program("cargo".into(), argv, stdin, timeout)
+                .await;
+            return outcome(ran, String::new(), 0);
         }
         _ => {
             return ToolResult::failed(ToolExecutionError::invalid_args(
@@ -203,7 +214,12 @@ async fn run(
     // only once cargo and what it started are gone, so no other run
     // rewrites the package while it still builds. The program runs from
     // a copy of its own, so its slot is free while it runs.
-    let launched = match rig_tools::blocking(move || Ok(build(slot, &launcher, &project))).await {
+    let diagnostics = shell.capture();
+    let (launched, diagnostics) = match rig_tools::blocking(move || {
+        Ok(build::compile(slot, &launcher, &project, diagnostics))
+    })
+    .await
+    {
         Ok(Ok(launched)) => launched,
         Ok(Err(why)) => return failure(why),
         Err(error) => return failure(format!("Could not run cargo: {error}")),
@@ -213,105 +229,40 @@ async fn run(
         Err(error) => return failure(format!("Could not open the tool socket: {error}")),
     };
     shell.launcher = shell.launcher.with_env(SOCKET_ENV, bridge.socket());
-    execute(
-        shell,
-        launched.program().into_os_string(),
-        args.args,
-        stdin,
-        timeout,
-    )
-    .await
+    let argv = args.args.into_iter().map(OsString::from).collect();
+    let ran = shell
+        .run_program(launched.program().into_os_string(), argv, stdin, timeout)
+        .await;
+    outcome(ran, diagnostics, bridge.close())
 }
 
-async fn execute(
-    shell: Shell,
-    program: OsString,
-    args: Vec<String>,
-    stdin: Option<Vec<u8>>,
-    timeout: Option<Duration>,
+fn outcome(
+    ran: Result<ShellRun, ToolExecutionError>,
+    mut diagnostics: String,
+    requests: usize,
 ) -> ToolResult {
-    let args = args.into_iter().map(OsString::from).collect();
-    let ran = shell.run_program(program, args, stdin, timeout).await;
-    match ran {
-        Ok(ran) if ran.status == ExitStatus::Exited(0) => ToolResult::success(ran.output.into()),
-        Ok(ran) => failure(ran.output),
-        Err(error) => failure(format!("Could not run the program: {error}")),
-    }
-}
-
-/// Builds the program in `slot` with cargo, started as `launcher` says,
-/// and returns a copy of it for one run, or why it did not build. Blocks
-/// until cargo and what it started have ended; the slot is free after.
-/// The warnings of a program that builds are not shown: it is run, not
-/// kept.
-fn build(slot: Slot, launcher: &Launcher, project: &Project) -> Result<Launched, String> {
-    let manifest = slot.dir().join("Cargo.toml");
-    let args = [
-        OsStr::new("build"),
-        OsStr::new("--quiet"),
-        OsStr::new("--message-format"),
-        OsStr::new("json-render-diagnostics"),
-        OsStr::new("--manifest-path"),
-        manifest.as_os_str(),
-    ];
-    let mut process = launcher
-        .spawn("cargo", args, Spawn::default())
-        .map_err(|error| format!("Could not run cargo: {error}"))?;
-    let (mut binary, mut diagnostics) = (None, String::new());
-    let ended = process.run(None, |line| {
-        match line {
-            OutputLine::Out(json) => {
-                if let Some(found) = executable(&json, slot.name()) {
-                    binary = Some(found);
-                }
-            }
-            OutputLine::Err(text) => diagnostics.push_str(&String::from_utf8_lossy(&text)),
+    let success = match ran {
+        Ok(ran) => {
+            diagnostics.push_str(&ran.output);
+            ran.status == ExitStatus::Exited(0)
         }
-        true
-    });
-    let ended = ended.map_err(|error| format!("Waiting for cargo failed: {error}"))?;
-    if !matches!(ended, Ended::Exited(status) | Ended::EndedJobs(status) if status.success()) {
-        return Err(format!(
-            "The program did not build:\n{}",
-            cut(diagnostics.trim_end(), MAX_DIAGNOSTICS)
-        ));
-    }
-    let binary = binary.ok_or_else(|| "cargo reported no program".to_owned())?;
-    project
-        .launch(&binary)
-        .map_err(|error| format!("Could not copy the program to run: {error}"))
-}
-
-/// The executable a line of cargo's JSON output reports for the binary
-/// `name`, if it is that line.
-fn executable(json: &[u8], name: &str) -> Option<PathBuf> {
-    #[derive(Deserialize)]
-    struct Artifact {
-        reason: String,
-        target: Target,
-        executable: Option<PathBuf>,
-    }
-    #[derive(Deserialize)]
-    struct Target {
-        name: String,
-        kind: Vec<String>,
-    }
-    let artifact: Artifact = serde_json::from_slice(json).ok()?;
-    let ours = artifact.reason == "compiler-artifact"
-        && artifact.target.name == name
-        && artifact.target.kind.iter().any(|kind| kind == "bin");
-    ours.then_some(artifact.executable).flatten()
-}
-
-/// `text`: its first `most` bytes and a note, when it is longer.
-fn cut(text: &str, most: usize) -> String {
-    let end = text.floor_char_boundary(most);
-    match text.get(..end) {
-        Some(kept) if end < text.len() => {
-            format!("{kept}\n[{} more bytes cut]", text.len() - end)
+        Err(error) => {
+            diagnostics.push_str(&format!("Could not run the program: {error}"));
+            false
         }
-        _ => text.to_owned(),
+    };
+    if success {
+        return ToolResult::success(diagnostics.into());
     }
+    if requests > 0 {
+        diagnostics.insert_str(
+            0,
+            &format!(
+                "Rig tool requests attempted: {requests}. Check their effects before retrying.\n"
+            ),
+        );
+    }
+    failure(diagnostics)
 }
 
 fn failure(error: impl std::fmt::Display) -> ToolResult {
