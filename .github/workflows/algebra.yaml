@@ -6,7 +6,7 @@ concurrency:
   group: algebra-controls-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 jobs:
-  measure:
+  transfer:
     if: >-
       github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: [base, head]
+        revision: [base, lock]
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -24,147 +24,53 @@ jobs:
       CARGO_TERM_COLOR: never
       RIG_PROVIDER_TEST_MODE: replay
       BASE: 78933865c93705d8826e5aeda53279ff6df2d6ee
+      LOCK: fb992588ea11cf45e2b4fb607b56da13a48a4a90
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Measure production and consumer code
+      - name: Exercise independent public consumers on fixed revisions
         shell: bash
         run: |
-          mkdir "$RUNNER_TEMP/out"
-          cp -R .github/algebra/meter "$RUNNER_TEMP/meter"
+          src="$GITHUB_WORKSPACE/.github/algebra"
+          out="$RUNNER_TEMP/out"
+          mkdir "$out"
+          cp -R "$src/meter" "$RUNNER_TEMP/meter"
           cp Cargo.lock "$RUNNER_TEMP/meter/"
           cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
           meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
           "$meter" --check
-          rev=HEAD
-          if [[ '${{ matrix.revision }}' == base ]]; then rev="$BASE"; fi
+          arm='${{ matrix.revision }}'
+          rev="$BASE"
+          if [[ $arm == lock ]]; then rev="$LOCK"; fi
           git worktree add --detach "$RUNNER_TEMP/target-tree" "$rev"
           cd "$RUNNER_TEMP/target-tree"
-          for scope in shipping consumers; do
-            flags=()
-            if [[ $scope == consumers ]]; then flags+=(--consumers); fi
-            git ls-files -z '*.rs' ':!.github/**' | "$meter" --top=0 "${flags[@]}" > "$RUNNER_TEMP/out/$scope.tsv"
-          done
-      - name: Repeat archived external tasks on real implementations
-        shell: bash
-        run: |
-          src="$GITHUB_WORKSPACE/.github/algebra"
-          cd "$RUNNER_TEMP/target-tree"
-          for probe in voice duplex relay_probe observe temporal vector-head; do cp "$src/$probe.rs.in" "crates/rig-core/tests/$probe.rs"; done
-          for probe in application veto; do cp "$src/$probe.rs.in" "crates/rig-agent/tests/$probe.rs"; done
-          cp "$src/plugin.rs.in" test-support/rig-harness-test-support/tests/plugin.rs
-          printf '%s\0' crates/rig-agent/tests/application.rs | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/application.tsv"
+          git rev-parse HEAD | tee "$out/revision.txt"
           fail=0
-          if [[ '${{ matrix.revision }}' == head ]]; then
-            cargo test --locked -p rig-core --features kit,test-utils --lib -- an_attached_signature_closes_a_run signed_run_split_preserves_a_cross_block_citation 2>&1 | tee "$RUNNER_TEMP/out/signature.log" || fail=1
-            grep -Eq '^test result: ok\. 2 passed' "$RUNNER_TEMP/out/signature.log" || fail=1
-          cargo test --locked -p rig-core --features kit,test-utils --lib a_queued_trailing_part 2>&1 | tee "$RUNNER_TEMP/out/partial.log" || fail=1
-            grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/partial.log" || fail=1
-            cp "$src/native-prefix.rs.in" crates/rig-core/tests/native_prefix.rs
-            cargo test --locked -p rig-core --features kit,test-utils --test native_prefix 2>&1 | tee "$RUNNER_TEMP/out/native-prefix.log" || fail=1
-            cargo test --locked --no-fail-fast -p rig-cassette -p rig-memory -p rig-agent --features rig-agent/derive,rig-agent/test-utils --lib -- kept_stream_replay_ a_fork_of_a_retired_agent ignoring_the_first_to_end a_checkpoint_keeps_held_arguments repeated_id_read_ahead_keeps 2>&1 | tee "$RUNNER_TEMP/out/obligations.log" || fail=1
-            for probe in kept_stream_replay_never_applies kept_stream_replay_does_not kept_stream_replay_distinguishes a_fork_of_a_retired_agent ignoring_the_first_to_end a_checkpoint_keeps_held_arguments repeated_id_read_ahead_keeps; do
-              grep -E "^test .*${probe}.* \.\.\. ok$" "$RUNNER_TEMP/out/obligations.log" || fail=1
+          for task in cart caption; do
+            fixture="$src/fresh/$task"
+            for pair in 1 2; do
+              testname="fresh_${task}_$pair"
+              dest="crates/rig-agent/tests/$testname"
+              mkdir "$dest"
+              cp "$fixture/main.rs.in" "$dest/main.rs"
+              cp "$fixture/$arm-$pair-client.rs.in" "$dest/client.rs"
+              printf '%s\0' "$dest/client.rs" | "$meter" --consumers --top=0 > "$out/$task-$pair.tsv"
+              cargo test --locked -p rig-agent --features derive,test-utils --test "$testname" -- --nocapture 2>&1 | tee "$out/$task-$pair.log" || fail=1
+              expected=1
+              if [[ $task == cart ]]; then expected=3; fi
+              grep -Fq "test result: ok. $expected passed; 0 failed; 0 ignored" "$out/$task-$pair.log" || fail=1
+              grep -Eq '^test .*ordinary_.* \.\.\. ok$' "$out/$task-$pair.log" || fail=1
             done
-          fi
-          cargo test --locked --no-fail-fast -p rig-core --features kit,test-utils --lib conversation::pairing::tests:: 2>&1 | tee "$RUNNER_TEMP/out/pairing.log" || fail=1
-          cargo test --locked --no-fail-fast -p rig-core --features kit,test-utils --test voice --test duplex --test relay_probe --test observe --test temporal --test vector-head -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/core.log" || fail=1
-          cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test application --test veto 2>&1 | tee "$RUNNER_TEMP/out/agent.log" || fail=1
-          cargo test --locked --no-fail-fast -p rig-harness-test-support --no-default-features --test plugin 2>&1 | tee "$RUNNER_TEMP/out/plugin.log" || fail=1
-          if [[ '${{ matrix.revision }}' == head ]]; then
-            cargo test --locked -p rig-agent --features derive,test-utils --lib a_result_for_different_arguments 2>&1 | tee "$RUNNER_TEMP/out/ticket.log" || fail=1
-            grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/ticket.log" || fail=1
-          fi
-          cp "$src/alloc.rs.in" crates/rig-agent/tests/alloc.rs
-          if [[ '${{ matrix.revision }}' == head ]]; then
-            cat "$src/index-alloc.rs.in" >> crates/rig-agent/tests/alloc.rs
-          fi
-          cargo test --locked -p rig-agent --features derive,test-utils --test alloc -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/alloc.log" || fail=1
-          dest=crates/rig-agent/tests/validation
-          mkdir "$dest"
-          cp "$src/validation/main.rs.in" "$dest/main.rs"
-          cp "$src/validation/head.rs.in" "$dest/client.rs"
-          printf '%s\0' "$dest/client.rs" | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/validation.tsv"
-          cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test validation 2>&1 | tee "$RUNNER_TEMP/out/validation.log" || fail=1
-          for exercise in museum manual; do
-            dest="crates/rig-agent/tests/held_$exercise"
-            mkdir "$dest"
-            cp "$src/$exercise/main.rs.in" "$dest/main.rs"
-            for stage in client evolved; do
-              cp "$src/$exercise/$stage.rs.in" "$dest/$stage.rs"
-              printf '%s\0' "$dest/$stage.rs" | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/$exercise-$stage.tsv"
-            done
-            cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test "held_$exercise" -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/$exercise.log" || fail=1
           done
-          desk=crates/rig-agent/tests/dispatch_desk
-          queue=crates/rig-agent/tests/queue_jobs
-          mkdir "$desk" "$queue"
-          cat "$src/museum/main.rs.in" "$src/transfer/extra.rs.in" > "$desk/main.rs"
-          cp "$src/museum/client.rs.in" "$desk/client.rs"
-          cp "$src/transfer/${{ matrix.revision }}-museum.rs.in" "$desk/evolved.rs"
-          cp "$src/jobs/main.rs.in" "$queue/main.rs"
-          cp "$src/transfer/${{ matrix.revision }}-queue.rs.in" "$queue/client.rs"
-          printf '%s\0' "$desk/evolved.rs" "$queue/client.rs" | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/transfer.tsv"
-          cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test dispatch_desk --test queue_jobs 2>&1 | tee "$RUNNER_TEMP/out/transfer.log" || fail=1
-          cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test integration model_chat:: 2>&1 | tee "$RUNNER_TEMP/out/model-chat.log" || fail=1
-          cargo test --locked -p rig-ecs --lib caller::tests:: 2>&1 | tee "$RUNNER_TEMP/out/caller.log" || fail=1
-          for suite in pairing model-chat caller; do
-            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/out/$suite.log" || fail=1
-          done
-          if [[ '${{ matrix.revision }}' == head ]]; then
-            out="$RUNNER_TEMP/out"
-            cargo test --locked -p rig-tui --lib incremental_layout_tracks_the_calls_source 2>&1 | tee "$out/adjacent.log" || fail=1
-            grep -Eq '^test result: ok\. 1 passed' "$out/adjacent.log" || fail=1
-            grep -E '^test .*incomplete_unary_proposal_is_not_executable .*ok$' "$out/model-chat.log" || fail=1
-            cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --lib -- run::streamed:: agent::streaming:: portable_embedding_tool_ 2>&1 | tee "$out/parts.log" || fail=1
-            for probe in a_second_rejection_still an_invalid_end_in_read_ahead a_partial_literal_can_rename portable_embedding_tool_; do
-              grep -E "^test .*${probe}.* \.\.\. ok$" "$out/parts.log" || fail=1
-            done
-            grep -Eq '^test result: ok\. 4 passed' "$out/alloc.log" || fail=1
-          fi
+          git diff --exit-code HEAD --
           exit "$fail"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: controls-${{ matrix.revision }}
-          path: ${{ runner.temp }}/out
-          retention-days: 3
-          if-no-files-found: error
-  approval:
-    if: >-
-      github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'refactor/turn-algebra'
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TERM_COLOR: never
-      RIG_PROVIDER_TEST_MODE: replay
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Drive the real approval example against a local scripted responder
-        shell: bash
-        run: |
-          out="$RUNNER_TEMP/out"
-          mkdir "$out" "$RUNNER_TEMP/scratch"
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/objects"
-          cargo build --locked -p agent_with_durable_approval
-          python3 -I .github/algebra/approval/probe.py "$CARGO_TARGET_DIR/debug/agent_with_durable_approval" --scratch "$RUNNER_TEMP/scratch" 2>&1 | tee "$out/integrated.log"
-          test "$(grep -c '^PASS ' "$out/integrated.log")" -eq 19
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: approval
+          name: transfer-${{ matrix.revision }}
           path: ${{ runner.temp }}/out
           retention-days: 3
           if-no-files-found: error

@@ -1,0 +1,113 @@
+use super::{Backend, Library, Parcel};
+use anyhow::{Context, Result, bail, ensure};
+use rig_agent::{
+    ModelExt,
+    run::{AgentRun, ExecCall, RunSpec},
+};
+use rig_core::{
+    completion::ToolDefinition,
+    message::ToolName,
+    tool::{ToolExecutionError, ToolOutput, ToolResult, args_schema},
+};
+use std::sync::Arc;
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Lookup {
+    hold: String,
+}
+
+fn spec() -> RunSpec {
+    RunSpec {
+        preamble: Some("Look up the hold, then propose dispatch using the returned details. Report the receipt or confirm nothing was sent if rejected.".into()),
+        max_turns: Some(3),
+        ..RunSpec::new()
+    }
+}
+
+pub struct Session {
+    model: Backend,
+    library: Library,
+    run: AgentRun,
+}
+
+pub async fn propose(
+    model: Backend,
+    library: Library,
+    question: &str,
+) -> Result<(Parcel, Vec<u8>)> {
+    let run = AgentRun::from_spec(&spec(), question, None);
+    let mut session = Session {
+        model,
+        library,
+        run,
+    };
+    let lookup = session.proposal("lookup").await?;
+    let Lookup { hold } = serde_json::from_value(lookup.arguments())?;
+    let parcel = session.library.lookup(&hold)?;
+    let output = ToolOutput::json(serde_json::to_value(&parcel)?);
+    session
+        .run
+        .answer(lookup.answer(ToolResult::success(output)))?;
+
+    let dispatch = session.proposal("dispatch").await?;
+    let review: Parcel = serde_json::from_value(dispatch.arguments())?;
+    ensure!(review == parcel, "dispatch does not match the hold");
+    Ok((review, serde_json::to_vec(&session.run)?))
+}
+
+pub fn reopen(model: Backend, library: Library, saved: &[u8]) -> Result<Session> {
+    Ok(Session {
+        model,
+        library,
+        run: serde_json::from_slice(saved)?,
+    })
+}
+
+impl Session {
+    async fn proposal(&mut self, expected: &str) -> Result<ExecCall> {
+        let tools = [
+            Arc::new(ToolDefinition::new(
+                ToolName::new("lookup")?,
+                "Look up a hold",
+                args_schema::<Lookup>(),
+            )),
+            Arc::new(ToolDefinition::new(
+                ToolName::new("dispatch")?,
+                "Send a reserved copy after approval",
+                args_schema::<Parcel>(),
+            )),
+        ];
+        let calls = self
+            .model
+            .drive(&mut self.run, &spec(), &tools)
+            .await?
+            .continue_value()
+            .context("expected a tool call")?;
+        let [call] = calls.as_slice() else {
+            bail!("expected one {expected} call")
+        };
+        ensure!(call.name().as_str() == expected, "expected {expected}");
+        Ok(call.clone())
+    }
+
+    pub async fn decide(mut self, approve: bool) -> Result<String> {
+        // Driving a run with an unanswered call returns that ticket without inference.
+        let call = self.proposal("dispatch").await?;
+        let result = if approve {
+            let parcel = serde_json::from_value(call.arguments())?;
+            ToolResult::success(ToolOutput::text(self.library.dispatch(&parcel)?))
+        } else {
+            ToolResult::failed(ToolExecutionError::refused(
+                "Dispatch rejected. Nothing was sent.",
+            ))
+        };
+        self.run.answer(call.answer(result))?;
+        let reply = self
+            .model
+            .drive(&mut self.run, &spec(), &[])
+            .await?
+            .break_value()
+            .context("expected a final answer")?;
+        Ok(reply.output())
+    }
+}

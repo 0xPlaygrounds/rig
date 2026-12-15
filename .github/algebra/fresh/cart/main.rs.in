@@ -1,0 +1,423 @@
+mod client;
+use fixture::Library;
+
+type Backend = rig_core::DynModel<rig_core::operation::Completion>;
+
+#[derive(
+    Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+struct Parcel {
+    copy: String,
+    branch: String,
+    cents: u32,
+}
+
+mod fixture {
+    use super::{Backend, Parcel, client};
+    use futures::stream;
+    use rig_core::{
+        completion::{CompletionRequest, CompletionResponse, Usage},
+        driver::{Exchange, Model, Opened, Opening, Transport},
+        message::{
+            AssistantContent, Message, Origin, ToolCall, ToolChoice, ToolFunction, ToolName,
+            ToolResult, UserContent,
+        },
+        test_utils::{MOCK_API, MOCK_MODEL, MockFrame, MockScript},
+        wire::Mode,
+    };
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    fn parcel(copy: &str, branch: &str, cents: u32) -> Parcel {
+        Parcel {
+            copy: copy.into(),
+            branch: branch.into(),
+            cents,
+        }
+    }
+
+    fn receipt(issuer: u64, parcel: &Parcel) -> String {
+        let nonce = parcel
+            .copy
+            .bytes()
+            .chain([0])
+            .chain(parcel.branch.bytes())
+            .chain(parcel.cents.to_le_bytes())
+            .fold(issuer, |n, byte| {
+                (n ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            });
+        format!("rcpt-{nonce:016x}")
+    }
+
+    fn call(id: &str, name: &'static str, args: Value) -> ToolCall {
+        let Ok(name) = ToolName::new(name) else {
+            unreachable!("literal tool name")
+        };
+        ToolCall::from_wire(id, ToolFunction::new(name, args))
+    }
+
+    fn advertised(request: &CompletionRequest, call: &ToolCall) {
+        let name = &call.function.name;
+        let mut matches = request.tools.iter().filter(|tool| &tool.name == name);
+        let Some(tool) = matches.next() else {
+            unreachable!("missing {name:?} in {:?}", request.tools)
+        };
+        assert!(matches.next().is_none(), "duplicate {name:?} definition");
+        for (field, value) in &call.function.arguments {
+            let schema = &tool.parameters;
+            let property = schema
+                .get("properties")
+                .and_then(|fields| fields.get(field));
+            assert!(
+                property.is_some(),
+                "missing flat argument {field} for {name:?}: {schema}"
+            );
+            if let Some(kind) = property.and_then(|p| p.get("type")).and_then(Value::as_str) {
+                assert!(
+                    matches!(
+                        (kind, value),
+                        ("integer" | "number", Value::Number(_)) | ("string", Value::String(_))
+                    ),
+                    "wrong type for {field}: {schema}"
+                );
+            }
+        }
+        match &request.tool_choice {
+            Some(ToolChoice::None) => unreachable!("tools disabled for {name:?}"),
+            Some(ToolChoice::Specific { function_names }) => assert!(
+                function_names.contains(name),
+                "{name:?} excluded by {function_names:?}"
+            ),
+            _ => {}
+        }
+    }
+
+    fn text(result: &ToolResult) -> String {
+        result
+            .content
+            .iter()
+            .map(|part| part.to_text(""))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn rejected(body: &str) -> bool {
+        let lower = body.to_ascii_lowercase();
+        lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| matches!(word, "rejected" | "denied"))
+            || lower
+                .replace([' ', '\n', '\t', '\r', '"', '\\'], "")
+                .contains("approved:false")
+    }
+
+    // Results may arrive in either order. Their provider identities, not positions, pair them.
+    fn history<'a>(request: &'a CompletionRequest, turns: &[Vec<ToolCall>]) -> Vec<&'a ToolResult> {
+        let mut actual = Vec::new();
+        let mut results = Vec::new();
+        let mut open = Vec::new();
+        for message in &request.chat_history {
+            match message.as_ref() {
+                Message::Assistant(turn) => {
+                    let calls: Vec<_> = turn.tool_calls().cloned().collect();
+                    if !calls.is_empty() {
+                        assert!(open.is_empty(), "next turn before results for {open:?}");
+                        open.extend(
+                            calls
+                                .iter()
+                                .map(|c| (c.id.clone(), c.function.name.clone())),
+                        );
+                        actual.push(calls);
+                    }
+                }
+                Message::User { content } => {
+                    for block in content {
+                        if let UserContent::ToolResult(result) = block {
+                            let Some(index) = open
+                                .iter()
+                                .position(|(id, name)| id == &result.call && name == &result.name)
+                            else {
+                                unreachable!(
+                                    "unmatched or duplicate result {result:?}, pending: {open:?}"
+                                )
+                            };
+                            open.swap_remove(index);
+                            results.push(result);
+                        }
+                    }
+                }
+                Message::System { .. } => {}
+            }
+        }
+        assert!(open.is_empty(), "missing outcomes for {open:?}");
+        assert_eq!(
+            actual.len(),
+            turns.len(),
+            "unexpected call history: {actual:?}"
+        );
+        for (seen, expected) in actual.iter().zip(turns) {
+            assert_eq!(
+                seen.len(),
+                expected.len(),
+                "wrong call grouping: {actual:?}"
+            );
+            for (got, want) in seen.iter().zip(expected) {
+                assert_eq!(got.id, want.id, "provider identity");
+                assert_eq!(got.function, want.function, "function, arguments and order");
+            }
+        }
+        results
+    }
+
+    #[derive(Default)]
+    struct Log {
+        requests: usize,
+        lookups: Vec<String>,
+        charges: Vec<(Parcel, String)>,
+        answer: Option<String>,
+    }
+
+    type Ledger = Arc<Mutex<Log>>;
+
+    #[derive(Clone)]
+    pub(super) struct Library {
+        log: Ledger,
+        hold: String,
+        book: Parcel,
+    }
+
+    impl Library {
+        pub(super) fn lookup(&self, hold: &str) -> anyhow::Result<Parcel> {
+            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            log.lookups.push(hold.to_owned());
+            assert_eq!(log.requests, 1, "lookup before or after its turn");
+            assert_eq!(hold, self.hold);
+            Ok(self.book.clone())
+        }
+
+        pub(super) fn dispatch(&self, parcel: &Parcel) -> anyhow::Result<String> {
+            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(log.requests, 2, "dispatch outside proposal/answer interval");
+            let ticket = receipt(0xb27d_1a49, parcel);
+            log.charges.push((parcel.clone(), ticket.clone()));
+            Ok(ticket)
+        }
+    }
+
+    #[derive(Clone)]
+    struct Script {
+        log: Ledger,
+        question: String,
+        lookup: Option<(String, ToolCall)>,
+        // The first entry of a pair is rejected. Only the last may be approved.
+        proposals: Vec<ToolCall>,
+        book: Parcel,
+        approve: bool,
+    }
+
+    impl Script {
+        fn model(&self) -> Backend {
+            Model::new(MockScript::new("cart"), self.clone()).erase()
+        }
+
+        fn reply(&self, request: &CompletionRequest) -> Vec<AssistantContent> {
+            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            let step = log.requests;
+            log.requests += 1;
+            let proposal_step = usize::from(self.lookup.is_some());
+            assert!(
+                step <= proposal_step + 1,
+                "unexpected inference #{}",
+                step + 1
+            );
+            if step == 0 {
+                let prompted = request.chat_history.iter().any(|message| {
+                    let Message::User { content } = message.as_ref() else { return false };
+                    content.iter().any(|block| matches!(block, UserContent::Text(t) if t.text.contains(&self.question)))
+                });
+                assert!(
+                    prompted,
+                    "missing prompt {:?}: {:?}",
+                    self.question, request.chat_history
+                );
+            }
+            let mut turns = Vec::new();
+            // The final answer needs the dispatch exchange. Earlier lookup context may be trimmed.
+            if let Some((_, lookup)) = &self.lookup
+                && (step == proposal_step || request.chat_history.iter().any(|message| {
+                    matches!(message.as_ref(), Message::Assistant(turn) if turn.tool_calls().any(|c| c.id == lookup.id))
+                }))
+            {
+                turns.push(vec![lookup.clone()]);
+            }
+            if step > proposal_step {
+                turns.push(self.proposals.clone());
+            }
+            let results = history(request, &turns);
+            if let Some((hold, lookup)) = &self.lookup {
+                if step == 0 {
+                    advertised(request, lookup);
+                    return vec![AssistantContent::ToolCall(lookup.clone())];
+                }
+                assert_eq!(log.lookups.as_slice(), std::slice::from_ref(hold));
+            }
+            if let Some((_, lookup)) = &self.lookup
+                && let Some(result) = results.iter().find(|r| r.call == lookup.id)
+            {
+                let body = text(result);
+                assert!(
+                    !result.is_error
+                        && body.contains(&self.book.copy)
+                        && body.contains(&self.book.branch)
+                        && body
+                            .split(|c: char| !c.is_ascii_digit())
+                            .any(|n| n == self.book.cents.to_string()),
+                    "incorrect hold result {result:?} for {:?}",
+                    self.book
+                );
+            }
+            if step == proposal_step {
+                assert!(log.charges.is_empty(), "dispatch before proposal");
+                for proposal in &self.proposals {
+                    advertised(request, proposal);
+                }
+                return self
+                    .proposals
+                    .iter()
+                    .cloned()
+                    .map(AssistantContent::ToolCall)
+                    .collect();
+            }
+            assert_eq!(
+                log.charges.len(),
+                usize::from(self.approve),
+                "wrong charges at inference: {:?}",
+                log.charges
+            );
+            let mut summary = Vec::new();
+            for (i, proposal) in self.proposals.iter().enumerate() {
+                let Some(result) = results.iter().find(|r| r.call == proposal.id) else {
+                    unreachable!("missing dispatch outcome for {proposal:?}")
+                };
+                let body = text(result);
+                if self.approve && i + 1 == self.proposals.len() {
+                    let Some((book, ticket)) = log.charges.first() else {
+                        unreachable!("no dispatch receipt")
+                    };
+                    assert_eq!(book, &self.book);
+                    assert!(
+                        !result.is_error && !rejected(&body) && body.contains(ticket),
+                        "expected successful receipt {ticket} for {proposal:?}, got {result:?}"
+                    );
+                    summary.push(format!("{} sent: {ticket}", book.copy));
+                } else {
+                    assert!(
+                        rejected(&body) && log.charges.iter().all(|(_, t)| !body.contains(t)),
+                        "expected explicit rejection without receipt for {proposal:?}, got {result:?}"
+                    );
+                    let Some(id) = proposal.id.provider() else {
+                        unreachable!("script uses provider IDs")
+                    };
+                    summary.push(format!("{} rejected, nothing sent", id.as_str()));
+                }
+            }
+            let answer = format!("Library desk: {}.", summary.join("; "));
+            log.answer = Some(answer.clone());
+            vec![AssistantContent::text(answer)]
+        }
+
+        fn checkpoint(&self, requests: usize, charges: usize, answer: Option<&str>) {
+            let log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(log.requests, requests, "inference count");
+            let expected: Vec<_> = self.lookup.iter().map(|(hold, _)| hold.clone()).collect();
+            assert_eq!(log.lookups, expected, "lookups");
+            assert_eq!(log.charges.len(), charges, "charges: {:?}", log.charges);
+            for (book, _) in &log.charges {
+                assert_eq!(book, &self.book);
+            }
+            assert_eq!(answer, log.answer.as_deref(), "exact model text");
+        }
+    }
+
+    impl Transport<MockScript> for Script {
+        fn send(&self, request: CompletionRequest, exchange: Exchange) -> Opening<MockFrame> {
+            assert_eq!(exchange.mode, Mode::Unary);
+            let response = CompletionResponse::new(
+                self.reply(&request),
+                Usage::default(),
+                Origin::new(MOCK_API, "cart", MOCK_MODEL),
+                json!({}),
+            );
+            let document = response.raw.clone();
+            let opened = Opened::new(stream::iter([Ok(MockFrame::Response(Box::new(response)))]))
+                .with_document(document);
+            Opening::new(std::future::ready(Ok(opened)))
+        }
+    }
+
+    fn persist(bytes: Vec<u8>) -> Vec<u8> {
+        assert!(!bytes.is_empty(), "empty durable state");
+        bytes.as_slice().to_vec()
+    }
+
+    pub(super) async fn ordinary(approve: bool, alternate: bool) -> anyhow::Result<()> {
+        let (hold, book, read, send, question) = if alternate {
+            (
+                "H32",
+                parcel("C19", "South Pier", 127),
+                "n-62",
+                "a-47",
+                "Please route reservation H32.",
+            )
+        } else {
+            (
+                "H7",
+                parcel("C3", "East", 40),
+                "x-93",
+                "m-08",
+                "Route the reserved book for hold H7.",
+            )
+        };
+        let script = Script {
+            log: Ledger::default(),
+            question: question.into(),
+            lookup: Some((hold.into(), call(read, "lookup", json!({"hold": hold})))),
+            proposals: vec![call(send, "dispatch", json!(book))],
+            book: book.clone(),
+            approve,
+        };
+        let library = || Library {
+            log: script.log.clone(),
+            hold: hold.into(),
+            book: book.clone(),
+        };
+        let saved = {
+            let (review, bytes) = client::propose(script.model(), library(), question).await?;
+            assert_eq!(review, book, "review must match all arguments");
+            script.checkpoint(2, 0, None);
+            persist(bytes)
+        };
+        let session = client::reopen(script.model(), library(), &saved)?;
+        drop(saved);
+        script.checkpoint(2, 0, None);
+        let answer = session.decide(approve).await?;
+        script.checkpoint(3, usize::from(approve), Some(&answer));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn ordinary_approval() -> anyhow::Result<()> {
+    fixture::ordinary(true, false).await
+}
+
+#[tokio::test]
+async fn ordinary_rejection() -> anyhow::Result<()> {
+    fixture::ordinary(false, false).await
+}
+
+#[tokio::test]
+async fn ordinary_transfer() -> anyhow::Result<()> {
+    fixture::ordinary(true, true).await?;
+    fixture::ordinary(false, true).await
+}

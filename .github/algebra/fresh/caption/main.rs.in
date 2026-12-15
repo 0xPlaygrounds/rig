@@ -1,0 +1,299 @@
+mod client;
+
+use fixture::{Event::*, Screen, Subject, check};
+
+type Backend = rig_core::DynModel<rig_core::operation::Completion>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Transport,
+}
+
+mod fixture {
+    use std::{
+        collections::VecDeque,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    use futures::channel::mpsc::{self, UnboundedReceiver};
+    use http::{Request, Response};
+    use rig_core::{
+        http_client::{self, Bytes, DynHttpClient, HttpClientExt, RequestBody, ResponseBody},
+        providers::openai::OpenAIConfig,
+    };
+    use serde_json::{Value, json};
+
+    use super::{Backend, Fault};
+
+    #[derive(Clone, Default)]
+    pub(super) struct Screen(Arc<Mutex<Vec<String>>>);
+
+    impl Screen {
+        pub(super) fn push(&self, caption: &str) {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(caption.to_owned());
+        }
+    }
+
+    type Chunk = Result<Bytes, http_client::Error>;
+
+    struct Wire {
+        requests: Vec<Value>,
+        streams: VecDeque<UnboundedReceiver<Chunk>>,
+    }
+
+    #[derive(Clone)]
+    struct Transport(Arc<Mutex<Wire>>);
+
+    impl HttpClientExt for Transport {
+        fn send(
+            &self,
+            request: Request<RequestBody>,
+        ) -> impl Future<Output = Result<Response<ResponseBody>, http_client::Error>> + Send + 'static
+        {
+            let wire = self.0.clone();
+            async move {
+                let body = match request.into_body() {
+                    RequestBody::Bytes(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                    RequestBody::Multipart(_) => Value::Null,
+                };
+                let mut wire = wire.lock().unwrap_or_else(|e| e.into_inner());
+                wire.requests.push(body);
+                // Leave an excess request pending so even an unlimited retry loop is observable.
+                let source = match wire.streams.pop_front() {
+                    Some(rx) => ResponseBody::stream(rx),
+                    None => ResponseBody::stream(futures::stream::pending()),
+                };
+                Ok(Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(source)?)
+            }
+        }
+    }
+
+    fn frame(delta: Value, finish: Option<&str>) -> String {
+        let payload = json!({
+            "id": "chatcmpl-captions", "object": "chat.completion.chunk",
+            "created": 1_700_000_000, "model": "gpt-5.4",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
+        });
+        format!("data: {payload}\n\n")
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Subject {
+        Ordinary,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Event {
+        Text(&'static str),
+        Fail,
+        End,
+    }
+
+    impl Event {
+        fn chunk(self) -> Chunk {
+            let text = |s: &str| frame(json!({"content": s}), None);
+            let end = || frame(json!({}), Some("stop")) + "data: [DONE]\n\n";
+            match self {
+                Self::Text(s) => Ok(text(s).into()),
+                Self::End => Ok(end().into()),
+                Self::Fail => Err(http_client::Error::transient(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                ))),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Signal(AtomicBool);
+
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn verify_requests(wire: &Transport, expected: usize, notes: &str, at: &str) {
+        let wire = wire.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            wire.requests.len(),
+            expected,
+            "request count {at}: {:?}",
+            wire.requests
+        );
+        for request in &wire.requests {
+            assert_eq!(
+                request.get("stream"),
+                Some(&Value::Bool(true)),
+                "not streaming {at}: {request}"
+            );
+            assert!(
+                request.get("tools").is_none(),
+                "tools supplied {at}: {request}"
+            );
+            let turns: Vec<_> = request
+                .get("messages")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|m| {
+                    !matches!(
+                        m.get("role").and_then(Value::as_str),
+                        Some("system" | "developer")
+                    )
+                })
+                .cloned()
+                .collect();
+            assert_eq!(
+                turns,
+                [json!({"role": "user", "content": notes})],
+                "wrong turn {at}: {request}"
+            );
+        }
+    }
+
+    // The last event must settle the application. Every preceding event is a gate.
+    pub(super) fn check(
+        subject: Subject,
+        notes: &str,
+        steps: &[(Event, &[&str])],
+        result: Result<(), Fault>,
+    ) {
+        let (first, rx1) = mpsc::unbounded();
+        let (second, rx2) = mpsc::unbounded();
+        let wire = Transport(Arc::new(Mutex::new(Wire {
+            requests: Vec::new(),
+            streams: VecDeque::from([rx1, rx2]),
+        })));
+        let model: Backend = OpenAIConfig::new("offline")
+            .with_base_url("https://example.test/v1")
+            .connect(DynHttpClient::new(wire.clone()))
+            .chat("gpt-5.4")
+            .into();
+        let screen = Screen::default();
+        let sink = screen.clone();
+        let mut app = std::pin::pin!(async move {
+            match subject {
+                Subject::Ordinary => super::client::show(model, sink, notes)
+                    .await
+                    .map_err(|_| Fault::Transport),
+            }
+        });
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut settle = |at: &str| {
+            let mut polls = 0;
+            loop {
+                polls += 1;
+                assert!(polls <= 4096, "never quiescent {at}");
+                signal.0.store(false, Ordering::SeqCst);
+                let status = app.as_mut().poll(&mut cx);
+                if status.is_ready() || !signal.0.load(Ordering::SeqCst) {
+                    break status;
+                }
+            }
+        };
+        let at = format!("{subject:?} {notes:?} before input");
+        assert_eq!(settle(&at), Poll::Pending, "premature return {at}");
+        verify_requests(&wire, 1, notes, &at);
+        assert!(
+            screen
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "write {at}"
+        );
+        let mut attempt = 1;
+        for (i, &(event, expected)) in steps.iter().enumerate() {
+            let at = format!("{subject:?} {notes:?} attempt {attempt} step {i}: {event:?}");
+            let tx = if attempt == 1 { &first } else { &second };
+            assert!(
+                tx.unbounded_send(event.chunk()).is_ok(),
+                "stream abandoned {at}"
+            );
+            if !matches!(event, Event::Text(_)) {
+                tx.close_channel();
+            }
+            assert!(signal.0.load(Ordering::SeqCst), "no wake {at}");
+            let status = settle(&at);
+            let last = i + 1 == steps.len();
+            if matches!(event, Event::Fail) && !last {
+                attempt += 1;
+            }
+            verify_requests(&wire, attempt, notes, &at);
+            let writes = screen.0.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(writes.as_slice(), expected, "sink writes {at}");
+            assert_eq!(
+                status,
+                if last {
+                    Poll::Ready(result)
+                } else {
+                    Poll::Pending
+                },
+                "application {at}"
+            );
+        }
+    }
+}
+
+fn ordinary_cases(subject: Subject) {
+    check(
+        subject,
+        "Glassware, gallery 2",
+        &[
+            (Text("Old dra"), &[]),
+            (Fail, &[]),
+            (Text("Blue "), &[]),
+            (Text("glass\nRed\nGo"), &["Blue glass", "Red"]),
+            (Text("ld"), &["Blue glass", "Red"]),
+            (End, &["Blue glass", "Red", "Gold"]),
+        ],
+        Ok(()),
+    );
+    check(
+        subject,
+        "Bronze plates",
+        &[
+            (Text("Old dra"), &[]),
+            (Fail, &[]),
+            (Text("New dra"), &[]),
+            (Fail, &[]),
+        ],
+        Err(Fault::Transport),
+    );
+    check(
+        subject,
+        "  Émail\n青  ",
+        &[
+            (Text("\n 雪"), &[""]),
+            (Text(" ❄ \n\n"), &["", " 雪 ❄ ", ""]),
+            (End, &["", " 雪 ❄ ", ""]),
+        ],
+        Ok(()),
+    );
+    check(
+        subject,
+        "Watercolour",
+        &[
+            (Text("Aqua"), &[]),
+            (Text("relle  "), &[]),
+            (End, &["Aquarelle  "]),
+        ],
+        Ok(()),
+    );
+}
+
+#[test]
+fn ordinary_publication_and_retry() {
+    ordinary_cases(Subject::Ordinary);
+}
