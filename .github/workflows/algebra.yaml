@@ -165,3 +165,69 @@ jobs:
           path: ${{ runner.temp }}/rules
           retention-days: 3
           if-no-files-found: error
+  brief_trial:
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'refactor/turn-algebra'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      RIG_PROVIDER_TEST_MODE: replay
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Evaluate two pairs of isolated design submissions
+        shell: bash
+        run: |
+          src="$GITHUB_WORKSPACE/.github/algebra"
+          out="$RUNNER_TEMP/briefs"
+          mkdir "$out"
+          cp -R "$src/meter" "$RUNNER_TEMP/meter"
+          cp Cargo.lock "$RUNNER_TEMP/meter/"
+          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
+          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
+          git worktree add --detach "$RUNNER_TEMP/brief-tree" 39c79a24ef1fa4f7927bf25888dc5d4ab98d4278
+          cd "$RUNNER_TEMP/brief-tree"
+          desk=crates/rig-agent/tests/dispatch_desk
+          queue=crates/rig-agent/tests/queue_jobs
+          mkdir "$desk" "$queue"
+          cat "$src/museum/main.rs.in" "$src/transfer/extra.rs.in" > "$desk/main.rs"
+          cp "$src/museum/client.rs.in" "$desk/client.rs"
+          cp "$src/jobs/main.rs.in" "$queue/main.rs"
+          fail=0
+          for arm in incumbent linen cobalt quartz ochre; do
+            if [[ $arm != incumbent ]]; then git apply --index "$src/briefs/$arm.patch"; fi
+            git ls-files -z '*.rs' ':!.github/**' | "$meter" --files-only --top=0 > "$out/$arm-library.tsv"
+            if [[ $arm == quartz || $arm == ochre ]]; then
+              cp "$src/briefs/core.rs.in" crates/rig-core/tests/core_inference.rs
+              cargo test --locked -p rig-core --no-default-features --features test-utils --test core_inference 2>&1 | tee "$out/$arm-core.log" || fail=1
+              cargo test --locked -p rig-agent --features derive,test-utils --test integration model_chat:: 2>&1 | tee "$out/$arm.log" || fail=1
+              grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$out/$arm.log" || fail=1
+              grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$out/$arm-core.log" || fail=1
+            else
+              prefix="$src/briefs/$arm"
+              if [[ $arm == incumbent ]]; then prefix="$src/transfer/head"; fi
+              cp "$prefix-museum.rs.in" "$desk/evolved.rs"
+              cp "$prefix-queue.rs.in" "$queue/client.rs"
+              printf '%s\0' "$desk/evolved.rs" "$queue/client.rs" | "$meter" --consumers --top=0 > "$out/$arm-client.tsv"
+              cargo test --locked -p rig-agent --features derive,test-utils --no-fail-fast --test dispatch_desk --test queue_jobs 2>&1 | tee "$out/$arm.log" || fail=1
+            fi
+            if [[ $arm != incumbent ]]; then git apply --index -R "$src/briefs/$arm.patch"; fi
+            git diff --exit-code HEAD
+          done
+          exit "$fail"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: brief-trial
+          path: ${{ runner.temp }}/briefs
+          retention-days: 3
+          if-no-files-found: error

@@ -1,0 +1,138 @@
+use std::{convert::Infallible, ops::ControlFlow::Continue, sync::Arc};
+
+use anyhow::{Result, bail, ensure};
+use rig_agent::{
+    Agent, AgentRun, Chat, ModelExt,
+    run::{Proposal, RunSpec},
+};
+use rig_core::tool::{Tool, ToolContext, args_schema, tool_definition};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{Backend, Museum};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Reading {
+    number: u32,
+}
+
+struct Read(Museum);
+
+impl Tool for Read {
+    const NAME: &'static str = "reading";
+    type Args = Reading;
+    type Output = String;
+    type Error = Infallible;
+
+    fn description(&self) -> String {
+        "Read the crate's temperature band and sensor reference.".into()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(&self, _: &mut ToolContext, args: Reading) -> Result<String, Infallible> {
+        let (band, sensor) = self.0.reading(args.number);
+        Ok(format!("Band: {band}\nSensor: {sensor}"))
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Booking {
+    number: u32,
+    band: String,
+}
+
+struct Book(Museum);
+
+impl Tool for Book {
+    const NAME: &'static str = "booking";
+    type Args = Booking;
+    type Output = String;
+    type Error = Infallible;
+
+    fn description(&self) -> String {
+        "Book transport in the given band and return the ticket.".into()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(&self, _: &mut ToolContext, args: Booking) -> Result<String, Infallible> {
+        Ok(self.0.booking(args.number, args.band))
+    }
+}
+
+pub struct Desk(Chat<Agent>);
+
+impl Desk {
+    pub fn new(model: Backend, museum: Museum) -> Self {
+        let desk = model
+            .with_tool(Read(museum.clone()))
+            .tool(Book(museum))
+            .preamble("Read the crate's climate, book once using its band, and report the ticket. Answer follow-ups from history.")
+            .max_turns(3);
+        Self(desk.build_chat())
+    }
+
+    pub async fn ask(&mut self, question: &str) -> Result<String> {
+        Ok(self.0.prompt(question).await?.output)
+    }
+}
+
+pub async fn start(
+    model: Backend,
+    museum: Museum,
+    question: &str,
+) -> Result<(u32, String, Vec<u8>)> {
+    let reader = Read(museum.clone());
+    let tools = [tool_definition(&reader), tool_definition(&Book(museum))].map(Arc::new);
+    let mut spec = RunSpec {
+        max_turns: Some(3),
+        preamble: Some("Request one booking and one reading together for review.".into()),
+        ..RunSpec::new()
+    };
+    spec.options = spec.options.parallel_tool_calls(true);
+    let mut run = AgentRun::from_spec(&spec, question, None);
+    let Continue(calls) = model.drive(&mut run, &spec, &tools).await? else {
+        bail!("missing review calls")
+    };
+    ensure!(calls.len() == 2, "expected two calls");
+    let book = Proposal::<Book>::one(&calls)?;
+    let read = Proposal::<Read>::one(&calls)?;
+    read.execute(&mut run, &reader, &mut ToolContext::new())
+        .await?;
+    let handoff = serde_json::to_vec(&(run, book.ticket()))?;
+    Ok((book.args().number, book.args().band.clone(), handoff))
+}
+
+pub async fn resume(
+    model: Backend,
+    museum: Museum,
+    handoff: Vec<u8>,
+    approve: bool,
+) -> Result<(Desk, String)> {
+    let (mut run, ticket) = serde_json::from_slice(&handoff)?;
+    let book = Proposal::<Book>::one(&[ticket])?;
+    if approve {
+        book.execute(&mut run, &Book(museum.clone()), &mut ToolContext::new())
+            .await?;
+    } else {
+        book.skip(&mut run, "Booking refused by the registrar.")?;
+    }
+    let mut chat = model
+        .with_tool(Read(museum))
+        .preamble("Report the registrar's decision and any ticket. Answer follow-ups from history.")
+        .max_turns(3)
+        .build_chat();
+    let reply = chat.destination.resume(run).await?;
+    let answer = reply.output();
+    chat.history
+        .extend(reply.messages.into_iter().map(Arc::new));
+    Ok((Desk(chat), answer))
+}

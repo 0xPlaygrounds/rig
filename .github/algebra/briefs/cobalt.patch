@@ -1,0 +1,139 @@
+diff --git a/crates/rig-agent/src/run/calls.rs b/crates/rig-agent/src/run/calls.rs
+index c44556faf..5d332ea58 100644
+--- a/crates/rig-agent/src/run/calls.rs
++++ b/crates/rig-agent/src/run/calls.rs
+@@ -4,9 +4,11 @@
+ use serde::{Deserialize, Serialize};
+
+ use rig_core::message::{CallId, ToolCall, ToolName};
+-use rig_core::tool::ToolResult;
++use rig_core::tool::{
++    IntoToolOutput, Tool, ToolContext, ToolExecutionError, ToolOutput, ToolResult, decode_args,
++};
+
+-use super::InvalidToolCallAction;
++use super::{AgentRun, InvalidToolCallAction, PromptError, RunState, ToolSlot};
+
+ /// One open tool call of a [`CallTools`](super::AgentRunStep::CallTools) step.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -47,6 +49,28 @@ impl ExecCall {
+         self.tool_call.function.arguments_value()
+     }
+
++    fn check(&self, run: &AgentRun) -> Result<(), PromptError> {
++        if let RunState::ExecutingTools(batch, _) = &run.state
++            && run.current_turn == self.turn
++            && let Some(ToolSlot::Execute(call)) = batch.slots.get(self.index)
++            && call.id == self.tool_call.id
++            && call.function == self.tool_call.function
++        {
++            return Ok(());
++        }
++        Err(run.protocol_violation(format_args!("no matching open call for `{}`", self.id())))
++    }
++
++    /// Deliver an external success. Reject stale, edited or already answered calls.
++    pub fn deliver(
++        self,
++        run: &mut AgentRun,
++        output: impl Into<ToolOutput>,
++    ) -> Result<(), PromptError> {
++        self.check(run)?;
++        run.answer(self.answer(ToolResult::success(output.into())))
++    }
++
+     /// Answer this call with the result of executing it (or of a hook
+     /// skipping it, as [`ToolResult::skipped`]).
+     pub fn answer(self, result: ToolResult) -> ToolAnswer {
+@@ -59,6 +83,78 @@ impl ExecCall {
+     }
+ }
+
++/// A checked call without a handler. Keep tickets with their originating run.
++/// Decoders must be deterministic and arguments immutable through shared references.
++pub struct Proposal<T: Tool> {
++    ticket: ExecCall,
++    args: T::Args,
++}
++
++impl<T: Tool> Proposal<T> {
++    /// Select the unique call to `T` and decode it without executing anything.
++    /// Errors on absence, ambiguity or invalid arguments. For repeated names,
++    /// pass one occurrence at a time.
++    pub fn one(calls: &[ExecCall]) -> Result<Self, ToolExecutionError> {
++        let mut matches = calls.iter().filter(|call| call.name().as_str() == T::NAME);
++        let (Some(ticket), None) = (matches.next(), matches.next()) else {
++            return Err(ToolExecutionError::invalid_args(format!(
++                "expected one `{}` call",
++                T::NAME
++            )));
++        };
++        if ticket.tool_call.function.invalid_arguments.is_some() {
++            return Err(ToolExecutionError::invalid_args(
++                "expected object arguments",
++            ));
++        }
++        let args = decode_args(&ticket.arguments()).map_err(|error| {
++            ToolExecutionError::invalid_args(format!("invalid `{}` arguments: {error}", T::NAME))
++                .with_source(error)
++        })?;
++        Ok(Self {
++            ticket: ticket.clone(),
++            args,
++        })
++    }
++
++    /// The arguments this proposal will execute.
++    pub fn args(&self) -> &T::Args {
++        &self.args
++    }
++
++    /// The serializable occurrence. Restore with [`Self::one`] under the same contract.
++    pub fn ticket(&self) -> &ExecCall {
++        &self.ticket
++    }
++
++    /// Answer without executing. Reject a changed or closed occurrence.
++    pub fn skip(self, run: &mut AgentRun, reason: impl Into<String>) -> Result<(), PromptError> {
++        self.ticket.check(run)?;
++        run.answer(self.ticket.answer(ToolResult::skipped(reason)))
++    }
++
++    /// Check the occurrence before invoking the authorized instance, then answer
++    /// with its success or failure. Does not run agent hooks or grant future calls.
++    /// Cancellation after dispatch cannot undo effects.
++    pub async fn execute(
++        self,
++        run: &mut AgentRun,
++        tool: &T,
++        context: &mut ToolContext,
++    ) -> Result<(), PromptError> {
++        self.ticket.check(run)?;
++        let mut dispatched = context.for_dispatch();
++        let result = tool
++            .call(&mut dispatched, self.args)
++            .await
++            .map_err(|error| tool.map_error(error))
++            .and_then(IntoToolOutput::into_tool_output)
++            .map_or_else(ToolResult::failed, ToolResult::success);
++        context.accept_dispatch_result(dispatched);
++        run.answer(self.ticket.answer(result))
++    }
++}
++
+ /// A tool call whose arguments are not a JSON object. It has no parsed
+ /// arguments and is never executed; answer it with [`MalformedCall::answer`].
+ ///
+diff --git a/crates/rig-agent/src/run/mod.rs b/crates/rig-agent/src/run/mod.rs
+index 1b88c60af..40bdb6172 100644
+--- a/crates/rig-agent/src/run/mod.rs
++++ b/crates/rig-agent/src/run/mod.rs
+@@ -23,7 +23,7 @@ pub(crate) mod transcript;
+ mod batch;
+ use batch::{ToolBatch, ToolSlot};
+
+-pub use calls::{ExecCall, MalformedCall, PendingToolCall, ToolAnswer};
++pub use calls::{ExecCall, MalformedCall, PendingToolCall, Proposal, ToolAnswer};
+ pub use committed::{CommittedItem, project};
+ pub use output::OutputMode;
+ pub use patch::RequestPatch;

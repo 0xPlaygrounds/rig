@@ -1,0 +1,1099 @@
+diff --git a/README.md b/README.md
+index c7cbb2b94..9a4c1f4f0 100644
+--- a/README.md
++++ b/README.md
+@@ -141,7 +141,7 @@ and the tool stay as they are.
+ - Prepare documents with `EmbeddingBatch::new(documents)?`, then call `batch.embed(model).await?`. Extraction errors are local and send no requests.
+ - A dozen vector stores behind one interface. Pass `rig::vector_store::VectorSearchRequest::new("guide", 5)` to `top_n_ids` for the five nearest matches.
+ - `.tool(...)` registers typed tools, runtime callbacks or existing registrations. [`DynamicTool::typed`](examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
+-- Import `rig::ModelExt` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Use `model.with_tool(tool)` to configure an agent and `agent.prompt(input).stream()` for tool events and retry boundaries.
++- Import `rig::Inference` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Import `rig::ModelExt` with the `agent` feature for `model.with_tool(tool)` to configure an agent and `agent.prompt(input).stream()` for tool events and retry boundaries.
+ - Use `model.drive(&mut run, &spec, &definitions).await?` for [externally answered tool calls](crates/rig-agent/README.md#the-run-protocol). A definition advertises work without granting the model a local executor.
+ - Use `model.chat()` or `builder.build_chat()` for [local chat](crates/rig-agent/README.md#local-chat) across text, typed and streamed prompts. Explicit history takes precedence over automatic memory.
+ - Use `.max_turns(n)` on either the builder or a prompt. [Shared settings](crates/rig-agent/README.md#reusable-settings) let one policy configure either stage.
+diff --git a/crates/rig-agent/README.md b/crates/rig-agent/README.md
+index 94bbd4d20..566fc8c23 100644
+--- a/crates/rig-agent/README.md
++++ b/crates/rig-agent/README.md
+@@ -1,7 +1,6 @@
+ # rig-agent
+
+-`rig-agent` provides direct conversations with completion models and a
+-configurable agent runtime with hooks, tools, memory, and serializable run state.
++`rig-agent` extends `rig-core` conversations with a configurable agent runtime with hooks, tools, memory, and serializable run state.
+
+ Most applications should use the root `rig` facade, where this runtime is
+ enabled by default. Low-level provider and backend contracts live in
+@@ -18,7 +17,7 @@ let answer = model.ask("Explain ownership briefly.").await?;
+ println!("{}", answer.output);
+ ```
+
+-`ModelExt` works on concrete and erased completion models. `model.ask(input)` and `model.extract::<T>(input)` send one logical request without an agent. Both require a normal stop and nonblank text. Extraction requests a native schema and checks it locally before deserialization, with no automatic correction. Use `model.call(input)` to inspect other finish reasons or non-text content.
++`Inference` works on concrete and erased completion models. Import it from `rig_core` for direct use or from the agent prelude alongside `ModelExt` for `with_tool` and `drive`. `model.ask(input)` and `model.extract::<T>(input)` send one logical request without an agent. Both require a normal stop and nonblank text. Extraction requests a native schema and checks it locally before deserialization, with no automatic correction. Match `InferenceError` for direct failures, including the refused response, or use `model.call(input)` to accept other finish reasons or non-text content.
+
+ For hooks, tools and policy use an agent. `agent.prompt(input).stream_text(display).await?` borrows each provisional fragment, including text that a later tool call or retry may supersede. For retry boundaries or tool events, consume `.stream()` instead.
+
+diff --git a/crates/rig-agent/src/agent/chat.rs b/crates/rig-agent/src/agent/chat.rs
+index 9448e2f7f..f3026cc2d 100644
+--- a/crates/rig-agent/src/agent/chat.rs
++++ b/crates/rig-agent/src/agent/chat.rs
+@@ -1,81 +1,38 @@
+-//! Caller-owned exchanges with a completion model or a configured agent.
++//! External decisions, explicit tool grants and agent-backed chat.
+
+-use std::{ops::ControlFlow, sync::Arc};
+-
+-use futures::StreamExt;
+ use rig_core::{
+-    DynModel,
+-    completion::{CompletionRequest, CompletionResponse, ToolDefinition, Usage},
++    DynModel, Inference,
++    chat::{Chat, ChatReply, Destination},
++    completion::ToolDefinition,
+     error::ProviderError,
+-    message::{Message, StopReason, turn_failure},
++    message::Message,
+     operation::Completion,
+-    streaming::{Item, StreamEvent},
+-    structured_output,
+     tool::RegisteredTool,
+     wasm_compat::WasmCompatSend,
+ };
+-use schemars::{JsonSchema, schema_for};
++use schemars::JsonSchema;
+ use serde::de::DeserializeOwned;
++use std::{ops::ControlFlow, sync::Arc};
+
+-use super::{
+-    Agent, AgentBuilder, CompletionCall, PromptResponse, Running, TypedPromptResponse,
+-    typed::decode_native,
+-};
++use super::{Agent, AgentBuilder, PromptResponse, Running, TypedPromptResponse};
+ use crate::completion::{PromptError, StructuredOutputError};
+ use crate::run::{
+     AgentRun, AgentRunStep, ExecCall, ModelTurn, ModelTurnOutcome, PendingToolCall, RunSpec,
+     prepare_request,
+ };
+
+-/// Direct prompts and explicit tool grants for concrete and erased completion models.
+-/// Only [`Self::with_tool`] installs an agent runtime.
++/// Agent operations for concrete and erased completion models.
++/// Import [`Inference`] for direct answers and conversations.
+ ///
+-/// ```no_run
+-/// use rig_agent::ModelExt;
+-/// # async fn example(model: rig_core::DynModel<rig_core::operation::Completion>) -> Result<(), rig_agent::completion::PromptError> {
+-/// let answer = model.ask("What is a fixed point?").await?;
+-/// let mut chat = model.chat();
+-/// chat.prompt("Give an example of recursion.").await?;
+-/// chat.stream_text("Explain it.", |s| eprint!("{s}")).await?;
+-/// # Ok(())
+-/// # }
+ /// ```
+-pub trait ModelExt: Into<DynModel<Completion>> {
+-    /// Ask once, without history. Reject incomplete, failed or blank text answers.
+-    fn ask(
+-        &self,
+-        input: impl Into<Message>,
+-    ) -> impl Future<Output = Result<ChatReply<String>, PromptError>> + WasmCompatSend + 'static
+-    where
+-        Self: Clone,
+-    {
+-        let model = self.clone().into();
+-        let request = CompletionRequest::new(input);
+-        async move {
+-            let response = model.call(request).await?;
+-            let output = final_text(&response)?;
+-            Ok(ChatReply::direct(response, output))
+-        }
+-    }
+-
+-    /// Ask once for native structured output, checking the schema and decoding locally.
+-    /// No tool is installed and a rejected answer is not retried.
+-    fn extract<T>(
+-        &self,
+-        input: impl Into<Message>,
+-    ) -> impl Future<Output = Result<ChatReply<T>, StructuredOutputError>> + WasmCompatSend + 'static
+-    where
+-        Self: Clone,
+-        T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static,
+-    {
+-        let model = self.clone().into();
+-        let prompt = Arc::new(input.into());
+-        async move {
+-            let (response, output) = typed(&model, &[], &prompt).await?;
+-            Ok(ChatReply::direct(response, output))
+-        }
+-    }
+-
++/// use rig_agent::{Agent, Chat, ModelExt};
++/// use rig_core::{DynModel, operation::Completion, tool::RegisteredTool};
++///
++/// fn grant(model: impl Into<DynModel<Completion>>, tool: RegisteredTool) -> Chat<Agent> {
++///     model.with_tool(tool).max_turns(2).build_chat()
++/// }
++/// ```
++pub trait ModelExt: Inference {
+     /// Drive a run to its next external decision without installing handlers.
+     /// `Continue` returns unanswered calls in emission order. `Break` returns
+     /// the completed receipt. Only a model step sends a request.
+@@ -104,14 +61,6 @@ pub trait ModelExt: Into<DynModel<Completion>> {
+         drive(self.clone().into(), run, spec, tools)
+     }
+
+-    /// Start a new transcript. Each prompt sends one logical model request.
+-    fn chat(self) -> Chat<DynModel<Completion>> {
+-        Chat {
+-            destination: self.into(),
+-            history: Vec::new(),
+-        }
+-    }
+-
+     /// Grant a tool and configure an agent. Set [`AgentBuilder::max_turns`] to
+     /// allow a follow-up request after a tool result. The default is one call.
+     fn with_tool(self, tool: impl Into<RegisteredTool>) -> AgentBuilder {
+@@ -119,7 +68,7 @@ pub trait ModelExt: Into<DynModel<Completion>> {
+     }
+ }
+
+-impl<M: Into<DynModel<Completion>>> ModelExt for M {}
++impl<M: Inference> ModelExt for M {}
+
+ async fn drive(
+     model: DynModel<Completion>,
+@@ -177,192 +126,6 @@ async fn drive(
+     }
+ }
+
+-/// A destination and an explicit transcript. Each turn borrows the chat exclusively.
+-/// Only a successful result appends messages. Dropping a turn cannot undo external effects.
+-///
+-/// ```no_run
+-/// # async fn example(builder: rig_agent::AgentBuilder, model: rig_core::DynModel<rig_core::operation::Completion>) -> Result<(), rig_agent::completion::PromptError> {
+-/// let mut chat = builder.build_chat();
+-/// chat.prompt("Find an available bakery name.").await?;
+-/// let mut chat = chat.on(model);
+-/// let reply = chat.stream_text("Why?", |s| eprint!("{s}")).await?;
+-/// # Ok(())
+-/// # }
+-/// ```
+-pub struct Chat<M> {
+-    /// The model or agent handling this conversation.
+-    pub destination: M,
+-    /// Canonical messages, including tool calls and results. Switch only to a
+-    /// destination authorized to receive the entire transcript.
+-    pub history: Vec<Arc<Message>>,
+-}
+-
+-/// The answer and accounting for one exchange. Its messages belong to the chat.
+-/// Use [`Agent::prompt`] for a standalone response with structured assistant content.
+-#[derive(Debug)]
+-pub struct ChatReply<T> {
+-    /// Final text or decoded value.
+-    pub output: T,
+-    /// Aggregate usage across the run.
+-    pub usage: Usage,
+-    /// Completed requests of the accepted attempt, in order.
+-    pub completion_calls: Vec<CompletionCall>,
+-}
+-
+-impl<T> ChatReply<T> {
+-    fn direct(response: CompletionResponse, output: T) -> Self {
+-        Self {
+-            output,
+-            usage: response.usage,
+-            completion_calls: vec![CompletionCall {
+-                call_index: 0,
+-                usage: response.usage,
+-                identity: response.identity(),
+-                finish_reason: response.finish_reason(),
+-                raw: response.raw,
+-            }],
+-        }
+-    }
+-}
+-
+-impl<M> Chat<M> {
+-    /// Continue directly on `model` without carrying tools or agent policy forward.
+-    pub fn on(self, model: impl Into<DynModel<Completion>>) -> Chat<DynModel<Completion>> {
+-        Chat {
+-            destination: model.into(),
+-            history: self.history,
+-        }
+-    }
+-
+-    /// Continue with this agent's tools and policy. Explicit history bypasses
+-    /// the memory store, even when empty.
+-    pub fn delegate(self, agent: Agent) -> Chat<Agent> {
+-        Chat {
+-            destination: agent,
+-            history: self.history,
+-        }
+-    }
+-
+-    /// Consume the transcript, copying only messages still shared with another owner.
+-    pub fn into_messages(self) -> Vec<Message> {
+-        self.history.into_iter().map(Arc::unwrap_or_clone).collect()
+-    }
+-}
+-
+-fn final_text(response: &CompletionResponse) -> Result<String, PromptError> {
+-    let stop = response.stop();
+-    if let Some(reason) = turn_failure(
+-        &response.choice,
+-        Some(&stop),
+-        response.finish_reason().as_ref(),
+-    ) {
+-        return Err(ProviderError::Response(reason).into());
+-    }
+-    if stop != StopReason::Stop {
+-        return Err(
+-            ProviderError::Response(format!("expected a final answer, got {stop:?}")).into(),
+-        );
+-    }
+-    let text = response.text();
+-    if text.trim().is_empty() {
+-        return Err(ProviderError::Response("no answer text".into()).into());
+-    }
+-    Ok(text)
+-}
+-
+-fn request(history: &[Arc<Message>], prompt: &Arc<Message>) -> CompletionRequest {
+-    CompletionRequest::from(Vec::<Message>::new()).messages(history.iter().chain([prompt]).cloned())
+-}
+-
+-async fn typed<T: JsonSchema + DeserializeOwned>(
+-    model: &DynModel<Completion>,
+-    history: &[Arc<Message>],
+-    prompt: &Arc<Message>,
+-) -> Result<(CompletionResponse, T), StructuredOutputError> {
+-    let request = request(history, prompt);
+-    let schema = schema_for!(T);
+-    let response = model
+-        .call(request.output_schema(schema.clone()))
+-        .await
+-        .map_err(PromptError::from)?;
+-    let text = final_text(&response)?;
+-    if let Err(problems) = structured_output::validate_text(Some(schema.as_value()), &text) {
+-        return Err(PromptError::OutputSchemaMismatch {
+-            output: text,
+-            output_tool: None,
+-            problems,
+-            chat_history: history
+-                .iter()
+-                .chain([prompt])
+-                .map(|m| m.as_ref().clone())
+-                .collect(),
+-        }
+-        .into());
+-    }
+-    Ok((response, decode_native(text)?))
+-}
+-
+-impl Chat<DynModel<Completion>> {
+-    fn commit<T>(
+-        &mut self,
+-        prompt: Arc<Message>,
+-        mut response: CompletionResponse,
+-        output: T,
+-    ) -> ChatReply<T> {
+-        let mut assistant = response.head();
+-        assistant.content = std::mem::take(&mut response.choice);
+-        self.history
+-            .extend([prompt, Arc::new(Message::Assistant(assistant))]);
+-        ChatReply::direct(response, output)
+-    }
+-
+-    /// Ask once and append only a complete, nonblank text answer and its prompt.
+-    pub async fn prompt(
+-        &mut self,
+-        input: impl Into<Message>,
+-    ) -> Result<ChatReply<String>, PromptError> {
+-        let prompt = Arc::new(input.into());
+-        let request = request(&self.history, &prompt);
+-        let response = self.destination.call(request).await?;
+-        let output = final_text(&response)?;
+-        Ok(self.commit(prompt, response, output))
+-    }
+-
+-    /// Request native structured output once. Validate and decode the answer
+-    /// before committing the original assistant message, not a reserialization.
+-    pub async fn prompt_typed<T>(
+-        &mut self,
+-        input: impl Into<Message>,
+-    ) -> Result<ChatReply<T>, StructuredOutputError>
+-    where
+-        T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static,
+-    {
+-        let prompt = Arc::new(input.into());
+-        let (response, output) = typed(&self.destination, &self.history, &prompt).await?;
+-        Ok(self.commit(prompt, response, output))
+-    }
+-
+-    /// Forward provisional text in arrival order. Commit the folded response
+-    /// only after the stream ends successfully with a complete text answer.
+-    pub async fn stream_text(
+-        &mut self,
+-        input: impl Into<Message>,
+-        mut display: impl FnMut(&str),
+-    ) -> Result<ChatReply<String>, PromptError> {
+-        let prompt = Arc::new(input.into());
+-        let request = request(&self.history, &prompt);
+-        let mut stream = self.destination.stream(request)?;
+-        while let Some(item) = stream.next().await {
+-            if let Item::Event(StreamEvent::Text { text, .. }) = item? {
+-                display(&text);
+-            }
+-        }
+-        let response = stream.finish().await?;
+-        let output = final_text(&response)?;
+-        Ok(self.commit(prompt, response, output))
+-    }
+-}
+-
+ impl AgentBuilder {
+     /// Build an agent with an empty caller-owned transcript instead of using a store.
+     pub fn build_chat(self) -> Chat<Agent> {
+@@ -373,62 +136,64 @@ impl AgentBuilder {
+     }
+ }
+
+-impl Chat<Agent> {
+-    fn start<O>(&self, mut run: AgentBuilder<Running<O>>) -> AgentBuilder<Running<O>> {
+-        run.stage.chat_history = Some(self.history.clone());
+-        run
+-    }
++fn start<O>(
++    history: &[Arc<Message>],
++    mut run: AgentBuilder<Running<O>>,
++) -> AgentBuilder<Running<O>> {
++    run.stage.chat_history = Some(history.to_vec());
++    run
++}
+
+-    fn text(&mut self, reply: PromptResponse) -> ChatReply<String> {
+-        let output = reply.output();
+-        self.commit(reply.with_output(output))
+-    }
++fn text(reply: PromptResponse) -> (ChatReply<String>, Vec<Message>) {
++    let output = reply.output();
++    exchange(reply.with_output(output))
++}
+
+-    fn commit<T>(&mut self, reply: TypedPromptResponse<T>) -> ChatReply<T> {
+-        self.history
+-            .extend(reply.messages.into_iter().map(Arc::new));
++fn exchange<T>(reply: TypedPromptResponse<T>) -> (ChatReply<T>, Vec<Message>) {
++    (
+         ChatReply {
+             output: reply.output,
+             usage: reply.usage,
+             completion_calls: reply.completion_calls,
+-        }
+-    }
++        },
++        reply.messages,
++    )
++}
++
++impl Destination for Agent {
++    type Error = PromptError;
++    type TypedError = StructuredOutputError;
++    type Messages = Vec<Message>;
+
+-    /// Run a prompt with the current agent's defaults.
+-    pub async fn prompt(
+-        &mut self,
+-        input: impl Into<Message>,
+-    ) -> Result<ChatReply<String>, PromptError> {
+-        let reply = self.start(self.destination.prompt(input)).await?;
+-        Ok(self.text(reply))
++    async fn text_turn(
++        &self,
++        history: &[Arc<Message>],
++        input: Message,
++    ) -> Result<(ChatReply<String>, Self::Messages), Self::Error> {
++        Ok(text(start(history, self.prompt(input)).await?))
+     }
+
+-    /// Run a structured prompt. Append only after deserialization succeeds.
+-    pub async fn prompt_typed<T>(
+-        &mut self,
+-        input: impl Into<Message>,
+-    ) -> Result<ChatReply<T>, StructuredOutputError>
+-    where
+-        T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static,
+-    {
+-        let reply = self
+-            .start(self.destination.prompt_typed::<T>(input))
+-            .await?;
+-        Ok(self.commit(reply))
++    async fn typed_turn<T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static>(
++        &self,
++        history: &[Arc<Message>],
++        input: Message,
++    ) -> Result<(ChatReply<T>, Self::Messages), Self::TypedError> {
++        Ok(exchange(
++            start(history, self.prompt_typed::<T>(input)).await?,
++        ))
+     }
+
+-    /// Display provisional text, including fragments preceding tools or failures.
+-    /// Commit only once [`AgentBuilder::stream_text`] returns successfully.
+-    pub async fn stream_text(
+-        &mut self,
+-        input: impl Into<Message>,
++    async fn stream_turn(
++        &self,
++        history: &[Arc<Message>],
++        input: Message,
+         display: impl FnMut(&str),
+-    ) -> Result<ChatReply<String>, PromptError> {
+-        let reply = self
+-            .start(self.destination.prompt(input))
+-            .stream_text(display)
+-            .await?;
+-        Ok(self.text(reply))
++    ) -> Result<(ChatReply<String>, Self::Messages), Self::Error> {
++        Ok(text(
++            start(history, self.prompt(input))
++                .stream_text(display)
++                .await?,
++        ))
+     }
+ }
+
+diff --git a/crates/rig-agent/src/agent/mod.rs b/crates/rig-agent/src/agent/mod.rs
+index 32faacdc9..9b2631d86 100644
+--- a/crates/rig-agent/src/agent/mod.rs
++++ b/crates/rig-agent/src/agent/mod.rs
+@@ -36,7 +36,7 @@ pub use crate::run::{
+     AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, OutputMode, PendingToolCall, TurnTools,
+ };
+ pub use builder::Building;
+-pub use chat::{Chat, ChatReply, ModelExt};
++pub use chat::ModelExt;
+ pub use completion::Agent;
+ pub(crate) use completion::register_generated;
+ pub use hook::{
+@@ -51,6 +51,7 @@ pub use rig_core::completion::ModelRef;
+ /// completion calls, and hook events.
+ pub use rig_core::completion::ResponseIdentity;
+ pub use rig_core::message::Text;
++pub use rig_core::{Chat, ChatReply};
+ pub use runner::Running;
+ pub use settings::AgentBuilder;
+ pub use streaming::{
+diff --git a/crates/rig-agent/src/agent/typed.rs b/crates/rig-agent/src/agent/typed.rs
+index 47a926119..64d2adf51 100644
+--- a/crates/rig-agent/src/agent/typed.rs
++++ b/crates/rig-agent/src/agent/typed.rs
+@@ -223,9 +223,7 @@ fn recover_output<T: DeserializeOwned>(
+         .map_err(|error| StructuredOutputError::Deserialization { output, error })
+ }
+
+-pub(super) fn decode_native<T: DeserializeOwned>(
+-    output: String,
+-) -> Result<T, StructuredOutputError> {
++fn decode_native<T: DeserializeOwned>(output: String) -> Result<T, StructuredOutputError> {
+     if output.is_empty() {
+         return Err(StructuredOutputError::EmptyResponse);
+     }
+diff --git a/crates/rig-agent/src/lib.rs b/crates/rig-agent/src/lib.rs
+index f6efd9827..27df26ed3 100644
+--- a/crates/rig-agent/src/lib.rs
++++ b/crates/rig-agent/src/lib.rs
+@@ -10,8 +10,8 @@
+         clippy::unreachable
+     )
+ )]
+-//! Direct model conversations and Rig's classic agent runtime. Import [`ModelExt`]
+-//! for one-shot answers, caller-owned chat, external decisions and explicit tool grants.
++//! Rig's classic agent runtime. Import [`Inference`] for direct answers and
++//! caller-owned chat, and [`ModelExt`] for external decisions and tool grants.
+ //!
+ //! Portable contracts live in `rig_core`; recording accepts
+ //! [`rig_core::serve::Recorder`], with concrete replay adapters in `rig-cassette`.
+@@ -49,6 +49,7 @@ pub use agent::{
+     Agent, AgentBuilder, AgentHook, AgentRun, Chat, ChatReply, HookAction, HookContext, ModelExt,
+     ModelRef, ModelSelection,
+ };
++pub use rig_core::{Inference, InferenceError};
+
+ #[cfg(feature = "derive")]
+ #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
+diff --git a/crates/rig-agent/src/prelude.rs b/crates/rig-agent/src/prelude.rs
+index 3e7057093..970d90511 100644
+--- a/crates/rig-agent/src/prelude.rs
++++ b/crates/rig-agent/src/prelude.rs
+@@ -17,6 +17,7 @@ pub use crate::completion::{Message, PromptError, StructuredOutputError};
+ pub use crate::tool::{Tool, ToolSet};
+ pub use rig_core::driver::{DynModel, Model};
+ pub use rig_core::error::ProviderError;
++pub use rig_core::{Inference, InferenceError};
+
+ pub use rig_core::Embed;
+ pub use rig_core::embeddings::EmbeddingBatch;
+diff --git a/crates/rig-agent/src/run/response.rs b/crates/rig-agent/src/run/response.rs
+index 3f1fb41a4..910375545 100644
+--- a/crates/rig-agent/src/run/response.rs
++++ b/crates/rig-agent/src/run/response.rs
+@@ -6,49 +6,13 @@
+ //! assert_eq!(response.output(), "done");
+ //! ```
+
+-use rig_core::completion::{FinishReason, ResponseIdentity, Usage};
++use rig_core::completion::Usage;
+ use rig_core::error::ProviderError;
+ use rig_core::message::{AssistantContent, Message};
+ use rig_core::tool::validate::Problem;
+ use serde::{Deserialize, Serialize};
+
+-/// One completion call of a run: what was asked and what came back.
+-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+-pub struct CompletionCall {
+-    /// Zero-based index of the completion request within this agent run.
+-    pub call_index: usize,
+-    /// Token usage reported for this completion request.
+-    ///
+-    /// A counter the provider did not report is `None`; a reported zero is
+-    /// `Some(0)`. Every counter is `None` when no usage was reported at all.
+-    pub usage: Usage,
+-    /// The response and transport request ids this call reported.
+-    #[serde(flatten)]
+-    pub identity: ResponseIdentity,
+-    /// Why this call stopped generating, or `None` if unreported.
+-    /// Retained per call so callers can identify which attempt was truncated.
+-    #[serde(default, skip_serializing_if = "Option::is_none")]
+-    pub finish_reason: Option<FinishReason>,
+-    /// This attempt's provider response payload, as defined by
+-    /// [`rig_core::completion::CompletionResponse::raw`]. A stream without a
+-    /// terminal response produces no completion-call entry.
+-    pub raw: serde_json::Value,
+-}
+-
+-impl CompletionCall {
+-    /// Create details for one completion request in an agent run, carrying
+-    /// the provider's own response `raw` (see [`Self::raw`]); identity and
+-    /// finish reason start unset.
+-    pub fn new(call_index: usize, usage: Usage, raw: serde_json::Value) -> Self {
+-        Self {
+-            call_index,
+-            usage,
+-            identity: ResponseIdentity::default(),
+-            finish_reason: None,
+-            raw,
+-        }
+-    }
+-}
++pub use rig_core::chat::CompletionCall;
+
+ /// Final run output and accounting, returned by awaited runs and terminal
+ /// `MultiTurnStreamItem::FinalResponse` stream items.
+diff --git a/crates/rig-agent/tests/integration/model_chat.rs b/crates/rig-agent/tests/integration/model_chat.rs
+index cc8e44da0..0673971b8 100644
+--- a/crates/rig-agent/tests/integration/model_chat.rs
++++ b/crates/rig-agent/tests/integration/model_chat.rs
+@@ -80,9 +80,7 @@ async fn switching_moves_history_not_tool_grants_or_schema() -> Result<()> {
+     let mut chat = chat.on(direct.clone().erase());
+     ensure!(matches!(
+         chat.prompt_typed::<Decision>("reject").await,
+-        Err(StructuredOutputError::Prompt(
+-            PromptError::OutputSchemaMismatch { .. }
+-        ))
++        Err(InferenceError::OutputSchemaMismatch { .. })
+     ));
+     ensure!(chat.history.len() == 6 && direct.request_count() == 2);
+     let decision = chat.prompt_typed::<Decision>("retry").await?;
+diff --git a/crates/rig-core/README.md b/crates/rig-core/README.md
+index c107842be..cc345847e 100644
+--- a/crates/rig-core/README.md
++++ b/crates/rig-core/README.md
+@@ -14,6 +14,7 @@ More information about this crate can be found in the [crate documentation](http
+   - [Who is using Rig?](#who-is-using-rig)
+
+ ## Features
++- Import `rig_core::Inference` for `model.ask(input)`, `model.extract::<T>(input)` and `model.chat()` on concrete or erased completion models. Local chat commits a turn only after success, even when `chat.stream_text` displayed provisional text. Match `InferenceError` for the provider error or refused response.
+ - Portable contracts for agent runtimes, including completions, messages, conversations, and tools
+ - `tool::DynamicTool::typed` takes a runtime name, description and async callback. Its input type determines the parameter schema and decoder. `tool::RegisteredTool` binds a tool to its handler and dispatch key.
+ - `tool::Review`: accept one local decision before a deadline on the session clock. Cancellation and expiry are checked when someone answers, even if the waiter has not run.
+diff --git a/crates/rig-core/src/lib.rs b/crates/rig-core/src/lib.rs
+index 349965ef3..99e2546fa 100644
+--- a/crates/rig-core/src/lib.rs
++++ b/crates/rig-core/src/lib.rs
+@@ -14,6 +14,7 @@
+ //! wire to a [`driver::Transport`]; a [`DynModel`] is a model erased to
+ //! its operation, for consumers that store one. Companion crates supply
+ //! transports, agent runtimes, and external storage integrations.
++//! Import [`Inference`] to ask, extract typed answers or start a [`Chat`].
+ //! [`tool::Review`] checks local decisions against cancellation and a deadline
+ //! on the caller's [`session::Clock`].
+ //!
+@@ -44,6 +45,7 @@ extern crate self as rig;
+
+ pub mod audio_generation;
+ pub mod catalog;
++pub mod chat;
+ pub mod client;
+ pub mod completion;
+ pub mod conversation;
+@@ -87,6 +89,7 @@ pub use rig_http::wasm_compat;
+ pub mod wire;
+ pub use rig_http::ws_client;
+
++pub use chat::{Chat, ChatReply, Inference, InferenceError};
+ pub use completion::message;
+ pub use driver::{DynModel, Model};
+ pub use embeddings::Embed;
+diff --git a/crates/rig-core/src/prelude.rs b/crates/rig-core/src/prelude.rs
+index 3c7b9d0d1..fea115fb6 100644
+--- a/crates/rig-core/src/prelude.rs
++++ b/crates/rig-core/src/prelude.rs
+@@ -6,6 +6,7 @@
+ //! let message = Message::user("Hello");
+ //! ```
+
++pub use crate::chat::{Inference, InferenceError};
+ pub use crate::completion::Message;
+ pub use crate::driver::{DynModel, Model};
+ pub use crate::error::ProviderError;
+diff --git a/src/lib.rs b/src/lib.rs
+index 02a4eec46..1be16f4fd 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -6,8 +6,8 @@
+ //! carries the agent's tool registry alongside the `rig-core` tool contracts,
+ //! which are always available. `use rig::prelude::*;` brings in
+ //! [`Model`], [`DynModel`] and, with `agent`, the common agent types. The
+-//! `ModelExt` trait adds direct questions, typed output and local conversation to
+-//! completion models with `agent`. The default `cli` feature adds no library items:
++//! [`Inference`] trait adds direct questions, typed output and local conversation
++//! to completion models. `ModelExt` adds agent operations with `agent`. The default `cli` feature adds no library items:
+ //! on native targets it builds
+ //! the `rig` binary, the coding agent's launcher from `rig-cli`.
+ //!
+@@ -69,9 +69,7 @@ pub mod http_client {
+
+ #[cfg(feature = "agent")]
+ #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
+-pub use rig_agent::{
+-    Agent, AgentBuilder, AgentRun, Chat, ChatReply, ModelExt, TypedPromptResponse,
+-};
++pub use rig_agent::{Agent, AgentBuilder, AgentRun, ModelExt, TypedPromptResponse};
+
+ #[doc(hidden)]
+ pub use rig_core as __core;
+diff --git a/crates/rig-core/src/chat.rs b/crates/rig-core/src/chat.rs
+new file mode 100644
+index 000000000..a109483c2
+--- /dev/null
++++ b/crates/rig-core/src/chat.rs
+@@ -0,0 +1,408 @@
++//! Caller-owned chat and direct inference on completion models.
++//!
++//! ```no_run
++//! use rig_core::{Inference, InferenceError, http_client::DynHttpClient,
++//!     providers::openai::{self, OpenAIConfig}};
++//!
++//! async fn query<M: Inference + Clone>(model: M) -> Result<(), InferenceError> {
++//!     let answer = model.ask("What is a prime?").await?;
++//!     let primes = model.extract::<Vec<u32>>("List three primes.").await?;
++//!     let mut chat = model.chat();
++//!     chat.prompt(format!("Check {:?} against: {}", primes.output, answer.output)).await?;
++//!     chat.stream_text("Explain your answer.", |s| eprint!("{s}")).await?;
++//!     Ok(())
++//! }
++//!
++//! # async fn example(http: DynHttpClient) -> Result<(), Box<dyn std::error::Error>> {
++//! let model = OpenAIConfig::from_env()?.connect(http).completion(openai::GPT_5_2);
++//! query(model.clone()).await?;
++//! query(model.erase()).await?;
++//! # Ok(())
++//! # }
++//! ```
++
++use crate::{
++    DynModel, ProviderError,
++    completion::{CompletionRequest, CompletionResponse, FinishReason, ResponseIdentity, Usage},
++    message::{Message, StopReason, turn_failure},
++    operation::Completion,
++    streaming::{Item, StreamEvent},
++    structured_output,
++    tool::validate::Problem,
++    wasm_compat::WasmCompatSend,
++};
++use futures::StreamExt;
++use schemars::{JsonSchema, schema_for};
++use serde::{Deserialize, Serialize, de::DeserializeOwned};
++use std::sync::Arc;
++
++/// A direct request failed or its response could not be accepted.
++#[derive(Debug, thiserror::Error)]
++#[non_exhaustive]
++pub enum InferenceError {
++    /// Driver failure, including a relayed report when applicable.
++    #[error(transparent)]
++    Provider(#[from] ProviderError),
++    /// The response was incomplete, failed or had no nonblank text.
++    #[error("{reason}")]
++    Rejected {
++        /// Why the turn was refused.
++        reason: String,
++        /// The full response, including stop, raw payload and usage.
++        response: Box<CompletionResponse>,
++    },
++    /// The native answer failed local schema validation.
++    #[error("the answer does not satisfy the output schema: {problems:?}")]
++    OutputSchemaMismatch {
++        /// The refused answer.
++        response: Box<CompletionResponse>,
++        /// All validation failures.
++        problems: Vec<Problem>,
++        /// History including the prompt but excluding the refused answer.
++        chat_history: Vec<Arc<Message>>,
++    },
++    /// The native answer passed schema validation but failed decoding.
++    #[error("structured output does not match the requested type: {error}")]
++    Deserialization {
++        /// The refused answer.
++        response: Box<CompletionResponse>,
++        /// The decoder failure.
++        #[source]
++        error: serde_json::Error,
++    },
++}
++
++/// Direct inference without local tools, output retries or a conversation store.
++pub trait Inference: Into<DynModel<Completion>> {
++    /// Ask once, without history. Reject incomplete, failed or blank text answers.
++    fn ask(
++        &self,
++        input: impl Into<Message>,
++    ) -> impl Future<Output = Result<ChatReply<String>, InferenceError>> + WasmCompatSend + 'static
++    where
++        Self: Clone,
++    {
++        let model = self.clone().into();
++        let request = CompletionRequest::new(input);
++        async move {
++            let response = model.call(request).await?;
++            let (response, output) = final_text(response)?;
++            Ok(ChatReply::direct(response, output))
++        }
++    }
++
++    /// Ask once for native structured output, checking the schema and decoding locally.
++    /// No tool is installed and a rejected answer is not retried.
++    fn extract<T>(
++        &self,
++        input: impl Into<Message>,
++    ) -> impl Future<Output = Result<ChatReply<T>, InferenceError>> + WasmCompatSend + 'static
++    where
++        Self: Clone,
++        T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static,
++    {
++        let model = self.clone().into();
++        let prompt = Arc::new(input.into());
++        async move {
++            let (response, output) = typed(&model, &[], &prompt).await?;
++            Ok(ChatReply::direct(response, output))
++        }
++    }
++
++    /// Start a new transcript. Each prompt sends one logical model request.
++    fn chat(self) -> Chat<DynModel<Completion>> {
++        Chat {
++            destination: self.into(),
++            history: Vec::new(),
++        }
++    }
++}
++
++impl<M: Into<DynModel<Completion>>> Inference for M {}
++
++/// One completion call of a run: what was asked and what came back.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct CompletionCall {
++    /// Zero-based index of the completion request within this run.
++    pub call_index: usize,
++    /// Token usage reported for this completion request.
++    ///
++    /// A counter the provider did not report is `None`; a reported zero is
++    /// `Some(0)`. Every counter is `None` when no usage was reported at all.
++    pub usage: Usage,
++    /// The response and transport request ids this call reported.
++    #[serde(flatten)]
++    pub identity: ResponseIdentity,
++    /// Why this call stopped generating, or `None` if unreported.
++    /// Retained per call so callers can identify which attempt was truncated.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub finish_reason: Option<FinishReason>,
++    /// This attempt's provider response payload, as defined by
++    /// [`CompletionResponse::raw`]. A stream without a
++    /// terminal response produces no completion-call entry.
++    pub raw: serde_json::Value,
++}
++
++impl CompletionCall {
++    /// Create details for one completion request in a run, carrying
++    /// the provider's own response `raw` (see [`Self::raw`]); identity and
++    /// finish reason start unset.
++    pub fn new(call_index: usize, usage: Usage, raw: serde_json::Value) -> Self {
++        Self {
++            call_index,
++            usage,
++            identity: ResponseIdentity::default(),
++            finish_reason: None,
++            raw,
++        }
++    }
++}
++
++/// A destination and a caller-owned transcript. Only successful turns append
++/// messages. Dropping a turn cannot undo external effects.
++pub struct Chat<M> {
++    /// The model or agent handling this conversation.
++    pub destination: M,
++    /// Canonical messages, including tool calls and results. Switch only to a
++    /// destination authorized to receive the entire transcript.
++    pub history: Vec<Arc<Message>>,
++}
++
++/// The answer and accounting for one exchange. Its messages belong to the chat.
++#[derive(Debug)]
++pub struct ChatReply<T> {
++    /// Final text or decoded value.
++    pub output: T,
++    /// Aggregate usage across the run.
++    pub usage: Usage,
++    /// Completed requests of the accepted attempt, in order.
++    pub completion_calls: Vec<CompletionCall>,
++}
++
++impl<T> ChatReply<T> {
++    fn direct(response: CompletionResponse, output: T) -> Self {
++        Self {
++            output,
++            usage: response.usage,
++            completion_calls: vec![CompletionCall {
++                call_index: 0,
++                usage: response.usage,
++                identity: response.identity(),
++                finish_reason: response.finish_reason(),
++                raw: response.raw,
++            }],
++        }
++    }
++}
++
++impl<M> Chat<M> {
++    /// Continue directly on `model` without carrying tools or agent policy forward.
++    pub fn on(self, model: impl Into<DynModel<Completion>>) -> Chat<DynModel<Completion>> {
++        self.delegate(model.into())
++    }
++
++    /// Move the transcript to another destination. It must be authorized to
++    /// see every message. Only the new destination's policy applies.
++    pub fn delegate<D: Destination>(self, destination: D) -> Chat<D> {
++        Chat {
++            destination,
++            history: self.history,
++        }
++    }
++
++    /// Consume the transcript, copying only messages still shared with another owner.
++    pub fn into_messages(self) -> Vec<Message> {
++        self.history.into_iter().map(Arc::unwrap_or_clone).collect()
++    }
++}
++
++/// Execute one chat turn against read-only history. Return only new messages
++/// with the receipt. An error leaves the transcript unchanged.
++pub trait Destination {
++    /// The text or streaming failure.
++    type Error;
++    /// The typed failure, including decoding errors.
++    type TypedError;
++    /// Messages accepted in this turn, including the prompt.
++    type Messages: IntoIterator<Item: Into<Arc<Message>>>;
++
++    /// Produce a text answer.
++    fn text_turn(
++        &self,
++        history: &[Arc<Message>],
++        input: Message,
++    ) -> impl Future<Output = Result<(ChatReply<String>, Self::Messages), Self::Error>> + WasmCompatSend;
++
++    /// Produce a locally decoded answer.
++    fn typed_turn<T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static>(
++        &self,
++        history: &[Arc<Message>],
++        input: Message,
++    ) -> impl Future<Output = Result<(ChatReply<T>, Self::Messages), Self::TypedError>> + WasmCompatSend;
++
++    /// Forward provisional fragments synchronously, then return the final answer.
++    fn stream_turn(
++        &self,
++        history: &[Arc<Message>],
++        input: Message,
++        display: impl FnMut(&str),
++    ) -> impl Future<Output = Result<(ChatReply<String>, Self::Messages), Self::Error>>;
++}
++
++impl<D: Destination> Chat<D> {
++    fn commit<T>(&mut self, (reply, messages): (ChatReply<T>, D::Messages)) -> ChatReply<T> {
++        self.history
++            .extend(messages.into_iter().map(Into::<Arc<Message>>::into));
++        reply
++    }
++
++    /// Append the exchange only after a successful text answer.
++    pub async fn prompt(
++        &mut self,
++        input: impl Into<Message>,
++    ) -> Result<ChatReply<String>, D::Error> {
++        let turn = self
++            .destination
++            .text_turn(&self.history, input.into())
++            .await?;
++        Ok(self.commit(turn))
++    }
++
++    /// Append the original exchange only after decoding succeeds.
++    pub async fn prompt_typed<T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static>(
++        &mut self,
++        input: impl Into<Message>,
++    ) -> Result<ChatReply<T>, D::TypedError> {
++        let turn = self
++            .destination
++            .typed_turn(&self.history, input.into())
++            .await?;
++        Ok(self.commit(turn))
++    }
++
++    /// Display provisional fragments. Append only after a successful terminal response.
++    pub async fn stream_text(
++        &mut self,
++        input: impl Into<Message>,
++        display: impl FnMut(&str),
++    ) -> Result<ChatReply<String>, D::Error> {
++        let turn = self
++            .destination
++            .stream_turn(&self.history, input.into(), display)
++            .await?;
++        Ok(self.commit(turn))
++    }
++}
++
++fn final_text(
++    response: CompletionResponse,
++) -> Result<(CompletionResponse, String), InferenceError> {
++    let stop = response.stop();
++    let reason = turn_failure(
++        &response.choice,
++        Some(&stop),
++        response.finish_reason().as_ref(),
++    )
++    .or_else(|| {
++        (stop != StopReason::Stop).then(|| format!("expected a final answer, got {stop:?}"))
++    });
++    if let Some(reason) = reason {
++        return Err(InferenceError::Rejected {
++            reason,
++            response: Box::new(response),
++        });
++    }
++    let text = response.text();
++    if text.trim().is_empty() {
++        return Err(InferenceError::Rejected {
++            reason: "no answer text".into(),
++            response: Box::new(response),
++        });
++    }
++    Ok((response, text))
++}
++
++fn request(history: &[Arc<Message>], prompt: &Arc<Message>) -> CompletionRequest {
++    CompletionRequest::from(Vec::<Message>::new()).messages(history.iter().chain([prompt]).cloned())
++}
++
++async fn typed<T: JsonSchema + DeserializeOwned>(
++    model: &DynModel<Completion>,
++    history: &[Arc<Message>],
++    prompt: &Arc<Message>,
++) -> Result<(CompletionResponse, T), InferenceError> {
++    let request = request(history, prompt);
++    let schema = schema_for!(T);
++    let response = model.call(request.output_schema(schema.clone())).await?;
++    let (response, text) = final_text(response)?;
++    if let Err(problems) = structured_output::validate_text(Some(schema.as_value()), &text) {
++        return Err(InferenceError::OutputSchemaMismatch {
++            response: Box::new(response),
++            problems,
++            chat_history: history.iter().chain([prompt]).cloned().collect(),
++        });
++    }
++    match structured_output::json_in_text(&text) {
++        Ok(output) => Ok((response, output)),
++        Err(error) => Err(InferenceError::Deserialization {
++            response: Box::new(response),
++            error,
++        }),
++    }
++}
++
++fn exchange<T>(
++    prompt: Arc<Message>,
++    mut response: CompletionResponse,
++    output: T,
++) -> (ChatReply<T>, [Arc<Message>; 2]) {
++    let mut assistant = response.head();
++    assistant.content = std::mem::take(&mut response.choice);
++    let messages = [prompt, Arc::new(Message::Assistant(assistant))];
++    (ChatReply::direct(response, output), messages)
++}
++
++impl Destination for DynModel<Completion> {
++    type Error = InferenceError;
++    type TypedError = InferenceError;
++    type Messages = [Arc<Message>; 2];
++
++    async fn text_turn(
++        &self,
++        history: &[Arc<Message>],
++        input: Message,
++    ) -> Result<(ChatReply<String>, Self::Messages), Self::Error> {
++        let prompt = Arc::new(input);
++        let response = self.call(request(history, &prompt)).await?;
++        let (response, output) = final_text(response)?;
++        Ok(exchange(prompt, response, output))
++    }
++
++    async fn typed_turn<T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static>(
++        &self,
++        history: &[Arc<Message>],
++        input: Message,
++    ) -> Result<(ChatReply<T>, Self::Messages), Self::TypedError> {
++        let prompt = Arc::new(input);
++        let (response, output) = typed(self, history, &prompt).await?;
++        Ok(exchange(prompt, response, output))
++    }
++
++    async fn stream_turn(
++        &self,
++        history: &[Arc<Message>],
++        input: Message,
++        mut display: impl FnMut(&str),
++    ) -> Result<(ChatReply<String>, Self::Messages), Self::Error> {
++        let prompt = Arc::new(input);
++        let mut stream = self.stream(request(history, &prompt))?;
++        while let Some(item) = stream.next().await {
++            if let Item::Event(StreamEvent::Text { text, .. }) = item? {
++                display(&text);
++            }
++        }
++        let response = stream.finish().await?;
++        let (response, output) = final_text(response)?;
++        Ok(exchange(prompt, response, output))
++    }
++}
