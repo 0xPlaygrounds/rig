@@ -59,10 +59,14 @@ jobs:
               timeout 180s cargo test --locked -p "$pkg" --test minimize -- --nocapture 2>&1 | tee "$out/$arm-minimize.log" || fail=1
               grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$out/$arm-minimize.log" || fail=1
             fi
-            for stage in race action; do
+          done
+          for arm in $(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1])))' "$src/extensions.json"); do
+            for stage in race action combined; do
+              if [[ $arm == direct && $stage == combined ]]; then continue; fi
               ext="$stage-$arm"
               expected=8
               if [[ $stage == action ]]; then expected=7; fi
+              if [[ $stage == combined ]]; then expected=7; fi
               printf '%s\0' "$ext/src/lib.rs" | "$meter" --top=0 > "$out/$ext.tsv"
               cargo tree --locked --edges normal -p "$ext" > "$out/$ext.tree"
               timeout 180s cargo test --locked -p "$ext" --test contract -- --nocapture 2>&1 | tee "$out/$ext.log" || fail=1
@@ -70,6 +74,15 @@ jobs:
               cargo check --locked --target wasm32-unknown-unknown -p "$ext" --lib 2>&1 | tee "$out/$ext-wasm.log" || fail=1
             done
           done
+          # Cancellation runs Drop. Abandonment must expose a delayed checkpoint.
+          target=combined-amber/src/lib.rs
+          sed -i "/^pub async fn decide(/,/^}/ { /^).*String> {/r $src/fixture/deferred.rs.in
+          }" "$target"
+          grep -Fq 'struct Deferred' "$target"
+          if timeout 90s cargo test --locked -p combined-amber --test contract -- accepted_without_receipt approval_survives_acceptance 2>&1 | tee "$out/combined-mutant.log"; then fail=1; fi
+          grep -Fq 'test accepted_without_receipt_retries_exact_payload_and_confirms_on_winner_only ... ok' "$out/combined-mutant.log" || fail=1
+          grep -Fq 'test approval_survives_acceptance_without_running_future_destructors ... FAILED' "$out/combined-mutant.log" || fail=1
+          grep -Fq 'decision: Some(Approve)' "$out/combined-mutant.log" || fail=1
           # Calibrate independent obligations before corrupting their common dependency.
           sed -i 's/self.winner = Some(side);/self.winner = None;/' race-bare/src/lib.rs
           if timeout 90s cargo test --locked -p race-bare --test contract tie_break_is_not_wake_order_or_arrival_order 2>&1 | tee "$out/race-mutant.log"; then fail=1; fi

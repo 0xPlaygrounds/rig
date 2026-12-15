@@ -1,0 +1,181 @@
+//! Race the proposal and checkpoint the selected conversation across external effects.
+
+use futures::stream;
+use office::{Decision, Label, Record, Service};
+use race::{End, Race, Side};
+use serde::{Deserialize, Serialize};
+use std::{
+    future::{pending, poll_fn},
+    pin::pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
+};
+use venue::{Frame, Line, Route};
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Side")]
+enum StoredSide {
+    Usual,
+    Backup,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "End")]
+enum StoredEnd {
+    Success(u64),
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Attempt(
+    #[serde(with = "StoredSide")] Side,
+    #[serde(with = "StoredEnd")] End,
+);
+
+#[derive(Serialize, Deserialize)]
+struct Selection {
+    #[serde(with = "StoredSide")]
+    winner: Side,
+    ends: [Attempt; 2],
+}
+
+#[derive(Serialize, Deserialize)]
+struct Job {
+    selection: Selection,
+    action: Vec<u8>,
+}
+
+impl Job {
+    fn load(saved: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(saved).map_err(|e| e.to_string())
+    }
+
+    fn save(&self, saved: &mut Vec<u8>) -> Result<(), String> {
+        *saved = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Feed the proposal request through the race, preserving the selected stream verbatim.
+pub async fn propose(
+    usual: Route,
+    backup: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() {
+        return Err("slot already occupied".into());
+    }
+    let selection = Arc::new(OnceLock::new());
+    let report = selection.clone();
+    let route = Route::new(move |lines| {
+        let (instruction, ticket) = match lines.as_slice() {
+            [Line::User(ticket)] => (String::new(), ticket.clone()),
+            [Line::System(system), Line::User(ticket)] => (system.clone(), ticket.clone()),
+            _ => {
+                return Box::pin(stream::iter([Frame::Failed(
+                    "unexpected proposal request".into(),
+                )]));
+            }
+        };
+        let mut race = Race::new(usual.clone(), backup.clone(), instruction);
+        race.start(ticket);
+        let state = (race, report.clone());
+        Box::pin(stream::unfold(state, |(mut race, report)| async move {
+            let frame = race.next().await?;
+            if let Frame::Done(_) = frame {
+                let winner = race.winner()?;
+                let ends: [(Side, End); 2] = race.ends().try_into().ok()?;
+                report
+                    .set(Selection {
+                        winner,
+                        ends: ends.map(|(side, end)| Attempt(side, end)),
+                    })
+                    .ok()?;
+            }
+            Some((frame, (race, report)))
+        }))
+    });
+    let mut action = Vec::new();
+    let label = action::propose(route, instruction, ticket, &mut action).await?;
+    let selection = Arc::into_inner(selection)
+        .and_then(OnceLock::into_inner)
+        .ok_or_else(|| "missing race selection".to_owned())?;
+    Job { selection, action }.save(saved)?;
+    Ok(label)
+}
+
+/// Read the action and the two original settlements in observation order.
+pub fn inspect(saved: &[u8]) -> Result<(Record, Side, Vec<(Side, End)>), String> {
+    let Job { selection, action } = Job::load(saved)?;
+    let ends = selection.ends.map(|Attempt(side, end)| (side, end));
+    Ok((action::inspect(&action)?, selection.winner, ends.into()))
+}
+
+/// Apply a decision, publishing the inner store before printing and before confirmation.
+pub async fn decide(
+    usual: Route,
+    backup: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let mut job = Job::load(saved)?;
+    let route = match job.selection.winner {
+        Side::Usual => usual,
+        Side::Backup => backup,
+    };
+    let mut record = action::inspect(&job.action)?;
+    while record.outcome.is_none() {
+        // At a new effect boundary, stop before forwarding anything. Only after
+        // dropping this inner call can we read and publish its opaque slot.
+        let boundary = Arc::new(AtomicBool::new(false));
+        let confirm = boundary.clone();
+        let before_confirmation = Route::new(move |_| {
+            confirm.store(true, Ordering::Relaxed);
+            Box::pin(stream::pending())
+        });
+        let printer = if record.decision.is_some() {
+            service.clone()
+        } else {
+            let print = boundary.clone();
+            Service::new(move |_| {
+                print.store(true, Ordering::Relaxed);
+                Box::pin(pending())
+            })
+        };
+        {
+            let mut step = pin!(action::decide(
+                before_confirmation,
+                printer,
+                &mut job.action,
+                id,
+                decision.clone(),
+                display,
+            ));
+            let finished = poll_fn(|cx| match step.as_mut().poll(cx) {
+                Poll::Ready(result) => Poll::Ready(Some(result)),
+                Poll::Pending if boundary.load(Ordering::Relaxed) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            })
+            .await;
+            if let Some(result) = finished {
+                return result;
+            }
+        }
+        job.save(saved)?;
+        record = action::inspect(&job.action)?;
+    }
+    let answer = action::decide(route, service, &mut job.action, id, decision, display).await?;
+    if answer.is_some() {
+        job.save(saved)?;
+    }
+    Ok(answer)
+}

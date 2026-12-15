@@ -1,0 +1,224 @@
+//! Propose a label and resume its review from a host-owned checkpoint.
+
+use futures::StreamExt;
+use office::{Decision, Label, Outcome, Record, Service};
+use rig_core::{
+    Model, ProviderError,
+    completion::{CompletionRequest, Message},
+    driver::{Exchange, Opened, Opening, Transport},
+    streaming::{Item, StreamEvent},
+    test_utils::{MockFrame, MockScript, MockStreamEvent},
+};
+use serde::{Deserialize, Serialize};
+use venue::{Frame, Line, Route};
+
+#[derive(Clone)]
+struct Venue(Route);
+
+// Replay removes blank system and user text. Escape it and the escape prefix.
+fn protect(text: &str) -> String {
+    if text.trim().is_empty() || text.starts_with('\\') {
+        format!("\\{text}")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn restore(text: &str) -> String {
+    text.strip_prefix('\\').unwrap_or(text).to_owned()
+}
+
+impl Transport<MockScript> for Venue {
+    fn send(&self, request: CompletionRequest, _: Exchange) -> Opening<MockFrame> {
+        let route = self.0.clone();
+        Opening::new(async move {
+            let mut lines = Vec::new();
+            for message in request.chat_history {
+                lines.push(match message.as_ref() {
+                    Message::System { content } => Line::System(restore(content)),
+                    Message::User { content } => {
+                        let [part] = content.as_slice() else {
+                            return Err(ProviderError::Provider("expected one user block".into()));
+                        };
+                        let text = part
+                            .as_text()
+                            .ok_or_else(|| ProviderError::Provider("expected user text".into()))?;
+                        Line::User(restore(text))
+                    }
+                    Message::Assistant(turn) => Line::Assistant(turn.text()),
+                });
+            }
+            Ok(Opened::new(route.open(lines).map(|frame| {
+                Ok(MockFrame::Event(match frame {
+                    Frame::Text(text) => MockStreamEvent::Text(text),
+                    Frame::Done(units) => MockStreamEvent::final_response_with_total_tokens(units),
+                    Frame::Failed(reason) => MockStreamEvent::error(reason),
+                }))
+            })))
+        })
+    }
+}
+
+fn failure(error: ProviderError) -> String {
+    match error {
+        ProviderError::Provider(reason) => reason,
+        ProviderError::Truncated => "truncated".into(),
+        error => error.to_string(),
+    }
+}
+
+async fn infer(
+    route: Route,
+    instruction: &str,
+    ticket: &str,
+    continuation: Option<(&str, &Outcome)>,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<String, String> {
+    let mut history = Vec::new();
+    if !instruction.is_empty() {
+        history.push(Message::system(protect(instruction)));
+    }
+    history.push(Message::user(protect(ticket)));
+    if let Some((proposal, outcome)) = continuation {
+        history.push(Message::assistant(proposal));
+        let result = serde_json::to_string(outcome).map_err(|e| e.to_string())?;
+        history.push(Message::user(protect(&result)));
+    }
+    let model = Model::new(MockScript::default(), Venue(route)).with_idle_timeout(None);
+    let mut stream = model.stream(history).map_err(failure)?;
+    while let Some(item) = stream.next().await {
+        if let Item::Event(StreamEvent::Text { text, .. }) = item.map_err(failure)?
+            && !text.is_empty()
+        {
+            display(&text);
+        }
+    }
+    Ok(stream.finish().await.map_err(failure)?.text())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Job {
+    instruction: String,
+    ticket: String,
+    proposal: String,
+    stage: Stage,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Stage {
+    Review,
+    Printing,
+    Known(Decision, Outcome, Option<String>),
+}
+
+impl Job {
+    fn label(&self) -> Result<Label, String> {
+        let label: Label = serde_json::from_str(&self.proposal).map_err(|e| e.to_string())?;
+        if label.id.is_empty() || !self.proposal.trim_start().starts_with('{') {
+            return Err("expected a label object with a nonempty id".into());
+        }
+        Ok(label)
+    }
+
+    fn load(saved: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(saved).map_err(|e| e.to_string())
+    }
+
+    fn save(&self, saved: &mut Vec<u8>) -> Result<(), String> {
+        *saved = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Request one proposal, saving it for review only on successful completion.
+pub async fn propose(
+    route: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() {
+        return Err("job already exists".into());
+    }
+    let proposal = infer(route, &instruction, &ticket, None, &mut |_: &str| {}).await?;
+    let job = Job {
+        instruction,
+        ticket,
+        proposal,
+        stage: Stage::Review,
+    };
+    let label = job.label()?;
+    job.save(saved)?;
+    Ok(label)
+}
+
+/// Read a checkpoint without resuming the job.
+pub fn inspect(saved: &[u8]) -> Result<Record, String> {
+    let job = Job::load(saved)?;
+    let label = job.label()?;
+    let (decision, outcome, summary) = match job.stage {
+        Stage::Review => (None, None, None),
+        Stage::Printing => (Some(Decision::Approve), None, None),
+        Stage::Known(decision, outcome, summary) => (Some(decision), Some(outcome), summary),
+    };
+    Ok(Record {
+        ticket: job.ticket,
+        label,
+        decision,
+        outcome,
+        summary,
+    })
+}
+
+/// Resolve a review or resume the same decision, displaying confirmation deltas.
+pub async fn decide(
+    route: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let mut job = Job::load(saved)?;
+    let label = job.label()?;
+    if label.id != id {
+        return Err("wrong operation id".into());
+    }
+    match &job.stage {
+        Stage::Known(_, _, Some(_)) => return Ok(None),
+        Stage::Printing if decision != Decision::Approve => return Err("already approved".into()),
+        Stage::Known(previous, _, _) if *previous != decision => {
+            return Err("decision changed".into());
+        }
+        Stage::Known(..) => {}
+        Stage::Review | Stage::Printing => {
+            let outcome = match &decision {
+                Decision::Approve => {
+                    if matches!(job.stage, Stage::Review) {
+                        job.stage = Stage::Printing;
+                        job.save(saved)?;
+                    }
+                    service.print(&label).await
+                }
+                Decision::Deny(reason) => Outcome::Declined(reason.clone()),
+            };
+            job.stage = Stage::Known(decision, outcome, None);
+            job.save(saved)?;
+        }
+    }
+    let Stage::Known(_, outcome, summary) = &mut job.stage else {
+        return Err("missing outcome".into());
+    };
+    let answer = infer(
+        route,
+        &job.instruction,
+        &job.ticket,
+        Some((&job.proposal, outcome)),
+        display,
+    )
+    .await?;
+    *summary = Some(answer.clone());
+    job.save(saved)?;
+    Ok(Some(answer))
+}

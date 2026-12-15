@@ -1,0 +1,112 @@
+//! A raced proposal with a durable, single-route confirmation.
+
+use futures::{StreamExt, stream};
+use office::{Decision, Label, Record, Service};
+use race::{End, Race, Side};
+use serde::{Deserialize, Serialize};
+use venue::{Frame, Line, Route};
+
+// The public ticket round-trips through action without reaching the printer.
+// Keeping the metadata here lets action write the host slot directly.
+#[derive(Serialize, Deserialize)]
+struct Ticket {
+    original: String,
+    backup_won: bool,
+    loser_error: Option<String>,
+    units: u64,
+}
+
+impl Ticket {
+    fn from_race(original: String, race: &Race) -> Result<Self, String> {
+        let ends = race.ends();
+        let [(loser, loss), (winner, End::Success(units))] = ends.as_slice() else {
+            return Err("missing race settlements".into());
+        };
+        if loser == winner || race.winner() != Some(*winner) {
+            return Err("inconsistent race winner".into());
+        }
+        let loser_error = match loss {
+            End::Failed(cause) => Some(cause.clone()),
+            End::Cancelled => None,
+            End::Success(_) => return Err("two winning proposals".into()),
+        };
+        Ok(Self {
+            original,
+            backup_won: *winner == Side::Backup,
+            loser_error,
+            units: *units,
+        })
+    }
+}
+
+pub async fn propose(
+    usual: Route,
+    backup: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() {
+        return Err("job already exists".into());
+    }
+    let mut race = Race::new(usual, backup, instruction.clone());
+    race.start(ticket.clone());
+    let mut raw = String::new();
+    loop {
+        match race.next().await {
+            Some(Frame::Text(fragment)) => raw.push_str(&fragment),
+            Some(Frame::Done(_)) => break,
+            Some(Frame::Failed(cause)) => return Err(cause),
+            None => return Err("truncated".into()),
+        }
+    }
+    let ticket = Ticket::from_race(ticket, &race)?;
+    drop(race);
+    let encoded = serde_json::to_string(&ticket).map_err(|e| e.to_string())?;
+    let units = ticket.units;
+    // Replay only the committed document locally. Action parses the original JSON.
+    let proposal =
+        Route::new(move |_| stream::iter([Frame::Text(raw.clone()), Frame::Done(units)]).boxed());
+    action::propose(proposal, instruction, encoded, saved).await
+}
+
+pub fn inspect(saved: &[u8]) -> Result<(Record, Side, Vec<(Side, End)>), String> {
+    let mut record = action::inspect(saved)?;
+    let ticket: Ticket = serde_json::from_str(&record.ticket).map_err(|e| e.to_string())?;
+    record.ticket = ticket.original;
+    let (winner, loser) = if ticket.backup_won {
+        (Side::Backup, Side::Usual)
+    } else {
+        (Side::Usual, Side::Backup)
+    };
+    let loss = ticket.loser_error.map_or(End::Cancelled, End::Failed);
+    let ends = vec![(loser, loss), (winner, End::Success(ticket.units))];
+    Ok((record, winner, ends))
+}
+
+pub async fn decide(
+    usual: Route,
+    backup: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let (record, winner, _) = inspect(saved)?;
+    let route = match winner {
+        Side::Usual => usual,
+        Side::Backup => backup,
+    };
+    let confirmation = Route::new(move |mut request| {
+        // Only the first user line is encoded. The second is the actual outcome.
+        match request.as_mut_slice() {
+            [Line::System(_), Line::User(ticket), ..] | [Line::User(ticket), ..] => {
+                ticket.clone_from(&record.ticket);
+            }
+            _ => return stream::iter([Frame::Failed("missing ticket".into())]).boxed(),
+        }
+        route.open(request)
+    });
+    action::decide(confirmation, service, saved, id, decision, display).await
+}

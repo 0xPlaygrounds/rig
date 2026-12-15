@@ -72,9 +72,10 @@ for arm, parts in json.loads((source / 'extensions.json').read_text()).items():
         for name in dependencies:
             if name in ('kernel', 'writer', 'race', 'action'):
                 links += f'{name} = {{ package = "{name}-{arm}", path = "../{name}-{arm}" }}\n'
-            elif name in ('rig-agent', 'rig-core') and arm in ('oak', 'ash'):
+            elif name in ('rig-agent', 'rig-core') and arm in ('oak', 'ash', 'direct'):
                 path = root / 'crates' / name
-                links += f'{name} = {{ path = "{path}", default-features = false, features = ["test-utils"] }}\n'
+                feature = ', features = ["test-utils"]' if stage == 'action' else ''
+                links += f'{name} = {{ path = "{path}", default-features = false{feature} }}\n'
             else:
                 links += f'{name} = {versions[name]}\n'
         links += '[dev-dependencies]\n'

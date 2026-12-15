@@ -1,0 +1,277 @@
+//! Two venue routes behind one hedged Rig reply.
+
+use std::future::poll_fn;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::{Poll, ready};
+use std::time::Duration;
+
+use futures::{FutureExt, StreamExt, stream};
+use rig_core::driver::{Exchange, Hedge, Local, Opened, Opening, Step, Transport};
+use rig_core::streaming::{Item, Streamed};
+use rig_core::wire::{Call, Fold, Free, Operation, Reply};
+use rig_core::{Model, ProviderError};
+use venue::{Frame, Line, Page, Route, State};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Usual,
+    Backup,
+}
+
+impl Side {
+    fn other(self) -> Self {
+        match self {
+            Self::Usual => Self::Backup,
+            Self::Backup => Self::Usual,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    Success(u64),
+    Failed(String),
+    Cancelled,
+}
+
+// The venue's operation preserves even whitespace-only prompts. Its fold
+// distinguishes the first nonempty fragment from a publishable answer.
+struct Draft {
+    nonblank: bool,
+}
+
+impl Operation for Draft {
+    type Request = Vec<Line>;
+    type Event = (Side, String);
+    type End = u64;
+    type Response = u64;
+    type Fold = Self;
+    type Emit = Free;
+
+    fn fold(_: &Vec<Line>, _: &mut Call<'_>) -> Self {
+        Self { nonblank: false }
+    }
+
+    fn clone_request(request: &Vec<Line>) -> Option<Vec<Line>> {
+        Some(request.clone())
+    }
+}
+
+impl Fold<Draft> for Draft {
+    fn absorb(&mut self, (_, text): &(Side, String)) -> Result<(), ProviderError> {
+        self.nonblank |= !text.trim().is_empty();
+        Ok(())
+    }
+
+    fn finish(self, units: u64, _: Reply) -> Result<u64, ProviderError> {
+        if self.nonblank {
+            Ok(units)
+        } else {
+            Err(ProviderError::Provider("empty answer".into()))
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Routes {
+    usual: Route,
+    backup: Route,
+    launched: Arc<AtomicBool>,
+    first: Arc<OnceLock<(Side, End)>>,
+}
+
+impl Transport<Local<Draft>> for Routes {
+    fn send(&self, request: Vec<Line>, _: Exchange) -> Opening<Step<Draft>> {
+        let (side, route) = if self.launched.swap(true, Ordering::Relaxed) {
+            (Side::Backup, self.backup.clone())
+        } else {
+            (Side::Usual, self.usual.clone())
+        };
+        let first = self.first.clone();
+        Opening::new(async move {
+            let mut source = route.open(request);
+            // Even a zero-delay hedge launches only after a pending primary.
+            // The priming poll in start opens both without reading either.
+            let mut opening = true;
+            poll_fn(|cx| {
+                if std::mem::take(&mut opening) {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+
+            let mut started = false;
+            Ok(Opened::new(stream::poll_fn(move |cx| {
+                // Bound work even for a route producing only empty fragments.
+                for _ in 0..64 {
+                    let cause = match ready!(source.poll_next_unpin(cx)) {
+                        Some(Frame::Text(text)) if text.is_empty() => continue,
+                        Some(Frame::Text(text)) => {
+                            started = true;
+                            return Poll::Ready(Some(Ok(Step::Event((side, text)))));
+                        }
+                        Some(Frame::Done(units)) if started => {
+                            return Poll::Ready(Some(Ok(Step::End(units))));
+                        }
+                        Some(Frame::Done(_)) => "empty answer".into(),
+                        Some(Frame::Failed(cause)) => cause,
+                        None => {
+                            first.get_or_init(|| (side, End::Failed("truncated".into())));
+                            return Poll::Ready(None);
+                        }
+                    };
+                    // Rig hides the first failure while its sibling is live.
+                    first.get_or_init(|| (side, End::Failed(cause.clone())));
+                    return Poll::Ready(Some(Err(ProviderError::Provider(cause))));
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })))
+        })
+    }
+}
+
+/// One drafting session. Only the selected page contributes to later requests.
+pub struct Race {
+    usual: Route,
+    backup: Route,
+    instruction: String,
+    pages: Vec<Page>,
+    reply: Option<Result<Streamed<Draft>, ProviderError>>,
+    first: Arc<OnceLock<(Side, End)>>,
+    last: Option<End>,
+    winner: Option<Side>,
+}
+
+impl Race {
+    pub fn new(usual: Route, backup: Route, instruction: String) -> Self {
+        Self {
+            usual,
+            backup,
+            instruction,
+            pages: Vec::new(),
+            reply: None,
+            first: Arc::default(),
+            last: None,
+            winner: None,
+        }
+    }
+
+    /// Start a fresh draft or revise the last successful draft.
+    pub fn start(&mut self, input: String) {
+        let mut request = Vec::new();
+        if !self.instruction.is_empty() {
+            request.push(Line::System(self.instruction.clone()));
+        }
+        for page in &self.pages {
+            request.push(Line::User(page.input.clone()));
+            request.push(Line::Assistant(page.text.clone()));
+        }
+        request.push(Line::User(input.clone()));
+        self.pages.push(Page {
+            input,
+            text: String::new(),
+            state: State::Writing,
+        });
+        self.first = Arc::default();
+        self.last = None;
+        self.winner = None;
+        let routes = Routes {
+            usual: self.usual.clone(),
+            backup: self.backup.clone(),
+            launched: Arc::default(),
+            first: self.first.clone(),
+        };
+        let model = Model::new(Local::<Draft>::new("venue"), routes)
+            .with_idle_timeout(None)
+            .layer(Hedge::after(Duration::ZERO));
+        let mut reply = model.stream(request);
+        if let Ok(stream) = &mut reply {
+            assert!(
+                stream.next().now_or_never().is_none(),
+                "opening barrier bypassed"
+            );
+        }
+        self.reply = Some(reply);
+    }
+
+    /// Demand one fragment or the terminal frame. A pending read borrows the reply.
+    pub async fn next(&mut self) -> Option<Frame> {
+        let page = self.pages.last_mut()?;
+        if let Ok(reply) = self.reply.as_mut()? {
+            while let Some(item) = reply.next().await {
+                match item {
+                    Ok(Item::Event((side, text))) => {
+                        self.first.get_or_init(|| (side.other(), End::Cancelled));
+                        self.winner = Some(side);
+                        page.text.push_str(&text);
+                        return Some(Frame::Text(text));
+                    }
+                    Ok(Item::Unknown(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        // Rig retains terminal errors. After exhaustion or error finish is ready.
+        let result = match self.reply.take()? {
+            Ok(reply) => reply.finish().await,
+            Err(error) => Err(error),
+        };
+        Some(match result {
+            Ok(units) => {
+                self.last = Some(End::Success(units));
+                page.state = State::Complete(units);
+                Frame::Done(units)
+            }
+            Err(error) => {
+                let cause = match error {
+                    ProviderError::Provider(message) => message,
+                    ProviderError::Truncated => "truncated".into(),
+                    other => other.to_string(),
+                };
+                self.last = Some(End::Failed(cause.clone()));
+                let public = if self.winner.is_none() {
+                    "both failed".into()
+                } else {
+                    cause
+                };
+                page.state = State::Failed(public.clone());
+                Frame::Failed(public)
+            }
+        })
+    }
+
+    /// Release live routes synchronously, preserving prior settlements.
+    pub fn stop(&mut self) {
+        if self.reply.take().is_some()
+            && let Some(page) = self.pages.last_mut()
+        {
+            self.first.get_or_init(|| (Side::Usual, End::Cancelled));
+            self.last = Some(End::Cancelled);
+            page.state = State::Interrupted;
+        }
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.pages.clone()
+    }
+
+    pub fn ends(&self) -> Vec<(Side, End)> {
+        let Some(first) = self.first.get() else {
+            return Vec::new();
+        };
+        let mut ends = vec![first.clone()];
+        if let Some(last) = &self.last {
+            ends.push((first.0.other(), last.clone()));
+        }
+        ends
+    }
+
+    pub fn winner(&self) -> Option<Side> {
+        self.winner
+    }
+}

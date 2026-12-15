@@ -1,0 +1,9 @@
+    // Negative control only: the published slot lags until the future is dropped.
+    struct Deferred<'a>(Vec<u8>, &'a mut Vec<u8>);
+    impl Drop for Deferred<'_> {
+        fn drop(&mut self) {
+            *self.1 = std::mem::take(&mut self.0);
+        }
+    }
+    let mut copy = Deferred(saved.clone(), saved);
+    let saved = &mut copy.0;

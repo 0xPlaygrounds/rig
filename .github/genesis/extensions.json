@@ -7,6 +7,13 @@
       "writer",
       "serde",
       "serde_json"
+    ],
+    "combined": [
+      "futures",
+      "race",
+      "action",
+      "serde",
+      "serde_json"
     ]
   },
   "amber": {
@@ -18,6 +25,13 @@
       "writer",
       "serde",
       "serde_json"
+    ],
+    "combined": [
+      "futures",
+      "race",
+      "action",
+      "serde",
+      "serde_json"
     ]
   },
   "bay": {
@@ -26,6 +40,13 @@
     ],
     "action": [
       "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "futures",
+      "race",
+      "action",
       "serde",
       "serde_json"
     ]
@@ -39,6 +60,13 @@
       "writer",
       "serde",
       "serde_json"
+    ],
+    "combined": [
+      "futures",
+      "race",
+      "action",
+      "serde",
+      "serde_json"
     ]
   },
   "dune": {
@@ -48,6 +76,13 @@
     ],
     "action": [
       "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "futures",
+      "race",
+      "action",
       "serde",
       "serde_json"
     ]
@@ -61,6 +96,13 @@
       "writer",
       "serde",
       "serde_json"
+    ],
+    "combined": [
+      "futures",
+      "race",
+      "action",
+      "serde",
+      "serde_json"
     ]
   },
   "fog": {
@@ -70,6 +112,13 @@
     ],
     "action": [
       "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "futures",
+      "race",
+      "action",
       "serde",
       "serde_json"
     ]
@@ -83,6 +132,13 @@
       "writer",
       "serde",
       "serde_json"
+    ],
+    "combined": [
+      "futures",
+      "race",
+      "action",
+      "serde",
+      "serde_json"
     ]
   },
   "ash": {
@@ -92,7 +148,27 @@
     "action": [
       "writer",
       "serde",
+      "serde_json",
+      "futures"
+    ],
+    "combined": [
+      "futures",
+      "race",
+      "action",
+      "serde",
       "serde_json"
+    ]
+  },
+  "direct": {
+    "race": [
+      "futures",
+      "rig-core"
+    ],
+    "action": [
+      "futures",
+      "serde",
+      "serde_json",
+      "rig-core"
     ]
   }
 }

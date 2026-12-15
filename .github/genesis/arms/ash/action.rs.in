@@ -1,5 +1,6 @@
 //! Review and resume a single support label from a host-owned byte slot.
 
+use futures::{StreamExt, stream::select_all};
 use office::{Decision, Label, Outcome, Record, Service};
 use serde::{Deserialize, Serialize};
 use venue::{Frame, Line, Route};
@@ -40,7 +41,10 @@ async fn answer(
     input: String,
     mut display: impl FnMut(&str) + Send,
 ) -> Result<String, String> {
-    let mut desk = Desk::new(route, instruction);
+    // The relay can be polled for reasons other than a provider wake. SelectAll
+    // gives even a single source its own wake queue for pending reads.
+    let gated = Route::new(move |request| select_all([route.open(request)]).boxed());
+    let mut desk = Desk::new(gated, instruction);
     desk.start(input);
     while let Some(frame) = desk.next().await {
         match frame {
