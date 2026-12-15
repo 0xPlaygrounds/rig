@@ -98,7 +98,7 @@ impl Harness for Muse {
         };
         let tools = ToolChannel::mcp(entry, calls, true);
         spawn_driver(Some("muse"), command, tools, |ends| async move {
-            let mut wire = Wire::new(ends.stdout, ends.stdin, ends.events);
+            let mut wire = Wire::new(ends.stdout, ends.stdin, ends.events, Codec::default());
             converse(&mut wire, opening, ends.controls).await
         })
     }

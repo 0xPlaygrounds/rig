@@ -26,7 +26,7 @@ use tokio::sync::oneshot;
 
 use crate::harness::{
     Event, Harness, Launch, LossyLines, Part, Running, ToolChannel, blocks, effort_wire, failure,
-    normalized, note, provider_failure, refusal, spawn_driver,
+    normalized, note, provider_failure, spawn_driver, stop_reason,
 };
 
 #[cfg(test)]
@@ -540,7 +540,7 @@ impl Reader {
             }
             Line::Result {
                 is_error,
-                stop_reason,
+                stop_reason: reason,
                 result,
                 errors,
             } => {
@@ -566,11 +566,7 @@ impl Reader {
                         false => result_failure(why),
                     })
                 } else {
-                    match stop_reason.as_deref() {
-                        Some("max_tokens") => Ok(FinishReason::Length),
-                        Some("refusal") => Err(refusal()),
-                        _ => Ok(FinishReason::Stop),
-                    }
+                    stop_reason(reason.as_deref())
                 };
                 if done.is_ok() && !self.held.is_empty() {
                     self.ended = Some(done);
