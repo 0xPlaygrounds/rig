@@ -56,7 +56,25 @@ your PR description.## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/v0.
 ### Contributors
 
 * [mateobelanger](https://github.com/mateobelanger)
+* [gold-silver-copper](https://github.com/gold-silver-copper)## [0.48.0-rc.3](https://github.com/0xPlaygrounds/rig/compare/v0.48.0-rc.2...v0.48.0-rc.3) - 2026-12-15
+
+### Added
+
+- *(agent)* show passive team activity and add native review workflows ([#3732](https://github.com/0xPlaygrounds/rig/pull/3732)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(subagents)* coordinate native workers from Rust, inspect teams and handle quota exhaustion ([#3726](https://github.com/0xPlaygrounds/rig/pull/3726)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(subagents)* [**breaking**] scope worker directories and coordinate reports across turns ([#3725](https://github.com/0xPlaygrounds/rig/pull/3725)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- [**breaking**] simplify Rig’s public type boundaries ([#3728](https://github.com/0xPlaygrounds/rig/pull/3728)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3728
+- *(gemini)* borrow encoded cache inputs and write projections directly ([#3729](https://github.com/0xPlaygrounds/rig/pull/3729)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] remove standalone Rust type aliases across Rig ([#3727](https://github.com/0xPlaygrounds/rig/pull/3727)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3727
+- [**breaking**] simplify Rig’s public API and execution model ([#3721](https://github.com/0xPlaygrounds/rig/pull/3721)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3721
+
+### Contributors
+
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+
 ## [0.48.0-rc.2](https://github.com/0xPlaygrounds/rig/compare/v0.48.0-rc.1...v0.48.0-rc.2) - 2026-12-13
 
 ### Fixed
