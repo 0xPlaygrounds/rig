@@ -1,0 +1,233 @@
+diff --git a/examples/agent_with_durable_approval/src/main.rs b/examples/agent_with_durable_approval/src/main.rs
+index 270a3ab18..5e847d1d4 100644
+--- a/examples/agent_with_durable_approval/src/main.rs
++++ b/examples/agent_with_durable_approval/src/main.rs
+@@ -6,19 +6,19 @@
+ //! reason becomes the tool result), edited (run it with new JSON arguments), or
+ //! aborted (stop the run).
+ //!
+-//! The gate fails closed: empty or unknown input denies, and closed stdin aborts.
++//! An empty or unknown choice denies. EOF at the choice prompt aborts.
+ //! It is a UX step, not a security boundary, so enforce authorization in the tool.
+ //! Requires `OPENAI_API_KEY`. Run with `cargo run -p agent_with_durable_approval`.
+
+ use anyhow::Result;
+-use rig::agent::InvalidToolCallAction;
+ use rig::completion::CompletionRequest;
+ use rig::providers::openai::{self, OpenAI};
+-use rig::run::{AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall, TurnPolicy};
+-use rig::tool::{Tool, ToolResult, ToolSet};
++use rig::run::{
++    AgentRun, AgentRunStep, ExecCall, ModelTurn, ModelTurnOutcome, PendingToolCall, TurnPolicy,
++};
++use rig::tool::{Tool, ToolContext, ToolResult, ToolSet};
+ use serde::Deserialize;
+-use serde_json::json;
+-use std::collections::BTreeSet;
++use serde_json::{Value, json};
+
+ // ---------------------------------------------------------------------------
+ // One read-only tool and one side-effecting tool worth gating.
+@@ -111,31 +111,58 @@ async fn ask(prompt: &str) -> Option<String> {
+     use std::io::Write;
+     print!("{prompt}");
+     let _ = std::io::stdout().flush();
+-    let line = tokio::task::spawn_blocking(|| {
++    tokio::task::spawn_blocking(|| {
+         let mut line = String::new();
+         match std::io::stdin().read_line(&mut line) {
+             Ok(0) | Err(_) => None,
+-            Ok(_) => Some(line),
++            Ok(_) => Some(line.trim().to_owned()),
+         }
+     })
+     .await
+-    .ok()
+-    .flatten()?;
+-    Some(line.trim().to_ascii_lowercase())
++    .ok()?
++}
++
++// None aborts the run. Only the choice is case insensitive.
++async fn review(call: &ExecCall, tools: &ToolSet) -> Option<ToolResult> {
++    let name = call.name();
++    let args = call.arguments().to_string();
++    println!("\n⏸  approval required: {name}({args})");
++    let choice = ask("     [a]pprove / [d]eny / [e]dit args / a[b]ort? ").await?;
++    let args = match choice.to_ascii_lowercase().as_str() {
++        "a" | "approve" => args,
++        "e" | "edit" => {
++            let edited = ask("     replacement JSON args (single line): ").await;
++            let Some(Ok(value)) = edited.as_deref().map(serde_json::from_str::<Value>) else {
++                println!("     ! no valid JSON; denying instead");
++                return Some(ToolResult::skipped(
++                    "denied: the reviewer supplied no valid JSON to edit with",
++                ));
++            };
++            value.to_string()
++        }
++        "d" | "deny" => {
++            let reason = ask("     reason (shown to the model): ")
++                .await
++                .filter(|r| !r.is_empty())
++                .unwrap_or_else(|| "denied by the human reviewer".to_string());
++            return Some(ToolResult::skipped(reason));
++        }
++        "b" | "abort" => return None,
++        _ => return Some(ToolResult::skipped("denied: no clear approval given")),
++    };
++    Some(tools.execute(name, args, &mut ToolContext::new()).await)
+ }
+
+ #[tokio::main]
+ async fn main() -> Result<()> {
+-    // A serializable `AgentRun` is a sans-IO protocol primitive. This example
+-    // intentionally supplies raw model transport and tool dispatch explicitly;
+-    // configured `Agent` execution instead always goes through `AgentBuilder<Running>`.
+     let model = OpenAI::from_env()?.completion(openai::GPT_4O);
+     let preamble = "You are a banking assistant. Use the tools to carry out the user's request. \
+                     Call one tool at a time.";
+     let mut tools = ToolSet::default();
+     tools.add_tool(GetBalance);
+     tools.add_tool(TransferFunds);
+-    let tool_definitions = tools.tool_definitions();
++    // Every turn advertises the entire fixed registry without forcing a choice.
++    let policy = TurnPolicy::new(tools.names().map(str::to_owned).collect(), None, None)?;
+
+     let prompt = "Check the balance of account A-1, then transfer $500 to account B-2.";
+     println!("User: {prompt}");
+@@ -154,114 +181,44 @@ async fn main() -> Result<()> {
+                 turn,
+             } => {
+                 println!("\n→ model call #{turn}");
+-                let response = model
+-                    .call(
+-                        CompletionRequest::new(prompt)
+-                            .messages(history)
+-                            .preamble(preamble.to_string())
+-                            .tools(tool_definitions.clone()),
+-                    )
+-                    .await?;
+-                let tool_names: BTreeSet<String> = tool_definitions
+-                    .iter()
+-                    .map(|def| def.name.to_string())
+-                    .collect();
+-                let mut outcome = run.model_response(ModelTurn::from_response(
+-                    response,
+-                    TurnPolicy::new(tool_names, None, None)?,
+-                ))?;
+-                while let ModelTurnOutcome::NeedsResolution(context) = outcome {
++                let request = CompletionRequest::new(prompt)
++                    .messages(history)
++                    .preamble(preamble)
++                    .tools(tools.tool_definitions());
++                let reply = ModelTurn::from_response(model.call(request).await?, policy.clone());
++                if let ModelTurnOutcome::NeedsResolution(context) = run.model_response(reply)? {
+                     eprintln!("model called unknown tool `{}`", context.tool_name);
+-                    outcome = run.resolve_invalid_tool_call(InvalidToolCallAction::fail())?;
++                    run.resolve_unhandled_invalid_tool_call()?;
+                 }
+             }
+
+             AgentRunStep::CallTools { .. } => {
+-                // DURABLE PAUSE. Persist the whole run, then reconstruct it from
+-                // the file before deciding. The write→reload boundary below could
+-                // be a separate process / request / much later — the resumed run
+-                // re-emits the pending tool calls purely from serialized state.
++                // Review only tickets reissued from the trusted checkpoint.
+                 std::fs::write(&state_path, serde_json::to_vec_pretty(&run)?)?;
+                 println!("\n💾 run suspended to {}", state_path.display());
+
+-                // ----- imagine the process exits here and resumes later -----
+-
+-                let mut resumed: AgentRun = serde_json::from_slice(&std::fs::read(&state_path)?)?;
+-                let AgentRunStep::CallTools { calls } = resumed.next_step()? else {
++                run = serde_json::from_slice(&std::fs::read(&state_path)?)?;
++                let AgentRunStep::CallTools { calls } = run.next_step()? else {
+                     anyhow::bail!("resumed run must re-emit the pending tool calls");
+                 };
+
+                 for call in calls {
+-                    let call = match call {
+-                        PendingToolCall::Execute(call) => call,
+-                        // Arguments that are not a JSON object never run: the
+-                        // run tells the model to call again.
+-                        PendingToolCall::Malformed(call) => {
+-                            resumed.answer(call.answer(None))?;
+-                            continue;
+-                        }
+-                        other => anyhow::bail!("unsupported pending call {other:?}"),
+-                    };
+-                    let name = call.name().clone();
+-                    let args = call.arguments().to_string();
+-
+-                    println!("\n⏸  approval required: {name}({args})");
+-                    let result = match ask("     [a]pprove / [d]eny / [e]dit args / a[b]ort? ")
+-                        .await
+-                        .as_deref()
+-                    {
+-                        Some("a") | Some("approve") => {
+-                            tools
+-                                .execute(&name, args, &mut rig::tool::ToolContext::new())
+-                                .await
+-                        }
+-                        Some("e") | Some("edit") => {
+-                            let edited = ask("     replacement JSON args (single line): ").await;
+-                            match edited
+-                                .as_deref()
+-                                .map(serde_json::from_str::<serde_json::Value>)
+-                            {
+-                                Some(Ok(value)) => {
+-                                    tools
+-                                        .execute(
+-                                            &name,
+-                                            value.to_string(),
+-                                            &mut rig::tool::ToolContext::new(),
+-                                        )
+-                                        .await
+-                                }
+-                                _ => {
+-                                    println!("     ! no valid JSON; denying instead");
+-                                    ToolResult::skipped(
+-                                        "denied: the reviewer supplied no valid JSON to edit with",
+-                                    )
+-                                }
+-                            }
+-                        }
+-                        // Abort on explicit request or closed stdin (None): fail-closed.
+-                        Some("b") | Some("abort") | None => {
+-                            let _ = std::fs::remove_file(&state_path);
+-                            println!("\nrun aborted by the reviewer");
+-                            return Ok(());
+-                        }
+-                        // Deny / empty / unknown: fail-closed; the reason reaches the model.
+-                        other => {
+-                            let reason = if matches!(other, Some("d") | Some("deny")) {
+-                                ask("     reason (shown to the model): ")
+-                                    .await
+-                                    .filter(|r| !r.is_empty())
+-                                    .unwrap_or_else(|| "denied by the human reviewer".to_string())
+-                            } else {
+-                                "denied: no clear approval given".to_string()
++                    let answer = match call {
++                        PendingToolCall::Execute(call) => {
++                            let Some(result) = review(&call, &tools).await else {
++                                let _ = std::fs::remove_file(&state_path);
++                                println!("\nrun aborted by the reviewer");
++                                return Ok(());
+                             };
+-                            ToolResult::skipped(reason)
++                            call.answer(result)
+                         }
++                        PendingToolCall::Malformed(call) => call.answer(None),
++                        other => anyhow::bail!("unsupported pending call {other:?}"),
+                     };
+-                    resumed.answer(call.answer(result))?;
++                    run.answer(answer)?;
+                 }
+
+                 let _ = std::fs::remove_file(&state_path);
+-                run = resumed;
+             }
+
+             AgentRunStep::Done(response) => {
