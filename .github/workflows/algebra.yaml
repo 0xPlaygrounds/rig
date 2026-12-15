@@ -65,9 +65,9 @@ jobs:
             grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/out/partial.log" || fail=1
             cp "$src/native-prefix.rs.in" crates/rig-core/tests/native_prefix.rs
             cargo test --locked -p rig-core --features kit,test-utils --test native_prefix 2>&1 | tee "$RUNNER_TEMP/out/native-prefix.log" || fail=1
-            cargo test --locked --no-fail-fast -p rig-cassette -p rig-memory -p rig-agent --features rig-agent/derive,rig-agent/test-utils --lib -- kept_stream_replay_ a_fork_of_a_retired_agent ignoring_the_first_to_end a_checkpoint_keeps_held_arguments 2>&1 | tee "$RUNNER_TEMP/out/obligations.log" || fail=1
-            for probe in kept_stream_replay_does_not kept_stream_replay_distinguishes a_fork_of_a_retired_agent ignoring_the_first_to_end a_checkpoint_keeps_held_arguments; do
-              grep -F "$probe" "$RUNNER_TEMP/out/obligations.log" || fail=1
+            cargo test --locked --no-fail-fast -p rig-cassette -p rig-memory -p rig-agent --features rig-agent/derive,rig-agent/test-utils --lib -- kept_stream_replay_ a_fork_of_a_retired_agent ignoring_the_first_to_end a_checkpoint_keeps_held_arguments repeated_id_read_ahead_keeps 2>&1 | tee "$RUNNER_TEMP/out/obligations.log" || fail=1
+            for probe in kept_stream_replay_does_not kept_stream_replay_distinguishes a_fork_of_a_retired_agent ignoring_the_first_to_end a_checkpoint_keeps_held_arguments repeated_id_read_ahead_keeps; do
+              grep -E "^test .*${probe}.* \.\.\. ok$" "$RUNNER_TEMP/out/obligations.log" || fail=1
             done
           fi
           cargo test --locked --no-fail-fast -p rig-core --features kit,test-utils --lib conversation::pairing::tests:: 2>&1 | tee "$RUNNER_TEMP/out/pairing.log" || fail=1
