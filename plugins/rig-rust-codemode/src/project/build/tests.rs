@@ -24,10 +24,9 @@ fn a_split_artifact_survives_interleaved_diagnostics_and_eof() {
         artifacts.push(OutputLine::Out(chunk.to_vec()), &mut emit);
         artifacts.push(OutputLine::Err(b"warning\n".to_vec()), &mut emit);
     }
-    artifacts.flush(&mut emit);
     assert_eq!(
-        artifacts.executable(),
-        Ok(Path::new("/target/platform/debug/program-0"))
+        artifacts.finish(&mut emit),
+        Ok(PathBuf::from("/target/platform/debug/program-0"))
     );
     assert_eq!(visible.len(), 2);
     assert!(
@@ -37,23 +36,51 @@ fn a_split_artifact_survives_interleaved_diagnostics_and_eof() {
     );
 }
 
+fn select(events: impl IntoIterator<Item = Value>) -> Result<PathBuf, &'static str> {
+    let mut artifacts = Artifacts::new(Path::new(MANIFEST), "program-0");
+    for event in events {
+        artifacts.push(
+            OutputLine::Out(format!("{event}\n").into_bytes()),
+            &mut |_| {},
+        );
+    }
+    artifacts.finish(&mut |_| {})
+}
+
 #[test]
 fn selection_ignores_other_packages_and_rejects_ambiguity_in_either_order() {
-    for (first, second) in [("one", "two"), ("two", "one")] {
-        let mut artifacts = Artifacts::new(Path::new(MANIFEST), "program-0");
-        let mut send = |event: Value| {
-            let line = OutputLine::Out(format!("{event}\n").into_bytes());
-            artifacts.push(line, &mut |_| {});
-            artifacts.executable().map(Path::to_path_buf)
-        };
-        assert!(send(artifact("/dependency/Cargo.toml", "bin", "unrelated")).is_err());
-        assert!(send(artifact(MANIFEST, "lib", "library")).is_err());
-        for _ in 0..2 {
-            assert_eq!(
-                send(artifact(MANIFEST, "bin", first)),
-                Ok(PathBuf::from(first))
-            );
-        }
-        assert!(send(artifact(MANIFEST, "bin", second)).is_err_and(|e| e.contains("multiple")));
+    let other = artifact("/dependency/Cargo.toml", "bin", "unrelated");
+    let library = artifact(MANIFEST, "lib", "library");
+    assert!(select([other.clone(), library.clone()]).is_err());
+    let ours = artifact(MANIFEST, "bin", "one");
+    assert_eq!(
+        select([other, ours.clone(), library, ours]),
+        Ok(PathBuf::from("one"))
+    );
+    for order in [["one", "two", "one"], ["two", "one", "two"]] {
+        let result = select(order.map(|path| artifact(MANIFEST, "bin", path)));
+        assert!(result.is_err_and(|e| e.contains("multiple")));
     }
+}
+
+#[test]
+fn non_artifacts_cannot_choose_a_program_or_swallow_plain_diagnostics() {
+    let mut artifacts = Artifacts::new(Path::new(MANIFEST), "program-0");
+    let mut visible = Vec::new();
+    let mut emit = |line| visible.push(line);
+    for line in [
+        r#"{"reason":"build-finished","success":true}"#,
+        r#"{"reason":"compiler-artifact","executable":"no-target"}"#,
+        "wrapper diagnostic",
+    ] {
+        artifacts.push(OutputLine::Out(format!("{line}\n").into_bytes()), &mut emit);
+    }
+    assert!(artifacts.finish(&mut emit).is_err());
+    assert_eq!(visible.len(), 2);
+    assert!(visible.iter().any(|line| line.text().contains("no-target")));
+    assert!(
+        visible
+            .iter()
+            .any(|line| line.text().contains("wrapper diagnostic"))
+    );
 }

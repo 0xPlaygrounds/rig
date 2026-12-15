@@ -163,12 +163,13 @@ fn reap(runs: &Path) {
 }
 
 impl Slot {
+    /// Prepare this package and return the manifest Cargo must build and report.
     fn write(
         &self,
         code: &str,
         dependencies: &BTreeMap<String, Value>,
         cwd: &Path,
-    ) -> Result<(), ToolExecutionError> {
+    ) -> Result<PathBuf, ToolExecutionError> {
         let manifest = manifest(&self.name, &self.guest, dependencies, cwd)
             .map_err(ToolExecutionError::invalid_args)?;
         let path = self.dir.join("Cargo.toml");
@@ -180,13 +181,13 @@ impl Slot {
             {
                 return Err(prepare_error(error));
             }
-            fs::write(path, manifest).map_err(prepare_error)?;
+            fs::write(&path, manifest).map_err(prepare_error)?;
         }
         let source = self.dir.join("src/main.rs");
         if !has_contents(&source, code)? {
             fs::write(source, code).map_err(prepare_error)?;
         }
-        Ok(())
+        path.canonicalize().map_err(prepare_error)
     }
 }
 

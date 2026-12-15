@@ -1,7 +1,7 @@
 //! Cargo's build event stream for an inline program. Direct Cargo calls
 //! return the command's own output without interpreting it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -30,12 +30,7 @@ impl Project {
         };
         rig_tools::blocking(move || {
             let cwd = shell.launcher.cwd.as_deref().unwrap_or(Path::new("."));
-            slot.write(&code, &dependencies, cwd)?;
-            let manifest = slot
-                .dir
-                .join("Cargo.toml")
-                .canonicalize()
-                .map_err(prepare_error)?;
+            let manifest = slot.write(&code, &dependencies, cwd)?;
             let args = [
                 OsStr::new("build"),
                 OsStr::new("--quiet"),
@@ -52,14 +47,13 @@ impl Project {
                 .map_err(|error| {
                     ToolExecutionError::other(format!("Could not run cargo: {error}"))
                 })?;
-            let mut artifacts = Artifacts::new(&manifest, &slot.name);
-            let (ended, diagnostics) = shell.capture(|emit| {
+            let ((ended, binary), diagnostics) = shell.capture(|emit| {
+                let mut artifacts = Artifacts::new(&manifest, &slot.name);
                 let end = cargo.run(None, |line| {
                     artifacts.push(line, emit);
                     true
                 });
-                artifacts.flush(emit);
-                end
+                (end, artifacts.finish(emit))
             });
             let ended = ended.map_err(|error| {
                 ToolExecutionError::other(format!(
@@ -72,10 +66,9 @@ impl Project {
                     "The program did not build:\n{diagnostics}"
                 )));
             }
-            let binary = artifacts
-                .executable()
-                .map_err(|why| ToolExecutionError::other(format!("{why}\n{diagnostics}")))?;
-            let launched = self.launch(binary).map_err(|error| {
+            let binary =
+                binary.map_err(|why| ToolExecutionError::other(format!("{why}\n{diagnostics}")))?;
+            let launched = self.launch(&binary).map_err(|error| {
                 ToolExecutionError::other(format!(
                     "Could not copy the program to run: {error}\n{diagnostics}"
                 ))
@@ -86,16 +79,14 @@ impl Project {
     }
 }
 
+// Project only the fields we consume. An internally tagged enum would first
+// buffer the rest of the record, including every dependency feature and file.
 #[derive(Deserialize)]
-#[serde(tag = "reason", rename_all = "kebab-case")]
-enum Event {
-    CompilerArtifact {
-        manifest_path: PathBuf,
-        target: Target,
-        executable: Option<PathBuf>,
-    },
-    #[serde(other)]
-    Other,
+struct Event {
+    reason: String,
+    manifest_path: Option<PathBuf>,
+    target: Option<Target>,
+    executable: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -110,7 +101,7 @@ struct Artifacts<'a> {
     manifest: &'a Path,
     name: &'a str,
     partial: Vec<u8>,
-    programs: BTreeSet<PathBuf>,
+    program: Result<Option<PathBuf>, &'static str>,
 }
 
 impl<'a> Artifacts<'a> {
@@ -119,7 +110,7 @@ impl<'a> Artifacts<'a> {
             manifest,
             name,
             partial: Vec::new(),
-            programs: BTreeSet::new(),
+            program: Ok(None),
         }
     }
 
@@ -142,32 +133,35 @@ impl<'a> Artifacts<'a> {
             return;
         }
         let bytes = std::mem::take(&mut self.partial);
-        match serde_json::from_slice(&bytes) {
-            Ok(Event::CompilerArtifact {
-                manifest_path,
-                target,
-                executable: Some(path),
-            }) if manifest_path == self.manifest
-                && target.name == self.name
-                && target.kind.iter().any(|k| k == "bin") =>
-            {
-                self.programs.insert(path);
+        let Ok(event) = serde_json::from_slice::<Event>(&bytes) else {
+            return emit(OutputLine::Out(bytes));
+        };
+        if event.reason != "compiler-artifact" {
+            return;
+        }
+        let (Some(manifest), Some(target)) = (event.manifest_path, event.target) else {
+            return emit(OutputLine::Out(bytes));
+        };
+        if manifest != self.manifest
+            || target.name != self.name
+            || !target.kind.iter().any(|k| k == "bin")
+        {
+            return;
+        }
+        match (&self.program, event.executable) {
+            (Ok(None), Some(path)) => self.program = Ok(Some(path)),
+            (Ok(Some(first)), Some(path)) if *first != path => {
+                self.program = Err(
+                    "cargo reported multiple executables for the inline program; select a single build target or use `cargo` with `--target`",
+                );
             }
-            Ok(_) => {}
-            Err(_) => emit(OutputLine::Out(bytes)),
+            _ => {}
         }
     }
 
-    fn executable(&self) -> Result<&Path, &'static str> {
-        if self.programs.len() > 1 {
-            return Err(
-                "cargo reported multiple executables for the inline program; select a single build target or use `cargo` with `--target`",
-            );
-        }
-        self.programs
-            .first()
-            .map(PathBuf::as_path)
-            .ok_or("cargo reported no program")
+    fn finish(mut self, emit: &mut dyn FnMut(OutputLine)) -> Result<PathBuf, &'static str> {
+        self.flush(emit);
+        self.program?.ok_or("cargo reported no program")
     }
 }
 
