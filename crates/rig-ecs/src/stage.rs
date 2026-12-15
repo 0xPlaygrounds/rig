@@ -74,14 +74,14 @@ use super::restore::{Interrupted, answer_interrupted, mark_call, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
 use super::tasks::{Running, Wake, drain_or_drop, finish};
 use super::tools::{
-    CallHandler, Footprint, InReply, Serves, ToolRequest, ToolStarts, complete_calls,
+    CallHandler, Footprint, InReply, OriginalCall, Serves, ToolRequest, ToolStarts, complete_calls,
     compute_footprints, refuse_calls,
 };
 use super::turn::{
     Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, back_off, build_requests,
     carry_on_called, commit_replies, commit_turn_calls, end_turns, feed, is_reply_call,
-    judge_failures, keeps_settled, model_pool, route_calls, skip_steered, stop_calls,
-    stream_partials, stream_reply, wait_in_order, write_unstreamed,
+    judge_failures, keeps_settled, model_pool, replacement_slots, route_calls, skip_steered,
+    stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
 };
 
 /// One pass over the stages. Plugins add their systems to it in a
@@ -528,8 +528,9 @@ pub struct Holds(Vec<Entity>);
 /// effects may name one successor: a retry is
 /// `commands.spawn(retry).add_related::<SupersededBy>(&[call])`, and each
 /// loser of a race gets `insert(SupersededBy(winner))`. A successor without
-/// an [`InReply`] takes that of the call it supersedes, so it answers in
-/// the call's place. With several, it takes the first one's.
+/// an [`InReply`] inherits the first predecessor's position for attribution.
+/// A tool that may make changes marks each original reply position it
+/// answers at Start. Link replacements before dispatch.
 #[derive(Component, Reflect, Debug)]
 #[component(on_add = superseded)]
 #[reflect(Component)]
@@ -1343,8 +1344,8 @@ fn start(
         })
         .collect();
     ready.sort_unstable_by_key(|item| item.effect.id());
-    // Before an effect that may change something starts, the reply that
-    // asked for it and, for a call of a reply, the call's mark are written
+    // Before an effect that may change something starts, the reply and
+    // a mark for each original call this effect answers are written
     // to the store (not yet synced to disk). When they cannot be, no such
     // effect starts: a restart could not tell that it may have run. An
     // effect of no reply has no place to mark, but it too waits for that
@@ -1355,12 +1356,34 @@ fn start(
         .peekable();
     let mut unsaved = None;
     if changing.peek().is_some() {
+        let tools = changing.filter(|item| item.tool.is_some());
+        let replacements = replacement_slots(
+            tools
+                .clone()
+                .filter(|item| item.supersedes)
+                .map(|item| item.entity),
+            &turns,
+            &replies,
+        );
         let mut conversations = saving.p1();
-        for item in changing {
-            if let (Some(agent), Some(tool), Some(at)) = (item.agent, item.tool, item.in_reply)
-                && let Ok(mut conversation) = conversations.get_mut(agent.0)
+        let mut mark = |agent, original: &OriginalCall| {
+            if let Ok(mut conversation) = conversations.get_mut(agent) {
+                mark_call(&mut conversation, original, None);
+            }
+        };
+        // Keep effect order even when one winner answers several slots.
+        for item in tools {
+            if let Some(slots) = replacements.get(&item.entity) {
+                for &(agent, original) in slots {
+                    mark(agent, original);
+                }
+            } else if let Some(original) = item.original
+                && let Some((&TurnOf(agent), state, _, _)) =
+                    item.of.and_then(|of| turns.get(of.0).ok())
+                && state.reply.is_some()
+                && state.reply == item.effect.parent
             {
-                mark_call(&mut conversation, (&tool.call.id, at.at()), None);
+                mark(agent, original);
             }
         }
         if let Some(agent) = saving.p0().save() {
@@ -1507,7 +1530,8 @@ struct StartItem {
     decision: &'static Decision,
     request: Option<&'static EffectRequest>,
     tool: Option<&'static ToolRequest>,
-    in_reply: Option<&'static InReply>,
+    original: Option<&'static OriginalCall>,
+    supersedes: Has<Supersedes>,
     model: Option<&'static mut ModelRequest>,
     adapted: Option<&'static Adapted>,
     message: Has<Incoming>,

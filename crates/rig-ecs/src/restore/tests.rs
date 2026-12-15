@@ -1618,6 +1618,125 @@ fn each_write_sharing_an_id_that_a_crash_cut_short_is_answered_as_interrupted() 
     assert!(!said.contains("Not run"), "{said}");
 }
 
+/// Restarts from just the log visible to the writer when it was invoked.
+fn check_writer_restart(asked: &[(&str, &str)], resume: bool, configure: impl FnOnce(&mut App)) {
+    use crate::stage::Admitted;
+    use crate::tools::{InReply, ToolCalled, ToolOptions};
+
+    let mut events: Vec<_> = asked
+        .iter()
+        .map(|&(id, name)| MockStreamEvent::tool_call(id, name, serde_json::json!({})))
+        .collect();
+    events.push(MockStreamEvent::final_response_with_default_usage());
+    let model = Model::from_stream_turns([events]);
+    let cut = MemoryStore::default();
+    let snapshot = cut.clone();
+    let write = move |called: On<ToolCalled<Value>>, store: Res<SessionStore>| {
+        assert_eq!(called.tool_call.id, CallId::from_wire("writer"));
+        let id = &called.agent_id.0;
+        let log = store.0.read_log(id);
+        assert!(log.is_ok_and(|bytes| snapshot.append_log(id, 0, &bytes).is_ok()));
+    };
+    let mut live = tools_app(&MemoryStore::default(), &model, |app| {
+        let options = ToolOptions {
+            footprint: Some(Touches::Writes(Scope::Anything)),
+        };
+        app.add_tool(Peek)
+            .add_open_tool("wait", "Write and wait.", options, write);
+        configure(app);
+    });
+    if let Some(agent) = first_agent(&mut live) {
+        live.world_mut()
+            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    }
+    let invoked = |_: &World| cut.logs().is_ok_and(|logs| !logs.is_empty());
+    assert!(run_until(&mut live, invoked));
+    drop(live);
+
+    #[derive(Resource, Default)]
+    struct Resumed(Vec<(CallRef, CallId)>);
+
+    let note = |calls: Query<(&InReply, &ToolRequest, Option<&Interrupted>), Added<Admitted>>,
+                mut resumed: ResMut<Resumed>| {
+        for (at, request, interrupted) in &calls {
+            assert!(matches!(interrupted, Some(Interrupted::Started)));
+            resumed.0.push((at.at(), request.call.id.clone()));
+        }
+    };
+    let session = rig_memory::Session::read(&cut).ok();
+    let marked: Vec<_> = session
+        .iter()
+        .flat_map(|s| &s.agents)
+        .flat_map(|agent| super::marks(&agent.conversation))
+        .filter_map(|(_, mark)| match mark {
+            super::CallMark::Started { at: Some(at), call } => Some((at, call)),
+            _ => None,
+        })
+        .collect();
+    let (mut app, said, _) = restart_after(cut, |app| {
+        app.add_tool(Peek)
+            .init_resource::<Resumed>()
+            .add_systems(AgentPass, note.in_set(Stage::Prepare));
+        if resume {
+            app.add_systems(AgentPass, carry_on.in_set(Stage::Gate));
+        }
+    });
+    assert!(app.world().resource::<Gated>().0.is_empty());
+    let ended = app.world().resource::<Ended>().0.as_slice();
+    assert!(matches!(
+        (resume, ended),
+        (true, [TurnOutcome::Answered(_)]) | (false, [TurnOutcome::Stopped(_)])
+    ));
+    let mut resumed = app.world_mut().resource_mut::<Resumed>();
+    resumed.0.sort_by_key(|(at, _)| *at);
+    assert_eq!(resumed.0, marked);
+    assert_eq!(marked.len(), asked.len());
+    for (index, ((at, id), &(expected, _))) in marked.iter().zip(asked).enumerate() {
+        assert_eq!(usize::try_from(at.index).ok(), Some(index));
+        assert_eq!(id, &CallId::from_wire(expected));
+    }
+    assert_eq!(said.matches(&interrupted()).count(), asked.len(), "{said}");
+}
+
+#[test]
+fn one_writer_replacing_two_reads_marks_both_original_calls_before_dispatch() {
+    fn replace(
+        calls: Query<(Entity, &CallOf, &ForAgent), (ReadyToStart, With<ToolRequest>)>,
+        mut commands: Commands,
+    ) {
+        let mut calls = calls.iter();
+        let (Some((a, &CallOf(turn), &ForAgent(agent))), Some((b, ..))) =
+            (calls.next(), calls.next())
+        else {
+            return;
+        };
+        let Ok(name) = ToolName::new("wait") else {
+            return;
+        };
+        let call = ToolCall::from_wire("writer", ToolFunction::new(name, serde_json::json!({})));
+        commands
+            .spawn((ToolRequest { call }, CallOf(turn), ForAgent(agent)))
+            .add_related::<SupersededBy>(&[a, b]);
+    }
+    for resume in [false, true] {
+        check_writer_restart(&[("first", "look"), ("second", "peek")], resume, |app| {
+            app.add_systems(AgentPass, replace.in_set(Stage::Gate));
+        });
+    }
+}
+
+#[test]
+fn a_writer_renamed_in_prepare_marks_the_original_call_before_dispatch() {
+    fn rename(mut calls: Query<&mut ToolRequest, Added<crate::stage::Admitted>>) {
+        for mut request in &mut calls {
+            request.call.id = CallId::from_wire("writer");
+        }
+    }
+    check_writer_restart(&[("original", "wait")], false, |app| {
+        app.add_systems(AgentPass, rename.in_set(PrepareSystems::Edit));
+    });
+}
+
 /// Keeps every message a turn did not send in the inbox.
 fn keep_unsent(unsent: Query<Entity, Added<Unsent>>, mut commands: Commands) {
     for message in &unsent {

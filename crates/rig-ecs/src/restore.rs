@@ -65,7 +65,7 @@ use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
 use super::stage::{Admitted, Decision, ForAgent, PendingDecision, Started};
-use super::tools::{Footprint, ToolRequest};
+use super::tools::{OriginalCall, ToolRequest};
 use super::turn::{Stopper, not_finished, turn_call};
 
 /// The kind of the aside that marks a call that may change something from
@@ -144,32 +144,88 @@ fn reconcile_marks(
         .map(move |i| Some(marks.get_mut(i?)?.take()?.1))
 }
 
-/// Writes a fresh start mark after the last entry, or settles a call in
-/// place. An already settled call needs neither a rewrite nor its facts.
+/// Settles distinct originals in reply order. Only the first valid mark at
+/// each position counts. Drop settled positions before asking for any facts.
+pub(crate) fn settle_calls<'a, F: Fn() -> (ToolResult, ToolResultContext)>(
+    conversation: Mut<'_, Conversation>,
+    calls: impl Iterator<Item = (&'a OriginalCall, F)> + Clone,
+) {
+    let mut probe = calls.clone();
+    let Some((first, answer)) = probe.next() else {
+        return;
+    };
+    let conversation = conversation.into_inner();
+    if probe.next().is_none() {
+        return mark_call(conversation, first, Some(&answer));
+    }
+    let mut owed: HashMap<_, _> = calls.clone().map(|(call, _)| (call.at, None)).collect();
+    let mut missing = owed.len();
+    for (id, mark) in marks(conversation) {
+        let Some(at) = mark.slot().1 else { continue };
+        let Some(slot) = owed.get_mut(&at).filter(|slot| slot.is_none()) else {
+            continue;
+        };
+        // At saturation an earlier addition may overwrite this id. Recheck it live.
+        if id.get() == u64::MAX || matches!(mark, CallMark::Started { .. }) {
+            *slot = Some(id);
+        } else {
+            owed.remove(&at);
+        }
+        missing -= 1;
+        if missing == 0 {
+            break;
+        }
+    }
+    if owed.is_empty() {
+        return;
+    }
+    for (call, answer) in calls {
+        let Some(had) = owed.remove(&call.at) else {
+            continue;
+        };
+        if had.is_some_and(|id| id.get() == u64::MAX) {
+            mark_call(conversation, call, Some(&answer));
+        } else {
+            write_mark(conversation, call, Some(&answer), had);
+        }
+    }
+}
+
+/// Writes a fresh start mark after the last entry, or settles a call in place.
 pub(crate) fn mark_call(
     conversation: &mut rig_core::conversation::Conversation,
-    (call, at): (&CallId, CallRef),
+    original: &OriginalCall,
     settled: Option<&dyn Fn() -> (ToolResult, ToolResultContext)>,
 ) {
-    let had = marks(conversation).find(|(_, mark)| mark.slot().1 == Some(at));
+    let had = marks(conversation).find(|(_, mark)| mark.slot().1 == Some(original.at));
+    if settled.is_some() && matches!(had, Some((_, CallMark::Settled { .. }))) {
+        return;
+    }
+    write_mark(conversation, original, settled, had.map(|(id, _)| id));
+}
+
+fn write_mark(
+    conversation: &mut rig_core::conversation::Conversation,
+    original: &OriginalCall,
+    settled: Option<&dyn Fn() -> (ToolResult, ToolResultContext)>,
+    had: Option<AsideId>,
+) {
+    let call = original.id.clone();
+    let at = Some(original.at);
     let mark = match settled {
-        Some(_) if matches!(had, Some((_, CallMark::Settled { .. }))) => return,
         Some(answer) => {
             let (result, facts) = answer();
             CallMark::Settled {
-                call: call.clone(),
-                at: Some(at),
+                call,
+                at,
                 result,
                 facts,
             }
         }
-        None => CallMark::Started {
-            call: call.clone(),
-            at: Some(at),
-        },
+        None => CallMark::Started { call, at },
     };
     let value = serde_json::to_value(mark).unwrap_or_default();
-    if let Some((id, _)) = had
+    if let Some(id) = had
         && settled.is_some()
     {
         if let Some(aside) = conversation.aside(id).cloned() {
@@ -179,7 +235,7 @@ pub(crate) fn mark_call(
     }
     let after = conversation.entries().next_back().map(|entry| entry.id);
     let aside = Aside::new(CALL_MARK, Author::rig(), value).after(after);
-    if let Some((id, _)) = had {
+    if let Some(id) = had {
         conversation.replace_aside(id, aside);
     } else {
         conversation.add_aside(aside);
@@ -234,7 +290,7 @@ pub(crate) fn commit_results(
 /// ```
 #[derive(Component, Clone, Debug)]
 pub enum Interrupted {
-    /// It started and had no result.
+    /// This call or its replacement may have changed something and left no result.
     Started,
     /// It settled with this result while its reply still ran.
     Settled(ToolResult),
@@ -285,17 +341,16 @@ pub(crate) fn stop_restored(
 
 /// Answers each restored call still [`Interrupted`], undecided and unheld,
 /// once every gate ran, as `rig-ecs`.
-pub(crate) fn answer_interrupted(
-    mut calls: Query<(&Interrupted, Option<&Footprint>, &mut Decision), PendingDecision>,
-) {
-    for (interrupted, footprint, mut decision) in &mut calls {
+pub(crate) fn answer_interrupted(mut calls: Query<(&Interrupted, &mut Decision), PendingDecision>) {
+    for (interrupted, mut decision) in &mut calls {
         if decision.is_decided() {
             continue;
         }
         let result = match interrupted {
             Interrupted::Settled(result) => result.clone(),
             Interrupted::Started => {
-                not_finished(&StopCause::Restarted.to_string(), true, footprint)
+                // The mark is for a possible write, even if the original only reads.
+                not_finished(&StopCause::Restarted.to_string(), true, None)
             }
         };
         decision.decide(Decider::plugin("rig-ecs"), result);

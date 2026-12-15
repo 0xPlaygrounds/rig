@@ -15,7 +15,7 @@ use rig_core::completion::ToolDefinition;
 use rig_core::conversation::CallRef;
 use rig_core::effect::{EffectId, EffectKind};
 use rig_core::error::{ErrorKind, ErrorReport};
-use rig_core::message::{ToolCall, ToolName};
+use rig_core::message::{CallId, ToolCall, ToolName};
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ToolAdapter;
 use rig_core::tool::feedback::{arguments_refusal, unknown_tool_feedback};
@@ -142,6 +142,15 @@ pub struct ToolRequest {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InReply(CallRef);
 
+/// The debt to the model, independent of edits to the request. Only the
+/// original has it. Successors inherit `InReply` for attribution, not this.
+#[derive(Component, Clone)]
+#[component(immutable, clone_behavior = Ignore)]
+pub(crate) struct OriginalCall {
+    pub at: CallRef,
+    pub id: CallId,
+}
+
 /// What the kernel passes a tool call's answer through when it commits it
 /// though the call never settled, as a stop or the exit does: an answer
 /// that came this pass, a gate's decision not yet applied, or what the call
@@ -163,6 +172,10 @@ impl ToolRequest {
         agent: Entity,
     ) -> impl Bundle {
         (
+            OriginalCall {
+                at,
+                id: self.call.id.clone(),
+            },
             self,
             InReply(at),
             Effect::with_parent_id(Some(reply)),

@@ -27,6 +27,12 @@ Subagents, compaction, usage and the effect log are plugins on its public API.
 - `session_log`, `restore`: the session log in any rig-memory `Store`, the
   restore after a restart, and state kept with the session (`Saved`).
 
+Link replacement tools with `SupersededBy` before they start. One tool can
+answer several original calls. Its `InReply` names only one position. For a
+tool that may make changes, Start records each original position and call ID
+it answers. On restart a start mark without a result means the effect may
+have happened. Reconcile it before permitting another attempt.
+
 For a database-backed world, await `Replica::hydrate(&store)` before running the
 app, pass the replica in an `Arc` to `session_log::open_session`, and await
 `replica.drain(&store)` from the host at persistence boundaries and after the
