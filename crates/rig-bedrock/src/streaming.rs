@@ -64,21 +64,20 @@ enum Open {
 }
 
 /// Raw evidence keeps malformed payloads. Replay keeps only items the model accepts.
-#[derive(Clone, Copy, PartialEq)]
-enum Projection<'a> {
+enum Projection {
     Document,
-    Replay(Option<&'a Value>),
+    Replay(Option<Value>),
 }
 
 /// Base64 chunks must be joined as bytes. Preserve undecodable evidence in
 /// the document, but only send back the chunks that decoded.
-fn joined(chunks: &[String], projection: Projection<'_>) -> String {
+fn joined(chunks: &[String], raw: bool) -> String {
     let total: usize = chunks.iter().map(String::len).sum();
     let mut bytes = Vec::with_capacity((total / 4) * 3 + 3);
     for chunk in chunks {
         let before = bytes.len();
         if BASE64_STANDARD.decode_vec(chunk, &mut bytes).is_err() {
-            if projection == Projection::Document {
+            if raw {
                 return chunks.concat();
             }
             bytes.truncate(before);
@@ -88,11 +87,11 @@ fn joined(chunks: &[String], projection: Projection<'_>) -> String {
 }
 
 impl Open {
-    fn call(body: &Value) -> Self {
+    fn call(body: &Value, input: String) -> Self {
         Self::Call {
             hosted: body.str("type").is_some_and(|kind| kind != "tool_use"),
             fields: body.as_object().cloned().unwrap_or_default(),
-            input: String::new(),
+            input,
         }
     }
 
@@ -151,17 +150,16 @@ impl Open {
         }
     }
 
-    fn finish(self, projection: Projection<'_>) -> Option<Value> {
-        let raw = projection == Projection::Document;
-        let whole = match projection {
-            Projection::Replay(whole) => whole,
-            Projection::Document => None,
+    fn finish(self, projection: Projection) -> Option<Value> {
+        let (raw, whole) = match projection {
+            Projection::Replay(whole) => (false, whole),
+            Projection::Document => (true, None),
         };
         Some(match self {
             Self::Text { text, citations } if citations.is_empty() => {
                 return raw.then(|| field("text", text));
             }
-            Self::Text { text, citations } => whole.cloned().unwrap_or_else(|| {
+            Self::Text { text, citations } => whole.unwrap_or_else(|| {
                 let content = vec![field("text", text)];
                 let fields = crate::request::object([
                     ("content", Value::Array(content)),
@@ -172,8 +170,8 @@ impl Open {
             Self::Reasoning {
                 redacted: Some(chunks),
                 ..
-            } if !raw || !chunks.is_empty() => whole.cloned().unwrap_or_else(|| {
-                let redacted = joined(&chunks, projection);
+            } if !raw || !chunks.is_empty() => whole.unwrap_or_else(|| {
+                let redacted = joined(&chunks, raw);
                 field("reasoningContent", field("redactedContent", redacted))
             }),
             Self::Reasoning {
@@ -183,7 +181,7 @@ impl Open {
                     return None;
                 }
                 if let Some(block) = whole {
-                    return Some(block.clone());
+                    return Some(block);
                 }
                 let reasoning = crate::request::object([
                     ("text", text.into()),
@@ -217,10 +215,7 @@ impl Open {
             }
             Self::RawImage { mut fields, chunks } => {
                 if !chunks.is_empty() {
-                    fields.insert(
-                        "source".to_owned(),
-                        field("bytes", joined(&chunks, projection)),
-                    );
+                    fields.insert("source".to_owned(), field("bytes", joined(&chunks, raw)));
                 }
                 field("image", fields)
             }
@@ -238,13 +233,18 @@ pub struct StreamState {
 }
 
 /// Wrap an assembled field without serializing its subtree again.
-fn field(key: impl Into<String>, value: impl Into<Value>) -> Value {
+pub(crate) fn field(key: impl Into<String>, value: impl Into<Value>) -> Value {
     Value::Object(Map::from_iter([(key.into(), value.into())]))
 }
 
 /// The one key of a Converse union and its value.
 fn member(value: &Value) -> Option<(&str, &Value)> {
     let (key, value) = value.as_object()?.iter().next()?;
+    Some((key.as_str(), value))
+}
+
+fn member_mut(value: &mut Value) -> Option<(&str, &mut Value)> {
+    let (key, value) = value.as_object_mut()?.iter_mut().next()?;
     Some((key.as_str(), value))
 }
 
@@ -259,9 +259,10 @@ impl StreamState {
         &mut self,
         out: &mut Out<'_, Completion>,
         index: usize,
-        start: &Value,
+        start: &mut Value,
+        whole: bool,
     ) -> Result<(), ProviderError> {
-        let Some((kind, body)) = member(start) else {
+        let Some((kind, body)) = member_mut(start) else {
             return Ok(());
         };
         let open = match kind {
@@ -269,10 +270,20 @@ impl StreamState {
             // any other type is a hosted tool's use. A call that never names
             // its tool is dropped at its end, since nothing can answer it.
             "toolUse" => {
-                let call = Open::call(body);
-                if matches!(call, Open::Call { hosted: true, .. }) {
-                    out.open(index, Block::Opaque { replay: true }, start.clone())?;
+                // Parse the input last, as on a streamed call. A streamed
+                // start's input is only a placeholder.
+                let input = if whole && let Value::Object(fields) = body {
+                    remove_preserving_order(fields, "input").map(|input| input.to_string())
                 } else {
+                    None
+                };
+                let call = Open::call(body, input.unwrap_or_default());
+                if let Open::Call {
+                    hosted: false,
+                    input,
+                    ..
+                } = &call
+                {
                     out.fragment(
                         Some(index),
                         CallFragment {
@@ -281,6 +292,9 @@ impl StreamState {
                             arguments: None,
                         },
                     )?;
+                    out.push(index, input)?;
+                } else {
+                    out.open(index, Block::Opaque { replay: true }, start.take())?;
                 }
                 call
             }
@@ -291,13 +305,19 @@ impl StreamState {
                     ..Image::default()
                 };
                 out.open(index, Block::Image(image), Value::Null)?;
+                if whole && let Some(bytes) = image_bytes(body) {
+                    out.push(index, bytes)?;
+                }
                 Open::Image
             }
             // An image in a format Rig does not name keeps its JSON and does
             // not replay.
             kind => {
                 let replay = kind != "image";
-                out.open(index, Block::Opaque { replay }, start.clone())?;
+                out.open(index, Block::Opaque { replay }, start.take())?;
+                if whole && !replay {
+                    skip("image");
+                }
                 Open::Opaque
             }
         };
@@ -314,8 +334,18 @@ impl StreamState {
         kind: &str,
         body: &Value,
     ) -> Result<(), ProviderError> {
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.open.entry(index) {
-            if let Some(open) = Open::implicit(kind) {
+        use std::collections::btree_map::Entry;
+        let open = match self.open.entry(index) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            // The first fragment opens an anonymous client call itself.
+            Entry::Vacant(entry) if kind == "toolUse" => {
+                entry.insert(Open::call(&Value::Null, String::new()))
+            }
+            Entry::Vacant(entry) => {
+                let Some(open) = Open::implicit(kind) else {
+                    skip(kind);
+                    return Ok(());
+                };
                 let block = if kind == "reasoningContent" {
                     Block::Reasoning {
                         redacted: body.get("redactedContent").is_some(),
@@ -324,32 +354,18 @@ impl StreamState {
                     Block::Text
                 };
                 out.open(index, block, Value::Null)?;
-                entry.insert(open);
-            } else if kind == "toolUse" {
-                self.start(out, index, &json!({ "toolUse": {} }))?;
-            } else {
-                skip(kind);
-                return Ok(());
+                entry.insert(open)
             }
-        }
-        let Some(open) = self.open.get_mut(&index) else {
-            return Ok(());
         };
         match (kind, &mut *open) {
-            ("text", Open::Text { .. }) => {
-                if let Some(chunk) = body.as_str() {
-                    out.push(index, chunk)?;
-                }
-            }
+            ("text", Open::Text { .. }) => out.push(index, body.as_str().unwrap_or_default())?,
             ("citation", Open::Text { .. }) => {
                 if let Some(cited) = citation_of(body) {
                     out.cite(index, cited);
                 }
             }
             ("reasoningContent", Open::Reasoning { .. }) => {
-                if let Some(chunk) = body.str("text") {
-                    out.push(index, chunk)?;
-                }
+                out.push(index, body.str("text").unwrap_or_default())?
             }
             ("toolUse", Open::Call { hosted, fields, .. }) => {
                 if !*hosted {
@@ -377,10 +393,7 @@ impl StreamState {
                 });
             }
             ("image", Open::Image) => {
-                if let Some(data) = image_bytes(body) {
-                    out.push(index, data)?;
-                }
-                return Ok(());
+                return out.push(index, image_bytes(body).unwrap_or_default());
             }
             _ => {
                 skip(kind);
@@ -397,7 +410,7 @@ impl StreamState {
         &mut self,
         out: &mut Out<'_, Completion>,
         index: usize,
-        whole: Option<&Value>,
+        whole: Option<Value>,
     ) -> Result<(), ProviderError> {
         let Some(open) = self.open.remove(&index) else {
             return Ok(());
@@ -411,13 +424,13 @@ impl StreamState {
     /// A whole reply, written as the events that would have streamed it.
     fn whole(
         &mut self,
-        document: &Value,
+        mut document: Value,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         let content = document
-            .at("/output/message")
-            .map_or(&[][..], |message| message.arr("content"));
-        for (index, block) in content.iter().enumerate() {
+            .pointer_mut("/output/message/content")
+            .and_then(Value::as_array_mut);
+        for (index, block) in content.into_iter().flatten().enumerate() {
             let Some((kind, body)) = member(block) else {
                 continue;
             };
@@ -433,25 +446,9 @@ impl StreamState {
                     }
                 }
                 "reasoningContent" => delta(kind, body.get("reasoningText").unwrap_or(body))?,
-                "toolUse" => {
-                    // The parsed input goes last, just as it does on a streamed call.
-                    let mut start = body.clone();
-                    let input = start
-                        .as_object_mut()
-                        .and_then(|fields| remove_preserving_order(fields, "input"));
-                    self.start(&mut out, index, &field("toolUse", start))?;
-                    let input = input.as_ref().map(Value::to_string);
-                    self.delta(&mut out, index, kind, &field("input", input))?;
-                }
-                _ => {
-                    // Opaque blocks already have their complete item.
-                    self.start(&mut out, index, block)?;
-                    if kind == "image" {
-                        self.delta(&mut out, index, kind, body)?;
-                    }
-                }
+                _ => self.start(&mut out, index, block, true)?,
             }
-            self.stop(&mut out, index, Some(block))?;
+            self.stop(&mut out, index, Some(block.take()))?;
         }
         // Unary replies count a missing usage object as zero. A stream missing
         // usage in metadata leaves the counters unreported.
@@ -574,11 +571,11 @@ impl rig_core::wire::Decoder<Completion, ConverseFrame> for StreamState {
         frame: ConverseFrame,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        let event = match frame {
-            ConverseFrame::Whole(document) => return self.whole(&document, out),
+        let mut event = match frame {
+            ConverseFrame::Whole(document) => return self.whole(document, out),
             ConverseFrame::Event(event) => event,
         };
-        let Some((kind, payload)) = member(&event) else {
+        let Some((kind, payload)) = member_mut(&mut event) else {
             return Ok(Flow::More);
         };
         let index = payload
@@ -587,8 +584,8 @@ impl rig_core::wire::Decoder<Completion, ConverseFrame> for StreamState {
             .unwrap_or(0);
         match kind {
             "contentBlockStart" => {
-                if let Some(start) = payload.get("start") {
-                    self.start(&mut out, index, start)?;
+                if let Some(start) = payload.get_mut("start") {
+                    self.start(&mut out, index, start, false)?;
                 }
             }
             "contentBlockDelta" => {

@@ -17,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::borrow::{Borrow, Cow};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[doc(hidden)]
@@ -628,26 +629,28 @@ fn nest_root_combinators(schema: &mut Value) {
         return;
     }
     let unevaluated = ROOT_UNEVALUATED.iter().any(|key| root.contains_key(*key));
-    let moved: Vec<String> = root
-        .keys()
-        .filter(|key| {
-            let key = key.as_str();
-            if unevaluated {
-                !ROOT_KEPT.contains(&key)
+    let mut nested = Map::new();
+    let mut moved = BTreeSet::new();
+    for (key, value) in std::mem::take(root) {
+        let move_key = if unevaluated {
+            !ROOT_KEPT.contains(&key.as_str())
+        } else {
+            ROOT_COMBINATORS.contains(&key.as_str()) || key == "not"
+        };
+        if move_key {
+            let token = if key.contains(['~', '/']) {
+                key.replace('~', "~0").replace('/', "~1")
             } else {
-                ROOT_COMBINATORS.contains(&key) || key == "not"
-            }
-        })
-        .cloned()
-        .collect();
+                key.clone()
+            };
+            moved.insert(token);
+            nested.insert(key, value);
+        } else {
+            root.insert(key, value);
+        }
+    }
     repoint_moved_references(root, &moved);
-    let nested: Map<String, Value> = moved
-        .into_iter()
-        .filter_map(|key| {
-            let value = remove_preserving_order(root, &key)?;
-            Some((key, value))
-        })
-        .collect();
+    repoint_moved_references(&mut nested, &moved);
     root.entry("type").or_insert_with(|| json!("object"));
     root.insert("not".to_owned(), object! { "not": nested });
 }
@@ -687,15 +690,12 @@ const SUBSCHEMA_MAP_KEYWORDS: [&str; 6] = [
 /// of it, whose `key` is in `moved` at `#/not/not/<key>/...`, where the key
 /// moves. A subschema with its own `$id` is a resource of its own, which
 /// its pointers resolve against, so it is left as written.
-fn repoint_moved_references(schema: &mut Map<String, Value>, moved: &[String]) {
+fn repoint_moved_references(schema: &mut Map<String, Value>, moved: &BTreeSet<String>) {
     for keyword in ["$ref", "$dynamicRef"] {
         if let Some(Value::String(reference)) = schema.get_mut(keyword)
             && let Some(pointer) = reference.strip_prefix("#/")
             && let Some(token) = pointer.split('/').next()
-            && moved.iter().any(|key| match key.contains(['~', '/']) {
-                true => key.replace('~', "~0").replace('/', "~1") == token,
-                false => key == token,
-            })
+            && moved.contains(token)
         {
             *reference = format!("#/not/not/{pointer}");
         }
@@ -737,19 +737,12 @@ pub(super) fn split_system(
     let mut system = Vec::new();
     let mut remaining = Vec::new();
     let mut deferred = Vec::new();
-    let mut users_left = history
-        .iter()
-        .filter(|turn| matches!(&***turn, Message::User { .. }))
-        .count();
     let mut runs = history
         .chunk_by(|_, next| matches!(&**next, Message::System { .. }))
         .peekable();
     let mut leading = 0;
     // Each turn and the system messages following it share one slot.
-    while let Some(run) = runs.next() {
-        let Some((turn, following)) = run.split_first() else {
-            continue;
-        };
+    while let Some(run @ [turn, following @ ..]) = runs.next() {
         let prompt = matches!(&**turn, Message::System { .. });
         let systems = if prompt {
             run
@@ -757,10 +750,8 @@ pub(super) fn split_system(
             remaining.push(Cow::Borrowed(&**turn));
             following
         };
-        let before_user = matches!(
-            runs.peek().and_then(|run| run.first()).map(Arc::as_ref),
-            Some(Message::User { .. })
-        );
+        let before_user =
+            matches!(runs.peek(), Some([next, ..]) if matches!(&**next, Message::User { .. }));
         let allowed = mid
             && !before_user
             && match &**turn {
@@ -773,9 +764,7 @@ pub(super) fn split_system(
                 ),
                 _ => false,
             };
-        let user = matches!(&**turn, Message::User { .. });
-        users_left -= usize::from(user);
-        if allowed && user && !deferred.is_empty() {
+        if allowed && matches!(&**turn, Message::User { .. }) && !deferred.is_empty() {
             remaining.push(Cow::Owned(Message::System {
                 content: deferred.join("\n\n"),
             }));
@@ -788,7 +777,7 @@ pub(super) fn split_system(
             if content.is_empty() {
                 continue;
             }
-            if prompt || !mid || (!allowed && users_left == 0) {
+            if prompt || !mid {
                 system.push(text(content));
                 leading += usize::from(prompt);
             } else if allowed {
@@ -798,6 +787,8 @@ pub(super) fn split_system(
             }
         }
     }
+    // Only messages with no later user slot remain. Hoist them separately.
+    system.extend(deferred.into_iter().map(text));
     (system, leading, remaining)
 }
 
@@ -1105,7 +1096,7 @@ const STRICT_FORMATS: [&str; 10] = [
 /// references need and the root's sibling keywords, which JSON Schema
 /// applies conjunctively.
 fn inline_local_root_reference(schema: &mut Value) {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     while let Some(reference) = schema.str("$ref") {
         let Some(Value::Object(mut referenced)) = reference
             .strip_prefix('#')
@@ -1278,26 +1269,24 @@ fn strict_schema(schema: Value) -> Value {
         Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind.as_str() == Some(expected)),
         _ => false,
     };
-    let alternatives = match (
-        remove_preserving_order(&mut source, "anyOf"),
-        remove_preserving_order(&mut source, "oneOf"),
-        remove_preserving_order(&mut source, "allOf"),
-    ) {
-        (Some(Value::Array(variants)), _, _) | (_, Some(Value::Array(variants)), _) => {
-            Some(("anyOf", variants))
-        }
-        (_, _, Some(Value::Array(variants))) => Some(("allOf", variants)),
-        _ => None,
-    };
-    match (alternatives, &kind) {
-        (Some((keyword, variants)), _) => {
-            let variants = variants.into_iter().map(strict_schema).collect();
-            strict.insert(keyword.into(), Value::Array(variants));
-        }
-        (None, Some(kind)) => {
-            strict.insert("type".into(), kind.clone());
-        }
-        (None, None) => {}
+    // Consume every combinator, even when a higher-priority one wins.
+    let alternatives = ["anyOf", "oneOf", "allOf"]
+        .map(|key| (key, remove_preserving_order(&mut source, key)))
+        .into_iter()
+        .find_map(|(key, value)| match value {
+            Some(Value::Array(variants)) => Some((key, variants)),
+            _ => None,
+        });
+    let object = is("object") || source.contains_key("properties");
+    let string = is("string");
+    let array = is("array");
+    let inferred = object && kind.is_none();
+    if let Some((keyword, variants)) = alternatives {
+        let keyword = if keyword == "oneOf" { "anyOf" } else { keyword };
+        let variants = variants.into_iter().map(strict_schema).collect();
+        strict.insert(keyword.into(), Value::Array(variants));
+    } else if let Some(kind) = kind {
+        strict.insert("type".into(), kind);
     }
     if let Some(Value::Array(values)) = remove_preserving_order(&mut source, "enum") {
         strict.insert("enum".into(), Value::Array(values));
@@ -1310,11 +1299,10 @@ fn strict_schema(schema: Value) -> Value {
             strict.insert(keyword.into(), Value::String(value));
         }
     }
-    let has_properties = source.contains_key("properties");
-    if kind.is_none() && has_properties {
+    if inferred {
         strict.insert("type".into(), json!("object"));
     }
-    if is("object") || has_properties {
+    if object {
         let properties = match remove_preserving_order(&mut source, "properties") {
             Some(Value::Object(properties)) => each(properties),
             _ => json!({}),
@@ -1326,9 +1314,7 @@ fn strict_schema(schema: Value) -> Value {
             strict.insert("required".into(), Value::Array(required));
         }
     }
-    if is("string")
-        && let Some(format) = remove_preserving_order(&mut source, "format")
-    {
+    if string && let Some(format) = remove_preserving_order(&mut source, "format") {
         if format
             .as_str()
             .is_some_and(|format| STRICT_FORMATS.contains(&format))
@@ -1338,7 +1324,7 @@ fn strict_schema(schema: Value) -> Value {
             source.insert("format".into(), format);
         }
     }
-    if is("array") {
+    if array {
         if let Some(items) = remove_preserving_order(&mut source, "items") {
             strict.insert("items".into(), strict_schema(items));
         }

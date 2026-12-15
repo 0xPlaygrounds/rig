@@ -231,47 +231,48 @@ fn assistant(
     family: Family,
     ids: &WireIds,
 ) -> Result<Option<Value>, EncodeError> {
-    if let AssistantContent::Opaque(opaque) = block {
-        return Ok(opaque.replay.then(|| whole_numbers(opaque.item.clone())));
-    }
     if let Replay::Item(item) = block.replay(wire, ids) {
         return Ok(Some(whole_numbers(item.into_owned())));
     }
-    Ok(match block {
-        AssistantContent::Text(text) => Some(json!({ "text": text.text })),
-        AssistantContent::ToolCall(call) => Some(json!({ "toolUse": {
+    Ok(Some(match block {
+        AssistantContent::Text(text) => json!({ "text": text.text }),
+        AssistantContent::ToolCall(call) => json!({ "toolUse": {
             "toolUseId": ids.spell(&call.id),
             "name": call.function.name.as_str(),
             "input": call.function.arguments,
-        } })),
-        // Redacted reasoning is nothing without its bytes.
-        AssistantContent::Reasoning(reasoning)
-            if reasoning.redacted || reasoning.text.trim().is_empty() =>
-        {
-            None
+        } }),
+        AssistantContent::Opaque(_) | AssistantContent::Reasoning(_) if block.is_blank() => {
+            return Ok(None);
         }
+        AssistantContent::Opaque(opaque) => whole_numbers(opaque.item.clone()),
         // Claude rejects unsigned reasoning: it goes back as text.
         AssistantContent::Reasoning(reasoning) if family == Family::Claude => {
-            Some(json!({ "text": reasoning.text }))
+            json!({ "text": reasoning.text })
         }
         AssistantContent::Reasoning(reasoning) => {
-            Some(json!({ "reasoningContent": { "reasoningText": { "text": reasoning.text } } }))
+            json!({ "reasoningContent": { "reasoningText": { "text": reasoning.text } } })
         }
-        AssistantContent::Image(image) => Some(media(Media::Image(image, Place::Assistant))?),
-        AssistantContent::Opaque(_) => None,
+        AssistantContent::Image(image) => media(Media::Image(image, Place::Assistant))?,
         _ => {
             return Err(EncodeError::request(
                 "Converse has no form for this assistant block",
             ));
         }
-    })
+    }))
 }
 
-/// Whether [`assistant`] sends `block` on `wire`, read from the encoder
-/// itself so the two never disagree.
+/// History checks need no JSON copy of a replay item or a call's arguments.
+/// Only images and unrecognized blocks can fail to encode.
 pub(crate) fn sends(block: &AssistantContent, wire: &Converse) -> bool {
-    let family = wire.family(&wire.model);
-    assistant(block, wire, family, &WireIds::default()).is_ok_and(|block| block.is_some())
+    match block {
+        AssistantContent::Text(_) | AssistantContent::ToolCall(_) => true,
+        AssistantContent::Reasoning(_) | AssistantContent::Opaque(_) => !block.is_blank(),
+        AssistantContent::Image(image) => {
+            block.native_item().is_some() || source(Media::Image(image, Place::Assistant)).is_ok()
+        }
+        _ => assistant(block, wire, wire.family(&wire.model), &WireIds::default())
+            .is_ok_and(|block| block.is_some()),
+    }
 }
 
 /// `value` with each whole number written as an integer: a store may write
