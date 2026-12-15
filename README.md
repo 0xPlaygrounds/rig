@@ -132,6 +132,10 @@ For a model without tools, start with `let agent = Agent::new(model);`.
 Use `agent.prompt(input).typed::<Answer>().await?` for native structured output
 or `agent.extractor::<Answer>()` for reusable extraction through a `submit` tool.
 
+To collect a streamed answer, use
+`rig::agent::PromptResponse::from_stream(agent.prompt(input).stream()).await?`.
+The final response includes the messages to append to caller-owned history.
+
 The `agent` feature includes `rig::memory`. For example, give an agent builder
 `.memory(rig::memory::MemoryStore::default()).conversation("desk")` to keep
 accepted exchanges across text, typed and streamed prompts. A rejected typed

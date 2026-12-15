@@ -50,3 +50,31 @@ async fn the_terminal_alone_chooses_the_medium() {
         "the provider was asked for a completion: {error}"
     );
 }
+
+#[tokio::test]
+async fn collecting_the_rest_of_a_stream_requires_its_terminal_response() {
+    use crate::agent::{Agent, MultiTurnStreamItem, PromptResponse};
+    let agent = Agent::new(streaming_model());
+    let mut stream = agent.prompt("go").stream();
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(MultiTurnStreamItem::StreamAssistantItem(_)))
+    ));
+    let response = PromptResponse::from_stream(&mut stream)
+        .await
+        .expect("the remaining terminal response");
+    assert_eq!(response.output(), "streamed");
+    assert_eq!(response.messages.len(), 2);
+    assert!(
+        PromptResponse::from_stream(futures::stream::empty())
+            .await
+            .is_err()
+    );
+    let failed = Agent::new(unary_model())
+        .prompt("no streaming reply")
+        .stream();
+    let err = PromptResponse::from_stream(failed)
+        .await
+        .expect_err("propagate the original error");
+    assert!(err.to_string().contains("no scripted streaming turn"));
+}

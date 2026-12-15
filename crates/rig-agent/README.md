@@ -25,6 +25,12 @@ extractor instead. Configure hooks, context or sampling with `AgentBuilder`
 before calling `.extractor::<Answer>()` or `.build()`. Building is the point
 where pending tools and model routes become visible to a shared registry.
 
+For streaming, keep the events you want and pass the remaining stream to
+`rig_agent::agent::PromptResponse::from_stream(stream).await?` before reading
+its terminal item. It returns the same response type as an awaited prompt.
+Only the final `messages` are for appending to caller-owned history. A
+streamed delta is provisional and a tool start does not prove completion.
+
 ## Conversation memory
 
 `AgentBuilder::memory` keeps an agent's conversation in a rig-memory

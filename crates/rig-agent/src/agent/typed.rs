@@ -11,6 +11,7 @@
 
 use std::{future::IntoFuture, marker::PhantomData};
 
+use futures::StreamExt;
 use schemars::{JsonSchema, schema_for};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -24,11 +25,10 @@ use super::{
     runner::{AgentRunner, no_final_response},
 };
 use crate::{
-    completion::{StructuredOutputError, Usage},
+    completion::{Message, StructuredOutputError, Usage},
     run::response::{CompletionCall, PromptResponse},
     run::{OutputMode, spec::UnhandledInvalidToolCall},
 };
-use futures::StreamExt;
 
 /// A typed run's response: the deserialized value plus the accepted attempt's
 /// transcript, the run's usage, and completion calls.

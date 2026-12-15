@@ -530,7 +530,7 @@ impl AgentRunner {
         // not to whichever task first polls the future.
         let ambient = tracing::Span::current();
         let run_under = ambient.clone();
-        async move { self.run_under(run_under).await.map_err(|(err, _)| err) }.instrument(ambient)
+        self.run_under(run_under).instrument(ambient)
     }
 }
 
