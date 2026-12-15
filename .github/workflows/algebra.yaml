@@ -106,3 +106,61 @@ jobs:
           path: ${{ runner.temp }}/out
           retention-days: 3
           if-no-files-found: error
+  rule_trial:
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'refactor/turn-algebra'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      RIG_PROVIDER_TEST_MODE: replay
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare typed option rules and challenge exhaustiveness
+        shell: bash
+        run: |
+          src="$GITHUB_WORKSPACE/.github/algebra"
+          out="$RUNNER_TEMP/rules"
+          mkdir "$out"
+          cp -R "$src/meter" "$RUNNER_TEMP/meter"
+          cp Cargo.lock "$RUNNER_TEMP/meter/"
+          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
+          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
+          git worktree add --detach "$RUNNER_TEMP/rule-tree" a4446b0ea0149ef557da1b0116bccfde810e23de
+          cd "$RUNNER_TEMP/rule-tree"
+          for arm in original rules; do
+            if [[ $arm == rules ]]; then git apply --index "$src/rules.patch"; fi
+            git ls-files -z '*.rs' ':!.github/**' | "$meter" --files-only --top=0 > "$out/$arm-library.tsv"
+            printf '%s\0' crates/rig-core/tests/integration/out_of_tree_decoder.rs | "$meter" --consumers --top=0 > "$out/$arm-client.tsv"
+            cargo test --locked -p rig-core --features kit,test-utils --lib completion::options:: 2>&1 | tee "$out/$arm.log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$out/$arm.log"
+            cargo test --locked -p rig-core --features kit,test-utils --test integration out_of_tree_decoder:: 2>&1 | tee "$out/$arm-external.log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$out/$arm-external.log"
+          done
+          # A rule author must notice a new option even when the central
+          # interpreter chooses to ignore it and makes up an answer.
+          sed -i '/pub seed: Option<u64>,/a\    pub new_knob: Option<u64>,' crates/rig-core/src/completion/options.rs
+          sed -i '/seed: over.seed.or(self.seed),/a\            new_knob: over.new_knob.or(self.new_knob),' crates/rig-core/src/completion/options.rs
+          sed -i '/pub seed: F::Value<u64>,/a\    pub new_knob: F::Value<u64>,
+          /^            seed,$/a\            new_knob: _,
+          /seed: seed.map/a\            new_knob: None,' crates/rig-core/src/completion/options/mapping.rs
+          if cargo check --locked -p rig-core --features kit,test-utils > "$out/mutation.log" 2>&1; then exit 1; fi
+          for provider in anthropic gemini openai; do
+            grep -A1 'error\[E0063\]: missing field `new_knob`' "$out/mutation.log" | grep -F "providers/$provider/"
+          done
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: option-trial
+          path: ${{ runner.temp }}/rules
+          retention-days: 3
+          if-no-files-found: error
