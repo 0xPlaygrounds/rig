@@ -259,7 +259,11 @@ fn an_issue_gets_a_session_then_the_plan_then_the_coalesced_activities() {
         )),
         Some((SESSION_ID, Some(SESSION_URL), Some("ENG-1"), false))
     );
-    assert!(started.and_then(|s| s.issue_details).is_some());
+    assert!(
+        started
+            .and_then(|s| s.issue_section)
+            .is_some_and(|section| section.contains("Fix widget crash"))
+    );
     let expected = vec![
         json!({
             "query": format!("query Issue($id: String!) {{ viewer {{ id }} issue(id: $id) {{ {} }} }}", crate::api::ISSUE_FIELDS),
@@ -753,7 +757,7 @@ fn a_claimed_issue_is_delegated_and_moved_to_its_first_started_state() {
     );
 
     let details =
-        |delegate_id: Option<&str>, state_type: &str, started: bool| crate::api::IssueDetails {
+        |delegate_id: Option<&str>, state_type: &str, started: bool| crate::api::Workflow {
             viewer_id: Some(APP_USER.to_owned()),
             delegate_id: delegate_id.map(str::to_owned),
             state_type: Some(state_type.to_owned()),
@@ -1248,7 +1252,7 @@ fn workflow_claim_respects_protected_and_terminal_states() {
     }
 
     // Without started_state configured, an issue already in a `started` state type is left alone.
-    let no_started_cfg_details = crate::api::IssueDetails {
+    let no_started_cfg_details = crate::api::Workflow {
         viewer_id: Some(APP_USER.to_owned()),
         delegate_id: Some(APP_USER.to_owned()),
         state_id: Some("state-diagnostic".to_owned()),
@@ -1266,7 +1270,6 @@ fn workflow_claim_respects_protected_and_terminal_states() {
                 })
             })
             .collect(),
-        ..Default::default()
     };
     assert_eq!(no_started_cfg_details.claim_input(None, &[]), None);
     // Without protected_states matching, a non-protected `started` state moves when started_state is set.
@@ -1280,7 +1283,7 @@ fn workflow_claim_respects_protected_and_terminal_states() {
         None
     );
     // Putting "triage" in protected_states also leaves Triage untouched on claim.
-    let triage_details = crate::api::IssueDetails {
+    let triage_details = crate::api::Workflow {
         state_id: Some("state-triage".to_owned()),
         state_name: Some("Triage".to_owned()),
         state_type: Some("triage".to_owned()),

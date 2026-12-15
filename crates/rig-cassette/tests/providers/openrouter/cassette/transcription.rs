@@ -1,7 +1,7 @@
 //! Cassette-backed OpenRouter transcription tests.
 
 use rig::providers::openrouter;
-use rig::transcription::TranscriptionRequestBuilder;
+use rig::transcription::TranscriptionRequest;
 use serde_json::json;
 
 use crate::support::{AUDIO_FIXTURE_PATH, assert_nonempty_response};
@@ -14,9 +14,8 @@ async fn transcription_smoke() {
         let model = client.transcription(openrouter::WHISPER_1);
         let response = model
             .call(
-                TranscriptionRequestBuilder::from_file(AUDIO_FIXTURE_PATH)
-                    .expect("should be able to load audio fixture")
-                    .build(),
+                TranscriptionRequest::from_file(AUDIO_FIXTURE_PATH)
+                    .expect("should be able to load audio fixture"),
             )
             .await
             .expect("transcription should succeed");
@@ -36,14 +35,13 @@ async fn verbose_diarized_transcription_has_timed_speakers() {
             let response = client
                 .transcription("microsoft/mai-transcribe-2")
                 .call(
-                    TranscriptionRequestBuilder::from_file(AUDIO_FIXTURE_PATH)
+                    TranscriptionRequest::from_file(AUDIO_FIXTURE_PATH)
                         .expect("should be able to load audio fixture")
                         .additional_params(json!({
                             "response_format": "verbose_json",
                             "timestamp_granularities": ["segment", "word"],
                             "provider": {"options": {"azure": {"diarization": {"enabled": true}}}},
-                        }))
-                        .build(),
+                        })),
                 )
                 .await
                 .expect("transcription should succeed");

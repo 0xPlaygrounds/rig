@@ -22,14 +22,16 @@
 //! # let _ = request;
 //! ```
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::completion::{IntoOpt, MapOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
+use crate::completion::{
+    IntoOpt, MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
+};
 
-use super::ImageSize;
+use crate::providers::internal::object;
+
+pub use super::image_generation::ImageConfig;
 
 /// The API name of the GenerateContent route.
 const GENERATE_CONTENT: &str = "gemini.generate_content";
@@ -48,6 +50,7 @@ impl ProviderExtension for GeminiExt {
 /// The keys both Gemini routes read, at the top level of the body.
 #[derive(Clone, Copy, Debug)]
 pub struct GeminiShared(());
+const KEYS: Schema<GeminiShared> = Schema::new(GeminiShared(()));
 
 impl Supports<GeminiShared> for GeminiExt {
     const SECTION: &'static str = SHARED;
@@ -64,6 +67,7 @@ impl OptionSchema for GeminiShared {
 /// the thinking level or budget are set there.
 #[derive(Clone, Copy, Debug)]
 pub struct GenerationConfig(());
+const CONFIG: Schema<GenerationConfig> = Schema::new(GenerationConfig(()));
 
 impl Supports<GenerationConfig> for GeminiExt {
     const SECTION: &'static str = GENERATE_CONTENT;
@@ -76,6 +80,7 @@ impl OptionSchema for GenerationConfig {
 /// The GenerateContent keys of the Gemini API and the gRPC API.
 #[derive(Clone, Copy, Debug)]
 pub struct GeminiGenerateContent(());
+const CONTENT: Schema<GeminiGenerateContent> = Schema::new(GeminiGenerateContent(()));
 
 impl Supports<GeminiGenerateContent> for GeminiExt {
     const SECTION: &'static str = GENERATE_CONTENT;
@@ -88,6 +93,7 @@ impl OptionSchema for GeminiGenerateContent {
 /// The Interactions-only keys.
 #[derive(Clone, Copy, Debug)]
 pub struct GeminiInteractions(());
+const INTERACTION: Schema<GeminiInteractions> = Schema::new(GeminiInteractions(()));
 
 impl Supports<GeminiInteractions> for GeminiExt {
     const SECTION: &'static str = INTERACTIONS;
@@ -98,10 +104,10 @@ impl OptionSchema for GeminiInteractions {
 }
 
 /// `store`: whether the API stores the request and its reply.
-pub const STORE: Opt<GeminiShared, bool> = Opt::new(GeminiShared(()), &["store"]);
+pub const STORE: OptionKey<Schema<GeminiShared>, bool> = KEYS.option(&["store"]);
 /// `labels`: user metadata the API reports billing by, each key and value
 /// at most 63 lowercase letters, digits, underscores and dashes.
-pub const LABELS: MapOpt<GeminiShared, String, String> = MapOpt::new(GeminiShared(()), &["labels"]);
+pub const LABELS: MapOptionKey<Schema<GeminiShared>, String, String> = KEYS.map(&["labels"]);
 
 pub use generate_content::{
     CANDIDATE_COUNT, ENABLE_ENHANCED_CIVIC_ANSWERS, FREQUENCY_PENALTY, IMAGE_CONFIG,
@@ -116,106 +122,83 @@ pub use interactions::{
 /// [`GeminiGenerateContent`].
 pub mod generate_content {
     use super::{
-        CandidateCount, GeminiGenerateContent, GenerationConfig, ImageConfig, MediaResolution,
-        ResponseModality, SafetySetting, SpeechConfig,
+        CONFIG, CONTENT, CandidateCount, GeminiGenerateContent, GenerationConfig, ImageConfig,
+        MediaResolution, ResponseModality, SafetySetting, SpeechConfig,
     };
-    use crate::completion::Opt;
+    use crate::completion::{OptionKey, Schema};
 
     /// `generationConfig.thinkingConfig.includeThoughts`: return thought
     /// summaries, next to the thinking level or budget the request's reasoning
     /// sets.
-    pub const INCLUDE_THOUGHTS: Opt<GenerationConfig, bool> = Opt::new(
-        GenerationConfig(()),
-        &["generationConfig", "thinkingConfig", "includeThoughts"],
-    );
+    pub const INCLUDE_THOUGHTS: OptionKey<Schema<GenerationConfig>, bool> =
+        CONFIG.option(&["generationConfig", "thinkingConfig", "includeThoughts"]);
     /// `generationConfig.topK`.
-    pub const TOP_K: Opt<GenerationConfig, u32> =
-        Opt::new(GenerationConfig(()), &["generationConfig", "topK"]);
+    pub const TOP_K: OptionKey<Schema<GenerationConfig>, u32> =
+        CONFIG.option(&["generationConfig", "topK"]);
     /// `generationConfig.presencePenalty`.
-    pub const PRESENCE_PENALTY: Opt<GenerationConfig, f64> = Opt::new(
-        GenerationConfig(()),
-        &["generationConfig", "presencePenalty"],
-    );
+    pub const PRESENCE_PENALTY: OptionKey<Schema<GenerationConfig>, f64> =
+        CONFIG.option(&["generationConfig", "presencePenalty"]);
     /// `generationConfig.frequencyPenalty`.
-    pub const FREQUENCY_PENALTY: Opt<GenerationConfig, f64> = Opt::new(
-        GenerationConfig(()),
-        &["generationConfig", "frequencyPenalty"],
-    );
+    pub const FREQUENCY_PENALTY: OptionKey<Schema<GenerationConfig>, f64> =
+        CONFIG.option(&["generationConfig", "frequencyPenalty"]);
     /// `generationConfig.responseLogprobs`: return the chosen tokens' log
     /// probabilities.
-    pub const RESPONSE_LOGPROBS: Opt<GenerationConfig, bool> = Opt::new(
-        GenerationConfig(()),
-        &["generationConfig", "responseLogprobs"],
-    );
+    pub const RESPONSE_LOGPROBS: OptionKey<Schema<GenerationConfig>, bool> =
+        CONFIG.option(&["generationConfig", "responseLogprobs"]);
     /// `generationConfig.logprobs`: how many top candidates to return per
     /// token.
-    pub const LOGPROBS: Opt<GenerationConfig, u32> =
-        Opt::new(GenerationConfig(()), &["generationConfig", "logprobs"]);
+    pub const LOGPROBS: OptionKey<Schema<GenerationConfig>, u32> =
+        CONFIG.option(&["generationConfig", "logprobs"]);
     /// `generationConfig.candidateCount`.
-    pub const CANDIDATE_COUNT: Opt<GenerationConfig, CandidateCount> = Opt::new(
-        GenerationConfig(()),
-        &["generationConfig", "candidateCount"],
-    );
+    pub const CANDIDATE_COUNT: OptionKey<Schema<GenerationConfig>, CandidateCount> =
+        CONFIG.option(&["generationConfig", "candidateCount"]);
     /// `generationConfig.responseModalities`.
-    pub const RESPONSE_MODALITIES: Opt<GenerationConfig, Vec<ResponseModality>> = Opt::new(
-        GenerationConfig(()),
-        &["generationConfig", "responseModalities"],
-    );
+    pub const RESPONSE_MODALITIES: OptionKey<Schema<GenerationConfig>, Vec<ResponseModality>> =
+        CONFIG.option(&["generationConfig", "responseModalities"]);
     /// `generationConfig.imageConfig`.
-    pub const IMAGE_CONFIG: Opt<GenerationConfig, ImageConfig> =
-        Opt::new(GenerationConfig(()), &["generationConfig", "imageConfig"]);
+    pub const IMAGE_CONFIG: OptionKey<Schema<GenerationConfig>, ImageConfig> =
+        CONFIG.option(&["generationConfig", "imageConfig"]);
     /// `generationConfig.speechConfig`.
-    pub const SPEECH_CONFIG: Opt<GenerationConfig, SpeechConfig> =
-        Opt::new(GenerationConfig(()), &["generationConfig", "speechConfig"]);
+    pub const SPEECH_CONFIG: OptionKey<Schema<GenerationConfig>, SpeechConfig> =
+        CONFIG.option(&["generationConfig", "speechConfig"]);
     /// `generationConfig.mediaResolution`.
-    pub const MEDIA_RESOLUTION: Opt<GenerationConfig, MediaResolution> = Opt::new(
-        GenerationConfig(()),
-        &["generationConfig", "mediaResolution"],
-    );
+    pub const MEDIA_RESOLUTION: OptionKey<Schema<GenerationConfig>, MediaResolution> =
+        CONFIG.option(&["generationConfig", "mediaResolution"]);
     /// `generationConfig.enableEnhancedCivicAnswers`.
-    pub const ENABLE_ENHANCED_CIVIC_ANSWERS: Opt<GeminiGenerateContent, bool> = Opt::new(
-        GeminiGenerateContent(()),
-        &["generationConfig", "enableEnhancedCivicAnswers"],
-    );
+    pub const ENABLE_ENHANCED_CIVIC_ANSWERS: OptionKey<Schema<GeminiGenerateContent>, bool> =
+        CONTENT.option(&["generationConfig", "enableEnhancedCivicAnswers"]);
     /// `safetySettings`, which take the place of the `null` sent otherwise.
-    pub const SAFETY_SETTINGS: Opt<GeminiGenerateContent, Vec<SafetySetting>> =
-        Opt::new(GeminiGenerateContent(()), &["safetySettings"]);
+    pub const SAFETY_SETTINGS: OptionKey<Schema<GeminiGenerateContent>, Vec<SafetySetting>> =
+        CONTENT.option(&["safetySettings"]);
 }
 
 /// The [`GeminiInteractions`] keys.
 pub mod interactions {
-    use super::{AgentConfig, GeminiInteractions, SafetySetting, ThinkingSummaries};
-    use crate::completion::Opt;
+    use super::{AgentConfig, GeminiInteractions, INTERACTION, SafetySetting, ThinkingSummaries};
+    use crate::completion::{OptionKey, Schema};
     use crate::providers::gemini::interactions_api::InteractionSpeechConfig;
 
     /// `agent`: the agent to run in place of the model, which the body then
     /// leaves out.
-    pub const AGENT: Opt<GeminiInteractions, String> = Opt::new(GeminiInteractions(()), &["agent"]);
+    pub const AGENT: OptionKey<Schema<GeminiInteractions>, String> = INTERACTION.option(&["agent"]);
     /// `agent_config`.
-    pub const AGENT_CONFIG: Opt<GeminiInteractions, AgentConfig> =
-        Opt::new(GeminiInteractions(()), &["agent_config"]);
+    pub const AGENT_CONFIG: OptionKey<Schema<GeminiInteractions>, AgentConfig> =
+        INTERACTION.option(&["agent_config"]);
     /// `background`: run the interaction in the background.
-    pub const BACKGROUND: Opt<GeminiInteractions, bool> =
-        Opt::new(GeminiInteractions(()), &["background"]);
+    pub const BACKGROUND: OptionKey<Schema<GeminiInteractions>, bool> =
+        INTERACTION.option(&["background"]);
     /// `previous_interaction_id`: continue a stored interaction.
-    pub const PREVIOUS_INTERACTION_ID: Opt<GeminiInteractions, String> =
-        Opt::new(GeminiInteractions(()), &["previous_interaction_id"]);
+    pub const PREVIOUS_INTERACTION_ID: OptionKey<Schema<GeminiInteractions>, String> =
+        INTERACTION.option(&["previous_interaction_id"]);
     /// `safety_settings`, in the Interactions spelling.
-    pub const SAFETY_SETTINGS: Opt<GeminiInteractions, Vec<SafetySetting>> = Opt::with_encoder(
-        GeminiInteractions(()),
-        &["safety_settings"],
-        super::interactions_safety,
-    );
+    pub const SAFETY_SETTINGS: OptionKey<Schema<GeminiInteractions>, Vec<SafetySetting>> =
+        INTERACTION.option_with(&["safety_settings"], super::interactions_safety);
     /// `generation_config.thinking_summaries`.
-    pub const THINKING_SUMMARIES: Opt<GeminiInteractions, ThinkingSummaries> = Opt::new(
-        GeminiInteractions(()),
-        &["generation_config", "thinking_summaries"],
-    );
+    pub const THINKING_SUMMARIES: OptionKey<Schema<GeminiInteractions>, ThinkingSummaries> =
+        INTERACTION.option(&["generation_config", "thinking_summaries"]);
     /// `generation_config.speech_config`.
-    pub const SPEECH_CONFIG: Opt<GeminiInteractions, InteractionSpeechConfig> = Opt::new(
-        GeminiInteractions(()),
-        &["generation_config", "speech_config"],
-    );
+    pub const SPEECH_CONFIG: OptionKey<Schema<GeminiInteractions>, InteractionSpeechConfig> =
+        INTERACTION.option(&["generation_config", "speech_config"]);
 }
 
 /// How many candidates to generate. Rig reads only the first candidate of
@@ -261,38 +244,6 @@ pub enum MediaResolution {
     /// `MEDIA_RESOLUTION_HIGH`.
     #[serde(rename = "MEDIA_RESOLUTION_HIGH")]
     High,
-}
-
-/// How generated images are shaped.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImageConfig {
-    /// `aspectRatio`, such as `"16:9"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub aspect_ratio: Option<String>,
-    /// `imageSize`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_size: Option<ImageSize>,
-}
-
-impl ImageConfig {
-    /// No entry set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// `aspectRatio`.
-    pub fn aspect_ratio(mut self, ratio: impl Into<String>) -> Self {
-        self.aspect_ratio = Some(ratio.into());
-        self
-    }
-
-    /// `imageSize`.
-    pub fn image_size(mut self, size: ImageSize) -> Self {
-        self.image_size = Some(size);
-        self
-    }
 }
 
 /// How generated speech sounds: one voice, or one per speaker.
@@ -495,12 +446,12 @@ impl SafetySetting {
 #[expect(clippy::ptr_arg, reason = "an encoder takes `&V`, here `&Vec<_>`")]
 fn interactions_safety(settings: &Vec<SafetySetting>) -> Result<Value, serde_json::Error> {
     let settings = settings.iter().map(|setting| {
-        BTreeMap::from([
-            ("type", setting.category.interactions()),
-            ("threshold", setting.threshold.interactions()),
-        ])
+        object! {
+            "threshold": setting.threshold.interactions(),
+            "type": setting.category.interactions(),
+        }
     });
-    serde_json::to_value(settings.collect::<Vec<_>>())
+    Ok(Value::Array(settings.collect()))
 }
 
 /// Whether the reply carries summaries of the model's thoughts.
@@ -594,6 +545,7 @@ pub enum Visualization {
 /// Vertex AI and the gRPC API all return.
 #[derive(Clone, Copy, Debug)]
 pub struct GenerateContentReply(());
+const REPLY: Schema<GenerateContentReply> = Schema::new(GenerateContentReply(()));
 
 impl Supports<GenerateContentReply> for GeminiExt {
     const SECTION: &'static str = GENERATE_CONTENT;
@@ -611,117 +563,91 @@ impl OptionSchema for GenerateContentReply {
 pub mod reply {
     use super::{
         CitationMetadata, GeminiInteractions, GenerateContentReply, GroundingMetadata,
-        GroundingToolCount, InteractionStatus, LogprobsResult, ModalityTokenCount, ModalityTokens,
-        PromptFeedback, SafetyRating, UrlContextMetadata,
+        GroundingToolCount, INTERACTION, InteractionStatus, LogprobsResult, ModalityTokenCount,
+        ModalityTokens, PromptFeedback, REPLY, SafetyRating, UrlContextMetadata,
     };
-    use crate::completion::Extra;
+    use crate::completion::{ExtraKey, Schema};
 
     /// GenerateContent `modelVersion`.
-    pub const MODEL_VERSION: Extra<GenerateContentReply, String> =
-        Extra::new(GenerateContentReply(()), &["modelVersion"]);
+    pub const MODEL_VERSION: ExtraKey<Schema<GenerateContentReply>, String> =
+        REPLY.extra(&["modelVersion"]);
     /// GenerateContent `responseId`.
-    pub const RESPONSE_ID: Extra<GenerateContentReply, String> =
-        Extra::new(GenerateContentReply(()), &["responseId"]);
+    pub const RESPONSE_ID: ExtraKey<Schema<GenerateContentReply>, String> =
+        REPLY.extra(&["responseId"]);
     /// GenerateContent `usageMetadata.serviceTier`: the tier that served
     /// the request.
-    pub const SERVICE_TIER: Extra<GenerateContentReply, String> =
-        Extra::new(GenerateContentReply(()), &["usageMetadata", "serviceTier"]);
+    pub const SERVICE_TIER: ExtraKey<Schema<GenerateContentReply>, String> =
+        REPLY.extra(&["usageMetadata", "serviceTier"]);
     /// GenerateContent `usageMetadata.promptTokensDetails`.
-    pub const PROMPT_TOKENS_DETAILS: Extra<GenerateContentReply, Vec<ModalityTokenCount>> =
-        Extra::new(
-            GenerateContentReply(()),
-            &["usageMetadata", "promptTokensDetails"],
-        );
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<
+        Schema<GenerateContentReply>,
+        Vec<ModalityTokenCount>,
+    > = REPLY.extra(&["usageMetadata", "promptTokensDetails"]);
     /// GenerateContent `usageMetadata.cacheTokensDetails`.
-    pub const CACHE_TOKENS_DETAILS: Extra<GenerateContentReply, Vec<ModalityTokenCount>> =
-        Extra::new(
-            GenerateContentReply(()),
-            &["usageMetadata", "cacheTokensDetails"],
-        );
+    pub const CACHE_TOKENS_DETAILS: ExtraKey<
+        Schema<GenerateContentReply>,
+        Vec<ModalityTokenCount>,
+    > = REPLY.extra(&["usageMetadata", "cacheTokensDetails"]);
     /// GenerateContent `usageMetadata.candidatesTokensDetails`.
-    pub const CANDIDATES_TOKENS_DETAILS: Extra<GenerateContentReply, Vec<ModalityTokenCount>> =
-        Extra::new(
-            GenerateContentReply(()),
-            &["usageMetadata", "candidatesTokensDetails"],
-        );
+    pub const CANDIDATES_TOKENS_DETAILS: ExtraKey<
+        Schema<GenerateContentReply>,
+        Vec<ModalityTokenCount>,
+    > = REPLY.extra(&["usageMetadata", "candidatesTokensDetails"]);
     /// GenerateContent `usageMetadata.toolUsePromptTokensDetails`.
-    pub const TOOL_USE_PROMPT_TOKENS_DETAILS: Extra<GenerateContentReply, Vec<ModalityTokenCount>> =
-        Extra::new(
-            GenerateContentReply(()),
-            &["usageMetadata", "toolUsePromptTokensDetails"],
-        );
+    pub const TOOL_USE_PROMPT_TOKENS_DETAILS: ExtraKey<
+        Schema<GenerateContentReply>,
+        Vec<ModalityTokenCount>,
+    > = REPLY.extra(&["usageMetadata", "toolUsePromptTokensDetails"]);
     /// GenerateContent `promptFeedback`.
-    pub const PROMPT_FEEDBACK: Extra<GenerateContentReply, PromptFeedback> =
-        Extra::new(GenerateContentReply(()), &["promptFeedback"]);
+    pub const PROMPT_FEEDBACK: ExtraKey<Schema<GenerateContentReply>, PromptFeedback> =
+        REPLY.extra(&["promptFeedback"]);
     /// GenerateContent `safetyRatings` of the candidate.
-    pub const SAFETY_RATINGS: Extra<GenerateContentReply, Vec<SafetyRating>> = Extra::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "safetyRatings"],
-    );
+    pub const SAFETY_RATINGS: ExtraKey<Schema<GenerateContentReply>, Vec<SafetyRating>> =
+        REPLY.extra(&["candidates", "0", "safetyRatings"]);
     /// GenerateContent `finishMessage` of the candidate.
-    pub const FINISH_MESSAGE: Extra<GenerateContentReply, String> = Extra::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "finishMessage"],
-    );
+    pub const FINISH_MESSAGE: ExtraKey<Schema<GenerateContentReply>, String> =
+        REPLY.extra(&["candidates", "0", "finishMessage"]);
     /// GenerateContent `citationMetadata` of the candidate.
-    pub const CITATION_METADATA: Extra<GenerateContentReply, CitationMetadata> = Extra::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "citationMetadata"],
-    );
+    pub const CITATION_METADATA: ExtraKey<Schema<GenerateContentReply>, CitationMetadata> =
+        REPLY.extra(&["candidates", "0", "citationMetadata"]);
     /// GenerateContent `groundingMetadata` of the candidate.
-    pub const GROUNDING_METADATA: Extra<GenerateContentReply, GroundingMetadata> = Extra::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "groundingMetadata"],
-    );
+    pub const GROUNDING_METADATA: ExtraKey<Schema<GenerateContentReply>, GroundingMetadata> =
+        REPLY.extra(&["candidates", "0", "groundingMetadata"]);
     /// GenerateContent `urlContextMetadata` of the candidate.
-    pub const URL_CONTEXT_METADATA: Extra<GenerateContentReply, UrlContextMetadata> = Extra::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "urlContextMetadata"],
-    );
+    pub const URL_CONTEXT_METADATA: ExtraKey<Schema<GenerateContentReply>, UrlContextMetadata> =
+        REPLY.extra(&["candidates", "0", "urlContextMetadata"]);
     /// GenerateContent `avgLogprobs` of the candidate.
-    pub const AVG_LOGPROBS: Extra<GenerateContentReply, f64> = Extra::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "avgLogprobs"],
-    );
+    pub const AVG_LOGPROBS: ExtraKey<Schema<GenerateContentReply>, f64> =
+        REPLY.extra(&["candidates", "0", "avgLogprobs"]);
     /// GenerateContent `logprobsResult` of the candidate.
-    pub const LOGPROBS_RESULT: Extra<GenerateContentReply, LogprobsResult> = Extra::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "logprobsResult"],
-    );
+    pub const LOGPROBS_RESULT: ExtraKey<Schema<GenerateContentReply>, LogprobsResult> =
+        REPLY.extra(&["candidates", "0", "logprobsResult"]);
     /// Interactions `id`.
-    pub const ID: Extra<GeminiInteractions, String> = Extra::new(GeminiInteractions(()), &["id"]);
+    pub const ID: ExtraKey<Schema<GeminiInteractions>, String> = INTERACTION.extra(&["id"]);
     /// Interactions `status`.
-    pub const STATUS: Extra<GeminiInteractions, InteractionStatus> =
-        Extra::new(GeminiInteractions(()), &["status"]);
+    pub const STATUS: ExtraKey<Schema<GeminiInteractions>, InteractionStatus> =
+        INTERACTION.extra(&["status"]);
     /// Interactions `service_tier`: the tier that served the request.
-    pub const INTERACTION_SERVICE_TIER: Extra<GeminiInteractions, String> =
-        Extra::new(GeminiInteractions(()), &["service_tier"]);
+    pub const INTERACTION_SERVICE_TIER: ExtraKey<Schema<GeminiInteractions>, String> =
+        INTERACTION.extra(&["service_tier"]);
     /// Interactions `created`, an RFC 3339 timestamp.
-    pub const CREATED: Extra<GeminiInteractions, String> =
-        Extra::new(GeminiInteractions(()), &["created"]);
+    pub const CREATED: ExtraKey<Schema<GeminiInteractions>, String> =
+        INTERACTION.extra(&["created"]);
     /// Interactions `updated`, an RFC 3339 timestamp.
-    pub const UPDATED: Extra<GeminiInteractions, String> =
-        Extra::new(GeminiInteractions(()), &["updated"]);
+    pub const UPDATED: ExtraKey<Schema<GeminiInteractions>, String> =
+        INTERACTION.extra(&["updated"]);
     /// Interactions `usage.input_tokens_by_modality`.
-    pub const INPUT_TOKENS_BY_MODALITY: Extra<GeminiInteractions, Vec<ModalityTokens>> = Extra::new(
-        GeminiInteractions(()),
-        &["usage", "input_tokens_by_modality"],
-    );
+    pub const INPUT_TOKENS_BY_MODALITY: ExtraKey<Schema<GeminiInteractions>, Vec<ModalityTokens>> =
+        INTERACTION.extra(&["usage", "input_tokens_by_modality"]);
     /// Interactions `usage.output_tokens_by_modality`.
-    pub const OUTPUT_TOKENS_BY_MODALITY: Extra<GeminiInteractions, Vec<ModalityTokens>> =
-        Extra::new(
-            GeminiInteractions(()),
-            &["usage", "output_tokens_by_modality"],
-        );
+    pub const OUTPUT_TOKENS_BY_MODALITY: ExtraKey<Schema<GeminiInteractions>, Vec<ModalityTokens>> =
+        INTERACTION.extra(&["usage", "output_tokens_by_modality"]);
     /// Interactions `usage.cached_tokens_by_modality`.
-    pub const CACHED_TOKENS_BY_MODALITY: Extra<GeminiInteractions, Vec<ModalityTokens>> =
-        Extra::new(
-            GeminiInteractions(()),
-            &["usage", "cached_tokens_by_modality"],
-        );
+    pub const CACHED_TOKENS_BY_MODALITY: ExtraKey<Schema<GeminiInteractions>, Vec<ModalityTokens>> =
+        INTERACTION.extra(&["usage", "cached_tokens_by_modality"]);
     /// Interactions `usage.grounding_tool_count`.
-    pub const GROUNDING_TOOL_COUNT: Extra<GeminiInteractions, Vec<GroundingToolCount>> =
-        Extra::new(GeminiInteractions(()), &["usage", "grounding_tool_count"]);
+    pub const GROUNDING_TOOL_COUNT: ExtraKey<Schema<GeminiInteractions>, Vec<GroundingToolCount>> =
+        INTERACTION.extra(&["usage", "grounding_tool_count"]);
 }
 
 /// A token count of one modality, as GenerateContent reports it.

@@ -2,8 +2,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rig_core::Model;
 use rig_core::message::Message as ChatMessage;
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness::settings::Settings;
 use rig_harness_test_support::{
     Ended, MemoryStore, ToolOutputs, app_on, calls, first_agent, log_ended, log_tool_outputs,
@@ -175,7 +175,7 @@ fn references_go_with_the_message_once_and_through_the_tool() {
     let server = FakeTracker::start();
     assert!(server.is_some(), "no local port for the fake tracker");
     let Some(server) = server else { return };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("on it"),
         calls("t1", TRACKER_GET, json!({ "ref": "#142" })),
         reply("done"),

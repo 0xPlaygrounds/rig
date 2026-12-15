@@ -25,15 +25,15 @@ use futures::future::BoxFuture;
 use futures::{Sink, SinkExt, StreamExt};
 use rig::ProviderError;
 use rig::driver::{Opened, Opening};
-use rig::http_client::{Error, NoBody, Request, Result};
+use rig::http_client::{Error, NoBody, Request};
 use rig::link::{Lane, Outgoing, Recv};
 use rig::live::{Answer, LiveChannel, LiveLane};
 use rig::rig_webrtc::g711::Law;
 use rig::rig_webrtc::{
     Audio, Codec, Heard, Hush, Microphone, Publish, Sent, Speaker, Subscribe, Udp, WebRtc,
 };
-use rig::session::{Input, LinkSession, Machine, Turn, Tx};
-use rig::ws_client::{ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt};
+use rig::session::{Input, LinkSession, Machine, Tx};
+use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 use rig_cassette::http::link::{Kind, Layout, Message};
 use serde_json::{Value, json};
 
@@ -120,7 +120,7 @@ fn heard() -> impl FnMut(Option<Audio>) -> Option<Frame> + Send {
 }
 
 /// The frames of a run, numbered in time from `time`.
-fn frames(text: &str, time: &mut u64) -> Result<Vec<Audio>> {
+fn frames(text: &str, time: &mut u64) -> Result<Vec<Audio>, Error> {
     let run: Value = serde_json::from_str(text).map_err(failed)?;
     let (law, codec) = match run.get("codec").and_then(Value::as_str) {
         Some("pcmu") => (Law::Mu, Codec::Pcmu),
@@ -165,7 +165,10 @@ pub struct Call {
 /// Dial a peer connection through `backend`, the cassette's sockets: the
 /// channel with `offer`, the request line of the offer exchange, and each
 /// track with a `GET` of that path that names it, under the offer's headers.
-pub async fn dial(backend: &impl WebSocketClientExt, offer: Request<NoBody>) -> Result<Call> {
+pub async fn dial(
+    backend: &impl WebSocketClientExt,
+    offer: Request<NoBody>,
+) -> Result<Call, Error> {
     // A track's dial carries the offer's headers: a cassette's policy asks them of every request.
     let track = |name: &str| {
         let uri = format!("{}?track={name}", offer.uri());
@@ -234,23 +237,27 @@ pub async fn dial(backend: &impl WebSocketClientExt, offer: Request<NoBody>) -> 
 #[path = "peer/tests.rs"]
 mod tests;
 
-type Handed = std::result::Result<(), ProviderError>;
-
 /// A published track's sink: frames go out as whole runs.
 struct Runs {
-    sink: FrameSink,
+    sink: Pin<Box<dyn Sink<Frame, Error = Error> + Send>>,
     run: Vec<Audio>,
 }
 
 impl Sink<Outgoing<Audio>> for Runs {
     type Error = ProviderError;
 
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Handed> {
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::result::Result<(), ProviderError>> {
         let ready = self.sink.as_mut().poll_ready(cx);
         ready.map_err(ProviderError::from_transport_error)
     }
 
-    fn start_send(mut self: Pin<&mut Self>, out: Outgoing<Audio>) -> Handed {
+    fn start_send(
+        mut self: Pin<&mut Self>,
+        out: Outgoing<Audio>,
+    ) -> std::result::Result<(), ProviderError> {
         if let Outgoing::Frame(frame) = out {
             self.run.push(frame);
         }
@@ -265,13 +272,19 @@ impl Sink<Outgoing<Audio>> for Runs {
         sent.map_err(ProviderError::from_transport_error)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Handed> {
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::result::Result<(), ProviderError>> {
         let flushed = self.sink.as_mut().poll_flush(cx);
         flushed.map_err(ProviderError::from_transport_error)
     }
 
     /// A run that is not whole is not sent: a cell hands over whole runs.
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Handed> {
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::result::Result<(), ProviderError>> {
         let closed = ready!(self.sink.as_mut().poll_close(cx));
         Poll::Ready(closed.map_err(ProviderError::from_transport_error))
     }
@@ -290,7 +303,7 @@ impl Machine for Pipe {
         _: Duration,
         input: Input<Option<String>, LiveChannel>,
         out: &mut Tx<LiveChannel, String>,
-    ) -> Turn {
+    ) -> std::result::Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Frame(_, text) => out.emit(text)?,
             Input::Command(Some(text)) => out.send(LiveLane::Control, text)?,
@@ -303,16 +316,17 @@ impl Machine for Pipe {
     }
 }
 
-type Exchange =
-    dyn Fn(String) -> BoxFuture<'static, std::result::Result<Answer, ProviderError>> + Send + Sync;
-
 /// The live side of a recording: the provider's sockets, and a peer
 /// connection whose offer goes through `exchange`. Replay never calls it.
 #[derive(Clone)]
 pub struct Peers<W> {
     sockets: W,
     label: &'static str,
-    exchange: Arc<Exchange>,
+    exchange: Arc<
+        dyn Fn(String) -> BoxFuture<'static, std::result::Result<Answer, ProviderError>>
+            + Send
+            + Sync,
+    >,
     tracks: Arc<Mutex<(Option<Publish>, Option<Subscribe>)>>,
 }
 
@@ -343,7 +357,7 @@ impl<W> Peers<W> {
 fn socket<M: Machine + Send + 'static>(
     mut session: LinkSession<M>,
     mut down: impl FnMut(Option<M::Event>) -> Option<Frame> + Send + 'static,
-    mut up: impl FnMut(Frame) -> Result<Vec<M::Command>> + Send + 'static,
+    mut up: impl FnMut(Frame) -> Result<Vec<M::Command>, Error> + Send + 'static,
     headers: http::HeaderMap,
 ) -> WebSocket
 where
@@ -352,7 +366,7 @@ where
     LinkSession<M>: Send,
 {
     let (to_task, mut sent) = mpsc::unbounded::<Frame>();
-    let (to_cell, read) = mpsc::unbounded::<Result<Frame>>();
+    let (to_cell, read) = mpsc::unbounded::<Result<Frame, Error>>();
     tokio::spawn(async move {
         let clock = Instant::now();
         let ended = loop {
@@ -404,7 +418,7 @@ impl<W: WebSocketClientExt> WebSocketClientExt for Peers<W> {
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> Result<WebSocket> {
+    ) -> Result<WebSocket, Error> {
         let track = request
             .uri()
             .query()

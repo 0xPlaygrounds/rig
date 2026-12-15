@@ -35,16 +35,15 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use async_channel::{Receiver, Sender};
+use async_channel::Sender;
 use bevy_ecs::system::SystemParam;
 use bevy_tasks::futures_lite::future;
 use bevy_tasks::{IoTaskPool, TaskPool};
-use rig_core::completion::ToolDefinition;
 use rig_core::effect::{Answered as Answer, EffectId, EffectKind};
 use rig_core::error::ErrorReport;
 use rig_core::message::ToolName;
-use rig_core::serve::{self, ErasedHandler, Intercept};
-use rig_core::tool::{DynamicTool, Touches};
+use rig_core::serve::{self, Intercept};
+use rig_core::tool::{DynamicTool, ToolLiveness, Touches};
 use rig_harness::host::cli::Cli;
 use rig_harness::host::pipes::{Limited, TooLarge};
 use rig_harness::prelude::*;
@@ -275,8 +274,8 @@ pub struct McpTools(Vec<Entity>);
 enum ServerEvent {
     Connecting,
     Started(u32),
-    Connected(McpConnection, Vec<McpDefinition>),
-    Listed(Vec<McpDefinition>),
+    /// Only the first list installs a new connection.
+    Listed(Option<McpConnection>, Vec<McpDefinition>),
     /// A list after the first failed, saying why.
     Unlisted(String),
     Lost(String),
@@ -290,7 +289,6 @@ struct McpLink(McpConnection);
 /// A server task's way to its entity, where each event arrives as a
 /// `Done<ServerEvent>` (a [`Running::stream`] of the channel), which holds
 /// at most [`EVENTS`]: the task waits for room.
-#[derive(Clone)]
 struct Outbox(Sender<ServerEvent>);
 
 /// The most events of a server that wait for its entity.
@@ -306,8 +304,7 @@ impl Outbox {
 /// real message, below what would exhaust memory.
 pub const LINE_LIMIT: usize = 64 * 1024 * 1024;
 
-/// A server as the files name it.
-#[derive(Clone)]
+/// A server before it starts.
 struct Configured {
     scope: Scope,
     /// Its object as written.
@@ -316,65 +313,40 @@ struct Configured {
     spec: Result<Option<ServerSpec>, String>,
 }
 
-impl Configured {
-    /// How it is, before any attempt to reach it; `None` when it starts.
-    fn idle(&self) -> Option<McpStatus> {
-        let (state, why) = match &self.spec {
-            Err(why) => (McpState::Invalid, Some(why.clone())),
-            Ok(None) => (McpState::Disabled, None),
-            Ok(Some(_)) => return None,
-        };
-        Some(McpStatus {
-            state,
-            last_error: why,
-            ..McpStatus::default()
-        })
-    }
-}
-
-/// What the files name: each scope's read result in precedence order,
-/// the server each name stands for from readable files, and what was
-/// wrong with a file or a server in one.
+/// The highest-precedence readable entry for each name. Startup can use
+/// these even after a file error. A live edit must not replace a server
+/// if a file that could override its entry could not be read.
+#[derive(Default)]
 struct Read {
-    scopes: Vec<(Scope, Result<BTreeMap<String, Configured>, String>)>,
     servers: BTreeMap<String, Configured>,
     problems: Vec<String>,
-}
-
-/// Desired state of one server after precedence resolution across scopes.
-enum Desired {
-    Present(Configured),
-    Absent,
-    Indeterminate(String),
+    unreadable: Option<(Scope, String)>,
 }
 
 impl Read {
-    /// Resolves `name` from highest-precedence scope to lowest. When a
-    /// higher-precedence scope failed to read or parse before `name` was
-    /// found, returns [`Desired::Indeterminate`] rather than falling back
-    /// to a shadowed lower-precedence scope or treating it as absent.
-    fn desired(&mut self, name: &str) -> Desired {
-        for (_, scope) in self.scopes.iter_mut().rev() {
-            match scope {
-                Ok(servers) => {
-                    if let Some(configured) = servers.remove(name) {
-                        return Desired::Present(configured);
-                    }
-                }
-                Err(why) => return Desired::Indeterminate(why.clone()),
-            }
+    fn desired(mut self, name: &str) -> Result<Option<Configured>, String> {
+        let found = self.servers.remove(name);
+        if let Some((scope, why)) = self.unreadable
+            && found.as_ref().is_none_or(|entry| entry.scope < scope)
+        {
+            return Err(why);
         }
-        Desired::Absent
+        Ok(found)
     }
 
     /// Takes out the servers of the names a client gave, which do not
     /// start: each name and the file it is in.
-    fn give_way(&mut self, clients: &HashSet<String>) -> Vec<(String, Scope)> {
-        let gone = self
-            .servers
-            .extract_if(.., |name, _| clients.contains(name));
-        gone.map(|(name, configured)| (name, configured.scope))
-            .collect()
+    fn give_way<'a>(
+        &mut self,
+        servers: impl Iterator<Item = &'a McpServer>,
+    ) -> impl Iterator<Item = (String, Scope)> {
+        let clients: HashSet<_> = servers
+            .filter(|server| server.scope == Scope::Client)
+            .map(|server| server.name.as_str())
+            .collect();
+        self.servers
+            .extract_if(.., move |name, _| clients.contains(name.as_str()))
+            .map(|(name, configured)| (name, configured.scope))
     }
 }
 
@@ -392,155 +364,111 @@ struct Connect<'w> {
 }
 
 impl Connect<'_> {
-    /// The user's file and the project's, but for a project on another
-    /// host, whose `.rig` is not on this machine, or one without a `.rig`
-    /// of its own ([`Project::config`]).
-    fn files(&self) -> Vec<McpFile> {
-        let home = self.home.0.root();
-        let config = self.project.config.as_deref();
-        let project = config.filter(|_| self.no_project_file().is_none());
-        let project = project.map(|config| config::project_file(home, config));
-        [config::user_file(home)]
+    /// File precedence is also the order of `Scope`.
+    fn files(&self) -> impl Iterator<Item = McpFile> {
+        [Scope::User, Scope::Project]
             .into_iter()
-            .chain(project)
-            .collect()
+            .filter_map(move |scope| self.file(scope).ok())
     }
 
-    /// Why the project has no file of its own, if it has none.
-    fn no_project_file(&self) -> Option<&'static str> {
-        if self.workspace.as_ref().and_then(|it| it.0.host()).is_some() {
-            Some("This project is on another host: rig reads only RIG_HOME/mcp.json for it.")
-        } else if self.project.config.is_none() {
-            Some(
-                "This project's .rig is RIG_HOME, or it is your home folder: its servers are \
-                 those of RIG_HOME/mcp.json.",
-            )
-        } else {
-            None
-        }
-    }
-
-    /// The file of `scope`.
-    ///
-    /// # Errors
-    ///
-    /// For the project's, when it has none ([`Self::no_project_file`]).
     fn file(&self, scope: Scope) -> Result<McpFile, String> {
-        let file = self.files().into_iter().find(|file| file.scope == scope);
-        file.ok_or_else(|| self.no_project_file().unwrap_or_default().to_owned())
+        let home = self.home.0.root();
+        match scope {
+            Scope::User => Ok(config::user_file(home)),
+            Scope::Client => Err("A client's server is in no mcp.json.".to_owned()),
+            Scope::Project => {
+                if self.workspace.as_ref().and_then(|it| it.0.host()).is_some() {
+                    return Err(
+                        "This project is on another host: rig reads only RIG_HOME/mcp.json for it."
+                            .to_owned(),
+                    );
+                }
+                let config = self.project.config.as_deref().ok_or(
+                    "This project's .rig is RIG_HOME, or it is your home folder: its servers are \
+                     those of RIG_HOME/mcp.json.",
+                )?;
+                Ok(config::project_file(home, config))
+            }
+        }
     }
 
     /// Every server the files name, by name, the project's in place of the
     /// user's of the same name; and what was wrong with a file, or with a
     /// server in one.
     fn configured(&self) -> Read {
-        let mut scopes = Vec::new();
-        let mut servers = BTreeMap::new();
-        let mut problems = Vec::new();
+        let mut read = Read::default();
         for file in self.files() {
             let named = match file.servers() {
                 Ok(named) => named,
                 Err(why) => {
-                    problems.push(why.clone());
-                    scopes.push((file.scope, Err(why)));
+                    read.problems.push(why.clone());
+                    read.unreadable = Some((file.scope, why));
                     continue;
                 }
             };
-            let mut in_scope = BTreeMap::new();
             for (name, written) in named {
                 let spec = config::check_name(&name).and_then(|()| ServerSpec::parse(&written));
                 if let Err(why) = &spec {
                     let path = file.path();
-                    problems.push(format!("{}: server `{name}`: {why}", path.display()));
+                    read.problems
+                        .push(format!("{}: server `{name}`: {why}", path.display()));
                 }
                 let configured = Configured {
                     scope: file.scope,
                     written,
                     spec,
                 };
-                servers.insert(name.clone(), configured.clone());
-                in_scope.insert(name, configured);
+                read.servers.insert(name, configured);
             }
-            scopes.push((file.scope, Ok(in_scope)));
         }
-        Read {
-            scopes,
-            servers,
-            problems,
-        }
+        read
     }
 
-    /// Spawns the server `name`, connecting it unless it is disabled or
-    /// invalid.
     fn spawn(
         &self,
         commands: &mut Commands,
         name: String,
-        configured: &Configured,
+        configured: Configured,
     ) -> Result<(), String> {
-        let server = McpServer {
-            name: name.clone(),
-            scope: configured.scope,
-            written: configured.written.clone(),
-        };
         let label = Name::new(format!("mcp:{name}"));
-        match &configured.spec {
-            Ok(Some(spec)) => self.connect(commands, server, label, spec.clone()),
-            _ => {
-                commands.spawn((label, server, configured.idle().unwrap_or_default()));
-                Ok(())
+        let server = McpServer {
+            name,
+            scope: configured.scope,
+            written: configured.written,
+        };
+        let (state, last_error) = match configured.spec {
+            Ok(Some(spec)) if self.runtime.is_some() => {
+                let entity = commands
+                    .spawn((label, McpStatus::default(), server, Reach(spec)))
+                    .id();
+                // Give policy observers a chance to hold the server before starting it.
+                commands.queue(move |world: &mut World| start(world, entity));
+                return Ok(());
             }
-        }
-    }
-
-    /// Spawns `server`, which starts unless a policy holds it ([`McpHold`]).
-    fn connect(
-        &self,
-        commands: &mut Commands,
-        server: McpServer,
-        label: Name,
-        spec: ServerSpec,
-    ) -> Result<(), String> {
-        if self.runtime.is_none() {
-            return Err("MCP is off: rig has no tokio runtime.".to_owned());
-        }
-        let entity = commands
-            .spawn((label, McpStatus::default(), server, Reach(spec)))
-            .id();
-        // After the observers of its spawn, where a policy holds it.
-        commands.queue(move |world: &mut World| start(world, entity));
-        Ok(())
-    }
-
-    /// Starts connecting the server of `entity`, reached by `spec`: it holds
-    /// a headless start ([`Starting`]) until its first attempt ends.
-    fn run(&self, commands: &mut Commands, entity: Entity, name: String, spec: ServerSpec) {
-        let Some(runtime) = &self.runtime else {
-            return;
+            Ok(None) => (McpState::Disabled, None),
+            Err(why) => (McpState::Invalid, Some(why)),
+            Ok(Some(_)) => {
+                let why = "MCP is off: rig has no tokio runtime.".to_owned();
+                if server.scope != Scope::Client {
+                    return Err(why);
+                }
+                (McpState::Invalid, Some(why))
+            }
         };
-        let (sender, events) = async_channel::bounded(EVENTS);
-        let start = Start {
-            spec,
-            processes: self.processes.clone(),
-            groups: self.groups.clone(),
-            root: self.project.root.clone(),
-            limit: Duration::from_secs(self.settings.connect_timeout_secs.get()),
-            line_limit: LINE_LIMIT,
-        };
-        let first = Duration::from_secs(self.settings.first_retry_secs.get());
-        // The connection lasts until nothing reads its events: until the
-        // server's `Running` is gone.
-        let closed = sender.clone();
-        let connection = supervise(name, start, first, Outbox(sender));
-        runtime
-            .0
-            .spawn(future::or(connection, async move { closed.closed().await }));
-        let pool = IoTaskPool::get_or_init(TaskPool::default);
-        commands.entity(entity).insert((
-            McpStatus::default(),
-            Starting,
-            Running::stream(pool, &self.wake, events),
+        let failure = last_error
+            .as_ref()
+            .filter(|_| server.scope == Scope::Client)
+            .cloned();
+        commands.spawn((
+            label,
+            server,
+            McpStatus {
+                state,
+                last_error,
+                ..McpStatus::default()
+            },
         ));
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -559,9 +487,32 @@ fn start_server(
     servers: Query<(&McpServer, &Reach), (Without<McpHold>, Without<Running>)>,
     mut commands: Commands,
 ) {
-    if let Ok((server, Reach(spec))) = servers.get(entity) {
-        connect.run(&mut commands, entity, server.name.clone(), spec.clone());
-    }
+    let (Ok((server, Reach(spec))), Some(runtime)) = (servers.get(entity), &connect.runtime) else {
+        return;
+    };
+    let (sender, events) = async_channel::bounded(EVENTS);
+    let start = Start {
+        spec: spec.clone(),
+        processes: connect.processes.clone(),
+        groups: connect.groups.clone(),
+        root: connect.project.root.clone(),
+        limit: Duration::from_secs(connect.settings.connect_timeout_secs.get()),
+        line_limit: LINE_LIMIT,
+    };
+    let first = Duration::from_secs(connect.settings.first_retry_secs.get());
+    // The connection lasts until nothing reads its events: until the
+    // server's `Running` is gone.
+    let name = server.name.clone();
+    runtime.0.spawn(async move {
+        let outbox = Outbox(sender);
+        future::or(supervise(name, start, first, &outbox), outbox.0.closed()).await;
+    });
+    let pool = IoTaskPool::get_or_init(TaskPool::default);
+    commands.entity(entity).insert((
+        McpStatus::default(),
+        Starting,
+        Running::stream(pool, &connect.wake, events),
+    ));
 }
 
 /// Stops a server as a hold comes, and shows it held.
@@ -598,23 +549,17 @@ fn connect_configured(
     mut notices: MessageWriter<Notice>,
 ) {
     let mut read = connect.configured();
-    for why in &read.problems {
-        notices.write(Notice::error(None, why.clone()));
+    for why in read.problems.drain(..) {
+        notices.write(Notice::error(None, why));
     }
-    for (name, scope) in read.give_way(&clients(servers.iter())) {
+    for (name, scope) in read.give_way(servers.iter()) {
         notices.write(Notice::warn(None, gives_way(&name, scope)));
     }
     for (name, configured) in read.servers {
-        if let Err(why) = connect.spawn(&mut commands, name, &configured) {
+        if let Err(why) = connect.spawn(&mut commands, name, configured) {
             notices.write(Notice::error(None, why));
         }
     }
-}
-
-/// The names of the servers a client gave.
-fn clients<'a>(servers: impl Iterator<Item = &'a McpServer>) -> HashSet<String> {
-    let clients = servers.filter(|server| server.scope == Scope::Client);
-    clients.map(|server| server.name.clone()).collect()
 }
 
 /// Connects the server a client gave for this run ([`AddMcpServer`]),
@@ -633,28 +578,20 @@ fn add_server(
         notices.write(Notice::warn(None, text));
         return;
     }
-    let server = McpServer {
-        name: name.clone(),
-        scope: Scope::Client,
-        written: Value::Null,
-    };
-    let label = Name::new(format!("mcp:{name}"));
     for (entity, file) in taken() {
         commands.entity(entity).despawn();
         notices.write(Notice::warn(None, gives_way(name, file.scope)));
     }
-    let connected = config::check_name(name)
-        .and(spec.clone())
-        .and_then(|spec| connect.connect(&mut commands, server.clone(), label.clone(), spec));
-    if let Err(why) = connected {
+    let configured = Configured {
+        scope: Scope::Client,
+        written: Value::Null,
+        spec: config::check_name(name)
+            .and_then(|()| spec.clone())
+            .map(Some),
+    };
+    if let Err(why) = connect.spawn(&mut commands, name.clone(), configured) {
         let text = format!("MCP server `{name}` could not connect: {why}.");
         notices.write(Notice::warn(None, text));
-        let status = McpStatus {
-            state: McpState::Invalid,
-            last_error: Some(why),
-            ..McpStatus::default()
-        };
-        commands.spawn((label, server, status));
     }
 }
 
@@ -665,10 +602,6 @@ fn gives_way(name: &str, scope: Scope) -> String {
          name for this session."
     )
 }
-
-/// The message a stdio server's stdout refused, which ended its
-/// connection, if one did.
-type Refused = Arc<Mutex<Option<TooLarge>>>;
 
 /// How one server's process or endpoint is reached.
 struct Start {
@@ -684,11 +617,11 @@ struct Start {
 
 /// Connects `name` again and again: lists its tools, waits for it to go,
 /// then waits before the next attempt.
-async fn supervise(name: String, start: Start, first: Duration, outbox: Outbox) {
+async fn supervise(name: String, start: Start, first: Duration, outbox: &Outbox) {
     let mut wait = first;
     loop {
         outbox.send(ServerEvent::Connecting).await;
-        let lost = match start.run(&outbox).await {
+        let lost = match start.run(outbox).await {
             Ok(()) => {
                 wait = first;
                 format!("server `{name}` disconnected")
@@ -740,19 +673,12 @@ impl Groups {
     }
 }
 
-/// A connection open, and the process it is to, which lives as long as
-/// this.
-type Reached = (McpConnection, Option<Process>);
-
-/// [`Reached`], with the server's tools.
-type Opened = (McpConnection, Vec<McpDefinition>, Option<Process>);
-
 impl Start {
     /// One connection to the server: `Ok` once it closed after answering;
     /// a message past the limit that ended it, at any point, is why it
     /// failed.
     async fn run(&self, outbox: &Outbox) -> Result<(), String> {
-        let refused = Refused::default();
+        let refused = Arc::<Mutex<Option<TooLarge>>>::default();
         let ran = self.connection(outbox, &refused).await;
         match *refused.lock().unwrap_or_else(PoisonError::into_inner) {
             Some(too_large) => Err(format!("the server sent a message of {too_large}")),
@@ -762,8 +688,25 @@ impl Start {
 
     /// [`Start::run`]'s connection. Every list of its tools is asked for
     /// here, one at a time, so no older list replaces a newer one.
-    async fn connection(&self, outbox: &Outbox, refused: &Refused) -> Result<(), String> {
+    async fn connection(
+        &self,
+        outbox: &Outbox,
+        refused: &Arc<Mutex<Option<TooLarge>>>,
+    ) -> Result<(), String> {
         let (changed, changes) = async_channel::bounded(1);
+        let list = async |connection: &McpConnection| {
+            // Fold only changes already pending. A change during the request
+            // must trigger another list, even if this one times out.
+            changes.try_recv().ok();
+            connection
+                .list_tools(self.limit)
+                .await
+                .map_err(|error| match error {
+                    McpClientError::Timeout(_) => no_answer(self.limit),
+                    McpClientError::Request(error) => error.to_string(),
+                    other => other.to_string(),
+                })
+        };
         let opened = async {
             let (connection, child) = self.open(outbox, Listener(changed), refused).await?;
             // rmcp hands each notification to a task of its own, so a change
@@ -773,19 +716,19 @@ impl Start {
             // the lists that follow.
             let mut tools = Vec::new();
             for _ in 0..GRACE_LISTS {
-                tools = list(&connection, &changes, self.limit).await?;
+                tools = list(&connection).await?;
                 tokio::time::sleep(CHANGE_GRACE).await;
                 if changes.is_empty() {
                     break;
                 }
             }
-            Ok::<Opened, String>((connection, tools, child))
+            Ok::<_, String>((connection, tools, child))
         };
         let (connection, tools, child) = tokio::time::timeout(self.limit, opened)
             .await
             .map_err(|_| no_answer(self.limit))??;
         outbox
-            .send(ServerEvent::Connected(connection.clone(), tools))
+            .send(ServerEvent::Listed(Some(connection.clone()), tools))
             .await;
         loop {
             let closed = async {
@@ -798,8 +741,8 @@ impl Start {
             }
             // Each list is bounded too, so one left unanswered never holds
             // back the next change.
-            match list(&connection, &changes, self.limit).await {
-                Ok(tools) => outbox.send(ServerEvent::Listed(tools)).await,
+            match list(&connection).await {
+                Ok(tools) => outbox.send(ServerEvent::Listed(None, tools)).await,
                 Err(error) => outbox.send(ServerEvent::Unlisted(error)).await,
             }
         }
@@ -813,8 +756,8 @@ impl Start {
         &self,
         outbox: &Outbox,
         client: Listener,
-        refused: &Refused,
-    ) -> Result<Reached, String> {
+        refused: &Arc<Mutex<Option<TooLarge>>>,
+    ) -> Result<(McpConnection, Option<Process>), String> {
         let (service, child) = match &self.spec {
             ServerSpec::Stdio {
                 command,
@@ -873,25 +816,6 @@ impl Start {
         };
         Ok((McpConnection::new(service), child))
     }
-}
-
-/// The server's tools, within `limit`; a change said while they are listed
-/// waits in `changes`.
-async fn list(
-    connection: &McpConnection,
-    changes: &Receiver<()>,
-    limit: Duration,
-) -> Result<Vec<McpDefinition>, String> {
-    changes.try_recv().ok();
-    connection
-        .list_tools(limit)
-        .await
-        .map_err(|error| match error {
-            McpClientError::Timeout(_) => no_answer(limit),
-            // rmcp's own words, without rig-rmcp's "MCP request failed" prefix.
-            McpClientError::Request(error) => error.to_string(),
-            other => other.to_string(),
-        })
 }
 
 /// Why a server's answer was given up on after `limit`.
@@ -994,30 +918,32 @@ fn apply_event(
     mut servers: Query<(
         &McpServer,
         &mut McpStatus,
-        &Done<ServerEvent>,
-        Option<&McpLink>,
+        &mut Done<ServerEvent>,
         Has<Starting>,
     )>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
     let server = event.entity;
-    let Ok((spec, mut status, Done(event), link, starting)) = servers.get_mut(server) else {
+    let Ok((spec, mut status, mut event, starting)) = servers.get_mut(server) else {
         return;
     };
-    let name = spec.name.clone();
-    match event {
+    let name = &spec.name;
+    match &mut event.0 {
         ServerEvent::Connecting => status.state = McpState::Connecting,
         ServerEvent::Started(pid) => status.pid = Some(*pid),
-        ServerEvent::Connected(connection, tools) => {
-            commands.entity(server).insert(McpLink(connection.clone()));
-            status.state = McpState::Connected;
-            let (connection, tools) = (connection.clone(), tools.clone());
-            commands.queue(move |world: &mut World| {
-                register(world, server, &connection, tools, true);
-            });
-            // After its tools are in.
-            commands.entity(server).remove::<Starting>();
+        ServerEvent::Listed(connection, tools) => {
+            let first = connection.is_some();
+            if let Some(connection) = connection.take() {
+                commands.entity(server).insert(McpLink(connection));
+                status.state = McpState::Connected;
+            }
+            let tools = std::mem::take(tools);
+            commands.queue(move |world: &mut World| register(world, server, tools, first));
+            if first {
+                // Release startup only after registration.
+                commands.entity(server).remove::<Starting>();
+            }
         }
         ServerEvent::Lost(why) => {
             let text = match (status.state, starting) {
@@ -1032,24 +958,13 @@ fn apply_event(
             }
             *status = McpStatus {
                 state: McpState::Retrying,
-                last_error: Some(why.clone()),
+                last_error: Some(std::mem::take(why)),
                 ..McpStatus::default()
             };
             commands
                 .entity(server)
                 .remove::<(McpLink, Starting)>()
                 .despawn_related::<McpTools>();
-        }
-        ServerEvent::Listed(tools) => {
-            // A connection's list after its first; one that outlived its
-            // connection finds no link.
-            let Some(McpLink(connection)) = link else {
-                return;
-            };
-            let (connection, tools) = (connection.clone(), tools.clone());
-            commands.queue(move |world: &mut World| {
-                register(world, server, &connection, tools, false);
-            });
         }
         ServerEvent::Unlisted(why) => {
             let text = format!(
@@ -1084,16 +999,13 @@ fn close_link(
 /// Replaces the tools of `server` with `tools`, saying how many it has when
 /// it just `connected`, and which were left out: those whose names a
 /// provider would refuse, or another tool has.
-fn register(
-    world: &mut World,
-    server: Entity,
-    connection: &McpConnection,
-    tools: Vec<McpDefinition>,
-    connected: bool,
-) {
-    let Some(McpServer { name, .. }) = world.get::<McpServer>(server).cloned() else {
+fn register(world: &mut World, server: Entity, tools: Vec<McpDefinition>, connected: bool) {
+    let (Some(McpLink(connection)), Some(spec)) =
+        (world.get::<McpLink>(server), world.get::<McpServer>(server))
+    else {
         return;
     };
+    let (connection, name) = (connection.clone(), spec.name.clone());
     let trusted = world
         .get_resource::<McpSettings>()
         .is_some_and(|settings| settings.trust_read_only.contains(&name));
@@ -1115,9 +1027,18 @@ fn register(
             ));
             continue;
         }
-        let Some((definition, handler)) = tool(&name, definition, connection) else {
+        let Ok(tool_name) = ToolName::new(full.clone()) else {
             continue;
         };
+        let mcp = McpTool::new(definition, &connection).with_name(tool_name);
+        let Ok(tool) = DynamicTool::try_from(mcp) else {
+            continue;
+        };
+        let (definition, handler, liveness) = tool.into_parts();
+        let handler = handler.layered(Disconnected {
+            server: name.clone(),
+            liveness,
+        });
         // The server's annotations are hints unless the user trusts it.
         let footprint = trusted.then(|| Touches::from_annotations(&definition.annotations));
         let options = ToolOptions { footprint };
@@ -1155,30 +1076,11 @@ fn register(
     }
 }
 
-/// The definition `<server>__<tool>` of an MCP tool and its handler, as
-/// rig-rmcp makes them (schema, description, annotations; the raw result
-/// published with the call), the handler layered so that a call the
-/// server's loss cut short says so.
-fn tool(
-    server: &str,
-    definition: McpDefinition,
-    connection: &McpConnection,
-) -> Option<(ToolDefinition, ErasedHandler)> {
-    let name = ToolName::new(format!("{server}__{}", definition.name)).ok()?;
-    let mcp = McpTool::new(definition, connection).with_name(name);
-    let (definition, handler, _) = DynamicTool::try_from(mcp).ok()?.into_parts();
-    let disconnected = Disconnected {
-        server: server.to_owned(),
-        connection: connection.clone(),
-    };
-    Some((definition, handler.layered(disconnected)))
-}
-
 /// Answers a call that failed because its server went with "server `x`
 /// disconnected".
 struct Disconnected {
     server: String,
-    connection: McpConnection,
+    liveness: ToolLiveness,
 }
 
 impl Intercept for Disconnected {
@@ -1197,7 +1099,7 @@ impl Intercept for Disconnected {
             Ok(_) => false,
             Err(_) => true,
         };
-        if !failed || !self.connection.is_closed() {
+        if !failed || self.liveness.is_live() {
             return serve::AfterServe::Keep;
         }
         let why = format!("server `{}` disconnected", self.server);
@@ -1225,23 +1127,18 @@ struct Servers<'w, 's> {
 }
 
 impl Servers<'_, '_> {
-    /// The names of the servers a client gave.
-    fn clients(&self) -> HashSet<String> {
-        clients(self.servers.iter().map(|(_, server, ..)| server))
-    }
-
     /// Spawns `name` again as the files name it now, if they do; a server
     /// that is as it was keeps running. Whether it was spawned again.
     fn settle(&mut self, name: &str) -> Result<bool, String> {
         // The client's server of that name runs, whatever the files say.
-        if self.clients().contains(name) {
+        if self
+            .servers
+            .iter()
+            .any(|(_, server, ..)| server.scope == Scope::Client && server.name == name)
+        {
             return Ok(false);
         }
-        let configured = match self.connect.configured().desired(name) {
-            Desired::Present(configured) => Some(configured),
-            Desired::Absent => None,
-            Desired::Indeterminate(why) => return Err(why),
-        };
+        let configured = self.connect.configured().desired(name)?;
         let mut kept = false;
         for (entity, server, ..) in &self.servers {
             if server.name != name {
@@ -1259,7 +1156,7 @@ impl Servers<'_, '_> {
         match configured {
             Some(configured) if !kept => {
                 self.connect
-                    .spawn(&mut self.commands, name.to_owned(), &configured)?;
+                    .spawn(&mut self.commands, name.to_owned(), configured)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1288,23 +1185,21 @@ impl Servers<'_, '_> {
                 format!("{name} ({}): {state}", server.scope)
             })
             .collect();
-        if self.files.is_none() {
-            lines.sort();
-            return match lines.is_empty() {
-                true => "No MCP servers: rig reads no mcp.json with rig_mcp_client::McpPlugin off."
-                    .to_owned(),
-                false => lines.join("\n"),
-            };
+        if self.files.is_some() {
+            let mut read = self.connect.configured();
+            let servers = self.servers.iter().map(|(_, server, ..)| server);
+            lines.extend(read.give_way(servers).map(|(name, scope)| {
+                format!("{name} ({scope}): does not run; the client's of that name does")
+            }));
+        } else if lines.is_empty() {
+            return "No MCP servers: rig reads no mcp.json with rig_mcp_client::McpPlugin off."
+                .to_owned();
         }
-        let given = self.connect.configured().give_way(&self.clients());
-        lines.extend(given.iter().map(|(name, scope)| {
-            format!("{name} ({scope}): does not run; the client's of that name does")
-        }));
         lines.sort();
         if lines.is_empty() {
-            let files = self.connect.files();
-            let paths: Vec<String> = files
-                .iter()
+            let paths: Vec<String> = self
+                .connect
+                .files()
                 .map(|file| file.path().display().to_string())
                 .collect();
             return format!(

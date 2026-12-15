@@ -14,7 +14,7 @@ use rig_harness::rig_core::catalog::ReasoningSupport;
 use rig_harness::rig_core::completion::{Effort, FinishReason, ToolDefinition, Usage};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport, ProviderError};
 use rig_harness::rig_tools::process::{Process, Spawn};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -117,6 +117,25 @@ pub(crate) enum Part {
     },
 }
 
+/// Inline prompt formats share text blocks but differ in their image envelopes.
+pub(crate) fn blocks(parts: &[Part], image: impl Fn(&str, &str) -> Value) -> Vec<Value> {
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Text(text) => json!({"type":"text", "text":text}),
+            Part::Image { media_type, data } => image(media_type, data),
+        })
+        .collect()
+}
+
+/// Both ACP prompts and MCP tool results carry MCP content blocks.
+pub(crate) fn mcp_blocks(parts: &[Part]) -> Vec<Value> {
+    blocks(
+        parts,
+        |mime, data| json!({"type":"image", "mimeType":mime, "data":data}),
+    )
+}
+
 /// One prompt sent to a running harness, with its requested reasoning effort.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Prompt {
@@ -162,6 +181,26 @@ pub(crate) struct Call {
     pub arguments: serde_json::Map<String, Value>,
     /// Where Rig's result goes.
     pub answer: oneshot::Sender<Outcome>,
+}
+
+impl Call {
+    /// Queue only a resolved tool name. Keep send failure synchronous for RPC.
+    pub(crate) fn send(
+        calls: &mpsc::UnboundedSender<Self>,
+        name: &str,
+        arguments: serde_json::Map<String, Value>,
+    ) -> Result<impl Future<Output = Outcome> + use<>, Outcome> {
+        let (answer, answered) = oneshot::channel();
+        let cancelled = || Outcome::error("The call was cancelled.");
+        calls
+            .send(Self {
+                name: name.to_owned(),
+                arguments,
+                answer,
+            })
+            .map_err(|_| cancelled())?;
+        Ok(async move { answered.await.unwrap_or_else(|_| cancelled()) })
+    }
 }
 
 /// How a running harness receives Rig's tools and reports tool calls back.
@@ -313,14 +352,20 @@ pub(crate) fn parse_usage(counted: &Value, cache_apart: bool) -> Option<Usage> {
         count(&written).or_else(|| count(&["cache_creation_input_tokens"]));
     let thought = ["thoughtTokens", "reasoningTokens", "reasoningOutputTokens"];
     usage.reasoning_tokens = count(&thought).or_else(|| count(&["reasoning_tokens"]));
+    usage.total_tokens = count(&["totalTokens", "total_tokens"]);
+    let usage = normalized(usage, cache_apart);
+    usage.is_reported().then_some(usage)
+}
+
+/// Count cached tokens exactly once and prefer a total computed from both sides.
+pub(crate) fn normalized(mut usage: Usage, cache_apart: bool) -> Usage {
     if cache_apart {
         let cached = usage.cached_input_tokens.unwrap_or(0);
         let cached = cached.saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
         usage.input_tokens = usage.input_tokens.map(|fresh| fresh.saturating_add(cached));
     }
-    usage.total_tokens = sum_io(usage.input_tokens, usage.output_tokens)
-        .or_else(|| count(&["totalTokens", "total_tokens"]));
-    usage.is_reported().then_some(usage)
+    usage.total_tokens = sum_io(usage.input_tokens, usage.output_tokens).or(usage.total_tokens);
+    usage
 }
 
 /// The lines of a program's output. A byte that is not UTF-8 is replaced,
@@ -352,43 +397,49 @@ impl<R: AsyncRead + Unpin> LossyLines<R> {
     }
 }
 
-/// The harness task's ends of the channels wired into [`Running`].
-pub(crate) struct Ends {
-    pub prompted: mpsc::UnboundedReceiver<Prompt>,
-    pub steered: mpsc::UnboundedReceiver<Steer>,
-    pub stopped: mpsc::UnboundedReceiver<u64>,
-    pub events: mpsc::UnboundedSender<Event>,
-    pub stderr: Stderr,
+/// The control streams share the prompt numbering used by [`Running::stops`].
+pub(crate) struct Controls {
+    pub prompts: mpsc::UnboundedReceiver<Prompt>,
+    pub steers: mpsc::UnboundedReceiver<Steer>,
+    pub stops: mpsc::UnboundedReceiver<u64>,
+    turn: u64,
+    stopped: u64,
 }
 
-/// Wires the harness channels, tool channel, stderr follower, and child handle
-/// into a [`Running`] session and its task-side [`Ends`].
-pub(crate) fn arm(
-    process: Process,
-    stderr: tokio::process::ChildStderr,
-    tools: ToolChannel,
-) -> (Running, Ends) {
-    let (prompts, prompted) = mpsc::unbounded_channel();
-    let (steers, steered) = mpsc::unbounded_channel();
-    let (stops, stopped) = mpsc::unbounded_channel();
-    let (events, reported) = mpsc::unbounded_channel();
-    (
-        Running {
+impl Controls {
+    pub(crate) fn new(
+        prompts: mpsc::UnboundedReceiver<Prompt>,
+        steers: mpsc::UnboundedReceiver<Steer>,
+        stops: mpsc::UnboundedReceiver<u64>,
+    ) -> Self {
+        Self {
             prompts,
-            steers: Some(steers),
+            steers,
             stops,
-            events: reported,
-            tools,
-            _alive: Box::new(process),
-        },
-        Ends {
-            prompted,
-            steered,
-            stopped,
-            events,
-            stderr: Stderr::follow(stderr),
-        },
-    )
+            turn: 0,
+            stopped: 0,
+        }
+    }
+
+    /// A stop can arrive before its prompt. Send the prompt before cancelling it.
+    pub(crate) fn advance(&mut self) -> bool {
+        self.turn += 1;
+        self.turn <= self.stopped
+    }
+
+    /// Remember a stop, but only interrupt the turn it names.
+    pub(crate) fn stop(&mut self, number: u64) -> bool {
+        self.stopped = self.stopped.max(number);
+        number == self.turn
+    }
+}
+
+/// The harness task's ends of the channels wired into [`Running`].
+pub(crate) struct Ends {
+    pub controls: Controls,
+    pub events: mpsc::UnboundedSender<Event>,
+    pub stdin: tokio::process::ChildStdin,
+    pub stdout: tokio::process::ChildStdout,
 }
 
 /// What a harness reports while it answers a prompt.
@@ -560,22 +611,6 @@ pub(crate) fn link_auth(source: Option<std::path::PathBuf>, dest: &Path) -> Resu
     linked.map_err(|why| format!("could not reach the sign-in: {why}"))
 }
 
-/// Spawns a harness task and turns any returned error into an [`Event::Done`]
-/// whose message is annotated with `name` and the child's stderr tail.
-pub(crate) fn spawn_driver(
-    name: &'static str,
-    stderr: Stderr,
-    events: mpsc::UnboundedSender<Event>,
-    run: impl std::future::Future<Output = Result<(), ErrorReport>> + Send + 'static,
-) {
-    tokio::spawn(async move {
-        if let Err(mut why) = run.await {
-            why.message = stderr.explain(&format!("{name}: {}", why.message)).await;
-            let _ = events.send(Event::Done(Err(why)));
-        }
-    });
-}
-
 /// A failure the harness reported in words alone, which no code or status
 /// classifies.
 pub(crate) fn failure(why: impl Into<String>) -> ErrorReport {
@@ -604,13 +639,6 @@ pub(crate) fn signed_out(why: impl Into<String>) -> ErrorReport {
 /// The model's refusal to answer the prompt.
 pub(crate) fn refusal() -> ErrorReport {
     failure("the model refused to answer").refused()
-}
-
-/// The pipes of a process started with all three piped.
-pub(crate) struct Pipes {
-    pub stdin: tokio::process::ChildStdin,
-    pub stdout: tokio::process::ChildStdout,
-    pub stderr: tokio::process::ChildStderr,
 }
 
 /// Environment variables set on short-lived discovery and usage probes to
@@ -657,8 +685,17 @@ pub(crate) fn run_cli_probe(
         .map_err(|_| Some("timed out or failed to run"))
 }
 
-/// Starts `command` with its three pipes taken for tokio.
-pub(crate) fn spawn(mut command: Command) -> Result<(Process, Pipes), String> {
+/// Start the program and connect its pipes and controls to one session task.
+/// Report a driver error with the child's stderr tail before closing events.
+pub(crate) fn spawn_driver<F>(
+    name: Option<&'static str>,
+    mut command: Command,
+    tools: ToolChannel,
+    run: impl FnOnce(Ends) -> F,
+) -> Result<Running, String>
+where
+    F: Future<Output = Result<(), ErrorReport>> + Send + 'static,
+{
     let program = command.get_program().to_string_lossy().into_owned();
     command
         .env("MISE_OFFLINE", "1")
@@ -675,15 +712,37 @@ pub(crate) fn spawn(mut command: Command) -> Result<(Process, Pipes), String> {
     let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
         return Err(format!("`{program}` has no pipes"));
     };
-    let pipes = tokio::process::ChildStdin::from_std(stdin).and_then(|stdin| {
-        Ok(Pipes {
-            stdin,
-            stdout: tokio::process::ChildStdout::from_std(stdout)?,
-            stderr: tokio::process::ChildStderr::from_std(stderr)?,
-        })
+    let pipe_error = |why| format!("`{program}`'s pipes: {why}");
+    let stdin = tokio::process::ChildStdin::from_std(stdin).map_err(pipe_error)?;
+    let stdout = tokio::process::ChildStdout::from_std(stdout).map_err(pipe_error)?;
+    let stderr = Stderr::follow(tokio::process::ChildStderr::from_std(stderr).map_err(pipe_error)?);
+    let (prompts, prompted) = mpsc::unbounded_channel();
+    let (steers, steered) = mpsc::unbounded_channel();
+    let (stops, stopped) = mpsc::unbounded_channel();
+    let (events, reported) = mpsc::unbounded_channel();
+    let task = run(Ends {
+        stdin,
+        stdout,
+        controls: Controls::new(prompted, steered, stopped),
+        events: events.clone(),
     });
-    let pipes = pipes.map_err(|why| format!("`{program}`'s pipes: {why}"))?;
-    Ok((process, pipes))
+    tokio::spawn(async move {
+        if let Err(mut why) = task.await {
+            if let Some(name) = name {
+                why.message = format!("{name}: {}", why.message);
+            }
+            why.message = stderr.explain(&why.message).await;
+            let _ = events.send(Event::Done(Err(why)));
+        }
+    });
+    Ok(Running {
+        prompts,
+        steers: Some(steers),
+        stops,
+        events: reported,
+        tools,
+        _alive: Box::new(process),
+    })
 }
 
 /// How long a harness has to finish its startup handshake (`initialize`,
@@ -698,8 +757,7 @@ const KEPT: usize = 2048;
 const STDERR_DRAIN: Duration = Duration::from_millis(100);
 
 /// The end of what a program wrote to stderr so far.
-#[derive(Clone)]
-pub(crate) struct Stderr {
+struct Stderr {
     tail: Arc<Mutex<String>>,
     done: watch::Receiver<bool>,
 }
@@ -707,7 +765,7 @@ pub(crate) struct Stderr {
 impl Stderr {
     /// Reads `stderr` to its end on the tokio runtime, keeping its last
     /// lines, so the program never blocks on a full pipe.
-    pub(crate) fn follow(stderr: tokio::process::ChildStderr) -> Self {
+    fn follow(stderr: tokio::process::ChildStderr) -> Self {
         let tail = Arc::new(Mutex::new(String::new()));
         let (done_tx, done) = watch::channel(false);
         let shared = tail.clone();
@@ -727,7 +785,7 @@ impl Stderr {
 
     /// `what`, followed by what the program last said, if anything. Waits
     /// briefly for the stderr pipe to drain when the child just exited.
-    pub(crate) async fn explain(&self, what: &str) -> String {
+    async fn explain(&self, what: &str) -> String {
         let mut done = self.done.clone();
         let _ = tokio::time::timeout(STDERR_DRAIN, done.wait_for(|finished| *finished)).await;
         let tail = lock(&self.tail);

@@ -62,8 +62,6 @@ struct Observation {
     finish_reason: Value,
 }
 
-type SharedObservation = Arc<Mutex<Option<Observation>>>;
-
 /// The typed half of a cell's settings: thinking off on the disabled cells.
 /// `reasoning_effort` alone and the logprobs keys have no typed form.
 fn options(cell: Cell) -> GenerationOptions {
@@ -114,7 +112,11 @@ fn max_tokens(cell: Cell) -> u64 {
     }
 }
 
-async fn run_cell(client: OpenAiModels, cell: Cell, observed: SharedObservation) -> Result<()> {
+async fn run_cell(
+    client: OpenAiModels,
+    cell: Cell,
+    observed: Arc<Mutex<Option<Observation>>>,
+) -> Result<()> {
     let model = client.completion(MODEL);
     let request = CompletionRequest::new(prompt(cell))
         .options(options(cell))
@@ -214,7 +216,7 @@ fn recorded_finish_reason(scenario: &str, transport: Transport) -> Value {
     }
 }
 
-fn assert_cell(scenario: &str, cell: Cell, observed: SharedObservation) {
+fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
     let request = crate::cassettes::recorded_json_request("deepseek", scenario);
     assert_eq!(request["logprobs"], true, "{scenario}: request premise");
     match cell.top {

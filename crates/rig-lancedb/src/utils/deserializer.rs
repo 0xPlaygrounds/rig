@@ -4,37 +4,22 @@ use arrow_array::{
     types::{
         BinaryType, ByteArrayType, Date32Type, Date64Type, Decimal128Type, DurationMicrosecondType,
         DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float32Type,
-        Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTime,
-        IntervalDayTimeType, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalYearMonthType,
-        LargeBinaryType, LargeUtf8Type, RunEndIndexType, Time32MillisecondType, Time32SecondType,
-        Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
-        TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type,
-        UInt16Type, UInt32Type, UInt64Type, Utf8Type,
+        Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTimeType,
+        IntervalMonthDayNanoType, IntervalYearMonthType, LargeBinaryType, LargeUtf8Type,
+        RunEndIndexType, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+        Time64NanosecondType, TimestampMicrosecondType, TimestampMillisecondType,
+        TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type,
+        UInt64Type, Utf8Type,
     },
 };
-use lancedb::arrow::arrow_schema::{ArrowError, DataType, IntervalUnit, TimeUnit};
+use lancedb::arrow::arrow_schema::{ArrowError, DataType, Fields, IntervalUnit, TimeUnit};
 use rig_core::vector_store::VectorStoreError;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 /// Converts an Arrow record batch returned by LanceDB into JSON rows.
 pub(super) fn record_batch_to_json(batch: &RecordBatch) -> Result<Vec<Value>, VectorStoreError> {
-    let schema = batch.schema();
-    let column_names = schema
-        .fields()
-        .iter()
-        .map(|field| field.name().as_str())
-        .collect::<Vec<_>>();
-
-    let columns = batch
-        .columns()
-        .iter()
-        .map(type_matcher)
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // A record batch is assembled exactly like a nested struct column: one
-    // JSON object per row, keyed by column name.
-    Ok(build_struct(&columns, batch.num_rows(), &column_names))
+    build_struct(batch.schema().fields(), batch.columns(), batch.num_rows())
 }
 
 /// Converts one Arrow column into a JSON value per row, recursing through nested
@@ -117,30 +102,19 @@ fn valid_values(column: &ArrayRef) -> Result<Vec<Value>, VectorStoreError> {
             .as_primitive::<IntervalDayTimeType>()
             .values()
             .iter()
-            .map(|IntervalDayTime { days, milliseconds }| {
-                json!({
-                    "days": days,
-                    "milliseconds": milliseconds,
-                })
-            })
+            .map(|v| json!({"days": v.days, "milliseconds": v.milliseconds}))
             .collect()),
         DataType::Interval(IntervalUnit::MonthDayNano) => Ok(column
             .as_primitive::<IntervalMonthDayNanoType>()
             .values()
             .iter()
-            .map(
-                |IntervalMonthDayNano {
-                     months,
-                     days,
-                     nanoseconds,
-                 }| {
-                    json!({
-                        "months": months,
-                        "days": days,
-                        "nanoseconds": nanoseconds,
-                    })
-                },
-            )
+            .map(|v| {
+                json!({
+                    "months": v.months,
+                    "days": v.days,
+                    "nanoseconds": v.nanoseconds,
+                })
+            })
             .collect()),
         DataType::Utf8 => json_arm!(byte_values, Utf8Type),
         DataType::LargeUtf8 => json_arm!(byte_values, LargeUtf8Type),
@@ -150,14 +124,12 @@ fn valid_values(column: &ArrayRef) -> Result<Vec<Value>, VectorStoreError> {
             .map(|i| serde_json::to_value(column.as_fixed_size_binary().value(i)))
             .collect::<Result<Vec<_>, _>>()
             .map_err(VectorStoreError::JsonError),
-        DataType::Boolean => {
-            let bool_array = column.as_boolean();
-            (0..bool_array.len())
-                .map(|i| bool_array.value(i))
-                .map(serde_json::to_value)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(VectorStoreError::JsonError)
-        }
+        DataType::Boolean => Ok(column
+            .as_boolean()
+            .values()
+            .iter()
+            .map(Value::Bool)
+            .collect()),
         DataType::FixedSizeList(..) => {
             let list_array = column.as_fixed_size_list();
             nested_values((0..list_array.len()).map(|i| list_array.value(i)))
@@ -170,19 +142,8 @@ fn valid_values(column: &ArrayRef) -> Result<Vec<Value>, VectorStoreError> {
             let list_array = column.as_list::<i64>();
             nested_values((0..list_array.len()).map(|i| list_array.value(i)))
         }
-        DataType::Struct(..) => {
-            let struct_array = column.as_struct();
-            let struct_columns = struct_array
-                .columns()
-                .iter()
-                .map(type_matcher)
-                .collect::<Result<Vec<_>, _>>()?;
-
-            Ok(build_struct(
-                &struct_columns,
-                struct_array.len(),
-                &struct_array.column_names(),
-            ))
+        DataType::Struct(fields) => {
+            build_struct(fields, column.as_struct().columns(), column.len())
         }
         DataType::Map(..) => {
             let map_array = column.as_map();
@@ -300,22 +261,19 @@ fn nested_values(arrays: impl Iterator<Item = ArrayRef>) -> Result<Vec<Value>, V
         .collect()
 }
 
-/// Assembles one JSON object per row from per-column values, keyed by column name.
-fn build_struct(columns: &[Vec<Value>], num_rows: usize, col_names: &[&str]) -> Vec<Value> {
-    (0..num_rows)
-        .map(|row_i| {
-            columns
-                .iter()
-                .enumerate()
-                .fold(serde_json::Map::new(), |mut acc, (col_i, col)| {
-                    if let (Some(name), Some(value)) = (col_names.get(col_i), col.get(row_i)) {
-                        acc.insert((*name).to_string(), value.clone());
-                    }
-                    acc
-                })
-        })
-        .map(Value::Object)
-        .collect()
+/// Moves each decoded column directly into the batch or struct's row objects.
+fn build_struct(
+    fields: &Fields,
+    columns: &[ArrayRef],
+    num_rows: usize,
+) -> Result<Vec<Value>, VectorStoreError> {
+    let mut rows = vec![serde_json::Map::new(); num_rows];
+    for (field, column) in fields.iter().zip(columns) {
+        for (row, value) in rows.iter_mut().zip(type_matcher(column)?) {
+            row.insert(field.name().clone(), value);
+        }
+    }
+    Ok(rows.into_iter().map(Value::Object).collect())
 }
 
 /// Assembles one map row's JSON object from its key and value entries.

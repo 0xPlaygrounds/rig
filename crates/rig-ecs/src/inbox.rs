@@ -39,9 +39,7 @@ use rig_core::message::UserContent;
 use serde::{Deserialize, Serialize};
 use web_time::SystemTime;
 
-use super::agent::{
-    ActiveTurn, Agent, CallOf, Conversation, EffectParent, Notice, TurnOf, TurnOutcome,
-};
+use super::agent::{ActiveTurn, Agent, Conversation, EffectParent, Notice, TurnOf, TurnOutcome};
 use super::model::Connection;
 #[cfg(doc)]
 use super::stage::Stage;
@@ -50,7 +48,7 @@ use super::stage::{
     SupersededBy, moved,
 };
 use super::tasks::Wake;
-use super::turn::{Exiting, TurnCall, spawn_turn_call, take_outcome};
+use super::turn::{Exiting, take_outcome, turn_call};
 
 /// When a message goes to the agent's model, and whether it asks for an
 /// answer. An idle agent starts a turn with a [`Steer`](Self::Steer) or
@@ -202,10 +200,10 @@ impl Incoming {
     /// A `/` and then a space, or a first word with another `/` in it (a
     /// path such as `/etc/hosts`, or `//`), is text for the model.
     pub fn command(&self) -> Option<&str> {
-        let user = self.author.kind == AuthorKind::User && !self.literal;
-        let line = user
-            .then(|| self.text().trim_start().strip_prefix('/'))
-            .flatten()?;
+        if self.literal || self.author.kind != AuthorKind::User {
+            return None;
+        }
+        let line = self.text().trim_start().strip_prefix('/')?;
         let name = line.split(char::is_whitespace).next().unwrap_or_default();
         let spaced = line.starts_with(char::is_whitespace);
         (!spaced && !name.contains('/')).then_some(line)
@@ -398,9 +396,8 @@ pub(crate) fn accept(
     // The agents whose turn starts with this pass's messages, and the turn.
     let mut starting = HashMap::new();
     for (entity, effect, message, agent) in ready {
-        let agent = agent.map(|agent| agent.0);
         let Some((agent, (mut conversation, connection, busy))) =
-            agent.and_then(|agent| Some((agent, agents.get_mut(agent).ok()?)))
+            agent.and_then(|&ForAgent(id)| Some((id, agents.get_mut(id).ok()?)))
         else {
             let why = ErrorReport::new(ErrorKind::Internal, "a message needs an agent");
             commands.entity(entity).try_insert_if_new(Outcome(Err(why)));
@@ -425,31 +422,25 @@ pub(crate) fn accept(
             joins => joins,
         };
         commands.entity(entity).try_insert(Started { at });
-        let conversation = &mut *conversation;
-        let into = (turn, &mut commands);
         deliver(
             agent,
             connection,
             [(entity, message)],
-            conversation,
+            &mut conversation,
             &mut notices,
-            into,
+            (turn, &mut commands),
         );
-        match (turn, joins) {
-            (None, _) => {
-                conversation.halt(Halt::Kept);
-            }
-            (Some(turn), None) => {
-                starting.insert(agent, turn);
-                // The turn's first call is the message's work.
-                commands.spawn((
-                    TurnCall,
-                    CallOf(turn),
-                    ForAgent(agent),
-                    Effect::with_parent_id(Some(effect.id())),
-                ));
-            }
-            (Some(_), Some(_)) => {}
+        let Some(turn) = turn else {
+            conversation.halt(Halt::Kept);
+            continue;
+        };
+        if joins.is_none() {
+            starting.insert(agent, turn);
+            // The turn's first call is the message's work.
+            commands.spawn((
+                turn_call(turn, agent),
+                Effect::with_parent_id(Some(effect.id())),
+            ));
         }
     }
 }
@@ -471,21 +462,20 @@ pub(crate) fn carry_on_accepted(
         if message.mode == DeliveryMode::Inform || !carried.insert(agent) {
             continue;
         }
-        let Ok((mut conversation, connection, active)) = agents.get_mut(agent) else {
+        let Ok((mut log, connection, active)) = agents.get_mut(agent) else {
             continue;
         };
         let turn = active.turn();
         let Ok((TurnOutcome::Answered(_), holds)) = turns.get(turn) else {
             continue;
         };
-        let Some(next) = carry_on(inboxes.of(agent)) else {
+        let Some(next) = inboxes.carry_on(agent) else {
             continue;
         };
-        let conversation = &mut *conversation;
         let into = (Some(turn), &mut commands);
-        deliver(agent, connection, next, conversation, &mut notices, into);
+        deliver(agent, connection, next, &mut log, &mut notices, into);
         take_outcome(&mut commands, turn, holds);
-        spawn_turn_call(&mut commands, turn, agent);
+        commands.spawn(turn_call(turn, agent));
     }
 }
 
@@ -522,17 +512,23 @@ pub(crate) struct Inboxes<'w, 's> {
 }
 
 impl Inboxes<'_, '_> {
+    fn pending(&self, agent: Entity) -> impl Iterator<Item = (Entity, &Effect, &Incoming)> {
+        let work = self.work.get(agent).into_iter().flat_map(AgentWork::iter);
+        self.accepted
+            .iter_many(work)
+            .flatten()
+            .filter_map(|(entity, effect, message, decision)| {
+                (!decision.is_decided()).then_some((entity, effect, message))
+            })
+    }
+
     /// What `agent` accepted and was not given yet, oldest first.
     pub(crate) fn of(&self, agent: Entity) -> Vec<(Entity, &Incoming)> {
-        let work = self.work.get(agent).into_iter().flat_map(AgentWork::iter);
-        let accepted = self.accepted.iter_many(work).flatten();
-        let mut waiting: Vec<_> = accepted
-            .filter(|(.., decision)| !decision.is_decided())
-            .collect();
+        let mut waiting: Vec<_> = self.pending(agent).collect();
         waiting.sort_unstable_by_key(|(_, effect, ..)| effect.id());
         waiting
             .into_iter()
-            .map(|(entity, _, message, _)| (entity, message))
+            .map(|(entity, _, message)| (entity, message))
             .collect()
     }
 
@@ -551,38 +547,23 @@ impl Inboxes<'_, '_> {
     /// Whether `agent` accepted a user steering message not yet given to its
     /// model.
     pub(crate) fn user_steering(&self, agent: Entity) -> bool {
-        let work = self.work.get(agent).into_iter().flat_map(AgentWork::iter);
-        self.accepted
-            .iter_many(work)
-            .flatten()
-            .any(|(_, _, message, decision)| {
-                !decision.is_decided()
-                    && message.mode == DeliveryMode::Steer
-                    && message.author.kind == AuthorKind::User
-            })
-    }
-}
-
-/// What of `waiting` carries a turn on that would end: the Inform messages
-/// with the steering messages, else with everything queued, in the order they came;
-/// none when neither waits.
-pub(crate) fn carry_on(waiting: Vec<(Entity, &Incoming)>) -> Option<Vec<(Entity, &Incoming)>> {
-    let steering = waiting
-        .iter()
-        .any(|(_, message)| message.mode == DeliveryMode::Steer);
-    let carries = match steering {
-        true => DeliveryMode::Steer,
-        false => DeliveryMode::Queue,
-    };
-    let next: Vec<_> = waiting
-        .into_iter()
-        .filter(|(_, message)| {
-            matches!(message.mode, DeliveryMode::Inform) || message.mode == carries
+        self.pending(agent).any(|(_, _, message)| {
+            message.mode == DeliveryMode::Steer && message.author.kind == AuthorKind::User
         })
-        .collect();
-    next.iter()
-        .any(|(_, message)| message.mode == carries)
-        .then_some(next)
+    }
+
+    /// A steer carries the turn on before anything queued. Inform messages
+    /// accompany either but never carry a turn on alone.
+    pub(crate) fn carry_on(&self, agent: Entity) -> Option<Vec<(Entity, &Incoming)>> {
+        let mut waiting = self.of(agent);
+        let has = |mode| waiting.iter().any(|(_, message)| message.mode == mode);
+        if has(DeliveryMode::Steer) {
+            waiting.retain(|(_, message)| message.mode != DeliveryMode::Queue);
+        } else if !has(DeliveryMode::Queue) {
+            return None;
+        }
+        Some(waiting)
+    }
 }
 
 /// Marks what the agent of a turn that just ended accepted and did not
@@ -666,15 +647,13 @@ pub(crate) fn settle_unsent(
                 .try_insert_if_new(Outcome::custom("recalled"));
             typed.entry(agent).or_default().push(message.text().trim());
         } else {
-            let conversation = &mut *conversation;
-            let into = (None, &mut commands);
             deliver(
                 agent,
                 connection,
                 [(entity, message)],
-                conversation,
+                &mut conversation,
                 &mut notices,
-                into,
+                (None, &mut commands),
             );
             conversation.halt(Halt::Kept);
         }

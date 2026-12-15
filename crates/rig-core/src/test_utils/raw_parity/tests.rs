@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use super::{comparable, interactions, raw_pair, recorded_reply, scalar};
 use crate::json_utils::remove_preserving_order;
 use crate::providers::anthropic::wire::AnthropicConfig;
-use crate::providers::gemini::GeminiConfig;
+use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
 use crate::providers::openai::wire::{
     COHERE, DEEPSEEK, DOUBLEWORD, Dialect, GROQ, LLAMACPP, MISTRAL, OLLAMA, OPENAI, OPENROUTER,
     OpenAIConfig, PERPLEXITY, VENICE,
@@ -1041,7 +1041,7 @@ async fn decoded(pair: &Pair) -> Result<(Value, Value), crate::error::ProviderEr
             raw_pair(wire, reply, streamed).await
         }
         "gemini" => {
-            let wire = GeminiConfig::new("test-key").completion("gemini-2.5-flash-lite");
+            let wire = GenerateContent::new(GeminiConfig::new("test-key"), "gemini-2.5-flash-lite");
             raw_pair(wire, reply, streamed).await
         }
         "copilot" => {
@@ -1158,8 +1158,7 @@ async fn interactions_rebuilds_the_recorded_unary_interaction() {
 /// for different words, are rows by hand.
 #[test]
 fn every_recorded_pair_has_a_row() {
-    type Turns = BTreeMap<(String, String, String), (BTreeSet<String>, BTreeSet<String>)>;
-    let mut turns = Turns::new();
+    let mut turns: BTreeMap<_, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
     let providers = std::fs::read_dir(corpus()).unwrap_or_else(|error| panic!("{error}"));
     for provider in providers.flatten() {
         let name = provider.file_name().to_string_lossy().into_owned();

@@ -16,25 +16,22 @@
 //! response id, in wire order, is the id the matching `raw` carries. Each cell first checks its
 //! fixture holds one completed interaction per call the run made.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
 use rig::agent::{
-    AgentBuilder, AgentHook, HookContext, ModelTurnAction, ModelTurnFinished, MultiTurnStreamItem,
-    OutcomeAction, OutcomeEvent,
+    AgentBuilder, AgentHook, HookAction, HookContext, ModelTurnFinished, MultiTurnStreamItem,
+    OutcomeAction, OutcomeEvent, RetryRequest,
 };
 use rig::completion::ResponseIdentity;
 use rig::message::AssistantContent;
-use rig::providers::openai;
 use serde_json::Value;
 
 use super::super::support::{OpenAiCassette, sse_json_frames, with_openai_cassette};
-use crate::support::{Adder, TOOLS_PREAMBLE, assert_matches_recorded_token};
+use crate::support::{Adder, Observed, TOOLS_PREAMBLE, assert_matches_recorded_token};
 
 const PROVIDER: &str = "openai";
-const MODEL: &str = openai::GPT_4_1_NANO;
+const MODEL: &str = "gpt-4.1-nano";
 const TEXT_PROMPT: &str = "Reply with exactly the single word: pong";
 const TOOL_PROMPT: &str = "What is 2 + 3? Use the tool, then state the result.";
 
@@ -93,8 +90,6 @@ impl Route {
     }
 }
 
-type Seen = Arc<Mutex<Vec<(ResponseIdentity, Value)>>>;
-
 /// One `CompletionResponse` observation: which driver fired it, whether the
 /// canonical content carried a tool call, the attempt's identity and `raw`.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,7 +105,7 @@ struct ResponseSeen {
 #[derive(Clone, Default)]
 struct RawProbe {
     completion_responses: Arc<Mutex<Vec<ResponseSeen>>>,
-    turns: Seen,
+    turns: Arc<Mutex<Vec<(ResponseIdentity, Value)>>>,
 }
 
 impl RawProbe {
@@ -146,12 +141,12 @@ impl AgentHook for RawProbe {
         &self,
         _ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.turns
             .lock()
             .expect("probe")
             .push((event.identity.clone(), event.raw.clone()));
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -164,8 +159,6 @@ struct RunObservation {
     stream_calls: Vec<Value>,
     output: String,
 }
-
-type Observed = Arc<Mutex<Option<RunObservation>>>;
 
 /// The agent every hook / tool-run cell drives.
 fn build_agent(
@@ -185,22 +178,14 @@ fn build_agent(
     }
 }
 
-/// A cassette test body: boxed so the cell can build it in a helper while the
-/// wrapper call — and its string-literal scenario, which the cassette safety
-/// scan reads — stays in the test itself.
-type Body = Box<dyn FnOnce(OpenAiCassette) -> Pin<Box<dyn Future<Output = ()>>>>;
-
-fn take(observed: &Observed) -> RunObservation {
-    observed
-        .lock()
-        .expect("observation mutex")
-        .take()
-        .expect("test body should save its observation")
-}
-
 /// A blocking `prompt(..)` run.
-fn blocking_body(sink: Observed, route: Route, tools: bool, probe: RawProbe) -> Body {
-    Box::new(move |client| {
+fn blocking_body(
+    sink: Observed<RunObservation>,
+    route: Route,
+    tools: bool,
+    probe: RawProbe,
+) -> impl FnOnce(OpenAiCassette) -> futures::future::LocalBoxFuture<'static, ()> {
+    move |client| {
         Box::pin(async move {
             let (agent, prompt) = build_agent(route, client, tools, probe);
             let response = agent
@@ -208,18 +193,23 @@ fn blocking_body(sink: Observed, route: Route, tools: bool, probe: RawProbe) -> 
                 .max_turns(3)
                 .await
                 .expect("agent run should succeed");
-            *sink.lock().expect("observation mutex") = Some(RunObservation {
+            sink.put(RunObservation {
                 output: response.output(),
                 calls: response.completion_calls,
                 ..Default::default()
             });
         })
-    })
+    }
 }
 
 /// A streamed `prompt(..).stream()` run, drained to its `FinalResponse`.
-fn streamed_body(sink: Observed, route: Route, tools: bool, probe: RawProbe) -> Body {
-    Box::new(move |client| {
+fn streamed_body(
+    sink: Observed<RunObservation>,
+    route: Route,
+    tools: bool,
+    probe: RawProbe,
+) -> impl FnOnce(OpenAiCassette) -> futures::future::LocalBoxFuture<'static, ()> {
+    move |client| {
         Box::pin(async move {
             let (agent, prompt) = build_agent(route, client, tools, probe);
             let mut stream = agent.prompt(prompt).max_turns(3).stream();
@@ -237,9 +227,9 @@ fn streamed_body(sink: Observed, route: Route, tools: bool, probe: RawProbe) -> 
             let response = final_response.expect("stream should end with a FinalResponse");
             observation.output = response.output();
             observation.calls = response.completion_calls;
-            *sink.lock().expect("observation mutex") = Some(observation);
+            sink.put(observation);
         })
-    })
+    }
 }
 
 /// The recorded response ids of a scenario, one per interaction, in wire
@@ -412,7 +402,7 @@ async fn chat_streamed_hooks_see_raw() {
         streamed_body(observed.clone(), Route::Chat, false, probe.clone()),
     )
     .await;
-    assert_streamed_hooks_see_raw(SCENARIO, Route::Chat, &probe, take(&observed));
+    assert_streamed_hooks_see_raw(SCENARIO, Route::Chat, &probe, observed.take());
 }
 
 // ---------------------------------------------------------------------------
@@ -429,7 +419,7 @@ async fn responses_blocking_hooks_see_raw() {
         blocking_body(observed.clone(), Route::Responses, false, probe.clone()),
     )
     .await;
-    assert_blocking_hooks_see_raw(SCENARIO, Route::Responses, &probe, take(&observed));
+    assert_blocking_hooks_see_raw(SCENARIO, Route::Responses, &probe, observed.take());
 }
 
 #[tokio::test]
@@ -442,5 +432,5 @@ async fn responses_streamed_hooks_see_raw() {
         streamed_body(observed.clone(), Route::Responses, false, probe.clone()),
     )
     .await;
-    assert_streamed_hooks_see_raw(SCENARIO, Route::Responses, &probe, take(&observed));
+    assert_streamed_hooks_see_raw(SCENARIO, Route::Responses, &probe, observed.take());
 }

@@ -196,17 +196,12 @@ struct Chunk {
     vector: Vec<f32>,
 }
 
-type Files = HashMap<String, Arc<FileEntry>>;
-
-/// A file indexed again: its entry, or `None` when it is gone or not text.
-type Update = (String, Option<FileEntry>);
-
 /// The index of the project's files, by path relative to the project.
 #[derive(Resource, Default)]
 pub struct CodeIndex {
     /// The project, canonical, as the build found it.
     root: PathBuf,
-    files: Files,
+    files: HashMap<String, Arc<FileEntry>>,
     /// Bumped by a rebuild, so work started before it is dropped.
     generation: u64,
     building: bool,
@@ -244,7 +239,7 @@ impl CodeIndex {
 
     /// Takes in `updates`, an entry only when newer than the one it
     /// replaces; whether anything changed.
-    fn merge(&mut self, updates: Vec<Update>) -> bool {
+    fn merge(&mut self, updates: Vec<(String, Option<FileEntry>)>) -> bool {
         let changed = !updates.is_empty();
         for (path, entry) in updates {
             match entry {
@@ -284,7 +279,7 @@ struct Listed {
 struct Indexed {
     generation: u64,
     batch: Option<usize>,
-    updates: Vec<Update>,
+    updates: Vec<(String, Option<FileEntry>)>,
 }
 
 /// A `code_search` call's answer, and the files it indexed again, on the
@@ -292,7 +287,7 @@ struct Indexed {
 #[derive(Component)]
 struct Searched {
     generation: u64,
-    updates: Vec<Update>,
+    updates: Vec<(String, Option<FileEntry>)>,
     result: ToolResult,
 }
 
@@ -582,9 +577,9 @@ fn searched(
 async fn refresh(
     root: PathBuf,
     embedder: Embedder,
-    files: &Files,
+    files: &HashMap<String, Arc<FileEntry>>,
     git: Option<Command>,
-) -> Vec<Update> {
+) -> Vec<(String, Option<FileEntry>)> {
     let stamps: HashMap<String, Stamp> = files
         .iter()
         .map(|(path, entry)| (path.clone(), entry.stamp))
@@ -608,8 +603,8 @@ async fn refresh(
 
 /// The entries of `files` with `updates` in place of theirs.
 fn current<'a>(
-    files: &'a Files,
-    updates: &'a [Update],
+    files: &'a HashMap<String, Arc<FileEntry>>,
+    updates: &'a [(String, Option<FileEntry>)],
 ) -> impl Iterator<Item = (&'a str, &'a FileEntry)> {
     let updated: HashSet<&str> = updates.iter().map(|(path, _)| path.as_str()).collect();
     let kept = files
@@ -925,7 +920,11 @@ fn read_source(path: &Path) -> Option<(Stamp, String)> {
 }
 
 /// Reads, chunks and embeds `paths` of `root`.
-async fn index_files(root: PathBuf, embedder: Embedder, paths: Vec<String>) -> Vec<Update> {
+async fn index_files(
+    root: PathBuf,
+    embedder: Embedder,
+    paths: Vec<String>,
+) -> Vec<(String, Option<FileEntry>)> {
     if paths.is_empty() {
         return Vec::new();
     }

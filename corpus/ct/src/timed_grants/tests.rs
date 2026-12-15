@@ -3,7 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::approval::ApprovalPlugin;
 use rig_basics::coding_tools::{ShellTool, WriteTool};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::ask::AskPlugin;
 use rig_harness::clock::ClockPlugin;
 use rig_harness_test_support::{
@@ -59,7 +60,7 @@ fn write(id: &str, path: &str) -> MockStreamEvent {
 
 fn start(
     name: &str,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     store: &MemoryStore,
 ) -> (App, Receiver<()>, Entity, PathBuf) {
     let dir = project(name);
@@ -122,7 +123,7 @@ const ASKED: &str = "nobody can answer";
 #[test]
 fn grants_cover_calls_until_they_run_out() {
     let shell = |id: &str| calls(id, "shell", json!({ "command": "echo hi" }));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         shell("s1"),
         reply("one"),
         shell("s2"),
@@ -217,7 +218,7 @@ fn grants_cover_calls_until_they_run_out() {
 
 #[test]
 fn resume_keeps_turns_left_and_drops_passed_time() {
-    let model = MockCompletionModel::from_stream_turns([reply("one")]);
+    let model = Model::from_stream_turns([reply("one")]);
     let store = MemoryStore::default();
     let (mut app, wakes, agent, _) = start("resume", &model, &store);
     command(&mut app, agent, "grant shell for 3 turns");

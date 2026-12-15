@@ -22,16 +22,13 @@ pub struct DeviceCodePrompt {
     pub user_code: String,
 }
 
-/// Device-code callback with thread-safety bounds outside browser WASM.
-/// Browser WASM authenticators do not invoke it.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) type DeviceCodeCallback = dyn Fn(DeviceCodePrompt) + Send + Sync;
-#[cfg(target_family = "wasm")]
-pub(crate) type DeviceCodeCallback = dyn Fn(DeviceCodePrompt);
-
 /// Optional callback invoked when an OAuth device flow needs user action.
 #[derive(Clone, Default)]
-pub struct DeviceCodeHandler(pub(crate) Option<Arc<DeviceCodeCallback>>);
+pub struct DeviceCodeHandler(
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate)  Option<Arc<dyn Fn(DeviceCodePrompt) + Send + Sync>>,
+    #[cfg(target_family = "wasm")] pub(crate) Option<Arc<dyn Fn(DeviceCodePrompt)>>,
+);
 
 impl DeviceCodeHandler {
     /// Wraps a device-code callback.
@@ -89,9 +86,9 @@ pub enum AuthError {
         #[source]
         source: http_client::Error,
     },
-    /// The [`TokenStore`] could not load or save a credential.
-    #[error("token store failed: {0}")]
-    Store(#[source] crate::error::BoxError),
+    /// A credential store operation failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
 
 /// The credential a signed-in request is sent with.
@@ -150,7 +147,7 @@ impl<S> Shell<S> {
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) async fn hold(&self, key: &str) -> Result<Held<'_>, AuthError> {
         let refresh = self.refresh_lock.lock().await;
-        let store = self.store.lock(key).await.map_err(AuthError::Store)?;
+        let store = self.store.lock(key).await?;
         Ok(Held {
             _refresh: refresh,
             _store: store,
@@ -179,7 +176,7 @@ impl<'a> Held<'a> {
         let Held { _store, _refresh } = self;
         drop(_store);
         let out = wait.await;
-        let store = shell.store.lock(key).await.map_err(AuthError::Store)?;
+        let store = shell.store.lock(key).await?;
         Ok((
             out,
             Held {
@@ -279,7 +276,7 @@ where
     let req = req.map_err(http_client::Error::Protocol)?;
     let response = http.send(req.map(Into::into)).await?;
     let response = http_client::reject_non_success(response).await?;
-    Ok(http_client::read_all(response.into_body()).await?)
+    Ok(response.into_body().read_all().await?)
 }
 
 /// `summary`, with the trimmed `description` in parentheses when it has text.
@@ -315,5 +312,5 @@ mod store;
 
 #[cfg(not(target_family = "wasm"))]
 pub use store::{FileStoreError, FileTokenStore};
-pub use store::{MemoryTokenStore, StoreLock, TokenStore};
+pub use store::{MemoryTokenStore, StoreError, StoreLock, TokenStore};
 pub(crate) use store::{load_record, save_record};

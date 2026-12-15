@@ -5,7 +5,7 @@ use fastembed::{
 };
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     vector_store::{
         VectorStoreIndex, in_memory_store::InMemoryVectorStore, request::VectorSearchRequest,
     },
@@ -84,10 +84,9 @@ async fn main() -> Result<(), anyhow::Error> {
         },
     ];
 
-    // Create embeddings using EmbeddingsBuilder
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(documents)?
-        .build()
+    // Create embeddings using EmbeddingBatch
+    let embeddings = EmbeddingBatch::new(documents)?
+        .embed(embedding_model.clone())
         .await?;
 
     // Create vector store
@@ -98,10 +97,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let query =
         "I need to buy something in a fictional universe. What type of money can I use for this?";
 
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     let results = index
         .top_n::<WordDefinition>(req)

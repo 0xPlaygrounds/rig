@@ -326,8 +326,8 @@ fn one_rule_finds_an_id_or_a_dated_snapshot_of_it() {
         "the longest listed id wins over `claude-opus-5`"
     );
     assert_eq!(
-        id("claude-sonnet-4-5-20250929"),
-        Some(("claude-sonnet-4-5-20250929", Matched::Exact)),
+        id("claude-haiku-4-5-20251001"),
+        Some(("claude-haiku-4-5-20251001", Matched::Exact)),
         "a listed snapshot is its own row"
     );
     assert_eq!(
@@ -793,8 +793,8 @@ fn the_catalog_says_which_models_continue_a_prefill() {
     let catalog = Catalog::builtin();
     for (vendor, model, prefill) in [
         ("anthropic", "claude-haiku-4-5", true),
-        ("anthropic", "claude-sonnet-4-5", true),
-        ("vertexai", "claude-sonnet-4-5@20250929", true),
+        ("anthropic", "claude-opus-4-5", true),
+        ("vertexai", "claude-haiku-4-5@20251001", true),
         ("anthropic", "claude-opus-4-6", false),
         ("anthropic", "claude-opus-5-5", false),
         ("openai", "gpt-5", false),
@@ -1374,13 +1374,13 @@ fn a_models_dev_refresh_keeps_the_facts_rig_pins() {
     }
     assert!(changed_by_overrides > 500, "{changed_by_overrides}");
 
-    let claude = spec(&refreshed, "anthropic", "claude-sonnet-4-5");
+    let claude = spec(&refreshed, "anthropic", "claude-haiku-4-5");
     assert_eq!(claude.reasoning.can_disable(), Some(true));
     assert!(
         spec(
             &refreshed,
             "aws_bedrock",
-            "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0"
         )
         .validate(&options(Reasoning::Off))
         .is_ok(),
@@ -1406,7 +1406,7 @@ fn a_models_dev_refresh_updates_what_rig_does_not_pin() {
             "deepseek-x-rig-new": {"name": "New", "tool_call": true}
           }},
           "anthropic": {"models": {
-            "claude-sonnet-4-5": {"reasoning_options": [], "cost": {"input": 99, "output": 99}}
+            "claude-haiku-4-5": {"reasoning_options": [], "cost": {"input": 99, "output": 99}}
           }}
         }"#,
     )
@@ -1425,11 +1425,11 @@ fn a_models_dev_refresh_updates_what_rig_does_not_pin() {
     assert!(spec(&refreshed, "deepseek", "deepseek-x-rig-new").tools);
 
     assert_eq!(
-        pinned("anthropic", "claude-sonnet-4-5"),
+        pinned("anthropic", "claude-haiku-4-5"),
         [row::Pinned::ReasoningOptions]
     );
-    let before = spec(builtin, "anthropic", "claude-sonnet-4-5");
-    let after = spec(&refreshed, "anthropic", "claude-sonnet-4-5");
+    let before = spec(builtin, "anthropic", "claude-haiku-4-5");
+    let after = spec(&refreshed, "anthropic", "claude-haiku-4-5");
     assert_eq!(after.reasoning, before.reasoning, "reviewed, so kept");
     assert_eq!(
         after.pricing.as_ref().map(|p| p.input),
@@ -1889,12 +1889,13 @@ fn extended_pricing_decisions_tiers_long_context_live_and_audio() {
     let live_1_pricing = live_1.pricing.as_ref().expect("gpt-live-1 is priced");
     assert_eq!(live_1_pricing.session_per_minute, Some(0.05));
 
-    // 5. Audio token pricing on gpt-realtime-2.1 (input: 32, cache_read: 0.4, output: 64).
-    let realtime = spec(builtin, "openai", "gpt-realtime-2.1");
-    let rt_pricing = realtime
-        .pricing
-        .as_ref()
-        .expect("gpt-realtime-2.1 is priced");
+    // 5. Audio token pricing (input: 32, cache_read: 0.4, output: 64).
+    let mut rt_pricing = Pricing::new(4.0, 24.0);
+    rt_pricing.audio = Some(AudioPricing {
+        input: Some(32.0),
+        cache_read: Some(0.4),
+        output: Some(64.0),
+    });
     let audio_usage = AudioUsage::new()
         .input_tokens(500_000)
         .cached_input_tokens(250_000)
@@ -2335,5 +2336,100 @@ fn mode_only_rows_audio_tiers_anthropic_speed_and_alias_collisions() {
         clash_pricing.cost_for(&u, BilledOperation::Completion, Some("priority")),
         None,
         "conflicting aliases must not silently pick an arbitrary price"
+    );
+}
+
+#[test]
+fn audio_cost_for_applies_long_context_and_matches_for_input_tokens() {
+    let lc_rates = Rates {
+        input: Some(2.0),
+        output: Some(8.0),
+        input_audio: Some(30.0),
+        output_audio: Some(60.0),
+        ..Rates::default()
+    };
+    let pricing = Pricing::new(1.0, 4.0)
+        .with_audio(AudioPricing::new().with_input(10.0).with_output(20.0))
+        .with_long_context(LongContext::new(100_000, lc_rates))
+        .with_tier(TierPricing::factor("priority", 2.0));
+
+    let under = AudioUsage::new().input_tokens(50_000).output_tokens(10_000);
+    let over = AudioUsage::new()
+        .input_tokens(150_000)
+        .output_tokens(10_000);
+
+    // Below threshold: uses base audio rates (10 / 20).
+    let under_std = pricing.audio_cost(&under);
+    assert_eq!(
+        under_std,
+        pricing.for_input_tokens(50_000).audio_cost(&under)
+    );
+    assert!(
+        under_std
+            .is_some_and(|c| (c.total - (50_000.0 * 10.0 + 10_000.0 * 20.0) / 1e6).abs() < 1e-12)
+    );
+
+    // Above threshold: uses long-context audio rates (30 / 60), matching for_input_tokens.
+    let over_std = pricing.audio_cost(&over);
+    assert_eq!(
+        over_std,
+        pricing.for_input_tokens(150_000).audio_cost(&over)
+    );
+    assert!(
+        over_std
+            .is_some_and(|c| (c.total - (150_000.0 * 30.0 + 10_000.0 * 60.0) / 1e6).abs() < 1e-12)
+    );
+
+    // Above threshold + factor tier: scales long-context audio rates by 2x.
+    let over_prio = pricing.audio_cost_for(&over, Some("priority"));
+    assert_eq!(
+        over_prio,
+        pricing
+            .for_input_tokens(150_000)
+            .audio_cost_for(&over, Some("priority"))
+    );
+    assert!(over_prio.is_some_and(|c| {
+        (c.total - 2.0 * (150_000.0 * 30.0 + 10_000.0 * 60.0) / 1e6).abs() < 1e-12
+    }));
+
+    // Unused invalid audio rate (output = NaN with 0 output tokens) still prices input.
+    let sparse_bad_output =
+        Pricing::audio_only(AudioPricing::new().with_input(10.0).with_output(f64::NAN));
+    let input_only = AudioUsage::new().input_tokens(1_000_000);
+    assert!(
+        sparse_bad_output
+            .audio_cost(&input_only)
+            .is_some_and(|c| (c.total - 10.0).abs() < 1e-12)
+    );
+
+    // Flattening an explicit "default" tier without its own long_context schedule
+    // preserves its unavailability instead of falling back to the base bracket.
+    let shadowed = Pricing::new(1.0, 4.0)
+        .with_audio(AudioPricing::new().with_input(10.0))
+        .with_long_context(LongContext::new(100_000, lc_rates))
+        .with_tier(TierPricing::rates(
+            "default",
+            Rates {
+                input: Some(1.5),
+                output: Some(5.0),
+                input_audio: Some(12.0),
+                ..Rates::default()
+            },
+        ));
+    assert_eq!(shadowed.audio_cost_for(&over, Some("default")), None);
+    assert_eq!(
+        shadowed
+            .for_input_tokens(150_000)
+            .audio_cost_for(&over, Some("default")),
+        None
+    );
+
+    // Mixed text + audio prompt exceeding threshold uses for_input_tokens(total_prompt).
+    let mixed_audio = AudioUsage::new().input_tokens(20_000);
+    let mixed_flat = pricing.for_input_tokens(110_000);
+    assert!(
+        mixed_flat
+            .audio_cost(&mixed_audio)
+            .is_some_and(|c| (c.total - (20_000.0 * 30.0) / 1e6).abs() < 1e-12)
     );
 }

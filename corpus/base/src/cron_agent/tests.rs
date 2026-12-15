@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, app_on, collect, connect, first_agent, pass_wall_clock, reply, run_until,
@@ -22,7 +23,7 @@ struct Seen {
 /// `model`, when given.
 fn session(
     store: &MemoryStore,
-    model: Option<&MockCompletionModel>,
+    model: Option<&Model<MockScript, MockRuntime>>,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     collect::<Notice>(&mut app);
@@ -74,7 +75,7 @@ fn count<D: Component>(app: &mut App) -> usize {
 #[test]
 fn a_job_runs_in_its_own_agent_on_its_tick_and_survives_a_restart() {
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns([reply("CI green")]);
+    let model = Model::from_stream_turns([reply("CI green")]);
     let (mut app, wakes, agent) = session(&store, Some(&model));
     let typed = Deliver::new(
         agent,

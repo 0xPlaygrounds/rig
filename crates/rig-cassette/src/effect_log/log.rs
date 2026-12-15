@@ -122,12 +122,10 @@ impl EffectLog {
     /// Return records from `at` onward with cloned metadata restricted to those
     /// records. An out-of-range position yields an empty tail.
     pub fn tail(&self, at: usize) -> Self {
-        let mut tail = Self {
-            header: self.header.clone(),
-            records: self.records.get(at..).unwrap_or_default().to_vec(),
-        };
-        tail.retain_recorded_errors();
-        tail
+        Self::snapshot(
+            self.header.clone(),
+            self.records.get(at..).unwrap_or_default().to_vec(),
+        )
     }
 
     /// A checkpoint holding `state`, position `at`, the highest id before
@@ -182,12 +180,14 @@ impl EffectLog {
         Err(ErrorReport::new(ErrorKind::Divergence, refusal))
     }
 
-    /// Drop stream errors of effects outside this log's records. Used for
-    /// snapshots and tails of a shared recorder.
-    pub(crate) fn retain_recorded_errors(&mut self) {
-        let ids: std::collections::BTreeSet<_> =
-            self.records.iter().map(|record| record.id).collect();
-        self.header.stream_errors.retain(|id, _| ids.contains(id));
+    /// Keep errors only for records present in this snapshot or tail.
+    pub(super) fn snapshot(mut header: LogHeader, records: Vec<EffectRecord>) -> Self {
+        if !header.stream_errors.is_empty() {
+            let ids: std::collections::BTreeSet<_> =
+                records.iter().map(|record| record.id).collect();
+            header.stream_errors.retain(|id, _| ids.contains(id));
+        }
+        Self { header, records }
     }
 }
 
@@ -300,161 +300,101 @@ fn write_fixed_id(dst: &mut String, index: usize) {
 pub fn canonical_local_ids(mut log: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
 
-    struct RenameCtx {
-        ids: Vec<String>,
-        exact: HashMap<String, usize>,
-        order: Vec<Option<usize>>,
-        next_index: usize,
-        min_len: usize,
-        max_len: usize,
-        all_uuids: bool,
-    }
-
-    impl RenameCtx {
-        fn assign(&mut self, slot: usize) -> usize {
-            let Some(entry) = self.order.get_mut(slot) else {
-                return 0;
-            };
-            *entry.get_or_insert_with(|| {
-                let assigned = self.next_index;
-                self.next_index += 1;
-                assigned
-            })
-        }
-
-        fn find_embedded(&self, text: &str, matched: &mut Vec<usize>) {
-            matched.clear();
-            if self.all_uuids {
-                let bytes = text.as_bytes();
-                let limit = bytes.len().saturating_sub(27);
-                let mut pos = 8usize;
-                while pos < limit {
-                    let Some(rel) = memchr::memchr(b'-', bytes.get(pos..limit).unwrap_or_default())
-                    else {
-                        break;
-                    };
-                    let hyphen = pos + rel;
-                    if bytes.get(hyphen + 5) == Some(&b'-')
-                        && bytes.get(hyphen + 10) == Some(&b'-')
-                        && bytes.get(hyphen + 15) == Some(&b'-')
-                    {
-                        let start = hyphen - 8;
-                        if let Some(candidate) = text.get(start..start + 36)
-                            && let Some(&slot) = self.exact.get(candidate)
-                        {
-                            matched.push(slot);
-                        }
-                    }
-                    pos = hyphen + 1;
-                }
-            } else {
-                for (slot, id) in self.ids.iter().enumerate() {
-                    if text.contains(id.as_str()) {
-                        matched.push(slot);
-                    }
-                }
-            }
-            if matched.len() > 1 {
-                matched.sort_unstable();
-                matched.dedup();
-            }
-        }
-    }
-
-    fn issued(value: &Value, ids: &mut Vec<String>, exact: &mut HashMap<String, usize>) {
+    fn issued(value: &Value, ids: &mut HashMap<String, usize>) {
         match value {
             Value::Object(object) => {
                 if let (1, Some(Value::String(id))) = (object.len(), object.get("local"))
-                    && !exact.contains_key(id.as_str())
+                    && !ids.contains_key(id.as_str())
                 {
-                    let slot = ids.len();
-                    ids.push(id.clone());
-                    exact.insert(id.clone(), slot);
+                    ids.insert(id.clone(), ids.len());
                 }
-                object.values().for_each(|value| issued(value, ids, exact));
+                object.values().for_each(|value| issued(value, ids));
             }
-            Value::Array(values) => values.iter().for_each(|value| issued(value, ids, exact)),
+            Value::Array(values) => values.iter().for_each(|value| issued(value, ids)),
             _ => {}
         }
     }
 
-    fn rename(value: &mut Value, ctx: &mut RenameCtx, matched: &mut Vec<usize>) {
+    fn strings(value: &mut Value, visit: &mut impl FnMut(&mut String)) {
         match value {
-            Value::String(text) => {
-                if let Some(&slot) = ctx.exact.get(text.as_str()) {
-                    let index = ctx.assign(slot);
-                    write_fixed_id(text, index);
-                    return;
-                }
-                if text.len() < ctx.min_len
-                    || (ctx.min_len == ctx.max_len && text.len() == ctx.min_len)
-                {
-                    return;
-                }
-                ctx.find_embedded(text, matched);
-                if matched.is_empty() {
-                    return;
-                }
-                if matched.len() == 1
-                    && let Some(&slot) = matched.first()
-                {
-                    let index = ctx.assign(slot);
-                    if let Some(id) = ctx.ids.get(slot) {
-                        *text = text
-                            .replace(id.as_str(), &format!("00000000-0000-4000-8000-{index:012}"));
-                    }
-                    return;
-                }
-                // Mark every id first, so a fixed id that is also an issued
-                // one is never renamed twice.
-                let mut marked = text.clone();
-                let mut hits = Vec::with_capacity(matched.len());
-                for &slot in matched.iter() {
-                    let index = ctx.assign(slot);
-                    if let Some(id) = ctx.ids.get(slot) {
-                        marked = marked.replace(id.as_str(), &format!("\u{0}{index}\u{0}"));
-                        hits.push(index);
-                    }
-                }
-                for index in hits {
-                    marked = marked.replace(
-                        &format!("\u{0}{index}\u{0}"),
-                        &format!("00000000-0000-4000-8000-{index:012}"),
-                    );
-                }
-                *text = marked;
-            }
-            Value::Object(object) => object
-                .values_mut()
-                .for_each(|value| rename(value, ctx, matched)),
-            Value::Array(values) => values
-                .iter_mut()
-                .for_each(|value| rename(value, ctx, matched)),
+            Value::String(text) => visit(text),
+            Value::Object(object) => object.values_mut().for_each(|value| strings(value, visit)),
+            Value::Array(values) => values.iter_mut().for_each(|value| strings(value, visit)),
             _ => {}
         }
     }
 
-    let mut ids = Vec::new();
-    let mut exact = HashMap::new();
-    issued(&log, &mut ids, &mut exact);
-    if ids.is_empty() {
+    let mut ids = HashMap::new();
+    issued(&log, &mut ids);
+    let Some(shortest) = ids.keys().map(String::len).min() else {
         return log;
-    }
-    let min_len = ids.iter().map(String::len).min().unwrap_or(0);
-    let max_len = ids.iter().map(String::len).max().unwrap_or(0);
-    let all_uuids =
-        min_len == 36 && max_len == 36 && ids.iter().all(|id| is_uuid_shape(id.as_bytes()));
-    let mut ctx = RenameCtx {
-        order: vec![None; ids.len()],
-        ids,
-        exact,
-        next_index: 0,
-        min_len,
-        max_len,
-        all_uuids,
+    };
+    let uuids = ids.keys().all(|id| is_uuid_shape(id.as_bytes()));
+    let mut order = vec![None; ids.len()];
+    let mut next = 0;
+    let mut assign = |slot: usize| {
+        let Some(entry) = order.get_mut(slot) else {
+            return 0;
+        };
+        *entry.get_or_insert_with(|| {
+            let index = next;
+            next += 1;
+            index
+        })
     };
     let mut matched = Vec::new();
-    rename(&mut log, &mut ctx, &mut matched);
+    strings(&mut log, &mut |text| {
+        if text.len() < shortest {
+            return;
+        }
+        if let Some(&slot) = ids.get(text.as_str()) {
+            write_fixed_id(text, assign(slot));
+            return;
+        }
+        if text.len() == shortest {
+            return;
+        }
+        matched.clear();
+        if uuids {
+            let bytes = text.as_bytes();
+            for dash in memchr::memchr_iter(b'-', bytes) {
+                if let Some(start) = dash.checked_sub(8)
+                    && let Some(candidate) = text.get(start..start + 36)
+                    && is_uuid_shape(candidate.as_bytes())
+                    && let Some((id, &slot)) = ids.get_key_value(candidate)
+                {
+                    matched.push((slot, id.as_str()));
+                }
+            }
+        } else {
+            for (id, &slot) in &ids {
+                if text.contains(id.as_str()) {
+                    matched.push((slot, id.as_str()));
+                }
+            }
+        }
+        // Multiple ids in one string are assigned in issuance order, not
+        // the order of the references or the table's iteration order.
+        matched.sort_unstable_by_key(|&(slot, _)| slot);
+        matched.dedup();
+        if let &[(slot, id)] = matched.as_slice() {
+            let index = assign(slot);
+            *text = text.replace(id, &format!("00000000-0000-4000-8000-{index:012}"));
+            return;
+        }
+        // Mark every id first so a fixed id cannot itself be renamed.
+        for &(slot, id) in &matched {
+            let index = assign(slot);
+            *text = text.replace(id, &format!("\u{0}{index}\u{0}"));
+        }
+        for &(slot, _) in &matched {
+            let index = assign(slot);
+            *text = text.replace(
+                &format!("\u{0}{index}\u{0}"),
+                &format!("00000000-0000-4000-8000-{index:012}"),
+            );
+        }
+    });
     log
 }
 

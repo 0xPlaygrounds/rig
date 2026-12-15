@@ -127,16 +127,6 @@ pub struct ToolActivity {
 /// What [`ToolActivity::held_by`] calls a hold without a [`Name`].
 pub const UNNAMED_HOLD: &str = "unnamed hold";
 
-/// A plugin's unsettled effect for an agent, which shows by its name.
-type Named = (
-    With<Effect>,
-    Without<TurnCall>,
-    Without<ToolRequest>,
-    Without<Incoming>,
-    Without<Ask>,
-    Without<Settled>,
-);
-
 /// Each agent's activity, from its questions, its turn's calls and its
 /// other work.
 fn update_activity(
@@ -154,7 +144,17 @@ fn update_activity(
     >,
     (holds, names): (Query<&Holds>, Query<&Name>),
     waits: Query<&Backoff>,
-    others: Query<&Name, Named>,
+    others: Query<
+        &Name,
+        (
+            With<Effect>,
+            Without<TurnCall>,
+            Without<ToolRequest>,
+            Without<Incoming>,
+            Without<Ask>,
+            Without<Settled>,
+        ),
+    >,
     asks: Query<&Ask, (Without<Outcome>, Without<Settled>)>,
     partials: Query<&Partial, (Without<Settled>, Without<SupersededBy>)>,
 ) {

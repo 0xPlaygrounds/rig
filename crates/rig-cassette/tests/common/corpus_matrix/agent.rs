@@ -11,6 +11,7 @@ use rig_agent::handlers::Handlers;
 use rig_agent::agent::MultiTurnStreamItem;
 
 use rig_agent::completion::PromptError;
+use rig_core::wasm_compat::WasmBoxedStream;
 
 use rig_core::effect::HandlerKey;
 
@@ -66,7 +67,7 @@ fn classify_prompt(error: PromptError) -> RunFailure {
 /// What a streamed run ended in: the final answer, or how it failed (the
 /// first error item; a fault ends the stream).
 async fn final_output(
-    stream: &mut rig_agent::agent::StreamingResult,
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
 ) -> Result<rig_agent::agent::PromptResponse, RunFailure> {
     let mut output = None;
     while let Some(item) = stream.next().await {
@@ -107,7 +108,7 @@ fn expect_ending(result: Result<String, RunFailure>, ending: Ending, fixture: &s
 fn configure(
     mut builder: AgentBuilder,
     program: &Program,
-    settlement: Option<&super::reasoning::SettlementCapture>,
+    settlement: Option<&super::reasoning::RecordSettled>,
 ) -> AgentBuilder {
     builder = builder.name(OWNER);
     builder = match program.preamble {
@@ -140,11 +141,11 @@ fn configure(
         builder = builder.output_mode(mode.mode());
     }
     if let Some(default_max_turns) = program.default_max_turns {
-        builder = builder.default_max_turns(default_max_turns);
+        builder = builder.max_turns(default_max_turns);
     }
     if let Some(capture) = settlement {
         assert_eq!(program.hooks, &[corpus::Hook::RecordSettled]);
-        builder.add_hook(super::reasoning::RecordSettled(capture.clone()))
+        builder.add_hook(capture.clone())
     } else {
         corpus::with_program_hooks(builder, program)
     }
@@ -209,7 +210,7 @@ where
             let nesting: Nesting = program.nesting.expect("the nesting program");
             let server = rig_agent::tool::server::ToolServer::new()
                 .owner(OWNER)
-                .registered_tool(
+                .tool(
                     rig_agent::tool::RegisteredTool::from_handler(Lookup {
                         nesting,
                         model_key: HandlerKey::from(format!("{OWNER}/model:default")),
@@ -345,7 +346,7 @@ where
     T: rig::driver::Transport<W>,
 {
     let program = wire.program(cell);
-    let settlement: Option<super::reasoning::SettlementCapture> =
+    let settlement: Option<super::reasoning::RecordSettled> =
         (cell.reasoning == Some(super::cells::ReasoningCase::Capped)).then(Default::default);
     let recorder = if cell.events {
         rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events()
@@ -399,11 +400,7 @@ where
         }
         super::reasoning::assert_log(cell, wire.thinking, &log);
         if let Some(capture) = settlement {
-            let settled = capture
-                .lock()
-                .expect("settlement capture")
-                .take()
-                .expect("the error settled");
+            let settled = capture.take();
             super::reasoning::assert_history(cell, &log, &settled.messages);
             let error = settled.error.expect("the capped run failed");
             assert!(

@@ -21,7 +21,7 @@ fn supported_profiles_centralize_backend_format_and_context() -> Result<(), Cand
     let smol = ValidatedProfile::new(smol, 49_152, 8192, HashSet::from([1]))?;
     assert_eq!(smol.context_limit, 4096);
     assert_eq!(
-        smol.definition.config_requirements.rope_theta,
+        smol.definition.gguf.as_ref().map(|gguf| gguf.rope_theta),
         Some(100_000.0)
     );
     assert_eq!(smol.definition.end_token, IM_END);
@@ -41,8 +41,11 @@ fn supported_profiles_centralize_backend_format_and_context() -> Result<(), Cand
         TokenizerVocabulary::Exact(151_669)
     );
     assert_eq!(
-        qwen.definition.config_requirements.eos_token_id,
-        Some(151_645)
+        qwen.definition
+            .gguf
+            .as_ref()
+            .and_then(|gguf| gguf.special_ids),
+        Some((151_643, 151_645))
     );
     assert!(
         qwen.definition

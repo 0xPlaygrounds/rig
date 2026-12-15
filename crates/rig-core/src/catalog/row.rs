@@ -78,7 +78,7 @@ struct Experimental {
 
 /// One entry of `reasoning_options`: `effort` with its `values`,
 /// `budget_tokens` with its `min` and `max`, or `toggle`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct ReasoningOption {
     #[serde(rename = "type")]
     kind: String,
@@ -243,6 +243,22 @@ enum ReasoningControl {
     None,
 }
 
+/// A refresh treats each pinned field as absent. An explicit override always wins.
+enum Layer<'a> {
+    Override,
+    Refresh(&'a [Pinned]),
+}
+
+impl Layer<'_> {
+    fn incoming<T>(&self, key: Pinned, value: Option<T>) -> Option<T> {
+        value.filter(|_| !matches!(self, Self::Refresh(pins) if pins.contains(&key)))
+    }
+
+    fn pick<T: Clone>(&self, key: Pinned, base: &Option<T>, value: Option<T>) -> Option<T> {
+        self.incoming(key, value).or_else(|| base.clone())
+    }
+}
+
 impl Row {
     /// The row that builds `spec` again: every fact the spec knows, set
     /// explicitly, so laid over another row it replaces that row's value.
@@ -250,32 +266,28 @@ impl Row {
         let reasoning = &spec.reasoning;
         let reasoning_options = reasoning.supported().then(|| {
             let mut options = Vec::new();
+            let option = |kind: &str| ReasoningOption {
+                kind: kind.to_owned(),
+                ..ReasoningOption::default()
+            };
             let levels = reasoning.levels().unwrap_or_default();
             if !levels.is_empty() {
                 options.push(ReasoningOption {
-                    kind: "effort".to_owned(),
                     values: levels
                         .iter()
                         .map(|level| level.as_str().to_owned())
                         .collect(),
-                    min: None,
-                    max: None,
+                    ..option("effort")
                 });
             }
             if reasoning.can_disable() == Some(true) {
-                options.push(ReasoningOption {
-                    kind: "toggle".to_owned(),
-                    values: Vec::new(),
-                    min: None,
-                    max: None,
-                });
+                options.push(option("toggle"));
             }
             if let Some(budget) = reasoning.budget() {
                 options.push(ReasoningOption {
-                    kind: "budget_tokens".to_owned(),
-                    values: Vec::new(),
                     min: Some(*budget.start()),
                     max: Some(*budget.end()),
+                    ..option("budget_tokens")
                 });
             }
             options
@@ -294,41 +306,38 @@ impl Row {
         let details = &spec.details;
         let cost = &details.cost;
         let pricing = spec.pricing.as_ref();
-        let (tiers, context_over_200k) = match pricing {
-            Some(pricing) if pricing.long_context == cost.long_context() => (
-                (!cost.tiers.is_empty()).then(|| cost.tiers.clone()),
-                cost.context_over_200k,
-            ),
+        let token_prices = pricing.filter(|pricing| pricing.has_token_rates());
+        let (audio, session_per_minute) = match pricing {
             Some(pricing) => (
-                pricing.long_context.as_ref().map(|schedule| {
-                    let mut tiers = vec![CostTier {
-                        rates: schedule.rates,
-                        tier: Tier {
-                            kind: "context".to_owned(),
-                            size: schedule.threshold,
-                        },
-                    }];
-                    for bracket in &schedule.additional {
-                        tiers.push(CostTier {
+                pricing.audio.unwrap_or_default(),
+                pricing.session_per_minute,
+            ),
+            None => (cost.audio(), cost.session_per_minute),
+        };
+        let (tiers, context_over_200k) = match pricing {
+            Some(pricing) if pricing.long_context != cost.long_context() => {
+                let tiers = pricing.long_context.as_ref().map(|schedule| {
+                    schedule
+                        .brackets()
+                        .map(|bracket| CostTier {
                             rates: bracket.rates,
                             tier: Tier {
                                 kind: "context".to_owned(),
                                 size: bracket.threshold,
                             },
-                        });
-                    }
-                    tiers
-                }),
-                None,
-            ),
-            None => (
+                        })
+                        .collect()
+                });
+                (tiers, None)
+            }
+            _ => (
                 (!cost.tiers.is_empty()).then(|| cost.tiers.clone()),
                 cost.context_over_200k,
             ),
         };
-        let mode_tiers = modes_to_tiers(&details.modes);
         let pricing_tiers = pricing
-            .and_then(|pricing| (pricing.tiers != mode_tiers).then(|| pricing.tiers.clone()));
+            .filter(|pricing| pricing.tiers != modes_to_tiers(&details.modes))
+            .map(|pricing| pricing.tiers.clone());
         let bills_output = pricing.and_then(|pricing| (!pricing.bills_output).then_some(false));
         Row {
             name: Some(spec.display_name.clone()),
@@ -353,31 +362,15 @@ impl Row {
                 output: spec.max_output_tokens.map(u64::from),
             },
             cost: Cost {
-                input: pricing
-                    .filter(|pricing| pricing.has_token_rates())
-                    .map(|pricing| pricing.input),
-                output: pricing
-                    .filter(|pricing| pricing.has_token_rates())
-                    .map(|pricing| pricing.output),
+                input: token_prices.map(|pricing| pricing.input),
+                output: token_prices.map(|pricing| pricing.output),
                 cache_read: pricing.and_then(|pricing| pricing.cache_read),
                 cache_write: pricing.and_then(|pricing| pricing.cache_write),
                 reasoning: cost.reasoning,
-                input_audio: match pricing {
-                    Some(pricing) => pricing.audio.and_then(|audio| audio.input),
-                    None => cost.input_audio,
-                },
-                cache_read_audio: match pricing {
-                    Some(pricing) => pricing.audio.and_then(|audio| audio.cache_read),
-                    None => cost.cache_read_audio,
-                },
-                output_audio: match pricing {
-                    Some(pricing) => pricing.audio.and_then(|audio| audio.output),
-                    None => cost.output_audio,
-                },
-                session_per_minute: match pricing {
-                    Some(pricing) => pricing.session_per_minute,
-                    None => cost.session_per_minute,
-                },
+                input_audio: audio.input,
+                cache_read_audio: audio.cache_read,
+                output_audio: audio.output,
+                session_per_minute,
                 tiers,
                 context_over_200k,
             },
@@ -425,116 +418,101 @@ impl Row {
         serde_json::to_value(self).unwrap_or_default()
     }
 
-    /// `self` with every field `over` sets put on top. `limit`, `cost` and
-    /// `rig` merge field by field; any other field `over` sets replaces.
-    pub(super) fn overlay(self, over: Row) -> Row {
-        Row {
-            name: over.name.or(self.name),
-            description: over.description.or(self.description),
-            family: over.family.or(self.family),
-            kind: over.kind.or(self.kind),
-            canonical_model_id: over.canonical_model_id.or(self.canonical_model_id),
-            reasoning: over.reasoning.or(self.reasoning),
-            reasoning_options: over.reasoning_options.or(self.reasoning_options),
-            tool_call: over.tool_call.or(self.tool_call),
-            structured_output: over.structured_output.or(self.structured_output),
-            temperature: over.temperature.or(self.temperature),
-            attachment: over.attachment.or(self.attachment),
-            interleaved: over.interleaved.or(self.interleaved),
-            modalities: both(self.modalities, over.modalities, RowModalities::overlay),
-            limit: Limit {
-                context: over.limit.context.or(self.limit.context),
-                input: over.limit.input.or(self.limit.input),
-                output: over.limit.output.or(self.limit.output),
-            },
-            cost: Cost {
-                input: over.cost.input.or(self.cost.input),
-                output: over.cost.output.or(self.cost.output),
-                cache_read: over.cost.cache_read.or(self.cost.cache_read),
-                cache_write: over.cost.cache_write.or(self.cost.cache_write),
-                reasoning: over.cost.reasoning.or(self.cost.reasoning),
-                input_audio: over.cost.input_audio.or(self.cost.input_audio),
-                cache_read_audio: over.cost.cache_read_audio.or(self.cost.cache_read_audio),
-                output_audio: over.cost.output_audio.or(self.cost.output_audio),
-                session_per_minute: over
-                    .cost
-                    .session_per_minute
-                    .or(self.cost.session_per_minute),
-                tiers: over.cost.tiers.or(self.cost.tiers),
-                context_over_200k: both(
-                    self.cost.context_over_200k,
-                    over.cost.context_over_200k,
-                    rates,
-                ),
-            },
-            knowledge: over.knowledge.or(self.knowledge),
-            release_date: over.release_date.or(self.release_date),
-            last_updated: over.last_updated.or(self.last_updated),
-            open_weights: over.open_weights.or(self.open_weights),
-            status: over.status.or(self.status),
-            provider: both(self.provider, over.provider, provider),
-            experimental: both(self.experimental, over.experimental, Experimental::overlay),
-            rig: self.rig.overlay(over.rig),
-        }
+    /// Explicit overrides merge the provider field by field, even on pinned rows.
+    pub(super) fn overlay(&self, over: Row) -> Row {
+        self.merge(over, Layer::Override)
     }
 
-    /// [`Self::overlay`] for `fresh`, a models.dev row, which writes
-    /// `provider` whole: one in `fresh` replaces this row's, so an AI SDK
-    /// package models.dev drops (the API a model moved off) goes with it.
-    pub(super) fn refresh(mut self, fresh: Row) -> Row {
-        if fresh.provider.is_some() {
-            self.provider = None;
-        }
-        self.overlay(fresh)
+    /// A refresh replaces the provider whole so an API the model moved off
+    /// does not survive through a stale SDK package name.
+    pub(super) fn refresh(&self, fresh: Row) -> Row {
+        self.merge(fresh, Layer::Refresh(self.pinned()))
     }
 
-    /// The keys the row's `rig` facts pin against a refresh.
     pub(super) fn pinned(&self) -> &[Pinned] {
         self.rig.pinned.as_deref().unwrap_or_default()
     }
 
-    /// `self` without the keys in `pinned`, so laid over a row it leaves
-    /// that row's values of them.
-    pub(super) fn without(mut self, pinned: &[Pinned]) -> Row {
-        for key in pinned {
-            match key {
-                Pinned::Name => self.name = None,
-                Pinned::Description => self.description = None,
-                Pinned::Family => self.family = None,
-                Pinned::Type => self.kind = None,
-                Pinned::CanonicalModelId => self.canonical_model_id = None,
-                Pinned::Reasoning => self.reasoning = None,
-                Pinned::ReasoningOptions => self.reasoning_options = None,
-                Pinned::ToolCall => self.tool_call = None,
-                Pinned::StructuredOutput => self.structured_output = None,
-                Pinned::Temperature => self.temperature = None,
-                Pinned::Attachment => self.attachment = None,
-                Pinned::Interleaved => self.interleaved = None,
-                Pinned::Modalities => self.modalities = None,
-                Pinned::LimitContext => self.limit.context = None,
-                Pinned::LimitInput => self.limit.input = None,
-                Pinned::LimitOutput => self.limit.output = None,
-                Pinned::CostInput => self.cost.input = None,
-                Pinned::CostOutput => self.cost.output = None,
-                Pinned::CostCacheRead => self.cost.cache_read = None,
-                Pinned::CostCacheWrite => self.cost.cache_write = None,
-                Pinned::CostReasoning => self.cost.reasoning = None,
-                Pinned::CostInputAudio => self.cost.input_audio = None,
-                Pinned::CostCacheReadAudio => self.cost.cache_read_audio = None,
-                Pinned::CostOutputAudio => self.cost.output_audio = None,
-                Pinned::CostSessionPerMinute => self.cost.session_per_minute = None,
-                Pinned::CostTiers => self.cost.tiers = None,
-                Pinned::CostContextOver200k => self.cost.context_over_200k = None,
-                Pinned::Knowledge => self.knowledge = None,
-                Pinned::ReleaseDate => self.release_date = None,
-                Pinned::LastUpdated => self.last_updated = None,
-                Pinned::OpenWeights => self.open_weights = None,
-                Pinned::Status => self.status = None,
-                Pinned::Provider => self.provider = None,
-                Pinned::Experimental => self.experimental = None,
-            }
+    fn merge(&self, over: Row, layer: Layer<'_>) -> Row {
+        use Pinned::*;
+        let cost = &self.cost;
+        let prices = over.cost;
+        Row {
+            name: layer.pick(Name, &self.name, over.name),
+            description: layer.pick(Description, &self.description, over.description),
+            family: layer.pick(Family, &self.family, over.family),
+            kind: layer.pick(Type, &self.kind, over.kind),
+            canonical_model_id: layer.pick(
+                CanonicalModelId,
+                &self.canonical_model_id,
+                over.canonical_model_id,
+            ),
+            reasoning: layer.pick(Reasoning, &self.reasoning, over.reasoning),
+            reasoning_options: layer.pick(
+                ReasoningOptions,
+                &self.reasoning_options,
+                over.reasoning_options,
+            ),
+            tool_call: layer.pick(ToolCall, &self.tool_call, over.tool_call),
+            structured_output: layer.pick(
+                StructuredOutput,
+                &self.structured_output,
+                over.structured_output,
+            ),
+            temperature: layer.pick(Temperature, &self.temperature, over.temperature),
+            attachment: layer.pick(Attachment, &self.attachment, over.attachment),
+            interleaved: layer.pick(Interleaved, &self.interleaved, over.interleaved),
+            modalities: both(
+                self.modalities.clone(),
+                layer.incoming(Modalities, over.modalities),
+                RowModalities::overlay,
+            ),
+            limit: Limit {
+                context: layer.pick(LimitContext, &self.limit.context, over.limit.context),
+                input: layer.pick(LimitInput, &self.limit.input, over.limit.input),
+                output: layer.pick(LimitOutput, &self.limit.output, over.limit.output),
+            },
+            cost: Cost {
+                input: layer.pick(CostInput, &cost.input, prices.input),
+                output: layer.pick(CostOutput, &cost.output, prices.output),
+                cache_read: layer.pick(CostCacheRead, &cost.cache_read, prices.cache_read),
+                cache_write: layer.pick(CostCacheWrite, &cost.cache_write, prices.cache_write),
+                reasoning: layer.pick(CostReasoning, &cost.reasoning, prices.reasoning),
+                input_audio: layer.pick(CostInputAudio, &cost.input_audio, prices.input_audio),
+                cache_read_audio: layer.pick(
+                    CostCacheReadAudio,
+                    &cost.cache_read_audio,
+                    prices.cache_read_audio,
+                ),
+                output_audio: layer.pick(CostOutputAudio, &cost.output_audio, prices.output_audio),
+                session_per_minute: layer.pick(
+                    CostSessionPerMinute,
+                    &cost.session_per_minute,
+                    prices.session_per_minute,
+                ),
+                tiers: layer.pick(CostTiers, &cost.tiers, prices.tiers),
+                context_over_200k: both(
+                    cost.context_over_200k,
+                    layer.incoming(CostContextOver200k, prices.context_over_200k),
+                    rates,
+                ),
+            },
+            knowledge: layer.pick(Knowledge, &self.knowledge, over.knowledge),
+            release_date: layer.pick(ReleaseDate, &self.release_date, over.release_date),
+            last_updated: layer.pick(LastUpdated, &self.last_updated, over.last_updated),
+            open_weights: layer.pick(OpenWeights, &self.open_weights, over.open_weights),
+            status: layer.pick(Status, &self.status, over.status),
+            provider: match layer {
+                Layer::Override => both(self.provider.clone(), over.provider, provider),
+                Layer::Refresh(_) => layer.pick(Provider, &self.provider, over.provider),
+            },
+            experimental: both(
+                self.experimental.clone(),
+                layer.incoming(Experimental, over.experimental),
+                self::Experimental::overlay,
+            ),
+            rig: self.rig.clone().overlay(over.rig),
         }
-        self
     }
 
     /// The protocol family the row's `rig` facts name, if any.
@@ -567,6 +545,7 @@ impl Row {
             .or_else(|| ProviderId::catalog(vendor).filter(ProviderId::is_registered))
             .unwrap_or(provider);
         let max_output_tokens = positive(self.limit.output);
+        let details = self.details();
         ModelSpec {
             id: id.to_owned(),
             provider,
@@ -574,27 +553,22 @@ impl Row {
             context_window: positive(self.limit.context),
             max_input_tokens: positive(self.limit.input),
             max_output_tokens,
-            input: self.input(),
+            input: modalities(self.modalities.iter().flat_map(|m| &m.input)),
             reasoning: self.reasoning(max_output_tokens),
             caching: CacheSupport {
                 retention: self.rig.cache.clone().unwrap_or_default(),
             },
             tools: self.tool_call.unwrap_or(false),
             structured_output: self.structured_output.unwrap_or(false),
-            pricing: self.pricing(),
+            pricing: self.pricing(&details),
             deprecated: self.status.as_deref() == Some("deprecated"),
-            sampling: self.rig.sampling.or_else(|| {
-                self.temperature
-                    .filter(|takes| *takes)
-                    .map(|_| Sampling::Any)
-            }),
+            sampling: self
+                .rig
+                .sampling
+                .or((self.temperature == Some(true)).then_some(Sampling::Any)),
             compat: self.rig.compat(),
-            details: self.details(),
+            details,
         }
-    }
-
-    fn input(&self) -> Modalities {
-        modalities(self.modalities.iter().flat_map(|m| &m.input))
     }
 
     fn details(&self) -> ModelDetails {
@@ -680,22 +654,15 @@ impl Row {
         }
     }
 
-    fn pricing(&self) -> Option<Pricing> {
-        let audio = AudioPricing {
-            input: self.cost.input_audio,
-            cache_read: self.cost.cache_read_audio,
-            output: self.cost.output_audio,
-        };
+    fn pricing(&self, details: &ModelDetails) -> Option<Pricing> {
+        let audio = details.cost.audio();
         let audio = (!audio.is_empty()).then_some(audio);
-        let session_per_minute = self.cost.session_per_minute;
-        let tiers = match &self.rig.pricing_tiers {
-            Some(tiers) => tiers.clone(),
-            None => self
-                .experimental
-                .as_ref()
-                .map(|experimental| modes_to_tiers(&experimental.modes))
-                .unwrap_or_default(),
-        };
+        let session_per_minute = details.cost.session_per_minute;
+        let tiers = self
+            .rig
+            .pricing_tiers
+            .clone()
+            .unwrap_or_else(|| modes_to_tiers(&details.modes));
         let mut pricing = match (self.cost.input, self.cost.output) {
             (Some(input), Some(output)) => Pricing::new(input, output),
             _ if audio.is_some() || session_per_minute.is_some() || !tiers.is_empty() => {
@@ -707,17 +674,22 @@ impl Row {
         pricing.cache_write = self.cost.cache_write;
         pricing.audio = audio;
         pricing.session_per_minute = session_per_minute;
-        pricing.long_context = CostDetails {
-            tiers: self.cost.tiers.clone().unwrap_or_default(),
-            context_over_200k: self.cost.context_over_200k,
-            ..CostDetails::default()
-        }
-        .long_context();
+        pricing.long_context = details.cost.long_context();
         pricing.tiers = tiers;
         if let Some(bills_output) = self.rig.bills_output {
             pricing.bills_output = bills_output;
         }
         Some(pricing)
+    }
+}
+
+impl CostDetails {
+    fn audio(&self) -> AudioPricing {
+        AudioPricing {
+            input: self.input_audio,
+            cache_read: self.cache_read_audio,
+            output: self.output_audio,
+        }
     }
 }
 
@@ -847,15 +819,14 @@ fn both<T>(base: Option<T>, over: Option<T>, merge: impl FnOnce(T, T) -> T) -> O
 impl RowModalities {
     /// `over` laid over these, input and output apart: an empty list is
     /// one the override does not name.
-    fn overlay(self, over: RowModalities) -> RowModalities {
-        let pick = |base: Vec<String>, over: Vec<String>| match over.is_empty() {
-            true => base,
-            false => over,
-        };
-        RowModalities {
-            input: pick(self.input, over.input),
-            output: pick(self.output, over.output),
+    fn overlay(self, mut over: RowModalities) -> RowModalities {
+        if over.input.is_empty() {
+            over.input = self.input;
         }
+        if over.output.is_empty() {
+            over.output = self.output;
+        }
+        over
     }
 }
 
@@ -880,56 +851,45 @@ impl Experimental {
 /// same case-insensitive wire tier with different rates, that ambiguous tier
 /// is omitted so callers never bill an arbitrary winner.
 fn modes_to_tiers(modes: &BTreeMap<String, Mode>) -> Vec<TierPricing> {
-    let mut tiers: Vec<TierPricing> = Vec::new();
-    let mut ambiguous: Vec<String> = Vec::new();
+    // Preserve the first spelling and position. A conflict stays ambiguous
+    // even if a later mode agrees with the first.
+    let mut tiers: Vec<(&str, Option<&Rates>)> = Vec::new();
     for (mode_name, mode) in modes {
-        let Some(rates) = mode.cost else {
+        let Some(rates) = mode.cost.as_ref() else {
             continue;
         };
-        let tier_name = mode_served_tier(mode_name, mode);
-        if ambiguous
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(tier_name))
+        let name = mode_served_tier(mode_name, mode);
+        match tiers
+            .iter_mut()
+            .find(|(tier, _)| tier.eq_ignore_ascii_case(name))
         {
-            continue;
+            Some((_, previous)) if *previous != Some(rates) => *previous = None,
+            Some(_) => {}
+            None => tiers.push((name, Some(rates))),
         }
-        if let Some(pos) = tiers
-            .iter()
-            .position(|existing| existing.tier.eq_ignore_ascii_case(tier_name))
-        {
-            let matches_existing = tiers
-                .get(pos)
-                .is_some_and(|existing| existing.rate == super::spec::TierRate::Rates(rates));
-            if !matches_existing {
-                tiers.remove(pos);
-                ambiguous.push(tier_name.to_owned());
-            }
-            continue;
-        }
-        tiers.push(TierPricing::rates(tier_name, rates));
     }
     tiers
+        .into_iter()
+        .filter_map(|(name, rates)| rates.map(|rates| TierPricing::rates(name, *rates)))
+        .collect()
 }
 
 /// The served tier name a service mode corresponds to on the wire, falling
 /// back to the mode key when no explicit non-empty wire tier string is set.
 fn mode_served_tier<'a>(mode_name: &'a str, mode: &'a Mode) -> &'a str {
-    let nonempty = |value: Option<&'a serde_json::Value>| {
-        value
-            .and_then(serde_json::Value::as_str)
-            .filter(|tier| !tier.is_empty())
-    };
-    let Some(body) = mode
+    let body = mode
         .provider
         .as_ref()
-        .and_then(|provider| provider.body.as_ref())
-    else {
-        return mode_name;
-    };
-    nonempty(body.get("service_tier"))
-        .or_else(|| nonempty(body.pointer("/additionalModelRequestFields/service_tier")))
-        .or_else(|| nonempty(body.get("speed")))
-        .unwrap_or(mode_name)
+        .and_then(|provider| provider.body.as_ref());
+    [
+        "/service_tier",
+        "/additionalModelRequestFields/service_tier",
+        "/speed",
+    ]
+    .into_iter()
+    .filter_map(|path| body?.pointer(path)?.as_str())
+    .find(|tier| !tier.is_empty())
+    .unwrap_or(mode_name)
 }
 
 /// `over` laid over `base`, price by price.

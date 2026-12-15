@@ -13,7 +13,7 @@
 
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     providers::openai::{self, OpenAI},
     vector_store::request::VectorSearchRequest,
     vector_store::{InsertDocuments, VectorStoreIndex},
@@ -41,20 +41,21 @@ async fn main() -> Result<(), anyhow::Error> {
         std::env::var("CLOUDFLARE_API_TOKEN")?,
     );
 
-    let documents = EmbeddingsBuilder::new(model)
-        .document(Word {
+    let documents = EmbeddingBatch::new([
+        Word {
             id: "doc-1".to_string(),
             definition: "Definition of a *flurbo*: A flurbo is a green alien that lives on cold planets".to_string(),
-        })?
-        .document(Word {
+        },
+        Word {
             id: "doc-2".to_string(),
             definition: "Definition of a *glarb-glarb*: A glarb-glarb is an ancient tool used by the ancestors of the inhabitants of planet Jiro to farm the land.".to_string(),
-        })?
-        .document(Word {
+        },
+        Word {
             id: "doc-3".to_string(),
             definition: "Definition of a *linglingdong*: A term used by inhabitants of the far side of the moon to describe humans.".to_string(),
-        })?
-        .build()
+        },
+    ])?
+        .embed(model)
         .await?;
 
     vector_store.insert_documents(documents).await?;
@@ -67,10 +68,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let query = "What is a linglingdong?";
     println!("\nSearching for: {query}");
 
-    let request = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .build();
+    let request = VectorSearchRequest::new(query, 3);
 
     let results = vector_store.top_n::<Word>(request).await?;
 

@@ -19,9 +19,8 @@ use std::sync::{
 };
 
 use crate::handlers::{Handlers, WeakHandlers};
-use indexmap::IndexMap;
 use rig_core::error::ProviderError;
-use rig_core::serve::adapters::RetrieveAdapter;
+use rig_core::serve::{ErasedHandler, adapters::RetrieveAdapter};
 use rig_core::{
     effect::{Family, HandlerKey, Key, RetrieveQuery, ToolCallRequest},
     vector_store::{VectorStoreIndex, request::DynamicSearchFilter},
@@ -31,7 +30,7 @@ use rig_core::{
 use crate::{
     agent::register_generated,
     completion::ToolDefinition,
-    tool::{DynamicTool, RegisteredTool, Tool, ToolCatalog, ToolSet},
+    tool::{DynamicTool, RegisteredTool, ToolCatalog, ToolSet},
 };
 
 /// The per-process counter behind a registry's default owner label.
@@ -39,11 +38,10 @@ static NEXT_REGISTRY: AtomicU64 = AtomicU64::new(0);
 
 /// A retrieval index registered for tool retrieval: its key and how many
 /// tools to sample.
-#[derive(Clone)]
 struct RetrievalIndex {
     samples: usize,
     key: HandlerKey,
-    handler: rig_core::serve::ErasedHandler,
+    handler: ErasedHandler,
 }
 
 #[derive(Default)]
@@ -52,7 +50,6 @@ struct ToolServerState {
     owner: String,
     retrieval_indexes: Vec<RetrievalIndex>,
     toolset: ToolSet,
-    managed_generations: HashMap<String, ManagedToolToken>,
     /// The name whose registration was published last under each key: an
     /// explicit key can be reused across names.
     bindings: HashMap<HandlerKey, String>,
@@ -68,79 +65,84 @@ impl ToolServerState {
         Key::new_unchecked(HandlerKey::from(format!("{}/tool:{name}#{n}", self.owner)))
     }
 
-    /// The tables still alive, forgetting the dropped ones.
-    fn tables(&mut self) -> Vec<Handlers> {
-        let mut live = Vec::with_capacity(self.tables.len());
-        self.tables.retain(|table| match table.upgrade() {
-            Some(table) => {
-                live.push(table);
-                true
-            }
-            None => false,
+    /// Visit attached tables without keeping dropped tables alive.
+    fn for_each_table(&mut self, mut visit: impl FnMut(Handlers)) {
+        self.tables.retain(|table| {
+            let Some(table) = table.upgrade() else {
+                return false;
+            };
+            visit(table);
+            true
         });
-        live
     }
 
-    fn publish(&mut self, tool: &RegisteredTool) {
-        for table in self.tables() {
-            register_generated(
-                table.register_erased(tool.key().raw().clone(), tool.handler().clone()),
-            );
-        }
+    fn publish(&mut self, key: &HandlerKey, handler: &ErasedHandler) {
+        self.for_each_table(|table| {
+            register_generated(table.register_erased(key.clone(), handler.clone()));
+        });
+    }
+
+    fn published(&self, name: &str, key: &HandlerKey) -> bool {
+        self.bindings.get(key).is_some_and(|owner| owner == name)
     }
 
     /// Take the key of `name`'s registration off the tables, unless a later
     /// registration was published under it.
-    fn unpublish(&mut self, name: &str) {
-        let Some(key) = self.toolset.get(name).map(|tool| tool.key().raw().clone()) else {
-            return;
-        };
-        if self.bindings.get(&key).is_some_and(|owner| owner == name) {
-            self.bindings.remove(&key);
-            for table in self.tables() {
+    fn unpublish(&mut self, name: &str, replacement: Option<&HandlerKey>) {
+        if let Some(tool) = self.toolset.get(name)
+            && Some(tool.key().raw()) != replacement
+            && self.published(name, tool.key().raw())
+            && let Some((key, _)) = self.bindings.remove_entry(tool.key().raw())
+        {
+            self.for_each_table(|table| {
                 table.deregister(&key);
-            }
+            });
         }
     }
 
     /// Insert a registration under a fresh generation, publishing it.
-    fn register(&mut self, tool: RegisteredTool, always_exposed: bool) -> String {
-        let name = tool.name();
-        // A registration under the default `tool:<name>` key gets a fresh
-        // generation; an explicit key (a replayer's recorded key, a host's
-        // own) is served as given.
-        let tool = if tool.has_default_key() {
-            let key = self.generation_key(&name);
-            tool.with_key(key)
-        } else {
-            tool
-        };
-        // An explicit key that is the live key replaces the handler in place.
-        let same_key = self
-            .toolset
-            .get(&name)
-            .is_some_and(|live| live.key() == tool.key());
-        if !same_key {
-            self.unpublish(&name);
+    fn register(
+        &mut self,
+        mut tool: RegisteredTool,
+        always_exposed: bool,
+        generation: Option<ManagedToolToken>,
+    ) -> String {
+        let name = tool.definition().name.as_str().to_owned();
+        if tool.key().as_str().strip_prefix("tool:") == Some(name.as_str()) {
+            tool = tool.with_key(self.generation_key(&name));
         }
-        self.publish(&tool);
-        self.bindings.insert(tool.key().raw().clone(), name.clone());
-        self.toolset.insert(tool, always_exposed);
-        name
+        // An explicit key that is the live key replaces the handler in place.
+        let key = tool.key().raw();
+        self.unpublish(&name, Some(key));
+        self.publish(key, tool.handler());
+        self.bindings.insert(key.clone(), name);
+        self.toolset.register(tool, always_exposed, generation)
+    }
+
+    fn register_managed(&mut self, tool: DynamicTool) -> (String, ManagedToolToken) {
+        let token = ManagedToolToken::new();
+        (self.register(tool.into(), true, Some(token.clone())), token)
+    }
+
+    fn owns(&self, name: &str, token: &ManagedToolToken) -> bool {
+        self.toolset
+            .tools
+            .get(name)
+            .and_then(|entry| entry.generation.as_ref())
+            == Some(token)
     }
 
     fn remove(&mut self, name: &str) {
-        self.unpublish(name);
+        self.unpublish(name, None);
         self.toolset.remove_tool(name);
-        self.managed_generations.remove(name);
     }
 
     fn retire_disconnected_tools(&mut self) {
         let disconnected = self
             .toolset
-            .names()
-            .filter(|name| self.toolset.get(name).is_none_or(|tool| !tool.is_live()))
-            .map(str::to_owned)
+            .iter()
+            .filter(|(_, tool)| !tool.is_live())
+            .map(|(name, _)| name.to_owned())
             .collect::<Vec<_>>();
 
         for name in disconnected {
@@ -151,11 +153,7 @@ impl ToolServerState {
 
     fn attach(&mut self, table: &Handlers) {
         for (name, tool) in self.toolset.iter() {
-            if self
-                .bindings
-                .get(tool.key().raw())
-                .is_some_and(|owner| owner == name)
-            {
+            if self.published(name, tool.key().raw()) {
                 register_generated(
                     table.register_erased(tool.key().raw().clone(), tool.handler().clone()),
                 );
@@ -172,28 +170,19 @@ pub use rig_core::tool::{ManagedToolSink, ManagedToolToken};
 
 /// A tool registry under construction; [`ToolServer::run`] turns it into
 /// the shareable [`ToolServerHandle`].
+#[derive(Default)]
 pub struct ToolServer {
     owner: Option<String>,
     /// Retrieval indexes by sample count, keyed once the registry knows its
     /// owner label.
-    retrieval_indexes: Vec<(usize, rig_core::serve::ErasedHandler)>,
+    retrieval_indexes: Vec<(usize, ErasedHandler)>,
     toolset: ToolSet,
 }
 
-impl Default for ToolServer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ToolServer {
-    /// An empty registry.
+    /// An empty tool server.
     pub fn new() -> Self {
-        Self {
-            owner: None,
-            retrieval_indexes: Vec::new(),
-            toolset: ToolSet::default(),
-        }
+        Self::default()
     }
 
     /// Name the registry: the owner segment of every key it mints
@@ -206,27 +195,15 @@ impl ToolServer {
         self
     }
 
-    /// Add a typed tool.
-    pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
+    /// Add a typed tool, dynamic tool or existing registration.
+    pub fn tool(mut self, tool: impl Into<RegisteredTool>) -> Self {
         self.toolset.add_tool(tool);
         self
     }
 
-    /// Add a runtime-defined tool.
-    pub fn dynamic_tool(mut self, tool: DynamicTool) -> Self {
-        self.toolset.add_dynamic_tool(tool);
-        self
-    }
-
-    /// Add runtime-defined tools.
-    pub fn dynamic_tools(self, tools: Vec<DynamicTool>) -> Self {
-        tools.into_iter().fold(self, Self::dynamic_tool)
-    }
-
-    /// Add a registration built elsewhere.
-    pub fn registered_tool(mut self, tool: RegisteredTool) -> Self {
-        self.toolset.add_registered_tool(tool);
-        self
+    /// Add tools in iteration order.
+    pub fn tools<T: Into<RegisteredTool>>(self, tools: impl IntoIterator<Item = T>) -> Self {
+        tools.into_iter().fold(self, Self::tool)
     }
 
     /// Add retrievable tools: `sample` of them are advertised per request,
@@ -248,7 +225,7 @@ impl ToolServer {
         toolset: ToolSet,
     ) -> Self {
         self.retrieval_indexes
-            .push((sample, rig_core::serve::ErasedHandler::new(handler)));
+            .push((sample, ErasedHandler::new(handler)));
         self.toolset.add_retrievable_tools(toolset);
         self
     }
@@ -291,114 +268,10 @@ impl ToolServerHandle {
         self.state().owner.clone()
     }
 
-    fn register(&self, tool: RegisteredTool) {
-        let mut state = self.state_mut();
-        let name = state.register(tool, true);
-        state.managed_generations.remove(&name);
-    }
-
-    /// Add a typed tool.
-    pub fn add_tool<T>(&self, tool: T)
-    where
-        T: Tool + 'static,
-    {
-        self.register(RegisteredTool::from_tool(tool));
-    }
-
-    /// Add a runtime-defined tool.
-    pub fn add_dynamic_tool(&self, tool: DynamicTool) {
-        self.register(RegisteredTool::from_dynamic(tool));
-    }
-
-    /// Add a registration built elsewhere.
-    pub fn add_registered_tool(&self, tool: RegisteredTool) {
-        self.register(tool);
-    }
-
-    fn add_managed(&self, tools: Vec<RegisteredTool>) -> HashMap<String, ManagedToolToken> {
-        let mut state = self.state_mut();
-        let mut managed = HashMap::with_capacity(tools.len());
-
-        for tool in tools {
-            if !tool.is_live() {
-                tracing::debug!(
-                    tool_name = %tool.name(),
-                    "ignored initial registration from disconnected MCP owner"
-                );
-                continue;
-            }
-
-            let name = state.register(tool, true);
-            let token = ManagedToolToken::new();
-            state
-                .managed_generations
-                .insert(name.clone(), token.clone());
-            managed.insert(name, token);
-        }
-
-        managed
-    }
-
-    fn reconcile_managed(
-        &self,
-        mut expected: HashMap<String, ManagedToolToken>,
-        tools: Vec<RegisteredTool>,
-    ) -> HashMap<String, ManagedToolToken> {
-        let mut state = self.state_mut();
-        let mut refreshed = HashMap::with_capacity(tools.len());
-        let mut managed_order = Vec::with_capacity(tools.len());
-        let mut seen = std::collections::HashSet::with_capacity(tools.len());
-
-        state.retire_disconnected_tools();
-
-        for tool in tools {
-            if !tool.is_live() {
-                tracing::debug!(
-                    tool_name = %tool.name(),
-                    "ignored registration from disconnected MCP owner"
-                );
-                continue;
-            }
-
-            let name = tool.name();
-            if !seen.insert(name.clone()) {
-                tracing::warn!(tool_name = %name, "ignoring duplicate MCP tool definition");
-                continue;
-            }
-            let present = state.toolset.contains(&name);
-            let may_register = match expected.remove(&name) {
-                Some(token) if present => state.managed_generations.get(&name) == Some(&token),
-                Some(_) => true,
-                None => !present,
-            };
-
-            if may_register {
-                state.register(tool, true);
-                let token = ManagedToolToken::new();
-                state
-                    .managed_generations
-                    .insert(name.clone(), token.clone());
-                refreshed.insert(name.clone(), token);
-                managed_order.push(name);
-            } else {
-                tracing::debug!(
-                    tool_name = name,
-                    "MCP refresh left a newer same-name registration intact"
-                );
-            }
-        }
-
-        for (name, token) in expected {
-            if state.managed_generations.get(&name) == Some(&token) {
-                state.remove(&name);
-            }
-        }
-
-        for name in managed_order {
-            state.toolset.move_to_end(&name);
-        }
-
-        refreshed
+    /// Add a typed tool, dynamic tool or existing registration.
+    pub fn add_tool(&self, tool: impl Into<RegisteredTool>) {
+        let tool = tool.into();
+        self.state_mut().register(tool, true, None);
     }
 
     /// Add `server`'s tools and retrieval indexes, keyed under this
@@ -409,9 +282,7 @@ impl ToolServerHandle {
             for (samples, handler) in server.retrieval_indexes {
                 let n = state.retrieval_indexes.len();
                 let key = HandlerKey::from(format!("{}/retrieve:tools#{n}", state.owner));
-                for table in state.tables() {
-                    register_generated(table.register_erased(key.clone(), handler.clone()));
-                }
+                state.publish(&key, &handler);
                 state.retrieval_indexes.push(RetrievalIndex {
                     samples,
                     key,
@@ -426,8 +297,7 @@ impl ToolServerHandle {
     pub fn add_tools(&self, toolset: ToolSet) {
         let mut state = self.state_mut();
         for registration in toolset.tools.into_values() {
-            let name = state.register(registration.tool, registration.always_exposed);
-            state.managed_generations.remove(&name);
+            state.register(registration.tool, registration.always_exposed, None);
         }
     }
 
@@ -452,9 +322,7 @@ impl ToolServerHandle {
 
     /// The always-exposed registrations, pinned.
     pub fn snapshot(&self) -> ToolCatalog {
-        ToolCatalog::from_registered(
-            self.with_registry(|state| snapshot_registered_tools(state, &[])),
-        )
+        self.snapshot_with_dynamic(&[])
     }
 
     /// A fork of the registry's tool set.
@@ -471,23 +339,22 @@ impl ToolServerHandle {
         prompt: Option<String>,
     ) -> Result<Vec<Arc<ToolDefinition>>, ProviderError> {
         let searches = self
-            .retrieval_queries(prompt)
+            .retrieval_queries(prompt, |index| index.handler.clone())
             .into_iter()
-            .map(|(index, kind)| async move {
-                rig_core::serve::serve_inline(&index.handler, kind)
+            .map(|(handler, kind)| async move {
+                rig_core::serve::serve_inline(&handler, kind)
                     .await
                     .and_then(retrieved_ids)
                     .map_err(|report| {
                         rig_core::vector_store::VectorStoreError::DatastoreError(Box::new(report))
                     })
             });
-        let dynamic_tool_ids = futures::future::try_join_all(searches)
+        let ids = futures::future::try_join_all(searches)
             .await
-            .map_err(ProviderError::request)?
-            .concat();
-        Ok(self
-            .snapshot_with_dynamic(&dynamic_tool_ids)
-            .take_definitions())
+            .map_err(ProviderError::request)?;
+        let catalog =
+            self.with_registry(|state| state.toolset.catalog_with_dynamic(ids.iter().flatten()));
+        Ok(catalog.definitions())
     }
 
     /// Return registered retrieval index keys in registration order.
@@ -506,34 +373,32 @@ impl ToolServerHandle {
         &self,
         prompt: Option<String>,
     ) -> Vec<(HandlerKey, rig_core::effect::EffectKind)> {
-        self.retrieval_queries(prompt)
-            .into_iter()
-            .map(|(index, kind)| (index.key, kind))
-            .collect()
+        self.retrieval_queries(prompt, |index| index.key.clone())
     }
 
     /// One `TopNIds` retrieval per index for `prompt`, none without one.
-    fn retrieval_queries(
+    fn retrieval_queries<T>(
         &self,
         prompt: Option<String>,
-    ) -> Vec<(RetrievalIndex, rig_core::effect::EffectKind)> {
+        target: impl Fn(&RetrievalIndex) -> T,
+    ) -> Vec<(T, rig_core::effect::EffectKind)> {
         let Some(text) = prompt else {
             return Vec::new();
         };
-        let retrieval_indexes = self.state().retrieval_indexes.clone();
-        retrieval_indexes
-            .into_iter()
+        self.state()
+            .retrieval_indexes
+            .iter()
             .map(|index| {
-                let req = rig_core::vector_store::request::VectorSearchRequest::builder()
-                    .query(text.clone())
-                    .samples(index.samples as u64)
-                    .build();
+                let req = rig_core::vector_store::request::VectorSearchRequest::new(
+                    text.clone(),
+                    index.samples as u64,
+                );
                 let kind = rig_core::effect::EffectKind::Retrieve {
                     query: rig_core::effect::RetrieveQuery::TopNIds {
                         req: req.map_filter(rig_core::vector_store::request::Filter::interpret),
                     },
                 };
-                (index, kind)
+                (target(index), kind)
             })
             .collect()
     }
@@ -541,9 +406,7 @@ impl ToolServerHandle {
     /// Pin retrieved tools in ID order, then always-exposed tools in registration
     /// order. Deduplicates names and skips missing registrations.
     pub fn snapshot_with_dynamic(&self, dynamic_tool_ids: &[String]) -> ToolCatalog {
-        ToolCatalog::from_registered(
-            self.with_registry(|state| snapshot_registered_tools(state, dynamic_tool_ids)),
-        )
+        self.with_registry(|state| state.toolset.catalog_with_dynamic(dynamic_tool_ids))
     }
 }
 
@@ -563,39 +426,6 @@ pub(crate) fn retrieved_ids(
     }
 }
 
-fn snapshot_registered_tools(
-    state: &ToolServerState,
-    dynamic_tool_ids: &[String],
-) -> IndexMap<String, RegisteredTool> {
-    let mut tools = IndexMap::new();
-    let insert = |tools: &mut IndexMap<String, RegisteredTool>, name: &str, warn_missing| {
-        if tools.contains_key(name) {
-            tracing::debug!(
-                tool_name = %name,
-                "dropping duplicate tool definition from the request"
-            );
-            return;
-        }
-        match state.toolset.get(name).cloned() {
-            Some(tool) => {
-                tools.insert(name.to_string(), tool);
-            }
-            None if warn_missing => {
-                tracing::warn!("Tool implementation not found in toolset: {name}");
-            }
-            None => {}
-        }
-    };
-
-    for name in dynamic_tool_ids {
-        insert(&mut tools, name, true);
-    }
-    for name in state.toolset.always_exposed_names() {
-        insert(&mut tools, name, false);
-    }
-    tools
-}
-
 #[cfg(not(target_family = "wasm"))]
 const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
@@ -604,28 +434,64 @@ const _: () = {
     assert_send_sync_static::<ToolServerHandle>();
 };
 
+fn live_tools(tools: Vec<DynamicTool>) -> impl Iterator<Item = DynamicTool> {
+    tools.into_iter().filter(|tool| {
+        let live = tool.is_live();
+        if !live {
+            tracing::debug!(tool_name = %tool.name(), "ignored registration from disconnected MCP owner");
+        }
+        live
+    })
+}
+
 impl ManagedToolSink for ToolServerHandle {
     fn add_managed_tools(&self, tools: Vec<DynamicTool>) -> HashMap<String, ManagedToolToken> {
-        self.add_managed(
-            tools
-                .into_iter()
-                .map(RegisteredTool::from_dynamic)
-                .collect(),
-        )
+        let mut state = self.state_mut();
+        let mut managed = HashMap::with_capacity(tools.len());
+
+        managed.extend(live_tools(tools).map(|tool| state.register_managed(tool)));
+        managed
     }
 
     fn reconcile_managed_tools(
         &self,
-        expected: HashMap<String, ManagedToolToken>,
+        mut expected: HashMap<String, ManagedToolToken>,
         tools: Vec<DynamicTool>,
     ) -> HashMap<String, ManagedToolToken> {
-        self.reconcile_managed(
-            expected,
-            tools
-                .into_iter()
-                .map(RegisteredTool::from_dynamic)
-                .collect(),
-        )
+        let mut state = self.state_mut();
+        let mut refreshed = HashMap::with_capacity(tools.len());
+        let mut seen = std::collections::HashSet::with_capacity(tools.len());
+
+        state.retire_disconnected_tools();
+
+        for tool in live_tools(tools) {
+            let name = tool.name().as_str();
+            if !seen.insert(name.to_owned()) {
+                tracing::warn!(tool_name = %name, "ignoring duplicate MCP tool definition");
+                continue;
+            }
+            let previous = expected.remove(name);
+            if !state.toolset.contains(name)
+                || previous.is_some_and(|token| state.owns(name, &token))
+            {
+                let (name, token) = state.register_managed(tool);
+                state.toolset.move_to_end(&name);
+                refreshed.insert(name, token);
+            } else {
+                tracing::debug!(
+                    tool_name = name,
+                    "MCP refresh left a newer same-name registration intact"
+                );
+            }
+        }
+
+        for (name, token) in expected {
+            if state.owns(&name, &token) {
+                state.remove(&name);
+            }
+        }
+
+        refreshed
     }
 }
 

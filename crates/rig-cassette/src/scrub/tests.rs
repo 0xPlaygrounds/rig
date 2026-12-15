@@ -929,9 +929,7 @@ async fn url_keys_and_json_authorization_are_private_in_live_and_cassette_output
         )
         .await
         .expect("reply");
-    rig_core::http_client::read_all(response.into_body())
-        .await
-        .expect("body");
+    response.into_body().read_all().await.expect("body");
     log.flush();
     session.try_finish().await.expect("safe recording");
     for output in [
@@ -1123,7 +1121,9 @@ async fn raw_multipart_capture_keeps_only_metadata_and_omits_request_bytes() {
             .await
             .expect("reply");
         assert_eq!(
-            rig_core::http_client::read_all(response.into_body())
+            response
+                .into_body()
+                .read_all()
                 .await
                 .expect("body")
                 .as_ref(),

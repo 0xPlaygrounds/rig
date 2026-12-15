@@ -146,9 +146,8 @@ pub struct LauncherPlugin;
 
 impl Plugin for LauncherPlugin {
     fn build(&self, app: &mut App) {
-        if !app.world().contains_resource::<Invoked>() {
-            app.insert_resource(Invoked::from_env());
-        }
+        app.world_mut()
+            .get_resource_or_insert_with(Invoked::from_env);
         if !app.world().contains_resource::<LauncherRun>()
             && let Some(run) = RunDir::from_env()
         {
@@ -158,9 +157,8 @@ impl Plugin for LauncherPlugin {
             app.insert_resource(LauncherRun(run));
         }
         watch_launcher(app);
-        if !app.world().contains_resource::<Secrets>() {
-            app.insert_resource(Secrets::from_env());
-        }
+        app.world_mut()
+            .get_resource_or_insert_with(Secrets::from_env);
         if describing().is_some() {
             app.insert_resource(Describing);
         }
@@ -202,14 +200,13 @@ impl Plugin for LauncherPlugin {
             refuse(app, refusal);
         }
         let world = app.world();
-        let terminal = !world.contains_resource::<Refused>()
+        let front = world.get_resource::<cli::Cli>().and_then(cli::Cli::chosen);
+        if !world.contains_resource::<Refused>()
+            && front.is_some_and(|front| front.terminal)
             && world
                 .get_resource::<Invoked>()
-                .is_some_and(|invoked| invoked.terminal)
-            && world
-                .get_resource::<cli::Cli>()
-                .is_some_and(cli::Cli::terminal);
-        if let (true, Some(run)) = (terminal, world.get_resource::<LauncherRun>())
+                .is_some_and(|args| args.terminal)
+            && let Some(run) = world.get_resource::<LauncherRun>()
             && let Err(failure) = run.0.say_screen()
         {
             warn!("the launcher will not put the terminal back after the agent: {failure}");
@@ -382,9 +379,8 @@ fn say_refusal(why: &str) -> String {
     said
 }
 
-/// Exits a refused run as its exit effect would, without the agent loop,
-/// which stays held until the app is gone.
-fn exit_held(
+/// Exits a refused or unstarted run while the agent loop is held.
+pub(crate) fn exit_held(
     reason: Option<Res<ExitReason>>,
     mut exits: MessageWriter<AppExit>,
     mut exited: Local<bool>,
@@ -470,7 +466,7 @@ fn deliver_build_failure(
     let Some(agent) = main_agent(&agents) else {
         return;
     };
-    let home = home.map_or_else(Home::from_env, |home| home.0.clone());
+    let home = RigHome::resolve(home.as_deref());
     inform_build_failure(
         &mut commands,
         agent,

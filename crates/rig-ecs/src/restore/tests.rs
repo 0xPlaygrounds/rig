@@ -38,6 +38,7 @@ use crate::turn::{RetryVerdict, TurnCall};
 use rig_core::catalog::Catalog;
 use rig_core::completion::{CompletionResponse, FinishReason};
 
+use rig_core::Model;
 use rig_core::effect::{Decider, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey};
 use rig_core::message::{
     AssistantContent, CallId, Origin, ToolCall, ToolFunction, ToolName, UserContent,
@@ -46,7 +47,7 @@ use rig_core::operation::Completion;
 use rig_core::serve::adapters::ModelAdapter;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::{
     ExitStatus, Scope, Tool, ToolContext, ToolErrorKind, ToolExecutionError, Touches,
 };
@@ -493,7 +494,7 @@ struct Ended(Vec<TurnOutcome>);
 /// frame.
 fn tools_app(
     store: &(impl Store + Clone),
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     configure: impl FnOnce(&mut App),
 ) -> App {
     let spec = Catalog::builtin().resolve("deepseek/deepseek-flash");
@@ -551,7 +552,7 @@ fn held_at_exit() -> MemoryStore {
 fn held_at_exit_with(configure: impl FnOnce(&mut App)) -> MemoryStore {
     let store = MemoryStore::default();
     let call = |id: &str, tool: &str| MockStreamEvent::tool_call(id, tool, serde_json::json!({}));
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         call("t1", "touch"),
         call("l1", "look"),
         MockStreamEvent::final_response_with_default_usage(),
@@ -608,7 +609,7 @@ fn an_exit_stops_the_running_turn_and_a_restart_carries_nothing_on() {
     );
     // The restart starts nothing; the next message reaches the model after
     // the note that the request was stopped.
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("done"),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -641,7 +642,7 @@ fn a_turn_a_plugin_carries_on_outlives_an_exit_and_is_gated_again() {
         app.add_systems(AgentPass, carry_on.in_set(Stage::Gate));
     };
     let store = held_at_exit_with(with_carry_on);
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("done"),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -690,7 +691,7 @@ impl Serve for Halfway {
 #[test]
 fn an_exit_mid_reply_keeps_what_streamed_and_the_restart_writes_no_new_reply() {
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut app = tools_app(&store, &model, |_| {});
     let Some(agent) = first_agent(&mut app) else {
         return;
@@ -708,7 +709,7 @@ fn an_exit_mid_reply_keeps_what_streamed_and_the_restart_writes_no_new_reply() {
     app.world_mut().write_message(AppExit::Success);
     app.update();
     drop(app);
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("done"),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -749,7 +750,7 @@ fn an_exit_mid_reply_keeps_what_streamed_and_the_restart_writes_no_new_reply() {
 #[test]
 fn no_changing_call_starts_once_the_session_cannot_be_saved() {
     let call = |id: &str, tool: &str| MockStreamEvent::tool_call(id, tool, serde_json::json!({}));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             call("t1", "touch"),
             call("l1", "look"),
@@ -857,7 +858,7 @@ impl Tool for Peek {
 fn a_read_a_crash_cut_short_is_answered_as_one_that_only_read() {
     let store = MemoryStore::default();
     let call = MockStreamEvent::tool_call("p1", "peek", serde_json::json!({}));
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         call,
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -887,7 +888,7 @@ fn a_read_a_crash_cut_short_is_answered_as_one_that_only_read() {
 fn crashed_mid_reply(first: &str) -> MemoryStore {
     let store = MemoryStore::default();
     let call = |id: &str, tool: &str| MockStreamEvent::tool_call(id, tool, serde_json::json!({}));
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         call("t1", first),
         call("w1", "wait"),
         MockStreamEvent::final_response_with_default_usage(),
@@ -929,7 +930,7 @@ fn restart_after(
     store: MemoryStore,
     configure: impl FnOnce(&mut App),
 ) -> (App, String, MemoryStore) {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("done"),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -1158,7 +1159,7 @@ fn a_call_a_plugin_lets_run_again_is_gated_first() {
 #[test]
 fn a_restored_turn_a_gate_stops_starts_nothing() {
     let store = crashed_mid_reply("touch");
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut app = tools_app(&store, &model, |app| {
         app.add_tool(Wait)
             .add_systems(AgentPass, stay_idle.in_set(Stage::Gate));
@@ -1274,7 +1275,7 @@ fn ask(
 #[test]
 fn a_call_a_crash_interrupted_waits_while_a_plugin_holds_it() {
     let store = crashed_mid_reply("touch");
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("done"),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -1342,7 +1343,7 @@ fn note_interrupted_kind(
 fn a_calls_facts_are_saved_with_its_result() {
     let store = MemoryStore::default();
     let call = MockStreamEvent::tool_call("l1", "look", serde_json::json!({}));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![call, MockStreamEvent::final_response_with_default_usage()],
         vec![
             MockStreamEvent::text("done"),
@@ -1408,7 +1409,7 @@ fn answer_twice(
 #[test]
 fn each_call_sharing_an_id_keeps_its_own_result_across_a_crash() {
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut app = tools_app(&store, &model, |app| {
         app.add_tool(Peek);
         let asked = [
@@ -1519,7 +1520,7 @@ fn the_last_of_a_chain_of_successors_keeps_its_result_across_a_crash() {
 fn successor_keeps_its_result_across_a_crash(chained: bool) {
     let store = MemoryStore::default();
     let call = |id: &str, tool: &str| MockStreamEvent::tool_call(id, tool, serde_json::json!({}));
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         call("l1", "look"),
         call("p1", "peek"),
         MockStreamEvent::final_response_with_default_usage(),
@@ -1591,7 +1592,7 @@ impl Tool for Edit {
 #[test]
 fn each_write_sharing_an_id_that_a_crash_cut_short_is_answered_as_interrupted() {
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let edit = |path: &str| ("edit", serde_json::json!({ "path": path }));
     let mut app = tools_app(&store, &model, |app| {
         let asked = [edit("/work/a.rs"), edit("/work/b.rs")];
@@ -1630,7 +1631,7 @@ fn keep_unsent(unsent: Query<Entity, Added<Unsent>>, mut commands: Commands) {
 fn pending_at_exit(stopped: bool) -> MemoryStore {
     let store = MemoryStore::default();
     let call = |id: &str, tool: &str| MockStreamEvent::tool_call(id, tool, serde_json::json!({}));
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         call("t1", "touch"),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -1673,7 +1674,7 @@ struct RecalledTexts(Vec<String>);
 #[test]
 fn a_message_kept_in_the_inbox_at_exit_comes_back_to_the_user_after_a_restart() {
     for stopped in [false, true] {
-        let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+        let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
         let mut app = recalling_app(&pending_at_exit(stopped), &model);
         let recalled = |world: &World| !world.resource::<RecalledTexts>().0.is_empty();
         assert!(run_until(&mut app, recalled));
@@ -1685,7 +1686,7 @@ fn a_message_kept_in_the_inbox_at_exit_comes_back_to_the_user_after_a_restart() 
 }
 
 /// [`tools_app`] on `store`, noting each [`Recalled`] text.
-fn recalling_app(store: &MemoryStore, model: &MockCompletionModel) -> App {
+fn recalling_app(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> App {
     tools_app(store, model, |app| {
         app.init_resource::<RecalledTexts>().add_systems(
             Last,
@@ -1699,7 +1700,7 @@ fn recalling_app(store: &MemoryStore, model: &MockCompletionModel) -> App {
 #[test]
 fn a_message_waiting_for_a_model_call_a_crash_cut_comes_back_to_the_user() {
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut app = tools_app(&store, &model, |_| {});
     let Some(agent) = first_agent(&mut app) else {
         return;
@@ -1743,7 +1744,7 @@ fn a_message_sent_as_the_exit_stops_a_turn_is_kept_for_the_restart() {
     let store = held_at_exit_with(|app| {
         app.add_observer(report);
     });
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut app = recalling_app(&store, &model);
     let recalled = |world: &World| !world.resource::<RecalledTexts>().0.is_empty();
     assert!(run_until(&mut app, recalled));

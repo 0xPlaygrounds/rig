@@ -198,7 +198,6 @@ impl Wire for Vendor {
     type Op = Completion;
     type Payload = CompletionRequest;
     type Frame = Frame;
-    type Event = Frame;
     type Decoder = VendorDecoder;
     type Reassembler = VendorDocument;
 

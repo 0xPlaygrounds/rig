@@ -125,19 +125,6 @@ impl Agent for Antigravity {
         Some(json!({}))
     }
 
-    /// The model's id names its effort.
-    fn choose(&self, session: &str, _: &Value, opening: &Opening) -> Vec<(&'static str, Value)> {
-        vec![(
-            "session/set_model",
-            json!({ "sessionId": session, "modelId": opening.model }),
-        )]
-    }
-
-    /// A sign-in the program would start opens a browser and waits.
-    fn sign_in(&self, _: &Value) -> Option<String> {
-        None
-    }
-
     fn login_hint(&self) -> &'static str {
         "agy"
     }

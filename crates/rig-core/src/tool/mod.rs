@@ -18,7 +18,9 @@ pub mod feedback;
 mod footprint;
 pub mod managed;
 mod output;
+mod registration;
 mod result;
+mod review;
 pub mod schema;
 pub mod validate;
 pub use cancel::{CancelReason, CancelScope, CancelToken, Cancelled, CleanupGuard};
@@ -26,7 +28,7 @@ pub use context::{
     Caused, ContextValue, Produced, PublishedContext, ToolContext, ToolContextError,
     ToolResultContext,
 };
-pub use contextual::{DynamicTool, LivenessFn, Tool, ToolEmbedding, tool_definition, tool_name};
+pub use contextual::{DynamicTool, Tool, ToolEmbedding, ToolLiveness, tool_definition, tool_name};
 pub use decode::decode_args;
 pub use facts::{
     ChangeKind, ContentHash, ExitStatus, FileChange, FileRead, FileState, FilesChanged, FilesRead,
@@ -35,5 +37,7 @@ pub use facts::{
 pub use footprint::{Scope, Touches};
 pub use managed::{ManagedToolSink, ManagedToolToken};
 pub use output::{IntoToolOutput, ToolOutput};
+pub use registration::RegisteredTool;
 pub use result::{ToolErrorKind, ToolExecutionError, ToolResult};
+pub use review::{Review, ReviewEnd};
 pub use schema::{OptionalArguments, apply_optional_arguments, args_schema, args_schema_with};

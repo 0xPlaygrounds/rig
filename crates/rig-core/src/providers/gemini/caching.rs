@@ -31,23 +31,19 @@
 //! hosted-tool parts.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use super::completion::{CACHED_CONTENT, SYSTEM_INSTRUCTION, TOOL_CONFIG};
-
-/// Unix seconds.
-#[cfg(not(target_family = "wasm"))]
-pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
-/// Unix seconds (browser wasm: no `Send + Sync`, no threads).
-#[cfg(target_family = "wasm")]
-pub type Clock = Arc<dyn Fn() -> u64>;
 
 /// Seconds since the Unix epoch, also on the web.
 fn system_now() -> u64 {
@@ -160,12 +156,6 @@ impl Lease {
     pub(crate) fn live_at(&self, now: u64) -> bool {
         self.expires_at.saturating_sub(now) > EXPIRY_MARGIN_SECS
     }
-}
-
-/// When a cache given `ttl_secs` at `now` expires, or `None` past the last
-/// second a clock can read.
-pub(crate) fn deadline(now: u64, ttl_secs: u64) -> Option<u64> {
-    now.checked_add(ttl_secs)
 }
 
 /// Something that happened to a cache.
@@ -282,8 +272,9 @@ struct Life {
 /// The calls seen on one prefix.
 #[derive(Default)]
 struct Lineage {
-    /// The conversations on it, by their first content.
-    firsts: HashSet<String>,
+    /// Two distinct first contents suffice to prove sharing.
+    first: Option<String>,
+    shared: bool,
     /// When the current run of calls began: the calls one cache made then
     /// would have served.
     run_start: Option<u64>,
@@ -335,7 +326,10 @@ pub struct CacheBook {
     /// Serializes cache creation, so a prefix is created once.
     pub(crate) create: Arc<futures::lock::Mutex<()>>,
     policy: AutoCache,
-    clock: Clock,
+    #[cfg(not(target_family = "wasm"))]
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    #[cfg(target_family = "wasm")]
+    clock: Arc<dyn Fn() -> u64>,
     pub(crate) display_prefix: Arc<str>,
 }
 
@@ -528,10 +522,8 @@ impl Book {
                 self.hold(next);
             }
         }
-        if let Some(life) = self.lives.get_mut(&lease.name)
-            && life.ended.is_none()
-        {
-            life.ended = Some(now);
+        if let Some(life) = self.lives.get_mut(&lease.name) {
+            life.ended.get_or_insert(now);
         }
     }
 }
@@ -548,13 +540,14 @@ pub(crate) fn short_digest(digest: &str) -> &str {
 const PREFIX_KEYS: [&[&str]; 3] = [&SYSTEM_INSTRUCTION, &["tools"], &TOOL_CONFIG];
 
 /// A `generateContent` body, its contents kept as their exact bytes.
-pub(crate) struct Parsed {
+#[derive(Default)]
+pub(crate) struct Parsed<'a> {
     /// Every other top-level field, in order, as exact bytes.
-    pub(crate) rest: Vec<(String, Box<RawValue>)>,
+    pub(crate) rest: Vec<(String, &'a RawValue)>,
     /// `systemInstruction`, `tools` and `toolConfig`, when present and not
     /// null, in either spelling.
-    pub(crate) prefix: [Option<Box<RawValue>>; 3],
-    pub(crate) contents: Vec<Box<RawValue>>,
+    pub(crate) prefix: [Option<&'a RawValue>; PREFIX_KEYS.len()],
+    pub(crate) contents: Vec<&'a RawValue>,
     pub(crate) has_cached_content: bool,
 }
 
@@ -562,15 +555,10 @@ pub(crate) struct Parsed {
 /// as it is: one that is no JSON object of the expected shape, or one that
 /// sets a prefix field in both of its spellings, which only the provider
 /// can choose between.
-pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed> {
+pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed<'_>> {
     // A repeated key keeps its first place and its last value, as `IndexMap::insert` does.
-    let members: IndexMap<String, Box<RawValue>> = serde_json::from_slice(bytes).ok()?;
-    let mut parsed = Parsed {
-        rest: Vec::new(),
-        prefix: [None, None, None],
-        contents: Vec::new(),
-        has_cached_content: false,
-    };
+    let members: IndexMap<String, &RawValue> = serde_json::from_slice(bytes).ok()?;
+    let mut parsed = Parsed::default();
     for (key, value) in members {
         if key == "contents" {
             parsed.contents = serde_json::from_str(value.get()).ok()?;
@@ -595,17 +583,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed> {
 }
 
 fn hex_32(bytes: &[u8; 32]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(hi) = out.get_mut(i * 2) {
-            *hi = *LUT.get(usize::from(b >> 4)).unwrap_or(&b'0');
-        }
-        if let Some(lo) = out.get_mut(i * 2 + 1) {
-            *lo = *LUT.get(usize::from(b & 0x0f)).unwrap_or(&b'0');
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    let mut out = String::with_capacity(64);
+    let digits = bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]);
+    out.extend(digits.filter_map(|digit| char::from_digit(u32::from(digit), 16)));
+    out
 }
 
 /// What the book reads off a body, before it takes its lock.
@@ -618,7 +599,7 @@ pub(crate) struct Digested {
     pub(crate) contents: Vec<u64>,
 }
 
-pub(crate) fn digests(model: &str, parsed: &Parsed) -> Digested {
+pub(crate) fn digests(model: &str, parsed: &Parsed<'_>) -> Digested {
     let mut hasher = Sha256::new();
     hasher.update(model.as_bytes());
     let mut prefix = 0;
@@ -665,87 +646,24 @@ impl std::io::Write for HashCounter<'_> {
     }
 }
 
-/// Write `value` in canonical sorted-key compact JSON directly into `hasher`
-/// and return the compact JSON byte length of `value` with all
-/// `"thoughtSignature"` object entries removed.
-fn hash_canonical_and_count_scrubbed(hasher: &mut Sha256, value: &serde_json::Value) -> usize {
+/// Bytes removed from compact JSON by dropping all thought signatures.
+fn signature_bytes(value: &serde_json::Value) -> usize {
     match value {
-        serde_json::Value::Object(map) => {
-            hasher.update(b"{");
-            let mut scrubbed_len = 2usize; // `{` + `}`
-            let mut scrubbed_entries = 0usize;
-            let mut write_entry = |idx: usize, key: &str, val: &serde_json::Value| {
-                if idx > 0 {
-                    hasher.update(b",");
+        serde_json::Value::Array(items) => items.iter().map(signature_bytes).sum(),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| {
+                if key == "thoughtSignature" {
+                    // Drop the whole entry, including one comma if it has siblings.
+                    br#""thoughtSignature":"#.len()
+                        + crate::json_utils::json_len(value)
+                        + usize::from(fields.len() > 1)
+                } else {
+                    signature_bytes(value)
                 }
-                let mut kc = HashCounter { hasher, len: 0 };
-                let _ = serde_json::to_writer(&mut kc, key);
-                let key_len = kc.len;
-                hasher.update(b":");
-                let val_scrubbed_len = hash_canonical_and_count_scrubbed(hasher, val);
-                if key != "thoughtSignature" {
-                    if scrubbed_entries > 0 {
-                        scrubbed_len += 1;
-                    }
-                    scrubbed_len += key_len + 1 + val_scrubbed_len;
-                    scrubbed_entries += 1;
-                }
-            };
-            let sorted = map.len() <= 1
-                || map
-                    .keys()
-                    .zip(map.keys().skip(1))
-                    .all(|(left, right)| left <= right);
-            if sorted {
-                for (idx, (key, val)) in map.iter().enumerate() {
-                    write_entry(idx, key, val);
-                }
-            } else {
-                let mut entries: Vec<(&str, &serde_json::Value)> =
-                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                entries.sort_unstable_by_key(|(a, _)| *a);
-                for (idx, (key, val)) in entries.into_iter().enumerate() {
-                    write_entry(idx, key, val);
-                }
-            }
-            hasher.update(b"}");
-            scrubbed_len
-        }
-        serde_json::Value::Array(items) => {
-            hasher.update(b"[");
-            let mut scrubbed_len = 2usize; // `[` + `]`
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    hasher.update(b",");
-                    scrubbed_len += 1;
-                }
-                scrubbed_len += hash_canonical_and_count_scrubbed(hasher, item);
-            }
-            hasher.update(b"]");
-            scrubbed_len
-        }
-        serde_json::Value::Null => {
-            hasher.update(b"null");
-            4
-        }
-        serde_json::Value::Bool(true) => {
-            hasher.update(b"true");
-            4
-        }
-        serde_json::Value::Bool(false) => {
-            hasher.update(b"false");
-            5
-        }
-        serde_json::Value::Number(num) => {
-            let mut hc = HashCounter { hasher, len: 0 };
-            let _ = serde_json::to_writer(&mut hc, num);
-            hc.len
-        }
-        serde_json::Value::String(text) => {
-            let mut hc = HashCounter { hasher, len: 0 };
-            let _ = serde_json::to_writer(&mut hc, text);
-            hc.len
-        }
+            })
+            .sum(),
+        _ => 0,
     }
 }
 
@@ -759,8 +677,9 @@ fn digest(hasher: &mut Sha256, fragment: &str) -> u64 {
         hasher.update(fragment.as_bytes());
         return (fragment.len() / 4) as u64;
     };
-    let scrubbed_len = hash_canonical_and_count_scrubbed(hasher, &value);
-    (scrubbed_len / 4) as u64
+    let mut hash = HashCounter { hasher, len: 0 };
+    let _ = serde_json::to_writer(&mut hash, &crate::json_utils::CanonicalRef(&value));
+    ((hash.len - signature_bytes(&value)) / 4) as u64
 }
 
 /// Whether a content is the user's text: a new user turn, not a tool result.
@@ -791,55 +710,48 @@ pub(crate) fn is_user_text(raw: &RawValue) -> bool {
 }
 
 /// The body that reads `lease` instead of what it holds.
-pub(crate) fn stripped(parsed: &Parsed, lease: &Lease) -> Option<Vec<u8>> {
-    let name = serde_json::value::to_raw_value(&lease.name).ok()?;
-    let contents = serde_json::value::to_raw_value(&parsed.contents.get(lease.covers..)?).ok()?;
-    let mut out: IndexMap<&str, &RawValue> = IndexMap::new();
-    out.insert("cachedContent", &name);
-    out.insert("contents", &contents);
-    out.extend(
-        parsed
-            .rest
-            .iter()
-            .filter(|(key, _)| !CACHED_CONTENT.contains(&key.as_str()))
-            .map(|(key, value)| (key.as_str(), &**value)),
-    );
-    serde_json::to_vec(&out).ok()
+pub(crate) fn stripped(parsed: &Parsed<'_>, lease: &Lease) -> Option<Vec<u8>> {
+    let contents = parsed.contents.get(lease.covers..)?;
+    let mut bytes = Vec::new();
+    let mut writer = serde_json::Serializer::new(&mut bytes);
+    let mut out = writer.serialize_map(None).ok()?;
+    out.serialize_entry("cachedContent", &lease.name).ok()?;
+    out.serialize_entry("contents", contents).ok()?;
+    for (key, value) in &parsed.rest {
+        if !CACHED_CONTENT.contains(&key.as_str()) {
+            out.serialize_entry(key, value).ok()?;
+        }
+    }
+    out.end().ok()?;
+    Some(bytes)
 }
 
 /// The `cachedContents` create body for the first `covers` contents, from
 /// the request's own bytes.
 pub(crate) fn cache_body(
     model: &str,
-    parsed: &Parsed,
+    parsed: &Parsed<'_>,
     covers: usize,
     display_name: &str,
     ttl_secs: u64,
 ) -> Option<Vec<u8>> {
-    let mut bytes = b"{".to_vec();
-    let mut field = |key: &str, value: &str| {
-        if bytes.len() > 1 {
-            bytes.push(b',');
-        }
-        bytes.extend(format!("\"{key}\":").as_bytes());
-        bytes.extend(value.as_bytes());
-    };
-    field(
-        "model",
-        &serde_json::to_string(&format!("models/{model}")).ok()?,
-    );
-    field("displayName", &serde_json::to_string(display_name).ok()?);
-    field("ttl", &format!("\"{ttl_secs}s\""));
+    let contents = parsed.contents.get(..covers)?;
+    let mut bytes = Vec::new();
+    let mut writer = serde_json::Serializer::new(&mut bytes);
+    let mut out = writer.serialize_map(None).ok()?;
+    out.serialize_entry("model", &format!("models/{model}"))
+        .ok()?;
+    out.serialize_entry("displayName", display_name).ok()?;
+    out.serialize_entry("ttl", &format!("{ttl_secs}s")).ok()?;
     for (spellings, value) in PREFIX_KEYS.iter().zip(&parsed.prefix) {
         if let (Some(key), Some(value)) = (spellings.first(), value) {
-            field(key, value.get());
+            out.serialize_entry(key, value).ok()?;
         }
     }
-    if covers > 0 {
-        let contents = serde_json::value::to_raw_value(&parsed.contents.get(..covers)?).ok()?;
-        field("contents", contents.get());
+    if !contents.is_empty() {
+        out.serialize_entry("contents", contents).ok()?;
     }
-    bytes.push(b'}');
+    out.end().ok()?;
     Some(bytes)
 }
 
@@ -851,7 +763,7 @@ pub(crate) struct Plan {
     pub(crate) read: Option<Lease>,
     pub(crate) create: Option<Create>,
     pub(crate) retire: Vec<Lease>,
-    pub(crate) extend: Option<(Lease, u64)>,
+    pub(crate) extend: Option<u64>,
     pub(crate) line: String,
     pub(crate) coverable: u64,
     pub(crate) closes: u64,
@@ -865,7 +777,6 @@ pub(crate) struct Create {
     estimate: u64,
     /// The calibrated estimate the plan used.
     expected: u64,
-    pub(crate) replaces: Option<Lease>,
 }
 
 impl CacheBook {
@@ -875,18 +786,22 @@ impl CacheBook {
         let n = digested.contents.len();
         // `d` holds one digest per content boundary, `0..=n`.
         let at = |k: usize| digested.d.get(k).map_or("", String::as_str);
-        let (prefix_estimate, content_estimates) = (digested.prefix, &digested.contents);
-        let mut guard = self.book();
-        let book = &mut *guard;
-        let calibration = book.calibration.unwrap_or(1.0);
+        let prefix_estimate = digested.prefix;
+        let previous = digested
+            .contents
+            .get(..n.saturating_sub(1))
+            .unwrap_or_default();
+        let book = &mut *self.book();
+        let calibrated = |estimate: u64| (estimate as f64 * book.calibration.unwrap_or(1.0)) as u64;
 
         // Who shares this prefix: a second conversation on it (sub-agents,
         // concurrent users, or the conversation a compaction started).
         let lineage = book.lineages.entry(at(0).to_owned()).or_default();
-        if n >= 1 {
-            lineage.firsts.insert(at(1).to_owned());
+        if n > 0 && !lineage.shared {
+            let first = at(1);
+            let original = lineage.first.get_or_insert_with(|| first.to_owned());
+            lineage.shared = original.as_str() != first;
         }
-        let shared = lineage.firsts.len() >= 2;
 
         // Retire conversation caches nobody reads any more.
         let idle: Vec<Lease> = book
@@ -904,33 +819,29 @@ impl CacheBook {
 
         // The longest live cache this request starts with that is not being
         // retired; never the newest content.
-        let read = (0..n.max(1)).rev().find_map(|k| {
-            book.leases
-                .get(at(k))
-                .filter(|lease| lease.model == model)
-                .filter(|lease| lease.live_at(now))
-                .filter(|lease| !idle.iter().any(|gone| gone.name == lease.name))
-                .cloned()
-        });
-        let covered = read.as_ref().map_or(0, |lease| lease.covers);
-        let tail: u64 = content_estimates
-            .get(covered..n.saturating_sub(1).max(covered))
-            .unwrap_or_default()
-            .iter()
-            .sum();
-        let coverable = match &read {
-            Some(lease) => lease
-                .tokens
-                .saturating_add((tail as f64 * calibration) as u64),
-            None => ((prefix_estimate + tail) as f64 * calibration) as u64,
+        let held_prefix = book.leases.get(at(0));
+        // Skip the history walk when the book holds nothing but this prefix.
+        let other = book.leases.len() > usize::from(held_prefix.is_some());
+        let read = (1..if other { n } else { 1 })
+            .rev()
+            .filter_map(|k| book.leases.get(at(k)))
+            .chain(held_prefix)
+            .find(|lease| {
+                lease.model == model
+                    && lease.live_at(now)
+                    && !idle.iter().any(|gone| gone.name == lease.name)
+            });
+        let covered = read.map_or(0, |lease| lease.covers);
+        let tail: u64 = previous.get(covered..).unwrap_or_default().iter().sum();
+        let coverable = match read {
+            Some(lease) => lease.tokens.saturating_add(calibrated(tail)),
+            None => calibrated(prefix_estimate + tail),
         };
 
         // The conversation's line: its cache, or its first content when inline.
         let line_key = read
-            .as_ref()
             .filter(|lease| lease.covers > 0)
             .map_or_else(|| at(1.min(n)).to_owned(), |lease| lease.digest.clone());
-        let held_prefix = book.leases.get(at(0));
         let prefix_leased = held_prefix.is_some_and(|lease| lease.live_at(now));
         let prefix_proven = held_prefix
             .and_then(|lease| book.lives.get(&lease.name))
@@ -953,7 +864,6 @@ impl CacheBook {
 
         // A proven cache earns its replacement. Without one, a cache must look
         // likely to be read: this run of calls has to have shown enough reads.
-        let lineage = book.lineages.entry(at(0).to_owned()).or_default();
         let in_run =
             |start: &u64| ttl_secs.saturating_sub(EXPIRY_MARGIN_SECS) > now.saturating_sub(*start);
         if lineage.run_start.as_ref().is_some_and(in_run) {
@@ -971,7 +881,7 @@ impl CacheBook {
             .saturating_mul(1 + u64::from(prefix_unread));
 
         let mut plan = Plan {
-            read: read.clone(),
+            read: None,
             create: None,
             retire: idle,
             extend: None,
@@ -983,25 +893,25 @@ impl CacheBook {
         // Past the ceiling, implicit caching serves: go inline until it fails.
         let implicit_serving = line.implicit.is_none_or(|ratio| ratio >= 0.5);
         if coverable >= p.implicit_ceiling && implicit_serving {
-            plan.read = None;
             return plan;
         }
+        plan.read = read.cloned();
 
         // Create only what lives to the line's next call, or every call would
         // create one. A gap past what the longest TTL spans is an idle spell,
         // which must not stop a later cache. Nor is one asked for, or extended,
         // whose expiry no clock can read.
         let next_call = longest_gap.min(MAX_TTL_SECS / 2);
-        let expires = deadline(now, ttl_secs).is_some();
+        let expires = now.checked_add(ttl_secs).is_some();
         let may_create = expires
             && ttl_secs > next_call + EXPIRY_MARGIN_SECS
             && !line
                 .failed_at
                 .is_some_and(|at| coverable < at.saturating_add(p.min_gain));
-        if read.is_none()
-            && shared
+        if plan.read.is_none()
+            && lineage.shared
             && !prefix_leased
-            && (prefix_estimate as f64 * calibration) as u64 >= p.min_tokens
+            && calibrated(prefix_estimate) >= p.min_tokens
             && may_create
             && (prefix_proven || lineage.run_reads >= owed)
         {
@@ -1011,11 +921,10 @@ impl CacheBook {
                 digest: at(0).to_owned(),
                 ttl_secs,
                 estimate: prefix_estimate,
-                expected: (prefix_estimate as f64 * calibration) as u64,
-                replaces: None,
+                expected: calibrated(prefix_estimate),
             });
         } else if n >= 2 && roll_allowed && may_create {
-            let cached = read.as_ref().map_or(0, |lease| lease.tokens);
+            let cached = plan.read.as_ref().map_or(0, |lease| lease.tokens);
             let gain = coverable.saturating_sub(cached);
             let held_hours = now.saturating_sub(line.rolled_at).max(60) as f64 / 3600.0;
             let cost = coverable as f64 * (1.0 + p.storage_ratio_per_hour * held_hours);
@@ -1024,14 +933,8 @@ impl CacheBook {
                     covers: n - 1,
                     digest: at(n - 1).to_owned(),
                     ttl_secs,
-                    estimate: prefix_estimate
-                        + content_estimates
-                            .get(..n - 1)
-                            .unwrap_or_default()
-                            .iter()
-                            .sum::<u64>(),
+                    estimate: prefix_estimate + previous.iter().take(covered).sum::<u64>() + tail,
                     expected: coverable,
-                    replaces: read.clone().filter(|lease| lease.covers > 0),
                 });
             }
         }
@@ -1039,11 +942,11 @@ impl CacheBook {
         // Extend a cache that would expire before its line's next call.
         if plan.create.is_none()
             && expires
-            && let Some(lease) = &read
+            && let Some(lease) = &plan.read
             && longest_gap > 0
             && lease.expires_at.saturating_sub(now) < longest_gap.saturating_mul(3) / 2
         {
-            plan.extend = Some((lease.clone(), ttl_secs));
+            plan.extend = Some(ttl_secs);
         }
         plan
     }
@@ -1084,7 +987,7 @@ impl CacheBook {
             digest: create.digest.clone(),
             covers: create.covers,
             tokens,
-            expires_at: deadline(now, create.ttl_secs).unwrap_or(u64::MAX),
+            expires_at: now.saturating_add(create.ttl_secs),
             model: model.to_owned(),
         };
         let mut book = self.book();
@@ -1098,11 +1001,9 @@ impl CacheBook {
                 lease.digest.clone(),
                 Line {
                     premium: 0.0,
-                    implicit: previous.implicit,
                     rolled_at: now,
-                    last_call: previous.last_call,
-                    longest_gap: previous.longest_gap,
                     failed_at: None,
+                    ..previous
                 },
             );
         }
@@ -1164,14 +1065,14 @@ impl CacheBook {
     /// cache; if not, the extend kept a retired cache alive.
     pub(crate) fn extended(&self, lease: &Lease, ttl_secs: u64) -> bool {
         let now = self.now();
-        let expires_at = deadline(now, ttl_secs).unwrap_or(u64::MAX);
-        let mut guard = self.book();
-        let book = &mut *guard;
-        let owned = book.owns(lease);
+        let expires_at = now.saturating_add(ttl_secs);
+        let book = &mut *self.book();
         let held = book.leases.get_mut(&lease.digest);
         let held = held.filter(|held| held.name == lease.name);
-        if let Some(owned) = held.or(book.displaced.get_mut(&lease.name)) {
-            owned.expires_at = expires_at;
+        let current = held.or_else(|| book.displaced.get_mut(&lease.name));
+        let owned = current.is_some();
+        if let Some(current) = current {
+            current.expires_at = expires_at;
         }
         if let Some(life) = book.lives.get_mut(&lease.name) {
             life.expires_at = expires_at;

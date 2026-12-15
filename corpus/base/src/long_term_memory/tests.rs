@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_ecs::session_log::SessionLogPlugin;
 use rig_harness_test_support::MemoryStore;
 
@@ -14,7 +15,7 @@ use rig_harness_test_support::{
 fn session(
     home: &Home,
     turns: Vec<Vec<MockStreamEvent>>,
-) -> (App, Receiver<()>, MockCompletionModel) {
+) -> (App, Receiver<()>, Model<MockScript, MockRuntime>) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.set_error_handler(bevy_ecs::error::warn)
         .insert_resource(RigHome(home.clone()))
@@ -24,7 +25,7 @@ fn session(
         .add_observer(log_ended);
     app.finish();
     app.update();
-    let model = MockCompletionModel::from_stream_turns(turns);
+    let model = Model::from_stream_turns(turns);
     let world = app.world_mut();
     if let (Some(agent), Some(connection)) = (first_agent(world), connect(&model)) {
         world.entity_mut(agent).insert(connection);

@@ -10,6 +10,7 @@
 //! assert!(matches!(event, WireEvent::Known(_)));
 //! ```
 
+pub(crate) mod chat;
 pub(crate) mod schema;
 /// The frame classifiers every JSON wire's decoder delegates to.
 pub mod wire;
@@ -85,36 +86,6 @@ pub(crate) fn credential_header(
 /// header carries outside the option mapping.
 pub(crate) fn request_session_id(request: &crate::completion::CompletionRequest) -> String {
     session_id(request.options.cache_key.as_deref())
-}
-
-/// [`trace_json`] under a literal target, for one [`LogTarget`] does not name.
-/// Logs only structural metadata (never raw prompt or reply content).
-macro_rules! trace_json_to {
-    ($target:literal, $label:expr, $value:expr) => {{
-        let _ = ($label, $value);
-    }};
-}
-pub(crate) use trace_json_to;
-
-/// A rig logging target for [`trace_json`]. An enum (not a `&str`) because
-/// `tracing` targets must be literals, so the dispatch is total by
-/// construction.
-#[derive(Clone, Copy)]
-#[doc(hidden)]
-pub enum LogTarget {
-    Completions,
-    Streaming,
-}
-
-/// Trace-log `value` as pretty-printed JSON under one of rig's logging
-/// targets. Infallible: does nothing when TRACE is disabled for the target or
-/// the value fails to serialize.
-#[doc(hidden)]
-pub fn trace_json(target: LogTarget, label: &str, value: &impl serde::Serialize) {
-    match target {
-        LogTarget::Streaming => trace_json_to!("rig::streaming", label, value),
-        LogTarget::Completions => trace_json_to!("rig::completions", label, value),
-    }
 }
 
 /// Serde for a dialect that is a registered `const`: the name is the whole

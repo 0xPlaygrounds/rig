@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{Agent, Carry, Launch, LaunchError, Purpose};
-use crate::{RunDir, Stamp, StartReason, env};
+use crate::{RunDir, Stamp, StartReason, env, workflow};
 
 /// The secret every test launch holds.
 const PROBE: &str = "RIG_SECRET_PROBE";
@@ -174,6 +174,8 @@ fn each_process_gets_only_the_variables_it_is_told() {
         (env::VERSION, "0.46.0 (abc)"),
         (env::SWITCHED_FROM, "5-6"),
         (env::WARNED, "1"),
+        (workflow::RELOAD_ENV, "1-3"),
+        (workflow::TRIAL_ENV, "1-4"),
     ];
     let given = launch(&inherited);
     assert!(given.is_ok(), "{given:?}");
@@ -209,6 +211,12 @@ fn each_process_gets_only_the_variables_it_is_told() {
     .into();
     assert_eq!(set(&rebuild), expected);
     assert!(set(&launch.build_child(Purpose::Cargo)).is_empty());
+    for name in [workflow::RELOAD_ENV, workflow::TRIAL_ENV] {
+        assert_eq!(envs(&launch.reexec()).get(name), Some(&None));
+        for child in children(&launch) {
+            assert_eq!(envs(&child).get(name), Some(&None));
+        }
+    }
 
     // An ACP session's agent, started by the router with a launch of its
     // own: its session, its reason, and nothing it was not told.

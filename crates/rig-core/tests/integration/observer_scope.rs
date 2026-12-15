@@ -3,6 +3,7 @@
 //! its own scope, a dropped streamed response (`Interrupted`), and zero
 //! header/key exposure or out-of-scope leakage.
 
+use rig_core::wasm_compat::WasmCompatSend;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,8 +14,8 @@ use futures::StreamExt as _;
 use http::{Request, Response, StatusCode};
 use rig_core::completion::CompletionRequest;
 use rig_core::decision::{DecisionRequest, Question};
-use rig_core::driver::{Backoff, Retry, RetryPolicy};
-use rig_core::http_client::{BoxedStream, DynHttpClient, HttpClientExt, RequestBody};
+use rig_core::driver::{Backoff, RetryPolicy};
+use rig_core::http_client::{DynHttpClient, Error, HttpClientExt, RequestBody, ResponseBody};
 use rig_core::observer::{CallId, Observation, Observed, Observer, observing};
 use rig_core::providers::openai::OpenAIConfig;
 
@@ -112,9 +113,8 @@ impl HttpClientExt for ScriptedHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
-    + Send
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let replies = Arc::clone(&self.replies);
         async move {
             let (status, chunks) = replies
@@ -125,7 +125,7 @@ impl HttpClientExt for ScriptedHttp {
             let is_sse = chunks
                 .first()
                 .is_some_and(|c| c.starts_with(b"event:") || c.starts_with(b"data:"));
-            let stream: BoxedStream = Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)));
+            let stream = ResponseBody::stream(futures::stream::iter(chunks.into_iter().map(Ok)));
             let mut builder = Response::builder()
                 .status(status)
                 .header("x-provider-secret", "SECRET_RESP_HDR_CANARY");
@@ -224,9 +224,9 @@ async fn observing_scopes_completions_retries_decisions_spawned_tasks_and_drops(
     let client_main = make_client(http_main);
     let client_spawned = make_client(http_spawned);
 
-    let chat_model = client_main.chat("gpt-4o-mini").layer(Retry::policy(
-        RetryPolicy::new(2).with_backoff(Backoff::fixed(Duration::ZERO)),
-    ));
+    let chat_model = client_main
+        .chat("gpt-4o-mini")
+        .layer(RetryPolicy::new(2).with_backoff(Backoff::fixed(Duration::ZERO)));
     let decide_model = client_main.decisions("gpt-6-luna");
     let spawned_model = client_spawned.chat("gpt-4o-mini");
 

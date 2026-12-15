@@ -4,9 +4,10 @@ use opentelemetry::Value;
 use opentelemetry::trace::Status;
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::{SpanData, SpanExporter};
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::completion::Usage;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness_test_support::MemoryStore;
 use schemars::JsonSchema;
 use serde_json::json;
@@ -97,7 +98,7 @@ fn one_turn(denied: bool) -> Vec<SpanData> {
         .output_tokens(8)
         .cached_input_tokens(100);
     read.push(MockStreamEvent::final_response(usage));
-    let model = MockCompletionModel::from_stream_turns([read, reply("It says hello.")]);
+    let model = Model::from_stream_turns([read, reply("It says hello.")]);
     let Some(connection) = connect(&model) else {
         return Vec::new();
     };
@@ -190,7 +191,7 @@ fn a_subagent_turn_is_a_child_of_the_task_call_that_started_it() {
     // Parent and subagent share the model; after the `task` call every
     // reply is text, so which of them gets which does not matter.
     let task = json!({ "description": "Look", "prompt": "Look around." });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("t1", TASK, task),
         reply("Started."),
         reply("Nothing here."),

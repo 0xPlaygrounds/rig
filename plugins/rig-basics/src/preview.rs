@@ -83,15 +83,9 @@ impl Plugin for PreviewPlugin {
     }
 }
 
-/// What a preview's run found, on its hold.
+/// The hold owns the changes until the observer moves them onto the call.
 #[derive(Component)]
-struct Ran(Result<Vec<FileChange>, ErrorReport>);
-
-impl From<Result<Vec<FileChange>, ErrorReport>> for Ran {
-    fn from(ran: Result<Vec<FileChange>, ErrorReport>) -> Self {
-        Self(ran)
-    }
-}
+struct Ran(Option<Previewed>);
 
 /// Holds each call that asks for a preview and runs its tool on an overlay
 /// of the workspace; a call no registered tool can build is answered at
@@ -132,17 +126,23 @@ fn preview(
         commands.spawn((
             Name::new("preview"),
             HoldOf(call),
-            Running::spawn_into::<Ran, _>(pool, &wake, work),
+            Running::spawn_into::<Ran, _>(
+                pool,
+                &wake,
+                async move { Ran(Some(Previewed(work.await))) },
+            ),
         ));
     }
 }
 
 /// Puts what a preview found on its call, and releases the call.
-fn previewed(ran: On<Insert<Ran>>, holds: Query<(&HoldOf, &Ran)>, mut commands: Commands) {
-    let Ok((&HoldOf(call), Ran(found))) = holds.get(ran.entity) else {
+fn previewed(ran: On<Insert<Ran>>, mut holds: Query<(&HoldOf, &mut Ran)>, mut commands: Commands) {
+    let Ok((&HoldOf(call), mut found)) = holds.get_mut(ran.entity) else {
         return;
     };
-    commands.entity(call).try_insert(Previewed(found.clone()));
+    if let Some(preview) = found.0.take() {
+        commands.entity(call).try_insert(preview);
+    }
     commands.entity(ran.entity).despawn();
 }
 

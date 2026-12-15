@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use corpus_shared::plan_mode::{PlanMode, PlanModePlugin, REFUSED};
 use rig_basics::coding_tools::EditTool;
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness::prelude::*;
 use rig_harness_test_support::{
     MemoryStore, ToolOutputs, app_on, calls, connect, log_tool_outputs, reply, run_until,
@@ -46,7 +46,7 @@ fn project(name: &str) -> PathBuf {
 #[test]
 fn values_change_by_key_path_and_nothing_else_moves() {
     let dir = project("sp-config-edit-scripted");
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls(
             "c1",
             "config_set",

@@ -156,9 +156,6 @@ impl Entry {
     }
 }
 
-/// Every fixture's replies as bank keys, by fixture path.
-pub(crate) type Scripts = BTreeMap<String, Vec<Option<String>>>;
-
 pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let check = match args {
         [] => false,
@@ -170,7 +167,7 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let committed = read(&dir)?;
     let committed_scripts = match std::fs::read_to_string(dir.join(SCRIPTS)) {
         Ok(text) => parse_scripts(&text)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Scripts::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
         Err(error) => return Err(format!("{BANK}/{SCRIPTS}: {error}")),
     };
     let excluded = hand_derived(root)?;
@@ -258,7 +255,7 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
 pub(crate) fn stranded<'a>(
     committed: &'a [Entry],
     candidates: &[Entry],
-    scripts: &Scripts,
+    scripts: &BTreeMap<String, Vec<Option<String>>>,
 ) -> impl Iterator<Item = &'a Entry> {
     let given: BTreeSet<(String, String)> = candidates
         .iter()
@@ -341,9 +338,12 @@ pub(crate) fn is_completion(encoder: &str) -> bool {
 
 /// Every completion reply of the corpus outside `excluded`, as a candidate
 /// entry, and every fixture's script.
-fn observe(cassettes: &Path, excluded: &BTreeSet<String>) -> Result<(Vec<Entry>, Scripts), String> {
+fn observe(
+    cassettes: &Path,
+    excluded: &BTreeSet<String>,
+) -> Result<(Vec<Entry>, BTreeMap<String, Vec<Option<String>>>), String> {
     let mut entries = Vec::new();
-    let mut scripts = Scripts::new();
+    let mut scripts = BTreeMap::new();
     for fixture in shapes::corpus(cassettes)? {
         if excluded.contains(&fixture.relative) {
             continue;
@@ -372,7 +372,7 @@ fn observe(cassettes: &Path, excluded: &BTreeSet<String>) -> Result<(Vec<Entry>,
 }
 
 /// The scripts file's text.
-pub(crate) fn render_scripts(scripts: &Scripts) -> String {
+pub(crate) fn render_scripts(scripts: &BTreeMap<String, Vec<Option<String>>>) -> String {
     let mut out = format!("{SCRIPTS_HEADER}\n");
     for (fixture, script) in scripts {
         out.push_str(fixture);
@@ -386,8 +386,8 @@ pub(crate) fn render_scripts(scripts: &Scripts) -> String {
 }
 
 /// Parse a scripts file written by [`render_scripts`].
-pub(crate) fn parse_scripts(text: &str) -> Result<Scripts, String> {
-    let mut scripts = Scripts::new();
+pub(crate) fn parse_scripts(text: &str) -> Result<BTreeMap<String, Vec<Option<String>>>, String> {
+    let mut scripts = BTreeMap::new();
     for (number, line) in text.lines().enumerate().skip(1) {
         let mut columns = line.split('\t');
         let fixture = columns

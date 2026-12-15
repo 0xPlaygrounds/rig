@@ -49,7 +49,7 @@ use rig_ecs::stage::{AgentLoop, Effect, Outcome, Settled, Started};
 use rig_ecs::tasks::{PollTasks, Running, Wake};
 use rig_ecs::tools::{ToolDef, UnavailableCalls};
 
-use crate::host::cli::{self, AppCliExt, Cli, Flag};
+use crate::host::cli::{self, AppCliExt, Flag};
 use crate::host::exit::{ExitReason, ExitRequest};
 use crate::host::launcher::{self, Invoked, Refused};
 use crate::settings::AppSettingsExt;
@@ -225,26 +225,24 @@ impl Plugin for RunPlugin {
     }
 
     fn finish(&self, app: &mut App) {
-        cli::choose(app.world_mut());
-        if app
-            .world()
-            .get_resource::<Cli>()
-            .is_some_and(Cli::sessionless)
-        {
+        if cli::choose(app.world_mut()).is_some_and(|front| front.sessionless) {
             return;
         }
-        let Some(tools) = app.world().get_resource::<Invoked>().and_then(|invoked| {
-            let list = invoked.flag(TOOLS).then(|| invoked.flag_value(TOOLS));
-            list.map(|list| {
-                let items = list.unwrap_or_default().split(',').map(str::trim);
-                items
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-        }) else {
+        let Some(list) = app
+            .world()
+            .get_resource::<Invoked>()
+            .and_then(|invoked| invoked.option(TOOLS))
+        else {
             return;
         };
+        let tools = list
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect();
         app.insert_resource(Tools(tools)).run_after_start();
     }
 }
@@ -273,8 +271,9 @@ impl AppRunExt for App {
             // A run refused at build exits through the launcher's own system.
             .add_systems(
                 PostUpdate,
-                exit_unstarted
+                launcher::exit_held
                     .after(refuse_untaken)
+                    .run_if(|start: Res<RunStart>| !start.is_over())
                     .run_if(not(resource_exists::<Refused>)),
             )
             .add_systems(
@@ -309,21 +308,6 @@ fn start(app: &mut App) {
 /// That the agent loop waits for the start.
 #[derive(Resource)]
 struct LoopAfterStart;
-
-/// Exits a run asked to exit before its start was over, such as on a
-/// signal or a refused `--tools`, as its exit effect would, without the
-/// agent loop.
-fn exit_unstarted(
-    start: Res<RunStart>,
-    reason: Option<Res<ExitReason>>,
-    mut exits: MessageWriter<AppExit>,
-    mut exited: Local<bool>,
-) {
-    if let Some(reason) = reason.filter(|_| !start.is_over() && !*exited) {
-        *exited = true;
-        exits.write(reason.exit());
-    }
-}
 
 /// The `Last` system that, on a signal before the start was over, leaves
 /// each restored turn to carry on, before the exit stops the running turns
@@ -366,7 +350,7 @@ impl Tools {
             .0
             .iter()
             .map(String::as_str)
-            .filter(|name| !registered.contains(name))
+            .filter(|name| registered.binary_search(name).is_err())
             .collect();
         if unknown.is_empty() {
             return None;

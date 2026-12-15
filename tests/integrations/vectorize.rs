@@ -104,10 +104,7 @@ async fn test_insert_and_query() {
     // Wait for eventual consistency
     tokio::time::sleep(EVENTUAL_CONSISTENCY_DELAY).await;
 
-    let request = VectorSearchRequest::builder()
-        .query(&doc.content)
-        .samples(5)
-        .build();
+    let request = VectorSearchRequest::new(&doc.content, 5);
 
     let results = vector_store
         .top_n_ids(request)
@@ -150,10 +147,7 @@ async fn test_top_n_returns_full_documents() {
     // Wait for eventual consistency
     tokio::time::sleep(EVENTUAL_CONSISTENCY_DELAY).await;
 
-    let request = VectorSearchRequest::builder()
-        .query("Rust programming language systems")
-        .samples(5)
-        .build();
+    let request = VectorSearchRequest::new("Rust programming language systems", 5);
 
     let results = vector_store
         .top_n::<TestDocument>(request)
@@ -220,10 +214,7 @@ async fn test_top_n_with_multiple_documents() {
     // Wait for eventual consistency
     tokio::time::sleep(EVENTUAL_CONSISTENCY_DELAY).await;
 
-    let request = VectorSearchRequest::builder()
-        .query("programming language")
-        .samples(10)
-        .build();
+    let request = VectorSearchRequest::new("programming language", 10);
 
     let results = vector_store
         .top_n::<TestDocument>(request)
@@ -282,11 +273,7 @@ async fn test_query_with_eq_filter() {
 
     let filter = VectorizeFilter::eq("category", serde_json::json!("programming"));
 
-    let request = VectorSearchRequest::builder()
-        .query("language")
-        .samples(10)
-        .filter(filter)
-        .build();
+    let request = VectorSearchRequest::new("language", 10).with_filter(filter);
 
     match vector_store.top_n::<TestDocument>(request).await {
         Ok(results) => {
@@ -366,11 +353,7 @@ async fn test_query_with_combined_filters() {
     let filter = VectorizeFilter::eq("category", serde_json::json!("programming"))
         .and(VectorizeFilter::ne("id", &serde_json::json!("doc-rust")));
 
-    let request = VectorSearchRequest::builder()
-        .query("programming")
-        .samples(10)
-        .filter(filter)
-        .build();
+    let request = VectorSearchRequest::new("programming", 10).with_filter(filter);
 
     match vector_store.top_n::<TestDocument>(request).await {
         Ok(results) => {
@@ -455,11 +438,7 @@ async fn test_query_with_in_filter() {
         ],
     );
 
-    let request = VectorSearchRequest::builder()
-        .query("Rust Vectorize")
-        .samples(10)
-        .filter(filter)
-        .build();
+    let request = VectorSearchRequest::new("Rust Vectorize", 10).with_filter(filter);
 
     match vector_store.top_n::<TestDocument>(request).await {
         Ok(results) => {
@@ -509,10 +488,10 @@ struct MockEmbeddings {
     dimensions: usize,
 }
 
-type MockEmbeddingModel = rig::Model<rig::driver::Local<rig::operation::Embedding>, MockEmbeddings>;
-
 /// The mock runtime as a model.
-fn mock_model(dimensions: usize) -> MockEmbeddingModel {
+fn mock_model(
+    dimensions: usize,
+) -> rig::Model<rig::driver::Local<rig::operation::Embedding>, MockEmbeddings> {
     rig::Model::new(
         rig::driver::Local::new("mock")
             .with_capabilities(rig::wire::Capabilities::embedding(100, dimensions)),

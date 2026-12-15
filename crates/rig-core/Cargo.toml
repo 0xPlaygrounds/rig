@@ -25,7 +25,6 @@ path = "src/lib.rs"
 doctest = true
 
 [dependencies]
-async-stream = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 epub = { workspace = true, optional = true }
@@ -37,7 +36,7 @@ lopdf = { workspace = true, optional = true }
 mime_guess = { workspace = true }
 ordered-float = { workspace = true }
 quick-xml = { workspace = true, optional = true }
-rig-derive = { version = "0.47.2", path = "../rig-derive", optional = true }
+rig-derive = { version = "0.48.0-rc.2", path = "../rig-derive", optional = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -58,16 +57,17 @@ fastrand = { workspace = true }
 mime = { workspace = true }
 # The transport contracts, re-exported at `http_client`, `ws_client` and
 # `wasm_compat`.
-rig-http = { path = "../rig-http", version = "0.47.2" }
+rig-http = { path = "../rig-http", version = "0.48.0-rc.2" }
 # The bundled HTTP transport, the default a provider client sends through
 # under the `reqwest` feature. Its TLS stack is chosen by `rustls` (default)
 # or `native-tls` below.
-rig-reqwest = { path = "../rig-reqwest", version = "0.47.2", optional = true, default-features = false }
+rig-reqwest = { path = "../rig-reqwest", version = "0.48.0-rc.2", optional = true, default-features = false }
 
-# The bundled websocket backend is native-only: on wasm the `tungstenite`
-# feature adds nothing.
+# Forward TLS only when core selects the backend. Forwarding through the
+# unconditional rig-http dependency would add core's default rustls to a
+# downstream native-tls-only socket even when core uses no sockets.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-rig-tungstenite = { path = "../rig-tungstenite", version = "0.47.2", optional = true, default-features = false }
+tokio-tungstenite = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # `lopdf` pulls `getrandom` through its PDF encryption support. Browser WASM
@@ -79,6 +79,7 @@ uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+async-stream = { workspace = true }
 # Self-dependency: feature unification compiles the lib with `test-utils`
 # for every rig-core test target (unit, integration, doctest), so the
 # sequence laws panic in ALL of rig's own suites while staying log-only in
@@ -120,10 +121,10 @@ epub = ["dep:epub", "dep:quick-xml"]
 reqwest = ["dep:rig-reqwest"]
 # The bundled tungstenite websocket backend: a Responses WebSocket session
 # opened with `connect()` and no backend. Native-only.
-tungstenite = ["dep:rig-tungstenite"]
+tungstenite = ["rig-http/tungstenite", "dep:tokio-tungstenite"]
 # TLS for the bundled transports. Enable exactly one; `rustls` is the default.
-rustls = ["rig-reqwest?/rustls", "rig-tungstenite?/rustls"]
-native-tls = ["rig-reqwest?/native-tls", "rig-tungstenite?/native-tls"]
+rustls = ["rig-reqwest?/rustls", "tokio-tungstenite?/rustls-tls-webpki-roots"]
+native-tls = ["rig-reqwest?/native-tls", "tokio-tungstenite?/native-tls"]
 
 # The in-memory vector store's exact and approximate search and the vector
 # distances (`cargo bench -p rig-core --bench vector_search`). CI only

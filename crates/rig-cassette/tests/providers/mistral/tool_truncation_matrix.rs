@@ -65,8 +65,6 @@ struct Observation {
     errors: Vec<String>,
 }
 
-type SharedObservation = Arc<Mutex<Option<Observation>>>;
-
 fn cell(transport: Transport, model: Model, budget: Budget, surface: Surface) -> Cell {
     Cell {
         transport,
@@ -149,7 +147,11 @@ async fn run_model(client: OpenAiModels, cell: Cell) -> Observation {
     }
 }
 
-async fn run_cell(client: OpenAiModels, cell: Cell, observed: SharedObservation) -> Result<()> {
+async fn run_cell(
+    client: OpenAiModels,
+    cell: Cell,
+    observed: Arc<Mutex<Option<Observation>>>,
+) -> Result<()> {
     let observation = match cell.surface {
         Surface::Model => run_model(client, cell).await,
     };
@@ -200,7 +202,7 @@ fn recorded_finish_and_arguments(scenario: &str, transport: Transport) -> (Strin
     }
 }
 
-fn assert_cell(scenario: &str, cell: Cell, observed: SharedObservation) {
+fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
     let request = recorded_request(scenario);
     assert_eq!(
         request["model"],
@@ -302,7 +304,7 @@ fn assert_cell(scenario: &str, cell: Cell, observed: SharedObservation) {
     }
 }
 
-async fn execute(scenario: &'static str, cell: Cell, observed: SharedObservation) {
+async fn execute(scenario: &'static str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
     assert_cell(scenario, cell, observed);
 }
 
@@ -318,7 +320,7 @@ async fn streaming_ministral_3b_low_model() -> Result<()> {
         Budget::Low,
         Surface::Model,
     );
-    let o = SharedObservation::default();
+    let o = Arc::new(Mutex::new(None));
     with_mistral_cassette_result("tool_truncation_matrix/streaming_ministral_3b_low_model", {
         let o = Arc::clone(&o);
         move |x| run_cell(x, c, o)

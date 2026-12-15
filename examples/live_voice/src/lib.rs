@@ -25,8 +25,8 @@ use rig::http_client::{NoBody, Request};
 use rig::link::socket::Sockets;
 use rig::link::{Ordered, Protocol};
 use rig::live::{LiveControl, LiveEvent, LiveLane, LiveMedia, LiveSetup, ReplyStatus, Voice};
-use rig::rig_tungstenite::TungsteniteClient;
 use rig::session::{Clock, LinkSession};
+use rig::tungstenite::TungsteniteClient;
 use serde_json::json;
 
 /// The clip the examples speak when none is named: "What is the weather in Paris right now".
@@ -75,8 +75,17 @@ pub fn setup(model: &str) -> Result<LiveSetup> {
 /// How long after a spoken reply the examples wait for another before they end the session.
 pub(crate) const LINGER: Duration = Duration::from_secs(3);
 
+/// How a transcript line is marked: a whole transcript, not a piece.
+pub(crate) fn mark(done: bool) -> &'static str {
+    if done { " (whole)" } else { "" }
+}
+
 /// Send a control command to a session that goes on.
-fn control<M: Voice>(session: &mut LinkSession<M>, now: Duration, cmd: LiveControl) -> Result<()> {
+fn control<M: Voice>(
+    session: &mut LinkSession<M>,
+    now: Duration,
+    cmd: LiveControl<M::NativeControl>,
+) -> Result<()> {
     match session.control(now, cmd)? {
         ControlFlow::Continue(_) => Ok(()),
         ControlFlow::Break(()) => bail!("the session is over"),
@@ -104,8 +113,8 @@ where
             Mode = Ordered,
         >,
 {
-    let input_rate = machine.input_format().rate();
-    let output_rate = machine.output_format().rate();
+    let (input_format, output_format) = (machine.input_format(), machine.output_format());
+    let (input_rate, output_rate) = (input_format.rate(), output_format.rate());
     let mut microphone = audio::Source::open(clip, input_rate, input_rate as usize / 10)?;
     let mut speaker = audio::Sink::open(out, output_rate)?;
 
@@ -150,43 +159,48 @@ where
         while let Some(event) = session.event() {
             let now = clock.now();
             match event {
-                LiveEvent::Ready { session, model } => {
+                LiveEvent::Ready {
+                    session,
+                    model,
+                    input,
+                    output,
+                } => {
+                    // The microphone and speaker run at the formats asked for: where the
+                    // provider reports others, stop before sending or playing any audio.
+                    if input.is_some_and(|format| format != input_format)
+                        || output.is_some_and(|format| format != output_format)
+                    {
+                        bail!("the provider set up {input:?} in and {output:?} out");
+                    }
                     println!("ready: {model} {}", session.unwrap_or_default());
                     next_frame = Some(now);
                 }
-                LiveEvent::Heard(text) => println!("heard: {text}"),
+                // A piece adds to what was heard; a whole transcript restates it.
+                LiveEvent::Heard { text, done, .. } => println!("heard{}: {text}", mark(done)),
                 // The person speaks over a reply: what the speaker holds of it is not played.
-                LiveEvent::PersonStarted => speaker.hush()?,
-                LiveEvent::Said { reply, text } => println!("reply {reply}: {text}"),
+                LiveEvent::PersonStarted { .. } => speaker.hush()?,
+                LiveEvent::Said {
+                    reply, text, done, ..
+                } => println!("reply {reply}{}: {text}", mark(done)),
                 LiveEvent::ReplyStarted { .. } => (spoke, quiet_since) = (false, None),
                 LiveEvent::Audio(chunk) => {
                     spoke = true;
                     speaker.play(&chunk.data)?;
                 }
                 LiveEvent::ToolCall {
+                    reply,
                     call,
                     name,
                     arguments,
-                    ..
                 } => {
                     println!("tool call {call}: {name} {arguments}");
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    control(&mut session, now, LiveControl::ToolResult { call, output })?;
-                    quiet_since = None;
-                }
-                LiveEvent::ToolCallBatch { calls, .. } => {
-                    for item in calls {
-                        println!("tool call {}: {} {}", item.call, item.name, item.arguments);
-                        let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                        control(
-                            &mut session,
-                            now,
-                            LiveControl::ToolResult {
-                                call: item.call,
-                                output,
-                            },
-                        )?;
-                    }
+                    let result = LiveControl::ToolResult {
+                        reply,
+                        call,
+                        output,
+                    };
+                    control(&mut session, now, result)?;
                     quiet_since = None;
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {

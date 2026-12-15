@@ -1,7 +1,7 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, ReadTool, WriteTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, app_on, calls, connect, first_agent, log_ended, reply, run_until,
@@ -67,7 +67,7 @@ fn reads_edits_and_writes_are_listed_drawn_and_restored() {
     std::fs::create_dir_all(&root).ok();
     let (a, b) = (root.join("a.txt"), root.join("b.txt"));
     std::fs::write(&a, "one\ntwo\nthree\n").ok();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("1", "read", json!({ "path": a })),
         calls(
             "2",

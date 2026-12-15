@@ -13,11 +13,8 @@ fn exchange() -> Exchange {
         request_body: RequestBody::Bytes(Bytes::new()),
         status: Some(StatusCode::OK),
         response_headers: Some(HeaderMap::new()),
-        response_body: None,
-        chunks: None,
+        reply: Reply::Unary(Vec::new()),
         headers_at: None,
-        first_byte_at: None,
-        last_byte_at: None,
         ended_at: None,
         error: None,
         end: End::Complete,
@@ -33,9 +30,11 @@ fn byte_multipart_credentials_are_learned_before_error_echoes() {
         Bytes::from_static(secret.as_bytes()),
     )));
     exchange.status = Some(StatusCode::BAD_REQUEST);
-    exchange.response_body = Some(Bytes::from(
-        json!({"error":format!("invalid {secret}")}).to_string(),
-    ));
+    exchange.reply = Reply::Unary(
+        json!({"error":format!("invalid {secret}")})
+            .to_string()
+            .into_bytes(),
+    );
     let line = line(&exchange, 1, &mut Bases::default());
     assert_eq!(
         line.pointer("/response/body/error"),
@@ -100,7 +99,7 @@ fn raw_multipart_streams_retain_only_metadata() {
             .parse()
             .expect("type"),
     );
-    exchange.chunks = Some(vec![(Duration::from_millis(7), Bytes::from(raw))]);
+    exchange.reply = Reply::Stream(vec![(Duration::from_millis(7), Bytes::from(raw))]);
     let output = line(&exchange, 1, &mut Bases::default());
     assert_eq!(
         output.pointer("/response/events/0/data/content_type"),
@@ -145,7 +144,7 @@ fn changed_multiline_text_sse_replays_the_same_payload_as_traffic() {
             .as_mut()
             .expect("headers")
             .insert("content-type", "text/event-stream".parse().expect("type"));
-        exchange.chunks = Some(vec![(
+        exchange.reply = Reply::Stream(vec![(
             Duration::from_millis(7),
             Bytes::from(source.clone()),
         )]);
@@ -176,9 +175,7 @@ fn multipart_header_shaped_names_are_authoritative_credentials() {
     let mut exchange = exchange();
     exchange.request_body =
         RequestBody::Multipart(MultipartForm::new().text("x-api-key", "q7Z2p9"));
-    exchange.response_body = Some(Bytes::from_static(
-        br#"{"error":"invalid q7Z2p9","longer":"xq7Z2p9y"}"#,
-    ));
+    exchange.reply = Reply::Unary(br#"{"error":"invalid q7Z2p9","longer":"xq7Z2p9y"}"#.to_vec());
     let output = line(&exchange, 1, &mut Bases::default());
     assert_eq!(
         output.pointer("/request/parts/0/value"),
@@ -229,12 +226,12 @@ fn undecodable_request_quarantines_reply_echoes_but_reply_only_failure_keeps_req
                 .expect("headers")
                 .insert("x-visible", "keep header".parse().expect("header"));
             if streaming {
-                exchange.chunks = Some(vec![(
+                exchange.reply = Reply::Stream(vec![(
                     Duration::from_millis(7),
                     Bytes::from(response.clone()),
                 )]);
             } else {
-                exchange.response_body = Some(Bytes::from(response.clone()));
+                exchange.reply = Reply::Unary(response.as_bytes().to_vec());
             }
             if request_uninspected {
                 exchange.error = Some(error.clone());
@@ -295,10 +292,10 @@ fn incomplete_replies_withhold_valid_prefixes_and_request_failures_clear_bases()
                 .expect("headers")
                 .insert("content-type", "application/json".parse().expect("type"));
             if streaming {
-                exchange.chunks =
-                    Some(vec![(Duration::from_millis(4), Bytes::from_static(source))]);
+                exchange.reply =
+                    Reply::Stream(vec![(Duration::from_millis(4), Bytes::from_static(source))]);
             } else {
-                exchange.response_body = Some(Bytes::from_static(source));
+                exchange.reply = Reply::Unary(source.to_vec());
             }
             let output = line(&exchange, 1, &mut Bases::default());
             let path = if streaming {

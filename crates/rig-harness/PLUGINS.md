@@ -339,7 +339,7 @@ A plugin's test builds a small app with the kernel (`AgentPlugin` and
 `SessionLogPlugin`, on a `SessionStore` of a rig-memory `MemoryStore`), the
 plugin and the services it needs, then runs it frame by frame with
 `app.update()`. An effect spawned for an agent stands in for what its model
-would ask; a whole turn runs on rig-core's scripted `MockCompletionModel`
+would ask; a whole turn runs on rig-core's scripted `Model<MockScript, MockRuntime>`
 (its `test-utils` feature).
 [`stage_conflicts`](crate::stage_conflicts) lists the systems of one stage
 that write the same data in no order, and `rig plugin check --build` runs the

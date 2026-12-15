@@ -1,6 +1,6 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 use serde_json::json;
 
@@ -26,7 +26,7 @@ fn start(store: &MemoryStore) -> (App, Receiver<()>, Option<Entity>) {
 fn an_answer_with_open_items_is_nudged_once_and_the_list_is_restored() {
     let store = MemoryStore::default();
     let (mut app, wakes, agent) = start(&store);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls(
             "1",
             TODO_TOOL,

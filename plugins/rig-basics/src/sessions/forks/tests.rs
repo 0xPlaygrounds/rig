@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::{MockCompletionModel, MockHttpResponse, SequencedHttpClient};
+use rig_core::Model;
+use rig_core::test_utils::{MockHttpResponse, MockRuntime, MockScript, SequencedHttpClient};
 use rig_ecs::AgentPlugin;
 use rig_ecs::commands::RunCommand;
 use rig_ecs::inbox::{Deliver, DeliveryMode};
@@ -35,7 +36,7 @@ fn shown(app: &App) -> Option<Entity> {
 }
 
 /// An app on `store` with the forks plugin, keeping how turns end.
-fn on(store: &MemoryStore, model: &MockCompletionModel) -> (App, Receiver<()>) {
+fn on(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(Settings::default())
         .insert_resource(scripted_models([("test/model", model)]))
@@ -51,7 +52,7 @@ fn on(store: &MemoryStore, model: &MockCompletionModel) -> (App, Receiver<()>) {
 /// source's id sorts first.
 #[test]
 fn rewind_forks_before_a_message_shows_the_fork_and_a_resume_continues_it() {
-    let model = MockCompletionModel::from_stream_turns([reply("One."), reply("Two.")]);
+    let model = Model::from_stream_turns([reply("One."), reply("Two.")]);
     let store = MemoryStore::default();
     let (mut app, wakes) = on(&store, &model);
     app.insert_resource(TuiTestScreen::new(100, 30));
@@ -138,7 +139,7 @@ fn rewind_forks_before_a_message_shows_the_fork_and_a_resume_continues_it() {
 /// same message shows its fork with its own message back in the input.
 #[test]
 fn a_failed_fork_leaves_nothing_pending_for_a_later_rewind() {
-    let model = MockCompletionModel::from_stream_turns([reply("One."), reply("Two.")]);
+    let model = Model::from_stream_turns([reply("One."), reply("Two.")]);
     let (mut app, wakes) = on(&MemoryStore::default(), &model);
     app.insert_resource(TuiTestScreen::new(100, 30));
     tui_view(&mut app);
@@ -268,7 +269,7 @@ fn a_forks_first_request_starts_with_the_bytes_of_its_sources_last() {
             streamed(reasoned(2, "Two.")),
             streamed(reasoned(3, "Three.")),
         ]);
-        let unused = MockCompletionModel::from_stream_turns([reply("unused")]);
+        let unused = Model::from_stream_turns([reply("unused")]);
         let (mut app, wakes) = on(&MemoryStore::default(), &unused);
         app.add_plugins(ForksPlugin);
         let Some(connection) = responses((dialect, model), &http) else {
@@ -341,7 +342,7 @@ fn choose(app: &mut App, title: &str, item: impl Fn(&str) -> bool) {
 fn tree_branches_through_a_reply_switches_without_forking_and_restores_bookmarks() {
     use rig_core::message::Message;
     use rig_harness::pick::{PickPlugin, ShowsPickers};
-    let model = MockCompletionModel::from_stream_turns([reply("Unused")]);
+    let model = Model::from_stream_turns([reply("Unused")]);
     let store = MemoryStore::default();
     let (mut app, _) = on(&store, &model);
     app.add_plugins((PickPlugin, ForksPlugin));
@@ -603,7 +604,7 @@ fn named_fork_extracts_to_the_resting_point_before_the_named_prompt() {
 
 #[test]
 fn r1_stale_checkout_retires_the_fork_completed_after_the_view_changed() {
-    let model = MockCompletionModel::from_stream_turns([reply("Unused")]);
+    let model = Model::from_stream_turns([reply("Unused")]);
     let (mut app, _) = on(&MemoryStore::default(), &model);
     app.add_plugins(ForksPlugin);
     let root = spawn_root(app.world_mut(), ()).id();
@@ -660,7 +661,7 @@ fn r1_stale_checkout_retires_the_fork_completed_after_the_view_changed() {
 
 #[test]
 fn r1_label_accepts_spaces_and_tabs_before_a_message_id() {
-    let model = MockCompletionModel::from_stream_turns([reply("Unused")]);
+    let model = Model::from_stream_turns([reply("Unused")]);
     let (mut app, _) = on(&MemoryStore::default(), &model);
     app.add_plugins(ForksPlugin);
     let root = spawn_root(app.world_mut(), ()).id();
@@ -695,7 +696,7 @@ fn leaving_a_ghost_branch_retires_only_the_untouched_unreferenced_fork() {
     use rig_core::message::Message;
     use rig_ecs::fork::Ancestor;
 
-    let model = MockCompletionModel::from_stream_turns([reply("Unused")]);
+    let model = Model::from_stream_turns([reply("Unused")]);
     let (mut app, _) = on(&MemoryStore::default(), &model);
     app.add_plugins(ForksPlugin);
     let world = app.world_mut();

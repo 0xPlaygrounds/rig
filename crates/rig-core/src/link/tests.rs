@@ -1,9 +1,64 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Wake, Waker};
 
-use super::fold::{DISCARDS, Down, Drain};
+use super::fold::{DISCARDS, Down};
 use super::*;
 
-/// What a call of the reading side is, for the loops below.
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Tail {
+    Pending,
+    Closed,
+    Eof,
+    Error,
+}
+
+struct Peer {
+    frames: usize,
+    tail: Tail,
+    polls: usize,
+}
+
+impl futures::Stream for Peer {
+    type Item = Result<Recv<u8, Sole>, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.polls += 1;
+        if self.frames > 0 {
+            self.frames -= 1;
+            return Poll::Ready(Some(Ok(Recv::Frame(Sole, 1))));
+        }
+        match self.tail {
+            Tail::Pending => Poll::Pending,
+            Tail::Closed => Poll::Ready(Some(Ok(Recv::Closed(None)))),
+            Tail::Eof => Poll::Ready(None),
+            Tail::Error => {
+                Poll::Ready(Some(Err(ProviderError::Stalled(std::time::Duration::ZERO))))
+            }
+        }
+    }
+}
+
+fn folded(frames: usize, tail: Tail) -> Folded<Spy, Peer> {
+    Folded::new(
+        Spy::default(),
+        Peer {
+            frames,
+            tail,
+            polls: 0,
+        },
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Call {
     Reads,
@@ -14,43 +69,71 @@ enum Call {
 
 const CALLS: [Call; 4] = [Call::Reads, Call::Drain, Call::Discarded, Call::Ended];
 
-/// Make `call` of `state`: the state after it, and whether it lets the stream be polled.
-fn call(state: Down, call: Call) -> (Down, bool) {
-    match call {
-        Call::Reads => (state, state.reads().is_ok()),
-        Call::Drain => {
-            let (state, drain) = state.drain();
-            (state, drain == Drain::Poll)
+/// Exercise the actual poll methods against an independent count of permitted stream polls.
+fn call(link: &mut Folded<Spy, Peer>, asked: Call, ended: bool, frames: usize) {
+    let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
+    let before = link.down.polls;
+    let expected = match asked {
+        Call::Reads | Call::Ended => {
+            link.down.frames = usize::from(matches!(asked, Call::Reads));
+            link.down.tail = Tail::Closed;
+            let read = Pin::new(&mut *link).poll_recv(cx);
+            if ended {
+                assert!(matches!(
+                    read,
+                    Poll::Ready(Err(ProviderError::Link(LinkError::Unsupported { .. })))
+                ));
+            } else if matches!(asked, Call::Reads) {
+                assert!(matches!(read, Poll::Ready(Ok(Recv::Frame(..)))));
+            } else {
+                assert!(matches!(read, Poll::Ready(Ok(Recv::Closed(_)))));
+            }
+            1
         }
-        Call::Discarded => {
-            let (state, drain) = state.discarded();
-            (state, drain == Drain::Poll)
+        Call::Drain | Call::Discarded => {
+            link.down.frames = if matches!(asked, Call::Drain) {
+                0
+            } else {
+                frames
+            };
+            link.down.tail = Tail::Pending;
+            let count = (link.down.frames + 1).min(usize::from(DISCARDS));
+            let close = Pin::new(&mut *link).poll_close(cx, None);
+            if ended {
+                assert!(matches!(close, Poll::Ready(Ok(()))));
+            } else {
+                assert!(close.is_pending());
+            }
+            count
         }
-        Call::Ended => (state.ended(), false),
-    }
+    };
+    assert_eq!(link.down.polls - before, if ended { 0 } else { expected });
+    assert_eq!(
+        link.read == Down::Ended,
+        ended || matches!(asked, Call::Ended)
+    );
 }
 
 #[test]
 fn every_state_of_the_reading_side_polls_nothing_after_its_end_and_a_drain_yields() {
-    let mut states = vec![Down::Ended];
-    states.extend((0..=u8::MAX).map(|discards| Down::Open { discards }));
-    for state in states {
+    assert_eq!(DISCARDS, 64);
+    for frames in 0..=u8::MAX {
         for asked in CALLS {
-            let (next, polls) = call(state, asked);
-            let what = format!("{state:?} {asked:?}: {next:?}, {polls}");
-            // A stream that ended is never polled, and stays ended.
-            if state == Down::Ended {
-                assert!(!polls && next == Down::Ended, "{what}");
-            }
-            // A drain that discarded its share polls no more in this poll.
-            if let (Down::Open { discards }, Call::Discarded) = (state, asked) {
-                assert_eq!(polls, discards < DISCARDS - 1, "{what}");
+            for ended in [false, true] {
+                let mut link = folded(0, Tail::Pending);
+                if ended {
+                    call(&mut link, Call::Ended, false, 0);
+                }
+                call(&mut link, asked, ended, usize::from(frames));
+                // Even after a partial drain or a yield, the next poll gets a full share.
+                call(
+                    &mut link,
+                    Call::Discarded,
+                    ended || matches!(asked, Call::Ended),
+                    1000,
+                );
             }
         }
-        // A drain counts from nothing, and settles on a stream that ended.
-        let settled = state == Down::Ended;
-        assert_eq!(state.drain().1 == Drain::Settled, settled, "{state:?}");
-        assert_eq!(state.drain().0 == Down::OPEN, !settled, "{state:?}");
     }
 }
 
@@ -59,37 +142,51 @@ fn every_sequence_of_calls_of_the_reading_side_keeps_its_two_rules() {
     // Every sequence of 7 calls: 16,384 of them.
     let depth = 7;
     for sequence in 0..CALLS.len().pow(depth) {
-        let (mut state, mut ended, mut polled) = (Down::OPEN, false, 0_usize);
+        let mut link = folded(0, Tail::Pending);
+        let mut ended = false;
         let mut digits = sequence;
         for _ in 0..depth {
             let Some(asked) = CALLS.get(digits % CALLS.len()).copied() else {
                 continue;
             };
             digits /= CALLS.len();
-            let (next, polls) = call(state, asked);
-            assert!(
-                !(ended && polls),
-                "sequence {sequence}: polled after the end"
-            );
+            call(&mut link, asked, ended, 1000);
             ended |= matches!(asked, Call::Ended);
-            polled = match asked {
-                Call::Drain => usize::from(polls),
-                Call::Discarded => polled + usize::from(polls),
-                Call::Reads | Call::Ended => polled,
-            };
-            assert!(polled <= usize::from(DISCARDS), "sequence {sequence}");
-            state = next;
         }
     }
-    // One poll of a close reads its share and no more, however long the peer sends.
-    let (mut state, mut drain) = Down::OPEN.drain();
-    let mut polled = 0;
-    while drain == Drain::Poll && polled < 1_000 {
-        polled += 1;
-        (state, drain) = state.discarded();
+}
+
+#[test]
+fn a_close_wakes_only_on_exhaustion_and_never_repolls_a_terminal_stream() {
+    for frames in 0..=u8::MAX {
+        for tail in [Tail::Pending, Tail::Closed, Tail::Eof, Tail::Error] {
+            let wakes = Arc::new(Wakes::default());
+            let waker = Waker::from(wakes.clone());
+            let cx = &mut Context::from_waker(&waker);
+            let mut link = folded(usize::from(frames), tail);
+            for n in 1..=frames / DISCARDS {
+                assert!(Pin::new(&mut link).poll_close(cx, None).is_pending());
+                assert_eq!(link.down.polls, usize::from(n * DISCARDS));
+                assert_eq!(wakes.0.load(Ordering::Relaxed), usize::from(n));
+            }
+            let close = Pin::new(&mut link).poll_close(cx, None);
+            match tail {
+                Tail::Pending => assert!(close.is_pending()),
+                Tail::Closed | Tail::Eof => assert!(matches!(close, Poll::Ready(Ok(())))),
+                Tail::Error => {
+                    assert!(matches!(close, Poll::Ready(Err(ProviderError::Stalled(_)))))
+                }
+            }
+            assert_eq!(link.down.polls, usize::from(frames) + 1);
+            assert_eq!(
+                wakes.0.load(Ordering::Relaxed),
+                usize::from(frames / DISCARDS)
+            );
+            for asked in CALLS {
+                call(&mut link, asked, !matches!(tail, Tail::Pending), 1000);
+            }
+        }
     }
-    assert_eq!((polled, drain), (usize::from(DISCARDS), Drain::Yield));
-    assert_ne!(state, Down::Ended);
 }
 
 /// What a sink was asked for, in order.

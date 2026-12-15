@@ -576,90 +576,6 @@ pub enum InputAction {
 #[derive(Component)]
 pub(crate) struct InlineKey;
 
-/// The view's own keys, as `(keys, label, action)`.
-fn built_in() -> Vec<(Keys, &'static str, InputAction)> {
-    use InputAction as Do;
-    use KeyCode as K;
-    let key = |code| Keys::from(KeyPress::key(code));
-    let ctrl = |character| Keys::from(KeyPress::ctrl(character));
-    let alt = |character| Keys::from(KeyPress::alt(character));
-    let with = |modifiers, code| Keys::from(KeyPress::new(code, modifiers));
-    let (control, meta) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
-    vec![
-        (ctrl('c'), "Clear the input; Up brings it back", Do::Clear),
-        (ctrl('d'), "Quit, on an empty input", Do::Exit),
-        (ctrl('j'), "New line", Do::NewLine),
-        (with(KeyModifiers::SHIFT, K::Enter), "New line", Do::NewLine),
-        (with(meta, K::Enter), "New line", Do::NewLine),
-        (ctrl('a'), "Start of the line", Do::LineStart),
-        (key(K::Home), "Start of the line", Do::LineStart),
-        (ctrl('e'), "End of the line", Do::LineEnd),
-        (key(K::End), "End of the line", Do::LineEnd),
-        (ctrl('b'), "Back a character", Do::Left),
-        (key(K::Left), "Back a character", Do::Left),
-        (ctrl('f'), "Forward a character", Do::Right),
-        (key(K::Right), "Forward a character", Do::Right),
-        (alt('b'), "Back a word", Do::WordLeft),
-        (with(control, K::Left), "Back a word", Do::WordLeft),
-        (with(meta, K::Left), "Back a word", Do::WordLeft),
-        (alt('f'), "Forward a word", Do::WordRight),
-        (with(control, K::Right), "Forward a word", Do::WordRight),
-        (with(meta, K::Right), "Forward a word", Do::WordRight),
-        (key(K::Backspace), "Delete back", Do::Backspace),
-        (key(K::Delete), "Delete forward", Do::Delete),
-        (ctrl('w'), "Delete the word back", Do::DeleteWordBefore),
-        (
-            with(control, K::Backspace),
-            "Delete the word back",
-            Do::DeleteWordBefore,
-        ),
-        (
-            with(meta, K::Backspace),
-            "Delete the word back",
-            Do::DeleteWordBefore,
-        ),
-        (alt('d'), "Delete the word forward", Do::DeleteWordAfter),
-        (
-            with(control, K::Delete),
-            "Delete the word forward",
-            Do::DeleteWordAfter,
-        ),
-        (
-            with(meta, K::Delete),
-            "Delete the word forward",
-            Do::DeleteWordAfter,
-        ),
-        (
-            ctrl('u'),
-            "Delete to the line's start",
-            Do::DeleteToLineStart,
-        ),
-        (ctrl('k'), "Delete to the line's end", Do::DeleteToLineEnd),
-        (ctrl('p'), "Line up, or an earlier prompt", Do::LineUp),
-        (ctrl('n'), "Line down, or a later prompt", Do::LineDown),
-        (key(K::Up), "Previous completion, line or prompt", Do::Up),
-        (key(K::Down), "Next completion, line or prompt", Do::Down),
-        (with(KeyModifiers::SHIFT, K::Up), "Scroll up", Do::ScrollUp),
-        (
-            with(KeyModifiers::SHIFT, K::Down),
-            "Scroll down",
-            Do::ScrollDown,
-        ),
-        (key(K::PageUp), "Scroll half a page up", Do::PageUp),
-        (key(K::PageDown), "Scroll half a page down", Do::PageDown),
-        (key(K::Tab), "Complete, or send after this turn", Do::Tab),
-        (key(K::Enter), "Send, or steer the running turn", Do::Send),
-        (
-            key(K::Esc),
-            "Close the completion, or stop the agent",
-            Do::Stop,
-        ),
-        (ctrl('v'), "Paste an image", Do::PasteImage),
-        (with(meta, K::Up), "Select the item above", Do::SelectUp),
-        (with(meta, K::Down), "Select the item below", Do::SelectDown),
-    ]
-}
-
 /// Spawns the view's own key bindings, in the input's scope, and Esc on
 /// the transcript, which gives the keys back to the input; the keys that
 /// answer a question shown beside the work, Alt+1 to Alt+9 and Alt+0,
@@ -667,10 +583,97 @@ fn built_in() -> Vec<(Keys, &'static str, InputAction)> {
 /// keys wins over them.
 pub(crate) fn add_built_in(app: &mut App) {
     app.init_resource::<KeyFocus>();
-    for (keys, label, action) in built_in() {
-        let binding = KeyBinding::new(keys, label).in_scope(KeyScope::Input);
-        if let Some(mut bound) = bind(app.world_mut(), binding) {
-            bound.insert(action);
+    use InputAction as Do;
+    use KeyCode as K;
+    let (key, ctrl, alt) = (KeyPress::key, KeyPress::ctrl, KeyPress::alt);
+    let control = |code| KeyPress::new(code, KeyModifiers::CONTROL);
+    let meta = |code| KeyPress::new(code, KeyModifiers::ALT);
+    let shift = |code| KeyPress::new(code, KeyModifiers::SHIFT);
+    let actions: &[(InputAction, &str, &[KeyPress])] = &[
+        (
+            Do::Clear,
+            "Clear the input; Up brings it back",
+            &[ctrl('c')],
+        ),
+        (Do::Exit, "Quit, on an empty input", &[ctrl('d')]),
+        (
+            Do::NewLine,
+            "New line",
+            &[ctrl('j'), shift(K::Enter), meta(K::Enter)],
+        ),
+        (
+            Do::LineStart,
+            "Start of the line",
+            &[ctrl('a'), key(K::Home)],
+        ),
+        (Do::LineEnd, "End of the line", &[ctrl('e'), key(K::End)]),
+        (Do::Left, "Back a character", &[ctrl('b'), key(K::Left)]),
+        (
+            Do::Right,
+            "Forward a character",
+            &[ctrl('f'), key(K::Right)],
+        ),
+        (
+            Do::WordLeft,
+            "Back a word",
+            &[alt('b'), control(K::Left), meta(K::Left)],
+        ),
+        (
+            Do::WordRight,
+            "Forward a word",
+            &[alt('f'), control(K::Right), meta(K::Right)],
+        ),
+        (Do::Backspace, "Delete back", &[key(K::Backspace)]),
+        (Do::Delete, "Delete forward", &[key(K::Delete)]),
+        (
+            Do::DeleteWordBefore,
+            "Delete the word back",
+            &[ctrl('w'), control(K::Backspace), meta(K::Backspace)],
+        ),
+        (
+            Do::DeleteWordAfter,
+            "Delete the word forward",
+            &[alt('d'), control(K::Delete), meta(K::Delete)],
+        ),
+        (
+            Do::DeleteToLineStart,
+            "Delete to the line's start",
+            &[ctrl('u')],
+        ),
+        (
+            Do::DeleteToLineEnd,
+            "Delete to the line's end",
+            &[ctrl('k')],
+        ),
+        (Do::LineUp, "Line up, or an earlier prompt", &[ctrl('p')]),
+        (Do::LineDown, "Line down, or a later prompt", &[ctrl('n')]),
+        (Do::Up, "Previous completion, line or prompt", &[key(K::Up)]),
+        (Do::Down, "Next completion, line or prompt", &[key(K::Down)]),
+        (Do::ScrollUp, "Scroll up", &[shift(K::Up)]),
+        (Do::ScrollDown, "Scroll down", &[shift(K::Down)]),
+        (Do::PageUp, "Scroll half a page up", &[key(K::PageUp)]),
+        (Do::PageDown, "Scroll half a page down", &[key(K::PageDown)]),
+        (Do::Tab, "Complete, or send after this turn", &[key(K::Tab)]),
+        (
+            Do::Send,
+            "Send, or steer the running turn",
+            &[key(K::Enter)],
+        ),
+        (
+            Do::Stop,
+            "Close the completion, or stop the agent",
+            &[key(K::Esc)],
+        ),
+        (Do::PasteImage, "Paste an image", &[ctrl('v')]),
+        (Do::SelectUp, "Select the item above", &[meta(K::Up)]),
+        (Do::SelectDown, "Select the item below", &[meta(K::Down)]),
+    ];
+    for &(action, label, keys) in actions {
+        for &key in keys {
+            let binding = KeyBinding::new(key, label).in_scope(KeyScope::Input);
+            if let Some(mut bound) = bind(app.world_mut(), binding) {
+                bound.insert(action);
+            }
         }
     }
     let back = KeyBinding::new(KeyPress::key(KeyCode::Esc), "Back to the input");
@@ -730,31 +733,34 @@ pub enum Found {
 /// check. A single key that is no character, pressed with modifiers that
 /// nothing binds, is that key alone.
 pub fn find(bindings: &[(Entity, &KeyBinding)], typed: &[KeyPress], focus: KeyScope) -> Found {
-    let scoped = |scope: KeyScope| {
-        bindings
-            .iter()
-            .filter(move |(_, binding)| binding.scope == scope)
-    };
-    let exact = |typed: &[KeyPress], scope: KeyScope| {
-        scoped(scope)
-            .filter(|(_, binding)| binding.keys.presses() == typed)
-            .map(|(entity, _)| *entity)
-            .min()
-    };
-    for scope in focus.applying() {
-        if let Some(entity) = exact(typed, scope) {
-            return Found::Binding(entity);
-        }
-        if scoped(scope).any(|(_, binding)| binding.keys.starts_with(typed)) {
-            return Found::Partial;
-        }
-    }
+    lookup(bindings.iter().copied(), typed, focus)
+}
+
+/// Resolve a slice or the live binding query in one pass. A partial match
+/// beats an exact one in a lower scope, but never in its own scope.
+pub(crate) fn lookup<'a>(
+    bindings: impl Iterator<Item = (Entity, &'a KeyBinding)>,
+    typed: &[KeyPress],
+    focus: KeyScope,
+) -> Found {
     let bare = match typed {
         [press] => press.bare(),
         _ => None,
     };
-    bare.and_then(|bare| focus.applying().find_map(|scope| exact(&[bare], scope)))
-        .map_or(Found::Nothing, Found::Binding)
+    let matches = bindings.filter_map(|(entity, binding)| {
+        let keys = binding.keys.presses();
+        let fallback = !keys.starts_with(typed);
+        if fallback && bare.is_none_or(|press| keys != [press]) {
+            return None;
+        }
+        let scope = focus.applying().position(|scope| scope == binding.scope)?;
+        Some((fallback, scope, keys.len() != typed.len(), entity))
+    });
+    match matches.min() {
+        Some((_, _, false, entity)) => Found::Binding(entity),
+        Some(_) => Found::Partial,
+        None => Found::Nothing,
+    }
 }
 
 #[cfg(test)]

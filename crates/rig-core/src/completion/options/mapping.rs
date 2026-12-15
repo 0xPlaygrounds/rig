@@ -148,6 +148,11 @@ impl Mapping {
         }
     }
 
+    /// Refuse a set option, or return [`Mapping::Nothing`] when unset.
+    pub(crate) fn refuse<T>(value: Option<T>, reason: &str) -> Mapping {
+        Self::of(value, |_| Self::unsupported(reason))
+    }
+
     /// The refusal for `reason`. Answer it only for a set option, through
     /// [`Mapping::of`] or [`Mapping::of_stop`]: an unset option answers
     /// [`Mapping::Nothing`].
@@ -168,9 +173,7 @@ impl Mapping {
     /// The answer for [`cache_mode`](super::GenerationOptions::cache_mode) of
     /// a wire whose provider has no explicit cache mode control.
     pub fn no_cache_mode(cache_mode: Option<CacheMode>) -> Mapping {
-        Mapping::of(cache_mode, |_| {
-            Mapping::unsupported("this provider has no cache mode setting")
-        })
+        Self::refuse(cache_mode, "this provider has no cache mode setting")
     }
 
     /// The answer for `reasoning` on a model that does not reason: `Off`

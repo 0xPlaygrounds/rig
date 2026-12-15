@@ -14,13 +14,8 @@ use rig::tool::{Tool, ToolOutput, ToolResult};
 use serde::Deserialize;
 use serde_json::json;
 
-/// The Gemini GenerateContent wire bound to the bundled cassette transport —
-/// what `client.completion(model)` hands back, and the model this harness
-/// drives.
-pub(crate) type BoundGenerateContent = Model<gemini::completion::GenerateContent>;
-
 pub(crate) struct GeminiAgent {
-    pub(super) model: BoundGenerateContent,
+    pub(super) model: Model<gemini::completion::GenerateContent>,
     preamble: String,
     tools: Vec<ToolDefinition>,
     tool_choice: Option<ToolChoice>,
@@ -28,7 +23,7 @@ pub(crate) struct GeminiAgent {
 
 impl GeminiAgent {
     pub(crate) fn new(
-        model: BoundGenerateContent,
+        model: Model<gemini::completion::GenerateContent>,
         preamble: impl Into<String>,
         tool_names: &[&str],
         tool_choice: Option<ToolChoice>,
@@ -214,7 +209,7 @@ pub(crate) fn execute_pending_calls(calls: Vec<PendingToolCall>) -> Vec<ToolAnsw
 
 /// One hand-driven, non-streamed model call through an explicit raw model
 /// harness. This exercises the sans-IO `AgentRun` protocol without pretending
-/// to execute a configured `Agent`, whose only execution path is `AgentRunner`.
+/// to execute a configured `Agent`, whose only execution path is `AgentBuilder<Running>`.
 pub(crate) async fn call_model(
     agent: &GeminiAgent,
     prompt: std::sync::Arc<Message>,

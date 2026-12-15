@@ -120,7 +120,9 @@ fn a_link_and_inline_html_in_a_cell_stay_in_the_table() {
 /// Shrunk columns use all the room, none past its widest cell.
 #[test]
 fn shrunk_columns_fill_the_room_within_their_widest_cells() {
-    let cell = |words: usize| vec![vec![Span::from(vec!["word"; words].join(" "))]];
+    let cell = |words: usize| super::Cell {
+        lines: vec![vec![Span::from(vec!["word"; words].join(" "))]],
+    };
     let (rows, natural) = ([vec![cell(7), cell(5), cell(9)]], [34, 24, 44]);
     assert_eq!(super::fit(&rows, &natural, 17), None);
     for room in 18..102 {

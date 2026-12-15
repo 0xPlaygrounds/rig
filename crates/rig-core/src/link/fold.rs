@@ -213,63 +213,33 @@ pub(crate) const DISCARDS: u8 = 64;
 /// The reading side of a folded link.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Down {
-    /// The stream may have more. `discards`: the inputs the close's poll in
-    /// progress read and dropped.
-    Open { discards: u8 },
+    /// The stream may have more.
+    Open,
     /// The stream gave its end, the peer's close or an error: it is not polled again.
     Ended,
 }
 
-/// What a close's drain of the stream does next.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Drain {
-    /// Poll the stream.
-    Poll,
-    /// The peer's side ended: the close settled.
-    Settled,
-    /// This poll discarded its share: wake the task and be pending.
-    Yield,
-}
-
 impl Down {
-    /// A stream nothing was read from.
-    pub(crate) const OPEN: Self = Self::Open { discards: 0 };
-
     /// Whether a read may poll the stream. One that ended is never polled.
     pub(crate) fn reads(self) -> Result<(), &'static str> {
         match self {
-            Self::Open { .. } => Ok(()),
+            Self::Open => Ok(()),
             Self::Ended => Err("a read on a folded link after its close"),
         }
     }
 
-    /// A poll of a close reached its drain: it counts from nothing.
-    pub(crate) fn drain(self) -> (Self, Drain) {
+    /// The reads available to this poll, or `None` if the close has settled.
+    pub(crate) fn drain(self) -> Option<std::ops::Range<u8>> {
         match self {
-            Self::Open { .. } => (Self::OPEN, Drain::Poll),
-            Self::Ended => (self, Drain::Settled),
-        }
-    }
-
-    /// The drain read an input and dropped it.
-    pub(crate) fn discarded(self) -> (Self, Drain) {
-        match self {
-            Self::Open { discards } => {
-                let discards = discards.saturating_add(1);
-                let next = match discards >= DISCARDS {
-                    true => Drain::Yield,
-                    false => Drain::Poll,
-                };
-                (Self::Open { discards }, next)
-            }
-            Self::Ended => (self, Drain::Settled),
+            Self::Open => Some(0..DISCARDS),
+            Self::Ended => None,
         }
     }
 
     /// The stream gave its end.
     pub(crate) fn ended(self) -> Self {
         match self {
-            Self::Open { .. } | Self::Ended => Self::Ended,
+            Self::Open | Self::Ended => Self::Ended,
         }
     }
 }

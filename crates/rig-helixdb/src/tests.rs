@@ -1,7 +1,7 @@
-use super::{HelixDB, HelixDBFilter, HelixDBVectorStore};
+use super::{HelixDB, HelixDBVectorStore};
 use rig_core::test_utils::MockEmbeddings;
 use rig_core::vector_store::VectorStoreIndex;
-use rig_core::vector_store::request::{SearchFilter, VectorSearchRequest};
+use rig_core::vector_store::request::{Filter, SearchFilter, VectorSearchRequest};
 use serde_json::json;
 
 /// Both searches must keep the same candidates for one request: the metadata
@@ -33,11 +33,8 @@ async fn id_search_keeps_the_same_candidates_as_document_search() -> anyhow::Res
         HelixDB::with_client(Some(&server.base_url()), None, None, client),
         MockEmbeddings::model(),
     );
-    let req = VectorSearchRequest::<HelixDBFilter>::builder()
-        .query("document")
-        .samples(3)
-        .filter(HelixDBFilter::eq("status", json!("active")))
-        .build();
+    let req = VectorSearchRequest::<Filter<serde_json::Value>>::new("document", 3)
+        .with_filter(Filter::eq("status", json!("active")));
 
     let documents = store.top_n::<serde_json::Value>(req.clone()).await?;
     let ids = store.top_n_ids(req).await?;

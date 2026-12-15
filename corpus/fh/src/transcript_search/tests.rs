@@ -1,5 +1,5 @@
+use rig_core::Model;
 use rig_core::conversation::CallRef;
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
@@ -120,7 +120,7 @@ fn counter(app: &mut App) -> Option<String> {
 
 #[test]
 fn finds_an_error_in_a_tool_output_counts_regex_matches_and_scrolls_back() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply(FIRST_REPLY),
         calls("c1", "shell", serde_json::json!({})),
         reply("The build failed: a name is missing."),

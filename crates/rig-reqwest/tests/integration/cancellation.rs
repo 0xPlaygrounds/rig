@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
-use rig_http::http_client::{HttpClientExt, Request, RequestBody, read_all};
+use rig_http::http_client::{HttpClientExt, Request, RequestBody};
 use rig_reqwest::ReqwestClient;
 use std::{
     io::{Read, Write},
@@ -212,7 +212,7 @@ fn dropping_a_polled_unary_body_releases_the_connection() {
     let response = block_on(client.send(request)).expect("response");
     block_on(received).expect("request reached server");
     assert!(
-        read_all(response.into_body()).now_or_never().is_none(),
+        response.into_body().read_all().now_or_never().is_none(),
         "body is pending and dropped"
     );
     assert!(
@@ -282,7 +282,7 @@ fn host_runtime_shutdown_releases_io_and_late_body_polling_returns_an_error() {
             .recv_timeout(Duration::from_secs(4))
             .expect("server finished")
     );
-    assert!(block_on(read_all(response.into_body())).is_err());
+    assert!(block_on(response.into_body().read_all()).is_err());
 }
 
 #[test]

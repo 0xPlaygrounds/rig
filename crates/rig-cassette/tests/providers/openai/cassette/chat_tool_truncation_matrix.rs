@@ -62,8 +62,6 @@ struct Observation {
     invocations: usize,
 }
 
-type SharedObservation = Arc<Mutex<Option<Observation>>>;
-
 fn cell(transport: Transport, model: Model, budget: Budget, surface: Surface) -> Cell {
     Cell {
         transport,
@@ -147,7 +145,7 @@ async fn run_agent(client: OpenAiCassette, cell: Cell) -> Observation {
         })
         .additional_params(json!({ "tool_choice": "required" }))
         .max_tokens(max_tokens(cell.budget))
-        .default_max_turns(1)
+        .max_turns(1)
         .build();
     let errors = match cell.transport {
         Transport::Streaming => {
@@ -167,7 +165,11 @@ async fn run_agent(client: OpenAiCassette, cell: Cell) -> Observation {
     }
 }
 
-async fn run_cell(client: OpenAiCassette, cell: Cell, observed: SharedObservation) -> Result<()> {
+async fn run_cell(
+    client: OpenAiCassette,
+    cell: Cell,
+    observed: Arc<Mutex<Option<Observation>>>,
+) -> Result<()> {
     let observation = match cell.surface {
         Surface::Agent => run_agent(client, cell).await,
     };
@@ -218,7 +220,7 @@ fn recorded_finish_and_arguments(scenario: &str, transport: Transport) -> (Strin
     }
 }
 
-fn assert_cell(scenario: &str, cell: Cell, observed: SharedObservation) {
+fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
     let request = recorded_request(scenario);
     assert_eq!(
         request["model"],
@@ -299,7 +301,7 @@ fn assert_cell(scenario: &str, cell: Cell, observed: SharedObservation) {
     }
 }
 
-async fn execute(scenario: &'static str, cell: Cell, observed: SharedObservation) {
+async fn execute(scenario: &'static str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
     assert_cell(scenario, cell, observed);
 }
 
@@ -315,7 +317,7 @@ async fn streaming_gpt4o_low_agent() -> Result<()> {
         Budget::Low,
         Surface::Agent,
     );
-    let o = SharedObservation::default();
+    let o = Arc::new(Mutex::new(None));
     with_openai_cassette_result("chat_tool_truncation_matrix/streaming_gpt4o_low_agent", {
         let o = Arc::clone(&o);
         move |x| run_cell(x, c, o)

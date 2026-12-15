@@ -14,6 +14,8 @@
 //! wire to a [`driver::Transport`]; a [`DynModel`] is a model erased to
 //! its operation, for consumers that store one. Companion crates supply
 //! transports, agent runtimes, and external storage integrations.
+//! [`tool::Review`] checks local decisions against cancellation and a deadline
+//! on the caller's [`session::Clock`].
 //!
 //! `rig-core` does not force serde_json's `preserve_order` or `float_roundtrip`.
 //! Without them, schema properties and JSON text in prompts, embeddings and
@@ -62,7 +64,6 @@ pub mod kit;
 pub mod link;
 pub mod live;
 pub mod loaders;
-pub mod markers;
 pub mod model;
 pub use rig_http::observer;
 pub mod operation;
@@ -130,6 +131,13 @@ pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+// Core forwards TLS to its direct dependency. It must be the same crate
+// instance that rig-http uses to open sockets, even after publication.
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+const _: fn(
+    tokio_tungstenite::WebSocketStream<()>,
+) -> rig_http::tungstenite::tokio_tungstenite::WebSocketStream<()> = std::convert::identity;
+
 // Native runtime values must retain their thread-safety bounds.
 #[cfg(not(target_family = "wasm"))]
 const _: fn() = || {
@@ -144,5 +152,5 @@ const _: fn() = || {
     assert_send_sync_static::<http_client::DynHttpClient>();
     // A live stream is owned by one poller: `Send` so it can move to a worker,
     // not `Sync`.
-    assert_send_static::<streaming::CompletionStream>();
+    assert_send_static::<streaming::Streamed<operation::Completion>>();
 };

@@ -53,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
 
     let agent = AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_5_4_MINI))
         .preamble("Answer with the help of the MCP server's tools.")
-        .dynamic_tools(tools)
+        .tools(tools)
         .build();
     let answer = agent.prompt(prompt).max_turns(5).await?.output();
     println!("{answer}");

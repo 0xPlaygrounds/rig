@@ -3,7 +3,32 @@ use std::time::Duration;
 
 use bevy_ecs::prelude::*;
 
-use super::{Settled, end_open};
+use super::{
+    Admitted, Due, IncomingMessages, ModelCalls, PluginEffects, ReadyToSettle, ReadyToStart,
+    Settled, ToolCalls, Waiting, end_open,
+};
+
+#[test]
+fn stage_filters_keep_exact_query_lengths() {
+    fn check<F: bevy_ecs::query::ArchetypeFilter>(world: &mut World, expected: usize) {
+        let mut query = world.query_filtered::<Entity, F>();
+        let matches = query.iter(world);
+        assert_eq!(matches.len(), expected);
+        assert_eq!(matches.count(), expected);
+    }
+
+    let mut world = World::new();
+    world.spawn(Admitted);
+    world.spawn((Admitted, Waiting));
+    world.spawn((Admitted, Settled));
+    check::<ReadyToStart>(&mut world, 1);
+    check::<ReadyToSettle>(&mut world, 0);
+    check::<ToolCalls>(&mut world, 0);
+    check::<ModelCalls>(&mut world, 0);
+    check::<IncomingMessages>(&mut world, 0);
+    check::<PluginEffects>(&mut world, 0);
+    check::<Due>(&mut world, 0);
+}
 
 #[test]
 fn ending_a_child_settled_since_its_parent_settled_keeps_it() {

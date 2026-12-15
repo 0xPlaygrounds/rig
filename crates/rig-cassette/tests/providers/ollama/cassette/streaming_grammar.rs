@@ -19,6 +19,7 @@ use futures::StreamExt;
 use rig::completion::CompletionResponse;
 use rig::completion::FinishReason;
 use rig::message::{AssistantContent, Reasoning, ToolCall};
+use rig::operation::Completion;
 use rig::streaming::Item;
 use rig::streaming::StreamEvent;
 
@@ -37,7 +38,7 @@ struct StreamRun {
     response: Option<CompletionResponse>,
 }
 
-async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> StreamRun {
+async fn drain_stream(mut stream: rig::streaming::Streamed<Completion>) -> StreamRun {
     let mut run = StreamRun {
         text: String::new(),
         reasoning_blocks: Vec::new(),

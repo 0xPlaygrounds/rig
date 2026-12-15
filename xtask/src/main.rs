@@ -76,8 +76,7 @@ usage: cargo xtask <task>
 
 tasks:
   verify --affected --base REF
-                              run every check the change selects: the tests of
-                              each package that can observe it (before every push)
+                              run selected checks for optional local debugging
   verify --plan --base REF|--full
                               print the plan CI's jobs run (`plan=` and `jobs=`)
   verify --job ID             run one CI job's checks from the plan in RIG_CI_PLAN

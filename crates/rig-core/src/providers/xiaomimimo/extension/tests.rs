@@ -20,7 +20,8 @@ async fn extras_from_a_built_reply() {
         "url_citation": {"url": "https://www.rust-lang.org", "title": "Rust"}
     });
     let reply = reply_of(
-        OpenAIConfig::with_key(&XIAOMIMIMO, "key").chat(crate::providers::xiaomimimo::MIMO_V2_5),
+        OpenAIConfig::with_key(&XIAOMIMIMO, "key")
+            .chat(crate::providers::xiaomimimo::MIMO_V2_6_FLASH),
         chat_reply(json!({"choices": [{"message": {"annotations": [annotation.clone()]}}]})),
     )
     .await;

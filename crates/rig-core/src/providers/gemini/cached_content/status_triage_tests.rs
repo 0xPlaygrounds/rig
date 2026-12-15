@@ -17,7 +17,7 @@ use crate::test_utils::{MockHttpResponse, SequencedHttpClient};
 /// request with `response` and nothing after it.
 fn caches(response: MockHttpResponse) -> crate::driver::Model<CachedContents, SequencedHttpClient> {
     crate::driver::Model::new(
-        crate::providers::gemini::GeminiConfig::new("test-key").cached_contents(),
+        CachedContents::new(crate::providers::gemini::GeminiConfig::new("test-key")),
         SequencedHttpClient::new(vec![response]),
     )
 }

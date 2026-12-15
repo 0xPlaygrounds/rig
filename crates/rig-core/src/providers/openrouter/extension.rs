@@ -23,7 +23,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
+use crate::completion::{
+    MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
+};
 
 /// OpenRouter's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,6 +38,7 @@ impl ProviderExtension for OpenRouterExt {
 /// The keys OpenRouter takes, on every route.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenRouterShared(());
+const KEYS: Schema<OpenRouterShared> = Schema::new(OpenRouterShared(()));
 
 impl Supports<OpenRouterShared> for OpenRouterExt {
     const SECTION: &'static str = SHARED;
@@ -47,39 +50,37 @@ impl OptionSchema for OpenRouterShared {
 
 /// `provider`: which upstream providers may serve the request, and in what
 /// order.
-pub const PROVIDER: Opt<OpenRouterShared, ProviderPreferences> =
-    Opt::new(OpenRouterShared(()), &["provider"]);
+pub const PROVIDER: OptionKey<Schema<OpenRouterShared>, ProviderPreferences> =
+    KEYS.option(&["provider"]);
 /// `models`: the models tried after the request's own, in order.
-pub const MODELS: Opt<OpenRouterShared, ModelFallbacks> =
-    Opt::new(OpenRouterShared(()), &["models"]);
+pub const MODELS: OptionKey<Schema<OpenRouterShared>, ModelFallbacks> = KEYS.option(&["models"]);
 /// `plugins`: plugins such as `{"id": "web"}`.
-pub const PLUGINS: Opt<OpenRouterShared, Vec<Value>> = Opt::new(OpenRouterShared(()), &["plugins"]);
+pub const PLUGINS: OptionKey<Schema<OpenRouterShared>, Vec<Value>> = KEYS.option(&["plugins"]);
 /// `session_id`: groups requests into one session in OpenRouter's logs.
-pub const SESSION_ID: Opt<OpenRouterShared, String> =
-    Opt::new(OpenRouterShared(()), &["session_id"]);
+pub const SESSION_ID: OptionKey<Schema<OpenRouterShared>, String> = KEYS.option(&["session_id"]);
 /// `metadata`: string pairs attached to the request.
-pub const METADATA: MapOpt<OpenRouterShared, String, String> =
-    MapOpt::new(OpenRouterShared(()), &["metadata"]);
+pub const METADATA: MapOptionKey<Schema<OpenRouterShared>, String, String> =
+    KEYS.map(&["metadata"]);
 /// `reasoning.exclude`: reason, but leave the reasoning out of the reply.
 /// Sent beside the effort or budget the generation options map.
-pub const REASONING_EXCLUDE: Opt<OpenRouterShared, bool> =
-    Opt::new(OpenRouterShared(()), &["reasoning", "exclude"]);
+pub const REASONING_EXCLUDE: OptionKey<Schema<OpenRouterShared>, bool> =
+    KEYS.option(&["reasoning", "exclude"]);
 /// `reasoning.summary`: how much of the reasoning the reply summarizes.
-pub const REASONING_SUMMARY: Opt<OpenRouterShared, ReasoningSummary> =
-    Opt::new(OpenRouterShared(()), &["reasoning", "summary"]);
+pub const REASONING_SUMMARY: OptionKey<Schema<OpenRouterShared>, ReasoningSummary> =
+    KEYS.option(&["reasoning", "summary"]);
 /// `top_k`: sample from the `k` most likely tokens.
-pub const TOP_K: Opt<OpenRouterShared, u32> = Opt::new(OpenRouterShared(()), &["top_k"]);
+pub const TOP_K: OptionKey<Schema<OpenRouterShared>, u32> = KEYS.option(&["top_k"]);
 /// `min_p`: the minimum probability of a token, relative to the most likely
 /// one.
-pub const MIN_P: Opt<OpenRouterShared, f64> = Opt::new(OpenRouterShared(()), &["min_p"]);
+pub const MIN_P: OptionKey<Schema<OpenRouterShared>, f64> = KEYS.option(&["min_p"]);
 /// `top_a`: top-a sampling.
-pub const TOP_A: Opt<OpenRouterShared, f64> = Opt::new(OpenRouterShared(()), &["top_a"]);
+pub const TOP_A: OptionKey<Schema<OpenRouterShared>, f64> = KEYS.option(&["top_a"]);
 /// `repetition_penalty`: penalizes tokens already in the prompt and the
 /// output.
-pub const REPETITION_PENALTY: Opt<OpenRouterShared, f64> =
-    Opt::new(OpenRouterShared(()), &["repetition_penalty"]);
+pub const REPETITION_PENALTY: OptionKey<Schema<OpenRouterShared>, f64> =
+    KEYS.option(&["repetition_penalty"]);
 /// `user`: a stable id of the end user.
-pub const USER: Opt<OpenRouterShared, String> = Opt::new(OpenRouterShared(()), &["user"]);
+pub const USER: OptionKey<Schema<OpenRouterShared>, String> = KEYS.option(&["user"]);
 
 /// How much of the reasoning a reply summarizes.
 #[non_exhaustive]
@@ -520,9 +521,10 @@ impl ProviderPreferences {
 /// The reply keys OpenRouter returns on Chat Completions only.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenRouterChat(());
+const CHAT: Schema<OpenRouterChat> = Schema::new(OpenRouterChat(()));
 
 impl Supports<OpenRouterChat> for OpenRouterExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
 }
 
 impl OptionSchema for OpenRouterChat {
@@ -534,7 +536,7 @@ impl OptionSchema for OpenRouterChat {
 pub struct OpenRouterResponses(());
 
 impl Supports<OpenRouterResponses> for OpenRouterExt {
-    const SECTION: &'static str = "openai.responses";
+    const SECTION: &'static str = crate::providers::openai::extension::RESPONSES_API;
 }
 
 impl OptionSchema for OpenRouterResponses {
@@ -546,54 +548,47 @@ impl OptionSchema for OpenRouterResponses {
 pub mod reply {
     use serde_json::{Map, Value};
 
-    use super::{OpenRouterChat, OpenRouterResponses, OpenRouterShared};
-    use crate::completion::Extra;
+    use super::{CHAT, KEYS, OpenRouterChat, OpenRouterResponses, OpenRouterShared};
+    use crate::completion::{ExtraKey, Schema};
 
     /// `provider`: the upstream provider that served the request.
-    pub const PROVIDER: Extra<OpenRouterShared, String> =
-        Extra::new(OpenRouterShared(()), &["provider"]);
+    pub const PROVIDER: ExtraKey<Schema<OpenRouterShared>, String> = KEYS.extra(&["provider"]);
     /// The first choice's `native_finish_reason` on Chat: the upstream
     /// provider's own finish reason.
-    pub const NATIVE_FINISH_REASON: Extra<OpenRouterChat, String> = Extra::new(
-        OpenRouterChat(()),
-        &["choices", "0", "native_finish_reason"],
-    );
+    pub const NATIVE_FINISH_REASON: ExtraKey<Schema<OpenRouterChat>, String> =
+        CHAT.extra(&["choices", "0", "native_finish_reason"]);
     /// `service_tier`: the service tier that served the request.
-    pub const SERVICE_TIER: Extra<OpenRouterShared, String> =
-        Extra::new(OpenRouterShared(()), &["service_tier"]);
+    pub const SERVICE_TIER: ExtraKey<Schema<OpenRouterShared>, String> =
+        KEYS.extra(&["service_tier"]);
     /// `system_fingerprint` on Chat: the upstream backend's fingerprint.
-    pub const SYSTEM_FINGERPRINT: Extra<OpenRouterChat, String> =
-        Extra::new(OpenRouterChat(()), &["system_fingerprint"]);
+    pub const SYSTEM_FINGERPRINT: ExtraKey<Schema<OpenRouterChat>, String> =
+        CHAT.extra(&["system_fingerprint"]);
     /// `usage.cost`: the request's cost in credits.
-    pub const COST: Extra<OpenRouterShared, f64> =
-        Extra::new(OpenRouterShared(()), &["usage", "cost"]);
+    pub const COST: ExtraKey<Schema<OpenRouterShared>, f64> = KEYS.extra(&["usage", "cost"]);
     /// `usage.cost_details`: the cost broken down by upstream charge, keyed
     /// as each route spells them.
-    pub const COST_DETAILS: Extra<OpenRouterShared, Map<String, Value>> =
-        Extra::new(OpenRouterShared(()), &["usage", "cost_details"]);
+    pub const COST_DETAILS: ExtraKey<Schema<OpenRouterShared>, Map<String, Value>> =
+        KEYS.extra(&["usage", "cost_details"]);
     /// `usage.is_byok`: whether the request ran on the caller's own
     /// provider key.
-    pub const IS_BYOK: Extra<OpenRouterShared, bool> =
-        Extra::new(OpenRouterShared(()), &["usage", "is_byok"]);
+    pub const IS_BYOK: ExtraKey<Schema<OpenRouterShared>, bool> = KEYS.extra(&["usage", "is_byok"]);
     /// `usage.prompt_tokens_details` on Chat.
-    pub const PROMPT_TOKENS_DETAILS: Extra<OpenRouterChat, Value> =
-        Extra::new(OpenRouterChat(()), &["usage", "prompt_tokens_details"]);
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<Schema<OpenRouterChat>, Value> =
+        CHAT.extra(&["usage", "prompt_tokens_details"]);
     /// `usage.input_tokens_details` on Responses.
-    pub const INPUT_TOKENS_DETAILS: Extra<OpenRouterResponses, Value> =
-        Extra::new(OpenRouterResponses(()), &["usage", "input_tokens_details"]);
+    pub const INPUT_TOKENS_DETAILS: ExtraKey<Schema<OpenRouterResponses>, Value> =
+        Schema::new(OpenRouterResponses(())).extra(&["usage", "input_tokens_details"]);
     /// `usage.server_tool_use_details` on Chat: server tool usage, such as
     /// web searches.
-    pub const SERVER_TOOL_USE_DETAILS: Extra<OpenRouterChat, Value> =
-        Extra::new(OpenRouterChat(()), &["usage", "server_tool_use_details"]);
+    pub const SERVER_TOOL_USE_DETAILS: ExtraKey<Schema<OpenRouterChat>, Value> =
+        CHAT.extra(&["usage", "server_tool_use_details"]);
     /// `openrouter_metadata` on Chat: OpenRouter's routing metadata.
-    pub const OPENROUTER_METADATA: Extra<OpenRouterChat, Value> =
-        Extra::new(OpenRouterChat(()), &["openrouter_metadata"]);
+    pub const OPENROUTER_METADATA: ExtraKey<Schema<OpenRouterChat>, Value> =
+        CHAT.extra(&["openrouter_metadata"]);
     /// The first choice's `message.annotations` on Chat, such as URL
     /// citations.
-    pub const ANNOTATIONS: Extra<OpenRouterChat, Vec<Value>> = Extra::new(
-        OpenRouterChat(()),
-        &["choices", "0", "message", "annotations"],
-    );
+    pub const ANNOTATIONS: ExtraKey<Schema<OpenRouterChat>, Vec<Value>> =
+        CHAT.extra(&["choices", "0", "message", "annotations"]);
 }
 
 #[cfg(test)]

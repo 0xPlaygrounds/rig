@@ -8,10 +8,12 @@
 
 use futures::StreamExt;
 use rig::agent::MultiTurnStreamItem;
+use rig::completion::PromptError;
 use rig::effect::{EffectFamily, EffectKind};
 use rig::message::ToolChoice;
 use rig::providers::anthropic::completion::CLAUDE_SONNET_4_6;
 use rig::run::OutputMode;
+use rig::wasm_compat::WasmBoxedStream;
 use rig_cassette::agent::AgentReplayExt;
 
 use super::super::support::with_anthropic_cassette;
@@ -58,7 +60,9 @@ pub(super) fn tool_names(request: &rig::completion::CompletionRequest) -> Vec<&s
         .collect()
 }
 
-async fn final_output(stream: &mut rig::agent::StreamingResult) -> String {
+async fn final_output(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> String {
     let mut output = None;
     while let Some(item) = stream.next().await {
         if let MultiTurnStreamItem::FinalResponse(response) = item.expect("the stream yields") {

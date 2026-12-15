@@ -8,7 +8,7 @@ use std::task::Poll;
 use futures::executor::block_on;
 
 use super::*;
-use crate::http_client::{self, BoxedStream, Request, Response};
+use crate::http_client::{self, Error, Request, Response, ResponseBody};
 use crate::wasm_compat::WasmCompatSend;
 
 #[derive(Clone)]
@@ -40,7 +40,7 @@ impl HttpClientExt for Scripted {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         let mut chunks = self.chunks.clone().into_iter();
         let polls = self.polls.clone();
@@ -56,7 +56,7 @@ impl HttpClientExt for Scripted {
                     "request recorder poisoned",
                 )));
             }
-            let body: http_client::BoxedStream = Box::pin(futures::stream::poll_fn(move |_| {
+            let body = ResponseBody::stream(futures::stream::poll_fn(move |_| {
                 polls.fetch_add(1, Ordering::SeqCst);
                 match chunks.next() {
                     Some(chunk) => Poll::Ready(Some(Ok(chunk))),
@@ -345,11 +345,11 @@ impl HttpClientExt for CutShort {
     fn send(
         &self,
         _request: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         let partial = (!self.0.is_empty()).then_some(Ok(Bytes::from_static(self.0)));
         let reset = http_client::Error::transient(std::io::Error::other("connection reset"));
-        let body: BoxedStream = Box::pin(futures::stream::iter(
+        let body = ResponseBody::stream(futures::stream::iter(
             partial.into_iter().chain([Err(reset)]),
         ));
         let response = Response::builder()

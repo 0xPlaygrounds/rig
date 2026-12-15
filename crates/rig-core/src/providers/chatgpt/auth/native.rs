@@ -315,11 +315,7 @@ impl Authenticator {
                 _ => result,
             });
         }
-        self.0
-            .store
-            .delete(STORE_KEY)
-            .await
-            .map_err(AuthError::Store)?;
+        self.0.store.delete(STORE_KEY).await?;
         self.0.remembered.forget();
         Ok(match revoked {
             Some(revoked) => SignedOut::Forgotten { revoked },

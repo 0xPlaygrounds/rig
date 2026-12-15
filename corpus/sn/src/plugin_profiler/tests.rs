@@ -1,6 +1,6 @@
 use std::sync::mpsc::{Receiver, channel};
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::clock::ClockPlugin;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::load;
@@ -187,7 +187,7 @@ const HERE: &str = "corpus-sn-plugin-profiler";
 #[test]
 fn names_the_plugin_that_holds_up_turns() {
     let reads = |id: &str| calls(id, "read", serde_json::json!({ "path": "a.txt" }));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reads("r1"),
         reply("one"),
         reads("r2"),

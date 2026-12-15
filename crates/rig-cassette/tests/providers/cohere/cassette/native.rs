@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 
 use futures::StreamExt;
-use rig::completion::{CompletionRequest, CompletionResponse, Cost, Document, ExtraKey, Message};
+use rig::completion::{
+    CompletionRequest, CompletionResponse, Cost, Document, ExtraKey, KeyTarget, Message,
+};
 use rig::message::{AssistantContent, Source, SourceLocation, ToolResultContent, UserContent};
 use rig::providers::cohere::NativeChat;
 use rig::providers::cohere::extension::reply;
@@ -249,7 +251,7 @@ async fn a_streamed_tool_plan_and_call_replay_natively() {
 }
 
 /// The value `key` reads from `response`, a Cohere reply.
-fn read<K: ExtraKey>(response: &CompletionResponse, key: K) -> Option<K::Value> {
+fn read<V>(response: &CompletionResponse, key: ExtraKey<impl KeyTarget, V>) -> Option<V> {
     response.extra(key).expect("the field reads")
 }
 

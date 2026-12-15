@@ -5,10 +5,6 @@
 //! let future: WasmBoxedFuture<'_, u32> = Box::pin(async { 42 });
 //! ```
 
-use std::pin::Pin;
-
-use futures::Stream;
-
 // Browser markers assume single-threaded execution; atomics would invalidate
 // that assumption. Relaxed bounds do not make non-Send handlers thread-safe.
 #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
@@ -69,19 +65,19 @@ impl<T> WasmCompatSync for T {}
 
 #[cfg(not(target_family = "wasm"))]
 /// Boxed future with `Send` on the same targets as [`WasmCompatSend`].
-pub type WasmBoxedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub use futures::future::BoxFuture as WasmBoxedFuture;
 
 #[cfg(target_family = "wasm")]
 /// Boxed future type without `Send`, on browser wasm.
-pub type WasmBoxedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+pub use futures::future::LocalBoxFuture as WasmBoxedFuture;
 
 #[cfg(not(target_family = "wasm"))]
 /// Boxed stream with `Send` on the same targets as [`WasmCompatSend`].
-pub type WasmBoxedStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
+pub use futures::stream::BoxStream as WasmBoxedStream;
 
 #[cfg(target_family = "wasm")]
 /// Boxed stream type without `Send`, on browser wasm.
-pub type WasmBoxedStream<'a, T> = Pin<Box<dyn Stream<Item = T> + 'a>>;
+pub use futures::stream::LocalBoxStream as WasmBoxedStream;
 
 /// Error returned by [`timeout`] when the future does not complete in time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

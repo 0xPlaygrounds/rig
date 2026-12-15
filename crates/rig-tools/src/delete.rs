@@ -7,7 +7,6 @@ use rig_core::tool::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::blocking;
 use crate::fs::{Previous, io_error};
 use crate::workspace::{Root, Stat};
 
@@ -50,10 +49,7 @@ impl Tool for Delete {
     }
 
     fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations::default()
-            .with_destructive(true)
-            .with_idempotent(false)
-            .with_open_world(false)
+        crate::changing(false)
     }
 
     fn footprint(&self, args: &DeleteArgs) -> Touches {
@@ -65,14 +61,11 @@ impl Tool for Delete {
         context: &mut ToolContext,
         args: DeleteArgs,
     ) -> Result<String, ToolExecutionError> {
-        let resolved = self.root.place(&args.path)?;
-        let workspace = self.root.workspace.clone();
-        let change = blocking(move || {
+        let (workspace, resolved) = self.root.plan(&args.path)?;
+        let change = crate::blocking(move || {
             let path = resolved.to_string_lossy();
-            match workspace
-                .stat(&resolved)
-                .map_err(|error| io_error(&path, error))?
-            {
+            let failed = |error| io_error(&path, error);
+            match workspace.stat(&resolved).map_err(failed)? {
                 Stat::File { .. } => {}
                 Stat::Missing => {
                     return Err(ToolExecutionError::not_found(format!(
@@ -86,14 +79,12 @@ impl Tool for Delete {
                 }
             }
             let previous = workspace.previous(&resolved).unwrap_or_default();
-            workspace
-                .remove(&resolved)
-                .map_err(|error| io_error(&path, error))?;
+            workspace.remove(&resolved).map_err(failed)?;
             Ok(Previous::change(Some(previous), &path, None))
         })
         .await?;
-        context.insert_result(FilesChanged(vec![change]))?;
-        Ok(format!("Deleted {}.", args.path))
+        let output = format!("Deleted {}.", args.path);
+        crate::publish(context, output, FilesChanged(vec![change]), None)
     }
 }
 

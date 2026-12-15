@@ -115,11 +115,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let index = neo4j_client.get_index(model, INDEX_NAME).await?;
 
     let query = "a historical movie on quebec";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(5)
-        .filter(SearchFilter::gt("year", 1990.into()))
-        .build();
+    let req = VectorSearchRequest::new(query, 5).with_filter(SearchFilter::gt("year", 1990.into()));
 
     // Query the index
     let results = index
@@ -137,10 +133,7 @@ async fn main() -> Result<(), anyhow::Error> {
     println!("{:#}", display::SearchResults(&results));
 
     let query = "What is a linglingdong?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     let id_results = index.top_n_ids(req).await?.into_iter().collect::<Vec<_>>();
 

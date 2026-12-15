@@ -29,10 +29,10 @@
 //! as after its call was stopped, spent nothing. With a
 //! [`budget`](crate::budget), a child is started with what is left of it.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -210,19 +210,15 @@ fn drain(reported: &Reported, commands: &mut Commands) -> u64 {
             Heard::Spent(spent) => commands.trigger(spent),
             Heard::Ended { known } => {
                 unknowns += u64::from(!known);
-                settle(&reported.unsettled);
+                let fewer = |count: u64| count.checked_sub(1);
+                reported
+                    .unsettled
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, fewer)
+                    .ok();
             }
         }
     }
     unknowns
-}
-
-/// One child fewer that has not settled what it spent.
-fn settle(unsettled: &AtomicU64) {
-    let fewer = |count: u64| count.checked_sub(1);
-    unsettled
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, fewer)
-        .ok();
 }
 
 /// The tools a child has: those registered as the app started.
@@ -271,9 +267,6 @@ struct Args {
 /// The lines of a failed child's stderr its failure quotes, its last.
 const STDERR_LINES: usize = 5;
 
-/// A child's task, and its arguments and directory.
-type Planned = (String, (Vec<OsString>, PathBuf));
-
 /// What the caller lends its helpers: its model, and its access to the
 /// tools a helper may have.
 struct Lent {
@@ -284,14 +277,14 @@ struct Lent {
 }
 
 impl Lent {
-    /// The arguments and directory of `job`'s child, or why it cannot run.
+    /// The flags and directory of `job`'s child. The runner supplies the task text.
     fn child(&self, job: &Job) -> Result<(Vec<OsString>, PathBuf), String> {
         let lendable = self.lendable.iter().map(String::as_str);
-        let tools: Vec<String> = match &job.tools {
+        let tools = match &job.tools {
             None => lendable
                 .filter(|tool| *tool != HELPER && self.access.allows(tool))
-                .map(str::to_owned)
-                .collect(),
+                .collect::<Vec<_>>()
+                .join(","),
             Some(asked) => {
                 let granted = self.access.grant(asked, lendable);
                 let granted = granted.map_err(|refused| refused.to_string())?;
@@ -301,7 +294,7 @@ impl Lent {
                         "`{tool}` is not one of this run's tools (`--tools`)"
                     ));
                 }
-                granted.names().unwrap_or_default().to_vec()
+                granted.names().unwrap_or_default().join(",")
             }
         };
         let dir = Local.join(&self.base, Path::new(job.dir.as_deref().unwrap_or(".")));
@@ -317,13 +310,11 @@ impl Lent {
             return Err(format!("{} is outside your directory", dir.display()));
         }
         let mut args: Vec<OsString> = vec!["-p".into(), "--json".into()];
-        args.extend(
-            self.model
-                .as_ref()
-                .map(|model| format!("--model={model}").into()),
-        );
-        args.push(format!("--tools={}", tools.join(",")).into());
-        args.extend(["--".into(), job.task.clone().into()]);
+        if let Some(model) = &self.model {
+            args.push(format!("--model={model}").into());
+        }
+        args.push(format!("--tools={tools}").into());
+        args.push("--".into());
         Ok((args, dir))
     }
 }
@@ -358,35 +349,28 @@ fn start(
     };
     let args = called.args.clone();
     let top_scoped = args.dir.is_some() || args.tools.is_some();
-    let (chain, jobs) = match (args.task, args.tasks, args.chain) {
-        (Some(task), None, None) => (
-            false,
-            Ok(vec![Job {
-                task,
-                dir: args.dir,
-                tools: args.tools,
-            }]),
+    let chain = args.chain.is_some();
+    let jobs = match (args.task, args.tasks, args.chain) {
+        (Some(task), None, None) => Ok(vec![Job {
+            task,
+            dir: args.dir,
+            tools: args.tools,
+        }]),
+        (None, Some(_), None) | (None, None, Some(_)) if top_scoped => Err(
+            "`dir` and `tools` only apply to `task`; set them on each entry of `tasks` or `chain`"
+                .to_owned(),
         ),
-        (None, Some(_), None) | (None, None, Some(_)) if top_scoped => (
-            false,
-            Err(
-                "`dir` and `tools` only apply to `task`; set them on each entry of `tasks` or \
-                 `chain`"
-                    .to_owned(),
-            ),
-        ),
-        (None, Some(jobs), None) if !jobs.is_empty() => (false, Ok(jobs)),
-        (None, None, Some(jobs)) if !jobs.is_empty() => (true, Ok(jobs)),
-        _ => (
-            false,
-            Err("give one of `task`, `tasks` or `chain`".to_owned()),
-        ),
+        (None, Some(jobs), None) | (None, None, Some(jobs)) if !jobs.is_empty() => Ok(jobs),
+        _ => Err("give one of `task`, `tasks` or `chain`".to_owned()),
     };
     let timeout = timeout(args.timeout, set.timeout_secs);
-    let planned: Result<Vec<Planned>, String> = jobs.and_then(|jobs| {
+    let planned: Result<Vec<_>, String> = jobs.and_then(|jobs| {
         timeout.as_ref().map_err(Clone::clone)?;
-        jobs.iter()
-            .map(|job| Ok((job.task.clone(), lent.child(job)?)))
+        jobs.into_iter()
+            .map(|job| {
+                let (args, dir) = lent.child(&job)?;
+                Ok((job.task, args, dir))
+            })
             .collect()
     });
     let mut launcher = processes.launcher();
@@ -495,20 +479,18 @@ impl Reports {
     }
 }
 
-/// How a child ended: its answer or why it has none, and a note of its
-/// session and cost.
-type Report = (Result<String, String>, String);
-
 impl Runner {
     /// The call's result text, or why it failed.
-    fn run(&self, chain: bool, jobs: Vec<Planned>) -> Result<String, String> {
+    fn run(
+        &self,
+        chain: bool,
+        jobs: Vec<(String, Vec<OsString>, PathBuf)>,
+    ) -> Result<String, String> {
         if chain {
             let (mut previous, mut notes) = (String::new(), String::new());
-            for (step, (task, (mut args, dir))) in jobs.into_iter().enumerate() {
-                if let Some(last) = args.last_mut() {
-                    *last = task.replace("{previous}", &previous).into();
-                }
-                let (answer, note) = self.child(&args, &dir);
+            for (step, (task, args, dir)) in jobs.into_iter().enumerate() {
+                let task = task.replace("{previous}", &previous);
+                let (answer, note) = self.child(&task, &args, &dir);
                 notes.push_str(&note);
                 previous =
                     answer.map_err(|why| format!("step {} failed: {why}{notes}", step + 1))?;
@@ -518,45 +500,39 @@ impl Runner {
         // The call's, so a stop reaches the children of every thread.
         let call = Scope::current().unwrap_or_default();
         // `at_once` threads each take the next task until none is left.
-        let next = AtomicUsize::new(0);
-        let done: Vec<Mutex<Option<Report>>> = jobs.iter().map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
-            let mut workers = Vec::new();
-            for _ in 0..self.at_once.get().min(jobs.len()) {
-                let (call, next, done, jobs) = (&call, &next, &done, &jobs);
-                let worker = move || loop {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
-                    let (Some((_, (args, dir))), Some(slot)) = (jobs.get(at), done.get(at)) else {
-                        break;
-                    };
-                    let report = call.enter(|| self.child(args, dir));
-                    if let Ok(mut slot) = slot.lock() {
-                        *slot = Some(report);
+        let mut done = vec![None; jobs.len()];
+        {
+            let queue = Mutex::new(jobs.iter().zip(&mut done));
+            // Release the queue before running the child. Each job owns its result slot.
+            let next = || queue.lock().ok()?.next();
+            std::thread::scope(|scope| {
+                let worker = || {
+                    while let Some(((task, args, dir), slot)) = next() {
+                        *slot = Some(call.enter(|| self.child(task, args, dir)));
                     }
                 };
-                workers.extend(std::thread::Builder::new().spawn_scoped(scope, worker).ok());
-            }
-            // Joined, so a task's crash fails only that task.
-            for worker in workers {
-                worker.join().ok();
-            }
-        });
-        let reports: Vec<Report> = (done.into_iter())
-            .map(|slot| slot.into_inner().ok().flatten())
-            .map(|report| {
-                let crashed = "its thread crashed or could not start".to_owned();
-                report.unwrap_or_else(|| (Err(crashed), String::new()))
-            })
-            .collect();
-        if let [(answer, note)] = reports.as_slice() {
-            return answer
-                .clone()
-                .map(|text| text + note)
-                .map_err(|why| why + note);
+                let workers: Vec<_> = (0..self.at_once.get().min(jobs.len()))
+                    .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok())
+                    .collect();
+                // Joined, so a task's crash fails only that task.
+                for worker in workers {
+                    worker.join().ok();
+                }
+            });
         }
-        let answered = reports.iter().filter(|(answer, _)| answer.is_ok()).count();
-        let mut text = format!("{answered} of {} helpers answered.", reports.len());
-        for (index, ((task, _), (answer, note))) in jobs.iter().zip(&reports).enumerate() {
+        let crashed = || {
+            let why = "its thread crashed or could not start".to_owned();
+            (Err(why), String::new())
+        };
+        if let [slot] = done.as_mut_slice() {
+            let (answer, note) = slot.take().unwrap_or_else(crashed);
+            return answer.map(|text| text + &note).map_err(|why| why + &note);
+        }
+        let reports = done.iter().flatten();
+        let answered = reports.filter(|(answer, _)| answer.is_ok()).count();
+        let mut text = format!("{answered} of {} helpers answered.", jobs.len());
+        for (index, ((task, ..), slot)) in jobs.iter().zip(done).enumerate() {
+            let (answer, note) = slot.unwrap_or_else(crashed);
             let task: String = task
                 .lines()
                 .next()
@@ -577,8 +553,9 @@ impl Runner {
     }
 
     /// Runs one child to its end.
-    fn child(&self, args: &[OsString], dir: &Path) -> Report {
+    fn child(&self, task: &str, args: &[OsString], dir: &Path) -> (Result<String, String>, String) {
         let args = self.command.args.iter().chain(args);
+        let args = args.map(OsString::as_os_str).chain([OsStr::new(task)]);
         let launcher = self.launcher.clone().in_dir(dir);
         let how = Spawn {
             grace: Some(STOP_WINDOW),
@@ -679,16 +656,17 @@ impl Read {
         let Ok(event) = serde_json::from_slice::<Value>(&line) else {
             return;
         };
-        let field = |key: &str| event.get(key).and_then(Value::as_str).map(str::to_owned);
+        let field = |key: &str| event.get(key).and_then(Value::as_str);
+        let owned = |key| field(key).map(str::to_owned);
         self.version = self.version.or(event.get("v").and_then(Value::as_u64));
-        match field("type").as_deref() {
-            Some("ready") => self.session = field("session"),
+        match field("type") {
+            Some("ready") => self.session = owned("session"),
             Some("usage") if self.version == Some(VERSION) => {
-                let usage = event.get("usage").cloned().unwrap_or_default();
-                match rig_core::json_utils::from_value::<Usage>(&usage) {
+                let usage = event.get("usage").unwrap_or(&Value::Null);
+                match rig_core::json_utils::from_value::<Usage>(usage) {
                     Ok(usage) => {
                         self.spent.record(&usage);
-                        reports.send(field("model"), usage);
+                        reports.send(owned("model"), usage);
                     }
                     Err(_) => self.unread = true,
                 }
@@ -696,13 +674,13 @@ impl Read {
             Some("exit") => {
                 let code = event.get("code").and_then(Value::as_u64).unwrap_or(1);
                 let complete = event.get("usage_complete") == Some(&Value::Bool(true));
-                self.exit = Some((code, field("answer"), complete));
-                self.error = field("error").or(self.error.take());
+                self.exit = Some((code, owned("answer"), complete));
+                self.error = owned("error").or(self.error.take());
             }
-            Some("notice") if field("level").as_deref() == Some("error") => {
-                self.error = field("text");
+            Some("notice") if field("level") == Some("error") => {
+                self.error = owned("text");
             }
-            Some("turn_end") if field("error").is_some() => self.error = field("error"),
+            Some("turn_end") if field("error").is_some() => self.error = owned("error"),
             _ => {}
         }
     }
@@ -740,18 +718,16 @@ impl Read {
 
     /// Its session and what it spent, for the end of its text.
     fn note(&self) -> String {
-        let session = self
-            .session
-            .as_ref()
-            .map(|session| format!("session {session}"));
         let spent = match (self.known(), self.spent.calls) {
             (true, 0) => "no model call".to_owned(),
             (true, _) => self.spent.cost_or_tokens(),
             (false, 0) => "spend unknown".to_owned(),
             (false, _) => format!("at least {}, the rest unknown", self.spent.cost_or_tokens()),
         };
-        let said: Vec<String> = session.into_iter().chain([spent]).collect();
-        format!("\n[helper {}]", said.join(", "))
+        match &self.session {
+            Some(session) => format!("\n[helper session {session}, {spent}]"),
+            None => format!("\n[helper {spent}]"),
+        }
     }
 }
 

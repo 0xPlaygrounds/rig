@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::spec::Modalities;
+use super::spec::{LongContext, Modalities};
 
 /// What models.dev records about a model beyond the core request validation
 /// facts: its description, lifecycle dates, extra prices, request overrides
@@ -100,35 +100,26 @@ impl CostDetails {
     }
 
     /// The long-context schedule represented by these details, if any.
-    pub(super) fn long_context(&self) -> Option<super::spec::LongContext> {
-        let mut brackets: Vec<(u64, Rates)> = self
+    pub(super) fn long_context(&self) -> Option<LongContext> {
+        // Stable sorting in reverse source order makes the last listed rate win.
+        let mut brackets: Vec<_> = self
             .tiers
             .iter()
+            .rev()
             .filter(|entry| entry.tier.kind == "context")
-            .map(|entry| (entry.tier.size, entry.rates))
             .collect();
-        if !brackets.is_empty() {
-            brackets.sort_by_key(|(size, _)| *size);
-            let mut deduped: Vec<(u64, Rates)> = Vec::with_capacity(brackets.len());
-            for (size, rates) in brackets {
-                if let Some(last) = deduped.last_mut()
-                    && last.0 == size
-                {
-                    last.1 = rates;
-                } else {
-                    deduped.push((size, rates));
-                }
-            }
-            let mut iter = deduped.into_iter();
-            let (threshold, rates) = iter.next()?;
-            let mut schedule = super::spec::LongContext::new(threshold, rates);
-            for (extra_threshold, extra_rates) in iter {
-                schedule = schedule.with_bracket(extra_threshold, extra_rates);
-            }
-            return Some(schedule);
-        }
-        self.context_over_200k
-            .map(|rates| super::spec::LongContext::new(200_000, rates))
+        brackets.sort_by_key(|entry| entry.tier.size);
+        brackets.dedup_by_key(|entry| entry.tier.size);
+        let mut entries = brackets.into_iter();
+        let Some(first) = entries.next() else {
+            return self
+                .context_over_200k
+                .map(|rates| LongContext::new(200_000, rates));
+        };
+        let base = LongContext::new(first.tier.size, first.rates);
+        Some(entries.fold(base, |schedule, entry| {
+            schedule.with_bracket(entry.tier.size, entry.rates)
+        }))
     }
 }
 

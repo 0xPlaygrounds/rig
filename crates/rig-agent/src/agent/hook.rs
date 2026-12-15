@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
+    convert::Infallible,
     future::Future,
     sync::Arc,
 };
@@ -127,6 +128,13 @@ impl std::fmt::Debug for Scratchpad {
     }
 }
 
+/// The first `flushed` entries are already in the run.
+#[derive(Debug, Default)]
+struct HookEntries {
+    log: Vec<Aside>,
+    flushed: usize,
+}
+
 /// Run-scoped context supplied to hooks.
 #[derive(Debug)]
 pub struct HookContext {
@@ -146,10 +154,7 @@ pub struct HookContext {
     /// a dispatch patch must keep.
     output_tool: std::sync::Mutex<Option<String>>,
     /// Seeded and newly appended entries, in append order.
-    entries: std::sync::Mutex<Vec<Aside>>,
-    /// Appends not yet flushed into the [`AgentRun`](crate::agent::AgentRun)
-    /// by the driver.
-    pending_entries: std::sync::Mutex<Vec<Aside>>,
+    entries: std::sync::Mutex<HookEntries>,
 }
 
 impl HookContext {
@@ -162,8 +167,7 @@ impl HookContext {
             scratchpad: Scratchpad::default(),
             salvaged_patches: std::sync::Mutex::new(HashMap::new()),
             output_tool: std::sync::Mutex::new(None),
-            entries: std::sync::Mutex::new(Vec::new()),
-            pending_entries: std::sync::Mutex::new(Vec::new()),
+            entries: Default::default(),
         }
     }
 
@@ -186,13 +190,18 @@ impl HookContext {
     /// Seed the entries a resumed run carried; called by the driver at run
     /// start, before any hook fires.
     pub(crate) fn seed_entries(&self, entries: &[Aside]) {
-        crate::lock(&self.entries).extend_from_slice(entries);
+        let mut state = crate::lock(&self.entries);
+        state.log.extend_from_slice(entries);
+        state.flushed = state.log.len();
     }
 
     /// Drain the appends not yet flushed into the run; called by the driver
     /// at each step boundary.
     pub(crate) fn drain_pending_entries(&self) -> Vec<Aside> {
-        std::mem::take(&mut *crate::lock(&self.pending_entries))
+        let mut state = crate::lock(&self.entries);
+        let pending = state.log.iter().skip(state.flushed).cloned().collect();
+        state.flushed = state.log.len();
+        pending
     }
 
     pub(crate) fn set_output_tool(&self, name: Option<&str>) {
@@ -249,8 +258,7 @@ impl HookContext {
         value: &T,
     ) -> Result<(), serde_json::Error> {
         let entry = Aside::new(kind, Author::rig(), serde_json::to_value(value)?);
-        crate::lock(&self.entries).push(entry.clone());
-        crate::lock(&self.pending_entries).push(entry);
+        crate::lock(&self.entries).log.push(entry);
         Ok(())
     }
 
@@ -258,6 +266,7 @@ impl HookContext {
     /// in append order. Reading does not consume entries.
     pub fn entries(&self, kind: &str) -> Vec<Aside> {
         crate::lock(&self.entries)
+            .log
             .iter()
             .filter(|entry| entry.kind == kind)
             .cloned()
@@ -267,6 +276,7 @@ impl HookContext {
     /// Clone the most recent entry of `kind`, if present.
     pub fn last_entry(&self, kind: &str) -> Option<Aside> {
         crate::lock(&self.entries)
+            .log
             .iter()
             .rev()
             .find(|entry| entry.kind == kind)
@@ -328,7 +338,7 @@ pub struct ModelSelection<'a> {
 ///
 /// The turn is canonicalized and parked in the run state, but has not yet been
 /// advanced into tool execution or finalization. A hook may therefore reject a
-/// tool-free turn with [`ModelTurnAction::Retry`].
+/// tool-free or output-tool turn with a [`RetryRequest`].
 #[derive(Clone, Copy)]
 pub struct ModelTurnFinished<'a> {
     /// One-based model-call index.
@@ -351,46 +361,6 @@ pub struct ModelTurnFinished<'a> {
     /// This attempt's decoded provider response, serialized as JSON on both
     /// streaming and unary surfaces. Hand-constructed responses may use `Null`.
     pub raw: &'a serde_json::Value,
-}
-
-/// Action for the medium-neutral [`ModelTurnFinished`] event.
-///
-/// Every retry consumes the run's existing total model-call budget. Rig does
-/// not impose a separate response-retry limit; hooks that need one should keep
-/// run-scoped state in [`HookContext::scratchpad`]. Retrying a turn containing
-/// tool calls is rejected so provider-visible history never contains unanswered
-/// calls. Use tool-call hooks to steer those turns instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModelTurnAction {
-    /// Accept the turn and continue the run.
-    Continue,
-    /// Reject the turn and request another model call.
-    Retry(RetryRequest),
-    /// Stop the run with a reason.
-    Stop(String),
-}
-
-impl ModelTurnAction {
-    /// Accepts the completed model turn.
-    pub fn continue_run() -> Self {
-        Self::Continue
-    }
-
-    /// Discards the response and reuses the same prompt and preceding history
-    /// with fresh request preparation.
-    pub fn repeat() -> Self {
-        Self::Retry(RetryRequest::Repeat)
-    }
-
-    /// Preserves the response, appends corrective feedback, and retries.
-    pub fn retry_with_feedback(feedback: impl Into<String>) -> Self {
-        Self::Retry(RetryRequest::Feedback(feedback.into()))
-    }
-
-    /// Stops the run with the supplied reason.
-    pub fn stop(reason: impl Into<String>) -> Self {
-        Self::Stop(reason.into())
-    }
 }
 
 /// Streaming text delta.
@@ -441,34 +411,6 @@ pub struct RunStart<'a> {
     pub history: &'a [Arc<Message>],
 }
 
-/// Action for the pre-run [`RunStart`] event.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RunStartAction {
-    /// Start the run with the current prompt.
-    Continue,
-    /// Replace the prompt and pass it to later hooks.
-    Rewrite(Message),
-    /// Stop the run before any model call, with a reason.
-    Stop(String),
-}
-
-impl RunStartAction {
-    /// Starts the run with the current prompt.
-    pub fn continue_run() -> Self {
-        Self::Continue
-    }
-
-    /// Replaces the prompt; later hooks in a [`HookStack`] see the rewrite.
-    pub fn rewrite(prompt: impl Into<Message>) -> Self {
-        Self::Rewrite(prompt.into())
-    }
-
-    /// Stops the run before any provider call.
-    pub fn stop(reason: impl Into<String>) -> Self {
-        Self::Stop(reason.into())
-    }
-}
-
 /// Terminal run event carrying a final response or error. No retry, model call,
 /// or tool execution follows automatically.
 #[derive(Clone, Copy)]
@@ -477,7 +419,9 @@ pub struct RunSettled<'a> {
     pub outcome: SettledOutcome<'a>,
     /// Messages actually committed by this run, including its prompt and
     /// excluding input history. Available on error as well as success;
-    /// rejected or truncated answerless turns are not committed.
+    /// rejected or truncated answerless turns are not committed. Hooks can
+    /// see sensitive replies that pass the protocol but fail typed decoding
+    /// and are not saved to conversation memory.
     /// `None` means the run failed before its state was constructed.
     pub messages: Option<&'a [Arc<Message>]>,
 }
@@ -827,84 +771,50 @@ impl<'a> OutcomeEvent<'a> {
 
 pub use crate::run::patch::RequestPatch;
 
-/// Action for model-selection hooks.
-#[derive(Debug, Clone)]
-pub enum ModelSelectionAction {
-    /// Keep the candidate supplied to this hook.
-    Continue,
-    /// Replace the candidate and pass it to later hooks: the label of a
-    /// model registered in the agent's handler table.
-    Select(ModelRef),
-    /// Stop the run before request preparation or model execution.
-    Stop(String),
-}
-
-impl ModelSelectionAction {
-    /// Keeps the current model candidate.
-    pub fn continue_run() -> Self {
-        Self::Continue
-    }
-
-    /// Selects `model` and passes it to later hooks.
-    pub fn select(model: impl Into<ModelRef>) -> Self {
-        Self::Select(model.into())
-    }
-
-    /// Stops the run before the pending model attempt.
-    ///
-    /// A selection stop happens before the attempt is issued, so it does not
-    /// advance [`ModelSelection::previous_model`].
-    pub fn stop(reason: impl Into<String>) -> Self {
-        Self::Stop(reason.into())
-    }
-}
-
-/// Action for completion-call hooks.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CompletionCallAction {
-    /// Send the baseline request.
-    Continue,
-    /// Merge this per-turn patch into the request.
-    Patch(RequestPatch),
-    /// Stop the run with a reason.
-    Stop(String),
-}
-
-impl CompletionCallAction {
-    /// Creates an action that sends the request without adding a patch.
-    pub fn continue_run() -> Self {
-        Self::Continue
-    }
-
-    /// Creates an action that applies a per-turn request patch.
-    pub fn patch(patch: RequestPatch) -> Self {
-        Self::Patch(patch)
-    }
-
-    /// Creates an action that stops the run with the supplied reason.
-    pub fn stop(reason: impl Into<String>) -> Self {
-        Self::Stop(reason.into())
-    }
-}
-
-/// Action for observe-only lifecycle events.
+/// A lifecycle decision. The event determines what a hook can apply:
+/// a [`Message`] at run start, a [`RequestPatch`] before a call, a [`ModelRef`]
+/// at selection, or a [`RetryRequest`] after a turn. Stream observations use
+/// the default [`Infallible`] payload, so only `Continue` and `Stop` are possible.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ObservationAction {
-    /// Continue the run.
+pub enum HookAction<T = Infallible> {
+    /// Keep the current value and continue to the next hook.
     Continue,
-    /// Stop the run.
+    /// Apply the event-specific decision.
+    Apply(T),
+    /// Stop the run with this reason, skipping later hooks.
     Stop(String),
 }
 
-impl ObservationAction {
-    /// Creates an action that continues the run.
-    pub fn continue_run() -> Self {
-        Self::Continue
-    }
-
-    /// Creates an action that stops the run with the supplied reason.
+impl<T> HookAction<T> {
+    /// Stop the run with the supplied reason.
     pub fn stop(reason: impl Into<String>) -> Self {
         Self::Stop(reason.into())
+    }
+}
+
+impl HookAction<Message> {
+    /// Replace the prompt. Later hooks in a [`HookStack`] see the rewrite.
+    pub fn rewrite(prompt: impl Into<Message>) -> Self {
+        Self::Apply(prompt.into())
+    }
+}
+
+impl HookAction<ModelRef> {
+    /// Select a registered model by label and pass it to later hooks.
+    pub fn select(model: impl Into<ModelRef>) -> Self {
+        Self::Apply(model.into())
+    }
+}
+
+impl HookAction<RetryRequest> {
+    /// Discard the response and prepare a fresh request with the same prompt and history.
+    pub fn repeat() -> Self {
+        Self::Apply(RetryRequest::Repeat)
+    }
+
+    /// Preserve the response, append corrective feedback, and retry.
+    pub fn retry_with_feedback(feedback: impl Into<String>) -> Self {
+        Self::Apply(RetryRequest::Feedback(feedback.into()))
     }
 }
 
@@ -926,8 +836,8 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
         &self,
         _ctx: &HookContext,
         _event: RunStart<'_>,
-    ) -> impl Future<Output = RunStartAction> + WasmCompatSend {
-        async { RunStartAction::Continue }
+    ) -> impl Future<Output = HookAction<Message>> + WasmCompatSend {
+        async { HookAction::Continue }
     }
 
     /// Observe the final response or terminal error without scheduling more work.
@@ -949,15 +859,17 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
     /// `CallModel` step whose completion-call hooks proceed, including
     /// retries and post-tool calls, never after a completion-call stop, and
     /// in-flight attempts never rebind. In a [`HookStack`], selections are
-    /// passed to later hooks in registration order; the last selection wins
-    /// and a stop is terminal. The default action keeps the current candidate.
+    /// passed to later hooks in registration order; the last selection wins.
+    /// A stop ends the run before request preparation or model execution and
+    /// does not advance [`ModelSelection::previous_model`]. The default action
+    /// keeps the current candidate.
     /// See [`ModelSelection`] for the full ordering contract.
     fn on_model_select(
         &self,
         _ctx: &HookContext,
         _event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
-        ModelSelectionAction::Continue
+    ) -> HookAction<ModelRef> {
+        HookAction::Continue
     }
 
     /// Runs before a completion request is sent.
@@ -968,20 +880,28 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> impl Future<Output = CompletionCallAction> + WasmCompatSend {
-        async { CompletionCallAction::Continue }
+    ) -> impl Future<Output = HookAction<RequestPatch>> + WasmCompatSend {
+        async { HookAction::Continue }
     }
 
     /// Observes or rejects the content produced at the end of a model turn.
     ///
-    /// A retry is valid only for a tool-free turn and consumes the existing
-    /// total model-call budget. The default action accepts the turn.
+    /// The default action accepts the turn.
+    /// Every retry consumes the run's existing total model-call budget. Rig does
+    /// not impose a separate response-retry limit; hooks that need one should keep
+    /// run-scoped state in [`HookContext::scratchpad`]. A turn whose tool calls
+    /// include no synthetic output-tool call cannot be retried so provider-visible
+    /// history never contains unanswered calls; use tool-call hooks to steer those
+    /// turns instead. Turns carrying the synthetic output tool may be retried: on
+    /// feedback retry, the output call receives the feedback as an error tool
+    /// result and any sibling tool calls are closed unexecuted (failed or aborted
+    /// turns commit plain user feedback instead).
     fn on_model_turn_finished(
         &self,
         _ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> impl Future<Output = ModelTurnAction> + WasmCompatSend {
-        async { ModelTurnAction::Continue }
+    ) -> impl Future<Output = HookAction<RetryRequest>> + WasmCompatSend {
+        async { HookAction::Continue }
     }
 
     /// Resolves a model-emitted tool call that cannot be dispatched as written.
@@ -1014,8 +934,8 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
         &self,
         _ctx: &HookContext,
         _event: TextDelta<'_>,
-    ) -> impl Future<Output = ObservationAction> + WasmCompatSend {
-        async { ObservationAction::Continue }
+    ) -> impl Future<Output = HookAction> + WasmCompatSend {
+        async { HookAction::Continue }
     }
 
     /// Observes a reasoning delta from a streaming response.
@@ -1027,8 +947,8 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
         &self,
         _ctx: &HookContext,
         _event: ReasoningDelta<'_>,
-    ) -> impl Future<Output = ObservationAction> + WasmCompatSend {
-        async { ObservationAction::Continue }
+    ) -> impl Future<Output = HookAction> + WasmCompatSend {
+        async { HookAction::Continue }
     }
 
     /// Observes an argument fragment of a streaming tool call, before the
@@ -1041,8 +961,8 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
         &self,
         _ctx: &HookContext,
         _event: ToolCallDelta<'_>,
-    ) -> impl Future<Output = ObservationAction> + WasmCompatSend {
-        async { ObservationAction::Continue }
+    ) -> impl Future<Output = HookAction> + WasmCompatSend {
+        async { HookAction::Continue }
     }
 
     /// An effect is about to be dispatched through the agent's handlers. Runs for
@@ -1110,7 +1030,7 @@ impl AgentHook for () {
 /// hand-written below.
 macro_rules! for_each_boxed_hook_event {
     ($m:ident) => {
-        $m!(run_start, on_run_start, RunStart, RunStartAction);
+        $m!(run_start, on_run_start, RunStart, HookAction<Message>);
         $m!(run_settled, on_run_settled, RunSettled, ());
         $m!(dispatch, on_dispatch, DispatchEvent, DispatchAction);
         $m!(outcome, on_outcome, OutcomeEvent, OutcomeAction);
@@ -1118,26 +1038,26 @@ macro_rules! for_each_boxed_hook_event {
             completion_call,
             on_completion_call,
             CompletionCallEvent,
-            CompletionCallAction
+            HookAction<RequestPatch>
         );
         $m!(
             model_turn_finished,
             on_model_turn_finished,
             ModelTurnFinished,
-            ModelTurnAction
+            HookAction<RetryRequest>
         );
-        $m!(text_delta, on_text_delta, TextDelta, ObservationAction);
+        $m!(text_delta, on_text_delta, TextDelta, HookAction);
         $m!(
             reasoning_delta,
             on_reasoning_delta,
             ReasoningDelta,
-            ObservationAction
+            HookAction
         );
         $m!(
             tool_call_delta,
             on_tool_call_delta,
             ToolCallDelta,
-            ObservationAction
+            HookAction
         );
     };
 }
@@ -1165,7 +1085,7 @@ macro_rules! erased_hook_forward {
 }
 
 trait DynAgentHook: WasmCompatSend + WasmCompatSync {
-    fn model_select(&self, ctx: &HookContext, event: ModelSelection<'_>) -> ModelSelectionAction;
+    fn model_select(&self, ctx: &HookContext, event: ModelSelection<'_>) -> HookAction<ModelRef>;
     fn invalid_tool_call<'a>(
         &'a self,
         ctx: &'a HookContext,
@@ -1179,7 +1099,7 @@ impl<H> DynAgentHook for H
 where
     H: AgentHook,
 {
-    fn model_select(&self, ctx: &HookContext, event: ModelSelection<'_>) -> ModelSelectionAction {
+    fn model_select(&self, ctx: &HookContext, event: ModelSelection<'_>) -> HookAction<ModelRef> {
         self.on_model_select(ctx, event)
     }
 
@@ -1255,6 +1175,10 @@ impl HookStack {
         self.names.clone()
     }
 
+    fn observing(&self, kind: StepEventKind) -> impl Iterator<Item = &Arc<dyn DynAgentHook>> {
+        self.hooks.iter().filter(move |hook| hook.observes(kind))
+    }
+
     /// Returns `true` when the stack contains no hooks.
     pub fn is_empty(&self) -> bool {
         self.hooks.is_empty()
@@ -1263,13 +1187,9 @@ impl HookStack {
 
 /// Generate the `HookStack` methods that dispatch to each hook in registration
 /// order and return the first action that is not `Continue`, without invoking
-/// the remaining hooks: `(on_* name, erased name, event type, action type)`,
-/// then the [`StepEventKind`] a hook must observe to be called, if any,
-/// mirroring `for_each_boxed_hook_event!`. The genuinely chaining events
-/// (`on_model_select`, `on_completion_call`, `on_invalid_tool_call`,
-/// `on_dispatch`, `on_outcome`) stay hand-written.
+/// the remaining hooks. An optional [`StepEventKind`] gates observation.
 macro_rules! stack_first_non_continue {
-    ($($on:ident, $erased:ident, $event:ident, $action:ident $(, $kind:ident)?;)+) => {
+    ($($on:ident, $erased:ident, $event:ident, $action:ty $(, $kind:ident)?;)+) => {
         $(
             async fn $on(&self, ctx: &HookContext, event: $event<'_>) -> $action {
                 for hook in &self.hooks {
@@ -1277,41 +1197,36 @@ macro_rules! stack_first_non_continue {
                         continue;
                     })?
                     let action = hook.$erased(ctx, event).await;
-                    if !matches!(action, $action::Continue) {
+                    if !matches!(action, HookAction::Continue) {
                         return action;
                     }
                 }
-                $action::Continue
+                HookAction::Continue
             }
         )+
     };
 }
 
 impl AgentHook for HookStack {
-    async fn on_run_start(&self, ctx: &HookContext, event: RunStart<'_>) -> RunStartAction {
+    async fn on_run_start(&self, ctx: &HookContext, event: RunStart<'_>) -> HookAction<Message> {
         let mut rewritten: Option<Message> = None;
-        for hook in &self.hooks {
-            if !hook.observes(StepEventKind::RunStart) {
-                continue;
-            }
+        for hook in self.observing(StepEventKind::RunStart) {
             let current = RunStart {
                 prompt: rewritten.as_ref().unwrap_or(event.prompt),
                 ..event
             };
             match hook.run_start(ctx, current).await {
-                RunStartAction::Continue => {}
-                RunStartAction::Rewrite(prompt) => rewritten = Some(prompt),
-                stop @ RunStartAction::Stop(_) => return stop,
+                HookAction::Continue => {}
+                HookAction::Apply(prompt) => rewritten = Some(prompt),
+                stop @ HookAction::Stop(_) => return stop,
             }
         }
-        rewritten.map_or(RunStartAction::Continue, RunStartAction::Rewrite)
+        rewritten.map_or(HookAction::Continue, HookAction::Apply)
     }
 
     async fn on_run_settled(&self, ctx: &HookContext, event: RunSettled<'_>) {
-        for hook in &self.hooks {
-            if hook.observes(StepEventKind::RunSettled) {
-                hook.run_settled(ctx, event).await;
-            }
+        for hook in self.observing(StepEventKind::RunSettled) {
+            hook.run_settled(ctx, event).await;
         }
     }
 
@@ -1319,57 +1234,51 @@ impl AgentHook for HookStack {
         &self,
         ctx: &HookContext,
         event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
+    ) -> HookAction<ModelRef> {
         let mut selected = None;
         for hook in &self.hooks {
-            let action = {
-                let selected_model = selected.as_ref().unwrap_or(event.selected_model);
-                hook.model_select(
-                    ctx,
-                    ModelSelection {
-                        selected_model,
-                        ..event
-                    },
-                )
+            let current = ModelSelection {
+                selected_model: selected.as_ref().unwrap_or(event.selected_model),
+                ..event
             };
-            match action {
-                ModelSelectionAction::Continue => {}
-                ModelSelectionAction::Select(model) => selected = Some(model),
-                stop @ ModelSelectionAction::Stop(_) => return stop,
+            match hook.model_select(ctx, current) {
+                HookAction::Continue => {}
+                HookAction::Apply(model) => selected = Some(model),
+                stop @ HookAction::Stop(_) => return stop,
             }
         }
-        selected.map_or(ModelSelectionAction::Continue, ModelSelectionAction::Select)
+        selected.map_or(HookAction::Continue, HookAction::Apply)
     }
 
     async fn on_completion_call(
         &self,
         ctx: &HookContext,
         event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let mut merged: Option<RequestPatch> = None;
         for hook in &self.hooks {
             match hook.completion_call(ctx, event).await {
-                CompletionCallAction::Continue => {}
-                CompletionCallAction::Patch(patch) => {
+                HookAction::Continue => {}
+                HookAction::Apply(patch) => {
                     merged = Some(match merged {
                         None => patch,
                         Some(value) => value.merge(patch),
                     });
                 }
-                stop @ CompletionCallAction::Stop(_) => return stop,
+                stop @ HookAction::Stop(_) => return stop,
             }
         }
         match merged {
-            Some(patch) if !patch.is_empty() => CompletionCallAction::Patch(patch),
-            _ => CompletionCallAction::Continue,
+            Some(patch) if !patch.is_empty() => HookAction::Apply(patch),
+            _ => HookAction::Continue,
         }
     }
 
     stack_first_non_continue! {
-        on_model_turn_finished, model_turn_finished, ModelTurnFinished, ModelTurnAction;
-        on_text_delta, text_delta, TextDelta, ObservationAction, TextDelta;
-        on_reasoning_delta, reasoning_delta, ReasoningDelta, ObservationAction, ReasoningDelta;
-        on_tool_call_delta, tool_call_delta, ToolCallDelta, ObservationAction, ToolCallDelta;
+        on_model_turn_finished, model_turn_finished, ModelTurnFinished, HookAction<RetryRequest>;
+        on_text_delta, text_delta, TextDelta, HookAction, TextDelta;
+        on_reasoning_delta, reasoning_delta, ReasoningDelta, HookAction, ReasoningDelta;
+        on_tool_call_delta, tool_call_delta, ToolCallDelta, HookAction, ToolCallDelta;
     }
     async fn on_invalid_tool_call(
         &self,
@@ -1386,35 +1295,27 @@ impl AgentHook for HookStack {
     async fn on_dispatch(&self, ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         let kind = StepEventKind::for_family(event.kind.family());
         let mut patched: Option<EffectKind> = None;
-        for hook in &self.hooks {
-            if !hook.observes(kind) {
-                continue;
-            }
+        for hook in self.observing(kind) {
             let current = DispatchEvent {
                 kind: patched.as_ref().unwrap_or(event.kind),
                 ..event
             };
-            match hook.dispatch(ctx, current).await {
-                DispatchAction::Proceed => {}
+            let patch = match hook.dispatch(ctx, current).await {
+                DispatchAction::Proceed => continue,
+                DispatchAction::Deny(report) => Err(report),
                 DispatchAction::Patch(next) => {
-                    let output_tool = ctx.output_tool();
-                    if let Err(report) =
-                        validate_dispatch_patch(output_tool.as_deref(), current.kind, &next)
-                    {
-                        if let Some(kind) = patched {
-                            ctx.salvage_patch(event.id, kind);
-                        }
-                        return DispatchAction::Deny(report);
-                    }
-                    patched = Some(next);
+                    validate_dispatch_patch(ctx.output_tool().as_deref(), current.kind, &next)
+                        .map(|()| next)
                 }
-                deny @ DispatchAction::Deny(_) => {
-                    // The denial wins, but an earlier hook's patch is what
-                    // the skipped or refused result must report: keep it for the engine.
+            };
+            match patch {
+                Ok(next) => patched = Some(next),
+                Err(report) => {
+                    // A skipped or refused result reports the last valid rewrite.
                     if let Some(kind) = patched {
                         ctx.salvage_patch(event.id, kind);
                     }
-                    return deny;
+                    return DispatchAction::Deny(report);
                 }
             }
         }
@@ -1424,10 +1325,7 @@ impl AgentHook for HookStack {
     async fn on_outcome(&self, ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let kind = StepEventKind::for_family(event.kind.family());
         let mut replaced: Option<Result<Answered, ErrorReport>> = None;
-        for hook in &self.hooks {
-            if !hook.observes(kind) {
-                continue;
-            }
+        for hook in self.observing(kind) {
             let current = OutcomeEvent {
                 outcome: replaced.as_ref().unwrap_or(event.outcome),
                 ..event
@@ -1446,7 +1344,7 @@ impl AgentHook for HookStack {
     }
 
     fn observes(&self, kind: StepEventKind) -> bool {
-        self.hooks.iter().any(|hook| hook.observes(kind))
+        self.observing(kind).next().is_some()
     }
 }
 

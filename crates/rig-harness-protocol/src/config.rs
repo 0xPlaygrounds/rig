@@ -20,7 +20,7 @@
 //! # Ok::<(), rig_harness_protocol::config::Error>(())
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -73,19 +73,16 @@ pub fn holds(branch: &str, krate: &str, plugin: &str) -> bool {
 /// is, in it each area where its first plugin is, and otherwise in their
 /// order. `place` gives an item's crate and type path.
 pub fn tree_order<T>(items: Vec<T>, place: impl Fn(&T) -> (&str, &str)) -> Vec<T> {
-    let places: Vec<(&str, &str)> = items.iter().map(&place).collect();
-    let first = |held: &dyn Fn(&(&str, &str)) -> bool, at: usize| {
-        places.iter().position(held).unwrap_or(at)
-    };
-    let keys: Vec<(usize, usize)> = (places.iter().enumerate())
-        .map(|(at, &(krate, plugin))| {
-            let area = area(plugin).map_or(at, |of| {
-                first(
-                    &|&(it, other)| it == krate && self::area(other) == Some(of),
-                    at,
-                )
-            });
-            (first(&|&(it, _)| it == krate, at), area)
+    let mut crates = HashMap::new();
+    let mut areas = HashMap::new();
+    let keys: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(at, item)| {
+            let (krate, plugin) = place(item);
+            let first = *crates.entry(krate).or_insert(at);
+            let within = area(plugin).map_or(at, |area| *areas.entry((krate, area)).or_insert(at));
+            (first, within)
         })
         .collect();
     let mut keyed: Vec<((usize, usize), T)> = keys.into_iter().zip(items).collect();
@@ -98,6 +95,16 @@ impl BuiltIn {
     pub fn available(&self) -> bool {
         self.targets.is_empty() || self.targets.contains(&std::env::consts::OS)
     }
+}
+
+fn check_target(builtin: Option<&BuiltIn>) -> Result<(), Error> {
+    if let Some(it) = builtin.filter(|it| !it.available()) {
+        return Err(Error::Unavailable {
+            plugin: it.plugin.to_owned(),
+            targets: it.targets,
+        });
+    }
+    Ok(())
 }
 
 /// Calls the macro `$then` with every one of rig's own plugins, in the
@@ -244,6 +251,12 @@ in settings.toml, and /budget.";
             off rig_basics::subagents::SubagentsPlugin, "rig-basics", "Subagents", [], None,
                 "Subagents: the task, message and wait tools, with which the agent starts other \
 agents, messages them and waits on their reports. Adds the agent picker.";
+            off rig_basics::review_desk::ReviewDeskPlugin, "rig-basics", "Review desk", [], None,
+                "The evidence_review and trace_claim tools for joined, read-only reviews. Adds \
+Subagents.";
+            off rig_basics::workflow_writer::WorkflowWriterPlugin, "rig-basics", "Workflow writer", [], None,
+                "Write, check and use saved native Rust workflows. Adds Subagents. Native Rust \
+is not sandboxed.";
             off rig_steel::SteelPlugin, "rig-steel", "Steel programs", [], None,
                 "The run_steel tool: one Scheme program that makes several tool calls and \
 branches on their results; with Subagents on, it also runs agents.";
@@ -549,11 +562,7 @@ impl Plugins {
 
     /// The crate of the plugin `plugin`, rig's or an extra.
     pub fn krate(&self, plugin: &str) -> Option<&str> {
-        built_in(plugin).map(|built_in| built_in.krate).or_else(|| {
-            (self.extra.iter())
-                .find(|extra| extra.plugin == plugin)
-                .map(|extra| extra.krate.as_str())
-        })
+        catalog(&self.extra).find_map(|(krate, name, _)| (name == plugin).then_some(krate))
     }
 
     /// The first branch of [`Plugins::off`] that holds `plugin`, which keeps
@@ -568,22 +577,27 @@ impl Plugins {
     /// The plugins of rig's and the extras that the branch `branch`
     /// holds, in the order the agent adds them; none when it is no branch.
     pub fn held(&self, branch: &str) -> Vec<&str> {
-        held(branch, &self.extra)
+        catalog(&self.extra)
+            .filter_map(|(krate, plugin, _)| holds(branch, krate, plugin).then_some(plugin))
+            .collect()
     }
 }
 
-/// The plugins of rig's and of `extras` that the branch `branch` holds.
-fn held<'a>(branch: &str, extras: &'a [Extra]) -> Vec<&'a str> {
-    (BUILT_IN.iter())
-        .map(|built_in| (built_in.krate, built_in.plugin))
+/// Crate, type path and built-in defaults in registration order. Extras
+/// are on by default and have no target restriction.
+fn catalog(extras: &[Extra]) -> impl Iterator<Item = (&str, &str, Option<&'static BuiltIn>)> {
+    BUILT_IN
+        .iter()
+        .map(|plugin| (plugin.krate, plugin.plugin, Some(plugin)))
         .chain(
             extras
                 .iter()
-                .map(|extra| (extra.krate.as_str(), extra.plugin.as_str())),
+                .map(|extra| (extra.krate.as_str(), extra.plugin.as_str(), None)),
         )
-        .filter(|(krate, plugin)| holds(branch, krate, plugin))
-        .map(|(_, plugin)| plugin)
-        .collect()
+}
+
+fn is_branch(branch: &str, extras: &[Extra]) -> bool {
+    catalog(extras).any(|(krate, plugin, _)| holds(branch, krate, plugin))
 }
 
 /// Plugins of rig's that have a new type path, as (old, new): a settings
@@ -601,15 +615,6 @@ pub fn renamed(plugin: &str) -> Option<&'static str> {
         .map(|(_, now)| *now)
 }
 
-/// The `[plugins]` table of one file, checked.
-#[derive(Default)]
-struct Changes {
-    enable: Vec<String>,
-    disable: Vec<String>,
-    off: Vec<String>,
-    extra: Vec<Extra>,
-}
-
 /// The plugins the home's settings file `home` turns on, over
 /// [`BUILT_IN`]'s defaults: its `disable`, then its `enable`, then those
 /// its `off` branches hold turned off.
@@ -620,20 +625,98 @@ struct Changes {
 /// is not rig's or an extra, a branch that holds none, one named both on
 /// and off, or turning on a plugin that does not build on this target.
 pub fn plugins(home: &SettingsFile) -> Result<Plugins, Error> {
-    let changes = changes(home).map_err(|problem| Error::Table {
+    let invalid = |problem| Error::Table {
         path: home.path.clone(),
         table: "plugins".to_owned(),
         problem,
-    })?;
-    let extras: Vec<&str> = (changes.extra.iter())
-        .map(|extra| extra.plugin.as_str())
-        .collect();
-    for (list, plugins) in [("enable", &changes.enable), ("disable", &changes.disable)] {
-        if let Some(plugin) = (plugins.iter())
-            .find(|plugin| built_in(plugin).is_none() && !extras.contains(&plugin.as_str()))
-        {
+    };
+    let mut chosen = Plugins::default();
+    let choices = choices(home, &mut chosen).map_err(invalid)?;
+    for (krate, name, builtin) in catalog(&chosen.extra) {
+        let default = builtin.is_none_or(|it| it.on);
+        if !choices.get(name).copied().unwrap_or(default) {
+            continue;
+        }
+        chosen.own.push(name.to_owned());
+        if chosen.off.iter().any(|branch| holds(branch, krate, name)) {
+            continue;
+        }
+        check_target(builtin)?;
+        chosen.on.push(name.to_owned());
+    }
+    Ok(chosen)
+}
+
+/// The plugins `RIG_HOME/settings.toml` turns on ([`plugins`]).
+///
+/// # Errors
+///
+/// As [`plugins`], and when the file cannot be read or is not TOML.
+pub fn chosen(home: &crate::Home) -> Result<Plugins, Error> {
+    plugins(&SettingsFile::read(&home.settings())?)
+}
+
+/// Reads the branches and extras into `chosen` and borrows the individual
+/// overrides from the document until the catalog has been checked.
+fn choices<'a>(
+    file: &'a SettingsFile,
+    chosen: &mut Plugins,
+) -> Result<HashMap<&'a str, bool>, String> {
+    let Some(item) = file.document.get("plugins") else {
+        return Ok(HashMap::new());
+    };
+    let table = item.as_table_like().ok_or("not a table")?;
+    let mut enable = Vec::new();
+    let mut disable = Vec::new();
+    for (key, value) in table.iter() {
+        match key {
+            "enable" => enable = names(key, value)?,
+            "disable" => disable = names(key, value)?,
+            "off" => chosen.off = names(key, value)?.into_iter().map(str::to_owned).collect(),
+            "extra" => {
+                let tables = value
+                    .as_array_of_tables()
+                    .ok_or("`extra` is not a list of [[plugins.extra]] tables")?;
+                for (index, table) in tables.iter().enumerate() {
+                    let extra = self::extra(table, file.directory())
+                        .map_err(|why| format!("[[plugins.extra]] {}: {why}", index + 1))?;
+                    if chosen
+                        .extra
+                        .iter()
+                        .any(|other| other.plugin == extra.plugin)
+                    {
+                        return Err(format!("`{}` is listed twice", extra.plugin));
+                    }
+                    if (chosen.extra.iter())
+                        .any(|other| other.krate == extra.krate && other.source != extra.source)
+                    {
+                        return Err(format!(
+                            "`{}` is listed before with another source",
+                            extra.krate
+                        ));
+                    }
+                    chosen.extra.push(extra);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unknown key `{other}`; it takes `enable`, `disable`, `off` and `extra`"
+                ));
+            }
+        }
+    }
+    if let Some(both) = (enable.iter()).find(|plugin| disable.contains(plugin)) {
+        return Err(format!("`{both}` is in both `enable` and `disable`"));
+    }
+    let mut choices = HashMap::new();
+    for (list, plugins) in [("enable", enable), ("disable", disable)] {
+        for plugin in plugins {
+            if chosen.krate(plugin).is_some() {
+                choices.insert(plugin, list == "enable");
+                continue;
+            }
             let fix = format!("`rig plugin disable {plugin}` takes it out");
-            let problem = if !held(plugin, &changes.extra).is_empty() {
+            let problem = if is_branch(plugin, &chosen.extra) {
                 format!(
                     "`{plugin}` in `{list}` is a branch, and branches go in [plugins] off: {fix}"
                 )
@@ -650,127 +733,28 @@ pub fn plugins(home: &SettingsFile) -> Result<Plugins, Error> {
             } else {
                 format!("unknown plugin `{plugin}` in `{list}`: {fix}")
             };
-            return Err(Error::Table {
-                path: home.path.clone(),
-                table: "plugins".to_owned(),
-                problem,
-            });
+            return Err(problem);
         }
     }
-    if let Some(branch) =
-        (changes.off.iter()).find(|branch| held(branch, &changes.extra).is_empty())
-    {
-        return Err(Error::Table {
-            path: home.path.clone(),
-            table: "plugins".to_owned(),
-            problem: format!(
+    for branch in &chosen.off {
+        if !is_branch(branch, &chosen.extra) {
+            return Err(format!(
                 "unknown branch `{branch}` in `off`, which holds no plugin: \
                  `rig plugin disable {branch}` takes it out"
-            ),
-        });
-    }
-    let mut on: BTreeSet<&str> = (BUILT_IN.iter())
-        .filter(|built_in| built_in.on)
-        .map(|built_in| built_in.plugin)
-        .chain(extras.iter().copied())
-        .collect();
-    for plugin in &changes.disable {
-        on.remove(plugin.as_str());
-    }
-    on.extend(changes.enable.iter().map(String::as_str));
-    let own: Vec<String> = (BUILT_IN.iter().map(|built_in| built_in.plugin))
-        .chain(extras.iter().copied())
-        .filter(|plugin| on.contains(plugin))
-        .map(str::to_owned)
-        .collect();
-    let mut chosen = Plugins {
-        on: Vec::new(),
-        own,
-        off: changes.off,
-        extra: changes.extra,
-    };
-    chosen.on = (chosen.own.iter())
-        .filter(|plugin| chosen.off_with(plugin).is_none())
-        .cloned()
-        .collect();
-    for plugin in &chosen.on {
-        if let Some(missing) = built_in(plugin).filter(|built_in| !built_in.available()) {
-            return Err(Error::Unavailable {
-                plugin: plugin.clone(),
-                targets: missing.targets,
-            });
+            ));
         }
     }
-    Ok(chosen)
-}
-
-/// The plugins `RIG_HOME/settings.toml` turns on ([`plugins`]).
-///
-/// # Errors
-///
-/// As [`plugins`], and when the file cannot be read or is not TOML.
-pub fn chosen(home: &crate::Home) -> Result<Plugins, Error> {
-    plugins(&SettingsFile::read(&home.settings())?)
-}
-
-/// The `[plugins]` table of `file`.
-fn changes(file: &SettingsFile) -> Result<Changes, String> {
-    let Some(item) = file.document.get("plugins") else {
-        return Ok(Changes::default());
-    };
-    let table = item.as_table_like().ok_or("not a table")?;
-    let mut changes = Changes::default();
-    for (key, value) in table.iter() {
-        match key {
-            "enable" => changes.enable = names(key, value)?,
-            "disable" => changes.disable = names(key, value)?,
-            "off" => changes.off = names(key, value)?,
-            "extra" => {
-                let tables = value
-                    .as_array_of_tables()
-                    .ok_or("`extra` is not a list of [[plugins.extra]] tables")?;
-                for (index, table) in tables.iter().enumerate() {
-                    let extra = self::extra(table, file.directory())
-                        .map_err(|why| format!("[[plugins.extra]] {}: {why}", index + 1))?;
-                    if changes
-                        .extra
-                        .iter()
-                        .any(|other| other.plugin == extra.plugin)
-                    {
-                        return Err(format!("`{}` is listed twice", extra.plugin));
-                    }
-                    if (changes.extra.iter())
-                        .any(|other| other.krate == extra.krate && other.source != extra.source)
-                    {
-                        return Err(format!(
-                            "`{}` is listed before with another source",
-                            extra.krate
-                        ));
-                    }
-                    changes.extra.push(extra);
-                }
-            }
-            other => {
-                return Err(format!(
-                    "unknown key `{other}`; it takes `enable`, `disable`, `off` and `extra`"
-                ));
-            }
-        }
-    }
-    if let Some(both) = (changes.enable.iter()).find(|plugin| changes.disable.contains(plugin)) {
-        return Err(format!("`{both}` is in both `enable` and `disable`"));
-    }
-    Ok(changes)
+    Ok(choices)
 }
 
 /// The plugin names of the list `key`.
-fn names(key: &str, item: &Item) -> Result<Vec<String>, String> {
+fn names<'a>(key: &str, item: &'a Item) -> Result<Vec<&'a str>, String> {
     let list = item
         .as_array()
         .ok_or_else(|| format!("`{key}` is not a list of plugin names"))?;
     list.iter()
         .map(|value| {
-            value.as_str().map(str::to_owned).ok_or_else(|| {
+            value.as_str().ok_or_else(|| {
                 format!(
                     "`{key}` holds `{}`, not a plugin name",
                     value.to_string().trim()
@@ -894,41 +878,21 @@ pub fn turn(file: &mut SettingsFile, changes: &[(&str, bool)]) -> Result<bool, E
     let before = plugins(file)?;
     let mut changed = false;
     for &(plugin, on) in changes {
-        if built_in(plugin).is_none()
-            && !before.extra.iter().any(|extra| extra.plugin == plugin)
-            && !before.held(plugin).is_empty()
-        {
-            changed |= set_branch(&mut file.document, plugin, on);
-            continue;
-        }
-        let by_default = match built_in(plugin) {
-            Some(built_in) if on && !built_in.available() => {
-                return Err(Error::Unavailable {
-                    plugin: plugin.to_owned(),
-                    targets: built_in.targets,
-                });
+        if let Some((_, _, builtin)) = catalog(&before.extra).find(|(_, name, _)| *name == plugin) {
+            if on {
+                check_target(builtin)?;
             }
-            Some(built_in) => built_in.on,
-            None if before.extra.iter().any(|extra| extra.plugin == plugin) => true,
-            None => return Err(Error::Unknown(plugin.to_owned())),
-        };
-        changed |= set_on(&mut file.document, plugin, on, by_default);
+            let default = builtin.is_none_or(|it| it.on);
+            changed |= set_on(&mut file.document, plugin, on, default);
+        } else if !is_branch(plugin, &before.extra) {
+            return Err(Error::Unknown(plugin.to_owned()));
+        } else if let Some(table) = table(&mut file.document, "plugins") {
+            let update = if on { drop_name } else { add_name };
+            changed |= update(table, "off", plugin);
+        }
     }
     plugins(file)?;
     Ok(changed)
-}
-
-/// Turns the branch `branch` on, out of `[plugins] off` of `document`, or
-/// off, into it. Returns whether the document changed.
-fn set_branch(document: &mut DocumentMut, branch: &str, on: bool) -> bool {
-    let Some(table) = table(document, "plugins") else {
-        return false;
-    };
-    if on {
-        drop_name(table, "off", branch)
-    } else {
-        add_name(table, "off", branch)
-    }
 }
 
 /// Puts `name` at the end of the list `key` of `table`, made when missing,
@@ -1065,6 +1029,22 @@ pub fn edit<T, E: From<Error>>(
     path: &Path,
     change: impl FnOnce(&mut SettingsFile) -> Result<(bool, T), E>,
 ) -> Result<(bool, T), E> {
+    edit_with_lock(path, true, change)
+}
+
+/// Like [`edit`], but fails immediately if another edit holds the lock.
+pub fn try_edit<T, E: From<Error>>(
+    path: &Path,
+    change: impl FnOnce(&mut SettingsFile) -> Result<(bool, T), E>,
+) -> Result<(bool, T), E> {
+    edit_with_lock(path, false, change)
+}
+
+fn edit_with_lock<T, E: From<Error>>(
+    path: &Path,
+    wait: bool,
+    change: impl FnOnce(&mut SettingsFile) -> Result<(bool, T), E>,
+) -> Result<(bool, T), E> {
     let target = linked(path)?;
     let (directory, name) = match (target.parent(), target.file_name()) {
         (Some(directory), Some(name)) => (directory, name.to_string_lossy()),
@@ -1078,8 +1058,13 @@ pub fn edit<T, E: From<Error>>(
     }
     let lock_path = directory.join(format!(".{name}.lock"));
     let lock = crate::lock_file(&lock_path, true).map_err(Error::io)?;
-    lock.lock()
-        .map_err(|failure| Error::Io(format!("lock {}: {failure}", lock_path.display())))?;
+    if wait {
+        lock.lock()
+            .map_err(|failure| Error::Io(format!("lock {}: {failure}", lock_path.display())))?;
+    } else {
+        lock.try_lock()
+            .map_err(|failure| Error::Io(format!("lock {}: {failure}", lock_path.display())))?;
+    }
     let mut file = SettingsFile::read(&target)?;
     file.path = path.to_path_buf();
     let (changed, value) = change(&mut file)?;

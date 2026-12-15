@@ -8,7 +8,7 @@ macro_rules! history_roundtrip_matrix_case {
         async fn $name() -> Result<()> {
             const SCENARIO: &str = $scenario;
             let cell = $cell;
-            let observed = SharedObservation::default();
+            let observed = Arc::new(Mutex::new(None));
             let capture = Arc::clone(&observed);
             $wrapper($scenario, |client| async move {
                 run_cell(client, cell, capture).await

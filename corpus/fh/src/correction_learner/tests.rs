@@ -3,7 +3,7 @@ use std::fs;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::telemetry::usage::{SessionUsage, UsagePlugin};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     Ended, answer_open, app_in, calls, first_agent, log_ended, reply, run_until, scratch_home,
@@ -103,7 +103,7 @@ fn answer(
 
 #[test]
 fn a_correction_becomes_a_saved_rule_without_holding_up_the_turns() {
-    let agent_model = MockCompletionModel::from_stream_turns([
+    let agent_model = Model::from_stream_turns([
         calls(
             "c1",
             "shell",
@@ -118,7 +118,7 @@ fn a_correction_becomes_a_saved_rule_without_holding_up_the_turns() {
         reply("Using make."),
         reply("The tests pass."),
     ]);
-    let classifier = MockCompletionModel::from_stream_turns([
+    let classifier = Model::from_stream_turns([
         reply("Use pnpm, not npm."),
         reply("Use pnpm, not npm."),
         reply("Never edit files under gen/."),

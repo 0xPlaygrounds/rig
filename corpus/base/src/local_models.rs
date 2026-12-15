@@ -27,7 +27,7 @@ use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::effect::{EffectId, EffectKind};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::http_client::{
-    self, Bytes, DynHttpClient, HttpClientExt, Method, Request, RequestBody,
+    Bytes, DynHttpClient, HttpClientExt, Method, Request, RequestBody,
 };
 use rig_harness::rig_core::operation::Completion;
 use rig_harness::rig_core::providers::registry::{ConnectError, ConnectOptions, ProviderId};
@@ -219,9 +219,6 @@ struct Found {
     tools: bool,
 }
 
-/// Each endpoint probed, with its models or why it did not answer.
-type Probed = Vec<(Endpoint, Result<Vec<Found>, String>)>;
-
 /// On a probe's entity while it runs.
 #[derive(Component)]
 struct Probe;
@@ -250,7 +247,7 @@ fn start_probe(commands: &mut Commands, config: &LocalModelsConfig, models: &Mod
     let endpoints = config.endpoints.clone();
     let http = client(models);
     let work = async move {
-        let mut probed = Probed::new();
+        let mut probed = Vec::new();
         for endpoint in endpoints {
             let found = match endpoint.server {
                 Server::Ollama => probe_ollama(&http, endpoint.base()).await,
@@ -366,7 +363,9 @@ async fn fetch(
     if !response.status().is_success() {
         return Err(format!("{url} answered {}", response.status()));
     }
-    let body = http_client::read_all(response.into_body())
+    let body = response
+        .into_body()
+        .read_all()
         .await
         .map_err(|error| error.to_string())?;
     serde_json::from_slice(&body).map_err(|error| error.to_string())
@@ -375,8 +374,8 @@ async fn fetch(
 /// Takes a finished probe: marks each model available or not, lists the
 /// models in the catalog and points the `local` vendor at their servers.
 fn found(
-    done: On<Add<Done<Probed>>>,
-    mut probes: Query<&mut Done<Probed>>,
+    done: On<Add<Done<Vec<(Endpoint, Result<Vec<Found>, String>)>>>>,
+    mut probes: Query<&mut Done<Vec<(Endpoint, Result<Vec<Found>, String>)>>>,
     mut local: ResMut<LocalModels>,
     mut models: ResMut<Models>,
     mut commands: Commands,

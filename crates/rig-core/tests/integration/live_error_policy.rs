@@ -9,13 +9,14 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use rig_core::link::socket::Sockets;
 use rig_core::live::{
-    ErrorClass, ErrorMatch, ErrorPolicy, LiveControl, LiveError, LiveEvent, LiveSetup,
+    CallClosed, CallEnd, ErrorClass, ErrorMatch, ErrorPolicy, LiveControl, LiveError, LiveEvent,
+    LiveSetup,
 };
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::GptLive;
+use rig_core::providers::openai::gpt_live::{GptLive, GptLiveEvent};
 use rig_core::session::{Clock as SessionClock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::json;
 
 #[derive(Clone)]
@@ -134,14 +135,14 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
     // Check Case 2: decision_failed fails delegation dlg_1 and is survivable.
     ensure!(events.iter().any(|ev| matches!(
         ev,
-        LiveEvent::DecisionFailed {
+        LiveEvent::Native(GptLiveEvent::DecisionFailed {
             delegation: Some(d),
             error: LiveError::Provider {
                 code: Some(c),
                 class: ErrorClass::Survivable,
                 ..
             },
-        } if d == "dlg_1" && c == "decision_failed"
+        }) if d == "dlg_1" && c == "decision_failed"
     )));
     // Check Case 3: invalid_value size refusal carries param = Some("content") and is survivable.
     ensure!(events.iter().any(|ev| matches!(
@@ -161,11 +162,10 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
             error: LiveError::Provider {
                 code: Some(c),
                 param: Some(p),
-                command: Some(err_cmd),
                 class: ErrorClass::Survivable,
                 ..
             },
-        } if *command == expected_cmd && *err_cmd == expected_cmd && c == "content_filter" && p == "item.content"
+        } if *command == expected_cmd && c == "content_filter" && p == "item.content"
     )));
     // Session continued past all four survivable errors.
     ensure!(
@@ -228,27 +228,27 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
     let failed_pos_1 = fatal_events.iter().position(|ev| {
         matches!(
             ev,
-            LiveEvent::DecisionFailed {
-                delegation: Some(d),
-                error: LiveError::Provider {
+            LiveEvent::ToolCallEnded {
+                call,
+                end: CallEnd::Closed {why: CallClosed::Session(LiveError::Provider {
                     code: Some(c),
                     class: ErrorClass::EndsSession,
                     ..
-                },
-            } if d == "dlg_open_1" && c == "something_new"
+                }),unsent:false}, ..
+            } if call == "dlg_open_1" && c == "something_new"
         )
     });
     let failed_pos_2 = fatal_events.iter().position(|ev| {
         matches!(
             ev,
-            LiveEvent::DecisionFailed {
-                delegation: Some(d),
-                error: LiveError::Provider {
+            LiveEvent::ToolCallEnded {
+                call,
+                end: CallEnd::Closed {why: CallClosed::Session(LiveError::Provider {
                     code: Some(c),
                     class: ErrorClass::EndsSession,
                     ..
-                },
-            } if d == "dlg_open_2" && c == "something_new"
+                }),unsent:false}, ..
+            } if call == "dlg_open_2" && c == "something_new"
         )
     });
     let refused_pending_pos = fatal_events.iter().position(|ev| {
@@ -304,7 +304,7 @@ async fn custom_and_strict_error_policies_override_defaults() -> Result<()> {
     let fake = Fake::start(Protocol::GptLive, allow_script, &clock).await?;
     let session_clock = FakeClock(clock);
     let config = OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake.http_url()));
-    let policy = ErrorPolicy::gpt_live().allow(ErrorMatch::code("something_new"));
+    let policy = GptLive::default_error_policy().allow(ErrorMatch::code("something_new"));
     let mut session = LinkSession::open(
         GptLive::new(setup()).with_error_policy(policy),
         &Sockets::new(TungsteniteClient::new()),
@@ -394,7 +394,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
     // 1. Prefix collision: dlg_1 queued before dlg_10; error naming dlg_10 must
     // retire ONLY dlg_10, leaving dlg_1 open for its tool result.
     let mut gpt = GptLive::new(setup());
-    let mut tx = Tx::<LiveSocket, LiveEvent>::default();
+    let mut tx = Tx::<LiveSocket, LiveEvent<GptLiveEvent>>::default();
     let _ = gpt.step(
         Duration::ZERO,
         Input::Frame(
@@ -432,17 +432,34 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         &mut tx,
     )?;
     let mut failed_ids = Vec::new();
+    let mut withdrawn = Vec::new();
     while let Some(ev) = tx.take() {
-        if let LiveEvent::DecisionFailed {
+        if let LiveEvent::ToolCallEnded {
+            reply: 1,
+            call,
+            end:
+                CallEnd::Closed {
+                    why: CallClosed::Withdrawn,
+                    unsent: false,
+                },
+        } = &ev
+        {
+            ensure!(
+                failed_ids == ["dlg_10"],
+                "native failure must precede terminal"
+            );
+            withdrawn.push(call.clone());
+        }
+        if let LiveEvent::Native(GptLiveEvent::DecisionFailed {
             delegation: Some(id),
             ..
-        } = ev
+        }) = ev
         {
             failed_ids.push(id);
         }
     }
     ensure!(
-        failed_ids == vec!["dlg_10"],
+        failed_ids == ["dlg_10"] && withdrawn == ["dlg_10"],
         "expected only dlg_10 to fail, got {failed_ids:?}"
     );
     // dlg_1 must still accept its ToolResult without UnknownCall refusal.
@@ -452,6 +469,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         Input::Command(LiveInput::Control(
             cid,
             LiveControl::ToolResult {
+                reply: 1,
                 call: "dlg_1".into(),
                 output: "ok".into(),
             },
@@ -459,12 +477,13 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         &mut tx,
     )?;
     ensure!(
-        tx.take().is_none(),
+        matches!(tx.take(), Some(LiveEvent::ToolCallEnded {reply:1,call,end:CallEnd::Queued}) if call == "dlg_1")
+            && tx.take().is_none(),
         "dlg_1 must remain answerable after dlg_10 failed"
     );
 
     // 2. Realtime with strict policy and two unsettled calls (one Waiting, one
-    // Given awaiting reply end) emits DecisionFailed for BOTH before Error.
+    // Given awaiting reply end) emits ToolCallEnded for BOTH before Error.
     let mut rt = Realtime::<LiveSocket>::new(setup()).with_options(LiveOptions {
         error_policy: ErrorPolicy::strict(),
         ..LiveOptions::default()
@@ -517,6 +536,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         Input::Command(LiveInput::Control(
             rc,
             LiveControl::ToolResult {
+                reply: 1,
                 call: "c_given".into(),
                 output: "ans".into(),
             },
@@ -536,30 +556,72 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
     while let Some(ev) = rtx.take() {
         rt_events.push(ev);
     }
-    let pos_given = rt_events.iter().position(|ev| {
-        matches!(
-            ev,
-            LiveEvent::DecisionFailed {
-                delegation: Some(d),
-                ..
-            } if d == "c_given"
-        )
-    });
-    let pos_wait = rt_events.iter().position(|ev| {
-        matches!(
-            ev,
-            LiveEvent::DecisionFailed {
-                delegation: Some(d),
-                ..
-            } if d == "c_wait"
-        )
-    });
+    let pos_given = rt_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_), unsent: true}, ..} if call == "c_given"));
+    let pos_wait = rt_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_), unsent: false}, ..} if call == "c_wait"));
     let pos_err = rt_events
         .iter()
         .position(|ev| matches!(ev, LiveEvent::Error(LiveError::Provider { .. })));
     ensure!(
         matches!((pos_given, pos_wait, pos_err), (Some(g), Some(w), Some(e)) if g < e && w < e),
         "Realtime must fail both Given and Waiting calls before fatal Error: {rt_events:?}"
+    );
+
+    // 3. Realtime transport close drains ONLY unsettled calls (not settled/cancelled),
+    // and never double-emits on a subsequent close.
+    let mut rt_close = Realtime::<LiveSocket>::new(setup());
+    let mut c_tx = Tx::<LiveSocket, LiveEvent>::default();
+    for frame in [
+        r#"{"type":"session.created","session":{"id":"rt2","model":"gpt-realtime"}}"#,
+        r#"{"type":"session.updated","session":{"id":"rt2","model":"gpt-realtime"}}"#,
+        r#"{"type":"response.created","response":{"id":"r1"}}"#,
+        r#"{"type":"response.function_call_arguments.done","response_id":"r1","call_id":"c_done","name":"f","arguments":"{}"}"#,
+        r#"{"type":"response.function_call_arguments.done","response_id":"r1","call_id":"c_pending","name":"f","arguments":"{}"}"#,
+        r#"{"type":"response.done","response":{"id":"r1","status":"completed"}}"#,
+    ] {
+        let _ = rt_close.step(
+            Duration::ZERO,
+            Input::Frame(LiveLane::Control, frame.into()),
+            &mut c_tx,
+        )?;
+    }
+    // Settle c_done immediately (response r1 already ended -> Done).
+    let done_cmd = rt_close.next_command_id();
+    let _ = rt_close.step(
+        Duration::ZERO,
+        Input::Command(LiveInput::Control(
+            done_cmd,
+            LiveControl::ToolResult {
+                reply: 1,
+                call: "c_done".into(),
+                output: "ok".into(),
+            },
+        )),
+        &mut c_tx,
+    )?;
+    while c_tx.take().is_some() {}
+    let _ = rt_close.step(Duration::ZERO, Input::Closed(None), &mut c_tx)?;
+    let mut close_failed = Vec::new();
+    while let Some(ev) = c_tx.take() {
+        if let LiveEvent::ToolCallEnded {
+            call,
+            end:
+                CallEnd::Closed {
+                    why: CallClosed::Session(_),
+                    ..
+                },
+            ..
+        } = ev
+        {
+            close_failed.push(call);
+        }
+    }
+    ensure!(
+        close_failed == vec!["c_pending"],
+        "Realtime transport close must fail only unsettled call c_pending: {close_failed:?}"
     );
     Ok(())
 }

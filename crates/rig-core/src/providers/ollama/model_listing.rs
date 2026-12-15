@@ -38,15 +38,6 @@ impl From<ListModelEntry> for ModelInfo {
     }
 }
 
-impl OllamaConfig {
-    /// The model-listing wire.
-    pub(crate) fn models(&self) -> Models {
-        Models {
-            provider: self.clone(),
-        }
-    }
-}
-
 /// The model-listing wire: `GET /api/tags`, unpaged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Models {
@@ -58,8 +49,7 @@ impl Wire for Models {
     type Op = ModelListing;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = ListModelsResponse;
-    type Decoder = DocumentDecoder<ModelListing, Self::Event>;
+    type Decoder = DocumentDecoder<ModelListing, ListModelsResponse>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {

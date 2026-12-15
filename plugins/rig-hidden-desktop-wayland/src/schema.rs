@@ -52,20 +52,6 @@ pub enum DesktopAction {
     Close,
 }
 
-impl DesktopAction {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Launch => "launch",
-            Self::Browser => "browser",
-            Self::Windows => "windows",
-            Self::Focus => "focus",
-            Self::ClipboardGet => "clipboard_get",
-            Self::ClipboardSet => "clipboard_set",
-            Self::Close => "close",
-        }
-    }
-}
-
 /// Arguments for the `desktop` tool.
 #[derive(Deserialize, JsonSchema, Debug, Clone)]
 #[serde(deny_unknown_fields)]
@@ -111,20 +97,6 @@ pub enum ScreenAction {
     Key,
     /// Type UTF-8 text (or a secret from `secret_file`/`secret_env`) via the persistent virtual keyboard.
     Type,
-}
-
-impl ScreenAction {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Screenshot => "screenshot",
-            Self::Click => "click",
-            Self::Move => "move",
-            Self::Drag => "drag",
-            Self::Scroll => "scroll",
-            Self::Key => "key",
-            Self::Type => "type",
-        }
-    }
 }
 
 /// Mouse button for `click` and `drag`.
@@ -269,32 +241,25 @@ fn read_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// The program to launch in a new or existing session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Program {
+    Argv(Vec<String>),
+    Browser {
+        url: String,
+        copy_profile: Option<PathBuf>,
+    },
+}
+
 /// Validated `desktop` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopCmd {
-    /// Launch a program by exact argv.
     Launch {
-        /// Program name and arguments.
-        argv: Vec<String>,
-        /// Optional initial desktop size on first launch.
+        program: Program,
         size: Option<[u32; 2]>,
     },
-    /// Launch Firefox on a disposable profile.
-    Browser {
-        /// Validated URL to open.
-        url: String,
-        /// Optional source profile directory to copy into a disposable profile.
-        copy_profile: Option<PathBuf>,
-        /// Optional initial desktop size on first launch.
-        size: Option<[u32; 2]>,
-    },
-    /// List open windows.
-    Windows,
-    /// Focus a window by container id.
-    Focus {
-        /// Sway container id.
-        window: i64,
-    },
+    /// List open windows, optionally focusing one first.
+    Windows { focus: Option<i64> },
     /// Read the isolated clipboard.
     ClipboardGet,
     /// Write the isolated clipboard.
@@ -384,48 +349,41 @@ fn check_allowed_fields(
     Ok(())
 }
 
+fn absolute_path(field: &str, value: String) -> Result<PathBuf, DesktopError> {
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err(DesktopError::InvalidArgs(format!(
+            "`{field}` must be an absolute path, got `{}`",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
 fn parse_text_source(
     action: &str,
     text: Option<String>,
     secret_file: Option<String>,
     secret_env: Option<String>,
 ) -> Result<TextSource, DesktopError> {
-    let count = usize::from(text.is_some())
-        + usize::from(secret_file.is_some())
-        + usize::from(secret_env.is_some());
-    if count == 0 {
-        return Err(DesktopError::InvalidArgs(format!(
+    match (text, secret_file, secret_env) {
+        (Some(text), None, None) => Ok(TextSource::Literal(text)),
+        (None, Some(path), None) => absolute_path("secret_file", path).map(TextSource::SecretFile),
+        (None, None, Some(name)) => {
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(DesktopError::InvalidArgs(format!(
+                    "invalid `secret_env` variable name `{name}`"
+                )));
+            }
+            Ok(TextSource::SecretEnv(name))
+        }
+        (None, None, None) => Err(DesktopError::InvalidArgs(format!(
             "action `{action}` requires exactly one of `text`, `secret_file`, or `secret_env`"
-        )));
-    }
-    if count > 1 {
-        return Err(DesktopError::InvalidArgs(format!(
+        ))),
+        _ => Err(DesktopError::InvalidArgs(format!(
             "action `{action}` accepts only one of `text`, `secret_file`, or `secret_env`"
-        )));
+        ))),
     }
-    if let Some(t) = text {
-        return Ok(TextSource::Literal(t));
-    }
-    if let Some(p) = secret_file {
-        let path = PathBuf::from(&p);
-        if !path.is_absolute() {
-            return Err(DesktopError::InvalidArgs(format!(
-                "`secret_file` must be an absolute path, got `{p}`"
-            )));
-        }
-        return Ok(TextSource::SecretFile(path));
-    }
-    if let Some(name) = secret_env {
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(DesktopError::InvalidArgs(format!(
-                "invalid `secret_env` variable name `{name}`"
-            )));
-        }
-        return Ok(TextSource::SecretEnv(name));
-    }
-    Err(DesktopError::InvalidArgs(format!(
-        "missing text source for `{action}`"
-    )))
 }
 
 impl TryFrom<DesktopArgs> for DesktopCmd {
@@ -442,14 +400,18 @@ impl TryFrom<DesktopArgs> for DesktopCmd {
             ("secret_env", args.secret_env.is_some()),
             ("size", args.size.is_some()),
         ];
-        let allowed: &[&str] = match args.action {
-            DesktopAction::Launch => &["argv", "size"],
-            DesktopAction::Browser => &["url", "copy_profile", "size"],
-            DesktopAction::Windows | DesktopAction::ClipboardGet | DesktopAction::Close => &[],
-            DesktopAction::Focus => &["window"],
-            DesktopAction::ClipboardSet => &["text", "secret_file", "secret_env"],
+        let (action, allowed): (_, &[&str]) = match args.action {
+            DesktopAction::Launch => ("launch", &["argv", "size"]),
+            DesktopAction::Browser => ("browser", &["url", "copy_profile", "size"]),
+            DesktopAction::Windows => ("windows", &[]),
+            DesktopAction::Focus => ("focus", &["window"]),
+            DesktopAction::ClipboardGet => ("clipboard_get", &[]),
+            DesktopAction::ClipboardSet => {
+                ("clipboard_set", &["text", "secret_file", "secret_env"])
+            }
+            DesktopAction::Close => ("close", &[]),
         };
-        check_allowed_fields(args.action.as_str(), &present, allowed)?;
+        check_allowed_fields(action, &present, allowed)?;
 
         let size = args.size.map(validate_size).transpose()?;
         match args.action {
@@ -462,45 +424,35 @@ impl TryFrom<DesktopArgs> for DesktopCmd {
                         "`argv` must contain a non-empty program name".to_owned(),
                     ));
                 }
-                Ok(Self::Launch { argv, size })
+                Ok(Self::Launch {
+                    program: Program::Argv(argv),
+                    size,
+                })
             }
             DesktopAction::Browser => {
                 let copy_profile = args
                     .copy_profile
-                    .map(|p| {
-                        let path = PathBuf::from(&p);
-                        if !path.is_absolute() {
-                            Err(DesktopError::InvalidArgs(format!(
-                                "`copy_profile` must be an absolute path, got `{p}`"
-                            )))
-                        } else {
-                            Ok(path)
-                        }
-                    })
+                    .map(|path| absolute_path("copy_profile", path))
                     .transpose()?;
-                let raw_url = args.url.unwrap_or_else(|| "about:blank".to_owned());
-                let url = validate_browser_url(&raw_url)?;
-                Ok(Self::Browser {
-                    url,
-                    copy_profile,
+                let url = validate_browser_url(args.url.as_deref().unwrap_or("about:blank"))?;
+                Ok(Self::Launch {
+                    program: Program::Browser { url, copy_profile },
                     size,
                 })
             }
-            DesktopAction::Windows => Ok(Self::Windows),
+            DesktopAction::Windows => Ok(Self::Windows { focus: None }),
             DesktopAction::Focus => {
                 let window = args.window.ok_or_else(|| {
                     DesktopError::InvalidArgs("action `focus` requires `window` id".to_owned())
                 })?;
-                Ok(Self::Focus { window })
+                Ok(Self::Windows {
+                    focus: Some(window),
+                })
             }
             DesktopAction::ClipboardGet => Ok(Self::ClipboardGet),
             DesktopAction::ClipboardSet => {
-                let source = parse_text_source(
-                    "clipboard_set",
-                    args.text,
-                    args.secret_file,
-                    args.secret_env,
-                )?;
+                let source =
+                    parse_text_source(action, args.text, args.secret_file, args.secret_env)?;
                 if let TextSource::Literal(ref s) = source
                     && s.len() > MAX_CLIPBOARD_BYTES
                 {
@@ -533,15 +485,14 @@ impl TryFrom<ScreenArgs> for ScreenOp {
             ("region", args.region.is_some()),
             ("screenshot", args.screenshot.is_some()),
         ];
-        let action = args.action.as_str();
-        let allowed: &[&str] = match args.action {
-            ScreenAction::Screenshot => &["region"],
-            ScreenAction::Click => &["at", "button", "clicks", "screenshot"],
-            ScreenAction::Move => &["at", "screenshot"],
-            ScreenAction::Drag => &["at", "to", "button", "screenshot"],
-            ScreenAction::Scroll => &["at", "direction", "amount", "screenshot"],
-            ScreenAction::Key => &["keys", "screenshot"],
-            ScreenAction::Type => &["text", "secret_file", "secret_env", "screenshot"],
+        let (action, allowed): (_, &[&str]) = match args.action {
+            ScreenAction::Screenshot => ("screenshot", &["region"]),
+            ScreenAction::Click => ("click", &["at", "button", "clicks", "screenshot"]),
+            ScreenAction::Move => ("move", &["at", "screenshot"]),
+            ScreenAction::Drag => ("drag", &["at", "to", "button", "screenshot"]),
+            ScreenAction::Scroll => ("scroll", &["at", "direction", "amount", "screenshot"]),
+            ScreenAction::Key => ("key", &["keys", "screenshot"]),
+            ScreenAction::Type => ("type", &["text", "secret_file", "secret_env", "screenshot"]),
         };
         check_allowed_fields(action, &present, allowed)?;
 
@@ -605,7 +556,7 @@ impl TryFrom<ScreenArgs> for ScreenOp {
             }
             ScreenAction::Type => {
                 let source =
-                    parse_text_source("type", args.text, args.secret_file, args.secret_env)?;
+                    parse_text_source(action, args.text, args.secret_file, args.secret_env)?;
                 if let TextSource::Literal(ref s) = source
                     && s.chars().count() > MAX_TYPE_CHARS
                 {

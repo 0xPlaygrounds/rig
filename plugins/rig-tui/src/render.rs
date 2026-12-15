@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use bevy_ecs::change_detection::Tick;
 use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::prelude::*;
-use bevy_ecs::query::Allow;
+use bevy_ecs::query::{Allow, SpawnDetails};
 use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::{SystemChangeTick, SystemParam};
 use crossterm::cursor::MoveTo;
@@ -30,30 +30,30 @@ use super::input::InputContext;
 use super::keys::KeyFocus;
 use super::pane::{PaneState, TranscriptPane};
 use super::panel::{
-    self, PanelCanvas, PanelSpawns, Placement, RedrawArea, RequestRedraw, TerminalSize, TuiPanel,
+    self, PanelCanvas, Placement, RedrawArea, RequestRedraw, TerminalSize, TuiPanel,
 };
 use super::pick::{
     ChoiceAction, Choices, InlineStrip, Item, Listing, PickerInput, Row, detail_column,
 };
 use super::renderers::{
-    CallState, LookLine, Place, Renderers, ToolRender, UNNAMED_HOLD, reasoning_lines, reply_lines,
+    CallState, LookLine, RenderKey, Renderers, ToolRender, UNNAMED_HOLD, reasoning_lines,
 };
 use super::selection::{Selection, SurfaceId, Surfaces};
 use super::status::{AppStatus, StatusItems, StatusLine};
 use super::terminal::{CopyToClipboard, Tui, TuiTestScreen};
 use super::theme::Theme;
 use super::transcript::{
-    CallFacts, CallTree, ChildCalls, Inside, Look, Marks, Part, Replaced, ShownAside, ShownEntries,
-    Stops, Transcript, live_call, notice_lines, on_band, plain_lines,
+    Annotation, CallFacts, CallTree, Look, Part, Replaced, ShownEntries, Stops, Transcript,
+    live_call, notice_lines, on_band, plain_lines,
 };
 use super::view::{
-    CallItem, DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, ShownNotice, TranscriptItem,
-    TranscriptSlot, TranscriptView, TuiView, message_items,
+    CallItem, DrawnRow, DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, TranscriptItem,
+    TranscriptSlot, TranscriptView, TuiView, unwrapped_row,
 };
 use super::wrap::wrap_all;
 use rig_core::conversation;
 use rig_core::conversation::CallRef;
-use rig_ecs::agent::{ActiveTurn, AgentId, Calls, Conversation, Partial, PartialCall};
+use rig_ecs::agent::{ActiveTurn, AgentId, Calls, Conversation, Partial};
 use rig_ecs::fork::ForkedFrom;
 use rig_ecs::inbox::{DeliveryMode, Incoming};
 use rig_ecs::stage::{Effect, ForAgent, Holds, Outcome, Settled, Started, SupersededBy};
@@ -275,7 +275,7 @@ pub(crate) fn layout(
         Option<&Editor>,
         Has<InlineStrip>,
     )>,
-    (spawns, ticks): (PanelSpawns, SystemChangeTick),
+    (spawns, ticks): (Query<SpawnDetails, With<TuiPanel>>, SystemChangeTick),
 ) {
     let size = match screens {
         (Some(tui), _) => tui.terminal.size().ok(),
@@ -331,16 +331,6 @@ pub(crate) struct CallStates<'w, 's> {
 }
 
 impl CallStates<'_, '_> {
-    /// Where each tool call of a reply among `calls` stands, by the call
-    /// ([`Self::state`]).
-    pub(crate) fn of(
-        &self,
-        calls: impl IntoIterator<Item = Entity>,
-    ) -> BTreeMap<CallRef, CallState> {
-        let found = calls.into_iter().filter_map(|call| self.state(call));
-        found.filter_map(|(at, state)| Some((at?, state))).collect()
-    }
-
     /// Where the tool call `call` stands, with its place in its reply if
     /// it has one: held while it has holds, else done once answered,
     /// running (with its progress line) once started, else waiting.
@@ -355,100 +345,12 @@ impl CallStates<'_, '_> {
         Some((at.map(InReply::at), state))
     }
 
-    /// The output so far of each running call of a reply among `calls`
-    /// whose tool reported some, by the call.
-    pub(crate) fn outputs(
-        &self,
-        calls: impl IntoIterator<Item = Entity>,
-    ) -> BTreeMap<CallRef, String> {
-        let found = calls
-            .into_iter()
-            .filter_map(|call| self.outputs.get(call).ok());
-        let outputs = found.map(|(at, output)| (at.at(), output.text()));
-        outputs.filter(|(_, text)| !text.is_empty()).collect()
-    }
-
     /// A hold's name, which says why it holds.
     fn name(&self, hold: Entity) -> String {
         let name = self.names.get(hold).map_or(UNNAMED_HOLD, Name::as_str);
         name.to_owned()
     }
 }
-
-/// An agent, as its transcript draws it.
-pub(crate) struct ShownConversation<'a> {
-    /// Its id; `None` for a conversation no agent of this app holds,
-    /// which shows no notices.
-    pub(crate) id: Option<&'a AgentId>,
-    /// The agents it was forked from, if it is a fork: their records say
-    /// how the calls it took over ran.
-    pub(crate) forked_from: Option<&'a ForkedFrom>,
-    pub(crate) conversation: &'a conversation::Conversation,
-    /// What entries of it stand for, drawn above them.
-    pub(crate) replaced: Option<&'a Replaced>,
-    /// Whether its conversation, or what its entries stand for, changed
-    /// since the last frame.
-    pub(crate) changed: bool,
-    /// The messages it accepted and has not sent yet, in the order they
-    /// came.
-    pub(crate) inbox: Vec<&'a Incoming>,
-    /// Where its running turn's calls stand.
-    pub(crate) calls: BTreeMap<CallRef, CallState>,
-    /// The output so far of its running calls that report it.
-    pub(crate) outputs: BTreeMap<CallRef, String>,
-    /// The reply streaming in, if any, and the call streaming it.
-    pub(crate) partial: Option<(Entity, &'a Partial)>,
-    /// The asides in its conversation, in the order put.
-    pub(crate) asides: Vec<ShownAside<'a>>,
-    /// The calls under each of its tool calls that started any.
-    pub(crate) children: ChildCalls,
-}
-
-impl<'a> ShownConversation<'a> {
-    /// `conversation`, which no agent of this app holds: no live parts, no
-    /// notices.
-    pub(crate) fn value(conversation: &'a conversation::Conversation) -> Self {
-        Self {
-            id: None,
-            forked_from: None,
-            conversation,
-            replaced: None,
-            changed: true,
-            inbox: Vec::new(),
-            calls: BTreeMap::new(),
-            outputs: BTreeMap::new(),
-            partial: None,
-            asides: asides(conversation),
-            children: ChildCalls::default(),
-        }
-    }
-}
-
-/// The asides of `conversation`, in the order put.
-fn asides(conversation: &conversation::Conversation) -> Vec<ShownAside<'_>> {
-    conversation
-        .asides()
-        .map(|(id, aside)| ShownAside { id, aside })
-        .collect()
-}
-
-/// An effect not settled yet, a tool or model call or any other, as
-/// [`TranscriptLayout`] reads it for [`ToolRender::children`].
-type LiveEffect = (
-    Entity,
-    &'static Effect,
-    (
-        Option<&'static ToolRequest>,
-        Option<&'static ModelRequest>,
-        Option<&'static SentTo>,
-    ),
-    (
-        Option<&'static ForAgent>,
-        Option<&'static Outcome>,
-        Option<&'static InReply>,
-    ),
-    (Has<Started>, Has<Partial>),
-);
 
 /// Lays out an agent's transcript through [`crate::TranscriptRender`],
 /// including pane-less exports. Call from an exclusive system so render
@@ -475,14 +377,9 @@ impl TranscriptLayout {
         world.get::<AgentId>(agent)?;
         world.get::<Conversation>(agent)?;
         let mut transcript = Transcript::default();
-        let mut renderers = Renderers::new((None, Some(agent), width), HashMap::new());
         let showing = Showing::Agent(agent, true);
-        let parts = lay_out_rendered(
-            world,
-            (&mut transcript, &mut renderers),
-            (view, &showing, width),
-        )?;
-        Some(transcript.laid_out(Some(agent), &parts, &view.highlights, 0..0))
+        lay_out_rendered(world, &mut transcript, None, view, &showing, width)
+            .then(|| transcript.laid_out(Some(agent), &view.highlights, 0..0))
     }
 }
 
@@ -502,51 +399,51 @@ pub(crate) enum Showing<'v> {
 struct SourcesState(bevy_ecs::system::SystemState<LayoutSources<'static, 'static>>);
 
 /// Brings `transcript` up to date with `showing` through
-/// [`crate::TranscriptRender`] and returns its parts: one pass draws the
+/// [`crate::TranscriptRender`] and commits its parts. One pass draws the
 /// default lines and collects the requests of what is not cached, the
 /// render systems run, and a second pass lays out only what they changed.
-/// `None` when the sources cannot be read.
+/// Returns false when the sources cannot be read.
 pub(crate) fn lay_out_rendered(
     world: &mut World,
-    (transcript, renderers): (&mut Transcript, &mut Renderers),
-    (view, showing, width): (&TranscriptView, &Showing<'_>, u16),
-) -> Option<Vec<Part>> {
+    transcript: &mut Transcript,
+    pane: Option<Entity>,
+    view: &TranscriptView,
+    showing: &Showing<'_>,
+    width: u16,
+) -> bool {
+    let agent = match *showing {
+        Showing::Agent(agent, _) => Some(agent),
+        _ => None,
+    };
+    let cached = std::mem::take(&mut transcript.rendered);
+    let mut renderers = Renderers::new((pane, agent, width), cached);
     let mut state = match world.remove_resource::<SourcesState>() {
         Some(state) => state,
         None => SourcesState(bevy_ecs::system::SystemState::new(world)),
     };
-    let pass = |world: &World,
-                state: &mut SourcesState,
-                transcript: &mut Transcript,
-                renderers: &Renderers| {
+    let mut pass = |world: &World, renderers: &Renderers| {
         let from = state.0.get(world).ok()?;
-        let shown = match *showing {
-            Showing::Agent(agent, changed) => from.agent(agent, changed),
-            Showing::Value(conversation, changed) => {
-                let mut value = ShownConversation::value(conversation);
-                value.changed = changed;
-                Some(value)
-            }
-            Showing::Nothing => None,
-        };
         Some(lay_out_transcript(
             transcript,
             &from,
             (view, renderers),
-            shown.as_ref(),
+            showing,
             width,
         ))
     };
-    let mut parts = pass(world, &mut state, transcript, renderers);
+    let mut parts = pass(world, &renderers);
     if parts.is_some() && renderers.run(world) {
-        parts = pass(world, &mut state, transcript, renderers);
+        parts = pass(world, &renderers);
     }
     world.insert_resource(state);
-    parts
+    let complete = parts.is_some();
+    transcript.rendered = renderers.cached;
+    transcript.commit(parts.unwrap_or_default());
+    complete
 }
 
 #[derive(SystemParam)]
-pub(crate) struct LayoutSources<'w, 's> {
+struct LayoutSources<'w, 's> {
     agents: Query<
         'w,
         's,
@@ -558,7 +455,7 @@ pub(crate) struct LayoutSources<'w, 's> {
     >,
     /// The agents forked from another.
     forks: Query<'w, 's, &'static ForkedFrom>,
-    pub(crate) active: Query<'w, 's, &'static ActiveTurn>,
+    active: Query<'w, 's, &'static ActiveTurn>,
     turns: Query<'w, 's, &'static Calls>,
     /// The replies streaming in that nothing superseded, such as a race's
     /// running members.
@@ -570,7 +467,26 @@ pub(crate) struct LayoutSources<'w, 's> {
         (With<Started>, Without<Outcome>),
     >,
     calls: CallStates<'w, 's>,
-    live: Query<'w, 's, LiveEffect, Without<Settled>>,
+    live: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Effect,
+            (
+                Option<&'static ToolRequest>,
+                Option<&'static ModelRequest>,
+                Option<&'static SentTo>,
+            ),
+            (
+                Option<&'static ForAgent>,
+                Option<&'static Outcome>,
+                Option<&'static InReply>,
+            ),
+            (Has<Started>, Has<Partial>),
+        ),
+        Without<Settled>,
+    >,
     names: Query<'w, 's, &'static Name>,
     facts: Res<'w, CallFacts>,
     notices: Res<'w, Notices>,
@@ -578,44 +494,6 @@ pub(crate) struct LayoutSources<'w, 's> {
 }
 
 impl LayoutSources<'_, '_> {
-    /// The agent `entity` as its transcript draws it, its conversation
-    /// `changed` since the last frame or not; `None` when it is no agent.
-    pub(crate) fn agent(&self, entity: Entity, changed: bool) -> Option<ShownConversation<'_>> {
-        let (id, conversation, replaced) = self.agents.get(entity).ok()?;
-        let turn = self.active.get(entity).ok();
-        let calls = turn.and_then(|turn| self.turns.get(turn.turn()).ok());
-        // The newest of the turn's replies streaming in that nothing
-        // superseded: in a race, the member still running.
-        let partial = calls.and_then(|calls| {
-            let streams = calls.iter();
-            let mut streams =
-                streams.filter_map(|call| Some((call, self.partials.get(call).ok()?)));
-            streams.next_back()
-        });
-        let mut inbox: Vec<(&Effect, &Incoming)> = self
-            .accepted
-            .iter()
-            .filter(|(.., to)| to.0 == entity)
-            .map(|(effect, message, _)| (effect, message))
-            .collect();
-        inbox.sort_by_key(|(effect, _)| effect.id());
-        let forked_from = self.forks.get(entity).ok();
-        let live = self.live_calls();
-        Some(ShownConversation {
-            id: Some(id),
-            conversation,
-            replaced,
-            changed,
-            inbox: inbox.into_iter().map(|(_, message)| message).collect(),
-            calls: self.calls.of(calls.into_iter().flat_map(Calls::iter)),
-            outputs: self.calls.outputs(calls.into_iter().flat_map(Calls::iter)),
-            partial,
-            asides: asides(conversation),
-            children: self.facts.children(&live, &id.0, forked_from),
-            forked_from,
-        })
-    }
-
     /// The effects not settled yet, by the effects that started them, the
     /// calls standing as they stand now.
     fn live_calls(&self) -> CallTree {
@@ -651,167 +529,157 @@ impl LayoutSources<'_, '_> {
 /// and the messages the agent accepted and has not sent yet. Without an
 /// agent, the notices about every agent. `view` is what plugins mark and
 /// `renderers` the looks they added.
-pub(crate) fn lay_out_transcript(
+fn lay_out_transcript(
     transcript: &mut Transcript,
     from: &LayoutSources<'_, '_>,
     (view, renderers): (&TranscriptView, &Renderers),
-    shown: Option<&ShownConversation<'_>>,
+    showing: &Showing<'_>,
     width: u16,
 ) -> Vec<Part> {
     let (notices, facts, theme) = (&*from.notices, &*from.facts, &*from.theme);
-    renderers.at(Place::default());
     let wrap_width = usize::from(width.max(1));
     let mut parts = Vec::new();
-    let Some(shown) = shown else {
+    let source = match *showing {
+        Showing::Agent(entity, changed) => {
+            from.agents
+                .get(entity)
+                .ok()
+                .map(|(id, conversation, replaced)| {
+                    (&conversation.0, changed, Some((entity, id)), replaced)
+                })
+        }
+        Showing::Value(value, changed) => Some((value, changed, None, None)),
+        Showing::Nothing => None,
+    };
+    let Some((conversation, changed, agent, replaced)) = source else {
         // Rows kept from a conversation are not its rows once it is back.
         transcript.clear();
-        let (mut extra, mut marks) = (Vec::new(), Marks::new());
+        let (mut extra, mut marks) = (Vec::new(), Vec::new());
         let notices = notices.numbered();
-        for notice in notices.filter(|(_, notice)| notice.is_for_every_agent()) {
-            notice_lines(notice, &mut extra, &mut marks);
+        for notice in notices.filter(|(_, notice)| notice.agent.is_none()) {
+            marks.push(notice_lines(notice, &mut extra));
         }
-        parts.push(Part::rows(&extra, &marks, wrap_width));
+        parts.push(Part::rows(extra, marks, wrap_width));
         return parts;
     };
-    let conversation = shown.conversation;
-    let entries = ShownEntries::new(conversation, shown.replaced);
-    let count = entries.len();
+    let turn = agent.and_then(|(entity, _)| from.active.get(entity).ok());
+    let active = turn.and_then(|turn| from.turns.get(turn.turn()).ok());
+    let mut calls = BTreeMap::new();
+    let mut outputs = BTreeMap::new();
+    for call in active.into_iter().flat_map(Calls::iter) {
+        if let Some((Some(at), state)) = from.calls.state(call) {
+            calls.insert(at, state);
+        }
+        if let Ok((at, output)) = from.calls.outputs.get(call) {
+            let text = output.text();
+            if !text.is_empty() {
+                outputs.insert(at.at(), text);
+            }
+        }
+    }
+    let forked_from = agent.and_then(|(entity, _)| from.forks.get(entity).ok());
+    let children = agent
+        .map(|(_, id)| facts.children(&from.live_calls(), &id.0, forked_from))
+        .unwrap_or_default();
+    let entries = ShownEntries::new(conversation, replaced);
+    let count = entries.ordered.len();
     // Notes and notices before the first message, after each message,
     // and notices inside one, by where it is among the entries drawn.
-    let mut after: Vec<Vec<(usize, &ShownNotice)>> = vec![Vec::new(); count + 1];
-    let mut asides_after: Vec<Vec<&ShownAside<'_>>> = vec![Vec::new(); count + 1];
+    let mut gaps = vec![Vec::new(); count + 1];
     let stops = Stops::of(conversation, &entries);
     let mut look = Look {
         renderers,
-        agent: shown.id.map(|id| id.0.as_str()),
-        forked_from: shown.forked_from,
-        calls: &shown.calls,
-        outputs: &shown.outputs,
+        agent: agent.map(|(_, id)| id.0.as_str()),
+        forked_from,
+        calls: &calls,
+        outputs: &outputs,
         inside: HashMap::new(),
         facts,
         theme,
-        children: &shown.children,
+        width: wrap_width,
+        children: &children,
         marks: &view.marks,
         stops: &stops,
     };
-    let notices = shown.id.map(|id| (id, notices));
-    let notices = notices
-        .into_iter()
-        .flat_map(|(id, notices)| notices.numbered().map(move |(at, notice)| (id, at, notice)));
-    for (id, at, notice) in notices {
-        let Some(slot) = notice.slot(id, conversation) else {
-            continue;
-        };
-        // Where it goes among the entries drawn: a notice about an archived
-        // entry keeps its place there.
-        let archived = notice.message_in(id).and_then(|(message, items)| {
-            let shown = entries.of_archived(message)?;
-            let count = entries.get(shown).map(|entry| message_items(entry.message));
-            Some(match count.is_some_and(|count| count > items) {
-                true => TranscriptSlot::Inside(shown, items),
-                false => TranscriptSlot::After(shown),
-            })
-        });
-        let shown = archived.or_else(|| match slot {
-            TranscriptSlot::Top => Some(TranscriptSlot::Top),
-            TranscriptSlot::After(index) => entries.of_live(index).map(TranscriptSlot::After),
-            TranscriptSlot::Inside(index, item) => entries
-                .of_live(index)
-                .map(|index| TranscriptSlot::Inside(index, item)),
-        });
-        let before = match shown {
-            None => continue,
-            Some(TranscriptSlot::Top) => 0,
-            Some(TranscriptSlot::After(index)) => index + 1,
-            Some(TranscriptSlot::Inside(index, item)) => {
+    let mut place = |slot: TranscriptSlot, annotation| {
+        let gap = match slot {
+            TranscriptSlot::Top => 0,
+            TranscriptSlot::After(index) => index + 1,
+            TranscriptSlot::Inside(index, item) => {
                 look.inside
                     .entry(index)
                     .or_default()
-                    .push((item, Inside::Notice(at, notice)));
-                continue;
+                    .push((item, annotation));
+                return;
             }
         };
-        if let Some(after) = after.get_mut(before) {
-            after.push((at, notice));
+        if let Some(gap) = gaps.get_mut(gap) {
+            gap.push(annotation);
+        }
+    };
+    if let Some((_, id)) = agent {
+        for (at, notice) in notices.numbered() {
+            if let Some(slot) = notice.slot(id, conversation, &entries) {
+                place(slot, Annotation::Notice(at, notice));
+            }
         }
     }
-    for aside in &shown.asides {
-        let archived = aside
-            .aside
-            .after
-            .and_then(|after| entries.of_archived(after));
-        let before = match TranscriptSlot::of_aside(aside.aside, conversation) {
-            _ if archived.is_some() => archived.map(|at| at + 1),
-            TranscriptSlot::Top => Some(0),
-            TranscriptSlot::After(index) => entries.of_live(index).map(|at| at + 1),
-            TranscriptSlot::Inside(index, item) => {
-                if let Some(index) = entries.of_live(index) {
-                    look.inside
-                        .entry(index)
-                        .or_default()
-                        .push((item, Inside::Aside(aside)));
+    for (id, aside) in conversation.asides() {
+        let slot = TranscriptSlot::of_aside(aside, conversation, Some(&entries));
+        place(slot, Annotation::Aside(id, aside));
+    }
+    transcript.update(&entries, changed, &look);
+    for (index, gap) in gaps.into_iter().enumerate() {
+        let (mut extra, mut marks) = (Vec::new(), Vec::new());
+        // Asides have their own parts above the notices that share the next part.
+        for annotation in gap {
+            match annotation {
+                Annotation::Aside(..) => {
+                    let mut lines = Vec::new();
+                    if let Some(mark) = annotation.draw(&look, None, &mut lines) {
+                        parts.push(Part::rows(lines, vec![mark], wrap_width));
+                    }
                 }
-                continue;
+                Annotation::Notice(..) => marks.extend(annotation.draw(&look, None, &mut extra)),
             }
-        };
-        if let Some(at) = before.and_then(|before| asides_after.get_mut(before)) {
-            at.push(aside);
-        }
-    }
-    transcript.update(&entries, shown.changed, &look, width);
-    renderers.at(Place::default());
-    let mut after = after.into_iter().zip(asides_after);
-    for index in 0..=count {
-        let (notices, asides) = after.next().unwrap_or_default();
-        for aside in asides {
-            let drawn = aside.lines(renderers, theme);
-            if drawn.is_empty() {
-                continue;
-            }
-            let mut lines = vec![LookLine::default()];
-            lines.extend(on_band(drawn, theme.tool));
-            let marks = [(aside.item(), 0..lines.len())];
-            parts.push(Part::rows(&lines, &marks, wrap_width));
-        }
-        let (mut extra, mut marks) = (Vec::new(), Marks::new());
-        for notice in notices {
-            notice_lines(notice, &mut extra, &mut marks);
         }
         if index == count {
-            if let Some((call, partial)) = shown.partial {
+            // In a race, show the newest stream that was not superseded.
+            let partial = active
+                .into_iter()
+                .flat_map(Calls::iter)
+                .rev()
+                .find_map(|call| Some((call, from.partials.get(call).ok()?)));
+            if let Some((call, partial)) = partial {
                 extra.extend(reasoning_lines(&partial.reasoning, wrap_width, theme));
                 if !partial.text.is_empty() {
-                    extra.push(LookLine::default());
-                    let marks = look.marks_in(MarkIn::Streaming(call));
-                    extra.extend(reply_lines(&partial.text, &marks, wrap_width, theme));
+                    look.reply(&partial.text, Some(MarkIn::Streaming(call)), &mut extra);
+                }
+                for (at, call) in partial.calls.iter().enumerate() {
+                    let item = Some(CallItem::Streaming(at));
+                    let call = || ToolRender {
+                        theme: *theme,
+                        item,
+                        ..ToolRender::new(call.shown(), None, CallState::Streaming)
+                    };
+                    look.call_lines(
+                        RenderKey::Streaming(at),
+                        item,
+                        call,
+                        (&mut extra, &mut marks),
+                    );
                 }
             }
-            let streaming = shown
-                .partial
-                .into_iter()
-                .flat_map(|(_, partial)| &partial.calls);
-            for (at, call) in streaming.map(PartialCall::shown).enumerate() {
-                renderers.at(Place::Outside(at));
-                let item = CallItem::Streaming(at);
-                let call = || ToolRender {
-                    theme: *theme,
-                    item: Some(item),
-                    ..ToolRender::new(call, None, CallState::Streaming)
-                };
-                let start = extra.len();
-                let (drawn, decorated) = renderers.call_decorated(call);
-                extra.extend(on_band(drawn, theme.tool));
-                marks.push((TranscriptItem::Call(item), start..extra.len()));
-                for (name, rows) in decorated {
-                    let decoration = TranscriptItem::Decoration(item, name);
-                    marks.push((decoration, start + rows.start..start + rows.end));
-                }
+            if let Some((entity, _)) = agent {
+                inbox_lines(from, entity, theme, &mut extra);
             }
-            inbox_lines(&shown.inbox, theme, &mut extra);
-            parts.push(Part::rows(&extra, &marks, wrap_width));
+            parts.push(Part::rows(extra, marks, wrap_width));
             break;
         }
-        let stands_for = entries.get(index).map_or(0, |entry| entry.stands_for);
+        let stands_for = entries
+            .ordered
+            .get(index)
+            .map_or(0, |entry| entry.stands_for);
         if stands_for > 0 {
             let text = match stands_for {
                 1 => "── 1 message above was compacted ──".to_owned(),
@@ -823,7 +691,7 @@ pub(crate) fn lay_out_transcript(
             ]);
         }
         if !extra.is_empty() {
-            parts.push(Part::rows(&extra, &marks, wrap_width));
+            parts.push(Part::rows(extra, marks, wrap_width));
         }
         parts.push(Part::Message(index));
     }
@@ -867,194 +735,142 @@ impl Lights<'_> {
             |highlight: &Highlight| !highlight.text.is_empty() || !highlight.spans.is_empty();
         self.highlights.iter().any(lights)
     }
+
+    /// Count matches on the exported rows. Only the viewport needs to paint them.
+    pub(crate) fn rows<'a>(
+        &self,
+        source: impl Iterator<Item = (&'a Line<'static>, Option<&'a RowWrap>)>,
+        first: usize,
+        mut paint: Option<&mut [Line<'static>]>,
+    ) -> Vec<DrawnRow> {
+        let mut rows: Vec<_> = source
+            .map(|(line, joint)| DrawnRow {
+                text: line.to_string(),
+                continues: joint.cloned(),
+                lit: Vec::new(),
+            })
+            .collect();
+        if !self.any() {
+            return rows;
+        }
+        let mut start = 0;
+        for line in rows.chunk_by_mut(|_, next| next.continues.is_some()) {
+            let mut text = String::new();
+            let mut ends = Vec::with_capacity(line.len());
+            for row in line.iter_mut() {
+                row.lit.resize(self.highlights.len(), 0);
+                let (gap, content) = unwrapped_row(&row.text, row.continues.as_ref());
+                text.push_str(gap);
+                text.push_str(content);
+                ends.push(text.len());
+            }
+            // A match starting in a dropped gap counts on the following row.
+            let owners = self.matches(&text, first + start, |at, index| {
+                let row = ends.partition_point(|&end| end <= at);
+                if let Some(count) = line.get_mut(row).and_then(|r| r.lit.get_mut(index)) {
+                    *count += 1;
+                }
+            });
+            if let Some(paint) = paint.as_deref_mut() {
+                for (at, (row, end)) in line.iter().zip(ends).enumerate() {
+                    let indent = row.continues.as_ref().map_or(0, |joint| joint.indent);
+                    let from = end - row.text.len().saturating_sub(indent);
+                    if let (Some(row), Some(mask)) =
+                        (paint.get_mut(start + at), owners.get(from..end))
+                    {
+                        Self::paint(row, indent, mask);
+                    }
+                }
+            }
+            start += line.len();
+        }
+        rows
+    }
+
+    /// First highlight to claim each byte of one logical line. A match must
+    /// claim its entire range, including any gap dropped by wrapping.
+    fn matches(
+        &self,
+        text: &str,
+        start: usize,
+        mut count: impl FnMut(usize, usize),
+    ) -> Vec<Option<&Style>> {
+        let mut owners = vec![None; text.len()];
+        for (index, highlight) in self.highlights.iter().enumerate() {
+            let mut claim = |bytes: Range<usize>| {
+                if !bytes.is_empty()
+                    && text.get(bytes.clone()).is_some()
+                    && let Some(range) = owners.get_mut(bytes.clone())
+                    && range.iter().all(Option::is_none)
+                {
+                    range.fill(Some(&highlight.style));
+                    count(bytes.start, index);
+                    return true;
+                }
+                false
+            };
+            if !highlight.spans.is_empty() {
+                for bytes in self.placed.get(&(index, start)).into_iter().flatten() {
+                    claim(bytes.clone());
+                }
+            } else if !highlight.text.is_empty() {
+                let mut chars = text.char_indices();
+                while chars.offset() < text.len() {
+                    let mut window = chars.clone();
+                    let found = highlight.text.chars().all(|expected| {
+                        window.next().is_some_and(|(_, c)| {
+                            c == expected
+                                || !highlight.match_case
+                                    && c.to_lowercase().eq(expected.to_lowercase())
+                        })
+                    });
+                    if found && claim(chars.offset()..window.offset()) {
+                        chars = window;
+                    } else {
+                        chars.next();
+                    }
+                }
+            }
+        }
+        owners
+    }
+
+    fn paint(line: &mut Line<'static>, indent: usize, owners: &[Option<&Style>]) {
+        if owners.iter().all(Option::is_none) {
+            return;
+        }
+        let mut offset: usize = 0;
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for span in &line.spans {
+            for character in span.content.chars() {
+                let owner = offset
+                    .checked_sub(indent)
+                    .and_then(|i| owners.get(i))
+                    .copied()
+                    .flatten();
+                let style = owner.map_or(span.style, |style| span.style.patch(*style));
+                match spans.last_mut() {
+                    Some(span) if span.style == style => span.content.to_mut().push(character),
+                    _ => spans.push(Span::styled(character.to_string(), style)),
+                }
+                offset += character.len_utf8();
+            }
+        }
+        line.spans = spans;
+    }
 }
 
-/// `rows`, the first being row `first` of the transcript, each continuing
-/// the one before it as `continues` says, with each match of `lights` in
-/// its style. A match is sought in each line the rows wrap, so one a wrap
-/// splits lights on both rows.
+/// Paint matches over the original styles, leaving unlit rows untouched.
 pub(crate) fn light(
     rows: &[Line<'static>],
     continues: &[Option<RowWrap>],
     first: usize,
     lights: &Lights<'_>,
 ) -> Vec<Line<'static>> {
-    let joints = continues.iter().map(Option::as_ref);
-    let lit_rows = lit(rows.iter().zip(joints), first, lights);
-    rows.iter()
-        .zip(lit_rows)
-        .map(|(line, row)| {
-            if !row.cells.iter().any(|(.., lit)| *lit) {
-                return line.clone();
-            }
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            for (character, style, _) in row.cells {
-                match spans.last_mut() {
-                    Some(span) if span.style == style => span.content.to_mut().push(character),
-                    _ => spans.push(Span::styled(character.to_string(), style)),
-                }
-            }
-            let mut lit = Line::from(spans).style(line.style);
-            lit.alignment = line.alignment;
-            lit
-        })
-        .collect()
-}
-
-/// A row once highlights are lit: its characters, each with its style and
-/// whether a match lit it, and how many matches of each highlight start
-/// in it.
-pub(crate) struct LitRow {
-    pub(crate) cells: Vec<(char, Style, bool)>,
-    pub(crate) matches: Vec<usize>,
-}
-
-/// A character of a line being searched: in which row it is drawn, at
-/// which character of it (`None` for a blank the wrap dropped), and
-/// whether a match lit it.
-struct Slot {
-    row: usize,
-    at: Option<usize>,
-    character: char,
-    lit: bool,
-}
-
-/// `rows`, the first being row `first` of the transcript, each with how it
-/// continues the row before it, with the matches of `lights` lit. A match
-/// is sought in the line the rows wrap, so it may span rows; it counts in
-/// the row it starts in. A match over a character an earlier match lit is
-/// no match.
-pub(crate) fn lit<'a, 'line: 'a>(
-    rows: impl IntoIterator<Item = (&'a Line<'line>, Option<&'a RowWrap>)>,
-    first: usize,
-    lights: &Lights<'_>,
-) -> Vec<LitRow> {
-    let mut lit = Vec::new();
-    // The line being gathered, and its first row in the transcript.
-    let mut line = Vec::new();
-    let mut start = first;
-    for (row, joint) in rows {
-        if joint.is_none() {
-            light_line(&mut lit, &mut line, start, lights);
-            line.clear();
-            start = first + lit.len();
-        }
-        let at = lit.len();
-        let cells: Vec<(char, Style, bool)> = row
-            .spans
-            .iter()
-            .flat_map(|span| span.content.chars().map(move |c| (c, span.style, false)))
-            .collect();
-        let indent = joint.map_or(0, |joint| joint.indent);
-        let gap = joint.map(|joint| joint.gap.chars()).into_iter().flatten();
-        line.extend(gap.map(|character| Slot {
-            row: at,
-            at: None,
-            character,
-            lit: false,
-        }));
-        let drawn = cells.iter().enumerate().skip(indent);
-        line.extend(drawn.map(|(index, (character, ..))| Slot {
-            row: at,
-            at: Some(index),
-            character: *character,
-            lit: false,
-        }));
-        lit.push(LitRow {
-            cells,
-            matches: vec![0; lights.highlights.len()],
-        });
-    }
-    light_line(&mut lit, &mut line, start, lights);
-    lit
-}
-
-/// Lights the matches of `lights` in `line`, which starts at row `start`
-/// of the transcript, in the `rows` it is drawn in.
-fn light_line(rows: &mut [LitRow], line: &mut [Slot], start: usize, lights: &Lights<'_>) {
-    for (index, highlight) in lights.highlights.iter().enumerate() {
-        if !highlight.spans.is_empty() {
-            let spans = lights.placed.get(&(index, start));
-            for bytes in spans.into_iter().flatten() {
-                if let Some(window) = slots_of(line, bytes) {
-                    light_match(rows, line, window, (index, highlight.style));
-                }
-            }
-            continue;
-        }
-        let needle: Vec<char> = highlight.text.chars().collect();
-        let same = |a: char, b: char| {
-            if highlight.match_case {
-                a == b
-            } else {
-                a.to_lowercase().eq(b.to_lowercase())
-            }
-        };
-        let mut at = 0;
-        while !needle.is_empty() && at + needle.len() <= line.len() {
-            let window = at..at + needle.len();
-            let text = line.get(window.clone()).unwrap_or_default();
-            let found = text
-                .iter()
-                .zip(&needle)
-                .all(|(slot, n)| same(slot.character, *n));
-            if found && light_match(rows, line, window, (index, highlight.style)) {
-                at += needle.len();
-            } else {
-                at += 1;
-            }
-        }
-    }
-}
-
-/// The characters of `line` that `bytes` of its text are; `None` for none,
-/// or for bytes that cut a character or reach past the line.
-fn slots_of(line: &[Slot], bytes: &Range<usize>) -> Option<Range<usize>> {
-    let mut at = 0;
-    let (mut from, mut to) = (None, None);
-    for (index, slot) in line.iter().enumerate() {
-        if at == bytes.start {
-            from = Some(index);
-        }
-        if at == bytes.end {
-            to = Some(index);
-        }
-        at += slot.character.len_utf8();
-    }
-    if at == bytes.end {
-        to = Some(line.len());
-    }
-    Some(from?..to?).filter(|window| !window.is_empty())
-}
-
-/// Lights the characters `window` of `line` as a match of highlight
-/// `index` in `style`, counted in the row it starts in, unless an earlier
-/// match lit one of them; says whether it did.
-fn light_match(
-    rows: &mut [LitRow],
-    line: &mut [Slot],
-    window: Range<usize>,
-    (index, style): (usize, Style),
-) -> bool {
-    let window = line.get_mut(window).unwrap_or_default();
-    if window.iter().any(|slot| slot.lit) {
-        return false;
-    }
-    let start = window.first().map(|slot| slot.row);
-    let count = start.and_then(|row| rows.get_mut(row)?.matches.get_mut(index));
-    if let Some(count) = count {
-        *count += 1;
-    }
-    for slot in window {
-        slot.lit = true;
-        let row = rows.get_mut(slot.row);
-        let cell = slot.at.and_then(|at| row?.cells.get_mut(at));
-        if let Some((_, style_there, lit)) = cell {
-            *style_there = style_there.patch(style);
-            *lit = true;
-        }
-    }
-    true
+    let mut painted = rows.to_vec();
+    let source = rows.iter().zip(continues.iter().map(Option::as_ref));
+    lights.rows(source, first, Some(&mut painted));
+    painted
 }
 
 /// Draws the frame [`layout`] laid out: a compositor. It copies every
@@ -1074,7 +890,7 @@ pub(crate) fn render(
         Query<&Caret>,
         Query<&PaneState, With<TranscriptPane>>,
     ),
-    (spawns, ticks): (PanelSpawns, SystemChangeTick),
+    (spawns, ticks): (Query<SpawnDetails, With<TuiPanel>>, SystemChangeTick),
     mut showing: Query<(Entity, &mut PickerInput, Option<&PickPreview>)>,
     (mut repaints, mut copies): (MessageReader<RedrawArea>, MessageWriter<CopyToClipboard>),
     (theme, wake): (Res<Theme>, Option<Res<Wake>>),
@@ -1102,9 +918,8 @@ pub(crate) fn render(
     let mut panels: Vec<_> = panels.iter().collect();
     let order = |entity| panel::spawn_order(ticks.this_run(), &spawns, entity);
     panels.sort_by_key(|(entity, panel, _)| (layer(panel), order(*entity)));
-    let (under, over_picker): (Vec<_>, Vec<_>) = panels
-        .into_iter()
-        .partition(|(_, panel, _)| layer(panel) < 3);
+    let split = panels.partition_point(|(_, panel, _)| layer(panel) < 3);
+    let (under, over_picker) = panels.split_at(split);
     // The question the editor with the keys holds the answer to.
     let edit = state.answering().and_then(|ask| choices.shown(ask));
     let cursor = carets
@@ -1133,7 +948,7 @@ pub(crate) fn render(
                 overlays.push(canvas.area());
             }
         };
-        for panel in &under {
+        for panel in under {
             copy(frame, panel, &mut surfaces);
         }
         let body = edit.as_ref().zip(keyed);
@@ -1156,7 +971,7 @@ pub(crate) fn render(
                 over.push(area);
                 surfaces.0.push((SurfaceId::Overlay(1), area));
                 if side_by_side(&shown, preview) {
-                    for panel in &over_picker {
+                    for panel in over_picker {
                         copy(frame, panel, &mut surfaces);
                     }
                 }
@@ -1396,12 +1211,15 @@ fn draw_choice(
             (at, list, preview, beside, keys)
         });
     let width = boxed.map_or(area.width.saturating_mul(4) / 5, |(_, list, ..)| list.width);
-    let more = shown.more(choosing);
+    let rows = shown.rows(choosing);
+    let more = rows
+        .get(choosing.selected)
+        .filter(|_| choosing.more)
+        .and_then(|row| shown.item(row)?.1.more);
     let body = wrap_all(
         &plain_lines(more.unwrap_or(shown.body), Style::new()),
         usize::from(width.saturating_sub(2).max(1)),
     );
-    let rows = shown.rows(choosing);
     // Room for the body, the typed line and the rows, up to 3/4 of the
     // screen.
     let wanted = body.len() + usize::from(!body.is_empty()) + 1 + rows.len() + 2;
@@ -1573,26 +1391,42 @@ fn with_keys<'a>(surface: Block<'a>, keys: &str) -> Block<'a> {
 
 /// The messages the agent accepted and has not sent yet, under the
 /// transcript, in the order they came.
-fn inbox_lines(inbox: &[&Incoming], theme: &Theme, lines: &mut Vec<LookLine>) {
+fn inbox_lines(
+    from: &LayoutSources<'_, '_>,
+    entity: Entity,
+    theme: &Theme,
+    lines: &mut Vec<LookLine>,
+) {
+    let mut inbox: Vec<_> = from
+        .accepted
+        .iter()
+        .filter(|(.., to)| to.0 == entity)
+        .map(|(effect, message, _)| (effect.id(), message))
+        .collect();
+    inbox.sort_by_key(|(id, _)| *id);
     if inbox.is_empty() {
         return;
     }
     lines.push(LookLine::default());
-    for message in inbox {
-        let when = match message.mode {
-            DeliveryMode::Steer => "steering",
-            DeliveryMode::Queue => "after this turn",
-            DeliveryMode::Inform => "noted",
-        };
-        let text = message.text();
-        let mut rows = text.lines();
-        let first = Line::from(vec![
-            Span::from(format!("  ⏵ {when}: ")).dim(),
-            Span::from(rows.next().unwrap_or_default().to_owned()).dim(),
-        ]);
-        let rest = rows.map(|row| Line::from(format!("    {row}")).dim());
-        lines.extend(on_band(std::iter::once(first).chain(rest), theme.user));
+    for (_, message) in inbox {
+        inbox_message(message, theme, lines);
     }
+}
+
+fn inbox_message(message: &Incoming, theme: &Theme, lines: &mut Vec<LookLine>) {
+    let when = match message.mode {
+        DeliveryMode::Steer => "steering",
+        DeliveryMode::Queue => "after this turn",
+        DeliveryMode::Inform => "noted",
+    };
+    let text = message.text();
+    let mut rows = text.lines();
+    let first = Line::from(vec![
+        Span::from(format!("  ⏵ {when}: ")).dim(),
+        Span::from(rows.next().unwrap_or_default().to_owned()).dim(),
+    ]);
+    let rest = rows.map(|row| Line::from(format!("    {row}")).dim());
+    lines.extend(on_band(std::iter::once(first).chain(rest), theme.user));
 }
 
 #[cfg(test)]

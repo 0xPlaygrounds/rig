@@ -1,5 +1,6 @@
 use super::*;
 use crate::completion::ToolDefinition;
+use crate::live::CallEnd;
 use crate::live::LiveError;
 use crate::live::tests::{Bench, audio};
 
@@ -23,7 +24,9 @@ fn ready() -> Bench<GeminiLive> {
         bench.told(),
         [LiveEvent::Ready {
             session: None,
-            model: "models/gemini-live".into()
+            model: "models/gemini-live".into(),
+            input: None,
+            output: None,
         }]
     );
     bench
@@ -131,7 +134,10 @@ fn a_model_turn_is_one_reply_and_audio_after_its_end_is_the_next_replys() {
         .collect();
     let said = LiveEvent::Said {
         reply: 1,
+        item: None,
+        content_index: None,
         text: "Once".into(),
+        done: false,
     };
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
@@ -158,7 +164,7 @@ fn a_model_turn_is_one_reply_and_audio_after_its_end_is_the_next_replys() {
         status: ReplyStatus::Cut,
         why: ReplyEndReason::Cut,
     };
-    assert_eq!(bench.told(), [LiveEvent::PersonStarted, cut]);
+    assert_eq!(bench.told(), [LiveEvent::PersonStarted { item: None }, cut]);
 }
 
 #[test]
@@ -182,7 +188,10 @@ fn a_cut_holds_back_the_rest_of_the_reply_and_sends_the_provider_nothing() {
     // Its words are not held back: they are the cut reply's until the turn ends.
     let said = LiveEvent::Said {
         reply: 1,
+        item: None,
+        content_index: None,
         text: "late".into(),
+        done: false,
     };
     assert!(told.contains(&said), "{told:?}");
     assert!(told.contains(&LiveEvent::NotTruncated { reply: 1 }));
@@ -201,6 +210,7 @@ fn a_cut_holds_back_the_rest_of_the_reply_and_sends_the_provider_nothing() {
 fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio() {
     let mut bench = ready();
     let result = |call: &str, output: &str| LiveControl::ToolResult {
+        reply: 1,
         call: call.into(),
         output: output.into(),
     };
@@ -210,24 +220,25 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
         json!({"toolCallCancellation": {"ids": ["c2"]}}),
     ]);
     let told = bench.told();
-    let batch = LiveEvent::ToolCallBatch {
-        reply: 1,
-        calls: vec![
-            LiveToolCall {
-                call: "c1".into(),
-                name: "get_weather".into(),
-                arguments: r#"{"city":"Paris"}"#.into(),
-            },
-            LiveToolCall {
-                call: "c2".into(),
-                name: "get_weather".into(),
-                arguments: r#"{}"#.into(),
-            },
-        ],
-    };
     assert_eq!(
-        told.get(..2),
-        Some(&[LiveEvent::ReplyStarted { reply: 1 }, batch][..])
+        told.get(..3),
+        Some(
+            &[
+                LiveEvent::ReplyStarted { reply: 1 },
+                LiveEvent::ToolCall {
+                    reply: 1,
+                    call: "c1".into(),
+                    name: "get_weather".into(),
+                    arguments: r#"{"city":"Paris"}"#.into(),
+                },
+                LiveEvent::ToolCall {
+                    reply: 1,
+                    call: "c2".into(),
+                    name: "get_weather".into(),
+                    arguments: r#"{}"#.into(),
+                },
+            ][..]
+        )
     );
 
     let before = bench.sent().len();
@@ -280,10 +291,17 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
     // A call the provider took back waits for no result.
     assert_eq!(
         bench.told(),
-        [LiveEvent::Refused {
-            command: c2_cmd,
-            error: LiveError::UnknownCall("c2".into()),
-        }]
+        [
+            LiveEvent::ToolCallEnded {
+                reply: 1,
+                call: "c1".into(),
+                end: CallEnd::Queued
+            },
+            LiveEvent::Refused {
+                command: c2_cmd,
+                error: LiveError::UnknownCall("c2".into()),
+            }
+        ]
     );
     bench.control(LiveControl::Text("hi".into()));
     assert_eq!(
@@ -312,7 +330,8 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
 #[test]
 fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
     let calls = |id: &str| json!({"toolCall": {"functionCalls": [{"id": id, "name": "get_weather", "args": {}}]}});
-    let result = |call: &str| LiveControl::ToolResult {
+    let result = |reply, call: &str| LiveControl::ToolResult {
+        reply,
         call: call.into(),
         output: "{}".into(),
     };
@@ -324,23 +343,24 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
         calls("c1"),
         content(json!({"interrupted": true})),
     ]);
-    bench.control(result("c1"));
+    bench.control(result(1, "c1"));
     // The next turn's call is answered once, though the provider names it again after.
     bench.read([calls("c2")]);
-    bench.control(result("c2"));
+    bench.control(result(2, "c2"));
     bench.read([calls("c2")]);
-    bench.control(result("c2"));
+    bench.control(result(2, "c2"));
     // A turn that completed with its call unanswered takes no result either.
     bench.read([calls("c3"), content(json!({"turnComplete": true}))]);
-    bench.control(result("c3"));
+    bench.control(result(2, "c3"));
     // A call named again after its turn begins no reply.
     bench.read([calls("c3")]);
     let told = bench.told();
-    let called = |event: &&LiveEvent| matches!(event, LiveEvent::ToolCall { .. });
+    let called = |event: &&LiveEvent<GeminiLiveEvent>| matches!(event, LiveEvent::ToolCall { .. });
     assert_eq!(told.iter().filter(called).count(), 3, "{told:?}");
-    let began = |event: &&LiveEvent| matches!(event, LiveEvent::ReplyStarted { .. });
+    let began =
+        |event: &&LiveEvent<GeminiLiveEvent>| matches!(event, LiveEvent::ReplyStarted { .. });
     assert_eq!(told.iter().filter(began).count(), 2, "{told:?}");
-    let unknown = |event: &LiveEvent| match event {
+    let unknown = |event: &LiveEvent<GeminiLiveEvent>| match event {
         LiveEvent::Refused {
             error: LiveError::UnknownCall(call),
             ..
@@ -374,16 +394,14 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
     initial.instructions = "initial".into();
     let mut fallback = setup();
     fallback.instructions = "fallback".into();
-    let machine =
-        GeminiLive::new(initial.clone()).with_setup_recovery(SetupRecovery::new(fallback.clone()));
+    let machine = GeminiLive::new(initial.clone()).with_setup_recovery(fallback.clone());
     let reconnected = machine.for_reconnect();
     assert_eq!(reconnected.active_setup().instructions, "initial");
     assert!(reconnected.phase.pending_recovery().is_some());
 
     // 2. Close code 1007 before setupComplete promotes fallback; network drop (None) does not.
-    let mut bench = Bench::open(
-        GeminiLive::new(initial.clone()).with_setup_recovery(SetupRecovery::new(fallback.clone())),
-    );
+    let mut bench =
+        Bench::open(GeminiLive::new(initial.clone()).with_setup_recovery(fallback.clone()));
     bench.read([json!({
         "sessionResumptionUpdate": {"newHandle": "pre-ready-poison", "resumable": true}
     })]);
@@ -400,7 +418,7 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
     let _ = bench.turn();
     let after_1007 = bench.session.machine().for_reconnect();
     assert_eq!(after_1007.active_setup().instructions, "fallback");
-    assert!(after_1007.active_setup().resume.is_none());
+    assert!(after_1007.configured_resume().is_none());
     assert!(after_1007.phase.pending_recovery().is_none());
 
     // 3. Reserved `extra` fields, non-object tool args, empty backend parts, and proto duration bounds.
@@ -435,7 +453,7 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
     assert_eq!(parse_proto_duration("315576000001s"), None);
     assert_eq!(parse_proto_duration("+5s"), None);
 
-    // 4. Fatal post-ready error drains pending tool calls as DecisionFailed.
+    // 4. Fatal post-ready error drains pending tool calls as ToolCallEnded.
     let mut bench = Bench::open(GeminiLive::new(setup()).with_options(LiveOptions {
         error_policy: crate::live::ErrorPolicy::strict(),
         ..LiveOptions::default()
@@ -455,11 +473,35 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
     assert!(
         told.iter().any(|ev| matches!(
             ev,
-            LiveEvent::DecisionFailed {
-                delegation: Some(id),
-                ..
-            } if id == "c_pending"
+            LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_), ..}, ..} if call == "c_pending"
         )),
-        "fatal error must drain pending tool calls as DecisionFailed: {told:?}"
+        "fatal error must drain pending tool calls as ToolCallEnded: {told:?}"
+    );
+}
+
+#[test]
+fn a_silent_timeout_ends_an_outstanding_call_with_the_session_verdict() {
+    let limit = Duration::from_secs(2);
+    let mut bench = Bench::open(GeminiLive::new(setup()).with_silent_timeout(limit));
+    bench.read([
+        json!({"setupComplete": {}}),
+        json!({"toolCall": {"functionCalls": [{"id": "a", "name": "get_weather", "args": {}}]}}),
+    ]);
+    assert!(
+        bench
+            .told()
+            .iter()
+            .any(|event| matches!(event, LiveEvent::ToolCall { .. }))
+    );
+    bench.clock.advance(limit);
+    assert!(
+        matches!(bench.turn(), std::task::Poll::Ready(Err(ProviderError::Stalled(wait))) if wait == limit)
+    );
+    assert!(
+        matches!(bench.told().as_slice(), [LiveEvent::ToolCallEnded {
+        call, end: CallEnd::Closed {
+            why: CallClosed::Session(LiveError::Closed { code: 1006, reason }), unsent: false,
+        }, ..
+    }] if call == "a" && reason == "silent timeout")
     );
 }

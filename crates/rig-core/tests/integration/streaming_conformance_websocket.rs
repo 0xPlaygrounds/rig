@@ -26,12 +26,14 @@ use rig_core::test_utils::streaming_conformance::{
 };
 use rig_core::test_utils::{RecordingHttpClient, SequencedStreamingHttpClient};
 
-use rig_tungstenite::tokio_tungstenite::{accept_async, tungstenite::Message};
 use tokio::net::TcpListener;
+use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 /// Lower the fixture's byte frames onto ws text messages (one per `data:`
 /// line); an `Err` chunk truncates the script and marks an abrupt abort.
-fn ws_script(chunks: conformance::WireChunks) -> Result<(Vec<String>, bool), ProviderError> {
+fn ws_script(
+    chunks: Vec<Result<conformance::WireInput, rig_core::http_client::Error>>,
+) -> Result<(Vec<String>, bool), ProviderError> {
     let mut messages = Vec::new();
     for chunk in chunks {
         match chunk {

@@ -3,7 +3,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::{Home, Invocation, SessionId};
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness::settings::Settings;
@@ -67,7 +68,7 @@ fn rig(
     command: &str,
     args: &[&str],
     settings: &str,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> CommandRun {
     let invocation = Invocation {
         command: Some(command.to_owned()),
@@ -114,7 +115,7 @@ fn rig(
 }
 
 /// What the model was sent, as JSON text.
-fn sent(model: &MockCompletionModel) -> String {
+fn sent(model: &Model<MockScript, MockRuntime>) -> String {
     let requests = model.requests();
     let history = requests.iter().map(|request| &request.chat_history);
     let history: Vec<_> = history.collect();
@@ -136,7 +137,7 @@ fn a_draft_goes_above_git_s_comments_and_never_stops_a_commit() {
 
     // Drafted: the message above the comments, from the staged diff and
     // both earlier subjects, in one call without tools.
-    let model = MockCompletionModel::from_stream_turns([reply("fix: handle empty input")]);
+    let model = Model::from_stream_turns([reply("fix: handle empty input")]);
     let run = rig(
         &home,
         &repo,
@@ -168,7 +169,7 @@ fn a_draft_goes_above_git_s_comments_and_never_stops_a_commit() {
 
     // A message git already has: nothing touched, no call.
     fs::write(&file, TEMPLATE).ok();
-    let model = MockCompletionModel::from_stream_turns([reply("never asked")]);
+    let model = Model::from_stream_turns([reply("never asked")]);
     let args = [".git/COMMIT_EDITMSG", "message"];
     let run = rig(&home, &repo, COMMIT_MSG_COMMAND, &args, SETTINGS, &model);
     assert_eq!(run, CommandRun::default());
@@ -176,7 +177,7 @@ fn a_draft_goes_above_git_s_comments_and_never_stops_a_commit() {
 
     // The model failing: exit 0, the file as it was, one line on stderr.
     let failing = vec![MockStreamEvent::Error(MockError::provider("overloaded"))];
-    let model = MockCompletionModel::from_stream_turns([failing]);
+    let model = Model::from_stream_turns([failing]);
     let run = rig(
         &home,
         &repo,
@@ -193,7 +194,7 @@ fn a_draft_goes_above_git_s_comments_and_never_stops_a_commit() {
     // `--dry-run` prints the draft.
     let settings = format!("{SETTINGS}max_diff_bytes = 40\n");
     let body = "fix: handle empty input\n\nReturn early when there is nothing to parse.";
-    let model = MockCompletionModel::from_stream_turns([reply(&format!("```\n{body}\n```"))]);
+    let model = Model::from_stream_turns([reply(&format!("```\n{body}\n```"))]);
     let run = rig(
         &home,
         &repo,
@@ -218,7 +219,7 @@ fn a_draft_goes_above_git_s_comments_and_never_stops_a_commit() {
 fn install_keeps_a_foreign_hook_only_when_chained_and_uninstall_never_removes_it() {
     let home = scratch_home("sp-commit-msg-hook-install");
     let repo = repository(&home);
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let hook = repo.join(".git/hooks/prepare-commit-msg");
     let hook_cmd = |args: &[&str]| rig(&home, &repo, HOOK_COMMAND, args, "", &model);
 

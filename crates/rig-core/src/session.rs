@@ -43,24 +43,10 @@ mod core;
 mod lanes;
 mod units;
 use self::close::{Closing, Settled};
-use self::core::{Act, Core, Dialed, Edge, Open, Phase, Reader, Resume, Stage, Ticks, Timer, Wire};
+use self::core::{Act, Core, Dialed, Edge, Open, Phase, Reader, Resume, Stage, Ticks, Wire};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use lanes::Lanes;
 use units::At;
-
-/// How a step or a turn went: `Break` ends the session, as an error does.
-pub type Turn = Result<ControlFlow<()>, ProviderError>;
-
-/// The frame the machine `M` sends.
-pub type UpOf<M> = <<M as Machine>::Link as Protocol>::Up;
-/// The frame it reads.
-pub type DownOf<M> = <<M as Machine>::Link as Protocol>::Down;
-/// The lanes it names.
-pub type LaneOf<M> = <<M as Machine>::Link as Protocol>::Lane;
-/// Its link's mode.
-pub type ModeOf<M> = <<M as Machine>::Link as Protocol>::Mode;
-/// What dials its link.
-pub type DialOf<M> = <<M as Machine>::Link as Protocol>::Dial;
 
 /// What a machine is stepped with. An unhandled input is a compile error.
 pub enum Input<C, P: Protocol> {
@@ -270,6 +256,10 @@ struct TapState {
     notes: Vec<(&'static str, serde_json::Value)>,
 }
 
+/// Position of one reliable frame in this session's main lane.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MainHandoff(u64);
+
 /// What a step writes: its events for the owner, in order, and what it
 /// sends, per lane.
 pub struct Tx<P: Protocol, E> {
@@ -306,8 +296,16 @@ impl<P: Protocol, E> Tx<P, E> {
     /// Record a pure machine-local decision note for an installed observer.
     /// Does nothing when no observer is installed.
     pub fn note(&mut self, kind: &'static str, detail: serde_json::Value) {
+        self.note_with(kind, || detail);
+    }
+
+    pub(crate) fn note_with(
+        &mut self,
+        kind: &'static str,
+        detail: impl FnOnce() -> serde_json::Value,
+    ) {
         if let Some(state) = self.tap_state.as_deref_mut() {
-            state.notes.push((kind, detail));
+            state.notes.push((kind, detail()));
         }
     }
 
@@ -353,6 +351,24 @@ impl<P: Protocol, E> Tx<P, E> {
     /// the machine handles does not.
     pub fn send(&mut self, lane: P::Lane, frame: P::Up) -> Result<(), ProviderError> {
         self.lanes.send(lane, frame, None)
+    }
+
+    /// Queue one reliable main frame and return its hand-over position.
+    /// An exhausted counter returns `None` without queueing the frame.
+    pub(crate) fn send_main_tracked(
+        &mut self,
+        frame: P::Up,
+    ) -> Result<Option<MainHandoff>, ProviderError> {
+        let Some(position) = self.lanes.next_reliable_main() else {
+            return Ok(None);
+        };
+        self.send(P::Lane::MAIN, frame)?;
+        Ok(Some(MainHandoff(position)))
+    }
+
+    /// Whether this session's edge took the frame, not whether the peer read it.
+    pub(crate) fn handed_over(&self, frame: MainHandoff) -> bool {
+        self.lanes.stats.reliable_main_taken >= frame.0
     }
 
     /// As [`Self::send`], but the frame is dropped, and counted, if the edge
@@ -478,7 +494,9 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
     /// ```
     /// # use std::time::Duration;
     /// # use rig_core::link::{Datagrams, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, Tx};
     /// struct Wire;
     /// impl Protocol for Wire {
     ///     type Dial = ();
@@ -492,9 +510,11 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
     ///     type Link = Wire;
     ///     type Command = ();
     ///     type Event = ();
-    ///     fn step(&mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>) -> Turn {
+    ///     fn step(
+    ///         &mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>,
+    ///     ) -> Result<ControlFlow<()>, ProviderError> {
     ///         out.datagram(());
-    ///         Ok(std::ops::ControlFlow::Continue(()))
+    ///         Ok(ControlFlow::Continue(()))
     ///     }
     /// }
     /// ```
@@ -502,7 +522,9 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
     /// ```compile_fail,E0599
     /// # use std::time::Duration;
     /// # use rig_core::link::{Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, Tx};
     /// struct Wire;
     /// impl Protocol for Wire {
     ///     type Dial = ();
@@ -516,9 +538,11 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
     ///     type Link = Wire;
     ///     type Command = ();
     ///     type Event = ();
-    ///     fn step(&mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>) -> Turn {
+    ///     fn step(
+    ///         &mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>,
+    ///     ) -> Result<ControlFlow<()>, ProviderError> {
     ///         out.datagram(());
-    ///         Ok(std::ops::ControlFlow::Continue(()))
+    ///         Ok(ControlFlow::Continue(()))
     ///     }
     /// }
     /// ```
@@ -552,7 +576,12 @@ pub trait Machine {
         now: Duration,
         input: Input<Self::Command, Self::Link>,
         out: &mut Tx<Self::Link, Self::Event>,
-    ) -> Turn;
+    ) -> Result<ControlFlow<()>, ProviderError>;
+
+    /// Emit final events when a turn fails during hand-over or heartbeat,
+    /// outside [`Self::step`]. The link is gone. Only emit events, never queue
+    /// frames. The session reports the original error after these events.
+    fn transport_failed(&mut self, _out: &mut Tx<Self::Link, Self::Event>) {}
 
     /// When the machine wants an [`Input::Tick`] if no other input comes
     /// first, as time since the session began. It gets one tick until it moves.
@@ -591,14 +620,24 @@ const MAX_HEALTH_EVENTS: usize = 256;
 /// before yielding so commands, timers, and close handling cannot starve.
 const MAX_PONGS_PER_POLL: usize = 64;
 
+#[derive(Default)]
+enum Ping {
+    #[default]
+    Idle,
+    Queued,
+    Sent(Duration),
+}
+
+#[derive(Default)]
 struct HeartbeatState {
     interval: Duration,
+    last_now: Duration,
     next_at: Option<Duration>,
-    timer: Option<(Duration, WasmBoxedFuture<'static, ()>)>,
+    timer: Option<WasmBoxedFuture<'static, ()>>,
     ping_seq: u64,
-    pending_ping: Option<u64>,
+    ping: Ping,
+    // A pong can arrive before a flush completes.
     ping_unflushed: bool,
-    ping_in_flight: Option<(u64, Duration)>,
     ping_rtt: Option<Duration>,
     window_write_wait: Option<Duration>,
     window_output_gap: Option<Duration>,
@@ -606,26 +645,17 @@ struct HeartbeatState {
 }
 
 impl HeartbeatState {
-    fn new(interval: Duration) -> Self {
-        Self {
-            interval,
-            next_at: None,
-            timer: None,
-            ping_seq: 0,
-            pending_ping: None,
-            ping_unflushed: false,
-            ping_in_flight: None,
-            ping_rtt: None,
-            window_write_wait: None,
-            window_output_gap: None,
-            events: VecDeque::new(),
+    fn outstanding(&self, now: Duration) -> Option<Duration> {
+        match self.ping {
+            Ping::Sent(at) => Some(now.saturating_sub(at)),
+            Ping::Idle | Ping::Queued => None,
         }
     }
 
     fn queue_ping(&mut self) {
-        if self.ping_in_flight.is_none() && self.pending_ping.is_none() {
+        if matches!(self.ping, Ping::Idle) {
             self.ping_seq = self.ping_seq.saturating_add(1);
-            self.pending_ping = Some(self.ping_seq);
+            self.ping = Ping::Queued;
         }
     }
 }
@@ -637,7 +667,6 @@ struct HealthTracker {
     max_write_wait: Option<Duration>,
     last_recv: Option<Duration>,
     max_output_gap: Option<Duration>,
-    last_now: Duration,
     heartbeat: Option<Box<HeartbeatState>>,
 }
 
@@ -646,70 +675,55 @@ impl HealthTracker {
         duration.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     }
 
-    fn bump_max(slot: &mut Option<Duration>, value: Duration) {
-        *slot = Some(slot.map_or(value, |cur| cur.max(value)));
-    }
-
     fn on_opened(&mut self, now: Duration) {
-        self.last_now = now;
         self.last_recv = Some(now);
         if let Some(hb) = self.heartbeat.as_deref_mut() {
             hb.next_at = Some(now.saturating_add(hb.interval));
-            hb.queue_ping();
         }
     }
 
-    fn on_write_begin(&mut self, now: Duration) {
-        self.last_now = now;
-        if self.write_started.is_none() {
-            self.write_started = Some(now);
+    // Waiting for readiness and handing over a frame start the same wait for flush.
+    fn on_write(tracker: &mut Option<Box<Self>>, now: Duration, failed: bool) {
+        if failed {
+            if let Some(h) = tracker.as_deref_mut() {
+                h.write_started = None;
+            }
+        } else {
+            let h = tracker.get_or_insert_with(Box::default);
+            h.write_started.get_or_insert(now);
         }
     }
 
     fn on_write_flushed(&mut self, now: Duration) {
-        self.last_now = now;
         if let Some(started) = self.write_started.take() {
-            let wait = now.saturating_sub(started);
-            self.last_write_wait = Some(wait);
-            Self::bump_max(&mut self.max_write_wait, wait);
+            let wait = Some(now.saturating_sub(started));
+            self.last_write_wait = wait;
+            self.max_write_wait = self.max_write_wait.max(wait);
             if let Some(hb) = self.heartbeat.as_deref_mut() {
-                Self::bump_max(&mut hb.window_write_wait, wait);
+                hb.window_write_wait = hb.window_write_wait.max(wait);
             }
         }
     }
 
     fn on_frame_received(&mut self, now: Duration) {
-        self.last_now = now;
-        if let Some(prev) = self.last_recv {
-            let gap = now.saturating_sub(prev);
-            Self::bump_max(&mut self.max_output_gap, gap);
-            if let Some(hb) = self.heartbeat.as_deref_mut() {
-                Self::bump_max(&mut hb.window_output_gap, gap);
-            }
+        let gap = self
+            .last_recv
+            .replace(now)
+            .map(|prev| now.saturating_sub(prev));
+        self.max_output_gap = self.max_output_gap.max(gap);
+        if let Some(hb) = self.heartbeat.as_deref_mut() {
+            hb.window_output_gap = hb.window_output_gap.max(gap);
         }
-        self.last_recv = Some(now);
     }
 
     fn on_pong(&mut self, now: Duration, payload: &[u8]) {
-        self.last_now = now;
         if let Some(hb) = self.heartbeat.as_deref_mut()
-            && let Some((seq, sent_at)) = hb.ping_in_flight
-            && payload == seq.to_be_bytes()
+            && let Some(elapsed) = hb.outstanding(now)
+            && payload == hb.ping_seq.to_be_bytes()
         {
-            hb.ping_rtt = Some(now.saturating_sub(sent_at));
-            hb.ping_in_flight = None;
+            hb.ping_rtt = Some(elapsed);
+            hb.ping = Ping::Idle;
         }
-    }
-
-    fn ping_rtt(&self) -> Option<Duration> {
-        self.heartbeat.as_deref().and_then(|hb| hb.ping_rtt)
-    }
-
-    fn ping_outstanding(&self) -> Option<Duration> {
-        self.heartbeat.as_deref().and_then(|hb| {
-            hb.ping_in_flight
-                .map(|(_, sent_at)| self.last_now.saturating_sub(sent_at))
-        })
     }
 
     fn try_send_ping<D: 'static, U: 'static, L: Lane>(
@@ -718,30 +732,18 @@ impl HealthTracker {
         cx: &mut Context<'_>,
         now: Duration,
     ) -> Result<(), ProviderError> {
-        if let Some(seq) = hb.pending_ping {
-            let payload = bytes::Bytes::copy_from_slice(&seq.to_be_bytes());
-            match link.link().poll_ping(cx, payload) {
-                Poll::Ready(Ok(true)) => {
-                    hb.ping_in_flight = Some((seq, now));
-                    hb.pending_ping = None;
-                    hb.ping_unflushed = true;
-                }
-                Poll::Ready(Ok(false)) => {
-                    hb.pending_ping = None;
-                }
-                Poll::Ready(Err(err)) => return Err(err),
-                Poll::Pending => {}
+        if matches!(hb.ping, Ping::Queued) {
+            let payload = bytes::Bytes::copy_from_slice(&hb.ping_seq.to_be_bytes());
+            if let Poll::Ready(sent) = link.link().poll_ping(cx, payload)? {
+                hb.ping_unflushed |= sent;
+                hb.ping = if sent { Ping::Sent(now) } else { Ping::Idle };
             }
         }
-        if hb.ping_unflushed {
-            match link.link().poll_flush(cx) {
-                Poll::Ready(Ok(())) => hb.ping_unflushed = false,
-                Poll::Ready(Err(err)) => {
-                    hb.ping_unflushed = false;
-                    return Err(err);
-                }
-                Poll::Pending => {}
-            }
+        if hb.ping_unflushed
+            && let Poll::Ready(flushed) = link.link().poll_flush(cx)
+        {
+            hb.ping_unflushed = false;
+            flushed?;
         }
         Ok(())
     }
@@ -755,61 +757,38 @@ impl HealthTracker {
         tap: Option<&mut TapCell<P, E>>,
     ) -> Result<bool, ProviderError> {
         let now = clock.now();
-        self.last_now = now;
         let Some(hb) = self.heartbeat.as_deref_mut() else {
             return Ok(false);
         };
-        if hb.next_at.is_none() {
-            hb.next_at = Some(now.saturating_add(hb.interval));
-            hb.queue_ping();
-        }
+        hb.last_now = now;
+        let due = *hb
+            .next_at
+            .get_or_insert_with(|| now.saturating_add(hb.interval));
         Self::try_send_ping(hb, link, cx, now)?;
-
-        let Some(due) = hb.next_at else {
-            return Ok(false);
-        };
         if now >= due {
             let live_gap = self.last_recv.map(|prev| now.saturating_sub(prev));
-            let output_gap = match (hb.window_output_gap.take(), live_gap) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            if let Some(gap) = output_gap {
-                Self::bump_max(&mut self.max_output_gap, gap);
-            }
-            let write_wait = hb.window_write_wait.take();
-            let ping_outstanding = hb
-                .ping_in_flight
-                .map(|(_, sent_at)| now.saturating_sub(sent_at));
-            let pending_reliable = tx.lanes.pending(true);
-            let pending_expirable = tx.lanes.pending(false);
+            let output_gap = hb.window_output_gap.take().max(live_gap);
+            self.max_output_gap = self.max_output_gap.max(output_gap);
             let oldest_wait = tx.lanes.oldest().map(|at| tx.lanes.now.since(at));
-            let backlog_ms = Self::duration_ms(oldest_wait).unwrap_or(0);
 
             let snapshot = LinkHealth {
-                write_wait,
+                write_wait: hb.window_write_wait.take(),
                 ping_rtt: hb.ping_rtt,
-                ping_outstanding,
+                ping_outstanding: hb.outstanding(now),
                 output_gap,
-                pending_reliable,
-                pending_expirable,
-                backlog_ms,
+                pending_reliable: tx.lanes.pending(true),
+                pending_expirable: tx.lanes.pending(false),
+                backlog_ms: Self::duration_ms(oldest_wait).unwrap_or(0),
             };
 
-            let ping_rtt_ms = Self::duration_ms(snapshot.ping_rtt);
-            let ping_outstanding_ms = Self::duration_ms(snapshot.ping_outstanding);
-            let write_wait_ms = Self::duration_ms(snapshot.write_wait);
-            let output_gap_ms = Self::duration_ms(snapshot.output_gap);
             tracing::info!(
                 target: "live_transport",
                 live_transport = true,
-                ping_rtt_ms = ping_rtt_ms,
-                ping_outstanding_ms = ping_outstanding_ms,
+                ping_rtt_ms = Self::duration_ms(snapshot.ping_rtt),
+                ping_outstanding_ms = Self::duration_ms(snapshot.ping_outstanding),
                 backlog_ms = snapshot.backlog_ms,
-                write_wait_ms = write_wait_ms,
-                output_gap_ms = output_gap_ms,
+                write_wait_ms = Self::duration_ms(snapshot.write_wait),
+                output_gap_ms = Self::duration_ms(snapshot.output_gap),
                 pending_reliable = snapshot.pending_reliable,
                 pending_expirable = snapshot.pending_expirable,
                 "live transport health"
@@ -823,8 +802,6 @@ impl HealthTracker {
             }
             hb.events.push_back(snapshot);
 
-            // Send at most one ping in flight; if the previous ping is still
-            // unanswered, report `ping_outstanding` and do not queue another.
             hb.queue_ping();
             Self::try_send_ping(hb, link, cx, now)?;
 
@@ -850,17 +827,10 @@ impl HealthTracker {
             return Ok(true);
         }
 
-        let need_arm = hb
+        let sleep = hb
             .timer
-            .as_ref()
-            .is_none_or(|(armed_at, _)| *armed_at != due);
-        if need_arm {
-            let sleep: WasmBoxedFuture<'static, ()> = Box::pin(clock.wait_until(due));
-            hb.timer = Some((due, sleep));
-        }
-        if let Some((_, sleep)) = hb.timer.as_mut()
-            && sleep.as_mut().poll(cx).is_ready()
-        {
+            .get_or_insert_with(|| Box::pin(clock.wait_until(due)));
+        if sleep.as_mut().poll(cx).is_ready() {
             hb.timer = None;
             cx.waker().wake_by_ref();
         }
@@ -881,7 +851,7 @@ pub struct LinkSession<M: Machine> {
     phase: Phase<Real<M>>,
     /// Made when the link is pending under a deadline: one that moved later
     /// is waited for on the timer already made, until that one fires.
-    timer: Timer<Real<M>>,
+    timer: Option<(At, WasmBoxedFuture<'static, ()>)>,
     ticks: Ticks,
     tap: Option<Box<TapCell<M::Link, M::Event>>>,
     health: Option<Box<HealthTracker>>,
@@ -890,10 +860,10 @@ pub struct LinkSession<M: Machine> {
 /// The handles of a real session: what a transport opens, and a clock's timer.
 struct Real<M>(PhantomData<fn(M)>);
 
-impl<M: Machine> Edge for Real<M> {
-    type Dial = Opening<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>;
-    type Plain = Frames<DownOf<M>, UpOf<M>, LaneOf<M>>;
-    type Full = Boxed<DownOf<M>, UpOf<M>, LaneOf<M>>;
+impl<P: Protocol, M: Machine<Link = P>> Edge for Real<M> {
+    type Dial = Opening<P::Down, P::Up, P::Lane, P::Mode>;
+    type Plain = Frames<P::Down, P::Up, P::Lane>;
+    type Full = Boxed<P::Down, P::Up, P::Lane>;
     type Sleep = WasmBoxedFuture<'static, ()>;
 
     fn accepted(dial: &Self::Dial) -> bool {
@@ -903,15 +873,15 @@ impl<M: Machine> Edge for Real<M> {
 
 /// What a drive of the core came to.
 enum Done {
-    Turn(Poll<Turn>),
+    Turn(Poll<Result<ControlFlow<()>, ProviderError>>),
     Closed(Poll<Result<Settled, ProviderError>>),
 }
 
-impl<M: Machine> LinkSession<M> {
+impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     /// Over the link `opening` opens. Making it sends nothing: the first
     /// turn, or [`Self::close`], drives the link.
     /// The time is the clock's own, and runs while the link is still opening too.
-    pub fn new(machine: M, opening: Opening<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>) -> Self {
+    pub fn new(machine: M, opening: Opening<P::Down, P::Up, P::Lane, P::Mode>) -> Self {
         Self {
             machine,
             tx: Tx::default(),
@@ -928,16 +898,16 @@ impl<M: Machine> LinkSession<M> {
     /// heartbeats and sends no pings).
     #[must_use]
     pub fn with_heartbeat(mut self, interval: Option<Duration>) -> Self {
-        match interval.filter(|iv| !iv.is_zero()) {
-            Some(iv) => {
-                let tracker = self.health.get_or_insert_with(Box::default);
-                tracker.heartbeat = Some(Box::new(HeartbeatState::new(iv)));
-            }
-            None => {
-                if let Some(tracker) = self.health.as_deref_mut() {
-                    tracker.heartbeat = None;
-                }
-            }
+        if let Some(interval) = interval.filter(|iv| !iv.is_zero()) {
+            self.health.get_or_insert_with(Box::default).heartbeat =
+                Some(Box::new(HeartbeatState {
+                    interval,
+                    ping: Ping::Queued,
+                    ping_seq: 1,
+                    ..Default::default()
+                }));
+        } else if let Some(tracker) = self.health.as_deref_mut() {
+            tracker.heartbeat = None;
         }
         self
     }
@@ -952,7 +922,7 @@ impl<M: Machine> LinkSession<M> {
 
     /// Install an internal edge observation tap, synchronized with the
     /// session's current link phase.
-    pub(crate) fn with_tap(mut self, mut tap: Box<dyn SessionTap<M::Link, M::Event>>) -> Self {
+    pub(crate) fn with_tap(mut self, mut tap: Box<dyn SessionTap<P, M::Event>>) -> Self {
         match &self.phase {
             Phase::Live(Stage::Running, Wire::Opening(opening)) => {
                 if opening.accepted {
@@ -976,7 +946,9 @@ impl<M: Machine> LinkSession<M> {
     /// # use std::time::Duration;
     /// # use rig_core::driver::Opened;
     /// # use rig_core::link::{Datagrams, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, LinkSession, Tx};
     /// # struct Wire;
     /// # impl Protocol for Wire {
     /// #     type Dial = (); type Up = (); type Down = (); type Lane = Sole; type Mode = Ordered;
@@ -984,8 +956,10 @@ impl<M: Machine> LinkSession<M> {
     /// # struct Talk;
     /// # impl Machine for Talk {
     /// #     type Link = Wire; type Command = (); type Event = ();
-    /// #     fn step(&mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>) -> Turn {
-    /// #         Ok(std::ops::ControlFlow::Continue(()))
+    /// #     fn step(
+    /// #         &mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>,
+    /// #     ) -> Result<ControlFlow<()>, ProviderError> {
+    /// #         Ok(ControlFlow::Continue(()))
     /// #     }
     /// # }
     /// let ordered: Opened<(), (), Sole> =
@@ -998,7 +972,9 @@ impl<M: Machine> LinkSession<M> {
     /// # use std::time::Duration;
     /// # use rig_core::driver::Opened;
     /// # use rig_core::link::{Datagrams, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, LinkSession, Tx};
     /// # struct Wire;
     /// # impl Protocol for Wire {
     /// #     type Dial = (); type Up = (); type Down = (); type Lane = Sole; type Mode = Datagrams;
@@ -1006,8 +982,10 @@ impl<M: Machine> LinkSession<M> {
     /// # struct Talk;
     /// # impl Machine for Talk {
     /// #     type Link = Wire; type Command = (); type Event = ();
-    /// #     fn step(&mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>) -> Turn {
-    /// #         Ok(std::ops::ControlFlow::Continue(()))
+    /// #     fn step(
+    /// #         &mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>,
+    /// #     ) -> Result<ControlFlow<()>, ProviderError> {
+    /// #         Ok(ControlFlow::Continue(()))
     /// #     }
     /// # }
     /// let ordered: Opened<(), (), Sole> =
@@ -1015,10 +993,7 @@ impl<M: Machine> LinkSession<M> {
     /// # use futures::SinkExt;
     /// let _ = LinkSession::from_opened(Talk, ordered);
     /// ```
-    pub fn from_opened(
-        machine: M,
-        opened: Opened<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>,
-    ) -> Self {
+    pub fn from_opened(machine: M, opened: Opened<P::Down, P::Up, P::Lane, P::Mode>) -> Self {
         Self::new(machine, Opening::ready(opened))
     }
 
@@ -1030,7 +1005,9 @@ impl<M: Machine> LinkSession<M> {
     /// # use futures::SinkExt;
     /// # use rig_core::driver::{Exchange, Opened, Opening, Transport};
     /// # use rig_core::link::{Lane, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, LinkSession, Tx};
     /// # use rig_core::wasm_compat::WasmCompatSend;
     /// /// A socket: it serves every protocol that needs no datagrams.
     /// #[derive(Clone)]
@@ -1048,8 +1025,10 @@ impl<M: Machine> LinkSession<M> {
     /// # struct Talk;
     /// # impl Machine for Talk {
     /// #     type Link = Wire; type Command = (); type Event = ();
-    /// #     fn step(&mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>) -> Turn {
-    /// #         Ok(std::ops::ControlFlow::Continue(()))
+    /// #     fn step(
+    /// #         &mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>,
+    /// #     ) -> Result<ControlFlow<()>, ProviderError> {
+    /// #         Ok(ControlFlow::Continue(()))
     /// #     }
     /// # }
     /// let _ = LinkSession::open(Talk, &Socket, ());
@@ -1060,7 +1039,9 @@ impl<M: Machine> LinkSession<M> {
     /// # use futures::SinkExt;
     /// # use rig_core::driver::{Exchange, Opened, Opening, Transport};
     /// # use rig_core::link::{Datagrams, Lane, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, LinkSession, Tx};
     /// #[derive(Clone)]
     /// struct Socket;
     /// impl<P: Protocol<Mode = Ordered>> Transport<P> for Socket {
@@ -1076,13 +1057,15 @@ impl<M: Machine> LinkSession<M> {
     /// # struct Talk;
     /// # impl Machine for Talk {
     /// #     type Link = Wire; type Command = (); type Event = ();
-    /// #     fn step(&mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>) -> Turn {
-    /// #         Ok(std::ops::ControlFlow::Continue(()))
+    /// #     fn step(
+    /// #         &mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>,
+    /// #     ) -> Result<ControlFlow<()>, ProviderError> {
+    /// #         Ok(ControlFlow::Continue(()))
     /// #     }
     /// # }
     /// let _ = LinkSession::open(Talk, &Socket, ());
     /// ```
-    pub fn open<T: Transport<M::Link>>(machine: M, edge: &T, dial: DialOf<M>) -> Self {
+    pub fn open<T: Transport<P>>(machine: M, edge: &T, dial: P::Dial) -> Self {
         Self::new(machine, edge.send(dial, Exchange::duplex()))
     }
 
@@ -1112,8 +1095,9 @@ impl<M: Machine> LinkSession<M> {
         &mut self,
         cx: &mut Context<'_>,
         clock: &impl Clock,
-        mut resume: Resume<M, Real<M>>,
+        mut resume: Resume<P, Real<M>>,
     ) -> Done {
+        let is_turn = matches!(resume, Resume::Turn);
         let Self {
             machine,
             tx,
@@ -1123,10 +1107,13 @@ impl<M: Machine> LinkSession<M> {
             tap,
             health,
         } = self;
-        loop {
+        let closed = loop {
             let now = At::of(clock.now());
-            if let Some(h) = health.as_deref_mut() {
-                h.last_now = now.get();
+            if let Some(hb) = health
+                .as_deref_mut()
+                .and_then(|h| h.heartbeat.as_deref_mut())
+            {
+                hb.last_now = now.get();
             }
             let core = Core {
                 machine,
@@ -1146,7 +1133,7 @@ impl<M: Machine> LinkSession<M> {
                         && let Some(h) = health.as_deref_mut()
                     {
                         match h.poll_heartbeat(link, cx, clock, tx, tap.as_deref_mut()) {
-                            Ok(true) if matches!(turn, Poll::Pending) => {
+                            Ok(true) if turn.is_pending() => {
                                 return Done::Turn(Poll::Ready(Ok(ControlFlow::Continue(()))));
                             }
                             Ok(_) => {}
@@ -1155,35 +1142,16 @@ impl<M: Machine> LinkSession<M> {
                                 // ping/flush failure never leaves a broken link running.
                                 *phase = Phase::Gone(close::Gone::Dropped);
                                 *timer = None;
-                                if let Some(cell) = tap.as_deref_mut() {
-                                    cell.0.on_session_ended(Some(&err));
-                                }
-                                return Done::Turn(Poll::Ready(Err(err)));
+                                break Poll::Ready(Err(err));
                             }
                         }
                     }
-                    if let Some(cell) = tap.as_deref_mut() {
-                        match &turn {
-                            Poll::Ready(Ok(ControlFlow::Break(()))) => {
-                                cell.0.on_session_ended(None)
-                            }
-                            Poll::Ready(Err(err)) => cell.0.on_session_ended(Some(err)),
-                            Poll::Pending | Poll::Ready(Ok(ControlFlow::Continue(()))) => {}
-                        }
+                    if let Poll::Ready(result) = &turn {
+                        observe_turn(tap.as_deref_mut(), result);
                     }
                     return Done::Turn(turn);
                 }
-                Act::Closed(closed) => {
-                    flush_tap_parts(tx, tap.as_deref_mut());
-                    if let Some(cell) = tap.as_deref_mut() {
-                        match &closed {
-                            Poll::Ready(Ok(_)) => cell.0.on_session_ended(None),
-                            Poll::Ready(Err(err)) => cell.0.on_session_ended(Some(err)),
-                            Poll::Pending => {}
-                        }
-                    }
-                    return Done::Closed(closed);
-                }
+                Act::Closed(closed) => break closed,
                 Act::Dial(mut dial, then) => {
                     let dialed = match Pin::new(&mut dial).poll(cx) {
                         Poll::Pending => Dialed::Pending(dial),
@@ -1207,51 +1175,27 @@ impl<M: Machine> LinkSession<M> {
                     };
                     Resume::Dialed(then, dialed)
                 }
-                Act::Read(Reader::Plain(frames), then) => {
-                    let read = frames.poll_recv(cx);
-                    match &read {
-                        Poll::Ready(Ok(Recv::Frame(lane, frame))) if tx.lanes.hears(*lane) => {
-                            health
-                                .get_or_insert_with(Box::default)
-                                .on_frame_received(now.get());
-                            if let Some(cell) = tap.as_deref_mut() {
-                                cell.0.on_received(frame);
-                            }
-                        }
-                        Poll::Ready(Ok(Recv::Pong(payload))) => {
-                            if let Some(h) = health.as_deref_mut() {
-                                h.on_pong(now.get(), payload);
-                            }
-                        }
-                        Poll::Pending
-                        | Poll::Ready(
-                            Ok(
-                                Recv::Frame(..)
-                                | Recv::Datagram(_)
-                                | Recv::Lane(..)
-                                | Recv::Closed(_),
-                            )
-                            | Err(_),
-                        ) => {}
-                    }
-                    Resume::Read(then, read)
-                }
-                Act::Read(Reader::Full(link), then) => {
+                Act::Read(mut reader, then) => {
                     let mut pongs = 0usize;
                     let read = loop {
-                        let poll = link.link().poll_recv(cx);
-                        if let Poll::Ready(Ok(Recv::Pong(payload))) = &poll {
-                            if let Some(h) = health.as_deref_mut() {
-                                h.on_pong(now.get(), payload);
-                            }
-                            pongs = pongs.saturating_add(1);
-                            if pongs >= MAX_PONGS_PER_POLL {
-                                cx.waker().wake_by_ref();
-                                break Poll::Pending;
-                            }
-                            continue;
+                        let poll = match &mut reader {
+                            Reader::Plain(frames) => frames.poll_recv(cx),
+                            Reader::Full(link) => link.link().poll_recv(cx),
+                        };
+                        let Poll::Ready(Ok(Recv::Pong(payload))) = &poll else {
+                            break poll;
+                        };
+                        if let Some(h) = health.as_deref_mut() {
+                            h.on_pong(now.get(), payload);
                         }
-                        break poll;
+                        if matches!(reader, Reader::Plain(_)) {
+                            break poll;
+                        }
+                        pongs = pongs.saturating_add(1);
+                        if pongs >= MAX_PONGS_PER_POLL {
+                            cx.waker().wake_by_ref();
+                            break Poll::Pending;
+                        }
                     };
                     if let Poll::Ready(Ok(Recv::Frame(lane, frame))) = &read
                         && tx.lanes.hears(*lane)
@@ -1267,20 +1211,11 @@ impl<M: Machine> LinkSession<M> {
                 }
                 Act::Ready(link, lane, then) => {
                     let ready = link.link().poll_ready(cx, lane);
-                    match &ready {
-                        Poll::Pending => {
-                            health
-                                .get_or_insert_with(Box::default)
-                                .on_write_begin(now.get());
-                        }
-                        Poll::Ready(Err(_)) => {
-                            if let Some(h) = health.as_deref_mut() {
-                                h.write_started = None;
-                            }
-                        }
-                        Poll::Ready(Ok(())) => {}
+                    let failed = matches!(ready, Poll::Ready(Err(_)));
+                    if ready.is_pending() || failed {
+                        HealthTracker::on_write(health, now.get(), failed);
                     }
-                    let held = matches!(ready, Poll::Ready(Err(_))) && link.link().holds();
+                    let held = failed && link.link().holds();
                     Resume::Ready(then, ready, held)
                 }
                 Act::Send(link, lane, frame, then) => {
@@ -1289,13 +1224,7 @@ impl<M: Machine> LinkSession<M> {
                         cell.0.prepare_send(lane, &frame);
                     }
                     let sent = link.link().start_send(lane, frame);
-                    if sent.is_ok() {
-                        health
-                            .get_or_insert_with(Box::default)
-                            .on_write_begin(now.get());
-                    } else if let Some(h) = health.as_deref_mut() {
-                        h.write_started = None;
-                    }
+                    HealthTracker::on_write(health, now.get(), sent.is_err());
                     if let Some(cell) = tap.as_deref_mut() {
                         cell.0.commit_send(sent.is_ok());
                     }
@@ -1327,7 +1256,18 @@ impl<M: Machine> LinkSession<M> {
                 }
             };
             flush_tap_parts(tx, tap.as_deref_mut());
+        };
+        // Only failures outside a step need the machine's final events.
+        if is_turn && matches!(closed, Poll::Ready(Err(_))) {
+            machine.transport_failed(tx);
         }
+        flush_tap_parts(tx, tap.as_deref_mut());
+        if let Poll::Ready(result) = &closed
+            && let Some(cell) = tap.as_deref_mut()
+        {
+            cell.0.on_session_ended(result.as_ref().err());
+        }
+        Done::Closed(closed)
     }
 
     /// Run one turn: drop what expired, hand the edge the frames it can
@@ -1356,7 +1296,11 @@ impl<M: Machine> LinkSession<M> {
     /// half that is over) is dropped, and the next input is read in the
     /// same poll, up to [`Limits::budget`] inputs read in one poll: after
     /// that many, all dropped, the turn wakes itself and is pending.
-    pub fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &impl Clock) -> Poll<Turn> {
+    pub fn poll_turn(
+        &mut self,
+        cx: &mut Context<'_>,
+        clock: &impl Clock,
+    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         match self.drive(cx, clock, Resume::Turn) {
             Done::Turn(turn) => turn,
             // The turn in which the link ends is `Break`.
@@ -1365,7 +1309,10 @@ impl<M: Machine> LinkSession<M> {
     }
 
     /// [`Self::poll_turn`] as a future. Dropping it loses nothing.
-    pub fn turn(&mut self, clock: &impl Clock) -> impl Future<Output = Turn> {
+    pub fn turn(
+        &mut self,
+        clock: &impl Clock,
+    ) -> impl Future<Output = Result<ControlFlow<()>, ProviderError>> {
         std::future::poll_fn(move |cx| self.poll_turn(cx, clock))
     }
 
@@ -1378,16 +1325,14 @@ impl<M: Machine> LinkSession<M> {
     /// no next turn: what that step queued is left to [`Self::close`], or
     /// abandoned with the link. A step that fails drops the link. On a
     /// session that ended the machine is not stepped, and the result is `Break`.
-    pub fn command(&mut self, now: Duration, command: M::Command) -> Turn {
+    pub fn command(
+        &mut self,
+        now: Duration,
+        command: M::Command,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let turn = self.core().command(At::of(now), command);
         flush_tap_parts(&mut self.tx, self.tap.as_deref_mut());
-        if let Some(cell) = self.tap.as_deref_mut() {
-            match &turn {
-                Ok(ControlFlow::Break(())) => cell.0.on_session_ended(None),
-                Err(err) => cell.0.on_session_ended(Some(err)),
-                Ok(ControlFlow::Continue(())) => {}
-            }
-        }
+        observe_turn(self.tap.as_deref_mut(), &turn);
         turn
     }
 
@@ -1409,6 +1354,7 @@ impl<M: Machine> LinkSession<M> {
         let lanes = &self.tx.lanes;
         let counts = lanes.stats;
         let health = self.health.as_deref();
+        let heartbeat = health.and_then(|h| h.heartbeat.as_deref());
         LinkStats {
             taken: counts.taken,
             taken_expirable: counts.taken_expirable,
@@ -1424,14 +1370,14 @@ impl<M: Machine> LinkSession<M> {
             lanes: lanes.count(),
             last_write_wait: health.and_then(|h| h.last_write_wait),
             max_write_wait: health.and_then(|h| h.max_write_wait),
-            ping_rtt: health.and_then(HealthTracker::ping_rtt),
-            ping_outstanding: health.and_then(HealthTracker::ping_outstanding),
+            ping_rtt: heartbeat.and_then(|hb| hb.ping_rtt),
+            ping_outstanding: heartbeat.and_then(|hb| hb.outstanding(hb.last_now)),
             max_output_gap: health.and_then(|h| h.max_output_gap),
         }
     }
 
     /// Frames queued on `lane` that the edge has not taken.
-    pub fn pending(&self, lane: LaneOf<M>) -> usize {
+    pub fn pending(&self, lane: P::Lane) -> usize {
         self.tx.lanes.queued(lane)
     }
 
@@ -1473,7 +1419,9 @@ impl<M: Machine> LinkSession<M> {
     /// # use std::time::Duration;
     /// # use rig_core::driver::Opening;
     /// # use rig_core::link::{Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, LinkSession, Tx};
     /// struct Wire;
     /// impl Protocol for Wire {
     ///     type Dial = ();
@@ -1487,9 +1435,11 @@ impl<M: Machine> LinkSession<M> {
     ///     type Link = Wire;
     ///     type Command = ();
     ///     type Event = ();
-    ///     fn step(&mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>) -> Turn {
+    ///     fn step(
+    ///         &mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>,
+    ///     ) -> Result<ControlFlow<()>, ProviderError> {
     ///         let _ = out;
-    ///         Ok(std::ops::ControlFlow::Continue(()))
+    ///         Ok(ControlFlow::Continue(()))
     ///     }
     /// }
     /// let clock = web_time::Instant::now();
@@ -1519,9 +1469,28 @@ impl<M: Machine> LinkSession<M> {
         self.machine
     }
 
-    /// Abort and give the machine back.
+    /// Abort and give the machine back, discarding unread events. A machine
+    /// may suppress a replay even when the owner never took the original event.
+    /// Use [`Self::into_machine_and_events`] to keep those events.
     pub fn into_machine(self) -> M {
         self.machine
+    }
+
+    /// Abort and return the machine with its unread events in emission order.
+    /// This does not poll the link, deliver queued frames or synthesize endings.
+    pub fn into_machine_and_events(self) -> (M, impl ExactSizeIterator<Item = M::Event>) {
+        (self.machine, self.tx.events.into_iter())
+    }
+}
+
+fn observe_turn<P: Protocol, E>(
+    tap: Option<&mut TapCell<P, E>>,
+    turn: &Result<ControlFlow<()>, ProviderError>,
+) {
+    if !matches!(turn, Ok(ControlFlow::Continue(())))
+        && let Some(cell) = tap
+    {
+        cell.0.on_session_ended(turn.as_ref().err());
     }
 }
 

@@ -73,31 +73,26 @@ fn keys<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Keys, D::Error> {
     text.parse().map_err(serde::de::Error::custom)
 }
 
-/// A transcript: the pane and the agent it shows, none for a conversation
-/// no agent holds. Message ids rise from 0 in each conversation, so a
-/// call's place names a call only within one. An entity's generation keeps
-/// one that is gone from naming a later one.
-type Shown = (Entity, Option<Entity>);
-
 /// Which calls are drawn whole: in a transcript of `all`, every call but
-/// those `flipped`; in any other, only those.
+/// those `flipped`; in any other, only those. A transcript is keyed by pane
+/// and optional agent since message ids are local to each conversation.
 #[derive(Resource, Default, Debug)]
 struct Unfolded {
     /// The transcripts whose every call the key showed.
-    all: HashSet<Shown>,
+    all: HashSet<(Entity, Option<Entity>)>,
     /// The calls the key flipped from what `all` says.
-    flipped: HashSet<(Shown, CallItem)>,
+    flipped: HashSet<((Entity, Option<Entity>), CallItem)>,
 }
 
 impl Unfolded {
     /// Whether the call `item` of `shown` is drawn whole.
-    fn shows(&self, shown: Shown, item: Option<CallItem>) -> bool {
+    fn shows(&self, shown: (Entity, Option<Entity>), item: Option<CallItem>) -> bool {
         let flipped = item.is_some_and(|item| self.flipped.contains(&(shown, item)));
         self.all.contains(&shown) != flipped
     }
 
     /// Flips the call `item` of `shown`, or every call of it with none.
-    fn flip(&mut self, shown: Shown, item: Option<CallItem>) {
+    fn flip(&mut self, shown: (Entity, Option<Entity>), item: Option<CallItem>) {
         match item {
             Some(item) if !self.flipped.remove(&(shown, item)) => {
                 self.flipped.insert((shown, item));

@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rig_agent::agent::AgentBuilder;
-use rig_agent::test_utils::MockCompletionModel;
 use rig_agent::tool::server::ToolServer;
 use rig_agent::tool::{DynamicTool, ToolContext};
+use rig_core::Model;
 use rig_core::message::ToolName;
 use rmcp::model::*;
 use rmcp::service::RequestContext;
@@ -114,7 +114,7 @@ async fn tools_keep_their_connection_open_until_they_are_dropped() {
     drop(connection);
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let output = rig_agent::tool::RegisteredTool::from_dynamic(fetch.clone())
+    let output = rig_agent::tool::RegisteredTool::from(fetch.clone())
         .execute("{}".to_owned(), &mut ToolContext::new())
         .await
         .into_result()
@@ -141,11 +141,11 @@ async fn model_names_differ_from_the_mcp_names_sent_to_each_server() {
         DynamicTool::try_from(tool).expect("tool name")
     };
     let handle = ToolServer::new()
-        .dynamic_tool(alias(
+        .tool(alias(
             first.tools().await.expect("tools").remove(0),
             "first_fetch",
         ))
-        .dynamic_tool(alias(
+        .tool(alias(
             second.tools().await.expect("tools").remove(0),
             "second_fetch",
         ))
@@ -199,7 +199,7 @@ async fn call_meta_is_derived_from_the_arguments_sent() {
             Some(meta)
         });
     let handle = ToolServer::new()
-        .dynamic_tool(DynamicTool::try_from(tool).expect("tool name"))
+        .tool(DynamicTool::try_from(tool).expect("tool name"))
         .run();
 
     let mut run_meta = RequestMetaObject::new();
@@ -281,7 +281,7 @@ async fn resources_are_listed_read_and_given_as_agent_context() {
         [ResourceContents::TextResourceContents { text, .. }] if text == "docs memo: ship on Friday"
     ));
 
-    let model = MockCompletionModel::text("Friday.");
+    let model = Model::text("Friday.");
     let agent = AgentBuilder::new(model.clone())
         .dynamic_context_handler(4, connection.resource_context(uris))
         .build();

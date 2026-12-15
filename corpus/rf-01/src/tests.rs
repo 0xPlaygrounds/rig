@@ -10,7 +10,7 @@ use rig_core::conversation::pairing;
 use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
 use rig_core::error::ProviderError;
 use rig_core::message::UserContent;
-use rig_core::test_utils::{MockCompletionModel, MockFrame, MockScript, MockTurn};
+use rig_core::test_utils::{MockFrame, MockRuntime, MockScript, MockTurn};
 use rig_core::tool::{ToolContext, ToolExecutionError};
 use rig_memory::recent::LastMessages;
 use tokio::sync::{Barrier, Notify};
@@ -105,10 +105,10 @@ impl ThreadStore for Faulty {
     }
 }
 
-fn agent(model: &MockCompletionModel) -> Agent {
+fn agent(model: &Model<MockScript, MockRuntime>) -> Agent {
     AgentBuilder::new(model.clone())
         .tool(LookupOrder)
-        .default_max_turns(4)
+        .max_turns(4)
         .build()
 }
 
@@ -128,7 +128,7 @@ fn starts_with_tool_result(history: &[Arc<Message>]) -> bool {
 /// exchange; both exchanges are whole, in order, once each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_asks_on_one_thread_both_land_once() {
-    let model = MockCompletionModel::from_turns([MockTurn::text("A"), MockTurn::text("B")]);
+    let model = Model::from_turns([MockTurn::text("A"), MockTurn::text("B")]);
     let store = Arc::new(Faulty {
         barrier: Some(Barrier::new(2)),
         gated: AtomicUsize::new(2),
@@ -173,7 +173,7 @@ async fn concurrent_asks_on_one_thread_both_land_once() {
 /// whole batch takes about one load and one append, not twenty of each.
 #[tokio::test(start_paused = true)]
 async fn twenty_threads_run_in_parallel() {
-    let model = MockCompletionModel::from_turns((0..20).map(|n| MockTurn::text(format!("r{n}"))));
+    let model = Model::from_turns((0..20).map(|n| MockTurn::text(format!("r{n}"))));
     let store = InMemoryStore::with_latency(Duration::from_millis(50));
     let shared = Arc::new(SharedThread::new(agent(&model), store.clone()));
     let started = tokio::time::Instant::now();
@@ -197,7 +197,7 @@ async fn twenty_threads_run_in_parallel() {
 /// Seeds `thread` with an exchange that called `lookup_order`, then a
 /// question another client stored with no reply yet: five messages.
 async fn seed_tool_thread(store: &InMemoryStore, thread: &str) -> Option<Vec<StoredMessage>> {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call(
             "call-1",
             "lookup_order",
@@ -221,7 +221,7 @@ async fn window_never_sends_an_orphaned_tool_result() {
         return;
     };
     assert_eq!(seeded.len(), 5);
-    let model = MockCompletionModel::text("Yes, it is insured.");
+    let model = Model::text("Yes, it is insured.");
     let shared = SharedThread::new(agent(&model), store.clone()).window(LastMessages(3));
     ok(shared.ask("t", "thanks").await);
 
@@ -246,7 +246,7 @@ async fn a_fresh_wrapper_continues_the_thread() {
     let Some(seeded) = seed_tool_thread(&store, "t").await else {
         return;
     };
-    let model = MockCompletionModel::text("Yes, it is insured.");
+    let model = Model::text("Yes, it is insured.");
     let fresh = SharedThread::new(agent(&model), store.clone());
     ok(fresh.ask("t", "hello again").await);
 
@@ -284,7 +284,7 @@ async fn a_fresh_wrapper_continues_the_thread() {
 /// writes it once.
 #[tokio::test]
 async fn store_failures_never_lose_or_duplicate() {
-    let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+    let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let store = Arc::new(Faulty::default());
     let shared = SharedThread::new(agent(&model), Arc::clone(&store)).save_attempts(3);
 

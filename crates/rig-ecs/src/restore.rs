@@ -57,16 +57,16 @@ use serde_json::Value;
 use web_time::SystemTime;
 
 use super::agent::{
-    Agent, AgentId, CallOf, Calls, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome,
+    Agent, AgentId, Calls, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome,
 };
 use super::effects::Effects;
 use super::inbox::{Unsent, kept};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
-use super::stage::{Admitted, Decision, Effect, ForAgent, Holds, Outcome, Settled, Started};
-use super::tools::{Footprint, InReply, ToolRequest};
-use super::turn::{Stopper, TurnCall, not_finished};
+use super::stage::{Admitted, Decision, ForAgent, PendingDecision, Started};
+use super::tools::{Footprint, ToolRequest};
+use super::turn::{Stopper, not_finished, turn_call};
 
 /// The kind of the aside that marks a call that may change something from
 /// its start, and any call once it settled, until its reply's results are
@@ -104,99 +104,85 @@ enum CallMark {
 pub(crate) struct KeptFacts(pub(crate) ToolResultContext);
 
 impl CallMark {
-    fn call(&self) -> &CallId {
+    fn slot(&self) -> (&CallId, Option<CallRef>) {
         match self {
-            Self::Started { call, .. } | Self::Settled { call, .. } => call,
-        }
-    }
-
-    fn at(&self) -> Option<CallRef> {
-        match self {
-            Self::Started { at, .. } | Self::Settled { at, .. } => *at,
+            Self::Started { call, at } | Self::Settled { call, at, .. } => (call, *at),
         }
     }
 }
 
 /// The `rig.call` marks of `conversation`.
-fn marks(conversation: &rig_core::conversation::Conversation) -> Vec<(AsideId, CallMark)> {
+fn marks(
+    conversation: &rig_core::conversation::Conversation,
+) -> impl Iterator<Item = (AsideId, CallMark)> {
     conversation
         .asides()
         .filter_map(|(id, aside)| Some((id, aside.read(CALL_MARK)?)))
-        .collect()
 }
 
-/// The mark of each of `calls`, the calls a reply still owes with their
-/// places, among `marks`, in call order: the mark saved at its place for
-/// its id, else, among the rest, the one [`placed`] pairs with it.
-fn marked<'m>(
-    calls: &[(CallRef, ToolCall)],
-    marks: &'m [(AsideId, CallMark)],
-) -> Vec<Option<&'m (AsideId, CallMark)>> {
-    let calls: Vec<_> = calls.iter().map(|(at, call)| (*at, &call.id)).collect();
-    let marks: Vec<_> = marks
-        .iter()
-        .map(|mark| (mark.1.call(), mark.1.at(), mark))
-        .collect();
-    placed(&calls, &marks)
+/// Pairs pending calls with marks in reply order and removes marks no
+/// longer owed. An old mark without a position still pairs by call id.
+fn reconcile_marks(
+    conversation: &mut rig_core::conversation::Conversation,
+    pending: &[(CallRef, ToolCall)],
+) -> impl Iterator<Item = Option<CallMark>> + use<> {
+    let mut marks: Vec<_> = marks(conversation).map(Some).collect();
+    let calls: Vec<_> = pending.iter().map(|(at, call)| (*at, &call.id)).collect();
+    let mut items = Vec::with_capacity(marks.len());
+    for (i, (_, mark)) in marks.iter().flatten().enumerate() {
+        let (id, at) = mark.slot();
+        items.push((id, at, i));
+    }
+    let owed = placed(&calls, &items);
+    for (i, (id, _)) in marks.iter().flatten().enumerate() {
+        if !owed.contains(&Some(i)) {
+            conversation.remove_aside(*id);
+        }
+    }
+    // Each position is unique, so the restored entity can take its result and facts.
+    owed.into_iter()
+        .map(move |i| Some(marks.get_mut(i?)?.take()?.1))
 }
 
-/// Marks the call `call`, at its place `at`, started on `conversation`,
-/// after its last entry, in place of a mark it had, such as one a restart
-/// let run again.
-pub(crate) fn mark_started(
+/// Writes a fresh start mark after the last entry, or settles a call in
+/// place. An already settled call needs neither a rewrite nor its facts.
+pub(crate) fn mark_call(
     conversation: &mut rig_core::conversation::Conversation,
     (call, at): (&CallId, CallRef),
+    settled: Option<&dyn Fn() -> (ToolResult, ToolResultContext)>,
 ) {
-    let after = conversation.entries().next_back().map(|entry| entry.id);
-    let mark = CallMark::Started {
-        call: call.clone(),
-        at: Some(at),
+    let had = marks(conversation).find(|(_, mark)| mark.slot().1 == Some(at));
+    let mark = match settled {
+        Some(_) if matches!(had, Some((_, CallMark::Settled { .. }))) => return,
+        Some(answer) => {
+            let (result, facts) = answer();
+            CallMark::Settled {
+                call: call.clone(),
+                at: Some(at),
+                result,
+                facts,
+            }
+        }
+        None => CallMark::Started {
+            call: call.clone(),
+            at: Some(at),
+        },
     };
     let value = serde_json::to_value(mark).unwrap_or_default();
+    if let Some((id, _)) = had
+        && settled.is_some()
+    {
+        if let Some(aside) = conversation.aside(id).cloned() {
+            conversation.replace_aside(id, Aside { value, ..aside });
+        }
+        return;
+    }
+    let after = conversation.entries().next_back().map(|entry| entry.id);
     let aside = Aside::new(CALL_MARK, Author::rig(), value).after(after);
-    let had = marks(conversation)
-        .into_iter()
-        .find(|(_, mark)| mark.at() == Some(at));
     if let Some((id, _)) = had {
         conversation.replace_aside(id, aside);
     } else {
         conversation.add_aside(aside);
-    }
-}
-
-/// Marks the call `call`, at its place `at`, settled with `result` and the
-/// facts it published (`facts`, asked only for a new mark) on
-/// `conversation`: in place of its started mark, else after its last
-/// entry; a call marked settled already is left as it is.
-pub(crate) fn mark_settled(
-    conversation: &mut rig_core::conversation::Conversation,
-    (call, at): (&CallId, CallRef),
-    result: &ToolResult,
-    facts: impl FnOnce() -> ToolResultContext,
-) {
-    let had = marks(conversation)
-        .into_iter()
-        .find(|(_, mark)| mark.at() == Some(at));
-    if matches!(had, Some((_, CallMark::Settled { .. }))) {
-        return;
-    }
-    let mark = CallMark::Settled {
-        call: call.clone(),
-        at: Some(at),
-        result: result.clone(),
-        facts: facts(),
-    };
-    let value = serde_json::to_value(mark).unwrap_or_default();
-    match had {
-        Some((id, _)) => {
-            if let Some(aside) = conversation.aside(id).cloned() {
-                conversation.replace_aside(id, Aside { value, ..aside });
-            }
-        }
-        None => {
-            let after = conversation.entries().next_back().map(|entry| entry.id);
-            conversation.add_aside(Aside::new(CALL_MARK, Author::rig(), value).after(after));
-        }
     }
 }
 
@@ -208,14 +194,13 @@ pub(crate) fn commit_results(
     results: impl Into<Entry>,
 ) {
     conversation.push(results.into());
-    let pending = conversation.pending_calls();
-    let marks = marks(conversation);
-    let owed = marked(&pending, &marks);
-    let owed: Vec<AsideId> = owed.into_iter().flatten().map(|(id, _)| *id).collect();
-    for (id, _) in marks {
-        if !owed.contains(&id) {
-            conversation.remove_aside(id);
-        }
+    if conversation
+        .asides()
+        .rev()
+        .any(|(_, aside)| aside.kind == CALL_MARK)
+    {
+        let pending = conversation.pending_calls();
+        let _ = reconcile_marks(conversation, &pending);
     }
 }
 
@@ -301,16 +286,7 @@ pub(crate) fn stop_restored(
 /// Answers each restored call still [`Interrupted`], undecided and unheld,
 /// once every gate ran, as `rig-ecs`.
 pub(crate) fn answer_interrupted(
-    mut calls: Query<
-        (&Interrupted, Option<&Footprint>, &mut Decision),
-        (
-            With<Admitted>,
-            Without<Outcome>,
-            Without<Started>,
-            Without<Settled>,
-            Without<Holds>,
-        ),
-    >,
+    mut calls: Query<(&Interrupted, Option<&Footprint>, &mut Decision), PendingDecision>,
 ) {
     for (interrupted, footprint, mut decision) in &mut calls {
         if decision.is_decided() {
@@ -352,25 +328,21 @@ pub struct Restored;
 /// this build saves stays in the session for a build that does, which only
 /// the log says. What reading repaired is shown as a notice too.
 pub(crate) fn restore_session(world: &mut World) {
-    let session = match world.remove_resource::<Opened>() {
-        Some(Opened(session)) => session,
-        None => {
-            let Some(SessionStore(store)) = world.remove_resource::<SessionStore>() else {
-                return;
-            };
-            if let Err(failure) = open_session(world, store) {
-                let refused = format!(
-                    "The session cannot be resumed, so nothing of it is changed and this run is \
-                     not saved: {failure}."
-                );
-                world.write_message(Notice::error(None, refused));
-                return;
-            }
-            match world.remove_resource::<Opened>() {
-                Some(Opened(session)) => session,
-                None => return,
-            }
+    if !world.contains_resource::<Opened>() {
+        let Some(SessionStore(store)) = world.remove_resource::<SessionStore>() else {
+            return;
+        };
+        if let Err(failure) = open_session(world, store) {
+            let refused = format!(
+                "The session cannot be resumed, so nothing of it is changed and this run is \
+                 not saved: {failure}."
+            );
+            world.write_message(Notice::error(None, refused));
+            return;
         }
+    }
+    let Some(Opened(session)) = world.remove_resource::<Opened>() else {
+        return;
     };
     let Some(SessionLog(log)) = world.get_resource::<SessionLog>().cloned() else {
         return;
@@ -399,9 +371,7 @@ pub(crate) fn restore_session(world: &mut World) {
     world.insert_resource(SessionRestored {
         repairs: session.repairs,
     });
-    for notice in notices {
-        world.write_message(notice);
-    }
+    world.write_message_batch(notices);
 }
 
 /// Projects active agents, conversations, saved components and resources into
@@ -458,7 +428,6 @@ fn populate_world(world: &mut World, session: &Session, notices: &mut Vec<Notice
     let mut links = Vec::new();
     for agent in session.active_agents() {
         let conversation = Conversation(agent.conversation.clone());
-        let id = AgentId(agent.id.clone());
         let mut read = Vec::new();
         for (key, value) in &agent.saved {
             match read_saved(&keys, &registry, key, value) {
@@ -466,12 +435,12 @@ fn populate_world(world: &mut World, session: &Session, notices: &mut Vec<Notice
                 Err(unread) => notices.extend(skipped("component", key, unread)),
             }
         }
-        let mut spawned = world.spawn((Agent::new(), id.clone(), conversation));
+        let mut spawned = world.spawn((Agent::new(), AgentId(agent.id.clone()), conversation));
         for (component, value) in read {
             component.insert(&mut spawned, value.as_partial_reflect(), &registry);
         }
         let entity = spawned.id();
-        entities.insert(id.0, entity);
+        entities.insert(agent.id.as_str(), entity);
         links.push((entity, agent.parent.as_deref()));
     }
     for (child, parent) in &links {
@@ -560,27 +529,15 @@ fn read_saved<'r>(
     key: &str,
     saved: &Value,
 ) -> Result<(&'r ReflectComponent, Box<dyn Reflect>), Unread> {
-    let path = keys.path(key).unwrap_or(key);
-    let (registration, component) = saved_type(path, registry)?;
-    let value = reflected(registration, saved, registry).map_err(Unread::Failed)?;
-    Ok((component, value))
-}
-
-/// `value` reflected as the type of `registration`.
-fn reflected(
-    registration: &TypeRegistration,
-    value: &Value,
-    registry: &TypeRegistry,
-) -> Result<Box<dyn Reflect>, String> {
-    let reflected = rig_core::json_utils::from_value_seed(
-        TypedReflectDeserializer::new(registration, registry),
-        value,
-    )
-    .map_err(|failure| format!("its saved value no longer fits: {failure}"))?;
-    registration
+    let (registration, component) = saved_type(Some(keys), key, registry)?;
+    let seed = TypedReflectDeserializer::new(registration, registry);
+    let reflected = rig_core::json_utils::from_value_seed(seed, saved)
+        .map_err(|failure| Unread::Failed(format!("its saved value no longer fits: {failure}")))?;
+    let value = registration
         .data::<ReflectFromReflect>()
         .and_then(|from| from.from_reflect(&*reflected))
-        .ok_or_else(|| "its saved value no longer fits".to_owned())
+        .ok_or_else(|| Unread::Failed("its saved value no longer fits".to_owned()))?;
+    Ok((component, value))
 }
 
 /// Why a saved value is not restored.
@@ -592,12 +549,13 @@ pub(crate) enum Unread {
     Failed(String),
 }
 
-/// The registration of the saved component of the type path
-/// `path`, with the reflection that inserts and removes it.
+/// Resolves a stable key or type path to a saved component.
 pub(crate) fn saved_type<'r>(
-    path: &str,
+    keys: Option<&SavedKeys>,
+    key: &str,
     registry: &'r TypeRegistry,
 ) -> Result<(&'r TypeRegistration, &'r ReflectComponent), Unread> {
+    let path = keys.and_then(|keys| keys.path(key)).unwrap_or(key);
     let registration = registry
         .get_with_type_path(path)
         .filter(|registration| registration.data::<ReflectSaved>().is_some())
@@ -656,13 +614,7 @@ fn carry_on_restored(
     };
     let pending = conversation.pending_calls();
     let idle = pending.is_empty() && !conversation.awaits_model();
-    let marks = marks(&conversation);
-    let owed = marked(&pending, &marks);
-    for (id, _) in &marks {
-        if !owed.iter().flatten().any(|(owed, _)| owed == id) {
-            conversation.remove_aside(*id);
-        }
-    }
+    let owed = reconcile_marks(&mut conversation, &pending);
     if !pending.is_empty() {
         let reply = effects.next_id();
         let state = Turn {
@@ -671,31 +623,20 @@ fn carry_on_restored(
         };
         let turn = commands.spawn((TurnOf(agent), state, Restored)).id();
         for ((at, call), mark) in pending.into_iter().zip(owed) {
-            let interrupted = mark.map(|(_, mark)| match mark {
-                CallMark::Started { .. } => (Interrupted::Started, None),
-                CallMark::Settled { result, facts, .. } => (
-                    Interrupted::Settled(result.clone()),
-                    Some(KeptFacts(facts.clone())),
-                ),
-            });
-            let mut restored = commands.spawn((
-                ToolRequest { call },
-                InReply::new(at),
-                Effect::with_parent_id(Some(reply)),
-                CallOf(turn),
-                ForAgent(agent),
-                Restored,
-            ));
-            if let Some((interrupted, facts)) = interrupted {
-                restored.insert(interrupted);
-                if let Some(facts) = facts {
-                    restored.insert(facts);
-                }
+            let call = ToolRequest { call }.in_reply(at, reply, turn, agent);
+            let mut restored = commands.spawn((call, Restored));
+            if let Some(mark) = mark {
+                match mark {
+                    CallMark::Started { .. } => restored.insert(Interrupted::Started),
+                    CallMark::Settled { result, facts, .. } => restored
+                        .insert(Interrupted::Settled(result))
+                        .insert(KeptFacts(facts)),
+                };
             }
         }
     } else if conversation.awaits_model() {
         let turn = commands.spawn((TurnOf(agent), Restored)).id();
-        commands.spawn((TurnCall, CallOf(turn), ForAgent(agent), Restored));
+        commands.spawn((turn_call(turn, agent), Restored));
     }
     let at = SystemTime::now();
     for (mark, message) in kept(&conversation) {

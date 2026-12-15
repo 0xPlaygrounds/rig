@@ -28,9 +28,9 @@ use rig_tui::ratatui::layout::Constraint;
 use rig_tui::ratatui::text::Line;
 use rig_tui::ratatui::widgets::Paragraph;
 use rig_tui::{
-    AppKeyBindingsExt, HistorySystems, InputSystems, KeyBinding, KeyFocus, KeyInput, KeyPress,
-    KeyPressed, KeyScope, MainInput, PanelCanvas, PendingInput, Placement, PromptHistory,
-    RequestRedraw, Theme, TuiPanel, TuiPlugin, TuiSystems,
+    AppKeyBindingsExt, Editor, HistorySystems, InputSystems, KeyBinding, KeyFocus, KeyInput,
+    KeyPress, KeyPressed, KeyScope, MainEditor, PanelCanvas, PendingInput, Placement,
+    PromptHistory, RequestRedraw, Theme, TuiPanel, TuiPlugin, TuiSystems,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -308,7 +308,7 @@ fn offer(history: Res<History>, mut prompts: ResMut<PromptHistory>) {
 /// input then holds), else once typing paused for [`QUIET`].
 fn follow_input(
     shown: Res<ShownAgent>,
-    mut input: MainInput,
+    mut input: Single<&mut Editor, With<MainEditor>>,
     mut typing: ResMut<Typing>,
     mut drafts: Query<&mut Draft>,
     mut commands: Commands,
@@ -441,7 +441,7 @@ fn type_search(
     events: Res<PendingInput>,
     mut searches: Query<(Entity, &mut Search)>,
     focus: Res<KeyFocus>,
-    mut input: Option<MainInput>,
+    mut input: Option<Single<&mut Editor, With<MainEditor>>>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {

@@ -11,7 +11,7 @@
 
 use anyhow::Result;
 use rig::agent::{
-    AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, OutcomeAction, OutcomeEvent,
+    AgentHook, CompletionCallEvent, HookAction, HookContext, OutcomeAction, OutcomeEvent,
     RequestPatch,
 };
 use rig::completion::{Document, Message};
@@ -31,7 +31,7 @@ impl AgentHook for LoggingHook {
         &self,
         ctx: &HookContext,
         event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if let Message::User { content } = event.prompt {
             let prompt_text = content
                 .iter()
@@ -50,7 +50,7 @@ impl AgentHook for LoggingHook {
                 );
             }
         }
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
 
     async fn on_outcome(&self, ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
@@ -80,13 +80,13 @@ impl AgentHook for ContextHook {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let doc = Document {
             id: "style-guide".to_string(),
             text: "House style: keep jokes short and family-friendly.".to_string(),
             additional_props: Default::default(),
         };
-        CompletionCallAction::patch(RequestPatch::new().context(doc))
+        HookAction::Apply(RequestPatch::new().context(doc))
     }
 }
 
@@ -103,8 +103,8 @@ impl AgentHook for SamplingHook {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        CompletionCallAction::patch(RequestPatch::new().temperature(0.2))
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(RequestPatch::new().temperature(0.2))
     }
 }
 
@@ -123,13 +123,13 @@ impl AgentHook for TurnCounterHook {
         &self,
         ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let n = ctx.scratchpad().update(|c: &mut TurnCount| {
             c.0 += 1;
             c.0
         });
         println!("[turn-counter] completion call #{n} this run");
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
 }
 

@@ -550,9 +550,6 @@ impl Intercept for Previewed {
 #[derive(Component)]
 struct Undo(Vec<UndoFile>);
 
-/// What putting files back did: the facts and text, or why nothing was.
-type Restored = Result<(FilesChanged, String), String>;
-
 /// `/replace-undo`: an effect that puts back the files of the agent's last
 /// apply, which other plugins can gate and see the changes of.
 fn replace_undo(
@@ -601,11 +598,14 @@ fn start_undo(
     let work = async move { work.await.unwrap_or_else(|error| Err(error.to_string())) };
     commands
         .entity(started.entity)
-        .insert(Running::spawn::<Restored>(pool, &wake, work));
+        .insert(Running::spawn(pool, &wake, work));
 }
 
 /// Puts back each file, if none changed since the apply.
-fn restore(workspace: &dyn Workspace, files: &[UndoFile]) -> Restored {
+fn restore(
+    workspace: &dyn Workspace,
+    files: &[UndoFile],
+) -> Result<(FilesChanged, String), String> {
     let mut planned = Vec::new();
     for file in files {
         let now = workspace
@@ -642,8 +642,15 @@ fn restore(workspace: &dyn Workspace, files: &[UndoFile]) -> Restored {
 /// Answers an undo once its files are back, with the changes published,
 /// and tells the user.
 fn finish_undo(
-    done: On<Insert<Done<Restored>>>,
-    mut undos: Query<(&Done<Restored>, &ForAgent, &mut Decision), With<Undo>>,
+    done: On<Insert<Done<Result<(FilesChanged, String), String>>>>,
+    mut undos: Query<
+        (
+            &Done<Result<(FilesChanged, String), String>>,
+            &ForAgent,
+            &mut Decision,
+        ),
+        With<Undo>,
+    >,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {

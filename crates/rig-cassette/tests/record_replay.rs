@@ -14,9 +14,10 @@ use rig_agent::{
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_cassette::effect_log::EffectLogReplayer;
+use rig_core::Model;
 use rig_core::{
     effect::EffectFamily,
-    test_utils::{MockCompletionModel, MockTurn},
+    test_utils::{MockRuntime, MockScript, MockTurn},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -65,8 +66,8 @@ impl Tool for Slow {
     }
 }
 
-fn two_tool_calls_then_done() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn two_tool_calls_then_done() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::from_contents([
             rig_core::message::AssistantContent::ToolCall(rig_core::message::ToolCall::from_wire(
                 "tc-1",
@@ -126,7 +127,7 @@ async fn a_run_records_every_dispatch_and_replays_from_the_log() {
             // The registration's handler *is* the replayer, under the recorded
             // key: the catalog advertises the tool, the bus answers from the
             // log, and no `Slow` exists on this side at all.
-            server.add_registered_tool(
+            server.add_tool(
                 rig_agent::tool::RegisteredTool::from_handler(tool_replayer)
                     .expect("a tool-family replayer"),
             );
@@ -172,7 +173,7 @@ async fn a_tool_divergence_fails_the_run_at_the_tool_record() {
     let replayed = AgentBuilder::over_handlers(handlers.clone(), "replay", log[0].key.clone())
         .tool_server_handle({
             let server = rig_agent::tool::server::ToolServer::new().run();
-            server.add_registered_tool(
+            server.add_tool(
                 rig_agent::tool::RegisteredTool::from_handler(tool_replayer)
                     .expect("a tool-family replayer"),
             );

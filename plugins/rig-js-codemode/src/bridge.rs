@@ -24,7 +24,6 @@ use futures::channel::oneshot;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use rig_core::tool::{ToolExecutionError, ToolResult};
-use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_ecs::agent::AgentId;
 use rig_ecs::caller::AgentCaller;
 use serde_json::Value;
@@ -176,7 +175,7 @@ impl Bridge {
         Ok(Self {
             limits,
             code,
-            tools: tools.into_iter().collect(),
+            tools,
             phase: Phase::Booting,
             last_id: 0,
             calls: 0,
@@ -236,42 +235,30 @@ impl Bridge {
     /// [`Limits::max_output_bytes`]. The log gives way first.
     pub fn result(&self, ended: &Ended) -> ToolResult {
         let most = self.limits.max_output_bytes;
-        let (ok, outcome) = match ended {
-            Ended::Returned(value) if value.is_empty() => {
-                (true, "The program ended without a result.".to_owned())
+        let outcome = match ended {
+            Ended::Returned(value) if value.is_empty() => "The program ended without a result.",
+            Ended::Returned(value) => value.as_str(),
+            Ended::Threw(error) => &format!("The program failed:\n{error}"),
+            Ended::Broke(violation) => {
+                &format!("The program was stopped: its worker broke the protocol: {violation}.")
             }
-            Ended::Returned(value) => (true, value.clone()),
-            Ended::Threw(error) => (false, format!("The program failed:\n{error}")),
-            Ended::Broke(violation) => (
-                false,
-                format!("The program was stopped: its worker broke the protocol: {violation}."),
+            Ended::BootTimedOut => &format!(
+                "The JavaScript sandbox worker did not start within {} ms \
+                 (check the sandbox URL and CSP).",
+                self.limits
+                    .boot_timeout
+                    .min(self.limits.timeout)
+                    .as_millis()
             ),
-            Ended::BootTimedOut => (
-                false,
-                format!(
-                    "The JavaScript sandbox worker did not start within {} ms \
-                     (check the sandbox URL and CSP).",
-                    self.limits
-                        .boot_timeout
-                        .min(self.limits.timeout)
-                        .as_millis()
-                ),
+            Ended::TimedOut => &format!(
+                "The program was stopped: it ran for more than {} ms, waits on tools \
+                 included.",
+                self.limits.timeout.as_millis()
             ),
-            Ended::TimedOut => (
-                false,
-                format!(
-                    "The program was stopped: it ran for more than {} ms, waits on tools \
-                     included.",
-                    self.limits.timeout.as_millis()
-                ),
-            ),
-            Ended::Cancelled => (false, "The program was cancelled.".to_owned()),
-            Ended::WorkerLost => (
-                false,
-                "The program's worker stopped without a result.".to_owned(),
-            ),
+            Ended::Cancelled => "The program was cancelled.",
+            Ended::WorkerLost => "The program's worker stopped without a result.",
         };
-        let outcome = capped(&outcome, most, most);
+        let outcome = capped(outcome, most, most);
         let mut text = String::new();
         if !self.logged.is_empty() {
             let room = most.saturating_sub(outcome.len() + "\n\n".len());
@@ -282,7 +269,7 @@ impl Bridge {
             }
         }
         text.push_str(&outcome);
-        if ok {
+        if let Ended::Returned(_) = ended {
             ToolResult::success(text.into())
         } else {
             failure(text)
@@ -308,9 +295,9 @@ impl Bridge {
                 };
                 Ok(vec![Action::Post(exec)])
             }
-            // The worker did not start; the sandbox's relay says why.
+            // A failure is valid even during boot, when the relay reports a startup error.
             (
-                Phase::Booting,
+                _,
                 WorkerToHost::Done {
                     ok: false,
                     value: None,
@@ -324,14 +311,15 @@ impl Bridge {
                 self.log(&text);
                 Ok(Vec::new())
             }
-            (_, WorkerToHost::Done { ok, value, error }) => {
-                let ended = match (ok, value, error) {
-                    (true, value, None) => Ended::Returned(value.unwrap_or_default()),
-                    (false, None, Some(error)) => Ended::Threw(error),
-                    _ => return Err(Violation::ContradictoryDone),
-                };
-                Ok(self.end(ended))
-            }
+            (
+                _,
+                WorkerToHost::Done {
+                    ok: true,
+                    value,
+                    error: None,
+                },
+            ) => Ok(self.end(Ended::Returned(value.unwrap_or_default()))),
+            (_, WorkerToHost::Done { .. }) => Err(Violation::ContradictoryDone),
         }
     }
 
@@ -404,14 +392,17 @@ fn capped(text: &str, room: usize, limit: usize) -> String {
 }
 
 /// The result of a call that failed, saying `why`.
-pub(crate) fn failure(why: String) -> ToolResult {
+fn failure(why: String) -> ToolResult {
     ToolResult::failed(ToolExecutionError::other(why))
 }
 
-/// The result of a call that failed, saying `why`, bounded to
-/// `max_output_bytes`.
-pub(crate) fn failure_within(why: &str, max_output_bytes: usize) -> ToolResult {
-    failure(capped(why, max_output_bytes, max_output_bytes))
+/// Startup failures share the program's output budget.
+pub(crate) fn did_not_run(error: impl std::fmt::Display, most: usize) -> ToolResult {
+    failure(capped(
+        &format!("The program did not run: {error}."),
+        most,
+        most,
+    ))
 }
 
 /// Runs the program `bridge` holds on `worker` to its end and answers with
@@ -428,116 +419,51 @@ pub async fn drive(
     agent: AgentId,
     cancelled: oneshot::Receiver<()>,
 ) -> ToolResult {
-    let started = Instant::now();
-    let ended = match boot_and_pump(
-        worker.as_mut(),
-        &mut bridge,
-        (&caller, &agent),
-        cancelled,
-        started,
-    )
-    .await
+    let ended = pump(worker.as_mut(), &mut bridge, &caller, &agent, cancelled).await;
+    if ended.is_ok()
+        && let Ok(text) = serde_json::to_string(&HostToWorker::Terminate)
     {
-        Ok(ended) => ended,
-        Err(error) => {
-            worker.terminate();
-            return failure_within(
-                &format!("The program did not run: {error}."),
-                bridge.limits().max_output_bytes,
-            );
-        }
-    };
-    if let Ok(text) = serde_json::to_string(&HostToWorker::Terminate) {
         worker.post(text).ok();
     }
     worker.terminate();
-    bridge.result(&ended)
-}
-
-async fn boot_and_pump(
-    worker: &mut dyn JsWorker,
-    bridge: &mut Bridge,
-    (caller, agent): (&AgentCaller, &AgentId),
-    cancelled: oneshot::Receiver<()>,
-    started: Instant,
-) -> Result<Ended, crate::WorkerError> {
-    let boot_limit = bridge.limits().boot_timeout.min(bridge.limits().timeout);
-    let boot_deadline = worker.sleep(boot_limit)?;
-    let mut cancelled = cancelled.fuse();
-    {
-        let mut boot_deadline = boot_deadline.fuse();
-        while bridge.phase == Phase::Booting {
-            enum BootEvent {
-                Cancelled,
-                TimedOut,
-                Message(Option<String>),
-            }
-            let event = {
-                let mut next = worker.next().fuse();
-                futures::select_biased! {
-                    _ = cancelled => BootEvent::Cancelled,
-                    () = boot_deadline => BootEvent::TimedOut,
-                    message = next => BootEvent::Message(message),
-                }
-            };
-            let actions = match event {
-                BootEvent::Cancelled => bridge.end(Ended::Cancelled),
-                BootEvent::TimedOut => bridge.end(Ended::BootTimedOut),
-                _ if started.elapsed() >= boot_limit => bridge.end(Ended::BootTimedOut),
-                BootEvent::Message(Some(raw)) => bridge.on_message(&raw),
-                BootEvent::Message(None) => bridge.end(Ended::WorkerLost),
-            };
-            for action in actions {
-                match action {
-                    Action::Post(message) => {
-                        let posted = serde_json::to_string(&message)
-                            .ok()
-                            .is_some_and(|text| worker.post(text).is_ok());
-                        if !posted {
-                            bridge.end(Ended::WorkerLost);
-                            return Ok(Ended::WorkerLost);
-                        }
-                    }
-                    Action::CallTool { .. } => {}
-                    Action::End(ended) => return Ok(ended),
-                }
-            }
-        }
+    match ended {
+        Ok(ended) => bridge.result(&ended),
+        Err(error) => did_not_run(error, bridge.limits().max_output_bytes),
     }
-    let remaining = bridge.limits().timeout.saturating_sub(started.elapsed());
-    let deadline = worker.sleep(remaining)?;
-    Ok(pump(
-        worker,
-        bridge,
-        (caller, agent),
-        cancelled,
-        deadline,
-        started,
-    )
-    .await)
 }
 
-/// Passes messages between the worker, the bridge and the caller until
-/// the run ends. Past its timeout it accepts no late completion and starts
-/// no more work, though the `deadline` timer fires late.
+/// Both phases share the wall clock. Check it even when the timer fires
+/// late so neither a late `ready` nor a late result can win.
 async fn pump(
     worker: &mut dyn JsWorker,
     bridge: &mut Bridge,
-    (caller, agent): (&AgentCaller, &AgentId),
-    mut cancelled: futures::future::Fuse<oneshot::Receiver<()>>,
-    deadline: WasmBoxedFuture<'static, ()>,
-    started: Instant,
-) -> Ended {
+    caller: &AgentCaller,
+    agent: &AgentId,
+    cancelled: oneshot::Receiver<()>,
+) -> Result<Ended, crate::WorkerError> {
     enum Event {
         Cancelled,
         TimedOut,
-        Reply(u64, crate::protocol::ToolReply),
+        Reply(u64, ToolReply),
         Message(Option<String>),
     }
 
-    let mut deadline = deadline.fuse();
+    let started = Instant::now();
+    let mut cancelled = cancelled.fuse();
     let mut calls = FuturesUnordered::new();
+    let timeout = bridge.limits().timeout;
+    let mut limit = bridge.limits().boot_timeout.min(timeout);
+    let mut deadline = worker.sleep(limit)?.fuse();
+    let mut boot_timer = true;
     loop {
+        if boot_timer && bridge.phase != Phase::Booting {
+            boot_timer = false;
+            drop(deadline);
+            limit = timeout;
+            deadline = worker
+                .sleep(limit.saturating_sub(started.elapsed()))?
+                .fuse();
+        }
         let event = {
             let mut next = worker.next().fuse();
             futures::select_biased! {
@@ -547,10 +473,15 @@ async fn pump(
                 message = next => Event::Message(message),
             }
         };
+        let timed_out = if boot_timer {
+            Ended::BootTimedOut
+        } else {
+            Ended::TimedOut
+        };
         let actions = match event {
             Event::Cancelled => bridge.end(Ended::Cancelled),
-            Event::TimedOut => bridge.end(Ended::TimedOut),
-            _ if started.elapsed() >= bridge.limits().timeout => bridge.end(Ended::TimedOut),
+            Event::TimedOut => bridge.end(timed_out),
+            _ if started.elapsed() >= limit => bridge.end(timed_out),
             Event::Reply(id, reply) => bridge.on_reply(id, reply),
             Event::Message(Some(raw)) => bridge.on_message(&raw),
             Event::Message(None) => bridge.end(Ended::WorkerLost),
@@ -563,13 +494,13 @@ async fn pump(
                         .is_some_and(|text| worker.post(text).is_ok());
                     if !posted {
                         bridge.end(Ended::WorkerLost);
-                        return Ended::WorkerLost;
+                        return Ok(Ended::WorkerLost);
                     }
                 }
                 Action::CallTool { id, name, args } => {
                     calls.push(call_tool(caller, agent.clone(), id, name, args));
                 }
-                Action::End(ended) => return ended,
+                Action::End(ended) => return Ok(ended),
             }
         }
     }

@@ -4,9 +4,10 @@ use std::task::Waker;
 use std::time::Duration;
 
 use rig_core::kit::Manual;
+use rig_core::wasm_compat::WasmBoxedFuture;
 
 use super::*;
-use crate::native::peer::{Peer, Time, Timer};
+use crate::native::peer::{Peer, Time};
 use crate::native::stack::tests::answered;
 
 /// The read track of a connection that answered an offer, on `time`.
@@ -28,7 +29,7 @@ impl Time for Last {
         }
     }
 
-    fn wait(&self, _: Duration) -> Timer {
+    fn wait(&self, _: Duration) -> WasmBoxedFuture<'static, ()> {
         Box::pin(std::future::pending())
     }
 }
@@ -56,7 +57,7 @@ fn a_track_with_no_lane_left_refuses_the_stop_that_needs_the_next() {
 }
 
 /// Whether `answer` is the connection's failure, a clock out of range, and nothing else.
-fn clock<T>(answer: Polled<T>) -> bool {
+fn clock<T>(answer: Poll<Result<T, ProviderError>>) -> bool {
     matches!(answer, Poll::Ready(Err(error)) if format!("{error:?}").contains("Clock"))
 }
 

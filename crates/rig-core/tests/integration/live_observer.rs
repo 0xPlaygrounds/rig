@@ -13,14 +13,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rig_core::link::socket::Sockets;
 use rig_core::live::{
-    CommandId, LinkObservation, LinkObserver, LiveControl, LiveEvent, LiveMedia, LiveSetup,
-    ObserverOptions, StartupOutcome, StartupPhase,
+    CommandId, LinkObservation, LinkObserver, LiveControl, LiveEvent, LiveLane, LiveMedia,
+    LiveSetup, ObserverOptions, StartupOutcome, StartupPhase,
 };
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::GptLive;
 use rig_core::session::{Clock as SessionClock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::json;
 
 #[derive(Clone)]
@@ -43,7 +43,7 @@ impl SessionClock for FakeClock {
 enum Recorded {
     Startup(String),
     Sent {
-        lane: String,
+        lane: LiveLane,
         frame: String,
         command: Option<CommandId>,
     },
@@ -78,7 +78,7 @@ impl LinkObserver for MemoryObserver {
                 frame,
                 command,
             } => Recorded::Sent {
-                lane: lane.to_owned(),
+                lane,
                 frame: frame.to_owned(),
                 command,
             },
@@ -193,11 +193,15 @@ async fn observer_sees_frames_privately_and_respects_raw_and_audio_flags() -> Re
         );
         let sent_count = records
             .iter()
-            .filter(|r| matches!(
-                r,
-                Recorded::Sent { lane, frame, command }
-                    if lane == "control" && frame.contains("response.item.create") && *command == sent_cmd
-            ))
+            .filter(|r| {
+                matches!(
+                    r,
+                    Recorded::Sent { lane, frame, command }
+                        if *lane == LiveLane::Control
+                            && frame.contains("response.item.create")
+                            && *command == sent_cmd
+                )
+            })
             .count();
         ensure!(
             sent_count == 1,
@@ -356,7 +360,7 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
     use rig_core::driver::{Opened, Opening};
     use rig_core::link::Recv;
     use rig_core::live::{ErrorClass, LiveError, LiveInput, LiveLane, LiveMachine, LiveSocket};
-    use rig_core::session::{Input, Machine, Turn, Tx};
+    use rig_core::session::{Input, Machine, Tx};
     use std::num::NonZeroU64;
 
     // 1. from_opened(...).with_observer(...) dropped before first turn reports
@@ -411,21 +415,24 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
     struct CustomMachine;
     impl Machine for CustomMachine {
         type Link = LiveSocket;
-        type Command = LiveInput;
-        type Event = LiveEvent;
+        type Command = LiveInput<u32>;
+        type Event = LiveEvent<(CommandId, u32)>;
 
         fn step(
             &mut self,
             _now: Duration,
-            input: Input<LiveInput, LiveSocket>,
-            out: &mut Tx<LiveSocket, LiveEvent>,
-        ) -> Turn {
+            input: Input<Self::Command, LiveSocket>,
+            out: &mut Tx<LiveSocket, Self::Event>,
+        ) -> Result<ControlFlow<()>, rig_core::ProviderError> {
             match input {
+                Input::Command(LiveInput::Control(id, LiveControl::Native(value))) => {
+                    out.emit(LiveEvent::Native((id, value)))?;
+                }
                 Input::Opened(_) => {
                     // Emit an older event, send spaced Gemini startup, then on first frame
                     // pop the old event AND emit Ready (leaving queue len unchanged!) + Decision note.
                     out.send(LiveLane::Control, " { \"setup\": {} } ".into())?;
-                    out.emit(LiveEvent::PersonStarted)?;
+                    out.emit(LiveEvent::PersonStarted { item: None })?;
                 }
                 Input::Frame(_, frame) if frame.contains("TRIGGER_READY") => {
                     let _ = out.take();
@@ -433,6 +440,8 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
                     out.emit(LiveEvent::Ready {
                         session: Some("custom".into()),
                         model: "m".into(),
+                        input: None,
+                        output: None,
                     })?;
                 }
                 _ => {}
@@ -441,6 +450,9 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         }
     }
     impl LiveMachine for CustomMachine {
+        type NativeControl = u32;
+        type NativeEvent = (CommandId, u32);
+
         fn next_command_id(&self) -> CommandId {
             CommandId::new(NonZeroU64::MIN)
         }
@@ -449,6 +461,12 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         }
         fn capabilities(&self) -> rig_core::live::LiveCapabilities {
             rig_core::live::LiveCapabilities::default()
+        }
+        fn is_audio_wire_frame(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+            rig_core::providers::gemini::live::GeminiLive::is_audio_wire_frame(obj)
+        }
+        fn is_startup_wire_frame(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+            rig_core::providers::gemini::live::GeminiLive::is_startup_wire_frame(obj)
         }
     }
 
@@ -477,10 +495,23 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
     let mut custom_session = LinkSession::from_opened(CustomMachine, opened)
         .with_observer(Arc::clone(&custom_obs) as Arc<dyn LinkObserver>);
     for _ in 0..8 {
-        if matches!(custom_session.turn(&clock).await?, ControlFlow::Break(())) {
+        if custom_session.turn(&clock).await?.is_break()
+            || custom_obs
+                .snapshot()
+                .iter()
+                .any(|r| matches!(r, Recorded::Outcome(StartupOutcome::Ready)))
+        {
             break;
         }
     }
+    ensure!(matches!(
+        custom_session.event(),
+        Some(LiveEvent::Ready { .. })
+    ));
+    let ControlFlow::Continue(id) = custom_session.native(clock.now(), 42)? else {
+        anyhow::bail!("session ended on native control");
+    };
+    ensure!(custom_session.event() == Some(LiveEvent::Native((id, 42))));
     drop(custom_session);
 
     let custom_recs = custom_obs.snapshot();
@@ -537,7 +568,7 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
             _now: Duration,
             input: Input<LiveInput, LiveSocket>,
             out: &mut Tx<LiveSocket, LiveEvent>,
-        ) -> Turn {
+        ) -> Result<ControlFlow<()>, rig_core::ProviderError> {
             if matches!(input, Input::Opened(_)) {
                 out.emit(LiveEvent::Refused {
                     command: CommandId::new(NonZeroU64::MIN),
@@ -545,7 +576,6 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
                         code: Some("CANARY_PROVIDER_CODE".into()),
                         message: "CANARY_PROVIDER_MSG".into(),
                         param: None,
-                        command: Some(CommandId::new(NonZeroU64::MIN)),
                         class: ErrorClass::EndsSession,
                     },
                 })?;
@@ -555,6 +585,9 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         }
     }
     impl LiveMachine for FatalRefusedMachine {
+        type NativeControl = std::convert::Infallible;
+        type NativeEvent = std::convert::Infallible;
+
         fn next_command_id(&self) -> CommandId {
             CommandId::new(NonZeroU64::MIN)
         }
@@ -563,6 +596,12 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         }
         fn capabilities(&self) -> rig_core::live::LiveCapabilities {
             rig_core::live::LiveCapabilities::default()
+        }
+        fn is_audio_wire_frame(_: &serde_json::Map<String, serde_json::Value>) -> bool {
+            false
+        }
+        fn is_startup_wire_frame(_: &serde_json::Map<String, serde_json::Value>) -> bool {
+            false
         }
     }
 

@@ -150,7 +150,6 @@ default-members = [
     "crates/rig-agent",
     "crates/rig-http",
     "crates/rig-reqwest",
-    "crates/rig-tungstenite",
     "crates/rig-typesafeai",
     "crates/rig-bedrock",
     "crates/rig-candle",
@@ -163,6 +162,8 @@ default-members = [
     "examples/frozen_api",
 ]
 exclude = [
+    # Only the generated changelog remains.
+    "crates/rig-tungstenite",
     # Data/infra dirs under examples/ that are not Cargo packages.
     "examples/documents",
     "examples/otel",
@@ -207,7 +208,7 @@ opt-level = "s"
 
 
 [workspace.package]
-version = "0.47.2"
+version = "0.48.0-rc.2"
 edition = "2024"
 # The toolchain in rust-toolchain.toml, the only one CI builds with.
 rust-version = "1.97.1"
@@ -231,12 +232,12 @@ rust-version = "1.97.1"
 #
 # The `rig` facade is the workspace-root package; examples depend on it via
 # `rig.workspace = true` (add per-example features at the use site).
-rig = { path = ".", version = "0.47.2" }
-rig-agent = { path = "crates/rig-agent", version = "0.47.2" }
-rig-reqwest = { path = "crates/rig-reqwest", version = "0.47.2" }
-rig-rmcp = { path = "crates/rig-rmcp", version = "0.47.2" }
-rig-core = { path = "crates/rig-core", version = "0.47.2" }
-rig-cassette = { path = "crates/rig-cassette", version = "0.47.2", default-features = false }
+rig = { path = ".", version = "0.48.0-rc.2" }
+rig-agent = { path = "crates/rig-agent", version = "0.48.0-rc.2" }
+rig-reqwest = { path = "crates/rig-reqwest", version = "0.48.0-rc.2" }
+rig-rmcp = { path = "crates/rig-rmcp", version = "0.48.0-rc.2" }
+rig-core = { path = "crates/rig-core", version = "0.48.0-rc.2" }
+rig-cassette = { path = "crates/rig-cassette", version = "0.48.0-rc.2", default-features = false }
 anyhow = "1"
 arrow-array = "58"
 # 58.2: decodes `FixedSizeList` columns, which rig-lancedb inserts embeddings through.
@@ -294,10 +295,15 @@ futures = "0.3"
 futures-timer = "3"
 glob = "0.3"
 google-cloud-auth = "1"
-google-cloud-gax = "1"
+# 1.15: `streaming::ResponseStream`.
+google-cloud-gax = "1.15"
 # 1.7: `ThinkingLevel`, `ImageConfig`, `FunctionResponse{Blob,FileData}`.
 # 1.8: `generate_content_response::UsageMetadata::tool_use_prompt_tokens_details`.
-google-cloud-aiplatform-v1 = { version = "1.8", default-features = false, features = [
+# 1.17: `PredictionService::stream_generate_content`.
+# `default-rustls-provider`: required with `default-features = false` in 1.17+
+# so the SDK installs a rustls crypto provider for TLS calls.
+google-cloud-aiplatform-v1 = { version = "1.17", default-features = false, features = [
+    "default-rustls-provider",
     "prediction-service",
 ] }
 hmac = "0.13"
@@ -425,52 +431,41 @@ required-features = ["cli"]
 doc = false
 
 [dependencies]
-rig-typesafeai = { path = "crates/rig-typesafeai", version = "0.47.2", optional = true, default-features = false }
-rig-core = { path = "crates/rig-core", version = "0.47.2", default-features = false }
-rig-cassette = { path = "crates/rig-cassette", version = "0.47.2", optional = true, default-features = false }
-rig-reqwest = { path = "crates/rig-reqwest", version = "0.47.2", optional = true, default-features = false }
-rig-agent = { path = "crates/rig-agent", version = "0.47.2", optional = true, default-features = false }
-rig-rmcp = { path = "crates/rig-rmcp", version = "0.47.2", optional = true }
-rig-bedrock = { path = "crates/rig-bedrock", version = "0.47.2", optional = true, default-features = false }
-rig-candle = { path = "crates/rig-candle", version = "0.47.2", optional = true, default-features = false }
-rig-fastembed = { path = "crates/rig-fastembed", version = "0.47.2", optional = true, default-features = false }
-rig-gemini-grpc = { path = "crates/rig-gemini-grpc", version = "0.47.2", optional = true, default-features = false }
-rig-helixdb = { path = "crates/rig-helixdb", version = "0.47.2", optional = true, default-features = false }
-rig-lancedb = { path = "crates/rig-lancedb", version = "0.47.2", optional = true, default-features = false }
-rig-memory = { path = "crates/rig-memory", version = "0.47.2", optional = true, default-features = false }
-rig-derive = { path = "crates/rig-derive", version = "0.47.2", optional = true }
-rig-milvus = { path = "crates/rig-milvus", version = "0.47.2", optional = true, default-features = false }
-rig-mongodb = { path = "crates/rig-mongodb", version = "0.47.2", optional = true, default-features = false }
-rig-neo4j = { path = "crates/rig-neo4j", version = "0.47.2", optional = true, default-features = false }
-rig-postgres = { path = "crates/rig-postgres", version = "0.47.2", optional = true, default-features = false }
-rig-qdrant = { path = "crates/rig-qdrant", version = "0.47.2", optional = true, default-features = false }
-rig-s3vectors = { path = "crates/rig-s3vectors", version = "0.47.2", optional = true, default-features = false }
-rig-scylladb = { path = "crates/rig-scylladb", version = "0.47.2", optional = true, default-features = false }
-rig-sqlite = { path = "crates/rig-sqlite", version = "0.47.2", optional = true, default-features = false }
-rig-surrealdb = { path = "crates/rig-surrealdb", version = "0.47.2", optional = true, default-features = false }
-rig-vectorize = { path = "crates/rig-vectorize", version = "0.47.2", optional = true, default-features = false }
-rig-vertexai = { path = "crates/rig-vertexai", version = "0.47.2", optional = true, default-features = false }
+rig-typesafeai = { path = "crates/rig-typesafeai", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-core = { path = "crates/rig-core", version = "0.48.0-rc.2", default-features = false }
+rig-cassette = { path = "crates/rig-cassette", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-reqwest = { path = "crates/rig-reqwest", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-agent = { path = "crates/rig-agent", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-rmcp = { path = "crates/rig-rmcp", version = "0.48.0-rc.2", optional = true }
+rig-bedrock = { path = "crates/rig-bedrock", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-candle = { path = "crates/rig-candle", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-fastembed = { path = "crates/rig-fastembed", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-gemini-grpc = { path = "crates/rig-gemini-grpc", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-helixdb = { path = "crates/rig-helixdb", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-lancedb = { path = "crates/rig-lancedb", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-memory = { path = "crates/rig-memory", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-derive = { path = "crates/rig-derive", version = "0.48.0-rc.2", optional = true }
+rig-milvus = { path = "crates/rig-milvus", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-mongodb = { path = "crates/rig-mongodb", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-neo4j = { path = "crates/rig-neo4j", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-postgres = { path = "crates/rig-postgres", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-qdrant = { path = "crates/rig-qdrant", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-s3vectors = { path = "crates/rig-s3vectors", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-scylladb = { path = "crates/rig-scylladb", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-sqlite = { path = "crates/rig-sqlite", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-surrealdb = { path = "crates/rig-surrealdb", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-vectorize = { path = "crates/rig-vectorize", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-vertexai = { path = "crates/rig-vertexai", version = "0.48.0-rc.2", optional = true, default-features = false }
 
-# The bundled websocket backend is native-only (tungstenite needs a tokio
-# reactor and raises a `compile_error!` on wasm), so it is scoped to non-wasm
-# targets. On wasm, `websocket` then adds nothing and still compiles, and a
-# browser backend is written against `rig::ws_client`, the escape hatch the
-# backend's own wasm error message prescribes.
-#
-# Not `default-features = false`, unlike the other optional companions: the
-# backend's own `default = ["rustls"]` is what guarantees that enabling
-# `websocket` always yields a socket that can do `wss://`. Turning defaults off
-# here would let `--no-default-features --features websocket` compile a
-# TLS-less backend that fails every handshake at runtime.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-rig-tungstenite = { path = "crates/rig-tungstenite", version = "0.47.2", optional = true }
-# The WebRTC edge is native-only too: its stack needs sockets and builds a C
+rig-http = { path = "crates/rig-http", version = "0.48.0-rc.2", optional = true, features = ["tungstenite-rustls"] }
+# The WebRTC edge is native-only: its stack needs sockets and builds a C
 # crypto library, both confined to that crate.
-rig-webrtc = { path = "crates/rig-webrtc", version = "0.47.2", optional = true }
+rig-webrtc = { path = "crates/rig-webrtc", version = "0.48.0-rc.2", optional = true }
 # Local Silero ONNX voice activity detection is native-only too.
-rig-vad = { path = "crates/rig-vad", version = "0.47.2", optional = true }
+rig-vad = { path = "crates/rig-vad", version = "0.48.0-rc.2", optional = true }
 # The launcher starts and signals processes, so it is native-only too.
-rig-cli = { path = "crates/rig-cli", version = "0.47.2", optional = true }
+rig-cli = { path = "crates/rig-cli", version = "0.48.0-rc.2", optional = true }
 
 [dev-dependencies]
 rig-test-support = { path = "test-support/rig-test-support" }
@@ -479,10 +474,10 @@ rig-history-conformance = { path = "test-support/rig-history-conformance" }
 rig-cassette = { path = "crates/rig-cassette", default-features = false, features = ["agent"] }
 anyhow = { workspace = true }
 assert_fs = { workspace = true }
-rig-core = { path = "crates/rig-core", version = "0.47.2", default-features = false, features = [
+rig-core = { path = "crates/rig-core", version = "0.48.0-rc.2", default-features = false, features = [
   "test-utils",
 ] }
-rig-agent = { path = "crates/rig-agent", version = "0.47.2", default-features = false, features = [
+rig-agent = { path = "crates/rig-agent", version = "0.48.0-rc.2", default-features = false, features = [
   "test-utils",
 ] }
 tokio = { workspace = true, features = ["full"] }
@@ -547,24 +542,10 @@ socks = ["reqwest", "rig-reqwest/socks"]
 # Provider clients built with no transport named (`OpenAI::from_env()`) send
 # through the bundled reqwest client: rig-core's `reqwest` feature.
 reqwest = ["dep:rig-reqwest", "rig-core/reqwest", "rig-typesafeai?/reqwest"]
-# The bundled websocket backend (`rig-tungstenite`) and the provider websocket
-# sessions it drives, through rig-core's `tungstenite` feature. Independent of
-# the HTTP transport axis: a session borrows the provider client for its
-# request mapping, so `reqwest` comes along for the client, not for the socket.
-#
-# `websocket` is the API gate — it is what `pub use rig_tungstenite` is cfg'd
-# on — and each of the three spellings is usable on its own. `rig-tungstenite`'s own `default = ["rustls"]` applies (see its
-# dependency line), so `websocket` always has a working TLS stack; the
-# `websocket-*-tls` spellings add the workspace-wide TLS feature on top, which
-# is also what wires the backend up for `native-tls`.
-#
-# Additive features cannot express "replace rustls with native-tls": a
-# native-tls-ONLY socket means depending on `rig-tungstenite` directly with
-# `default-features = false, features = ["native-tls"]`. Through the facade,
-# `websocket-native-tls` gets you a working native-tls socket with rustls also
-# compiled in. That trade is deliberate — a build that silently cannot speak
-# `wss://` is worse than one that compiles a TLS stack it does not use.
-websocket = ["reqwest", "dep:rig-tungstenite", "rig-core/tungstenite"]
+# Provider clients use reqwest, but the socket itself needs only rig-http.
+# Bare `websocket` gets wss from rig-http even without defaults. The facade
+# adds native TLS to rustls. For native TLS alone use rig-http directly.
+websocket = ["reqwest", "dep:rig-http", "rig-core/tungstenite"]
 websocket-rustls = ["websocket", "rustls"]
 websocket-native-tls = ["websocket", "native-tls"]
 # A WebRTC peer connection as links (`rig-webrtc`): a data channel and an
@@ -576,7 +557,6 @@ vad = ["dep:rig-vad"]
 rustls = [
   "rig-core/rustls",
   "rig-reqwest?/rustls",
-  "rig-tungstenite?/rustls",
   "rig-fastembed?/hf-hub-rustls-tls",
   "rig-helixdb?/rustls",
   "rig-lancedb?/rig-rustls",
@@ -586,7 +566,6 @@ rustls = [
 native-tls = [
   "rig-core/native-tls",
   "rig-reqwest?/native-tls",
-  "rig-tungstenite?/native-tls",
   "rig-fastembed?/hf-hub-native-tls",
   "rig-helixdb?/native-tls",
   "rig-lancedb?/rig-native-tls",

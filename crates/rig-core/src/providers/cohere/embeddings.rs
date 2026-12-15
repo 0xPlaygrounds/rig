@@ -64,6 +64,13 @@ impl CohereConfig {
         }
     }
 
+    fn embed(&self, body: serde_json::Value) -> Result<Encoded, EncodeError> {
+        let request = self
+            .post("/v1/embed")
+            .body(Body::Bytes(serde_json::to_vec(&body)?))?;
+        Ok(Encoded::new(request, Framing::Whole))
+    }
+
     /// One request, authenticated and typed as JSON.
     pub(super) fn post(&self, path: &str) -> http::request::Builder {
         credential_header(
@@ -111,8 +118,7 @@ impl Wire for Embeddings {
     type Op = Embedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Result<EmbeddingResponse, String>;
-    type Decoder = DocumentDecoder<Embedding, Self::Event>;
+    type Decoder = DocumentDecoder<Embedding, Result<EmbeddingResponse, String>>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -127,11 +133,7 @@ impl Wire for Embeddings {
             "texts": texts,
             "input_type": self.input_type.as_str(),
         };
-        let request = self
-            .provider
-            .post("/v1/embed")
-            .body(Body::Bytes(serde_json::to_vec(&body)?))?;
-        Ok(Encoded::new(request, Framing::Whole))
+        self.provider.embed(body)
     }
 
     /// The vectors, or the error envelope Cohere can answer a **200** with.
@@ -165,8 +167,7 @@ impl Wire for ImageEmbeddings {
     type Op = ImageEmbedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Result<ImageEmbeddingResponse, String>;
-    type Decoder = DocumentDecoder<ImageEmbedding, Self::Event>;
+    type Decoder = DocumentDecoder<ImageEmbedding, Result<ImageEmbeddingResponse, String>>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -191,11 +192,7 @@ impl Wire for ImageEmbeddings {
             "input_type": "image",
             "embedding_types": ["float"],
         });
-        let request = self
-            .provider
-            .post("/v1/embed")
-            .body(Body::Bytes(serde_json::to_vec(&body)?))?;
-        Ok(Encoded::new(request, Framing::Whole))
+        self.provider.embed(body)
     }
 
     /// The vector, or the error envelope Cohere can answer a **200** with.
@@ -205,18 +202,18 @@ impl Wire for ImageEmbeddings {
             |reply| {
                 let reply = reply.map_err(ProviderError::from_provider_body)?;
                 // Each request carries one image, so any other vector count is invalid.
-                let [vector] = reply.embeddings.values.as_slice() else {
+                if reply.embeddings.values.len() != 1 {
                     return Err(ProviderError::Response(format!(
                         "Expected 1 image embedding, got {}",
                         reply.embeddings.values.len()
                     )));
-                };
+                }
                 // The fold names the input: an image has no text, and its bytes
                 // must never travel back in a response.
                 Ok(crate::embeddings::EmbeddingResponse {
                     usage: usage_of(reply.meta.as_ref()),
                     response_id: reply.id,
-                    ..crate::embeddings::EmbeddingResponse::from_vectors([vector.clone()])
+                    ..crate::embeddings::EmbeddingResponse::from_vectors(reply.embeddings.values)
                 })
             },
         )

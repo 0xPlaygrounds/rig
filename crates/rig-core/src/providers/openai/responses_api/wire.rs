@@ -6,13 +6,14 @@
 //! ```
 
 use crate::catalog::ModelFacts;
-use crate::completion::{self, ProviderCapabilities};
+use crate::completion;
 use crate::error::EncodeError;
 use crate::json_utils::Lenient;
 use crate::operation::Completion;
-use crate::providers::openai::wire::OpenAIConfig;
 pub(crate) use crate::providers::openai::wire::ResponsesContract;
-use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
+use crate::providers::openai::wire::route::completion_descriptor;
+use crate::providers::openai::wire::{OpenAIConfig, Route};
+use crate::wire::{Descriptor, Encoded, Mode, Wire};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -133,21 +134,15 @@ impl Wire for Responses {
     type Op = Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = super::streaming::ResponsesEvent;
     type Decoder = ResponsesDecoder;
     type Reassembler = super::streaming::document::Response;
 
     /// The xAI contract does not compose native structured output with tools.
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(self.provider.dialect.name)
-            .model(self.model.as_str())
-            .facts(&self.facts)
-            .capabilities(Capabilities::completion(
-                ProviderCapabilities::default().with_native_output_tool_composition(
-                    self.provider.dialect.quirks.responses.contract != ResponsesContract::Xai,
-                ),
-            ))
-            .replay(self)
+        completion_descriptor(
+            self,
+            self.provider.dialect.quirks.responses.contract != ResponsesContract::Xai,
+        )
     }
 
     fn encode(
@@ -161,33 +156,14 @@ impl Wire for Responses {
         // caller wanted: the reply is framed the same way either way, and
         // the driver folds it.
         let codex = quirks.contract == ResponsesContract::Codex;
-        let streaming = matches!(mode, Mode::Streaming) || codex;
+        let mode = if codex { Mode::Streaming } else { mode };
         let builder = self.provider.completion_headers(
             &request,
             http::Request::post(self.provider.uri(quirks.path, None)),
         );
-        let mode = if streaming {
-            Mode::Streaming
-        } else {
-            Mode::Unary
-        };
         let body = self.responses_request(&request, super::Delivery::Http(mode))?;
-        crate::providers::internal::trace_json(
-            crate::providers::internal::LogTarget::Completions,
-            "Responses completion request",
-            &body,
-        );
-        let request = builder
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(body.into_body())?;
-
-        let framing = if streaming {
-            Framing::Sse
-        } else {
-            Framing::Whole
-        };
-        let encoded = Encoded::new(request, framing)
-            .with_request_id_header(self.provider.dialect.request_id_header);
+        let builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+        let encoded = self.provider.completion_post(builder, body, mode)?;
         Ok(if codex {
             encoded.with_relaxed_content_type()
         } else {
@@ -291,27 +267,8 @@ impl crate::completion::ReplayTarget for Responses {
         }
     }
 
-    /// Responses carries user and tool-result images as data URLs, URLs or
-    /// file ids, documents as files or text, and no audio, video or
-    /// assistant image. File ids need a dialect that resolves them, and
-    /// xAI's `input_image` takes none.
     fn encodes(&self, _model: &str, media: crate::completion::Media<'_>) -> bool {
-        use crate::completion::{Media, Place};
-        use crate::message::{DocumentData, DocumentSourceKind as Source};
-        let quirks = &self.provider.dialect.quirks;
-        let file_ids = quirks.accepts_file_ids;
-        match media {
-            Media::Image(_, Place::Assistant) | Media::Audio(_) | Media::Video(_) => false,
-            Media::Image(image, _) => {
-                super::image_part(image).is_some()
-                    && (!matches!(image.data, Source::FileId(_))
-                        || file_ids && quirks.responses.contract != ResponsesContract::Xai)
-            }
-            Media::Document(document) => {
-                super::document_part(document).is_some()
-                    && (file_ids || !matches!(document.data, DocumentData::File(Source::FileId(_))))
-            }
-        }
+        Route::Responses.encodes(&self.provider.dialect, media)
     }
 
     /// A request naming `previous_response_id` or a `conversation`
@@ -336,11 +293,12 @@ impl crate::completion::ReplayTarget for Responses {
         _source: Option<&crate::message::Origin>,
     ) -> String {
         use crate::providers::internal::wire_ids::{legal_call_id, short_hash};
-        let legal = legal_call_id(id, 64);
-        match legal.trim_end_matches('_') {
-            // An id with nothing legal in it still names its call.
-            "" => short_hash(id),
-            trimmed => trimmed.to_owned(),
+        let mut legal = legal_call_id(id, 64);
+        legal.truncate(legal.trim_end_matches('_').len());
+        if legal.is_empty() {
+            short_hash(id)
+        } else {
+            legal
         }
     }
 }

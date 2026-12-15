@@ -12,7 +12,7 @@ use futures::{StreamExt, TryStreamExt};
 use rig_core::providers::openai;
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::{
-    Embed, embeddings::EmbeddingsBuilder, providers::openai::OpenAI,
+    Embed, embeddings::EmbeddingBatch, providers::openai::OpenAI,
     vector_store::VectorStoreIndex as _,
 };
 use rig_neo4j::{Neo4jClient, ToBoltType};
@@ -41,20 +41,21 @@ async fn main() -> Result<(), anyhow::Error> {
         .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
         .erase();
 
-    let embeddings = EmbeddingsBuilder::new(model.clone())
-        .document(Word {
+    let embeddings = EmbeddingBatch::new([
+        Word {
             id: "doc0".to_string(),
             definition: "Definition of a *flurbo*: A flurbo is a green alien that lives on cold planets".to_string(),
-        })?
-        .document(Word {
+        },
+        Word {
             id: "doc1".to_string(),
             definition: "Definition of a *glarb-glarb*: A glarb-glarb is an ancient tool used by the ancestors of the inhabitants of planet Jiro to farm the land.".to_string(),
-        })?
-        .document(Word {
+        },
+        Word {
             id: "doc2".to_string(),
             definition: "Definition of a *linglingdong*: A term used by inhabitants of the far side of the moon to describe humans.".to_string(),
-        })?
-        .build()
+        },
+    ])?
+        .embed(model.clone())
         .await?;
 
     futures::stream::iter(embeddings)
@@ -132,10 +133,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let query1 = "What is a glarb?";
     let query2 = "What is a linglingdong?";
 
-    let req = VectorSearchRequest::builder()
-        .query(query1)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query1, 1);
 
     // Query the index
     let results = index
@@ -147,10 +145,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     println!("Results: {results:?}");
 
-    let req = VectorSearchRequest::builder()
-        .query(query2)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query2, 1);
 
     let id_results = index.top_n_ids(req).await?.into_iter().collect::<Vec<_>>();
 

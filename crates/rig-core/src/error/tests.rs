@@ -518,7 +518,7 @@ fn reports_match_the_replaced_error_enums() {
         ),
         (
             "Completion/Transcription/ImageGeneration/AudioGeneration::RequestError",
-            ProviderError::Request(boxed().into()),
+            ProviderError::request(std::io::Error::other("io broke")),
             r#"{"code":null,"http_status":null,"kind":"request","message":"RequestError: io broke","refusal":false,"retryable":false,"source_chain":["io broke"]}"#,
         ),
     ];
@@ -545,10 +545,6 @@ fn json_error() -> serde_json::Error {
 
 fn url_error() -> url::ParseError {
     url::Url::parse("not a url").expect_err("relative URL")
-}
-
-fn boxed() -> BoxError {
-    Box::new(std::io::Error::other("io broke"))
 }
 
 fn transport_503() -> H {
@@ -596,7 +592,7 @@ fn verdicts_on_a_handle_or_credential_keep_the_reply() {
 /// text, whatever the replaced enum called them.
 #[test]
 fn request_building_failures_share_one_shape() {
-    let document = ProviderError::Request(boxed().into());
+    let document = ProviderError::request(std::io::Error::other("io broke"));
     let invalid = ProviderError::request("bad name");
     let http = ProviderError::from(
         http::Request::builder()
@@ -859,6 +855,16 @@ fn a_provider_error_and_its_report_agree_on_the_class() {
         assert_eq!(error.is_retryable(), class.is_transient(), "{error}");
         assert_eq!(report.retryable, class.is_transient(), "{error}");
     }
+}
+
+#[test]
+fn auth_stamp_distinguishes_a_matching_reply_code_from_an_override() {
+    let reply = ProviderResponseError::new(StatusCode::TOO_MANY_REQUESTS, "prompt too long")
+        .with_code(Some("authentication_error".to_owned()));
+    let report = ProviderError::InvalidAuthentication(reply.clone()).report();
+    assert_eq!(report.code.as_deref(), Some("invalid_api_key"));
+    assert_eq!(report.failure_class(), FailureClass::Auth);
+    assert_eq!(report.provider_response.as_ref(), Some(&reply));
 }
 
 /// A refused 413 is a refusal, not an overflow to compact, and the

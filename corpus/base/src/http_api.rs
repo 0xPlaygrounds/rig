@@ -174,28 +174,26 @@ fn send(clients: &mut Vec<SyncSender<String>>, kind: &str, data: &Value) {
     clients.retain(|client| client.try_send(event.clone()).is_ok());
 }
 
-/// The agents as requests name them.
-type AgentRow<'a> = (
-    Entity,
-    &'a AgentId,
-    &'a Name,
-    &'a Conversation,
-    Option<&'a Activity>,
-    Has<ActiveTurn>,
-    Option<&'a SpawnedBy>,
-);
-
 /// What answering a choice reads.
-type Choosable<'w, 's> = (
-    Query<'w, 's, &'static Ask, (Without<Outcome>, Without<Settled>)>,
-    Query<'w, 's, &'static Picker>,
-);
+#[derive(SystemParam)]
+struct Choosable<'w, 's> {
+    asks: Query<'w, 's, &'static Ask, (Without<Outcome>, Without<Settled>)>,
+    pickers: Query<'w, 's, &'static Picker>,
+}
 
 /// Answers each request a connection hands over.
 fn answer_requests(
     handed: On<Insert<Done<Request>>>,
     requests: Query<&Done<Request>>,
-    agents: Query<AgentRow>,
+    agents: Query<(
+        Entity,
+        &AgentId,
+        &Name,
+        &Conversation,
+        Option<&Activity>,
+        Has<ActiveTurn>,
+        Option<&SpawnedBy>,
+    )>,
     choosable: Choosable,
     mut events: Events,
     mut commands: Commands,
@@ -217,7 +215,15 @@ fn answer_requests(
 /// The reply to `call`.
 fn answer(
     call: &Call,
-    agents: &Query<AgentRow>,
+    agents: &Query<(
+        Entity,
+        &AgentId,
+        &Name,
+        &Conversation,
+        Option<&Activity>,
+        Has<ActiveTurn>,
+        Option<&SpawnedBy>,
+    )>,
     ids: &Query<&AgentId>,
     choosable: &Choosable,
     commands: &mut Commands,
@@ -277,13 +283,13 @@ fn answer(
 /// Answers the open [`Ask`] or [`Picker`] `id` with `choice`: a choice's
 /// position, id, label or command, a line of text where one answers it, or
 /// `null` to close it.
-fn choose(id: u64, choice: &Value, (asks, pickers): &Choosable, commands: &mut Commands) -> Reply {
+fn choose(id: u64, choice: &Value, choosable: &Choosable, commands: &mut Commands) -> Reply {
     let open = Entity::try_from_bits(id).and_then(|entity| {
-        if let Ok(ask) = asks.get(entity) {
+        if let Ok(ask) = choosable.asks.get(entity) {
             let names = ask.choices.iter().map(|choice| [&choice.id, &choice.label]);
             return Some((entity, names.collect::<Vec<_>>(), ask.free_text));
         }
-        let picker = pickers.get(entity).ok()?;
+        let picker = choosable.pickers.get(entity).ok()?;
         let names = picker.items.iter().map(|item| [&item.label, &item.command]);
         Some((entity, names.collect(), picker.free_text))
     });

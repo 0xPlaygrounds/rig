@@ -38,7 +38,7 @@ use crate::generation::{
 };
 #[cfg(test)]
 use crate::loader::*;
-use crate::loader::{LoadedModel, load_gguf_model, load_model_with_family};
+use crate::loader::{LoadedModel, ModelSource, load_model_with_family};
 #[cfg(test)]
 use crate::profile::{ArtifactFormat, definition_for};
 #[cfg(test)]
@@ -49,7 +49,7 @@ use crate::runtime::STREAM_CHANNEL_CAPACITY;
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::runtime::TestControl;
 #[cfg(not(target_family = "wasm"))]
-use crate::runtime::{CancelOnDrop, Sender, spawn_stream};
+use crate::runtime::{CancelOnDrop, spawn_stream};
 use crate::runtime::{CancellationSignal, ConcurrencyGate};
 use crate::types::*;
 #[cfg(test)]
@@ -68,11 +68,6 @@ pub struct CandleModelBuilder<'a> {
     family: Option<ConversationProtocol>,
     generation: GenerationConfig,
     max_concurrent_requests: usize,
-}
-
-enum ModelSource<'a> {
-    Owned(ModelArtifacts),
-    BorrowedGguf(GgufModelData<'a>),
 }
 
 impl CandleModel {
@@ -112,12 +107,7 @@ impl CandleModel {
 
     /// Starts a builder from explicitly typed byte-backed artifacts.
     pub fn builder_from_artifacts(artifacts: ModelArtifacts) -> CandleModelBuilder<'static> {
-        CandleModelBuilder {
-            source: ModelSource::Owned(artifacts),
-            family: None,
-            generation: GenerationConfig::default(),
-            max_concurrent_requests: ConcurrencyGate::DEFAULT_LIMIT,
-        }
+        CandleModelBuilder::new(ModelSource::Owned(artifacts))
     }
 
     /// Starts a GGUF builder without copying any artifact buffer.
@@ -126,12 +116,7 @@ impl CandleModel {
     /// are also available here. The buffers only need to remain valid until
     /// [`CandleModelBuilder::build`] returns because Candle owns loaded tensors.
     pub fn builder_from_gguf_bytes<'a>(data: GgufModelData<'a>) -> CandleModelBuilder<'a> {
-        CandleModelBuilder {
-            source: ModelSource::BorrowedGguf(data),
-            family: None,
-            generation: GenerationConfig::default(),
-            max_concurrent_requests: ConcurrencyGate::DEFAULT_LIMIT,
-        }
+        CandleModelBuilder::new(ModelSource::BorrowedGguf(data))
     }
 
     /// Asynchronously loads owned safetensors artifacts outside the async executor.
@@ -164,6 +149,15 @@ impl CandleModel {
 }
 
 impl<'a> CandleModelBuilder<'a> {
+    fn new(source: ModelSource<'a>) -> Self {
+        Self {
+            source,
+            family: None,
+            generation: GenerationConfig::default(),
+            max_concurrent_requests: ConcurrencyGate::DEFAULT_LIMIT,
+        }
+    }
+
     /// Selects a conversation protocol and requires it to match the artifacts.
     pub fn conversation_protocol(mut self, protocol: ConversationProtocol) -> Self {
         self.family = Some(protocol);
@@ -228,14 +222,8 @@ impl<'a> CandleModelBuilder<'a> {
     pub fn build(self) -> Result<CandleModel, CandleError> {
         validate_generation(&self.generation, None)?;
         let concurrency = ConcurrencyGate::new(self.max_concurrent_requests)?;
-        let loaded = match self.source {
-            ModelSource::Owned(artifacts) => {
-                load_model_with_family(artifacts, self.family, self.generation, concurrency)?
-            }
-            ModelSource::BorrowedGguf(data) => {
-                load_gguf_model(data, self.family, self.generation, concurrency)?
-            }
-        };
+        let loaded =
+            load_model_with_family(self.source, self.family, self.generation, concurrency)?;
         Ok(CandleModel {
             state: Arc::new(loaded),
         })
@@ -249,16 +237,10 @@ impl CandleModelBuilder<'static> {
     /// Dropping the returned future does not stop a load that has already
     /// started; Tokio keeps admitted blocking work running to completion.
     pub async fn build_async(self) -> Result<CandleModel, CandleError> {
-        join_model_load(tokio::task::spawn_blocking(move || self.build())).await
+        tokio::task::spawn_blocking(move || self.build())
+            .await
+            .map_err(|error| CandleError::BlockingTaskJoin(error.to_string()))?
     }
-}
-
-#[cfg(not(target_family = "wasm"))]
-async fn join_model_load(
-    task: tokio::task::JoinHandle<Result<CandleModel, CandleError>>,
-) -> Result<CandleModel, CandleError> {
-    task.await
-        .map_err(|error| CandleError::BlockingTaskJoin(error.to_string()))?
 }
 
 #[cfg(test)]
@@ -279,7 +261,7 @@ fn stream_infer(
     loaded: &LoadedModel,
     request: &CandleRequest,
     cancellation: &CancellationSignal,
-    sender: &Sender<GenerationEvent>,
+    sender: &tokio::sync::mpsc::Sender<Result<GenerationEvent, ProviderError>>,
 ) -> Result<(), CandleError> {
     let response = stream_generate(loaded, request, cancellation, |event| {
         #[cfg(test)]
@@ -356,7 +338,6 @@ impl rig_core::wire::Wire for Generation {
     type Op = rig_core::operation::Completion;
     type Payload = CandleRequest;
     type Frame = CandleFrame;
-    type Event = CandleFrame;
     type Decoder = CandleAdapter;
     type Reassembler = CandleDocument;
 
@@ -438,7 +419,7 @@ impl rig_core::completion::ReplayTarget for Generation {
             verbosity: Mapping::of(verbosity, |_| Mapping::unsupported(LOCAL)),
             parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| Mapping::unsupported(LOCAL)),
             top_p: Mapping::of(top_p, |top_p| {
-                if top_p.is_finite() && 0.0 < top_p && top_p <= 1.0 {
+                if crate::generation::valid_top_p(top_p) {
                     Mapping::Send(serde_json::json!({ "top_p": top_p }))
                 } else {
                     Mapping::unsupported("`top_p` must be in (0, 1]")
@@ -480,7 +461,7 @@ impl rig_core::completion::ReplayTarget for Generation {
     /// another model's tool exchange reaches Llama 3 and SmolLM2 as text.
     fn accepts(&self, _model: &str) -> rig_core::completion::Accepts {
         rig_core::completion::Accepts {
-            tools: self.protocol == ConversationProtocol::Qwen3,
+            tools: self.protocol.accepts_tools(),
             ..rig_core::completion::Accepts::TEXT
         }
     }
@@ -617,15 +598,14 @@ impl Transport<Generation> for CandleModel {
                 Mode::Unary => match model.infer_completion(request).await {
                     Ok(inferred) => {
                         let document = serde_json::to_value(&inferred.response)?;
-                        Opened::new(futures::stream::iter([Ok(CandleFrame::Whole(inferred))]))
-                            .with_document(document)
+                        Opened::once(Ok(CandleFrame::Whole(inferred))).with_document(document)
                     }
                     Err(error) => Opened::failed(error),
                 },
-                Mode::Streaming => match model.open_stream(request).await {
-                    Ok(events) => Opened::new(events.map(|event| event.map(CandleFrame::Event))),
-                    Err(error) => Opened::failed(error),
-                },
+                Mode::Streaming => model
+                    .open_stream(request)
+                    .await
+                    .unwrap_or_else(Opened::failed),
             })
         })
     }
@@ -666,42 +646,38 @@ impl CandleModel {
     /// Open a stream of this model's generation events. Dropping the stream
     /// signals cancellation between forward passes.
     async fn open_stream(
-        &self,
+        self,
         request: CandleRequest,
-    ) -> Result<
-        rig_core::wasm_compat::WasmBoxedStream<'static, Result<GenerationEvent, ProviderError>>,
-        ProviderError,
-    > {
-        let loaded = &self.state;
+    ) -> Result<Opened<CandleFrame>, ProviderError> {
+        let loaded = self.state;
 
         #[cfg(not(target_family = "wasm"))]
-        {
+        let events = {
             let permit = loaded.concurrency.acquire().await?;
-            let loaded = Arc::clone(loaded);
-            Ok(Box::pin(spawn_stream(
-                permit,
-                move |cancellation, sender| {
-                    let result = loaded
-                        .runtime
-                        .device()
-                        .with_context(|| stream_infer(&loaded, &request, cancellation, sender));
-                    if let Err(error) = result {
-                        let _ = sender.blocking_send(Err(error.into()));
-                    }
-                },
-            )))
-        }
+            spawn_stream(permit, move |cancellation, sender| {
+                let result = loaded
+                    .runtime
+                    .device()
+                    .with_context(|| stream_infer(&loaded, &request, cancellation, sender));
+                if let Err(error) = result {
+                    let _ = sender.blocking_send(Err(error.into()));
+                }
+            })
+        };
 
         #[cfg(target_family = "wasm")]
-        {
+        let events = {
             let mut events = Vec::new();
-            let response = stream_generate(loaded, &request, &CancellationSignal, |event| {
+            let response = stream_generate(&loaded, &request, &CancellationSignal, |event| {
                 events.push(Ok(event));
                 Ok(())
             })?;
             events.push(Ok(GenerationEvent::Final(response)));
-            Ok(Box::pin(futures::stream::iter(events)))
-        }
+            futures::stream::iter(events)
+        };
+        Ok(Opened::new(
+            events.map(|event| event.map(CandleFrame::Event)),
+        ))
     }
 }
 

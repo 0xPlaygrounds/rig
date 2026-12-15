@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::shapes::{self, DISCRIMINATORS, Exchange, Fact, Facts, Fixture, facts};
+use super::shapes::{self, DISCRIMINATORS, Exchange, Fact, Fixture, facts};
 
 const CASSETTES: &str = "crates/rig-cassette/fixtures/cassettes";
 /// The index, relative to the workspace root.
@@ -42,9 +42,6 @@ const UNRECORDED: &str = "\
 # Recordings whose request body the proxy recorder dropped, each with the
 # fixture hash it was indexed at and the facts its snapshot then showed.
 ";
-
-/// Where a fact is sent or recorded: a provider, an encoder and the fact.
-pub(crate) type Cell = (String, String, Fact);
 
 /// One index entry: a fact and the interaction that recorded it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,9 +78,9 @@ pub(crate) struct Observed {
     /// The fixture's length in bytes.
     pub(crate) size: usize,
     /// The recorded request's facts; `None` when the body was not recorded.
-    pub(crate) recorded: Option<Facts>,
+    pub(crate) recorded: Option<BTreeSet<Fact>>,
     /// The facts of the request Rig sends.
-    pub(crate) sent: Facts,
+    pub(crate) sent: BTreeSet<Fact>,
 }
 
 /// A fact Rig sends with no live recording, and the smallest cassette
@@ -357,9 +354,9 @@ pub(crate) fn apply(view: &mut Value, change: &Change) -> Result<(), String> {
 
 /// The facts of a body in its snapshot form, as
 /// [`shapes::request_facts`] reads the recorded one.
-pub(crate) fn view_facts(view: &Value) -> Facts {
+pub(crate) fn view_facts(view: &Value) -> BTreeSet<Fact> {
     let root = |object: String| {
-        Facts::from([Fact {
+        BTreeSet::from([Fact {
             path: "$".to_owned(),
             object,
         }])
@@ -392,18 +389,18 @@ pub(crate) fn view_facts(view: &Value) -> Facts {
 /// `committed` contributes only its pins: a bodyless recording keeps the
 /// facts it was indexed with while its fixture is unchanged.
 pub(crate) fn build(observed: &[Observed], committed: &Index) -> (Index, Vec<Missing>) {
-    let mut old_pins: BTreeMap<&str, (&str, Facts)> = BTreeMap::new();
+    let mut old_pins: BTreeMap<&str, (&str, BTreeSet<Fact>)> = BTreeMap::new();
     for pin in &committed.unrecorded {
         old_pins
             .entry(pin.recording.as_str())
-            .or_insert_with(|| (pin.fixture.as_str(), Facts::new()))
+            .or_insert_with(|| (pin.fixture.as_str(), BTreeSet::new()))
             .1
             .insert(pin.fact.clone());
     }
     let mut pins = Vec::new();
     // Per cell: the recordings that hold it, with those whose request Rig
     // still sends with the fact first.
-    let mut live: BTreeMap<Cell, BTreeSet<(bool, &str)>> = BTreeMap::new();
+    let mut live: BTreeMap<(String, String, Fact), BTreeSet<(bool, &str)>> = BTreeMap::new();
     for item in observed {
         let recorded = match &item.recorded {
             Some(recorded) => recorded.clone(),
@@ -428,7 +425,7 @@ pub(crate) fn build(observed: &[Observed], committed: &Index) -> (Index, Vec<Mis
         }
     }
     // Per cell Rig sends: the smallest fixture that sends it.
-    let mut sent: BTreeMap<Cell, (usize, &str)> = BTreeMap::new();
+    let mut sent: BTreeMap<(String, String, Fact), (usize, &str)> = BTreeMap::new();
     for item in observed {
         for fact in &item.sent {
             let candidate = (item.size, item.recording.as_str());

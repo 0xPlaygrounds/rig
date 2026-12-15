@@ -117,15 +117,14 @@ impl AgentUsage {
     /// `purpose`.
     pub(crate) fn record(&mut self, model: Option<&str>, purpose: Option<&str>, usage: &Usage) {
         self.total.record(usage);
-        if let Some(model) = model {
-            self.models
-                .entry(model.to_owned())
-                .or_default()
-                .record(usage);
-        }
-        if let Some(purpose) = purpose {
-            let purpose = self.purposes.entry(purpose.to_owned()).or_default();
-            purpose.record(usage);
+        for (key, split) in [(model, &mut self.models), (purpose, &mut self.purposes)] {
+            if let Some(key) = key {
+                let total = match split.get_mut(key) {
+                    Some(total) => total,
+                    None => split.entry(key.to_owned()).or_default(),
+                };
+                total.record(usage);
+            }
         }
     }
 }
@@ -236,18 +235,6 @@ impl InputLimit {
     }
 }
 
-/// A model call as [`record_usage`] reads it.
-type UsageCall<'a> = (
-    (&'a ModelRequest, &'a Effect, Option<&'a SentTo>),
-    (
-        Option<&'a Outcome>,
-        Option<&'a ReportedUsage>,
-        Option<&'a CallUsage>,
-    ),
-    (Option<&'a Streamed>, Has<StreamTiming>),
-    (Option<&'a ForAgent>, Option<&'a CallOf>, Has<TurnCall>),
-);
-
 /// Records the usage of the model call `E` targets, if `F` lets it through,
 /// as a [`Spent`] of its agent and turn, under the model it went to (where
 /// it was sent, else the call's own connection, else its agent's, else the
@@ -259,7 +246,15 @@ type UsageCall<'a> = (
 /// that reported its tokens sets its agent's [`InputLimit`].
 fn record_usage<E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
     ended: On<E>,
-    calls: Query<UsageCall, F>,
+    calls: Query<
+        (
+            (&ModelRequest, &Effect, Option<&SentTo>),
+            (Option<&Outcome>, Option<&ReportedUsage>, Option<&CallUsage>),
+            (Option<&Streamed>, Has<StreamTiming>),
+            (Option<&ForAgent>, Option<&CallOf>, Has<TurnCall>),
+        ),
+        F,
+    >,
     agents: Query<Option<&Connection>>,
     mut stopped: ResMut<StoppedUsage>,
     mut commands: Commands,
@@ -370,19 +365,17 @@ fn account(
     lineage: Query<&SpawnedBy>,
     mut session: ResMut<SessionUsage>,
 ) {
-    let Spent {
-        agent,
-        turn,
-        model,
-        purpose,
-        usage,
-    } = spent.event();
-    if let Some(mut turn_spent) = turn.and_then(|turn| turns.get_mut(turn).ok()) {
-        turn_spent.0.record(usage);
+    let spent = spent.event();
+    let usage = &spent.usage;
+    let record = |total: &mut AgentUsage| {
+        total.record(spent.model.as_deref(), spent.purpose.as_deref(), usage);
+    };
+    if let Some(mut turn) = spent.turn.and_then(|turn| turns.get_mut(turn).ok()) {
+        turn.0.record(usage);
     }
-    if let Some(agent) = *agent {
+    if let Some(agent) = spent.agent {
         if let Ok(mut own) = agents.get_mut(agent) {
-            own.record(model.as_deref(), purpose.as_deref(), usage);
+            record(&mut own);
         }
         for above in lineage.iter_ancestors(agent) {
             if let Ok(mut above) = agents.get_mut(above) {
@@ -390,9 +383,7 @@ fn account(
             }
         }
     }
-    session
-        .0
-        .record(model.as_deref(), purpose.as_deref(), usage);
+    record(&mut session.0);
 }
 
 /// On an agent: its `/agents` column, what it and the agents below it
@@ -494,13 +485,13 @@ fn usage(
         }
         None => {}
     }
-    let subagents: Vec<String> = families
+    let mut subagents = families
         .iter_descendants_depth_first::<Spawned>(args.agent)
         .filter_map(|child| everyone.get(child).ok())
         .filter(|(_, spent)| spent.total.calls > 0)
         .map(|(name, spent)| format!("  {name}: {}", calls(&spent.total)))
-        .collect();
-    if !subagents.is_empty() {
+        .peekable();
+    if subagents.peek().is_some() {
         lines.push("Its subagents:".to_owned());
         lines.extend(subagents);
     }

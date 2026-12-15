@@ -1,7 +1,7 @@
 //! `app-chat`: rig agents over conversations kept in the app's own
 //! repository. The repository is the only copy: every turn reads the
 //! conversation from it as the agent's history
-//! ([`AgentRunner::history`](rig_agent::AgentRunner::history)) and appends
+//! ([`AgentBuilder::history`](rig_agent::AgentBuilder::history)) and appends
 //! the messages the run committed
 //! ([`PromptResponse::messages`](rig_agent::agent::PromptResponse::messages))
 //! back to it. rig keeps nothing between turns.
@@ -16,9 +16,6 @@ use rig_agent::Agent;
 use rig_agent::completion::PromptError;
 use rig_core::message::{AssistantContent, Message, Text, UserContent};
 use serde_json::Value;
-
-/// A message's id within its conversation, given by the repository.
-pub type MessageId = u64;
 
 /// The app's repository errors.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -40,8 +37,8 @@ pub enum RepoError {
 /// A message as the repository keeps it: its id and its stored body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredMessage {
-    /// Its id.
-    pub id: MessageId,
+    /// The id the repository assigned within this conversation.
+    pub id: u64,
     /// The stored body ([`encode`]).
     pub body: Value,
 }
@@ -70,13 +67,13 @@ pub trait Conversations: Send + Sync {
         conversation: &str,
         expected: usize,
         bodies: Vec<Value>,
-    ) -> Result<Vec<MessageId>, RepoError>;
+    ) -> Result<Vec<u64>, RepoError>;
 
     /// Replaces the body of message `id`.
     ///
     /// # Errors
     /// The repository's.
-    fn update(&self, conversation: &str, id: MessageId, body: Value) -> Result<(), RepoError>;
+    fn update(&self, conversation: &str, id: u64, body: Value) -> Result<(), RepoError>;
 }
 
 /// Why a [`ChatService`] call failed.
@@ -171,10 +168,7 @@ impl ChatService {
     ///
     /// # Errors
     /// The repository's, or a body that does not decode.
-    pub async fn history(
-        &self,
-        conversation: &str,
-    ) -> Result<Vec<(MessageId, Message)>, ChatError> {
+    pub async fn history(&self, conversation: &str) -> Result<Vec<(u64, Message)>, ChatError> {
         let stored = self.repo.messages(conversation)?.into_iter();
         let decoded = stored.map(|row| Ok((row.id, decode(row.body)?)));
         decoded.collect()
@@ -185,12 +179,7 @@ impl ChatService {
     ///
     /// # Errors
     /// The repository's, or [`ChatError::NoText`].
-    pub async fn edit(
-        &self,
-        conversation: &str,
-        id: MessageId,
-        new_text: &str,
-    ) -> Result<(), ChatError> {
+    pub async fn edit(&self, conversation: &str, id: u64, new_text: &str) -> Result<(), ChatError> {
         let (_, message) = self
             .history(conversation)
             .await?
@@ -244,7 +233,7 @@ pub struct ConversationRow {
     pub deleted: bool,
     /// Its messages, oldest first.
     pub messages: Vec<StoredMessage>,
-    next_id: MessageId,
+    next_id: u64,
 }
 
 /// The app's repository over an in-memory map behind a mutex, standing in
@@ -302,7 +291,7 @@ impl InMemoryConversations {
     ///
     /// # Errors
     /// [`RepoError::NotFound`].
-    pub fn remove(&self, id: &str, message: MessageId) -> Result<(), RepoError> {
+    pub fn remove(&self, id: &str, message: u64) -> Result<(), RepoError> {
         self.with(id, |row| {
             row.messages.retain(|stored| stored.id != message);
             Ok(())
@@ -328,7 +317,7 @@ impl Conversations for InMemoryConversations {
         conversation: &str,
         expected: usize,
         bodies: Vec<Value>,
-    ) -> Result<Vec<MessageId>, RepoError> {
+    ) -> Result<Vec<u64>, RepoError> {
         self.with(conversation, |row| {
             if row.messages.len() != expected {
                 return Err(RepoError::Conflict);
@@ -345,7 +334,7 @@ impl Conversations for InMemoryConversations {
         })
     }
 
-    fn update(&self, conversation: &str, id: MessageId, body: Value) -> Result<(), RepoError> {
+    fn update(&self, conversation: &str, id: u64, body: Value) -> Result<(), RepoError> {
         self.with(conversation, |row| {
             let stored = row.messages.iter_mut().find(|stored| stored.id == id);
             stored.ok_or(RepoError::NotFound)?.body = body;

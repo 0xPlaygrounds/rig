@@ -185,7 +185,7 @@ pub(crate) fn parse_error(
 pub(crate) fn with_route(error: ProviderError, provider: &str, path: &str) -> ProviderError {
     match error {
         ProviderError::ProviderResponse(mut response) => {
-            response.route = Some(format!("provider={provider} path={path}"));
+            response.route = Some(format!("provider={provider} path={path}").into_boxed_str());
             ProviderError::ProviderResponse(response)
         }
         ProviderError::Json(error) => parse_error(

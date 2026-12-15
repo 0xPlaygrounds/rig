@@ -51,7 +51,7 @@ impl Plugin for DefaultsPlugin {
 /// reasoning setting. Read as a setting at start-up, so a table that does
 /// not read, such as an `effort` no setting is named, refuses the run;
 /// [`ModelTable::read`] reads the file again later, unvalidated.
-#[derive(Resource, Deserialize, Default, Clone, PartialEq)]
+#[derive(Resource, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct ModelTable {
     default: Option<String>,
@@ -87,7 +87,7 @@ impl ModelTable {
 
     /// Writes them into `[model]` of `home`'s `settings.toml`, keeping the
     /// rest of the file and the comments beside them.
-    fn write(&self, home: &Home) {
+    fn write(home: &Home, model: &str, effort: &str) {
         let path = home.settings();
         let written = edit(&path, |file| {
             let Some(table) = table(&mut file.document, "model") else {
@@ -97,15 +97,7 @@ impl ModelTable {
                     problem: "not a table".to_owned(),
                 });
             };
-            let mut changed = false;
-            let keys = [
-                ("default", self.default.clone()),
-                ("effort", self.effort.clone()),
-            ];
-            for (key, value) in keys {
-                let Some(value) = value else { continue };
-                changed |= set_text(table, key, &value);
-            }
+            let changed = set_text(table, "default", model) | set_text(table, "effort", effort);
             Ok((changed, ()))
         });
         if let Err(failure) = written {
@@ -208,10 +200,9 @@ fn hold(
     let Ok(unsaved) = agents.get(taken.entity) else {
         return;
     };
-    let held = unsaved.and_then(|unsaved| unsaved.model.clone());
     let model = match (taken.kind, &taken.model) {
         (ChoiceKind::ByUser, Some(model)) => Some(model.clone()),
-        (ChoiceKind::ByUser, None) => held,
+        (ChoiceKind::ByUser, None) => unsaved.and_then(|held| held.model.clone()),
         (ChoiceKind::ForThisRun, Some(_)) => {
             commands.entity(taken.entity).remove::<Unsaved>();
             return;
@@ -244,11 +235,8 @@ fn remember(
     if users.or(kept.default.as_deref()) != Some(model.0.as_str()) {
         return;
     }
-    let table = ModelTable {
-        default: Some(model.0.clone()),
-        effort: Some(connection.spec.reasoning.name_of(effort.0)),
-    };
-    if kept != table {
-        table.write(&home.0);
+    let effort = connection.spec.reasoning.name_of(effort.0);
+    if kept.default.as_ref() != Some(&model.0) || kept.effort.as_ref() != Some(&effort) {
+        ModelTable::write(&home.0, &model.0, &effort);
     }
 }

@@ -31,7 +31,7 @@ pub use crate::client::gemini::Gemini;
 pub use crate::client::gemini_caching::Caching;
 pub use audio_generation::{GEMINI_3_8_FLASH_LITE_TTS, GEMINI_3_8_FLASH_TTS};
 pub use cached_content::{CacheExpiry, CachedContent, CachedContents, NewCachedContent};
-pub use caching::{AutoCache, CacheBook, CacheEvent, CacheReport, Clock, CreatedCache, Lease};
+pub use caching::{AutoCache, CacheBook, CacheEvent, CacheReport, CreatedCache, Lease};
 pub use completion::ThoughtReplay;
 pub use embedding::{EMBEDDING_001, EMBEDDING_004};
 pub use image_generation::{
@@ -116,16 +116,6 @@ impl GeminiConfig {
 
     /// The header that authenticates every request.
     pub(crate) const API_KEY_HEADER: &'static str = "x-goog-api-key";
-
-    /// The `generateContent` / `streamGenerateContent` completion wire.
-    pub(crate) fn completion(&self, model: impl Into<String>) -> completion::GenerateContent {
-        completion::GenerateContent::new(self.clone(), model)
-    }
-
-    /// The Interactions API completion wire.
-    pub(crate) fn interactions(&self, model: impl Into<String>) -> interactions_api::Interactions {
-        interactions_api::Interactions::new(self.clone(), model)
-    }
 }
 
 /// Merges a request's `additional_params` over `body`: objects deep merge,

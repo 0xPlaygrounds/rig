@@ -1,6 +1,7 @@
 //! The locks launchers sharing one `RIG_HOME` take: the build lock, each
 //! session's launcher lock, and each launcher's run directory.
 
+use std::error::Error;
 use std::fs::{File, TryLockError};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -8,7 +9,6 @@ use std::time::{Duration, Instant};
 use rig_harness_protocol::fs;
 use rig_harness_protocol::{Home, RunDir, SessionDir, is_free, lock_file};
 
-use super::Result;
 use super::build::BuildOutput;
 
 /// This launcher's [`RunDir`], held locked while it lives. Dropping it
@@ -45,7 +45,7 @@ fn clean_run(run: &RunDir) {
 
 /// Creates and holds this launcher's run directory. Call it holding
 /// [`lock`], so a [`sweep`] cannot take it before it is locked.
-pub fn hold_run(home: &Home) -> Result<Run> {
+pub fn hold_run(home: &Home) -> Result<Run, Box<dyn Error>> {
     home.keep_private();
     let dir = home.run(std::process::id());
     fs::create_dir_all(dir.path())?;
@@ -122,7 +122,7 @@ const LOCK_POLL: Duration = Duration::from_millis(50);
 /// returned file is dropped. A wait says so on stderr, at once with
 /// [`BuildOutput::Live`], after [`QUIET_WAIT`] with
 /// [`BuildOutput::LogOnly`].
-pub fn hold_build_lock(home: &Home, output: BuildOutput) -> Result<File> {
+pub fn hold_build_lock(home: &Home, output: BuildOutput) -> Result<File, Box<dyn Error>> {
     fs::create_dir_all(home.bin())?;
     let file = lock_file(&home.build_lock(), true)?;
     let quiet = match output {
@@ -143,33 +143,32 @@ pub fn say_waiting(home: &Home) {
 
 /// The lock [`hold_build_lock`] waits for, when no other launcher holds
 /// it now.
-pub fn try_build_lock(home: &Home) -> Result<Option<File>> {
+pub fn try_build_lock(home: &Home) -> Result<Option<File>, Box<dyn Error>> {
     let file = lock_file(&home.build_lock(), true)?;
+    Ok(try_take(&file)?.then_some(file))
+}
+
+fn try_take(file: &File) -> std::io::Result<bool> {
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(failure)) => Err(failure.into()),
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(failure)) => Err(failure),
     }
 }
 
 /// Takes `lock`, waiting as long as it takes; once the wait outlasted
 /// `quiet`, calls `say`.
-fn take(lock: &File, quiet: Duration, say: impl FnOnce()) -> Result<()> {
+fn take(lock: &File, quiet: Duration, say: impl FnOnce()) -> Result<(), Box<dyn Error>> {
     let deadline = Instant::now() + quiet;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(LOCK_POLL);
-            }
-            Err(TryLockError::WouldBlock) => {
-                say();
-                lock.lock()?;
-                return Ok(());
-            }
-            Err(TryLockError::Error(failure)) => return Err(failure.into()),
+    while !try_take(lock)? {
+        if Instant::now() >= deadline {
+            say();
+            lock.lock()?;
+            break;
         }
+        std::thread::sleep(LOCK_POLL);
     }
+    Ok(())
 }
 
 #[cfg(test)]

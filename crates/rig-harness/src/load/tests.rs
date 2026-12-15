@@ -177,8 +177,11 @@ fn a_plugin_loaded_in_another_build_is_attributed_and_the_outer_carries_on() {
     assert_eq!(world.get::<ProvidedBy>(host).map(|by| by.0), None);
     let systems = world.resource::<super::PluginSystems>();
     let of = |name: &str| {
-        (systems.0.iter())
-            .find(|((system, _), _)| system.contains(name))
+        systems
+            .0
+            .values()
+            .flatten()
+            .find(|(system, _)| system.contains(name))
             .and_then(|(_, plugin)| *plugin)
     };
     assert_eq!(of("host_before"), Some(host));
@@ -311,7 +314,14 @@ fn plugin_systems_list_each_system_with_its_plugin() {
     load::<Counter>(&mut app, "counter", "path plugins/counter");
     let counter = app.world().resource::<PluginEntity<Counter>>().entity();
     let systems = app.world().resource::<super::PluginSystems>();
-    let listed: Vec<_> = (systems.0.iter())
+    let listed: Vec<_> = systems
+        .0
+        .iter()
+        .flat_map(|(schedule, names)| {
+            names
+                .iter()
+                .map(move |(system, plugin)| ((system, schedule), plugin))
+        })
         .filter(|(_, plugin)| **plugin == Some(counter))
         .collect();
     assert!(!listed.is_empty());

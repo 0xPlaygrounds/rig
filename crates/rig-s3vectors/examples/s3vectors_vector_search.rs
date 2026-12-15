@@ -2,7 +2,7 @@ use aws_config::meta::region::RegionProviderChain;
 use aws_sdk_s3vectors::Client;
 use aws_sdk_s3vectors::config::Credentials;
 use rig_core::Embed;
-use rig_core::embeddings::EmbeddingsBuilder;
+use rig_core::embeddings::EmbeddingBatch;
 use rig_core::providers::openai::{self, OpenAI};
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::vector_store::{InsertDocuments, VectorStoreIndex};
@@ -46,20 +46,21 @@ async fn main() -> Result<(), anyhow::Error> {
         .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
         .erase();
 
-    let documents = EmbeddingsBuilder::new(model.clone())
-        .document(Word {
+    let documents = EmbeddingBatch::new([
+        Word {
             id: "0981d983-a5f8-49eb-89ea-f7d3b2196d2e".to_string(),
             definition: "Definition of a *flurbo*: A flurbo is a green alien that lives on cold planets".to_string(),
-        })?
-        .document(Word {
+        },
+        Word {
             id: "62a36d43-80b6-4fd6-990c-f75bb02287d1".to_string(),
             definition: "Definition of a *glarb-glarb*: A glarb-glarb is an ancient tool used by the ancestors of the inhabitants of planet Jiro to farm the land.".to_string(),
-        })?
-        .document(Word {
+        },
+        Word {
             id: "f9e17d59-32e5-440c-be02-b2759a654824".to_string(),
             definition: "Definition of a *linglingdong*: A term used by inhabitants of the far side of the moon to describe humans.".to_string(),
-        })?
-        .build()
+        },
+    ])?
+        .embed(model.clone())
         .await?;
 
     let store =
@@ -67,10 +68,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     store.insert_documents(documents).await?;
     let query = "What is a linglingdong?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(2)
-        .build();
+    let req = VectorSearchRequest::new(query, 2);
 
     let results = store.top_n::<Word>(req).await?;
 

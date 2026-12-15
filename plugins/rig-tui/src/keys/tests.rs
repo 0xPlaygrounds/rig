@@ -147,7 +147,7 @@ fn a_binding_reads_and_edits_the_input_before_it_is_sent() {
     // A template key: the draft is wrapped in a request for a review.
     app.add_key_binding(
         KeyBinding::new(KeyPress::alt('r'), "Ask for a review"),
-        |_: On<KeyPressed>, mut input: crate::MainInput| {
+        |_: On<KeyPressed>, mut input: Single<&mut crate::Editor, With<crate::MainEditor>>| {
             let draft = input.take();
             input.set(format!("Review this: {draft}"));
             input.set_cursor(0);

@@ -27,9 +27,9 @@ fn rich_deltas() -> Vec<Value> {
 
 pub const FIXTURE: ChatHistory = ChatHistory {
     dialect: &XIAOMIMIMO,
-    model: rig_core::providers::xiaomimimo::MIMO_V2_5,
+    model: rig_core::providers::xiaomimimo::MIMO_V2_6_PRO,
     other_model: rig_core::providers::xiaomimimo::MIMO_V2_6_FLASH,
-    text_only_model: Some(rig_core::providers::xiaomimimo::MIMO_V2_5_PRO),
+    text_only_model: None,
     rich,
     rich_deltas,
     interleaved: None,

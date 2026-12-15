@@ -14,8 +14,6 @@
 
 /// `gemini-3.8-flash` completion model
 pub const GEMINI_3_8_FLASH: &str = "gemini-3.8-flash";
-/// `gemini-3.1-flash-lite-preview` completion model
-pub const GEMINI_3_1_FLASH_LITE_PREVIEW: &str = "gemini-3.1-flash-lite-preview";
 /// `gemini-3-flash-preview` completion model
 pub const GEMINI_3_FLASH_PREVIEW: &str = "gemini-3-flash-preview";
 /// `gemini-2.5-pro-preview-06-05` completion model
@@ -27,26 +25,28 @@ pub const GEMINI_2_5_FLASH: &str = "gemini-2.5-flash";
 /// `gemini-2.0-flash` completion model
 pub const GEMINI_2_0_FLASH: &str = "gemini-2.0-flash";
 
+use std::borrow::Borrow;
+
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde_json::{Map, Value, json};
 
 pub use super::cached_content::with_cached_content;
+use super::options::Api;
 #[doc(hidden)]
 pub use super::options::Route;
-use super::options::generate_content_options;
 use crate::completion::options::{BaseInput, FinalBody, RawAt, Rewrite, request_params};
 use crate::completion::{Accepts, CompletionRequest, Media, Place, Replay, ReplayTarget};
 use crate::error::{EncodeError, ProviderError};
 use crate::json_utils::Lenient;
 use crate::json_utils::remove_preserving_order;
 use crate::message::{
-    AssistantContent, DocumentData, DocumentMediaType, DocumentSourceKind as Source, Message,
+    AssistantContent, Attachment, DocumentData, DocumentSourceKind as Source, MediaLink, Message,
     MimeType, ToolChoice, ToolResultContent, UserContent,
 };
 use crate::operation::Completion;
-use crate::providers::internal::set_fields;
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{chat, object, set_fields};
 use crate::telemetry::GenAiOperation;
 use crate::wire::{Descriptor, Encoded, Framing, Mode, Wire};
 
@@ -165,7 +165,6 @@ impl Wire for GenerateContent {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = super::streaming::GenerateContentChunk;
     type Decoder = super::streaming::GenerateContentDecoder;
     type Reassembler = super::streaming::document::GenerateContentResponse;
 
@@ -179,43 +178,42 @@ impl Wire for GenerateContent {
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         // The request may name a model of its own; the wire's is the default.
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-        let replay = self.thought_replay;
+        let model = request.model.as_deref().unwrap_or(&self.model);
         let body = request_body(
             &request,
             self,
-            &model,
+            model,
             self.cached_content.as_deref(),
             |body| {
                 if let (ThoughtReplay::CurrentTurn, Some(Value::Array(contents))) =
-                    (replay, body.get_mut("contents"))
+                    (self.thought_replay, body.get_mut("contents"))
                 {
                     drop_finished_signatures(contents);
                 }
             },
         )?;
-        use crate::providers::internal::LogTarget;
-        // `alt=sse` is what makes the streamed reply an event stream rather
-        // than a JSON array of the same chunks.
-        let (verb, framing, target) = match mode {
-            Mode::Unary => ("generateContent", Framing::Whole, LogTarget::Completions),
-            Mode::Streaming => (
-                "streamGenerateContent?alt=sse",
-                Framing::Sse,
-                LogTarget::Streaming,
-            ),
-        };
-        crate::providers::internal::trace_json(target, "Gemini completion request", &body);
-        let request = self
-            .provider
-            .post_json(&format!("/v1beta/models/{model}:{verb}"), body.into_body())?;
-        // Gemini supplies no transport request-id response header.
-        Ok(Encoded::new(request, framing))
+        generate_content(&self.provider, model, mode, body.into_body())
     }
 
     fn decoder(&self) -> Self::Decoder {
         super::streaming::GenerateContentDecoder::default()
     }
+}
+
+/// The REST endpoint and framing for completion, image generation and transcription.
+pub(super) fn generate_content(
+    provider: &super::GeminiConfig,
+    model: &str,
+    mode: Mode,
+    body: crate::wire::Body,
+) -> Result<Encoded, EncodeError> {
+    // Without `alt=sse` a streamed reply is a JSON array of chunks.
+    let (verb, framing) = match mode {
+        Mode::Unary => ("generateContent", Framing::Whole),
+        Mode::Streaming => ("streamGenerateContent?alt=sse", Framing::Sse),
+    };
+    let request = provider.post_json(&format!("/v1beta/models/{model}:{verb}"), body)?;
+    Ok(Encoded::new(request, framing))
 }
 
 impl GenerateContentWire for GenerateContent {
@@ -356,8 +354,13 @@ impl<W: GenerateContentWire> ReplayTarget for W {
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap {
         let model = request.model.as_deref().unwrap_or(self.wire_model());
-        generate_content_options(self.wire_facts(), model, W::ROUTE, fields)
+        Api::GenerateContent(W::ROUTE).options(self.wire_facts(), model, fields)
     }
+}
+
+fn after_prefix<'a>(model: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, rest) = model.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
 }
 
 /// The major version of a Gemini model id, read past a `models/` prefix:
@@ -366,31 +369,26 @@ impl<W: GenerateContentWire> ReplayTarget for W {
 /// `gemini-flash-latest`, is the current generation (`u32::MAX`), so every
 /// rule reads an alias as the newest model.
 pub(super) fn gemini_major(model: &str) -> Option<u32> {
-    let model = model.to_ascii_lowercase();
-    let model = model.strip_prefix("models/").unwrap_or(&model);
-    let rest = model.strip_prefix("gemini-")?;
-    let rest = rest.strip_prefix("live-").unwrap_or(rest);
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    Some(
-        rest.get(..end)
-            .and_then(|major| major.parse().ok())
-            .unwrap_or(u32::MAX),
-    )
+    let model = after_prefix(model, "models/").unwrap_or(model);
+    let rest = after_prefix(model, "gemini-")?;
+    let rest = after_prefix(rest, "live-").unwrap_or(rest);
+    let major = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some(major.parse().unwrap_or(u32::MAX))
 }
 
-/// Whether `model` is Gemini 3 or later, which validates the thought
-/// signatures of function calls. A Gemini alias counts as current.
-pub(super) fn gemini_3_or_later(model: &str) -> bool {
-    gemini_major(model).is_some_and(|major| major >= 3)
+/// Whether calls carry ids, and whether rebuilt calls need a signature.
+fn call_requirements(model: &str) -> (bool, bool) {
+    let signed = gemini_major(model).is_some_and(|major| major >= 3);
+    let ids = signed
+        || after_prefix(model, "claude-").is_some()
+        || after_prefix(model, "gpt-oss-").is_some();
+    (ids, signed)
 }
 
 /// Whether `model` takes function-call ids on its calls and their
 /// responses: Claude, gpt-oss, and Gemini 3 or later (pi's rule).
 pub fn requires_tool_call_id(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    model.starts_with("claude-") || model.starts_with("gpt-oss-") || gemini_3_or_later(&model)
+    call_requirements(model).0
 }
 
 /// What `model` reads on every Gemini wire (REST, Vertex AI, gRPC and
@@ -410,46 +408,36 @@ pub(crate) fn accepts(model: &str) -> Accepts {
 /// needs no media type and a file id is never taken. A function response
 /// takes image data, and a URL only when `response_files`: Vertex AI declares
 /// `fileData` there and the Gemini API does not.
-fn encodes(media: Media<'_>, response_files: bool) -> bool {
+pub(super) fn encodes(media: Media<'_>, response_files: bool) -> bool {
+    use crate::message::ImageMediaType::{HEIC, HEIF, JPEG, PNG, WEBP};
     match media {
         Media::Image(image, place) => {
-            reads_image(image.media_type.as_ref(), place)
-                && match image.data {
-                    Source::Base64(_) => true,
-                    Source::Url(_) => place != Place::ToolResult || response_files,
-                    _ => false,
+            let reads = match image.media_type {
+                Some(JPEG | PNG | WEBP) => true,
+                Some(HEIC | HEIF) => place != Place::ToolResult,
+                _ => false,
+            };
+            reads
+                && match image.link() {
+                    Some(MediaLink::Inline(..)) => true,
+                    Some(MediaLink::Url(_)) => place != Place::ToolResult || response_files,
+                    None => false,
                 }
         }
         Media::Audio(audio) => {
-            audio.media_type.is_some() && matches!(audio.data, Source::Url(_) | Source::Base64(_))
+            audio.media_type.is_some() && audio.data.link(audio.media_type.as_ref()).is_some()
         }
-        Media::Video(video) => match &video.data {
-            Source::Url(url) if url.starts_with("https://www.youtube.com") => true,
-            data => {
-                video.media_type.is_some() && matches!(data, Source::Url(_) | Source::Base64(_))
+        Media::Video(video) => match video.data.link(video.media_type.as_ref()) {
+            Some(MediaLink::Url(url)) => {
+                video.media_type.is_some() || url.starts_with("https://www.youtube.com")
             }
+            Some(MediaLink::Inline(..)) => true,
+            None => false,
         },
-        Media::Document(document) => match (&document.media_type, &document.data) {
-            (_, DocumentData::Text(_)) => true,
-            (Some(_), DocumentData::File(Source::Url(_))) => true,
-            (Some(media_type), DocumentData::File(Source::Base64(_))) => {
-                *media_type == DocumentMediaType::PDF
-            }
-            _ => false,
-        },
-    }
-}
-
-/// Whether Gemini reads an image of `media_type` at `place`: JPEG, PNG,
-/// WEBP, HEIC or HEIF, and only the first three in a function response.
-pub(crate) fn reads_image(
-    media_type: Option<&crate::message::ImageMediaType>,
-    place: Place,
-) -> bool {
-    use crate::message::ImageMediaType::{HEIC, HEIF, JPEG, PNG, WEBP};
-    match place {
-        Place::ToolResult => matches!(media_type, Some(JPEG | PNG | WEBP)),
-        _ => matches!(media_type, Some(JPEG | PNG | WEBP | HEIC | HEIF)),
+        Media::Document(document) => matches!(
+            document.attachment(document.media_type.is_some()),
+            Some(Attachment::Text(_) | Attachment::Link(_))
+        ),
     }
 }
 
@@ -511,30 +499,24 @@ fn base(
     model: &str,
     input: &mut BaseInput<'_>,
 ) -> Result<Map<String, Value>, EncodeError> {
-    let extra_tools = input.raw_tools()?;
+    let mut tools = input.raw_tools()?;
     let schema = request
         .output_schema
-        .clone()
+        .as_ref()
         .map(|schema| schema.to_value());
-    let mime = schema.as_ref().map(|_| json!("application/json"));
-    let (temperature, max_tokens) = (
-        request.temperature.map(Value::from),
-        request.max_tokens.map(Value::from),
-    );
     let config = set_fields([
-        ("responseMimeType", mime),
+        (
+            "responseMimeType",
+            schema.as_ref().map(|_| json!("application/json")),
+        ),
         ("responseJsonSchema", schema),
-        ("temperature", temperature),
-        ("maxOutputTokens", max_tokens),
+        ("temperature", request.temperature.map(Value::from)),
+        ("maxOutputTokens", request.max_tokens.map(Value::from)),
     ]);
-    let (mut system, mut history) = (Vec::new(), Vec::new());
-    for message in &request.chat_history {
-        match &**message {
-            Message::System { content } if content.is_empty() => {}
-            Message::System { content } => system.push(text_part(content)),
-            message => history.push(message),
-        }
-    }
+    let system: Vec<_> = instructions(request)
+        .filter(|s| !s.is_empty())
+        .map(text_part)
+        .collect();
     // Gemini rejects a field set twice, and merges a tool choice set twice,
     // which unions the allowed functions.
     let preamble = "system instruction twice: as a preamble or system message";
@@ -554,34 +536,24 @@ fn base(
             )));
         }
     }
-    let declared: Vec<Value> = request.tools.iter().map(|tool| declaration(tool)).collect();
-    let declared = (!declared.is_empty()).then(|| {
-        Value::Object(set_fields([
-            ("functionDeclarations", Some(Value::Array(declared))),
-            ("codeExecution", Some(Value::Null)),
-        ]))
-    });
-    let tools: Vec<Value> = declared.into_iter().chain(extra_tools).collect();
-    let contents = Value::Array(contents(&history, target, model)?);
+    if !request.tools.is_empty() {
+        let declarations: Vec<_> = request.tools.iter().map(|tool| declaration(tool)).collect();
+        tools.insert(
+            0,
+            object! { "functionDeclarations": Value::Array(declarations), "codeExecution": Value::Null },
+        );
+    }
+    let contents = Value::Array(contents(&request.chat_history, target, model)?);
+    let config = (!config.is_empty()).then_some(Value::Object(config));
     let system = (!system.is_empty()).then(|| content(system, "model"));
-    let tool_config = request
-        .tool_choice
-        .clone()
-        .map_or(Value::Null, calling_config);
+    let choice = request.tool_choice.as_ref().map(calling_config);
     Ok(set_fields([
         ("contents", Some(contents)),
-        (
-            "generationConfig",
-            Some(if config.is_empty() {
-                Value::Null
-            } else {
-                Value::Object(config)
-            }),
-        ),
+        ("generationConfig", Some(Value::from(config))),
         ("safetySettings", Some(Value::Null)),
-        ("toolConfig", Some(tool_config)),
-        ("systemInstruction", Some(system.unwrap_or(Value::Null))),
-        ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
+        ("toolConfig", Some(Value::from(choice))),
+        ("systemInstruction", Some(Value::from(system))),
+        ("tools", chat::nonempty(tools)),
     ]))
 }
 
@@ -604,12 +576,14 @@ pub(super) const CACHED_CONTENT: [&str; 2] = ["cachedContent", "cached_content"]
 
 /// The first of `spellings` set to a value other than `null` in `body`.
 pub(super) fn present<'a>(body: &Map<String, Value>, spellings: &[&'a str]) -> Option<&'a str> {
-    let set = |spelling: &&&str| body.get(**spelling).is_some_and(|value| !value.is_null());
-    spellings.iter().find(set).copied()
+    spellings
+        .iter()
+        .copied()
+        .find(|key| body.get(*key).is_some_and(|value| !value.is_null()))
 }
 
 /// The `functionCallingConfig` of `choice`.
-fn calling_config(choice: ToolChoice) -> Value {
+fn calling_config(choice: &ToolChoice) -> Value {
     let (mode, names) = match choice {
         ToolChoice::Auto => ("AUTO", None),
         ToolChoice::None => ("NONE", None),
@@ -620,63 +594,64 @@ fn calling_config(choice: ToolChoice) -> Value {
         ("mode", Some(json!(mode))),
         ("allowed_function_names", names),
     ]);
-    json!({ "functionCallingConfig": config })
+    object! { "functionCallingConfig": config }
 }
 
-/// The Gemini contents for `history`, a history without system messages,
-/// sent to `model` on `target`. A user message's function responses and
-/// its other parts go in contents of their own, in order, as pi sends
-/// them: Gemini answers text that shares a content with function responses
-/// poorly. Calls and their responses carry the ids [`WireIds`] spells when
-/// `model` takes ids.
+/// Both surfaces send instructions outside history. The Interactions API
+/// joins even empty instructions, while GenerateContent skips them.
+pub(super) fn instructions(request: &CompletionRequest) -> impl Iterator<Item = &str> {
+    request
+        .chat_history
+        .iter()
+        .filter_map(|message| match &**message {
+            Message::System { content } => Some(content.as_str()),
+            _ => None,
+        })
+}
+
+/// Separate results from ordinary user content. Interactions takes a step
+/// per result, GenerateContent a single content per contiguous run.
+pub(super) fn user_runs(
+    content: &[UserContent],
+    group_results: bool,
+) -> impl Iterator<Item = &[UserContent]> {
+    use UserContent::ToolResult;
+    content.chunk_by(move |left, right| match (left, right) {
+        (ToolResult(_), ToolResult(_)) => group_results,
+        (ToolResult(_), _) | (_, ToolResult(_)) => false,
+        _ => true,
+    })
+}
+
+/// Encode the non-system history, skipping empty contents.
 fn contents(
-    history: &[&Message],
+    history: &[impl Borrow<Message>],
     target: &dyn ReplayTarget,
     model: &str,
 ) -> Result<Vec<Value>, EncodeError> {
     let ids = WireIds::for_target(history, target, model);
-    let (with_ids, gemini3) = (requires_tool_call_id(model), gemini_3_or_later(model));
+    let (with_ids, gemini3) = call_requirements(model);
     let mut contents = Vec::with_capacity(history.len());
-    let mut push = |role: &str, parts: Vec<Value>| {
-        // Gemini rejects a content with no parts, as pi skips one.
-        if !parts.is_empty() {
-            contents.push(content(parts, role));
-        }
-    };
     for message in history {
-        match message {
-            Message::System { content } => push("user", vec![text_part(content)]),
-            Message::User { content } => {
-                let mut run = Vec::new();
-                let mut responses = false;
-                for part in content {
-                    let id = match part {
-                        UserContent::ToolResult(result) => {
-                            Some(ids.of(&result.call).filter(|_| with_ids))
-                        }
-                        _ => None,
-                    };
-                    if id.is_some() != responses {
-                        push("user", std::mem::take(&mut run));
-                    }
-                    responses = id.is_some();
-                    run.push(user_part(part, id.flatten())?);
+        match message.borrow() {
+            Message::System { .. } => {}
+            Message::User { content: parts } => {
+                for run in user_runs(parts, true) {
+                    let parts = run
+                        .iter()
+                        .map(|part| user_part(part, &ids, with_ids))
+                        .collect::<Result<_, _>>()?;
+                    contents.push(content(parts, "user"));
                 }
-                push("user", run);
             }
             Message::Assistant(turn) => {
-                let parts = turn
-                    .content
-                    .iter()
-                    .map(|block| assistant_part(block, target, &ids, with_ids, gemini3));
-                push(
-                    "model",
-                    parts
-                        .collect::<Result<Vec<_>, _>>()?
-                        .into_iter()
-                        .flatten()
-                        .collect(),
-                );
+                let mut parts = Vec::with_capacity(turn.content.len());
+                for block in &turn.content {
+                    parts.extend(assistant_part(block, target, &ids, with_ids, gemini3)?);
+                }
+                if !parts.is_empty() {
+                    contents.push(content(parts, "model"));
+                }
             }
         }
     }
@@ -684,54 +659,54 @@ fn contents(
 }
 
 /// A content of `parts` in `role`.
-fn content(parts: Vec<Value>, role: &str) -> Value {
-    Value::Object(set_fields([
-        ("parts", Some(Value::Array(parts))),
-        ("role", Some(Value::from(role))),
-    ]))
+pub(super) fn content(parts: Vec<Value>, role: &str) -> Value {
+    object! { "parts": Value::Array(parts), "role": role }
 }
 
-fn text_part(text: &str) -> Value {
-    json!({ "text": text, "thought": false })
+pub(super) fn text_part(text: impl Into<String>) -> Value {
+    let text = text.into();
+    object! { "text": text, "thought": false }
 }
 
-pub(super) fn mime<M: MimeType>(media_type: Option<M>) -> Option<String> {
-    media_type.map(|media_type| media_type.to_mime_type().to_owned())
+pub(super) fn unsendable() -> EncodeError {
+    EncodeError::request("Gemini cannot receive this media in its form")
 }
 
-/// Where `source` puts media on every Gemini wire, REST and Interactions
-/// alike: a URL by reference (`true`) and base64 data inline. Each wire's
-/// `encodes` refuses every other form, so the adapter passes none.
-pub(super) fn carried(source: &Source) -> Result<(bool, &str), EncodeError> {
-    match source {
-        Source::Url(uri) => Ok((true, uri)),
-        Source::Base64(data) => Ok((false, data)),
-        _ => Err(EncodeError::request(
-            "Gemini cannot receive this media in its form",
-        )),
-    }
-}
-
-/// `source` of `mime_type` as GenerateContent part data, file data by URI
-/// or inline data, which needs a media type; a whole `part` is marked as no
-/// thought.
+/// GenerateContent accepts a URL without a MIME type, but not untyped data.
 pub(super) fn media(
-    mime_type: Option<String>,
+    mime: Option<&impl MimeType>,
     source: &Source,
     part: bool,
 ) -> Result<Value, EncodeError> {
-    let (uri, data) = carried(source)?;
-    let data = match (uri, mime_type) {
-        (true, mime) => ("fileData", json!({ "mimeType": mime, "fileUri": data })),
-        (false, Some(mime)) => ("inlineData", json!({ "mimeType": mime, "data": data })),
-        (false, None) => {
-            return Err(EncodeError::request(
-                "Gemini cannot receive media without its type",
-            ));
-        }
-    };
+    match source.link(mime) {
+        Some(MediaLink::Inline(data, mime)) => inline_data(Some(mime.to_owned()), data, part),
+        Some(MediaLink::Url(uri)) => Ok(Value::Object(set_fields([
+            (
+                "fileData",
+                Some(json!({ "mimeType": mime.map(MimeType::to_mime_type), "fileUri": uri })),
+            ),
+            ("thought", part.then_some(Value::Bool(false))),
+        ]))),
+        None if matches!(source, Source::Base64(_)) => Err(missing_type()),
+        None => Err(unsendable()),
+    }
+}
+
+fn missing_type() -> EncodeError {
+    EncodeError::request("Gemini cannot receive media without its type")
+}
+
+/// Move a base64 payload into its part without copying the encoded bytes.
+pub(super) fn inline_data(
+    mime: Option<String>,
+    data: impl Into<String>,
+    part: bool,
+) -> Result<Value, EncodeError> {
+    let mime = mime.ok_or_else(missing_type)?;
+    let data = data.into();
+    let blob = object! { "mimeType": mime, "data": data };
     Ok(Value::Object(set_fields([
-        (data.0, Some(data.1)),
+        ("inlineData", Some(blob)),
         ("thought", part.then_some(Value::Bool(false))),
     ])))
 }
@@ -741,17 +716,18 @@ pub(super) fn media(
 /// the tool failed, as the Gemini SDKs spell a function's failure. Images
 /// the adapter leaves in a result (a model that reads them) go in its
 /// `parts`, in order.
-fn user_part(part: &UserContent, id: Option<&str>) -> Result<Value, EncodeError> {
+fn user_part(part: &UserContent, ids: &WireIds, with_ids: bool) -> Result<Value, EncodeError> {
     Ok(match part {
         UserContent::Text(text) => text_part(&text.text),
         UserContent::ToolResult(result) => {
+            let id = ids.of(&result.call).filter(|_| with_ids);
             let (mut values, mut parts) = (Vec::new(), Vec::new());
             for item in &result.content {
                 match item {
                     ToolResultContent::Text(text) => values.push(Value::from(text.text.as_str())),
                     ToolResultContent::Json { value } => values.push(value.clone()),
                     ToolResultContent::Image(image) => {
-                        parts.push(media(mime(image.media_type.clone()), &image.data, false)?);
+                        parts.push(media(image.media_type.as_ref(), &image.data, false)?);
                     }
                 }
             }
@@ -768,22 +744,19 @@ fn user_part(part: &UserContent, id: Option<&str>) -> Result<Value, EncodeError>
                     "response",
                     value.map(|value| Value::Object(Map::from_iter([(key.into(), value)]))),
                 ),
-                ("parts", (!parts.is_empty()).then_some(Value::Array(parts))),
+                ("parts", chat::nonempty(parts)),
             ]);
-            Value::Object(set_fields([
-                ("functionResponse", Some(Value::Object(response))),
-                ("thought", Some(Value::Bool(false))),
-            ]))
+            object! { "functionResponse": response, "thought": false }
         }
-        UserContent::Image(image) => media(mime(image.media_type.clone()), &image.data, true)?,
+        UserContent::Image(image) => media(image.media_type.as_ref(), &image.data, true)?,
         // A text document goes as text, so that RAG context reads as prose.
         UserContent::Document(document) => match &document.data {
             DocumentData::Text(text) => text_part(text),
-            DocumentData::File(data) => media(mime(document.media_type.clone()), data, true)?,
+            DocumentData::File(data) => media(document.media_type.as_ref(), data, true)?,
         },
-        UserContent::Audio(audio) => media(mime(audio.media_type.clone()), &audio.data, true)?,
+        UserContent::Audio(audio) => media(audio.media_type.as_ref(), &audio.data, true)?,
         UserContent::Video(video) => {
-            let mut part = media(mime(video.media_type.clone()), &video.data, true)?;
+            let mut part = media(video.media_type.as_ref(), &video.data, true)?;
             if let (Some(Value::Object(extra)), Some(part)) =
                 (&video.additional_params, part.as_object_mut())
             {
@@ -848,7 +821,7 @@ fn assistant_part(
                 ("thoughtSignature", signature),
             ]))
         }
-        AssistantContent::Image(image) => media(mime(image.media_type.clone()), &image.data, true)?,
+        AssistantContent::Image(image) => media(image.media_type.as_ref(), &image.data, true)?,
         AssistantContent::Opaque(opaque) => opaque.item.clone(),
     }))
 }
@@ -921,6 +894,17 @@ pub fn map_google_finish_reason(wire_name: &str) -> crate::completion::FinishRea
     }
 }
 
+/// Visible parts of the first candidate, in reply order.
+pub(super) fn visible_parts(reply: &Value) -> impl Iterator<Item = &Value> {
+    reply
+        .arr("candidates")
+        .first()
+        .and_then(|candidate| candidate.get("content"))
+        .into_iter()
+        .flat_map(|content| content.arr("parts"))
+        .filter(|part| part.bool("thought") != Some(true))
+}
+
 /// A whole `generateContent` reply, as the image and transcription wires
 /// read one.
 pub(crate) fn classify_reply(body: &str) -> crate::wire::WireEvent<Value> {
@@ -942,20 +926,24 @@ pub fn usage_of(usage: &Value) -> crate::completion::Usage {
     if !usage.is_object() {
         return crate::completion::Usage::default();
     }
-    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-    let operand = |key: &str| match usage.get(key) {
-        None => Some(0),
-        Some(value) => value.as_u64(),
+    // The outer option records presence, the inner one a well-formed count.
+    let count = |key: &str| usage.get(key).map(Value::as_u64);
+    let side = |base: &str, extra: &str| {
+        let extra = count(extra);
+        let total = count(base)
+            .unwrap_or(Some(0))
+            .zip(extra.unwrap_or(Some(0)))
+            .map(|(a, b)| a.saturating_add(b));
+        (total, extra.flatten())
     };
-    let sum = |a: &str, b: &str| Some(operand(a)?.saturating_add(operand(b)?));
-    let input = sum("promptTokenCount", "toolUsePromptTokenCount");
-    let output = sum("candidatesTokenCount", "thoughtsTokenCount");
+    let (input, tools) = side("promptTokenCount", "toolUsePromptTokenCount");
+    let (output, thoughts) = side("candidatesTokenCount", "thoughtsTokenCount");
     crate::completion::Usage {
         input_tokens: input,
         output_tokens: output,
-        cached_input_tokens: count("cachedContentTokenCount"),
-        reasoning_tokens: count("thoughtsTokenCount"),
-        tool_use_prompt_tokens: count("toolUsePromptTokenCount"),
+        cached_input_tokens: count("cachedContentTokenCount").flatten(),
+        reasoning_tokens: thoughts,
+        tool_use_prompt_tokens: tools,
         total_tokens: input
             .zip(output)
             .map(|(input, output)| input.saturating_add(output)),

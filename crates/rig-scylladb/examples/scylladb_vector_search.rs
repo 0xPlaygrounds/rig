@@ -1,6 +1,6 @@
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     providers::openai::{self, OpenAI},
     vector_store::{InsertDocuments, VectorStoreIndex, request::VectorSearchRequest},
 };
@@ -66,10 +66,7 @@ async fn main() -> Result<(), anyhow::Error> {
     ];
 
     // Generate embeddings for the documents
-    let embeddings = EmbeddingsBuilder::new(model)
-        .documents(words.clone())?
-        .build()
-        .await?;
+    let embeddings = EmbeddingBatch::new(words.clone())?.embed(model).await?;
 
     tracing::info!(
         "Inserting {} word definitions into ScyllaDB...",
@@ -90,10 +87,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // Test similarity search
     let query = "What is Rust programming language?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .build();
+    let req = VectorSearchRequest::new(query, 3);
     tracing::info!("Searching for: '{}'", query);
 
     let results = vector_store.top_n::<Word>(req.clone()).await?;
@@ -121,10 +115,7 @@ async fn main() -> Result<(), anyhow::Error> {
     // Test with different query
     let database_query = "distributed database system";
     tracing::info!("Searching for: '{}'", database_query);
-    let req = VectorSearchRequest::builder()
-        .query(database_query)
-        .samples(2)
-        .build();
+    let req = VectorSearchRequest::new(database_query, 2);
 
     let db_results = vector_store.top_n::<Word>(req).await?;
 

@@ -1,5 +1,4 @@
 use rig::error::ProviderError;
-use rig::extractor::ExtractorBuilder;
 use rig::prelude::*;
 use rig::{
     agent::Agent,
@@ -77,9 +76,9 @@ async fn main() -> anyhow::Result<()> {
         .completion(anthropic::completion::CLAUDE_SONNET_4_6)
         .erase();
     let agent = ReasoningAgent {
-        chain_of_thought_extractor: ExtractorBuilder::new(model.clone())
-            .append_preamble(CHAIN_OF_THOUGHT_PROMPT)
-            .build(),
+        chain_of_thought_extractor: AgentBuilder::new(model.clone())
+            .extractor()
+            .append_preamble(CHAIN_OF_THOUGHT_PROMPT),
 
         executor: AgentBuilder::new(model)
             .preamble(

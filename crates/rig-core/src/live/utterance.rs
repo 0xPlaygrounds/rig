@@ -4,8 +4,6 @@
 
 use std::time::Duration;
 
-use serde_json::json;
-
 use super::track::TrackAt;
 use crate::wasm_compat::WasmCompatSend;
 
@@ -166,48 +164,56 @@ pub(crate) struct AdmissionOutcome {
     /// caption arrived.
     pub(crate) closed_before: Option<(String, UtteranceClose)>,
     pub(crate) admitted: bool,
-    pub(crate) note: serde_json::Value,
+    pub(crate) reason: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum Detector {
+    Unmarked,
+    Speaking,
+    Ended(TrackAt),
+    Stopped,
 }
 
 /// Pure sans-I/O utterance assembler driven by exact session-time deadlines
 /// and [`TrackAt`] positions.
 pub(crate) struct UtteranceTracker {
     config: Utterances,
-    ever_marked: bool,
-    speaking: bool,
-    stopped: bool,
-    last_ended_track: Option<TrackAt>,
+    detector: Detector,
     /// Session time at which the current open utterance's close clock started.
     ended_at_session: Option<Duration>,
     /// Session time of the most recently admitted fragment for the open utterance.
     last_fragment_session: Option<Duration>,
-    fragments: Vec<String>,
+    text: String,
 }
 
 impl UtteranceTracker {
     pub(crate) fn new(config: Utterances) -> Self {
         Self {
             config,
-            ever_marked: false,
-            speaking: false,
-            stopped: false,
-            last_ended_track: None,
+            detector: Detector::Unmarked,
             ended_at_session: None,
             last_fragment_session: None,
-            fragments: Vec::new(),
+            text: String::new(),
         }
     }
 
     /// Exact session-time deadline for closing the open utterance (`Quiet` or
     /// `Deadline`), or `None` when no close timer is armed.
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
-        let end_at = self.ended_at_session?;
-        let quiet_base = self
-            .last_fragment_session
-            .map_or(end_at, |last| end_at.max(last));
-        let quiet_due = quiet_base.saturating_add(self.config.quiet);
-        let hard_due = end_at.saturating_add(self.config.deadline_after_end);
-        Some(quiet_due.min(hard_due))
+        self.next_close().map(|(at, _)| at)
+    }
+
+    fn next_close(&self) -> Option<(Duration, UtteranceClose)> {
+        let end = self.ended_at_session?;
+        let last = self.last_fragment_session.unwrap_or(end);
+        let quiet = end.max(last).saturating_add(self.config.quiet);
+        let hard = end.saturating_add(self.config.deadline_after_end);
+        Some(if hard <= quiet {
+            (hard, UtteranceClose::Deadline)
+        } else {
+            (quiet, UtteranceClose::Quiet)
+        })
     }
 
     /// Apply a caller [`Activity`] mark at session time `now` and input track
@@ -218,45 +224,32 @@ impl UtteranceTracker {
         now: Duration,
         track_at: TrackAt,
         activity: Activity,
-    ) -> Vec<(String, UtteranceClose)> {
-        let mut closed = Vec::new();
-        if let Some(due) = self.on_tick(now) {
-            closed.push(due);
-        }
+    ) -> impl IntoIterator<Item = (String, UtteranceClose)> + use<> {
+        let mut closed = self.on_tick(now);
         match activity {
             Activity::Started => {
-                if self.config.close_on_next_speech
-                    && self.has_open_utterance()
-                    && let Some(prev) = self.finish(UtteranceClose::NextSpeech)
-                {
-                    closed.push(prev);
+                if self.config.close_on_next_speech && closed.is_none() {
+                    closed = self.finish(UtteranceClose::NextSpeech);
                 }
-                self.ever_marked = true;
-                self.stopped = false;
-                self.speaking = true;
-                self.last_ended_track = None;
+                self.detector = Detector::Speaking;
                 self.ended_at_session = None;
                 self.last_fragment_session = None;
             }
-            Activity::Ended => {
-                self.ever_marked = true;
-                self.stopped = false;
-                self.speaking = false;
-                self.last_ended_track = Some(track_at);
-                self.ended_at_session = Some(now);
-            }
-            Activity::EndedAt(explicit_track) => {
-                self.ever_marked = true;
-                self.stopped = false;
-                self.speaking = false;
-                self.last_ended_track = Some(explicit_track);
+            Activity::Ended | Activity::EndedAt(_) => {
+                let end = if let Activity::EndedAt(at) = activity {
+                    at
+                } else {
+                    track_at
+                };
+                self.detector = Detector::Ended(end);
                 self.ended_at_session = Some(now);
             }
             Activity::Stopped => {
-                self.stopped = true;
-                self.speaking = false;
-                if !self.fragments.is_empty() && self.ended_at_session.is_none() {
-                    self.ended_at_session = Some(now);
+                if !matches!(self.detector, Detector::Unmarked) {
+                    self.detector = Detector::Stopped;
+                }
+                if !self.text.is_empty() {
+                    self.ended_at_session.get_or_insert(now);
                 }
             }
             Activity::Lagging { .. } => {}
@@ -276,72 +269,44 @@ impl UtteranceTracker {
         let closed_before = self.on_tick(now);
         let (admitted, reason) = match self.config.admission {
             CaptionAdmission::Every => (true, "every"),
-            CaptionAdmission::Heard { after_end } => {
-                if !self.ever_marked {
-                    (true, "unmarked")
-                } else if self.stopped {
-                    (true, "detector_stopped")
-                } else if self.speaking {
-                    (true, "speaking")
-                } else if self
-                    .last_ended_track
-                    .is_some_and(|end| track_at.0 <= end.0.saturating_add(after_end))
-                {
+            CaptionAdmission::Heard { after_end } => match self.detector {
+                Detector::Unmarked => (true, "unmarked"),
+                Detector::Stopped => (true, "detector_stopped"),
+                Detector::Speaking => (true, "speaking"),
+                Detector::Ended(end) if track_at.0 <= end.0.saturating_add(after_end) => {
                     (true, "within_grace")
-                } else {
-                    (false, "unheard")
                 }
-            }
+                Detector::Ended(_) => (false, "unheard"),
+            },
         };
-        if admitted {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                self.fragments.push(trimmed.to_owned());
-                self.last_fragment_session = Some(now);
-                // Re-arm quiet/deadline clock when assembling while not speaking
-                // (unmarked mode, after `Stopped`, or a late fragment inside
-                // grace after a prior close).
-                if !self.speaking && self.ended_at_session.is_none() {
-                    self.ended_at_session = Some(now);
-                }
+        let trimmed = text.trim();
+        if admitted && !trimmed.is_empty() {
+            if !self.text.is_empty() {
+                self.text.push(' ');
+            }
+            self.text.push_str(trimmed);
+            self.last_fragment_session = Some(now);
+            if !matches!(self.detector, Detector::Speaking) {
+                self.ended_at_session.get_or_insert(now);
             }
         }
-        let note = json!({
-            "admitted": admitted,
-            "reason": reason,
-            "track_ms": u64::try_from(track_at.0.as_millis()).unwrap_or(u64::MAX),
-        });
         AdmissionOutcome {
             closed_before,
             admitted,
-            note,
+            reason,
         }
     }
 
     /// Advance deadlines at session time `now`, emitting a closed utterance if
     /// `Quiet` or `Deadline` has been reached.
     pub(crate) fn on_tick(&mut self, now: Duration) -> Option<(String, UtteranceClose)> {
-        let end_at = self.ended_at_session?;
-        let quiet_base = self
-            .last_fragment_session
-            .map_or(end_at, |last| end_at.max(last));
-        let quiet_due = quiet_base.saturating_add(self.config.quiet);
-        let hard_due = end_at.saturating_add(self.config.deadline_after_end);
-        if now >= hard_due && hard_due <= quiet_due {
-            return self.finish(UtteranceClose::Deadline);
-        }
-        if now >= quiet_due {
-            return self.finish(UtteranceClose::Quiet);
-        }
-        if now >= hard_due {
-            return self.finish(UtteranceClose::Deadline);
-        }
-        None
+        let (_, why) = self.next_close().filter(|(at, _)| now >= *at)?;
+        self.finish(why)
     }
 
     /// Close any open utterance when a substantive assistant reply starts.
     pub(crate) fn on_substantive_reply(&mut self) -> Option<(String, UtteranceClose)> {
-        if self.config.close_on_substantive_reply && self.has_open_utterance() {
+        if self.config.close_on_substantive_reply {
             return self.finish(UtteranceClose::Reply);
         }
         None
@@ -349,20 +314,12 @@ impl UtteranceTracker {
 
     /// Close any open utterance when the session ends.
     pub(crate) fn on_session_close(&mut self) -> Option<(String, UtteranceClose)> {
-        if self.has_open_utterance() {
-            return self.finish(UtteranceClose::Session);
-        }
-        None
-    }
-
-    fn has_open_utterance(&self) -> bool {
-        self.ended_at_session.is_some() || !self.fragments.is_empty()
+        self.finish(UtteranceClose::Session)
     }
 
     fn finish(&mut self, why: UtteranceClose) -> Option<(String, UtteranceClose)> {
         self.ended_at_session = None;
         self.last_fragment_session = None;
-        let joined = self.fragments.drain(..).collect::<Vec<_>>().join(" ");
-        (!joined.is_empty()).then_some((joined, why))
+        (!self.text.is_empty()).then(|| (std::mem::take(&mut self.text), why))
     }
 }

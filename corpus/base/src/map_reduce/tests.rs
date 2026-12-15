@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rig_basics::coding_tools::{EditTool, ReadTool, WriteTool};
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
-use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use serde_json::json;
 
@@ -12,7 +13,7 @@ use rig_harness_test_support::{app_on, calls, connect, reply, run_until, start_c
 
 /// Each file's scripted model, by file name.
 #[derive(Resource, Default)]
-struct Scripts(HashMap<String, MockCompletionModel>);
+struct Scripts(HashMap<String, Model<MockScript, MockRuntime>>);
 
 /// Workers alive now, and the most alive at once.
 #[derive(Resource, Default)]
@@ -80,7 +81,7 @@ fn five_files_two_at_a_time_one_fails_and_writes_elsewhere_are_refused() {
             let fail = MockStreamEvent::Error(MockError::request("the model broke"));
             turns = vec![vec![fail]];
         }
-        let model = MockCompletionModel::from_stream_turns(turns);
+        let model = Model::from_stream_turns(turns);
         scripts.0.insert(name.to_owned(), model);
     }
     let a = scripts.0.get("a.txt").cloned();
@@ -93,7 +94,7 @@ fn five_files_two_at_a_time_one_fails_and_writes_elsewhere_are_refused() {
         .add_plugins((ReadTool, EditTool, WriteTool, MapReducePlugin))
         .add_observer(on_spawn)
         .add_observer(on_despawn);
-    let parent_model = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let parent_model = Model::from_stream_turns([reply("unused")]);
     let parent = match connect(&parent_model) {
         Some(connection) => {
             let choice = ModelChoice(connection.spec.reference());

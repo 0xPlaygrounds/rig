@@ -1,8 +1,8 @@
 use rig_basics::telemetry::usage::{AgentUsage, UsagePlugin};
+use rig_core::Model;
 use rig_core::catalog::ReasoningSupport;
 use rig_core::completion::{CompletionRequest, Effort as Level, Reasoning};
 use rig_core::effect::model_key;
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, app_on, calls, collect, first_agent, log_ended, reply, run_until,
@@ -21,9 +21,9 @@ strong = "scripted/strong"
 
 #[test]
 fn a_plan_goes_to_the_strong_model_and_its_read_only_follow_up_to_the_cheap_one() {
-    let cheap = MockCompletionModel::from_stream_turns([reply("It is a small crate.")]);
+    let cheap = Model::from_stream_turns([reply("It is a small crate.")]);
     let read = calls("1", "read", serde_json::json!({ "path": "src/lib.rs" }));
-    let strong = MockCompletionModel::from_stream_turns([read]);
+    let strong = Model::from_stream_turns([read]);
     let mut models = scripted_models([("scripted/cheap", &cheap), ("scripted/strong", &strong)]);
     // `strong` reasons; `cheap` does not.
     let catalog = models.0.catalog_mut();

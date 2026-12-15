@@ -272,56 +272,47 @@ impl ErrorReport {
         if self.kind == ErrorKind::Cancelled {
             return FailureClass::Cancelled;
         }
+        let reply = self
+            .provider_response
+            .as_ref()
+            .map(|response| response.class_and_stamp(self.code.as_deref()));
+        self.class_for_reply(reply)
+    }
+
+    fn class_for_reply(&self, reply: Option<(FailureClass, bool)>) -> FailureClass {
         let code = self.code.as_deref();
         let named = code.and_then(crate::provider_response::classify_code);
         let fits = |class: &FailureClass| class.is_transient() == self.retryable;
-        // A code stamped onto the report over its preserved reply (for
-        // `InvalidAuthentication` or `CacheExpired`) outranks the reply and
-        // overflow heuristics.
-        let stamped = named.filter(|class| {
-            !class.is_transient()
-                && (code == Some(crate::provider_response::CACHE_EXPIRED)
-                    || self
-                        .provider_response
-                        .as_ref()
-                        .is_some_and(|response| response.machine_code().as_deref() != code))
-        });
-        if let Some(class) = stamped.filter(fits) {
+        // A final code stamped over a reply outranks even overflow wording.
+        if let Some(class) = named.filter(fits)
+            && !self.retryable
+            && (code == Some(crate::provider_response::CACHE_EXPIRED)
+                || reply.is_some_and(|(_, stamped)| stamped))
+        {
             return class;
         }
-        if code.is_some_and(|code| code.eq_ignore_ascii_case(CONTEXT_OVERFLOW)) {
-            return FailureClass::ContextOverflow;
-        }
-        let replied = self
-            .provider_response
-            .as_ref()
-            .map(ProviderResponseError::failure_class);
-        if replied
-            .filter(|class| *class == FailureClass::ContextOverflow)
-            .is_some_and(|class| fits(&class))
+        if named == Some(FailureClass::ContextOverflow)
+            || (!self.retryable && self.has_overflow_signal())
         {
             return FailureClass::ContextOverflow;
         }
-        if !self.retryable && self.has_overflow_signal() {
-            return FailureClass::ContextOverflow;
-        }
-        let by_status = self
-            .http_status
-            .or_else(|| code?.parse().ok())
-            .and_then(crate::provider_response::classify_status);
-        let mut found = [replied, named, by_status].into_iter().flatten();
-        if let Some(class) = found.find(fits) {
-            return class;
-        }
-        match (self.retryable, self.kind) {
-            (true, ErrorKind::Timeout) => FailureClass::Timeout,
-            (true, _) => FailureClass::Transport,
-            (false, _) => FailureClass::Final,
-        }
+        let by_status = || {
+            self.http_status
+                .or_else(|| code?.parse().ok())
+                .and_then(crate::provider_response::classify_status)
+        };
+        reply
+            .map(|(class, _)| class)
+            .filter(fits)
+            .or_else(|| named.filter(fits))
+            .or_else(|| by_status().filter(fits))
+            .unwrap_or(match (self.retryable, self.kind) {
+                (true, ErrorKind::Timeout) => FailureClass::Timeout,
+                (true, _) => FailureClass::Transport,
+                (false, _) => FailureClass::Final,
+            })
     }
-}
 
-impl ErrorReport {
     /// The provider response body preserved on this report, if any.
     pub fn provider_response_body(&self) -> Option<&str> {
         self.provider_response
@@ -371,18 +362,6 @@ pub(crate) fn source_chain(error: &(dyn std::error::Error + 'static)) -> Vec<Str
         .collect()
 }
 
-pub use crate::http_client::BoxError;
-
-/// A request-building failure shared by every clone of the error that holds
-/// it.
-#[cfg(not(target_family = "wasm"))]
-pub type SharedError = Arc<dyn std::error::Error + Send + Sync + 'static>;
-
-/// A request-building failure shared by every clone of the error that holds
-/// it.
-#[cfg(target_family = "wasm")]
-pub type SharedError = Arc<dyn std::error::Error + 'static>;
-
 /// A failed provider operation: completion, embedding, reranking,
 /// transcription, image or audio generation, verification, model listing, or
 /// context caching.
@@ -422,7 +401,10 @@ pub enum ProviderError {
     /// A URL could not be parsed.
     Url(url::ParseError),
     /// The request could not be built.
-    Request(SharedError),
+    Request(
+        #[cfg(not(target_family = "wasm"))] Arc<dyn std::error::Error + Send + Sync>,
+        #[cfg(target_family = "wasm")] Arc<dyn std::error::Error>,
+    ),
     /// The reply decoded but does not answer the request.
     Response(String),
     /// The provider reported a failure without a preserved reply: a Rig
@@ -693,7 +675,10 @@ impl From<url::ParseError> for ProviderError {
 
 impl ProviderError {
     /// A request that could not be built, for the given reason.
-    pub fn request(reason: impl Into<BoxError>) -> Self {
+    pub fn request(
+        #[cfg(not(target_family = "wasm"))] reason: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+        #[cfg(target_family = "wasm")] reason: impl Into<Box<dyn std::error::Error>>,
+    ) -> Self {
         Self::Request(Arc::from(reason.into()))
     }
 
@@ -886,16 +871,7 @@ impl ProviderError {
             // so what the map fills reaches both. What it held is kept.
             Self::Relayed(mut report) => {
                 if let Some(response) = report.provider_response.take() {
-                    let response = map(response);
-                    report.request_id = report
-                        .request_id
-                        .or_else(|| response.provider_request_id.clone());
-                    report.http_status = report
-                        .http_status
-                        .or_else(|| response.status.map(|status| status.as_u16()));
-                    report.code = report.code.or_else(|| response.machine_code());
-                    report.refusal |= response.is_refusal();
-                    report.provider_response = Some(response);
+                    report.attach(map(response));
                 }
                 Self::Relayed(report)
             }
@@ -910,8 +886,16 @@ impl From<serde_json::Error> for ProviderError {
     }
 }
 
-impl From<BoxError> for ProviderError {
-    fn from(error: BoxError) -> Self {
+#[cfg(not(target_family = "wasm"))]
+impl From<Box<dyn std::error::Error + Send + Sync>> for ProviderError {
+    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self::Request(Arc::from(error))
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl From<Box<dyn std::error::Error>> for ProviderError {
+    fn from(error: Box<dyn std::error::Error>) -> Self {
         Self::Request(Arc::from(error))
     }
 }
@@ -934,7 +918,10 @@ pub struct EncodeError(ProviderError);
 
 impl EncodeError {
     /// A request that could not be built, for the given reason.
-    pub fn request(reason: impl Into<BoxError>) -> Self {
+    pub fn request(
+        #[cfg(not(target_family = "wasm"))] reason: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+        #[cfg(target_family = "wasm")] reason: impl Into<Box<dyn std::error::Error>>,
+    ) -> Self {
         Self(ProviderError::request(reason))
     }
 
@@ -971,8 +958,16 @@ impl From<serde_json::Error> for EncodeError {
     }
 }
 
-impl From<BoxError> for EncodeError {
-    fn from(error: BoxError) -> Self {
+#[cfg(not(target_family = "wasm"))]
+impl From<Box<dyn std::error::Error + Send + Sync>> for EncodeError {
+    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self(ProviderError::from(error))
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl From<Box<dyn std::error::Error>> for EncodeError {
+    fn from(error: Box<dyn std::error::Error>) -> Self {
         Self(ProviderError::from(error))
     }
 }
@@ -988,13 +983,18 @@ impl From<&ProviderError> for ErrorReport {
         if let ProviderError::Relayed(report) = error {
             return (**report).clone();
         }
-        let response = error.provider_response().cloned();
-        let mut report = Self::of(error.kind(), error.is_retryable(), error, response);
+        let mut report = Self::of(error.kind(), error);
+        let Some(response) = error.provider_response() else {
+            return report.with_retryable(error.is_retryable());
+        };
+        let class = report.attach(response.clone());
         // The variant outranks what its reply says, so its report says so too.
         match error {
             ProviderError::InvalidAuthentication(_) => {
                 report.refusal = false;
-                if report.failure_class() != FailureClass::Auth {
+                // The report still carries the reply's own code. Reuse the
+                // verdict from attachment instead of parsing the body again.
+                if report.class_for_reply(Some((class, false))) != FailureClass::Auth {
                     let stamp = match report.code.as_deref() {
                         Some(code) if code.eq_ignore_ascii_case("authentication_error") => {
                             "invalid_api_key"
@@ -1008,33 +1008,32 @@ impl From<&ProviderError> for ErrorReport {
                 report.refusal = false;
                 report.code = Some(crate::provider_response::CACHE_EXPIRED.to_owned());
             }
-            _ => {}
+            _ => report.retryable = class.is_transient(),
         }
         report
     }
 }
 
 impl ErrorReport {
-    /// The report of `error`, whose code, status, refusal and request id
-    /// are those of the provider's `response`.
-    fn of(
-        kind: ErrorKind,
-        retryable: bool,
-        error: &(dyn std::error::Error + 'static),
-        response: Option<ProviderResponseError>,
-    ) -> Self {
-        let from = response.as_ref();
+    fn of(kind: ErrorKind, error: &(dyn std::error::Error + 'static)) -> Self {
         Self {
-            kind,
-            retryable,
-            message: error.to_string(),
-            code: from.and_then(ProviderResponseError::machine_code),
-            http_status: from.and_then(|response| Some(response.status?.as_u16())),
-            refusal: from.is_some_and(ProviderResponseError::is_refusal),
             source_chain: source_chain(error),
-            request_id: from.and_then(|response| response.provider_request_id.clone()),
-            provider_response: response,
+            ..Self::new(kind, error.to_string())
         }
+    }
+
+    /// Fill missing fields without replacing a relayed report's own verdict.
+    fn attach(&mut self, response: ProviderResponseError) -> FailureClass {
+        let class = response.class_filling_code(&mut self.code);
+        self.refusal |= class == FailureClass::Refusal;
+        if self.http_status.is_none() {
+            self.http_status = response.status.map(|status| status.as_u16());
+        }
+        if self.request_id.is_none() {
+            self.request_id.clone_from(&response.provider_request_id);
+        }
+        self.provider_response = Some(response);
+        class
     }
 }
 
@@ -1049,9 +1048,7 @@ impl ToolExecutionError {
     pub fn report(&self) -> ErrorReport {
         ErrorReport::from(self)
     }
-}
 
-impl ToolExecutionError {
     /// Whether the tool may reasonably be re-run: the explicit override when
     /// one was set, else the kind's own default
     /// ([`ToolErrorKind::default_retryable`]); a kind that leaves it to the
@@ -1140,36 +1137,28 @@ impl From<&VectorStoreError> for ErrorReport {
                 (ErrorKind::Request, None)
             }
             VectorStoreError::MissingIdError(_) => (ErrorKind::Response, None),
-            VectorStoreError::Http(crate::http_client::Error::InvalidStatusCodeWithDetails {
+            VectorStoreError::Http(http_client::Error::InvalidStatusCodeWithDetails {
                 status,
                 body,
                 headers,
             }) => (
                 ErrorKind::ProviderResponse,
-                Some(
-                    crate::provider_response::ProviderResponseError::new(*status, body.clone())
-                        .with_headers(Some(headers.clone())),
-                ),
+                Some(ProviderResponseError::new(*status, body).with_headers(Some(headers.clone()))),
             ),
             VectorStoreError::Http(_) => (ErrorKind::Http, None),
             // A store's own non-2xx reply: the server answered, so the status
             // classifies it and its retryability, like any provider reply.
             VectorStoreError::ExternalAPIError(status, body) => (
                 ErrorKind::ProviderResponse,
-                Some(crate::provider_response::ProviderResponseError::new(
-                    *status,
-                    body.clone(),
-                )),
+                Some(ProviderResponseError::new(*status, body)),
             ),
         };
-        // A preserved provider reply owns its own retryability (so a 429 quota
-        // is final and a 200 error envelope with code 503 is retryable); plain
-        // transport errors fall back to `http_client::Error::is_transient`.
-        let retryable = match provider_response.as_ref() {
-            Some(response) => response.is_retryable(),
+        let mut report = Self::of(kind, error);
+        report.retryable = match provider_response {
+            Some(response) => report.attach(response).is_transient(),
             None => matches!(error, VectorStoreError::Http(inner) if inner.is_transient()),
         };
-        Self::of(kind, retryable, error, provider_response)
+        report
     }
 }
 

@@ -366,7 +366,7 @@ fn request(mut world: DeferredWorld, context: HookContext) {
 fn answer_with_text(
     mut typed: Query<(&Incoming, &ForAgent, &mut Decision), (ReadyToStart, IncomingMessages)>,
     mut asks: Query<
-        (Entity, &Ask, &ForAgent, &Effect, &mut Decision),
+        (&Ask, &ForAgent, &Effect, &mut Decision),
         (PluginEffects, Without<Outcome>, Without<Settled>),
     >,
 ) {
@@ -376,13 +376,12 @@ fn answer_with_text(
             continue;
         }
         let open = asks
-            .iter()
-            .filter(|(_, question, to, _, decision)| {
+            .iter_mut()
+            .filter(|(question, to, _, decision)| {
                 question.free_text && !question.inline && to.0 == agent && !decision.is_decided()
             })
-            .min_by_key(|(_, _, _, effect, _)| effect.id())
-            .map(|(ask, ..)| ask);
-        let Some(Ok((.., mut decision))) = open.map(|ask| asks.get_mut(ask)) else {
+            .min_by_key(|(_, _, effect, _)| effect.id());
+        let Some((.., mut decision)) = open else {
             continue;
         };
         let answer = Answer::text(incoming.text()).outcome();

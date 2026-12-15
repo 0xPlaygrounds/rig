@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{convert::Infallible, str::FromStr};
+use std::{borrow::Cow, convert::Infallible, str::FromStr};
 
 /// A provider-agnostic chat message.
 ///
@@ -145,12 +145,8 @@ pub fn turn_failure(
     stop: Option<&StopReason>,
     finish: Option<&crate::completion::FinishReason>,
 ) -> Option<String> {
-    let failed = stop.filter(|stop| stop.is_failure());
-    let calls = choice
-        .iter()
-        .any(|block| matches!(block, AssistantContent::ToolCall(_)));
-    if let Some(StopReason::Error(reason) | StopReason::Aborted(reason)) = failed
-        && calls
+    if let Some(StopReason::Error(reason) | StopReason::Aborted(reason)) = stop
+        && choice.iter().any(|block| block.as_tool_call().is_some())
     {
         return Some(format!(
             "the turn failed, so none of its tool calls ran: {reason}"
@@ -160,7 +156,7 @@ pub fn turn_failure(
     if !answered && let Some(finish) = finish.filter(|finish| finish.truncated_output()) {
         return Some(finish.no_answer_message());
     }
-    match failed {
+    match stop {
         Some(StopReason::Error(reason)) if answered => {
             Some(format!("the provider failed the turn: {reason}"))
         }
@@ -284,11 +280,17 @@ impl AssistantContent {
     /// replay.
     pub fn is_blank(&self) -> bool {
         match self {
-            Self::Text(Text { text, .. }) => text.trim().is_empty() && self.native_item().is_none(),
-            Self::Reasoning(Reasoning { text, redacted, .. }) => {
-                (*redacted || text.trim().is_empty()) && self.native_item().is_none()
-            }
             Self::Opaque(opaque) => !opaque.replay,
+            _ => self.canonical_blank() && self.native_item().is_none(),
+        }
+    }
+
+    /// Whether the block has nothing to send outside its native wire.
+    pub(super) fn canonical_blank(&self) -> bool {
+        match self {
+            Self::Text(text) => text.text.trim().is_empty(),
+            Self::Reasoning(reasoning) => reasoning.redacted || reasoning.text.trim().is_empty(),
+            Self::Opaque(_) => true,
             Self::ToolCall(_) | Self::Image(_) => false,
         }
     }
@@ -350,28 +352,26 @@ impl AssistantContent {
         self
     }
 
-    /// The provider item the block holds, and whether it is still current
-    /// (the block is what it was decoded from).
-    pub(crate) fn native(&self) -> Option<(&serde_json::Value, bool)> {
-        let native = match self {
+    /// The provider item, including stale data that must not cross wires.
+    pub(super) fn provider_item(&self) -> Option<&Native> {
+        match self {
             Self::Text(text) => text.native.as_ref(),
             Self::ToolCall(call) => call.native.as_ref(),
             Self::Reasoning(reasoning) => reasoning.native.as_ref(),
             Self::Image(image) => image.native.as_ref(),
             Self::Opaque(_) => None,
-        }?;
+        }
+    }
+
+    /// The provider item the block holds, and whether it is still current
+    /// (the block is what it was decoded from).
+    pub(crate) fn native(&self) -> Option<(&serde_json::Value, bool)> {
+        let native = self.provider_item()?;
         let current = match self {
             Self::ToolCall(call) => call.native_is_current(native),
             _ => !native.edited && native.fingerprint == self.fingerprint(),
         };
         Some((&native.item, current))
-    }
-
-    /// The provider item of an edited block: no longer current, but its
-    /// identity keys still name the item it was.
-    pub(crate) fn stale_item(&self) -> Option<&serde_json::Value> {
-        self.native()
-            .and_then(|(item, current)| (!current).then_some(item))
     }
 
     /// The provider item, while the block is still what it was decoded
@@ -572,6 +572,22 @@ impl ToolCall {
             self.function.arguments,
             self.function.invalid_arguments,
         ])
+    }
+
+    /// Rename a replayed call. Only a current item with a rewritable id slot
+    /// can remain current under the new id.
+    pub(crate) fn renamed(&self, id: CallId, rewritable: bool) -> Self {
+        let mut call = Self::new(id, self.function.clone());
+        call.native = self.native.clone().map(|mut native| {
+            if rewritable && self.native_is_current(&native) {
+                native.fingerprint = call.fingerprint();
+                native.baseline = call.baseline();
+            } else {
+                native.edited = true;
+            }
+            native
+        });
+        call
     }
 
     /// A call with `id` and no provider item.
@@ -869,6 +885,12 @@ pub struct Image {
     pub native: Option<Native>,
 }
 
+impl Image {
+    pub(crate) fn link(&self) -> Option<MediaLink<'_>> {
+        self.data.link(self.media_type.as_ref())
+    }
+}
+
 /// Where a file's bytes are; never the content as text.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Default)]
 #[serde(tag = "type", content = "value", rename_all = "camelCase")]
@@ -901,6 +923,29 @@ impl DocumentSourceKind {
     /// Create a provider file ID-backed source.
     pub fn file_id(file_id: impl Into<String>) -> Self {
         Self::FileId(file_id.into())
+    }
+
+    pub(crate) fn link(&self, media_type: Option<&impl MimeType>) -> Option<MediaLink<'_>> {
+        match self {
+            Self::Url(url) => Some(MediaLink::Url(url)),
+            Self::Base64(data) => Some(MediaLink::Inline(data, media_type?.to_mime_type())),
+            _ => None,
+        }
+    }
+}
+
+/// A URL or typed inline data. Checking a link never builds the data URI.
+pub(crate) enum MediaLink<'a> {
+    Url(&'a str),
+    Inline(&'a str, &'static str),
+}
+
+impl MediaLink<'_> {
+    pub(crate) fn url(self) -> String {
+        match self {
+            Self::Url(url) => url.to_owned(),
+            Self::Inline(data, mime) => format!("data:{mime};base64,{data}"),
+        }
     }
 }
 
@@ -974,6 +1019,47 @@ pub struct DocumentContent {
     /// `title`, `context` and `citations`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_params: Option<serde_json::Value>,
+}
+
+/// A wire attachment, borrowing its payload unless it needed decoding.
+pub(crate) enum Attachment<'a> {
+    Text(Cow<'a, str>),
+    Id(&'a str),
+    Link(MediaLink<'a>),
+}
+
+impl DocumentContent {
+    /// Explicit text, file IDs and PDFs. A wire that can infer the file type
+    /// from a URL may also admit URLs not declared as PDFs.
+    pub(crate) fn attachment(&self, infer_url: bool) -> Option<Attachment<'_>> {
+        use DocumentSourceKind::{FileId, Url};
+        match &self.data {
+            DocumentData::Text(text) => Some(Attachment::Text(Cow::Borrowed(text))),
+            DocumentData::File(FileId(id)) => Some(Attachment::Id(id)),
+            DocumentData::File(Url(url)) if infer_url => {
+                Some(Attachment::Link(MediaLink::Url(url)))
+            }
+            DocumentData::File(source) if self.media_type == Some(DocumentMediaType::PDF) => {
+                source.link(self.media_type.as_ref()).map(Attachment::Link)
+            }
+            DocumentData::File(_) => None,
+        }
+    }
+
+    /// Explicit text or typed non-PDF data that decodes as UTF-8.
+    pub(crate) fn text(&self) -> Option<Cow<'_, str>> {
+        use base64::{Engine as _, prelude::BASE64_STANDARD};
+        match &self.data {
+            DocumentData::Text(text) => Some(Cow::Borrowed(text)),
+            DocumentData::File(DocumentSourceKind::Base64(data))
+                if !matches!(self.media_type, None | Some(DocumentMediaType::PDF)) =>
+            {
+                let bytes = BASE64_STANDARD.decode(data).ok()?;
+                String::from_utf8(bytes).ok().map(Cow::Owned)
+            }
+            DocumentData::File(_) => None,
+        }
+    }
 }
 
 /// Describes the image media type of the content. Not every provider supports every media type.

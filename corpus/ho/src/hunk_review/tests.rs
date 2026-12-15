@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::EditTool;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, calls, collect, connect, first_agent, log_ended, reply,
@@ -21,7 +22,15 @@ fn pickers(app: &mut App) -> Vec<Entity> {
 /// An app whose agent's turn edited line 1 and line 3 of a 3-line `a.txt`
 /// in two `edit` calls and ended, with a front that answers questions;
 /// then the model answers `Noted.`.
-fn edited(name: &str) -> (App, Receiver<()>, Entity, MockCompletionModel, PathBuf) {
+fn edited(
+    name: &str,
+) -> (
+    App,
+    Receiver<()>,
+    Entity,
+    Model<MockScript, MockRuntime>,
+    PathBuf,
+) {
     let dir = scratch_home(name).root().to_owned();
     std::fs::create_dir_all(&dir).ok();
     let file = dir.join("a.txt");
@@ -31,7 +40,7 @@ fn edited(name: &str) -> (App, Receiver<()>, Entity, MockCompletionModel, PathBu
         let edits = json!([{ "old_text": old, "new_text": new }]);
         calls(id, "edit", json!({ "path": path, "edits": edits }))
     };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         edit("e1", "one", "ONE"),
         edit("e3", "three", "THREE"),
         reply("Done."),

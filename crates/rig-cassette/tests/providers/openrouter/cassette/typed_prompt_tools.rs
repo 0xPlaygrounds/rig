@@ -22,7 +22,7 @@ async fn prompt_typed_with_tool_call_roundtrip() -> Result<()> {
                      DO NOT modify the weather description from the tool result.",
                 )
                 .tool(weather.clone())
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
 
             let response: WeatherResponse = agent

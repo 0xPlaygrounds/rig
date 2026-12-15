@@ -52,7 +52,7 @@ pub(super) fn support_agent(model: rig::DynModel<rig::operation::Completion>) ->
         .preamble(SUPPORT_PREAMBLE)
         .tool(LookupOrder)
         .max_tokens(800)
-        .default_max_turns(4)
+        .max_turns(4)
         .build()
 }
 

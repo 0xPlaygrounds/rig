@@ -3,6 +3,7 @@
 //! without reading more than `limit + one chunk`, while `None` allows large
 //! replies through.
 
+use rig_core::wasm_compat::WasmCompatSend;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12,7 +13,7 @@ use http::{Request, Response, StatusCode};
 use rig_core::ProviderError;
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::Limits;
-use rig_core::http_client::{BoxedStream, DynHttpClient, HttpClientExt, RequestBody};
+use rig_core::http_client::{DynHttpClient, Error, HttpClientExt, RequestBody, ResponseBody};
 use rig_core::providers::openai::OpenAIConfig;
 
 const CHUNK_SIZE: usize = 64 * 1024;
@@ -90,14 +91,13 @@ impl HttpClientExt for CountingLargeHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
-    + Send
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let chunks = self.chunks.clone();
         let content_type = self.content_type;
         let counter = Arc::clone(&self.bytes_yielded);
         async move {
-            let stream: BoxedStream = Box::pin(async_stream::stream! {
+            let stream = ResponseBody::stream(async_stream::stream! {
                 for chunk in chunks {
                     counter.fetch_add(chunk.len(), Ordering::SeqCst);
                     yield Ok(chunk);
@@ -251,17 +251,14 @@ async fn unary_and_streamed_replies_enforce_max_response_bytes_incrementally() -
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl std::future::Future<
-            Output = rig_core::http_client::Result<Response<BoxedStream>>,
-        > + Send
-        + 'static {
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+        {
             async move {
                 let payload = Bytes::from(vec![b'e'; 4096]);
-                let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(payload)]));
                 Ok(Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
                     .header("content-type", "application/json")
-                    .body(stream)?)
+                    .body(ResponseBody::Complete(payload))?)
             }
         }
     }

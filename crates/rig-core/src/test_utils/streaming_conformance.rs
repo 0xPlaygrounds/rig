@@ -2,7 +2,7 @@
 //!
 //! Each scenario drives raw wire bytes (SSE or NDJSON) through a provider's
 //! complete streaming path, from decode through the writer's parts and
-//! [`CompletionStream`](crate::streaming::CompletionStream) to its response,
+//! [`Streamed<Completion>`](crate::streaming::Streamed) to its response,
 //! and asserts the streaming contract: an error is the stream's last item, a
 //! reply the provider did not end has no response, and every part the stream
 //! emits reaches the response exactly once. A per-provider
@@ -177,6 +177,7 @@ pub const WIRE_FAMILIES: &[&str] = &[
     "gemini_rest",
     "gemini_interactions",
     "gemini_grpc",
+    "vertexai",
     "xai",
     "copilot",
     "bedrock",
@@ -281,18 +282,16 @@ pub fn event_frame<T: Send + Sync + 'static>(event: T) -> WireInput {
     WireInput::Event(std::sync::Arc::new(event))
 }
 
-/// The wire frames a driver feeds into the provider's pipeline. An `Err`
-/// chunk models a mid-stream transport failure.
-pub type WireChunks = Vec<http_client::Result<WireInput>>;
-
 /// Build the chunk list for an all-delivered frame sequence.
-pub fn ok_chunks(frames: impl IntoIterator<Item = impl Into<WireInput>>) -> WireChunks {
+pub fn ok_chunks(
+    frames: impl IntoIterator<Item = impl Into<WireInput>>,
+) -> Vec<Result<WireInput, http_client::Error>> {
     frames.into_iter().map(|frame| Ok(frame.into())).collect()
 }
 
 /// A scripted mid-stream transport failure chunk: the connection dropped,
 /// so there is no reply and no status.
-pub fn transport_error_chunk() -> http_client::Result<WireInput> {
+pub fn transport_error_chunk() -> Result<WireInput, http_client::Error> {
     Err(http_client::Error::transient(std::io::Error::new(
         std::io::ErrorKind::ConnectionReset,
         "connection reset",
@@ -520,10 +519,6 @@ impl DrainedStream {
     }
 }
 
-type DriveFn = Box<
-    dyn Fn(WireChunks) -> BoxFuture<'static, Result<DrainedStream, ProviderError>> + Send + Sync,
->;
-
 /// One provider's full streaming pipeline over scripted wire chunks.
 ///
 /// The closure builds a fresh provider client over a scripted HTTP double
@@ -532,14 +527,22 @@ type DriveFn = Box<
 pub struct WireDriver {
     /// Stable descriptor name of the provider under test.
     pub provider: &'static str,
-    drive: DriveFn,
+    drive: Box<
+        dyn Fn(
+                Vec<Result<WireInput, http_client::Error>>,
+            ) -> BoxFuture<'static, Result<DrainedStream, ProviderError>>
+            + Send
+            + Sync,
+    >,
 }
 
 impl WireDriver {
     /// Wrap a provider pipeline closure.
     pub fn new(
         provider: &'static str,
-        drive: impl Fn(WireChunks) -> BoxFuture<'static, Result<DrainedStream, ProviderError>>
+        drive: impl Fn(
+            Vec<Result<WireInput, http_client::Error>>,
+        ) -> BoxFuture<'static, Result<DrainedStream, ProviderError>>
         + Send
         + Sync
         + 'static,
@@ -551,7 +554,11 @@ impl WireDriver {
     }
 
     /// Run the provider's full pipeline over `chunks` and drain it.
-    pub async fn drive(&self, chunks: WireChunks) -> Result<DrainedStream, ProviderError> {
+    /// An `Err` chunk models a mid-stream transport failure.
+    pub async fn drive(
+        &self,
+        chunks: Vec<Result<WireInput, http_client::Error>>,
+    ) -> Result<DrainedStream, ProviderError> {
         (self.drive)(chunks).await
     }
 }
@@ -579,18 +586,16 @@ pub struct InterleavedReasoningFixture {
     pub second_reasoning: &'static str,
 }
 
-type BufferedDriveFn = Box<
-    dyn Fn(String) -> BoxFuture<'static, Result<Vec<AssistantContent>, ProviderError>>
-        + Send
-        + Sync,
->;
-
 /// A buffered-body pipeline (the ChatGPT backend shape): the full SSE body is
 /// re-parsed after the fact and merged with the terminal response body.
 pub struct BufferedBodyDriver {
     /// Stable descriptor name of the provider under test.
     pub provider: &'static str,
-    drive: BufferedDriveFn,
+    drive: Box<
+        dyn Fn(String) -> BoxFuture<'static, Result<Vec<AssistantContent>, ProviderError>>
+            + Send
+            + Sync,
+    >,
 }
 
 impl BufferedBodyDriver {
@@ -1392,7 +1397,7 @@ pub mod fixtures {
     /// Drain a full normalized stream into everything the consumer observed.
     /// Public so provider-crate conformance suites (the typed-event wires)
     /// can reuse it in their drivers.
-    pub async fn drain(mut stream: crate::streaming::CompletionStream) -> DrainedStream {
+    pub async fn drain(mut stream: crate::streaming::Streamed<Completion>) -> DrainedStream {
         let mut items = Vec::new();
         while let Some(item) = stream.next().await {
             items.push(item.map_err(|error| ErrorReport::from(&error)));
@@ -1415,7 +1420,9 @@ pub mod fixtures {
     /// Lower fixture frames onto the byte transport a `SequencedStreamingHttpClient`
     /// replays. Only byte frames are valid here — an event frame in a
     /// byte-driver fixture is a fixture authoring error.
-    fn byte_chunks(chunks: WireChunks) -> Result<Vec<http_client::Result<Bytes>>, ProviderError> {
+    fn byte_chunks(
+        chunks: Vec<Result<WireInput, http_client::Error>>,
+    ) -> Result<Vec<Result<Bytes, http_client::Error>>, ProviderError> {
         chunks
             .into_iter()
             .map(|chunk| match chunk {
@@ -1982,7 +1989,8 @@ pub mod fixtures {
         fn driver() -> WireDriver {
             byte_driver("gemini", |transport| {
                 crate::driver::Model::new(
-                    crate::providers::gemini::GeminiConfig::new("test-key").completion(
+                    crate::providers::gemini::completion::GenerateContent::new(
+                        crate::providers::gemini::GeminiConfig::new("test-key"),
                         crate::providers::gemini::completion::GEMINI_2_5_PRO_PREVIEW_06_05,
                     ),
                     transport,
@@ -2115,8 +2123,10 @@ pub mod fixtures {
         fn driver() -> WireDriver {
             byte_driver("gemini", |transport| {
                 crate::driver::Model::new(
-                    crate::providers::gemini::GeminiConfig::new("test-key")
-                        .interactions("gemini-2.5-pro"),
+                    crate::providers::gemini::interactions_api::Interactions::new(
+                        crate::providers::gemini::GeminiConfig::new("test-key"),
+                        "gemini-2.5-pro",
+                    ),
                     transport,
                 )
             })

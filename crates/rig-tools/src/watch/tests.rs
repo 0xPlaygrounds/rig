@@ -526,14 +526,12 @@ fn an_edited_exclude_file_shows_what_it_hid() {
     assert_eq!(reported, [secret]);
 }
 
-type Told = Vec<(&'static str, Vec<PathBuf>)>;
-
 /// Events until `ready` holds (up to [`WAIT`]), then any more within `quiet`.
 fn told_until(
     events: &Receiver<WatchEvent>,
     quiet: Duration,
-    ready: impl FnMut(&Told) -> bool,
-) -> Told {
+    ready: impl FnMut(&Vec<(&'static str, Vec<PathBuf>)>) -> bool,
+) -> Vec<(&'static str, Vec<PathBuf>)> {
     recv_until(
         events,
         quiet,
@@ -552,7 +550,12 @@ fn told_until(
 }
 
 /// At least `count` events (plus `quiet`) when `cond` holds, else none.
-fn told_if(cond: bool, events: &Receiver<WatchEvent>, count: usize, quiet: Duration) -> Told {
+fn told_if(
+    cond: bool,
+    events: &Receiver<WatchEvent>,
+    count: usize,
+    quiet: Duration,
+) -> Vec<(&'static str, Vec<PathBuf>)> {
     match cond {
         true => told_until(events, quiet, |got| got.len() >= count),
         false => Vec::new(),
@@ -560,7 +563,7 @@ fn told_if(cond: bool, events: &Receiver<WatchEvent>, count: usize, quiet: Durat
 }
 
 /// At least one event, then any more within `quiet`.
-fn told_one(events: &Receiver<WatchEvent>, quiet: Duration) -> Told {
+fn told_one(events: &Receiver<WatchEvent>, quiet: Duration) -> Vec<(&'static str, Vec<PathBuf>)> {
     told_if(true, events, 1, quiet)
 }
 

@@ -30,7 +30,7 @@ async fn chat_appends_reasoning_tool_turns_to_caller_history() {
                 .max_tokens(4096)
                 .tool(WeatherTool::new(call_count.clone()))
                 .reasoning(rig::completion::Effort::High)
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
             let mut chat_history = Vec::<Message>::new();
 

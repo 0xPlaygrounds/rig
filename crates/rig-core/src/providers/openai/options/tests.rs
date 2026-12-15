@@ -1192,7 +1192,8 @@ mod responses {
 use crate::completion::ToolDefinition;
 use crate::message::ToolName;
 use crate::providers::openai::completion::{
-    GPT_6_1_SOL, GPT_6_1_TERRA, GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL,
+    GPT_6_1_SOL, GPT_6_1_TERRA, GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_3_ASTRA, GPT_6_ASTRA, GPT_6_LUNA,
+    GPT_6_SOL,
 };
 use crate::providers::openai::responses_api::wire::Responses as ResponsesWire;
 
@@ -1328,11 +1329,11 @@ fn gpt_6_sampling_parameters_fail_while_the_model_reasons_by_default() {
     }
 }
 
-/// GPT-6.2 Astra and Sol reject effort `none` and sampling parameters, and
-/// call tools only through Responses.
+/// GPT-6.2 Astra and Sol and GPT-6.3 Astra reject effort `none` and
+/// sampling parameters, and call tools only through Responses.
 #[test]
-fn gpt_6_2_refuses_effort_none_sampling_and_chat_tools() {
-    for model in [GPT_6_2_ASTRA, GPT_6_2_SOL] {
+fn gpt_6_2_and_6_3_refuse_effort_none_sampling_and_chat_tools() {
+    for model in [GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_3_ASTRA] {
         for result in [
             on_prepared_chat(model, gpt_6_request(None).reasoning(Reasoning::Off)),
             on_prepared_responses(model, gpt_6_request(None).reasoning(Reasoning::Off)),

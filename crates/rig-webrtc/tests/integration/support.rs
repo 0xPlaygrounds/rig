@@ -25,7 +25,7 @@ use std::time::Duration;
 use rig_core::ProviderError;
 use rig_core::kit::Manual;
 use rig_core::link::{Close, Lane, LaneEvent, Ordered, Protocol, Sole};
-use rig_core::session::{Clock, Input, LinkSession, Machine, Turn, Tx};
+use rig_core::session::{Clock, Input, LinkSession, Machine, Tx};
 use rig_webrtc::{
     Answer, Audio, Codec, Connection, Counters, Heard, Published, Sent, Socket, Subscribed, WebRtc,
 };
@@ -178,7 +178,12 @@ impl Machine for Talk {
     type Command = Say;
     type Event = String;
 
-    fn step(&mut self, _: Duration, input: Input<Say, Chat>, out: &mut Tx<Chat, String>) -> Turn {
+    fn step(
+        &mut self,
+        _: Duration,
+        input: Input<Say, Chat>,
+        out: &mut Tx<Chat, String>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Opened(meta) => (self.opened, self.id) = (true, meta.request_id),
             Input::Command(Say::Text(text)) => out.send(Sole, text)?,
@@ -216,7 +221,7 @@ impl Machine for Mic {
         _: Duration,
         input: Input<Play, Published>,
         out: &mut Tx<Published, Infallible>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Command(Play::Frame(frame)) => out.send(Sent(self.0), frame)?,
             Input::Command(Play::Cut) => {
@@ -260,7 +265,7 @@ impl Machine for Ear {
         _: Duration,
         input: Input<Cut, Subscribed>,
         out: &mut Tx<Subscribed, Self::Event>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Lane(lane, LaneEvent::Opened) => self.0 = Some(lane),
             Input::Frame(lane, frame) => out.emit((lane, frame))?,

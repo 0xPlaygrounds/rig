@@ -2,7 +2,7 @@
 //! (`[vim] start = "normal"` in `settings.toml` changes that), where keys type as without the
 //! plugin. Esc goes to normal mode, where keys run through [`editor::Editor`] (motions, counts,
 //! operators, registers, undo and a visual selection), written back into the main input
-//! ([`MainInput`]).
+//! ([`MainEditor`]).
 //!
 //! While a picker, a question or a panel has the keys ([`InputContext`]), the plugin leaves
 //! them alone. Enter stays the view's key, so it sends in either mode. Twice within
@@ -17,7 +17,7 @@ use rig_harness::rig_tools::clipboard;
 use rig_tui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rig_tui::{
     AppStatus, CopyToClipboard, InputAction, InputContext, InputSystems, KeyInput, KeyScope,
-    MainInput, PendingInput, Sent, Side, StatusItem, StatusSystems, Tone, TuiKeys, TuiPlugin,
+    MainEditor, PendingInput, Sent, Side, StatusItem, StatusSystems, Tone, TuiKeys, TuiPlugin,
 };
 use serde::{Deserialize, Serialize};
 
@@ -144,7 +144,7 @@ fn edit(
     mut events: ResMut<PendingInput>,
     state: Res<InputContext>,
     mut vim: ResMut<Vim>,
-    mut input: MainInput,
+    mut input: Single<&mut rig_tui::Editor, With<MainEditor>>,
     time: Res<Time<Real>>,
     (processes, wake): (Option<Res<Processes>>, Res<Wake>),
     mut copies: MessageWriter<CopyToClipboard>,
@@ -240,7 +240,10 @@ fn take(key: &KeyEvent, mode: Mode, elsewhere: bool) -> Take {
 fn paste_clipboard(
     read: On<Insert<Done<Option<String>>>>,
     reads: Query<(&ClipboardPaste, &Done<Option<String>>)>,
-    (mut vim, input): (ResMut<Vim>, Option<MainInput>),
+    (mut vim, input): (
+        ResMut<Vim>,
+        Option<Single<&mut rig_tui::Editor, With<MainEditor>>>,
+    ),
     shown: Option<Res<ShownAgent>>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,

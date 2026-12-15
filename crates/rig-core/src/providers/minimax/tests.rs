@@ -22,15 +22,14 @@ use crate::{
 /// base64 image is the response, its trace id the response id.
 #[tokio::test]
 async fn an_image_request_asks_for_base64_and_decodes_the_first_image() {
-    use crate::image_generation::ImageGenerationRequestBuilder;
+    use crate::image_generation::ImageGenerationRequest;
     use crate::providers::minimax::IMAGE_01;
 
     let wire = || OpenAIConfig::with_key(&MINIMAX, "key").image_generation(IMAGE_01);
     let request = || {
-        ImageGenerationRequestBuilder::new("a lighthouse")
+        ImageGenerationRequest::new("a lighthouse")
             .width(1024)
             .height(768)
-            .build()
     };
     let encoded = OpenAIConfig::with_key(&crate::providers::openai::wire::MINIMAX_CHINA, "key")
         .image_generation(IMAGE_01)
@@ -51,9 +50,8 @@ async fn an_image_request_asks_for_base64_and_decodes_the_first_image() {
         })
     );
 
-    let ratio = ImageGenerationRequestBuilder::new("a lighthouse")
-        .additional_params(json!({"aspect_ratio": "16:9"}))
-        .build();
+    let ratio = ImageGenerationRequest::new("a lighthouse")
+        .additional_params(json!({"aspect_ratio": "16:9"}));
     let encoded = wire()
         .encode(ratio, Mode::Unary)
         .expect("an aspect ratio stands for the size");
@@ -68,28 +66,21 @@ async fn an_image_request_asks_for_base64_and_decodes_the_first_image() {
     );
 
     let refusal = wire()
-        .encode(
-            ImageGenerationRequestBuilder::new("a lighthouse").build(),
-            Mode::Unary,
-        )
+        .encode(ImageGenerationRequest::new("a lighthouse"), Mode::Unary)
         .expect_err("256 by 256 is below MiniMax's minimum");
     assert!(refusal.to_string().contains("256x256"), "{refusal}");
     // A size in the parameters overrides the builder's, so it is the one checked.
     wire()
         .encode(
-            ImageGenerationRequestBuilder::new("a lighthouse")
-                .additional_params(json!({"width": 1024, "height": 1024}))
-                .build(),
+            ImageGenerationRequest::new("a lighthouse")
+                .additional_params(json!({"width": 1024, "height": 1024})),
             Mode::Unary,
         )
         .expect("the parameters' size is in range");
     // `image-01-live` reads no size, so none is sent or checked.
     let live = OpenAIConfig::with_key(&MINIMAX, "key")
         .image_generation(crate::providers::minimax::IMAGE_01_LIVE)
-        .encode(
-            ImageGenerationRequestBuilder::new("a lighthouse").build(),
-            Mode::Unary,
-        )
+        .encode(ImageGenerationRequest::new("a lighthouse"), Mode::Unary)
         .expect("a live request needs no size");
     assert!(json_body(&live.request).get("width").is_none());
 
@@ -115,7 +106,7 @@ async fn an_image_request_asks_for_base64_and_decodes_the_first_image() {
 /// builder's, as sent, even when it is not a number.
 #[test]
 fn a_refused_size_names_the_sides_that_would_be_sent() {
-    use crate::image_generation::ImageGenerationRequestBuilder;
+    use crate::image_generation::ImageGenerationRequest;
 
     for (params, size) in [
         (json!({"width": 100}), "100x768"),
@@ -124,11 +115,10 @@ fn a_refused_size_names_the_sides_that_would_be_sent() {
         let refusal = OpenAIConfig::with_key(&MINIMAX, "key")
             .image_generation(crate::providers::minimax::IMAGE_01)
             .encode(
-                ImageGenerationRequestBuilder::new("a lighthouse")
+                ImageGenerationRequest::new("a lighthouse")
                     .width(1024)
                     .height(768)
-                    .additional_params(params)
-                    .build(),
+                    .additional_params(params),
                 Mode::Unary,
             )
             .expect_err("the parameter's width is refused");
@@ -141,7 +131,7 @@ fn a_refused_size_names_the_sides_that_would_be_sent() {
 /// reply with no image.
 #[tokio::test]
 async fn a_failed_status_under_http_200_is_a_provider_error() {
-    use crate::image_generation::ImageGenerationRequestBuilder;
+    use crate::image_generation::ImageGenerationRequest;
 
     let body = json!({
         "id": "trace",
@@ -153,12 +143,7 @@ async fn a_failed_status_under_http_200_is_a_provider_error() {
         OpenAIConfig::with_key(&MINIMAX, "key").image_generation("image-01"),
         RecordingHttpClient::new(body),
     )
-    .call(
-        ImageGenerationRequestBuilder::new("x")
-            .width(1024)
-            .height(1024)
-            .build(),
-    )
+    .call(ImageGenerationRequest::new("x").width(1024).height(1024))
     .await
     .expect_err("a failed status fails the call");
     assert_eq!(error.kind(), ErrorKind::ProviderResponse);
@@ -169,17 +154,16 @@ async fn a_failed_status_under_http_200_is_a_provider_error() {
 /// caller's `voice_setting` adds to it, and the hex audio decodes to bytes.
 #[tokio::test]
 async fn a_speech_request_nests_the_voice_and_decodes_hex_audio() {
-    use crate::audio_generation::AudioGenerationRequestBuilder;
+    use crate::audio_generation::AudioGenerationRequest;
     use crate::providers::minimax::SPEECH_2_8_HD;
 
     let request = || {
-        AudioGenerationRequestBuilder::new("Hello", "English_Graceful_Lady")
+        AudioGenerationRequest::new("Hello", "English_Graceful_Lady")
             .speed(1.25)
             .additional_params(json!({
                 "voice_setting": {"vol": 2},
                 "audio_setting": {"format": "wav"},
             }))
-            .build()
     };
     let encoded = OpenAIConfig::with_key(&MINIMAX, "key")
         .audio_generation(SPEECH_2_8_HD)
@@ -205,9 +189,8 @@ async fn a_speech_request_nests_the_voice_and_decodes_hex_audio() {
         let encoded = OpenAIConfig::with_key(&MINIMAX, "key")
             .audio_generation(SPEECH_2_8_HD)
             .encode(
-                AudioGenerationRequestBuilder::new("Hello", "English_Graceful_Lady")
-                    .additional_params(params)
-                    .build(),
+                AudioGenerationRequest::new("Hello", "English_Graceful_Lady")
+                    .additional_params(params),
                 Mode::Unary,
             )
             .expect("the request encodes");

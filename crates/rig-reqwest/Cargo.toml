@@ -17,7 +17,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 workspace = true
 
 [dependencies]
-rig-http = { path = "../rig-http", version = "0.47.2" }
+rig-http = { path = "../rig-http", version = "0.48.0-rc.2" }
 reqwest = { workspace = true, features = ["json", "stream", "multipart"] }
 reqwest-middleware = { workspace = true, optional = true, features = [
   "json",
@@ -35,7 +35,7 @@ url = { workspace = true }
 # none (Bevy task pools, smol, futures::executor), `rig_http::runtime` lazily
 # starts a fallback runtime and reqwest futures are polled in its context.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-rig-http = { path = "../rig-http", version = "0.47.2", features = ["tokio"] }
+rig-http = { path = "../rig-http", version = "0.48.0-rc.2", features = ["tokio"] }
 # The roots the shared client trusts when the system has none (`rustls`),
 # and the warning that says so.
 tracing = { workspace = true, optional = true }
@@ -52,12 +52,10 @@ futures = { workspace = true }
 # which one a client uses. There is deliberately no `compile_error!` for the
 # pair: `--all-features` enables it, and that is the lane CI's clippy, test and
 # doc jobs run in, so the guard would break the build it is meant to protect.
-# The websocket axis in `rig-tungstenite` is documented the same way, for the
-# related reason that additive features cannot express "replace stack A with B".
 #
-# Unlike that axis, a single-stack build here is reachable for every selector:
+# For a single-stack build, both
 # `--no-default-features --features native-tls` and
-# `--no-default-features --features reqwest-middleware-native-tls` both resolve
+# `--no-default-features --features reqwest-middleware-native-tls` resolve
 # to native-tls with no rustls in the tree.
 #
 # `reqwest-middleware` shares its name with the optional dependency it enables

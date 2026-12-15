@@ -12,7 +12,7 @@
 
 use serde::Serialize;
 
-use crate::completion::{Opt, OptionSchema, ProviderExtension, Supports};
+use crate::completion::{OptionKey, OptionSchema, ProviderExtension, Schema, Supports};
 use crate::providers::anthropic::extension::AnthropicReply;
 
 /// Moonshot's extension marker.
@@ -27,9 +27,10 @@ impl ProviderExtension for MoonshotExt {
 /// none of them.
 #[derive(Clone, Copy, Debug)]
 pub struct MoonshotChat(());
+const CHAT: Schema<MoonshotChat> = Schema::new(MoonshotChat(()));
 
 impl Supports<MoonshotChat> for MoonshotExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
 }
 
 impl OptionSchema for MoonshotChat {
@@ -38,12 +39,12 @@ impl OptionSchema for MoonshotChat {
 
 /// `thinking.keep`: which earlier turns' thinking the model keeps in
 /// context, sent beside the thinking type the generation options map.
-pub const THINKING_KEEP: Opt<MoonshotChat, ThinkingKeep> =
-    Opt::new(MoonshotChat(()), &["thinking", "keep"]);
+pub const THINKING_KEEP: OptionKey<Schema<MoonshotChat>, ThinkingKeep> =
+    CHAT.option(&["thinking", "keep"]);
 /// `prompt_cache_key`: routes requests that share a prefix to the same
 /// cache.
-pub const PROMPT_CACHE_KEY: Opt<MoonshotChat, String> =
-    Opt::new(MoonshotChat(()), &["prompt_cache_key"]);
+pub const PROMPT_CACHE_KEY: OptionKey<Schema<MoonshotChat>, String> =
+    CHAT.option(&["prompt_cache_key"]);
 
 /// Which earlier turns' thinking the model keeps in context.
 #[non_exhaustive]
@@ -55,7 +56,7 @@ pub enum ThinkingKeep {
 }
 
 impl Supports<AnthropicReply> for MoonshotExt {
-    const SECTION: &'static str = "anthropic.messages";
+    const SECTION: &'static str = crate::providers::anthropic::wire::MESSAGES_API;
 }
 
 /// Moonshot's reply keys: its own on the OpenAI-format API, and Anthropic's
@@ -63,20 +64,20 @@ impl Supports<AnthropicReply> for MoonshotExt {
 pub mod reply {
     use serde_json::Value;
 
-    use super::{MoonshotChat, MoonshotExt};
-    use crate::completion::{BoundExtra, Extra};
+    use super::{CHAT, MoonshotChat, MoonshotExt};
+    use crate::completion::{ExtraKey, On, Schema};
     use crate::providers::anthropic::extension::reply as anthropic;
 
     /// The first choice's own `usage`.
-    pub const CHOICE_USAGE: Extra<MoonshotChat, Value> =
-        Extra::new(MoonshotChat(()), &["choices", "0", "usage"]);
+    pub const CHOICE_USAGE: ExtraKey<Schema<MoonshotChat>, Value> =
+        CHAT.extra(&["choices", "0", "usage"]);
     /// `usage.prompt_tokens_details`.
-    pub const PROMPT_TOKENS_DETAILS: Extra<MoonshotChat, Value> =
-        Extra::new(MoonshotChat(()), &["usage", "prompt_tokens_details"]);
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<Schema<MoonshotChat>, Value> =
+        CHAT.extra(&["usage", "prompt_tokens_details"]);
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Moonshot.
-    pub const STOP_REASON: BoundExtra<MoonshotExt, String> = anthropic::STOP_REASON.on();
+    pub const STOP_REASON: ExtraKey<On<MoonshotExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Moonshot.
-    pub const STOP_SEQUENCE: BoundExtra<MoonshotExt, String> = anthropic::STOP_SEQUENCE.on();
+    pub const STOP_SEQUENCE: ExtraKey<On<MoonshotExt>, String> = anthropic::STOP_SEQUENCE.on();
 }
 
 #[cfg(test)]

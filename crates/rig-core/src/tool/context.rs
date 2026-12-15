@@ -12,7 +12,9 @@
 //! ```
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -53,7 +55,7 @@ pub struct ToolContext {
     /// Live runtime scopes, excluded from serialization and equality.
     /// Publication clears them before the result is resolved.
     #[serde(skip)]
-    scopes: Vec<std::sync::Arc<dyn Any + Send + Sync>>,
+    scopes: Vec<Arc<dyn Any + Send + Sync>>,
 }
 
 /// Explicitly published, durable tool-result metadata. Unlike [`ToolContext`],
@@ -128,19 +130,24 @@ impl ToolResultContext {
     /// [`FileChange::before_text`]: super::FileChange::before_text
     #[must_use]
     pub fn kept(&self, max_bytes: usize) -> Self {
-        let mut kept = self.0.clone();
-        if let Ok(Some(mut changed)) = get_slot::<super::FilesChanged>(&kept) {
-            for change in &mut changed.0 {
-                change.before_text = None;
-            }
-            // A value that decoded encodes again; one that did not stays.
-            insert_slot(&mut kept, changed).ok();
-        }
-        // Each entry's JSON with its `:` and a `,`; the map's braces first.
-        let mut sized: Vec<(usize, String, serde_json::Value)> = kept
-            .into_iter()
+        // Borrow even oversized values until we know which ones fit. Only a
+        // decodable change set needs a different representation for storage.
+        let mut sized: Vec<_> = self
+            .0
+            .iter()
             .map(|(key, value)| {
-                let size = crate::json_utils::json_len(&key) + crate::json_utils::json_len(&value);
+                let mut value = Cow::Borrowed(value);
+                if key == super::FilesChanged::KEY
+                    && let Ok(mut changed) = decode::<super::FilesChanged>(&value)
+                {
+                    for change in &mut changed.0 {
+                        change.before_text = None;
+                    }
+                    if let Ok(encoded) = encode(&changed) {
+                        value = Cow::Owned(encoded);
+                    }
+                }
+                let size = crate::json_utils::json_len(key) + crate::json_utils::json_len(&value);
                 (size.saturating_add(2), key, value)
             })
             .collect();
@@ -148,10 +155,11 @@ impl ToolResultContext {
         let mut room = max_bytes.saturating_sub(2);
         let mut fits = BTreeMap::new();
         for (size, key, value) in sized {
-            if size <= room {
-                room = room.saturating_sub(size);
-                fits.insert(key, value);
+            if size > room {
+                break;
             }
+            room -= size;
+            fits.insert(key.clone(), value.into_owned());
         }
         Self(fits)
     }
@@ -210,6 +218,14 @@ fn get_slot<T: ContextValue>(
     map: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Option<T>, ToolContextError> {
     map.get(T::KEY).map(decode).transpose()
+}
+
+/// Only the innermost matching scope needs another owner.
+pub(crate) fn find_scope<T: Any + Send + Sync>(
+    scopes: &[Arc<dyn Any + Send + Sync>],
+) -> Option<Arc<T>> {
+    let scope = scopes.iter().rfind(|scope| scope.is::<T>())?;
+    Arc::downcast(scope.clone()).ok()
 }
 
 impl ToolContext {
@@ -286,25 +302,26 @@ impl ToolContext {
     }
 
     /// Attach one of the driver's scopes for the call (see the field).
-    pub fn with_scope(mut self, scope: std::sync::Arc<dyn Any + Send + Sync>) -> Self {
+    pub fn with_scope(mut self, scope: Arc<dyn Any + Send + Sync>) -> Self {
         self.scopes.push(scope);
         self
     }
 
     /// Attach the driver's scopes for the call, as the sink carries them.
-    pub fn with_scopes(mut self, scopes: Vec<std::sync::Arc<dyn Any + Send + Sync>>) -> Self {
-        self.scopes.extend(scopes);
+    pub fn with_scopes(mut self, scopes: Vec<Arc<dyn Any + Send + Sync>>) -> Self {
+        if self.scopes.is_empty() {
+            self.scopes = scopes;
+        } else {
+            self.scopes.extend(scopes);
+        }
         self
     }
 
     /// Returns the innermost attached scope of type `T`, the one attached
     /// last, or `None` if absent: a dispatch nested in a tool's call sees
     /// its own scope over the call's.
-    pub fn scope<T: Any + Send + Sync>(&self) -> Option<std::sync::Arc<T>> {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|scope| std::sync::Arc::downcast::<T>(scope.clone()).ok())
+    pub fn scope<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        find_scope(&self.scopes)
     }
 
     /// Drop the scopes: the call is over and the context is data again.
@@ -360,8 +377,8 @@ pub struct PublishedContext(std::sync::Mutex<Option<ToolContext>>);
 
 impl PublishedContext {
     /// An empty one, shared between the driver and the sink.
-    pub fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self::default())
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
     }
 
     /// The recorder's non-consuming snapshot. Publish before resolving the

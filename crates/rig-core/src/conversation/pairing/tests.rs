@@ -90,6 +90,23 @@ fn unanswered_and_orphan_results_are_rejected() {
 }
 
 #[test]
+fn parting_errors_precede_forward_errors_in_reverse_turn_order() {
+    let history = [
+        results(&["ghost"]),
+        assistant(vec![call("a"), call("b")]),
+        assistant(Vec::new()),
+        results(&["a"]),
+        assistant(Vec::new()),
+        Message::system("context"),
+        results(&["b"]),
+    ];
+    assert_eq!(
+        repairs(&history),
+        [orphan(6, "b"), orphan(3, "a"), orphan(0, "ghost")]
+    );
+}
+
+#[test]
 fn repeated_ids_are_answered_once_per_occurrence() {
     let calls = assistant(vec![call("c1"), call("c1"), call("c2")]);
     let answered = vec![
@@ -122,6 +139,72 @@ fn repeated_ids_are_answered_once_per_occurrence() {
     let extra = vec![calls, results(&["c1", "c1", "c1", "c2"])];
     assert_eq!(repairs(&extra), vec![orphan(1, "c1")]);
     assert_eq!(repair(extra).messages[1], results(&["c1", "c1", "c2"]));
+}
+
+#[test]
+fn missing_answers_do_not_steal_the_first_occurrence_after_text() {
+    let calls = assistant(vec![call("x"), call("x")]);
+    let reply = Message::User {
+        content: vec![UserContent::text("note"), result("x")],
+    };
+    let paired = repair(vec![calls, reply]);
+    let [_, Message::User { content }] = paired.messages.as_slice() else {
+        panic!("expected one exchange")
+    };
+    assert_eq!(content.len(), 3);
+    assert_eq!(
+        content.first(),
+        Some(&result("x")),
+        "real answer must precede synthetic answer"
+    );
+    assert!(matches!(content.get(1), Some(UserContent::ToolResult(answer)) if answer.is_error));
+    assert_eq!(content.last(), Some(&UserContent::text("note")));
+}
+
+#[test]
+fn normalization_keeps_real_answers_in_their_entries_before_repairs() {
+    let history = vec![
+        Entry::new(assistant(vec![call("x"), call("x"), call("y")])),
+        Entry::new(results(&["y"])),
+        Entry::new(results(&["x"])),
+    ];
+    let normalized = normalize(history);
+    let [_, first, second] = normalized.entries.as_slice() else {
+        panic!("normalization must preserve both result entries")
+    };
+    assert_eq!(first.message.as_ref(), &results(&["y"]));
+    let Message::User { content } = second.message.as_ref() else {
+        panic!("expected user results")
+    };
+    assert_eq!(content.first(), Some(&result("x")));
+    assert!(
+        matches!(content.as_slice(), [_, UserContent::ToolResult(answer)] if answer.is_error && answer.call == id("x"))
+    );
+    assert_eq!(
+        normalize(normalized.entries.clone()).entries,
+        normalized.entries
+    );
+}
+
+#[test]
+fn repeated_id_repair_does_not_move_past_an_unrelated_answer() {
+    let calls = assistant(vec![call("x"), call("x"), call("y")]);
+    let normalized = normalize(vec![
+        Entry::new(calls),
+        Entry::new(Message::user("note")),
+        Entry::new(results(&["x", "y"])),
+    ]);
+    let [_, note, results] = normalized.entries.as_slice() else {
+        panic!("expected three entries")
+    };
+    assert_eq!(note.message.as_ref(), &Message::user("note"));
+    let Message::User { content } = results.message.as_ref() else {
+        panic!("expected user results")
+    };
+    assert!(
+        matches!(content.as_slice(), [first, UserContent::ToolResult(missing), last]
+        if first == &result("x") && missing.call == id("x") && missing.is_error && last == &result("y"))
+    );
 }
 
 #[test]
@@ -163,12 +246,24 @@ fn results_may_split_around_system_and_user_messages() {
     let ended = vec![
         assistant(vec![call("c1"), call("c2")]),
         Message::User {
-            content: vec![result("c1"), UserContent::text("and")],
+            content: vec![UserContent::text("and"), result("c1")],
         },
         Message::system("context"),
         results(&["c2"]),
     ];
     assert_eq!(repairs(&ended), vec![unanswered(0, "c2"), orphan(3, "c2")]);
+    let Message::User { mut content } = close_pending([&tool_call("c2")]) else {
+        panic!("expected a result");
+    };
+    content.extend([result("c1"), UserContent::text("and")]);
+    assert_eq!(
+        repair(ended).messages,
+        vec![
+            assistant(vec![call("c1"), call("c2")]),
+            Message::User { content },
+            Message::system("context"),
+        ]
+    );
 }
 
 #[test]
@@ -628,23 +723,36 @@ fn normalize_puts_a_system_entry_after_the_results_it_waited_for() {
             .is_ok()
     );
     let facts: ResultFacts = [(id("c1"), context.result_context())].into_iter().collect();
-    let normalized = normalize(vec![
-        entry(0, assistant(vec![call("c1")])),
-        entry(1, Message::system("note")),
-        entry(2, results(&["c1"])).with_facts(facts.clone()),
-    ]);
-    let kept = normalized.entries.get(1).map(|entry| &entry.facts);
-    assert_eq!(kept, Some(&facts));
-    let order: Vec<(Option<MessageId>, &Message)> = normalized
-        .entries
-        .iter()
-        .map(|entry| (entry.id, &*entry.message))
-        .collect();
+    let turn = assistant(vec![call("c1"), call("c2")]);
+    let first = results(&["c1"]);
     let note = Message::system("note");
-    let answer = results(&["c1"]);
+    let last = Message::User {
+        content: vec![result("c2"), UserContent::text("more")],
+    };
+    let history = vec![turn.clone(), first.clone(), note.clone(), last.clone()];
     assert_eq!(
-        order.get(1..),
-        Some([(Some(MessageId(2)), &answer), (Some(MessageId(1)), &note)].as_slice())
+        repair(history).messages,
+        vec![
+            turn.clone(),
+            results(&["c1", "c2"]),
+            note.clone(),
+            Message::user("more")
+        ]
+    );
+    let normalized = normalize(vec![
+        entry(0, turn.clone()),
+        entry(1, first.clone()).with_facts(facts.clone()),
+        entry(2, note.clone()),
+        entry(3, last.clone()),
+    ]);
+    assert_eq!(
+        normalized.entries,
+        vec![
+            entry(0, turn),
+            entry(1, first).with_facts(facts),
+            entry(3, last),
+            entry(2, note),
+        ]
     );
     assert!(normalized.repairs.is_empty() && normalized.merged.is_empty());
 }
@@ -665,6 +773,17 @@ fn a_call_moved_into_a_deleted_calls_place_keeps_its_own_item() {
     assert_eq!(placed(&[(place(0), &second)], &items), [Some("second's")]);
     let both = [(place(0), &first), (place(1), &second)];
     assert_eq!(placed(&both, &items), [Some("first's"), Some("second's")]);
+
+    let repeated = [(place(0), &first), (place(1), &first), (place(2), &first)];
+    let mixed = [
+        (&first, Some(place(1)), "reserved"),
+        (&first, None, "earliest"),
+        (&first, Some(place(3)), "latest"),
+    ];
+    assert_eq!(
+        placed(&repeated, &mixed),
+        [Some("earliest"), Some("reserved"), Some("latest")]
+    );
 }
 
 #[test]
@@ -710,11 +829,18 @@ fn validate_matches_repair_first_error_across_shapes() {
                 history.push(msg.clone());
             }
         }
-        let expected = repair(history.clone())
-            .repairs
-            .into_iter()
-            .next()
-            .map_or(Ok(()), Err);
+        let paired = repair(history.clone());
+        let expected = paired.repairs.into_iter().next().map_or(Ok(()), Err);
         assert_eq!(validate(&history), expected, "case {case}: {history:?}");
+        assert_eq!(
+            validate(&paired.messages),
+            Ok(()),
+            "case {case}: {history:?}"
+        );
+        assert_eq!(
+            repair(paired.messages.clone()).messages,
+            paired.messages,
+            "repair must be a fixed point, case {case}: {history:?}"
+        );
     }
 }

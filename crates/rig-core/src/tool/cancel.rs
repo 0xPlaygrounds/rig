@@ -54,13 +54,11 @@ impl fmt::Display for CancelReason {
     }
 }
 
-/// Called when the last [`CleanupGuard`] of a scope is dropped.
-type Released = Box<dyn Fn() + Send + Sync>;
-
 struct Inner {
     state: Mutex<State>,
     guards: AtomicUsize,
-    released: Option<Released>,
+    /// Called when the last [`CleanupGuard`] of a scope is dropped.
+    released: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -69,16 +67,6 @@ struct State {
     /// One slot per pending [`Cancelled`]; a dropped one frees its slot.
     wakers: Vec<Option<Waker>>,
     free: Vec<usize>,
-}
-
-impl State {
-    /// Frees `slot`; the waker it held, for the caller to drop once the
-    /// lock is released, as a waker's drop may read the scope.
-    fn free(&mut self, slot: usize) -> Option<Waker> {
-        let waker = self.wakers.get_mut(slot)?.take();
-        self.free.push(slot);
-        waker
-    }
 }
 
 /// The owner's side of one effect's cancellation: only its holders, which
@@ -98,7 +86,7 @@ impl CancelScope {
         Self::with(Some(Box::new(released)))
     }
 
-    fn with(released: Option<Released>) -> Self {
+    fn with(released: Option<Box<dyn Fn() + Send + Sync>>) -> Self {
         Self(Arc::new(Inner {
             state: Mutex::new(State::default()),
             guards: AtomicUsize::new(0),
@@ -114,15 +102,17 @@ impl CancelScope {
     /// Cancels for `reason` and wakes every waiter; whether this call
     /// cancelled it. A scope already cancelled keeps its first reason.
     pub fn cancel(&self, reason: CancelReason) -> bool {
-        let wakers: Vec<Waker> = {
+        let wakers = {
             let mut state = crate::lock(&self.0.state);
             if state.reason.is_some() {
                 return false;
             }
             state.reason = Some(reason);
-            state.wakers.iter_mut().filter_map(Option::take).collect()
+            // No future can register again. Take the whole wait list before waking.
+            state.free = Vec::new();
+            std::mem::take(&mut state.wakers)
         };
-        for waker in wakers {
+        for waker in wakers.into_iter().flatten() {
             waker.wake();
         }
         true
@@ -216,21 +206,16 @@ impl Future for Cancelled {
         let waker = cx.waker().clone();
         let mut state = crate::lock(&this.inner.state);
         if let Some(reason) = state.reason.clone() {
-            let freed = this.slot.take().and_then(|slot| state.free(slot));
-            drop(state);
-            drop(freed);
+            this.slot = None;
             return Poll::Ready(reason);
         }
-        let stored = this.slot.and_then(|slot| state.wakers.get_mut(slot));
-        let replaced = match stored {
+        let slot = *this
+            .slot
+            .get_or_insert_with(|| state.free.pop().unwrap_or(state.wakers.len()));
+        let replaced = match state.wakers.get_mut(slot) {
             Some(stored) => stored.replace(waker),
             None => {
-                let slot = state.free.pop().unwrap_or(state.wakers.len());
-                match state.wakers.get_mut(slot) {
-                    Some(free) => *free = Some(waker),
-                    None => state.wakers.push(Some(waker)),
-                }
-                this.slot = Some(slot);
+                state.wakers.push(Some(waker));
                 None
             }
         };
@@ -242,8 +227,12 @@ impl Future for Cancelled {
 
 impl Drop for Cancelled {
     fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            let freed = crate::lock(&self.inner.state).free(slot);
+        let Some(slot) = self.slot else { return };
+        let mut state = crate::lock(&self.inner.state);
+        if let Some(stored) = state.wakers.get_mut(slot) {
+            let freed = stored.take();
+            state.free.push(slot);
+            drop(state);
             drop(freed);
         }
     }

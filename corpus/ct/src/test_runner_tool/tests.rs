@@ -2,7 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{
     Ended, MemoryStore, ToolOutputs, app_on, calls, first_agent, log_ended, log_tool_outputs,
     reply, run_until, scratch_dir, scripted_models,
@@ -129,7 +130,7 @@ fn start(
     store: &MemoryStore,
     dir: &Path,
     kind: &str,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     let config = format!("[tests]\ncommand = \"sh run.sh\"\nkind = \"{kind}\"");
@@ -176,7 +177,7 @@ fn output(app: &App, id: &str) -> String {
 #[test]
 fn failures_are_reported_and_rerun_exactly_across_a_resume() {
     let dir = fixture("ct-test-runner-cargo", "cargo");
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", RUN_TESTS, json!({})),
         calls("c2", RUN_TESTS, json!({ "only_failed": true })),
         reply("Two still fail."),
@@ -221,7 +222,7 @@ fn failures_are_reported_and_rerun_exactly_across_a_resume() {
 #[test]
 fn pytest_output_garbage_and_a_cancelled_run() {
     let dir = fixture("ct-test-runner-pytest", "pytest");
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("p1", RUN_TESTS, json!({})),
         reply("Two fail."),
         calls("p2", RUN_TESTS, json!({})),

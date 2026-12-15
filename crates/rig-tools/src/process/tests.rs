@@ -574,7 +574,7 @@ fn a_failed_read_is_told_not_taken_for_the_end() {
 #[test]
 fn stopping_an_unlisted_group_leaves_the_ledger_as_it_was() {
     // No process group of a test has this id.
-    let unlisted = (u32::MAX - 7, 0);
+    let unlisted = super::Key(u32::MAX - 7, 0);
     stop_groups(vec![unlisted]);
     assert!(!stopping(unlisted));
 }

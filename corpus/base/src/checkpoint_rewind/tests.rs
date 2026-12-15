@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::WriteTool;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
@@ -47,7 +48,11 @@ fn init(home: &Home) {
     git(home, &["stash", "-q"]);
 }
 
-fn start(home: &Home, session: &SessionId, model: &MockCompletionModel) -> (App, Receiver<()>) {
+fn start(
+    home: &Home,
+    session: &SessionId,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_in(home, session);
     app.insert_resource(ProjectRoot(repo(home)))
         .insert_resource(scripted_models([("test/model", model)]))
@@ -89,7 +94,7 @@ fn rewind_restores_files_and_conversation_without_touching_the_branch() {
     let home = scratch_home("checkpoint-rewind");
     init(&home);
     let file = repo(&home).join("a.txt").to_string_lossy().into_owned();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("hi"),
         calls("1", "write", json!({ "path": file, "content": "1" })),
         reply("made a"),
@@ -212,7 +217,7 @@ fn a_stopped_turns_edits_are_not_the_users() {
     let home = scratch_home("checkpoint-rewind-stopped");
     init(&home);
     let path = |name: &str| repo(&home).join(name).to_string_lossy().into_owned();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("hi"),
         calls(
             "1",

@@ -22,24 +22,15 @@ use crate::{message::ToolResultContent, tool::ToolExecutionError};
 /// [`serde_json::Value`], including a JSON string, stays JSON. Multimodal tools
 /// opt in explicitly with [`Self::content`]. Rig never reparses text as JSON to
 /// guess whether it represents rich content.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(transparent)]
 pub struct ToolOutput {
     content: Vec<ToolResultContent>,
 }
 
-// Serde is the content list itself; deserialization goes through
-// [`ToolOutput::content`] so an empty list is rejected at the boundary, the
-// same as at construction.
-impl Serialize for ToolOutput {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.content.serialize(serializer)
-    }
-}
-
 impl<'de> serde::Deserialize<'de> for ToolOutput {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let content = Vec::<ToolResultContent>::deserialize(deserializer)?;
-        Self::content(content).map_err(serde::de::Error::custom)
+        Self::content(Vec::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 

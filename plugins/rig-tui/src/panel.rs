@@ -199,15 +199,16 @@ impl PanelCanvas {
     }
 }
 
-/// The spawn ticks of the panels, for [`spawn_order`].
-pub(super) type PanelSpawns<'w, 's> = Query<'w, 's, SpawnDetails, With<TuiPanel>>;
-
 /// Where `panel` comes in the order panels are laid out and drawn: the
 /// order they were spawned, the default screen's first. Bevy hands a
 /// despawned entity's index out again, so the spawn tick orders them, and
 /// the index only those spawned at one tick (`Entity`'s own order is not
 /// the index's).
-pub(super) fn spawn_order(now: Tick, spawns: &PanelSpawns, panel: Entity) -> (Reverse<u32>, u32) {
+pub(super) fn spawn_order(
+    now: Tick,
+    spawns: &Query<SpawnDetails, With<TuiPanel>>,
+    panel: Entity,
+) -> (Reverse<u32>, u32) {
     let spawned = spawns.get(panel).map(SpawnDetails::spawn_tick);
     let age = spawned.map_or(0, |spawned| now.get().wrapping_sub(spawned.get()));
     (Reverse(age), panel.index_u32())
@@ -239,11 +240,6 @@ pub(super) fn below_rows(asked: impl IntoIterator<Item = u16>, mut room: u16) ->
         .collect()
 }
 
-/// A panel to lay out: its entity, where it goes, how many rows it fits its
-/// content in when it does (an editor, a strip) in place of its
-/// placement's size, and its canvas.
-pub(super) type ToLayOut<'a> = (Entity, &'a TuiPanel, Option<u16>, Mut<'a, PanelCanvas>);
-
 /// Lays the panels out on `screen`, in the order given, in these steps:
 /// 1. those below the input, stacked at the bottom while what they leave
 ///    keeps the rows the others fit their content in and [`MIN_TRANSCRIPT`];
@@ -254,11 +250,11 @@ pub(super) type ToLayOut<'a> = (Entity, &'a TuiPanel, Option<u16>, Mut<'a, Panel
 /// 5. those `Within` another take their column of it, or of a box of
 ///    `boxes` (the picker shown).
 pub(super) fn lay_out<'a>(
-    panels: impl Iterator<Item = ToLayOut<'a>>,
+    panels: impl Iterator<Item = (Entity, &'a TuiPanel, Option<u16>, Mut<'a, PanelCanvas>)>,
     screen: Rect,
     boxes: &[(Entity, Rect)],
 ) {
-    let panels: Vec<ToLayOut<'a>> = panels.collect();
+    let panels: Vec<_> = panels.collect();
     let fitted: u16 = panels
         .iter()
         .filter(|(_, panel, ..)| !matches!(panel.placement, Placement::BelowInput(_)))

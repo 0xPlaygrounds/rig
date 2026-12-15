@@ -4,11 +4,15 @@ use futures::StreamExt;
 use serde_json::json;
 
 use crate::{
-    agent::{AgentBuilder, AgentHook, HookContext, OutcomeAction, OutcomeEvent},
+    agent::{
+        AgentBuilder, AgentHook, HookAction, HookContext, ModelRef, ModelSelection, OutcomeAction,
+        OutcomeEvent,
+    },
     completion::Document,
-    test_utils::{MockCompletionModel, MockStreamEvent, MockTurn},
+    test_utils::{MockRuntime, MockScript, MockStreamEvent, MockTurn},
     tool::{Tool, ToolContext, ToolErrorKind, ToolExecutionError},
 };
+use rig_core::Model;
 use rig_core::message::ToolChoice;
 
 struct MetadataFailingTool;
@@ -71,21 +75,21 @@ impl AgentHook for Results {
 
 #[test]
 fn agent_exposes_read_only_name_and_description() {
-    let named = AgentBuilder::new(MockCompletionModel::text("done"))
+    let named = AgentBuilder::new(Model::text("done"))
         .name("researcher")
         .description("Finds evidence")
         .build();
     assert_eq!(named.name(), Some("researcher"));
     assert_eq!(named.description(), Some("Finds evidence"));
 
-    let unnamed = AgentBuilder::new(MockCompletionModel::text("done")).build();
+    let unnamed = AgentBuilder::new(Model::text("done")).build();
     assert_eq!(unnamed.name(), None);
     assert_eq!(unnamed.description(), None);
 }
 
 #[tokio::test]
 async fn runner_applies_per_run_request_overrides() {
-    let model = MockCompletionModel::text("done");
+    let model = Model::text("done");
     AgentBuilder::new(model.clone())
         .preamble("baseline preamble")
         .context("baseline document")
@@ -133,7 +137,7 @@ async fn runner_applies_per_run_request_overrides() {
 
 #[tokio::test]
 async fn runner_can_merge_additional_params_into_the_baseline() {
-    let model = MockCompletionModel::text("done");
+    let model = Model::text("done");
     AgentBuilder::new(model.clone())
         .additional_params(json!({"baseline": true, "winner": "baseline"}))
         .build()
@@ -162,7 +166,7 @@ async fn runner_can_merge_additional_params_into_the_baseline() {
 async fn the_agents_options_reach_the_request_and_a_runs_options_overlay_them() {
     use rig_core::completion::{CacheRetention, Effort, GenerationOptions, Reasoning};
 
-    let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+    let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let agent = AgentBuilder::new(model.clone())
         .options(GenerationOptions::default().reasoning(Effort::High).seed(7))
         .build();
@@ -200,11 +204,14 @@ async fn the_agents_options_reach_the_request_and_a_runs_options_overlay_them() 
 
 /// Test-only providers: `alpha` and `beta`, each with one shared key.
 mod extension {
-    use rig_core::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
+    use rig_core::completion::{
+        OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
+    };
 
     pub(super) struct Alpha;
     #[derive(Clone, Copy)]
     pub(super) struct AlphaKeys(());
+    const ALPHA: Schema<AlphaKeys> = Schema::new(AlphaKeys(()));
 
     impl ProviderExtension for Alpha {
         const PROVIDER: &'static str = "alpha";
@@ -230,9 +237,10 @@ mod extension {
         type Provider = Beta;
     }
 
-    pub(super) const TOP_K: Opt<AlphaKeys, u32> = Opt::new(AlphaKeys(()), &["top_k"]);
-    pub(super) const TAGS: Opt<AlphaKeys, Vec<String>> = Opt::new(AlphaKeys(()), &["tags"]);
-    pub(super) const MIN_P: Opt<BetaKeys, f64> = Opt::new(BetaKeys(()), &["min_p"]);
+    pub(super) const TOP_K: OptionKey<Schema<AlphaKeys>, u32> = ALPHA.option(&["top_k"]);
+    pub(super) const TAGS: OptionKey<Schema<AlphaKeys>, Vec<String>> = ALPHA.option(&["tags"]);
+    pub(super) const MIN_P: OptionKey<Schema<BetaKeys>, f64> =
+        Schema::new(BetaKeys(())).option(&["min_p"]);
 }
 
 #[tokio::test]
@@ -242,7 +250,7 @@ async fn the_agents_provider_options_reach_the_request_and_a_run_replaces_a_valu
 
     let agent_options = ProviderOptions::new().set(TOP_K, 4).set(MIN_P, 0.1);
     let run_options = ProviderOptions::new().set(TOP_K, 8);
-    let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+    let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let agent = AgentBuilder::new(model.clone())
         .provider_options(agent_options.clone())
         .build();
@@ -282,8 +290,7 @@ async fn opt_on_the_agent_and_the_run_equals_the_long_form() {
     let requests = |short: bool| {
         let beta = beta.clone();
         async move {
-            let model =
-                MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+            let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
             let builder = AgentBuilder::new(model.clone()).provider_options(beta.clone());
             let agent = match short {
                 true => builder.opt(TOP_K, 4).push_opt(TAGS, "a"),
@@ -316,7 +323,7 @@ async fn opt_on_the_agent_and_the_run_equals_the_long_form() {
 
 /// The provider options of the requests `model` received.
 fn sent_provider_options(
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> Vec<rig_core::completion::ProviderOptions> {
     model
         .requests()
@@ -335,7 +342,7 @@ async fn opt_and_provider_options_apply_in_order() {
     let beta = ProviderOptions::new().set(MIN_P, 0.1);
     let with_alpha = beta.clone().set(TOP_K, 4);
 
-    let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+    let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let before = AgentBuilder::new(model.clone())
         .opt(TOP_K, 4)
         .provider_options(beta.clone())
@@ -355,7 +362,7 @@ async fn opt_and_provider_options_apply_in_order() {
         [beta.clone(), with_alpha.clone()]
     );
 
-    let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+    let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let agent = AgentBuilder::new(model.clone()).build();
     agent
         .prompt("go")
@@ -383,7 +390,7 @@ async fn opt_and_provider_options_apply_in_order() {
 async fn a_runs_value_keeps_the_agents_siblings_in_the_same_section() {
     use rig_core::providers::openai::extension::{self as openai, ReasoningSummary};
 
-    let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+    let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let agent = AgentBuilder::new(model.clone())
         .opt(openai::STORE, false)
         .opt(openai::PROMPT_CACHE_KEY, "agent")
@@ -430,7 +437,7 @@ async fn a_runs_value_keeps_the_agents_siblings_in_the_same_section() {
 async fn the_sent_request_holds_the_agents_section_and_the_runs() {
     use rig_core::providers::openai::extension::{self as openai, ReasoningSummary};
 
-    let model = MockCompletionModel::from_turns([MockTurn::text("one")]);
+    let model = Model::from_turns([MockTurn::text("one")]);
     AgentBuilder::new(model.clone())
         .opt(openai::STORE, false)
         .build()
@@ -457,8 +464,8 @@ async fn the_sent_request_holds_the_agents_section_and_the_runs() {
 /// The generation options of the last request `model` received, once `run`
 /// has run.
 async fn sent_options(
-    model: &MockCompletionModel,
-    run: crate::agent::AgentRunner,
+    model: &Model<MockScript, MockRuntime>,
+    run: AgentBuilder<crate::agent::Running>,
 ) -> rig_core::completion::GenerationOptions {
     run.run().await.expect("the run's request succeeds");
     model
@@ -484,7 +491,7 @@ async fn generation_option_shortcuts_on_the_agent_and_the_run_equal_their_long_f
         .seed(3)
         .stop(["x"])
         .on_unsupported(OnUnsupported::Ignore);
-    let model = MockCompletionModel::text("done");
+    let model = Model::text("done");
     let agent = AgentBuilder::new(model.clone())
         .reasoning(Effort::Low)
         .cache(CacheRetention::Short)
@@ -508,7 +515,7 @@ async fn generation_option_shortcuts_on_the_agent_and_the_run_equal_their_long_f
         .seed(9)
         .stop(["y", "z"])
         .on_unsupported(OnUnsupported::Error);
-    let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+    let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let agent = AgentBuilder::new(model.clone())
         .options(long.clone())
         .build();
@@ -535,7 +542,7 @@ async fn generation_option_shortcuts_on_the_agent_and_the_run_equal_their_long_f
 async fn a_run_restores_the_error_policy_over_an_agents_ignore() {
     use rig_core::completion::{GenerationOptions, OnUnsupported};
 
-    let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+    let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let agent = AgentBuilder::new(model.clone())
         .seed(1)
         .on_unsupported(OnUnsupported::Ignore)
@@ -558,7 +565,7 @@ async fn a_run_restores_the_error_policy_over_an_agents_ignore() {
 async fn a_runs_empty_stop_keeps_the_agents_stop_sequences() {
     use rig_core::completion::GenerationOptions;
 
-    let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+    let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let agent = AgentBuilder::new(model.clone()).seed(1).stop(["x"]).build();
     let agents = GenerationOptions::new().seed(1).stop(["x"]);
     let short = sent_options(&model, agent.prompt("go").stop(Vec::<String>::new())).await;
@@ -579,14 +586,14 @@ async fn generation_option_calls_apply_in_order() {
 
     let shared = GenerationOptions::new().reasoning(Effort::High).seed(1);
     // On the agent `options` replaces every field.
-    let model = MockCompletionModel::text("done");
+    let model = Model::text("done");
     let agent = AgentBuilder::new(model.clone())
         .seed(7)
         .top_p(0.2)
         .options(shared.clone())
         .build();
     assert_eq!(sent_options(&model, agent.prompt("go")).await, shared);
-    let model = MockCompletionModel::text("done");
+    let model = Model::text("done");
     let agent = AgentBuilder::new(model.clone())
         .options(shared.clone())
         .seed(7)
@@ -597,7 +604,7 @@ async fn generation_option_calls_apply_in_order() {
     );
     // On a run `options` overlays the fields it sets, over a shortcut
     // called before it; a shortcut called after sets its field on top.
-    let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+    let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let agent = AgentBuilder::new(model.clone()).build();
     let before = agent
         .prompt("go")
@@ -614,7 +621,7 @@ async fn generation_option_calls_apply_in_order() {
 
 #[tokio::test]
 async fn runner_can_clear_configured_request_defaults() {
-    let model = MockCompletionModel::text("done");
+    let model = Model::text("done");
     AgentBuilder::new(model.clone())
         .preamble("baseline")
         .temperature(0.1)
@@ -640,7 +647,7 @@ async fn runner_can_clear_configured_request_defaults() {
 #[tokio::test]
 async fn blocking_and_streaming_preserve_raw_failure_while_rewriting_presentation() {
     let blocking = Results::default();
-    let blocking_model = MockCompletionModel::from_turns([
+    let blocking_model = Model::from_turns([
         MockTurn::tool_call("tc1", "flaky_tool", json!({})),
         MockTurn::text("done"),
     ]);
@@ -655,7 +662,7 @@ async fn blocking_and_streaming_preserve_raw_failure_while_rewriting_presentatio
         .expect("blocking run");
 
     let streaming = Results::default();
-    let streaming_model = MockCompletionModel::from_stream_turns([
+    let streaming_model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_name_delta("tc1", "flaky_tool"),
             MockStreamEvent::tool_call_arguments_delta("tc1", "{}"),
@@ -714,7 +721,7 @@ async fn blocking_and_streaming_preserve_raw_failure_while_rewriting_presentatio
 /// only.
 #[test]
 fn a_runner_overrides_content_telemetry_for_its_run() {
-    let agent = AgentBuilder::new(MockCompletionModel::text("ok")).build();
+    let agent = AgentBuilder::new(Model::text("ok")).build();
     let runner = agent.prompt("go").record_content_telemetry(true);
     assert!(runner.config.record_telemetry_content);
     assert!(!agent.config.record_telemetry_content);
@@ -874,9 +881,9 @@ impl AgentHook for SelectOpus {
     fn on_model_select(
         &self,
         _ctx: &HookContext,
-        _event: crate::agent::ModelSelection<'_>,
-    ) -> crate::agent::ModelSelectionAction {
-        crate::agent::ModelSelectionAction::select("opus")
+        _event: ModelSelection<'_>,
+    ) -> HookAction<ModelRef> {
+        HookAction::select("opus")
     }
 }
 

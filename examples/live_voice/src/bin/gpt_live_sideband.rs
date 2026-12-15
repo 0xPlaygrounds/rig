@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use rig::link::socket::Sockets;
-use rig::live::{ContextChannel, LiveControl, LiveEvent, LiveOptions};
+use rig::live::LiveEvent;
 use rig::providers::openai::OpenAIConfig;
-use rig::providers::openai::gpt_live::GptLive;
-use rig::rig_tungstenite::TungsteniteClient;
+use rig::providers::openai::gpt_live::{ContextChannel, GptLive, GptLiveControl, GptLiveEvent};
 use rig::session::{Clock, LinkSession};
+use rig::tungstenite::TungsteniteClient;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -27,8 +27,11 @@ async fn main() -> Result<()> {
     let config = OpenAIConfig::from_env()?;
     let dial = config.live_sideband(&session_id)?;
     let sockets = Sockets::new(TungsteniteClient::new());
-    let mut sideband =
-        LinkSession::open(GptLive::sideband(LiveOptions::gpt_live()), &sockets, dial);
+    let mut sideband = LinkSession::open(
+        GptLive::sideband(GptLive::default_options()),
+        &sockets,
+        dial,
+    );
     let clock = Instant::now();
     let deadline = Duration::from_secs(30);
 
@@ -50,22 +53,23 @@ async fn main() -> Result<()> {
     }
 
     let ControlFlow::Continue(describe_cmd) =
-        sideband.control(clock.now(), LiveControl::Describe)?
+        sideband.native(clock.now(), GptLiveControl::Describe)?
     else {
         bail!("sideband closed before Describe");
     };
-    let ControlFlow::Continue(mute_cmd) = sideband.control(clock.now(), LiveControl::Mute(true))?
+    let ControlFlow::Continue(mute_cmd) =
+        sideband.native(clock.now(), GptLiveControl::Mute(true))?
     else {
         bail!("sideband closed before Mute(true)");
     };
     let ControlFlow::Continue(unmute_cmd) =
-        sideband.control(clock.now(), LiveControl::Mute(false))?
+        sideband.native(clock.now(), GptLiveControl::Mute(false))?
     else {
         bail!("sideband closed before Mute(false)");
     };
-    let ControlFlow::Continue(commentary_cmd) = sideband.control(
+    let ControlFlow::Continue(commentary_cmd) = sideband.native(
         clock.now(),
-        LiveControl::Context {
+        GptLiveControl::Context {
             channel: ContextChannel::Commentary,
             text: "Confirm the caller's mailing address.".into(),
             about: None,
@@ -97,7 +101,13 @@ async fn main() -> Result<()> {
                         commentary_ack = true;
                     }
                 }
-                LiveEvent::Described(snapshot) => {
+                // Only the report that answers this Describe counts.
+                LiveEvent::Native(GptLiveEvent::Described { command, snapshot })
+                    if command == Some(describe_cmd) =>
+                {
+                    let Some(snapshot) = snapshot else {
+                        bail!("the session answered Describe with no session object");
+                    };
                     described = true;
                     println!(
                         "attached session snapshot: has_id={} model={:?}",

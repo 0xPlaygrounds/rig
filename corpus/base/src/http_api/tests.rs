@@ -3,7 +3,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{app_on, connect, reply, scratch_home};
@@ -108,7 +108,7 @@ struct Seen {
 #[test]
 fn a_posted_message_streams_its_reply_and_the_token_is_required() {
     let (mut app, wakes, home) = serving("message");
-    let model = MockCompletionModel::from_stream_turns([reply("hello")]);
+    let model = Model::from_stream_turns([reply("hello")]);
     let world = app.world_mut();
     let agent = world
         .query_filtered::<(Entity, &AgentId), With<Agent>>()

@@ -52,18 +52,13 @@ pub struct ToolDef(pub Arc<ToolDefinition>);
 pub(crate) enum Serves {
     /// An ordinary tool: its effect handler runs each call.
     Handler(Handler),
-    /// An open tool: starts its calls ([`Open`]).
-    Open(Open),
+    /// An open tool: starts its calls with [`open`].
+    Open(fn(&mut World, Entity, Entity, Started) -> Result<(), ErrorReport>),
 }
 
-/// Starts the call `call` of the open tool `tool`, read from the call's
-/// own components: its arguments parsed into the tool's arguments type, it
-/// is [`Started`] and its [`ToolCalled`] triggered. Why it cannot start,
-/// such as arguments that do not fit, and it is not started.
-pub(crate) type Open = fn(&mut World, Entity, Entity, Started) -> Result<(), ErrorReport>;
-
-/// [`Open`] for the arguments type `A`. A call gone, or no tool call any
-/// more, is left alone.
+/// Parses the arguments of `call` as `A`, marks it [`Started`] and triggers
+/// [`ToolCalled`] for `tool`. Invalid arguments fail before the call starts.
+/// A call gone, or no longer a tool call, is left alone.
 fn open<A: DeserializeOwned + Send + Sync + 'static>(
     world: &mut World,
     tool: Entity,
@@ -157,11 +152,27 @@ pub struct InReply(CallRef);
 #[derive(Resource, Clone)]
 pub struct ResultFilter(pub Arc<dyn Fn(&Outcome) -> Option<Outcome> + Send + Sync>);
 
-impl InReply {
-    pub(crate) fn new(at: CallRef) -> Self {
-        Self(at)
+impl ToolRequest {
+    /// A call in a live or restored reply, identified by position even
+    /// when the provider reused a call id.
+    pub(crate) fn in_reply(
+        self,
+        at: CallRef,
+        reply: EffectId,
+        turn: Entity,
+        agent: Entity,
+    ) -> impl Bundle {
+        (
+            self,
+            InReply(at),
+            Effect::with_parent_id(Some(reply)),
+            CallOf(turn),
+            ForAgent(agent),
+        )
     }
+}
 
+impl InReply {
     /// The call it is.
     pub fn at(&self) -> CallRef {
         self.0
@@ -441,7 +452,7 @@ fn register_tool(
     options: ToolOptions,
     default: Touches,
 ) -> Option<Entity> {
-    let name = definition.name.as_str().to_owned();
+    let name = definition.name.as_str();
     if world
         .query::<&ToolDef>()
         .iter(world)
@@ -538,23 +549,16 @@ pub(crate) fn compute_footprints(
     }
 }
 
-/// How Start starts a tool call.
-pub(crate) enum ToolStart {
-    /// The kernel runs `kind` through the handler.
-    Run(Handler, EffectKind),
-    /// The open call is started by its tool, the entity.
-    Open(Open, Entity),
-    /// Refused before it started.
-    Refused(ErrorReport),
-}
-
 /// The tools a model working for an agent with `access` is offered: every
-/// registered one it allows, sorted by name so the prompt cache keeps them.
+/// allowed definition in name order, excluding program hosts when required.
 pub(crate) fn offered<'a>(
-    tools: impl IntoIterator<Item = &'a ToolDef>,
+    tools: impl Iterator<Item = (&'a ToolDef, bool)>,
     access: &ToolAccess,
+    no_program_tools: bool,
 ) -> Vec<&'a ToolDef> {
-    let mut offered: Vec<&ToolDef> = (tools.into_iter())
+    let mut offered: Vec<_> = tools
+        .filter(|&(_, hosts_program)| !(no_program_tools && hosts_program))
+        .map(|(def, _)| def)
         .filter(|def| access.allows(def.0.name.as_str()))
         .collect();
     offered.sort_by(|a, b| a.0.name.as_str().cmp(b.0.name.as_str()));
@@ -594,10 +598,12 @@ pub(crate) fn keep_within_parents(
         .as_ref()
         .is_some_and(|run| run.is_changed() && !run.is_added());
     let names: Vec<&str> = tools.iter().map(|def| def.0.name.as_str()).collect();
-    for (agent, access, parent) in &agents {
-        let in_run = access.for_run(run.as_deref());
+    for (agent, access, _) in &agents {
+        let Some((in_run, parent)) = above.get(&agent) else {
+            continue;
+        };
+        let mut next = *parent;
         let mut within = in_run.clone();
-        let mut next = parent.map(|it| it.parent());
         // A cycle of parents ends once every agent was passed.
         for _ in 0..above.len() {
             let Some((upper, parent)) = next.and_then(|up| above.get(&up)) else {
@@ -625,13 +631,13 @@ pub(crate) fn keep_within_parents(
             // The run's tools as it started were the user's to give.
             if run_changed {
                 warn(
-                    lost(&access, &in_run),
+                    lost(&access, in_run),
                     "this run's tools leave it out",
                     "this run's tools leave them out",
                 );
             }
             warn(
-                lost(&in_run, &within),
+                lost(in_run, &within),
                 "an agent above it does not have it",
                 "an agent above it does not have them",
             );
@@ -656,7 +662,7 @@ impl ToolStarts<'_, '_> {
     /// tried to call a [`HostsProgram`] tool (`Denied`), or its arguments do
     /// not fit the tool's parameters; with the refusal, whether the agent's
     /// request offers a tool of that name, served or not.
-    fn tool(
+    pub(crate) fn tool(
         &self,
         call: &ToolCall,
         agent: Option<Entity>,
@@ -670,13 +676,9 @@ impl ToolStarts<'_, '_> {
             return Err((tool_error(ToolErrorKind::NotFound, why), false));
         };
         let missing = |kind| {
-            let defs = self
-                .defs
-                .iter()
-                .filter(|&(_, hosts_program)| !(no_program_tools && hosts_program))
-                .map(|(def, _)| def);
-            let offered = access.map(|access| offered(defs, access));
-            let offered = offered.unwrap_or_default();
+            let offered = access
+                .map(|access| offered(self.defs.iter(), access, no_program_tools))
+                .unwrap_or_default();
             let named = offered.iter().any(|def| def.0.name.as_str() == name);
             let names = offered.iter().map(|def| def.0.name.as_str());
             (
@@ -703,25 +705,6 @@ impl ToolStarts<'_, '_> {
             return Err((tool_error(ToolErrorKind::InvalidArgs, why), false));
         }
         Ok((tool, serves))
-    }
-
-    /// How `call`, with `handler`, starts for `agent`: run through
-    /// `handler`, or opened for an open tool; refused as
-    /// [`refuse_calls`] refuses it, should it have changed since.
-    pub(crate) fn start(
-        &self,
-        call: &ToolCall,
-        handler: Option<&CallHandler>,
-        agent: Option<Entity>,
-        from_caller: bool,
-    ) -> ToolStart {
-        match (self.tool(call, agent, from_caller), handler) {
-            (Err((report, _)), _) => ToolStart::Refused(report),
-            (Ok(_), Some(CallHandler(handler))) | (Ok((_, Serves::Handler(handler))), None) => {
-                ToolStart::Run(handler.clone(), EffectKind::from(call))
-            }
-            (Ok((tool, Serves::Open(open))), None) => ToolStart::Open(*open, tool),
-        }
     }
 }
 

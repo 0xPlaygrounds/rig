@@ -1,4 +1,4 @@
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_ecs::prelude::*;
 use rig_harness::services::ProjectRoot;
 use rig_harness_test_support::{Ended, MemoryStore, app_on, connect, log_ended, reply, run_until};
@@ -16,7 +16,7 @@ fn the_prompt_is_the_constant_on_every_request_across_an_agents_md_edit() {
         .and_then(|()| std::fs::write(&agents_md, "Use tabs."))
         .is_ok();
     assert!(written, "a scratch project in {}", root.display());
-    let model = MockCompletionModel::from_stream_turns([reply("1"), reply("2"), reply("3")]);
+    let model = Model::from_stream_turns([reply("1"), reply("2"), reply("3")]);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(ProjectRoot(root.clone()))
         .add_plugins((AgentPlugin, SessionLogPlugin, DefaultPromptPlugin))

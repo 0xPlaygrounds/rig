@@ -9,7 +9,7 @@ use rig::vector_store::request::VectorSearchRequest;
 use rig::{
     Embed,
     driver::Model,
-    embeddings::{Embedding, EmbeddingsBuilder},
+    embeddings::{Embedding, EmbeddingBatch},
     providers::openai,
 };
 
@@ -157,10 +157,7 @@ async fn vector_search_test() {
         .expect("");
 
     let query = "What is a glarb?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // Query the index
     let results = index.top_n::<serde_json::Value>(req).await.expect("");
@@ -186,10 +183,9 @@ async fn create_embeddings(model: Model<openai::wire::Embeddings>) -> Vec<(Word,
             definition: definition.to_string(),
         });
 
-    EmbeddingsBuilder::new(model)
-        .documents(words)
+    EmbeddingBatch::new(words)
         .expect("")
-        .build()
+        .embed(model)
         .await
         .expect("")
 }

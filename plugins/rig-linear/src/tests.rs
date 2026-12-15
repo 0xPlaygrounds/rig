@@ -1855,14 +1855,13 @@ fn run_start_gate_waits_for_prefetch_renders_chronological_issue_and_keeps_turn_
 
 #[test]
 fn render_issue_section_caps_long_issues_at_max_chars() {
-    let details = crate::api::IssueDetails {
-        id: "id-1".to_owned(),
-        identifier: "ENG-99".to_owned(),
-        title: "Long issue".to_owned(),
-        description: Some("x".repeat(ISSUE_MAX_CHARS + 5_000)),
-        ..Default::default()
-    };
-    let rendered = render_issue_section(&details, None, &Redactor::default()).unwrap_or_default();
+    let rendered = serde_json::from_value::<crate::api::WireIssue>(json!({
+        "id": "id-1", "identifier": "ENG-99", "title": "Long issue",
+        "description": "x".repeat(ISSUE_MAX_CHARS + 5_000),
+    }))
+    .ok()
+    .and_then(|issue| issue.render_issue_section(None, &Redactor::default()))
+    .unwrap_or_default();
     assert!(rendered.contains("Long issue"));
     assert!(rendered.chars().count() <= ISSUE_MAX_CHARS + 1);
     assert!(rendered.ends_with('…'));
@@ -2127,11 +2126,12 @@ fn prefetch_false_skips_startup_gate_and_issue_section() {
         "LinearStarting startup gate must not be spawned when prefetch_issue = false"
     );
     wait_until_started(&mut app);
-    let mut issue_sections = app
-        .world_mut()
-        .query_filtered::<Entity, With<LinearIssueSection>>();
+    let mut issue_sections = app.world_mut().query::<&LinearSection>();
     assert_eq!(
-        issue_sections.iter(app.world()).count(),
+        issue_sections
+            .iter(app.world())
+            .filter(|kind| **kind == LinearSection::Issue)
+            .count(),
         0,
         "<issue> prompt section must not be attached when prefetch_issue = false"
     );

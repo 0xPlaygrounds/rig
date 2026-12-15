@@ -4,7 +4,7 @@
 
 use rig::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     providers::cohere::{self, Cohere},
     vector_store::{
         VectorSearchResult, VectorStoreIndex, in_memory_store::InMemoryVectorStore,
@@ -71,19 +71,15 @@ async fn main() -> Result<(), anyhow::Error> {
     document_model.wire = document_model.wire.with_input_type("search_document");
     let mut search_model = cohere_client.embedding(cohere::EMBED_ENGLISH_V3, None);
     search_model.wire = search_model.wire.with_input_type("search_query");
-    let embeddings = EmbeddingsBuilder::new(document_model)
-        .documents(sample_documents())?
-        .build()
+    let embeddings = EmbeddingBatch::new(sample_documents())?
+        .embed(document_model)
         .await?;
 
     let vector_store =
         InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| doc.id.clone());
 
     let query = "Which instrument is found in the Nebulon Mountain Ranges?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     let index = vector_store.index(search_model);
     let results = index.top_n::<WordDefinition>(req).await?;

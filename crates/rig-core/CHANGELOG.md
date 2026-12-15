@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.2](https://github.com/0xPlaygrounds/rig/compare/rig-core-v0.48.0-rc.1...rig-core-v0.48.0-rc.2) - 2026-12-13
+
+### Fixed
+
+- *(driver)* refuse transport launches at the total deadline ([#3719](https://github.com/0xPlaygrounds/rig/pull/3719)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- *(live)* simplify close polling, language parsing and utterance deadlines ([#3718](https://github.com/0xPlaygrounds/rig/pull/3718)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* held-out v0.48 surface redesign (startup language, ready audio, transcript identity, shared admission) ([#3711](https://github.com/0xPlaygrounds/rig/pull/3711)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* centralize GPT Live receipts and fix event attribution ([#3714](https://github.com/0xPlaygrounds/rig/pull/3714)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-core-v0.47.0...rig-core-v0.47.1) - 2026-11-24
 
 ### Added

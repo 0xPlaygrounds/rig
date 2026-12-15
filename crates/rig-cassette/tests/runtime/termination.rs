@@ -16,8 +16,7 @@ use rig_test_support::bank::{self, Entry};
 
 use crate::runtime::decode::{decode, with_model};
 use crate::support::{
-    Adder, EscalateCapOnTruncation, ObservedTermination, TurnTerminationProbe,
-    collect_stream_final_response,
+    Adder, EscalateCapOnTruncation, TurnTerminationProbe, collect_stream_final_response,
 };
 
 const TINY_CAP: u64 = 16;
@@ -79,7 +78,7 @@ async fn attempt(
     then: Option<&Entry>,
     turn: Turn,
     streamed: bool,
-) -> Vec<ObservedTermination> {
+) -> Vec<(Option<FinishReason>, Option<u64>)> {
     let cap = if turn == Turn::Truncated {
         TINY_CAP
     } else {

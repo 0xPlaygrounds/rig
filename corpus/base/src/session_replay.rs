@@ -998,16 +998,6 @@ impl Serve for Unreachable {
     }
 }
 
-/// An effect as the replay decides it in Gate.
-type Answerable<'a> = (
-    Entity,
-    &'a Effect,
-    &'a mut Decision,
-    Option<&'a ForAgent>,
-    Option<&'a ToolRequest>,
-    Option<&'a EffectRequest>,
-);
-
 /// Decides each tool call (unless tools run live, or its tool [`RunsAgain`]) and [`Replayable`]
 /// plugin effect about to start, and not decided yet, with the record its
 /// request matches, in id order. At a divergence the effect is refused,
@@ -1015,7 +1005,17 @@ type Answerable<'a> = (
 /// calls included; so is everything after the replay ended, as no record
 /// has it. With `continue_live` they are left to start live.
 fn answer_from_record(
-    mut effects: Query<Answerable, (ReadyToStart, Without<Incoming>, Without<ExitRequest>)>,
+    mut effects: Query<
+        (
+            Entity,
+            &Effect,
+            &mut Decision,
+            Option<&ForAgent>,
+            Option<&ToolRequest>,
+            Option<&EffectRequest>,
+        ),
+        (ReadyToStart, Without<Incoming>, Without<ExitRequest>),
+    >,
     (replayable, again): (Query<&Replayable>, Query<&RunsAgain>),
     replay: Res<Replay>,
     mut commands: Commands,

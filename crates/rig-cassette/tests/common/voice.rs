@@ -19,8 +19,8 @@ use rig::http_client::{NoBody, Request};
 use rig::link::socket::Sockets;
 use rig::link::{Ordered, Protocol};
 use rig::live::{
-    LiveControl, LiveEvent, LiveLane, LiveMachine, LiveMedia, LiveSetup, LiveWire, ReplyStatus,
-    Voice,
+    CallClosed, CallEnd, LiveControl, LiveEvent, LiveLane, LiveMachine, LiveMedia, LiveSetup,
+    LiveWire, ReplyStatus, Voice,
 };
 use rig::session::{Clock, LinkSession};
 use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
@@ -90,6 +90,7 @@ pub fn setup_for_a_call(model: &str) -> LiveSetup {
     setup
 }
 
+// Reply (None for the person), item and content index, in first-seen order.
 /// What the scenario gave.
 #[derive(Debug, Default)]
 pub struct Told {
@@ -97,10 +98,13 @@ pub struct Told {
     pub model: String,
     /// What the provider heard the person say.
     pub heard: String,
+    parts: Vec<((Option<u64>, Option<String>, Option<u64>), String)>,
     /// Each reply by its number: how it ended, the bytes of audio emitted
     /// for it, and what it said.
     pub replies: Vec<(u64, Option<ReplyStatus>, usize, String)>,
     pub tool_calls: Vec<(String, String)>,
+    answered_calls: Vec<(u64, String)>,
+    queued_calls: Vec<(u64, String)>,
     /// The provider reported the person speaking.
     pub person_started: usize,
     pub truncated: Option<Duration>,
@@ -134,6 +138,26 @@ impl Told {
             .iter()
             .position(|(number, ..)| *number == reply);
         &mut self.replies[at.expect("just pushed")]
+    }
+
+    /// A piece adds to its item's words; a whole transcript replaces them.
+    fn words(&mut self, key: (Option<u64>, Option<String>, Option<u64>), text: &str, done: bool) {
+        let reply = key.0;
+        match self.parts.iter_mut().find(|(at, _)| *at == key) {
+            Some((_, words)) if done => text.clone_into(words),
+            Some((_, words)) => words.push_str(text),
+            None => self.parts.push((key, text.to_owned())),
+        }
+        let transcript = self
+            .parts
+            .iter()
+            .filter(|(at, _)| at.0 == reply)
+            .map(|(_, words)| words.as_str())
+            .collect();
+        match reply {
+            Some(reply) => self.reply(reply).3 = transcript,
+            None => self.heard = transcript,
+        }
     }
 
     /// A chunk of `reply`'s audio was emitted.
@@ -230,12 +254,12 @@ where
         // What the last turn told is read before the session is left.
         while let Some(event) = session.event() {
             let now = clock.now();
-            let mut ask = |cmd: LiveControl| {
+            let mut ask = |cmd: LiveControl<M::NativeControl>| {
                 let asked = session.control(now, cmd);
                 assert!(asked.is_ok(), "a request was refused");
             };
             match event {
-                LiveEvent::Ready { session, model } => {
+                LiveEvent::Ready { session, model, .. } => {
                     (told.session, told.model) = (session, model);
                     microphone = frames("sea_story");
                     next_frame = Some(now + FRAME);
@@ -262,7 +286,7 @@ where
                         }
                     }
                 }
-                LiveEvent::PersonStarted => {
+                LiveEvent::PersonStarted { .. } => {
                     told.person_started += 1;
                     if barged && !std::mem::replace(&mut cut, true) {
                         ask(LiveControl::Cut {
@@ -272,25 +296,19 @@ where
                     }
                 }
                 LiveEvent::ToolCall {
+                    reply,
                     call,
                     name,
                     arguments,
-                    ..
                 } => {
+                    told.answered_calls.push((reply, call.clone()));
                     told.tool_calls.push((name, arguments));
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    ask(LiveControl::ToolResult { call, output });
-                    answered = true;
-                }
-                LiveEvent::ToolCallBatch { calls, .. } => {
-                    for item in calls {
-                        told.tool_calls.push((item.name, item.arguments));
-                        let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                        ask(LiveControl::ToolResult {
-                            call: item.call,
-                            output,
-                        });
-                    }
+                    ask(LiveControl::ToolResult {
+                        reply,
+                        call,
+                        output,
+                    });
                     answered = true;
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
@@ -302,14 +320,38 @@ where
                         ask(LiveControl::Close);
                     }
                 }
-                LiveEvent::Heard(text) => told.heard.push_str(&text),
-                LiveEvent::Said { reply, text } => told.reply(reply).3.push_str(&text),
+                LiveEvent::Heard {
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => told.words((None, item, content_index), &text, done),
+                LiveEvent::Said {
+                    reply,
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => told.words((Some(reply), item, content_index), &text, done),
                 LiveEvent::Truncated { played, reply } => {
                     (told.truncated, told.truncated_of) = (Some(played), Some(reply));
                 }
                 LiveEvent::Error(error)
                 | LiveEvent::Refused { error, .. }
-                | LiveEvent::DecisionFailed { error, .. } => told.errors.push(error.to_string()),
+                | LiveEvent::ToolCallEnded {
+                    end:
+                        CallEnd::Closed {
+                            why: CallClosed::Session(error),
+                            ..
+                        },
+                    ..
+                } => told.errors.push(error.to_string()),
+                LiveEvent::ToolCallEnded {
+                    reply,
+                    call,
+                    end: CallEnd::Queued,
+                } => told.queued_calls.push((reply, call)),
+                LiveEvent::ToolCallEnded { .. } => {}
                 LiveEvent::ReplyStarted { reply } => told.began(reply),
                 LiveEvent::Ended(reason) => told.ended = Some(reason),
                 LiveEvent::PersonStopped
@@ -317,18 +359,8 @@ where
                 | LiveEvent::InputBacklog { .. }
                 | LiveEvent::NotTruncated { .. }
                 | LiveEvent::Accepted { .. }
-                | LiveEvent::Delegated { .. }
-                | LiveEvent::Decided { .. }
-                | LiveEvent::DecisionItemAdded { .. }
-                | LiveEvent::DecisionItemRemoved { .. }
                 | LiveEvent::Usage { .. }
-                | LiveEvent::Muted(_)
-                | LiveEvent::Described(_)
-                | LiveEvent::Backend { .. }
-                | LiveEvent::Transport(_)
-                | LiveEvent::Info { .. }
-                | LiveEvent::Resumable { .. }
-                | LiveEvent::GoAway { .. }
+                | LiveEvent::Native(_)
                 | LiveEvent::Raw(_) => {}
             }
         }
@@ -357,6 +389,11 @@ pub fn assert_two_turns_a_cut_and_a_tool(told: &Told) {
         "audio only of a reply that began and has not ended"
     );
     assert_eq!(told.tool_calls.len(), 1, "one tool call");
+    assert_eq!(told.answered_calls.len(), 1);
+    assert_eq!(
+        told.queued_calls, told.answered_calls,
+        "one queued result for the answered call"
+    );
     let answer = told.answer().expect("a reply said to its end");
     assert!(answer.0 > 1 && answer.2 > 0, "a later reply has audio");
     let said = answer.3.to_lowercase();
@@ -417,7 +454,7 @@ impl WebSocketClientExt for Wrong {
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> rig::http_client::Result<WebSocket> {
+    ) -> Result<WebSocket, rig::http_client::Error> {
         let query = request.uri().query().unwrap_or_default();
         let track = query.starts_with("track=");
         let mut socket = self.backend.connect(request, options).await?;
@@ -607,7 +644,7 @@ pub async fn pin_causes_and_needs<R: Future<Output = (usize, Option<CassetteErro
 
 /// Whether a turn ended its session. A failure names its step only: the
 /// record command keeps this output.
-fn said(turned: rig::session::Turn, step: &str) -> bool {
+fn said(turned: Result<std::ops::ControlFlow<()>, rig::ProviderError>, step: &str) -> bool {
     turned.unwrap_or_else(|_| panic!("{step}")).is_break()
 }
 
@@ -681,14 +718,20 @@ where
                 && let Poll::Ready(turned) = control.poll_turn(cx, &clock)
             {
                 over[0] = said(turned, "the channel's session failed");
-                events.extend(std::iter::from_fn(|| control.event()).map(|event| (false, event)));
+                events.extend(
+                    std::iter::from_fn(|| control.event())
+                        .map(|event| (false, event.into_common())),
+                );
                 return Poll::Ready((events, Vec::new()));
             }
             if let Some(Poll::Ready(turned)) = side.as_mut().map(|side| side.poll_turn(cx, &clock))
             {
                 let ended = said(turned, "the attached session failed");
                 let attached = side.as_mut().expect("polled");
-                events.extend(std::iter::from_fn(|| attached.event()).map(|event| (true, event)));
+                events.extend(
+                    std::iter::from_fn(|| attached.event())
+                        .map(|event| (true, event.into_common())),
+                );
                 if ended {
                     side = None;
                 }
@@ -746,44 +789,67 @@ where
             assert!(asked.is_ok(), "the close was refused");
         }
         let placed_now: Vec<_> = std::iter::from_fn(|| control.event())
-            .map(|event| (false, event))
+            .map(|event| (false, event.into_common()))
             .collect();
         for (attached, event) in events.into_iter().chain(placed_now) {
-            let mut ask = |cmd: LiveControl| {
+            let mut ask = |cmd: LiveControl<M::NativeControl>| {
                 let asked = control.control(now, cmd);
                 assert!(asked.is_ok(), "a request was refused");
             };
             match event {
                 LiveEvent::Ready { .. } if attached => {}
-                LiveEvent::Ready { session, model } => {
+                LiveEvent::Ready { session, model, .. } => {
                     (told.session, told.model) = (session, model);
                     microphone = frames("sea_story");
                     next_frame = Some(now + FRAME);
                     side = attach.take().and_then(|attach| attach(id.as_deref()));
                 }
                 LiveEvent::ToolCall {
+                    reply,
                     call,
                     name,
                     arguments,
-                    ..
                 } => {
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    let result = LiveControl::ToolResult { call, output };
+                    let key = (reply, call.clone());
                     // One owner answers: the attached session when there is one.
                     match (&mut side, attached) {
                         (Some(side), true) => {
+                            let result = LiveControl::ToolResult {
+                                reply,
+                                call,
+                                output,
+                            };
                             let asked = side.control(now, result);
                             assert!(asked.is_ok(), "the attached session refused the result");
                         }
-                        (None, false) => ask(result),
+                        (None, false) => ask(LiveControl::ToolResult {
+                            reply,
+                            call,
+                            output,
+                        }),
                         _ => continue,
                     }
+                    told.answered_calls.push(key);
                     told.tool_calls.push((name, arguments));
                     answered = true;
                 }
                 LiveEvent::Error(error)
                 | LiveEvent::Refused { error, .. }
-                | LiveEvent::DecisionFailed { error, .. } => told.errors.push(error.to_string()),
+                | LiveEvent::ToolCallEnded {
+                    end:
+                        CallEnd::Closed {
+                            why: CallClosed::Session(error),
+                            ..
+                        },
+                    ..
+                } => told.errors.push(error.to_string()),
+                LiveEvent::ToolCallEnded {
+                    reply,
+                    call,
+                    end: CallEnd::Queued,
+                } => told.queued_calls.push((reply, call)),
+                LiveEvent::ToolCallEnded { .. } => {}
                 // The attached session is told what the call's is: it is counted once.
                 _ if attached => {}
                 LiveEvent::Audio(chunk) => {
@@ -808,7 +874,7 @@ where
                         }
                     }
                 }
-                LiveEvent::PersonStarted => {
+                LiveEvent::PersonStarted { .. } => {
                     told.person_started += 1;
                     if barged && !std::mem::replace(&mut cut, true) {
                         ask(LiveControl::Cut {
@@ -829,8 +895,19 @@ where
                         }
                     }
                 }
-                LiveEvent::Heard(text) => told.heard.push_str(&text),
-                LiveEvent::Said { reply, text } => told.reply(reply).3.push_str(&text),
+                LiveEvent::Heard {
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => told.words((None, item, content_index), &text, done),
+                LiveEvent::Said {
+                    reply,
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => told.words((Some(reply), item, content_index), &text, done),
                 LiveEvent::Truncated { played, reply } => {
                     (told.truncated, told.truncated_of) = (Some(played), Some(reply));
                 }
@@ -841,23 +918,32 @@ where
                 | LiveEvent::InputBacklog { .. }
                 | LiveEvent::NotTruncated { .. }
                 | LiveEvent::Accepted { .. }
-                | LiveEvent::Delegated { .. }
-                | LiveEvent::Decided { .. }
-                | LiveEvent::DecisionItemAdded { .. }
-                | LiveEvent::DecisionItemRemoved { .. }
                 | LiveEvent::Usage { .. }
-                | LiveEvent::Muted(_)
-                | LiveEvent::Described(_)
-                | LiveEvent::Backend { .. }
-                | LiveEvent::Transport(_)
-                | LiveEvent::Info { .. }
-                | LiveEvent::ToolCallBatch { .. }
-                | LiveEvent::Resumable { .. }
-                | LiveEvent::GoAway { .. }
+                | LiveEvent::Native(_)
                 | LiveEvent::Raw(_) => {}
             }
         }
     }
     told.held = held(control.machine());
     told
+}
+
+#[test]
+fn a_late_final_replaces_only_its_own_reply_item_and_part() {
+    let mut told = Told::default();
+    let item = || Some("a".to_owned());
+    told.words((Some(1), item(), Some(0)), "he", false);
+    told.words((Some(1), item(), Some(0)), "lo", false);
+    told.words((Some(1), item(), Some(1)), "!", false);
+    told.words((Some(1), Some("b".into()), Some(0)), " Bye", false);
+    assert_eq!(told.reply(1).3, "helo! Bye");
+    told.reply(1).1 = Some(ReplyStatus::Completed);
+    told.words((Some(2), item(), Some(0)), "next", false);
+    for _ in 0..2 {
+        told.words((Some(1), item(), Some(0)), "hello", true);
+        assert_eq!(told.reply(1).3, "hello! Bye");
+    }
+    told.words((Some(1), item(), Some(1)), "", true);
+    assert_eq!(told.reply(1).3, "hello Bye");
+    assert_eq!(told.reply(2).3, "next");
 }

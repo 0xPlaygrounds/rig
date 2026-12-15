@@ -4,10 +4,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::lifecycle::{AgentDataItem, Agents};
-use super::spawn::{Brief, Defaulted, SpawnSubagent, TaskCall};
+use super::spawn::{Brief, SpawnSubagent, TaskCall};
 use super::{
-    Awaiting, Awaits, Lifecycle, ORIGIN, Peers, Request, SubagentDefaults, SubagentsPlugin,
-    Subtask, answered, refused,
+    Awaiting, Awaits, Lifecycle, ORIGIN, Peers, SubagentDefaults, SubagentsPlugin, Subtask,
+    answered, refused,
 };
 use rig_harness::prelude::*;
 
@@ -22,19 +22,26 @@ pub const MESSAGE: &str = "message";
 pub const WAIT: &str = "wait";
 
 const TASK_DESCRIPTION: &str = "Start a subagent: a new agent with a conversation of its own, \
-    which sees only `prompt` and `environment`, works with its tools in your working directory \
+    which sees only `prompt` and `environment`, works in your directory unless given `cwd`, \
     and reports back. It suits a large, separable part of a task that a brief can state, a second \
     opinion from another model, or a user's request for a subagent; a few reads, commands or \
-    edits are quicker done directly.\n\n\
-    The call returns at once with its id; its report, its final answer, arrives as a message \
+    edits are quicker done directly. Own the workflow. Split independent obligations, answer \
+    worker questions and integrate the results. Do not ask the user to manage workers. Prefer \
+    an installed workflow when it fits. For recurring work, write the policy as a native Rig \
+    plugin when authorized. Review it before activation. Keep one-off programs bounded. \
+    Bound fan-out. Check evidence against the actual inputs and callers, not a vote or a \
+    phrase in a report. On a gap seek a different observation. Reuse completed work; check \
+    uncertain effects before any retry. Report the result, what you verified and only the \
+    decisions or permissions you still need.\n\n\
+    Unless `join` is true, the call returns at once with its id; its report, its final answer, arrives as a message \
     headed with that id and the task title as soon as it is done. It may `message` you a question \
     meanwhile. With `peers`, the subagents you start are told each other's ids and can message and \
     wait for each other. Continue a subagent with `message`, not another `task`. Write `prompt` as \
     a full brief: the goal, what is known, where to look, and what to return. Put what it must \
     know of the environment and cannot see in `environment`: where the work is, how to reach other \
     machines (the exact command), what is missing locally. Do not give two subagents changes to \
-    the same files. Each `task` or `message` call is a request, answered by exactly one report: \
-    meanwhile keep working on what does not need it, or end your turn; call `wait` only when you \
+    the same files. One report can answer several requests to the same worker. Reports can arrive \
+    together. Keep working on what does not need them, or end your turn; call `wait` only when you \
     cannot go on without a report, and never poll. Never invent, simulate or paraphrase as fact \
     another agent's reply; if the requested interaction is not supported, say so before offering \
     an alternative.";
@@ -45,19 +52,19 @@ const MESSAGE_DESCRIPTION: &str = "Send `text` to an agent you can reach, by its
     next model call, even while it works, or starts on it when idle. To one of your subagents \
     or a peer it is a request, which its next final answer reports on. To an agent that asked \
     you something it is only a message, such as a question: your report to it is your final \
-    answer, when your turn ends. A refusal lists the agents you can reach.";
+    answer, when your turn ends. If a short id is ambiguous, use a listed full id.";
 
 const WAIT_DESCRIPTION: &str = "Wait, without ending your turn, until the agent `agent` sends \
-    you a message: its report, an answer, or a request of its own. Returns once it is here, at \
-    once when one came already, or when that agent ends its turn without one; the message \
-    comes right after. Waiting for an agent that is idle with nothing from you to read, or \
-    that waits for you, is refused.";
+    you a message. If it owes you no report, its turn ending also releases you. Do not wait \
+    for a report you already read. An idle agent with nothing to send and a wait that would \
+    create a cycle are refused. Use a full id if a short id is ambiguous.";
 
 /// What every subagent is told about its role, in a prompt section of its
 /// own after its parent's own system prompt.
 pub(super) const SUBAGENT_ROLE: &str = "You are a subagent. Your parent agent gave you the task \
     in the first message. Report to that agent, not to the user. State your assumptions. \
-    If blocked, use `message` to ask your parent and `wait` for its reply without ending your \
+    If your parent is blocked on your report, return blockers in your final answer. Otherwise, \
+    if blocked, use `message` to ask your parent and `wait` for its reply without ending your \
     turn. If you cannot use those tools, state the blocker in your final answer. A `message` call \
     is not your report. Your final answer ends your turn and reports the result. Keep it concise \
     and self-contained. Include findings, what you changed, and file paths. Address corrections \
@@ -92,17 +99,14 @@ pub(super) fn add(app: &mut App) {
 /// Says in `task`'s `model` and `tools` parameters what [`SubagentDefaults`]
 /// gives a call that names none, so the description stays true.
 fn describe_defaults(world: &mut World) {
-    let defaults = world.get_resource::<SubagentDefaults>().cloned();
-    let Some(SubagentDefaults { model, tools }) = defaults else {
-        return;
-    };
-    let model = model.map(|model| {
+    let defaults = world.resource::<SubagentDefaults>();
+    let model = defaults.model.as_ref().map(|model| {
         format!(
             "A catalog model as vendor/model for the subagent. {model} when absent \
              ([subagents] model)."
         )
     });
-    let tools = tools.map(|tools| {
+    let tools = defaults.tools.as_ref().map(|tools| {
         format!(
             "The tools the subagent may use, from yours, besides `message` and `wait`, which it \
              has whenever you do. When absent: {} ([subagents] tools), refused if you lack \
@@ -140,6 +144,14 @@ struct TaskArgs {
     /// The task in full: the goal, what is known, where to look and what to
     /// return. The subagent sees nothing else.
     prompt: String,
+    /// Hold the call for the final report instead of returning an id.
+    /// Only for self-contained work: you cannot answer questions meanwhile.
+    #[serde(default)]
+    join: bool,
+    /// For a joined program task, publicly declare up to 64 earlier report
+    /// handles from this run as inputs. Return JSON with handle and text.
+    /// Omit for a plain answer and no declaration.
+    public_inputs: Option<Vec<String>>,
     /// A catalog model as vendor/model for the subagent. Yours when absent.
     model: Option<String>,
     /// The subagent's reasoning setting, such as low or high. Yours when
@@ -149,6 +161,11 @@ struct TaskArgs {
     /// `wait`, which it has whenever you do. All of yours when absent; an
     /// empty list gives it no others.
     tools: Option<Vec<String>>,
+    /// Absolute path to an existing local directory, such as a separate Git
+    /// worktree. File tools stay inside it. Shell commands start there but
+    /// are not sandboxed. Omit to inherit. An assigned directory cannot be
+    /// changed by a nested task.
+    cwd: Option<String>,
     /// What the subagent must know of its environment that it cannot see:
     /// where the work is, how to reach other machines (the exact command),
     /// what is missing locally, such as a toolchain. Its own subagents get
@@ -205,15 +222,49 @@ fn on_task(
     me: Option<Res<PluginEntity<SubagentsPlugin>>>,
     defaults: Res<SubagentDefaults>,
     places: Query<&InReply>,
+    parents: Query<&ChildOf>,
+    runs: Query<&ForAgent, (With<ToolRequest>, Without<Outcome>)>,
+    reports: Query<(Entity, &super::join::Published)>,
+    mut decisions: Query<&mut Decision>,
     mut commands: Commands,
 ) {
     let args = &called.args;
+    if let Some(handles) = &args.public_inputs {
+        let run = parents
+            .get(called.call)
+            .ok()
+            .map(ChildOf::parent)
+            .filter(|run| {
+                args.join
+                    && handles.len() <= 64
+                    && runs.get(*run).is_ok_and(|of| of.0 == called.agent)
+            });
+        let inputs = run.and_then(|run| {
+            let workers = handles
+                .iter()
+                .map(|handle| {
+                    reports.iter().find_map(|(worker, receipt)| {
+                        (receipt.run == run && &receipt.request.0 == handle).then_some(worker)
+                    })
+                })
+                .collect::<Option<std::collections::BTreeSet<_>>>()?;
+            Some(super::join::Inputs { run, workers })
+        });
+        let Some(inputs) = inputs else {
+            if let Ok(mut decision) = decisions.get_mut(called.call) {
+                decision.decide(Decider::plugin(ORIGIN), refused("Expected a joined program task and up to 64 public report handles from this run.".into()));
+            }
+            return;
+        };
+        commands.entity(called.call).insert(inputs);
+    }
     let defaulted = (args.model.is_none() && defaults.model.is_some())
         || (args.tools.is_none() && defaults.tools.is_some());
     let request = SpawnSubagent {
         model: args.model.clone().or_else(|| defaults.model.clone()),
         effort: args.effort.clone(),
         tools: args.tools.clone().or_else(|| defaults.tools.clone()),
+        cwd: args.cwd.clone(),
         environment: args.environment.clone(),
         peers: args.peers,
         extra: args.extra.clone(),
@@ -223,12 +274,15 @@ fn on_task(
         request,
         ForAgent(called.agent),
         ChildOf(called.call),
-        TaskCall(request_of(&called, &places)),
+        TaskCall {
+            id: request_of(&called, &places),
+            defaulted,
+            join: args.join.then_some(called.call),
+        },
     ));
     if let Some(me) = me {
         spawned.insert(ProvidedBy(me.entity()));
     }
-    spawned.insert_if(Defaulted, || defaulted);
 }
 
 /// Sends each subagent started since it last ran its task, naming its
@@ -236,7 +290,7 @@ fn on_task(
 /// subagent's turn in the same frame. Peers briefed in an earlier frame,
 /// such as those of an earlier reply, learn of it by an Inform message.
 fn send_briefs(
-    briefs: Query<(Entity, &Brief, &SpawnedBy)>,
+    briefs: Query<(Entity, &Brief, &SpawnedBy, Option<&WorkDir>)>,
     families: Query<&Spawned>,
     peers: Query<(&AgentId, &AgentTitle, Has<Brief>), (With<Peers>, With<Subtask>)>,
     mut commands: Commands,
@@ -244,103 +298,99 @@ fn send_briefs(
     let named = |(id, title, _): (&AgentId, &AgentTitle, bool)| {
         format!("`{}` (\"{}\")", id.short(), title.0)
     };
-    for (child, Brief(brief), parent) in &briefs {
+    for (child, Brief(brief, _), parent, dir) in &briefs {
         let mut brief = brief.clone();
+        if let Some(dir) = dir {
+            let cwd = format!(
+                "\n\nYour working directory is {:?}. Use paths relative to it.",
+                dir.0
+            );
+            brief.message.text_mut().push_str(&cwd);
+        }
         if let Ok(me) = peers.get(child) {
-            let family = families
-                .get(parent.parent())
-                .into_iter()
-                .flat_map(|family| family.iter());
-            let siblings = family.filter(|&sibling| sibling != child);
-            let siblings: Vec<_> = siblings
-                .filter_map(|sibling| Some((sibling, peers.get(sibling).ok()?)))
-                .collect();
-            let names: Vec<String> = siblings.iter().map(|(_, peer)| named(*peer)).collect();
+            let family = families.relationship_sources::<Spawned>(parent.parent());
+            let mut names = Vec::new();
+            for sibling in family.filter(|&other| other != child) {
+                let Ok(peer) = peers.get(sibling) else {
+                    continue;
+                };
+                names.push(named(peer));
+                if !peer.2 {
+                    let text = format!("A new peer works beside you: {}.", named(me));
+                    let inform = Deliver::new(sibling, text, DeliveryMode::Inform);
+                    commands.trigger(inform.with_author(Author::plugin(ORIGIN)));
+                }
+            }
             if !names.is_empty() {
                 let peers = format!("\n\nYour peers, by id: {}.", names.join(", "));
                 brief.message.text_mut().push_str(&peers);
             }
-            for (sibling, _) in siblings.iter().filter(|(_, (.., briefing))| !briefing) {
-                let text = format!("A new peer works beside you: {}.", named(me));
-                let inform = Deliver::new(*sibling, text, DeliveryMode::Inform);
-                commands.trigger(inform.with_author(Author::plugin(ORIGIN)));
-            }
         }
-        commands.entity(child).remove::<Brief>();
+        // The incoming observer binds the brief even if its task call is gone.
         commands.trigger(brief);
+        commands.entity(child).remove::<Brief>();
     }
 }
 
-/// An agent a `message` or `wait` call can reach.
-struct Reachable {
-    entity: Entity,
-    id: AgentId,
-    title: Option<String>,
-    /// Whether the caller owes it a report: a message to it is no request.
-    owed: bool,
-}
-
-impl Reachable {
-    /// Its short id and task title, such as `1a2b3c4d` ("Fix the parser").
-    fn named(&self) -> String {
-        let title = self.title.as_ref().map(|title| format!(" (\"{title}\")"));
-        let owed = if self.owed {
+impl AgentDataItem<'_, '_> {
+    fn named(&self, owed: bool) -> String {
+        let title = self
+            .title
+            .filter(|_| self.subtask)
+            .map(|t| format!(" (\"{}\")", t.0));
+        let role = if owed {
             " (waiting for your report)"
         } else {
             ""
         };
-        format!("`{}`{}{owed}", self.id.short(), title.unwrap_or_default())
+        format!("`{}`{}{role}", self.id.short(), title.unwrap_or_default())
     }
 }
 
-impl Agents<'_, '_> {
+impl<'w, 's> Agents<'w, 's> {
     /// The agent `wanted` names, by id or short id, among those `caller`
     /// can reach: the agents it owes a report, its subagents, and its
     /// siblings when both have [`Peers`]. Else a refusal that lists them.
-    fn reachable(&self, caller: Entity, wanted: &str) -> Result<Reachable, String> {
+    fn reachable(
+        &self,
+        caller: Entity,
+        wanted: &str,
+    ) -> Result<(AgentDataItem<'w, 's>, bool), String> {
         let Ok(me) = self.agents.get(caller) else {
             return Err("You are not an agent that can reach others.".to_owned());
         };
-        let askers = self
-            .askers(caller)
-            .into_iter()
-            .map(|(asker, _)| (asker, true));
-        let (spawned, parent) = (me.children, me.parent);
-        // Its subagents, not the helpers plugins spawned for it.
-        let children = spawned.into_iter().flat_map(|spawned| spawned.iter());
-        let children = children.filter(|&child| self.agents.get(child).is_ok_and(|a| a.subtask));
-        let peer = |agent: &AgentDataItem| {
-            agent.peers && agent.parent.map(SpawnedBy::parent) == parent.map(SpawnedBy::parent)
+        let parent = me.parent.map(SpawnedBy::parent);
+        let reach = || {
+            self.agents.iter_inner().filter_map(|agent| {
+                let by = agent.parent.map(SpawnedBy::parent);
+                let child = agent.subtask && by == Some(caller);
+                let peer = me.peers
+                    && agent.peers
+                    && agent.entity != caller
+                    && by.is_some()
+                    && by == parent;
+                let owed = self.last(agent.entity, me.id).is_some();
+                (owed || child || peer).then_some((agent, owed))
+            })
         };
-        let siblings = self
-            .agents
-            .iter()
-            .filter(|agent| me.peers && agent.entity != caller && peer(agent));
-        let siblings = siblings.map(|sibling| sibling.entity);
-        let mut reach: Vec<Reachable> = Vec::new();
-        for (entity, owed) in askers.chain(children.chain(siblings).map(|agent| (agent, false))) {
-            if let Ok(agent) = self.agents.get(entity)
-                && !reach.iter().any(|reachable| reachable.entity == entity)
-            {
-                reach.push(Reachable {
-                    entity,
-                    id: agent.id.clone(),
-                    title: agent
-                        .title
-                        .filter(|_| agent.subtask)
-                        .map(|title| title.0.clone()),
-                    owed,
-                });
-            }
-        }
         let wanted = wanted.trim();
-        if let Some(at) = reach
-            .iter()
-            .position(|r| r.id.0 == wanted || r.id.short() == wanted)
-        {
-            return Ok(reach.swap_remove(at));
+        let candidates = reach()
+            .filter(|(agent, _)| agent.id.0 == wanted || agent.id.short() == wanted)
+            .map(|(agent, owed)| {
+                let id = agent.id;
+                ((agent, owed), id)
+            });
+        match crate::agent_picker::resolve(wanted, candidates) {
+            Ok(Some(target)) => return Ok(target),
+            Err(ids) => {
+                return Err(format!(
+                    "`{wanted}` is ambiguous. Choose one of: {}.",
+                    ids.join(", ")
+                ));
+            }
+            Ok(None) => {}
         }
-        let named: Vec<String> = reach.iter().map(Reachable::named).collect();
+        let named: Vec<String> = reach().map(|(a, owed)| a.named(owed)).collect();
         let named = match (named.is_empty(), me.peers) {
             (false, _) => named.join(", "),
             (true, false) => "none".to_owned(),
@@ -358,18 +408,23 @@ impl Agents<'_, '_> {
     /// agent the caller owes, as a message; to any other, as a new request,
     /// unless that agent waits on the caller's own report and not for this
     /// message.
-    fn send(&mut self, called: &ToolCalled<MessageArgs>, target: Reachable) -> Outcome {
+    fn send(
+        &mut self,
+        called: &ToolCalled<MessageArgs>,
+        target: AgentDataItem,
+        owed: bool,
+    ) -> Outcome {
         let (caller, text) = (called.agent, called.args.text.trim());
-        let waiting = !self.wait_calls(target.entity, caller).is_empty();
-        let busy = self.agents.get(target.entity).is_ok_and(|agent| agent.busy);
+        let waiting = self.waits_for(target.entity, caller);
+        let busy = target.busy;
         let said = match (waiting, busy) {
             (true, _) => "now; it was waiting for you.",
             (false, true) => "to read with its next step.",
             (false, false) => "to work on in the background.",
         };
-        let request = if target.owed {
+        let request = if owed {
             None
-        } else if !waiting && self.reaches(target.entity, caller, true) {
+        } else if self.reaches(target.entity, caller, true) {
             return refused(format!(
                 "`{}` is waiting for your report, so it cannot be asked, and nothing was sent. \
                  Put what you would ask or tell it in your answer.",
@@ -377,18 +432,16 @@ impl Agents<'_, '_> {
             ));
         } else {
             let request = request_of(called, &self.places);
-            let asked = Request {
-                id: request.clone(),
-                to: target.id.clone(),
-            };
-            let mut entity = self.commands.entity(caller);
-            let mut open = entity.entry::<Awaiting>();
-            open.or_default().and_modify(|mut open| open.0.push(asked));
             if !busy {
                 let effect = EffectParent(called.effect);
                 self.commands.entity(target.entity).insert(effect);
             }
-            Some(request)
+            Some(Awaiting::ask(
+                &mut self.commands,
+                caller,
+                target.id,
+                request,
+            ))
         };
         let report = match request {
             Some(_) => "",
@@ -397,42 +450,8 @@ impl Agents<'_, '_> {
         let author = Author::agent(called.agent_id.clone(), request);
         let message = Deliver::new(target.entity, text, DeliveryMode::Steer);
         self.commands.trigger(message.with_author(author));
-        answered(format!("Sent to {} {said}{report}", target.named()))
+        answered(format!("Sent to {} {said}{report}", target.named(owed)))
     }
-
-    /// Whether a message from `from` came to `agent` that its model has
-    /// not read yet. An accepted one goes with its next model call even if
-    /// it was to wait for the end of its turn.
-    fn came(&mut self, agent: Entity, from: &AgentId) -> Arrival {
-        let mut came = Arrival::Nothing;
-        for (mut sent, to, accepted) in &mut self.inboxes {
-            if to.0 != agent || sent.author.from.as_deref() != Some(from.0.as_str()) {
-                continue;
-            }
-            let this = if accepted {
-                Arrival::Accepted
-            } else {
-                Arrival::OnItsWay
-            };
-            came = came.max(this);
-            if accepted && sent.mode == DeliveryMode::Queue {
-                sent.mode = DeliveryMode::Steer;
-            }
-        }
-        came
-    }
-}
-
-/// How far a message from one agent to another got, as [`Agents::came`]
-/// says.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Arrival {
-    /// None came.
-    Nothing,
-    /// One is on its way.
-    OnItsWay,
-    /// One was accepted.
-    Accepted,
 }
 
 /// Sends a `message` call's text to an agent the caller can reach, as
@@ -443,7 +462,7 @@ fn on_message(called: On<ToolCalled<MessageArgs>>, mut agents: Agents) {
         Ok(_) if called.args.text.trim().is_empty() => {
             refused("`text` must not be empty. Nothing was sent.".to_owned())
         }
-        Ok(target) => agents.send(&called, target),
+        Ok((target, owed)) => agents.send(&called, target, owed),
     };
     agents.answer(called.call, output);
 }
@@ -455,7 +474,7 @@ fn on_message(called: On<ToolCalled<MessageArgs>>, mut agents: Agents) {
 /// it waits on the caller.
 fn on_wait(called: On<ToolCalled<WaitArgs>>, mut agents: Agents) {
     let (call, caller) = (called.call, called.agent);
-    let target = match agents.reachable(caller, &called.args.agent) {
+    let (target, _) = match agents.reachable(caller, &called.args.agent) {
         Ok(target) => target,
         Err(why) => {
             agents.answer(call, refused(why));
@@ -463,31 +482,30 @@ fn on_wait(called: On<ToolCalled<WaitArgs>>, mut agents: Agents) {
         }
     };
     let short = target.id.short();
-    let Ok(agent) = agents.agents.get(target.entity) else {
-        return;
-    };
-    let busy = agent.busy;
+    // Incoming mail answers this wait. Outgoing mail only releases a
+    // direct wait of the recipient, not a dependency through other agents.
+    let coming = agents.on_its_way(caller, target.id, None);
     let parked = matches!(
-        agent.lifecycle,
+        target.lifecycle,
         Some(Lifecycle::Working | Lifecycle::WaitingOn(_))
     );
-    // A message of the caller's it has yet to read starts or steers its
-    // turn, and ends a wait of its for the caller.
-    let asked = agents.on_its_way(target.entity, &called.agent_id);
-    let output = match agents.came(caller, &target.id) {
-        Arrival::Accepted => answered(format!("`{short}` sent you a message; it follows.")),
-        Arrival::Nothing if !busy && !parked && !asked => refused(format!(
+    let output = if coming && agents.steer(caller, target.id) {
+        answered(format!("`{short}` sent you a message; it follows."))
+    } else if !coming
+        && !target.busy
+        && !parked
+        && !agents.on_its_way(target.entity, &called.agent_id, None)
+    {
+        refused(format!(
             "`{short}` is idle, so nothing will come from it; `message` it."
-        )),
-        // A turn that runs ends, which ends the wait; an agent whose turn
-        // ended waits for the reports it is owed.
-        Arrival::Nothing if !asked && agents.reaches(target.entity, caller, !busy) => refused(
-            format!("`{short}` is waiting for you, so waiting for it would never end."),
-        ),
-        Arrival::OnItsWay | Arrival::Nothing => {
-            agents.commands.entity(call).insert(Awaits(target.entity));
-            return;
-        }
+        ))
+    } else if !coming && agents.reaches(target.entity, caller, false) {
+        refused(format!(
+            "`{short}` is waiting for you, so waiting for it would never end."
+        ))
+    } else {
+        agents.commands.entity(call).insert(Awaits(target.entity));
+        return;
     };
     agents.answer(call, output);
 }

@@ -46,12 +46,8 @@ pub struct GenerateContentChunk(pub Map<String, Value>);
 /// the reply ends.
 #[derive(Debug, Default)]
 pub struct GenerateContentDecoder {
-    /// The latest `finishReason`.
-    finish: Option<String>,
-    /// The latest `usageMetadata`, as Gemini sent it.
-    usage: Option<Value>,
-    model_version: Option<String>,
-    response_id: Option<String>,
+    /// Last reported metadata, including intermediate hosted-tool stops.
+    finish: Finish,
     /// The text or thought run later parts continue, and whether it is
     /// thought.
     open: Option<(usize, bool)>,
@@ -61,13 +57,13 @@ pub struct GenerateContentDecoder {
     last: Option<usize>,
     /// A signature sent alone before any block, which the next block takes.
     signature: Option<String>,
-    /// The answer text written so far, which grounding segments cite.
-    answer: grounding::AnswerText,
+    /// Wire indices of the answer blocks, in the order the fold holds them.
+    answer: Vec<usize>,
+    /// Bytes already written to the open text block.
+    offset: usize,
     /// The text block and byte offset in it of each part of the latest
     /// chunk; `None` for a part that is not answer text.
     placed: Vec<Option<(usize, usize)>>,
-    /// Where the part being written put its text.
-    placement: Option<(usize, usize)>,
     /// The latest `groundingMetadata`'s citations, by block.
     grounding: Vec<(usize, WireCitation)>,
     /// How many chunks carried parts: a reply over more than one counts a
@@ -95,38 +91,36 @@ impl Decoder<Completion> for GenerateContentDecoder {
 
     fn decode(
         &mut self,
-        GenerateContentChunk(data): GenerateContentChunk,
+        GenerateContentChunk(mut data): GenerateContentChunk,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        let mut data = Value::Object(data);
-        // The parts move into their blocks; the rest of the chunk is read
-        // in place.
-        let parts = data
-            .pointer_mut("/candidates/0/content/parts")
-            .map(Value::take);
         // Gemini repeats both on every chunk. Record a value when it changes:
         // every span record counts against the exporter's attribute limit.
-        if let Some(id) = data.str("responseId").filter(|id| !id.is_empty())
-            && self.response_id.as_deref() != Some(id)
-        {
-            out.note(Note::Record("gen_ai.response.id", id.to_owned()));
-            self.response_id = Some(id.to_owned());
+        for (field, note, held) in [
+            (
+                "responseId",
+                "gen_ai.response.id",
+                &mut self.finish.response_id,
+            ),
+            (
+                "modelVersion",
+                "gen_ai.response.model",
+                &mut self.finish.model,
+            ),
+        ] {
+            if let Some(Value::String(value)) = data.get_mut(field)
+                && !value.is_empty()
+                && held.as_deref() != Some(value.as_str())
+            {
+                out.note(Note::Record(note, value.clone()));
+                *held = Some(std::mem::take(value));
+            }
         }
-        if let Some(model) = data.str("modelVersion").filter(|model| !model.is_empty())
-            && self.model_version.as_deref() != Some(model)
-        {
-            out.note(Note::Record("gen_ai.response.model", model.to_owned()));
-            self.model_version = Some(model.to_owned());
+        if let Some(usage) = data.get("usageMetadata").filter(|value| value.is_object()) {
+            self.finish.usage = usage_of(usage);
+            out.usage(self.finish.usage);
         }
-        if let Some(usage) = data
-            .get_mut("usageMetadata")
-            .filter(|usage| usage.is_object())
-        {
-            let usage = usage.take();
-            out.usage(usage_of(&usage));
-            self.usage = Some(usage);
-        }
-        if let Some(error) = data.at("/error") {
+        if let Some(error) = data.get("error").filter(|error| !error.is_null()) {
             // An in-band failure is a provider error, not a truncation.
             let body = serde_json::json!({ "error": error }).to_string();
             return Err(ProviderError::from_provider_body(body));
@@ -136,28 +130,30 @@ impl Decoder<Completion> for GenerateContentDecoder {
         }
         // The candidates, their content and its parts hold every block and
         // the finish, so a wrongly typed one fails the reply.
-        let candidate = match data
-            .get("candidates")
-            .map(|candidates| (candidates, candidates.get(0)))
-        {
-            None | Some((Value::Null, _) | (Value::Array(_), None)) => return Ok(Flow::More),
-            Some((Value::Array(_), Some(candidate @ Value::Object(_)))) => candidate,
-            Some((Value::Array(_), Some(_))) => {
-                return Err(malformed("a candidate that is not an object"));
-            }
+        let candidate = match data.get_mut("candidates") {
+            None | Some(Value::Null) => return Ok(Flow::More),
+            Some(Value::Array(candidates)) => match candidates.first_mut() {
+                None => return Ok(Flow::More),
+                Some(Value::Object(candidate)) => candidate,
+                Some(_) => return Err(malformed("a candidate that is not an object")),
+            },
             Some(_) => return Err(malformed("candidates that are not a list")),
         };
         // Last one wins: an intermediate `finishReason` is superseded by the
         // reason the turn actually ended on. Proto3 JSON spells an enum
         // value its schema does not know as its number.
         match candidate.get("finishReason") {
-            Some(Value::String(name)) => self.finish = Some(name.clone()),
-            Some(Value::Number(number)) => self.finish = Some(format!("FINISH_REASON_{number}")),
+            Some(Value::String(name)) => self.finish.reason = Some(map_google_finish_reason(name)),
+            Some(Value::Number(number)) => {
+                self.finish.reason = Some(crate::completion::FinishReason::Other(format!(
+                    "FINISH_REASON_{number}"
+                )))
+            }
             _ => {}
         }
-        let parts = match candidate.get("content") {
+        let parts = match candidate.get_mut("content") {
             None | Some(Value::Null) => None,
-            Some(Value::Object(_)) => parts,
+            Some(Value::Object(content)) => content.get_mut("parts").map(Value::take),
             Some(_) => return Err(malformed("candidate content that is not an object")),
         };
         match parts {
@@ -166,25 +162,27 @@ impl Decoder<Completion> for GenerateContentDecoder {
                 self.chunks += 1;
                 self.placed.clear();
                 for part in parts {
-                    self.part(part, &mut out)?;
-                    self.placed.push(self.placement.take());
+                    let placement = self.part(part, &mut out)?;
+                    self.placed.push(placement);
                 }
             }
             Some(_) => return Err(malformed("candidate parts that are not a list")),
         }
         // Each chunk restates the grounding whole; recitation sources add up.
+        let answer = grounding::AnswerText {
+            indices: &self.answer,
+            out: &out,
+        };
         if let Some(metadata) = candidate.get("groundingMetadata") {
-            self.grounding =
-                grounding::grounding(metadata, &self.placed, &self.answer, self.chunks > 1);
+            self.grounding = grounding::grounding(metadata, &self.placed, &answer, self.chunks > 1);
         }
         if let Some(metadata) = candidate.get("citationMetadata") {
-            let recitations = grounding::recitations(metadata, &self.answer);
+            let recitations = grounding::recitations(metadata, &answer);
             self.recitations.extend(recitations);
         }
         // A failure is final: nothing after it is read.
         use crate::completion::FinishReason::{Length, Stop};
-        let reason = self.finish.as_deref().map(map_google_finish_reason);
-        match (reason, candidate.get("finishReason")) {
+        match (&self.finish.reason, candidate.get("finishReason")) {
             (None | Some(Stop | Length), _) | (_, None) => Ok(Flow::More),
             _ => self.end(out),
         }
@@ -223,9 +221,9 @@ impl GenerateContentDecoder {
     /// End the reply on the finish reason the candidate holds. Without one
     /// the reply did not end.
     fn end(&mut self, mut out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
-        let Some(reason) = self.finish.take() else {
+        if self.finish.reason.is_none() {
             return Err(ProviderError::Truncated);
-        };
+        }
         self.close(&mut out)?;
         let citations = std::mem::take(&mut self.grounding)
             .into_iter()
@@ -233,16 +231,7 @@ impl GenerateContentDecoder {
         for (index, citation) in citations {
             out.cite(index, citation);
         }
-        let usage = self.usage.as_ref().map(usage_of).unwrap_or_default();
-        let model = self.model_version.take();
-        let response_id = self.response_id.take();
-        Ok(out.end(Finish {
-            usage,
-            reason: Some(map_google_finish_reason(&reason)),
-            response_id,
-            model,
-            ..Finish::default()
-        }))
+        Ok(out.end(std::mem::take(&mut self.finish)))
     }
 
     /// Finish the open text or thought run: Gemini states each part whole.
@@ -261,7 +250,7 @@ impl GenerateContentDecoder {
         item: Value,
         text: &str,
         out: &mut Out<'_, Completion>,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<Option<(usize, usize)>, ProviderError> {
         self.close(out)?;
         let index = out.fresh_index();
         let mut item = item;
@@ -272,19 +261,22 @@ impl GenerateContentDecoder {
         }
         self.last = Some(index);
         self.signed = signature(&item).is_some();
-        if matches!(block, Block::Text) {
-            self.answer.open(index, text);
-            self.placement = Some((index, 0));
-        }
         let run = match &block {
-            Block::Text => Some(false),
-            Block::Reasoning { .. } => Some(true),
+            Block::Text => {
+                self.answer.push(index);
+                self.offset = text.len();
+                Some((index, false))
+            }
+            Block::Reasoning { .. } => Some((index, true)),
             _ => None,
         };
         out.open(index, block, item)?;
         out.push(index, text)?;
-        self.open = run.map(|thought| (index, thought));
-        self.open.map_or_else(|| out.finish(index), |_| Ok(()))
+        self.open = run;
+        if run.is_none() {
+            out.finish(index)?;
+        }
+        Ok(matches!(run, Some((_, false))).then_some((index, 0)))
     }
 
     /// Write one part of the candidate's content. A part this decoder does
@@ -292,7 +284,11 @@ impl GenerateContentDecoder {
     /// is not an object, is kept as one that does not. A signature alone
     /// joins the block before it, as Gemini attaches it to the part before,
     /// or the next block when it comes first.
-    fn part(&mut self, part: Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
+    fn part(
+        &mut self,
+        part: Value,
+        out: &mut Out<'_, Completion>,
+    ) -> Result<Option<(usize, usize)>, ProviderError> {
         let Value::Object(fields) = &part else {
             return self.open(Block::Opaque { replay: false }, part, "", out);
         };
@@ -301,18 +297,20 @@ impl GenerateContentDecoder {
         if let Some(text) = part.str("text") {
             // An empty part without a signature carries nothing.
             if text.is_empty() && signature.is_none() {
-                return Ok(());
+                return Ok(None);
             }
             // A second signed part starts a block of its own, so each
             // signature stays with the part that carried it.
             return match self.open {
                 Some((index, kind)) if kind == thought && !(self.signed && signature.is_some()) => {
                     self.signed |= signature.is_some();
+                    let placement = (!thought).then_some((index, self.offset));
                     if !thought {
-                        self.placement = self.answer.push(index, text).map(|at| (index, at));
+                        self.offset += text.len();
                     }
                     out.push(index, text)?;
-                    out.edit(index, |item| merge_part(item, &part))
+                    out.edit(index, |item| merge_part(item, &part))?;
+                    Ok(placement)
                 }
                 _ => {
                     let block = match thought {
@@ -331,7 +329,7 @@ impl GenerateContentDecoder {
                 out.note(Note::Warn(
                     "Gemini sent a function call without a name; nothing can answer it",
                 ));
-                return Ok(());
+                return Ok(None);
             };
             // Proto3 JSON leaves out an empty `args` Struct.
             let args = call
@@ -341,10 +339,11 @@ impl GenerateContentDecoder {
             return self.open(Block::Call { id, name }, part, &args, out);
         }
         if !thought
-            && let (Some(mime_type), Some(data)) =
-                (part.at("/inlineData/mimeType"), part.at("/inlineData/data"))
-            && let (Some(mime_type), Some(data)) = (mime_type.as_str(), data.as_str())
-            && let Some(media_type) = ImageMediaType::from_mime_type(mime_type)
+            && let Some(blob) = part.get("inlineData")
+            && let Some(data) = blob.str("data")
+            && let Some(media_type) = blob
+                .str("mimeType")
+                .and_then(ImageMediaType::from_mime_type)
         {
             let image = Image {
                 data: DocumentSourceKind::Base64(data.to_owned()),
@@ -356,15 +355,16 @@ impl GenerateContentDecoder {
         }
         let data = !is_bare(fields);
         if !data && let Some(signature) = signature {
-            let Some(index) = self.open.map(|(index, _)| index).or(self.last) else {
+            let Some(index) = self.last else {
                 self.signature = Some(signature.to_owned());
-                return Ok(());
+                return Ok(None);
             };
-            return out.edit(index, |item| {
+            out.edit(index, |item| {
                 if let Some(item) = item.as_object_mut() {
                     item.insert("thoughtSignature".to_owned(), Value::from(signature));
                 }
-            });
+            })?;
+            return Ok(None);
         }
         self.open(Block::Opaque { replay: data }, part, "", out)
     }

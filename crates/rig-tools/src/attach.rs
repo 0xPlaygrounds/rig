@@ -76,33 +76,19 @@ impl<'a> Reference<'a> {
     /// The references in `text`, in order. A quote that is not closed
     /// runs to the end of the text.
     pub fn parse(text: &'a str) -> impl Iterator<Item = Reference<'a>> {
-        let mut from = 0;
-        std::iter::from_fn(move || {
-            loop {
-                let (mut found, _) = next_token(text, from)?;
-                from = found.span.end;
-                if let (false, &Cow::Borrowed(word)) = (found.quoted, &found.path) {
-                    found.path = Cow::Borrowed(word.trim_end_matches(TRAILING));
-                    found.span.end = found.span.start + 1 + found.path.len();
-                }
-                if !found.path.is_empty() {
-                    return Some(found);
-                }
+        tokens(text).filter_map(|(mut found, _)| {
+            if let (false, &Cow::Borrowed(word)) = (found.quoted, &found.path) {
+                found.path = Cow::Borrowed(word.trim_end_matches(TRAILING));
+                found.span.end = found.span.start + 1 + found.path.len();
             }
+            (!found.path.is_empty()).then_some(found)
         })
     }
 
     /// The reference being typed at the end of `text`, for completion: an
     /// unquoted one with its punctuation, or a quoted one not yet closed.
     pub fn typing(text: &'a str) -> Option<Reference<'a>> {
-        let mut from = 0;
-        loop {
-            let (found, open) = next_token(text, from)?;
-            from = found.span.end;
-            if open || (!found.quoted && from == text.len()) {
-                return Some(found);
-            }
-        }
+        tokens(text).find_map(|(found, open)| open.then_some(found))
     }
 
     /// `path` written as a reference: `@path`, quoted when it is empty,
@@ -149,57 +135,44 @@ fn next_start(text: &str, from: usize) -> Option<usize> {
         })
 }
 
-/// The reference whose `@` comes next in `text`, from byte `from` on, as
-/// written: unquoted, its path with any punctuation; and whether it is a
-/// quote that no quote closes, which runs to the end of the text.
-fn next_token(text: &str, from: usize) -> Option<(Reference<'_>, bool)> {
-    let at = next_start(text, from)?;
-    let after = text.get(at + 1..)?;
-    let (path, end, open) = match after.strip_prefix('"') {
-        Some(rest) => match quoted(rest) {
-            Some((path, len)) => (path, at + 2 + len, Some(false)),
-            None => (unclosed(rest), text.len(), Some(true)),
-        },
-        None => {
-            let word = after.split(char::is_whitespace).next().unwrap_or_default();
-            (Cow::Borrowed(word), at + 1 + word.len(), None)
-        }
-    };
-    let quoted = open.is_some();
-    Some((
-        Reference {
-            span: at..end,
-            path,
-            quoted,
-        },
-        open == Some(true),
-    ))
-}
-
-/// The quoted path at the start of `rest`, the text after an opening
-/// quote, with `""` read as `"`, and its length with the closing quote;
-/// `None` when no quote closes it.
-fn quoted(rest: &str) -> Option<(Cow<'_, str>, usize)> {
-    let mut at = 0;
-    loop {
-        let close = at + rest.get(at..)?.find('"')?;
-        if rest.get(close + 1..)?.starts_with('"') {
-            at = close + 2;
-            continue;
-        }
-        let inside = rest.get(..close)?;
-        let path = match inside.contains("\"\"") {
-            true => Cow::Owned(inside.replace("\"\"", "\"")),
-            false => Cow::Borrowed(inside),
+/// References as written, before trimming punctuation, and whether the
+/// cursor at the end of `text` is still inside the reference.
+fn tokens(text: &str) -> impl Iterator<Item = (Reference<'_>, bool)> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = next_start(text, from)?;
+        let after = text.get(at + 1..)?;
+        let quoted = after.strip_prefix('"');
+        let (path, open) = if let Some(rest) = quoted {
+            // Skip doubled quotes, which spell a literal quote in the path.
+            let mut quotes = rest.match_indices('"').peekable();
+            let mut end = None;
+            while let Some((pos, _)) = quotes.next() {
+                if quotes.next_if(|(next, _)| *next == pos + 1).is_none() {
+                    end = Some(pos);
+                    break;
+                }
+            }
+            let inside = rest.get(..end.unwrap_or(rest.len()))?;
+            from = at + 2 + inside.len() + usize::from(end.is_some());
+            let path = if end.is_none() || inside.contains('"') {
+                Cow::Owned(inside.replace("\"\"", "\""))
+            } else {
+                Cow::Borrowed(inside)
+            };
+            (path, end.is_none())
+        } else {
+            let word = after.split(char::is_whitespace).next()?;
+            from = at + 1 + word.len();
+            (Cow::Borrowed(word), from == text.len())
         };
-        return Some((path, close + 1));
-    }
-}
-
-/// The path of a quote that is not closed: all of `rest`, with `""` read
-/// as `"`.
-fn unclosed(rest: &str) -> Cow<'_, str> {
-    Cow::Owned(rest.replace("\"\"", "\""))
+        let reference = Reference {
+            span: at..from,
+            path,
+            quoted: quoted.is_some(),
+        };
+        Some((reference, open))
+    })
 }
 
 /// What a message's `@path` references came to.
@@ -261,35 +234,31 @@ pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attach
         let named = &*reference.path;
         let label = reference.label(base, workspace);
         let path = workspace.resolve(Some(base), named);
-        let warn = is_path_reference(named);
-        // A look that failed, such as under a directory that may not be
-        // searched, is never taken for nothing there.
-        match workspace.stat(&path) {
-            Ok(Stat::File { .. }) => {}
-            Ok(Stat::Missing) if warn => {
+        let read = match workspace.stat(&path) {
+            Ok(Stat::File { .. }) => {
+                if seen.contains(&path) {
+                    continue;
+                }
+                let read = if is_image_path(Path::new(named)) {
+                    read_image(workspace, &path)
+                } else {
+                    read_file(workspace, &path, &label)
+                };
+                seen.push(path);
+                read
+            }
+            _ if !is_path_reference(named) => continue,
+            Ok(Stat::Dir | Stat::Other) => Err("it is not a file".to_owned()),
+            Ok(Stat::Missing) => {
                 let missing = format!("{}: no such file", Reference::format(named));
                 attached.not_attached(true, &label, missing);
                 continue;
             }
-            Ok(Stat::Dir | Stat::Other) if warn => {
-                let note = format!("{label} is not attached: it is not a file.");
-                attached.not_attached(false, &label, note);
-                continue;
-            }
-            Err(failure) if warn => {
+            Err(failure) => {
                 let failed = format!("could not read {label}: {failure}");
                 attached.not_attached(true, &label, failed);
                 continue;
             }
-            Ok(Stat::Missing | Stat::Dir | Stat::Other) | Err(_) => continue,
-        }
-        if seen.contains(&path) {
-            continue;
-        }
-        let read = if is_image_path(Path::new(named)) {
-            read_image(workspace, &path)
-        } else {
-            read_file(workspace, &path, &label)
         };
         match read {
             Ok(content) => attached.files.push((label, content)),
@@ -298,7 +267,6 @@ pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attach
                 attached.not_attached(false, &label, note);
             }
         }
-        seen.push(path);
     }
     attached
 }

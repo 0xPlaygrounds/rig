@@ -28,18 +28,19 @@ fn index_with_filter_fields_selects_its_vector_field() -> anyhow::Result<()> {
 }
 
 /// A search's `$vectorSearch` stage body, and all its stages.
-type Searched = anyhow::Result<(Document, Vec<Document>)>;
-
-fn searched(params: SearchParams, threshold: Option<f64>) -> Searched {
-    let mut request = VectorSearchRequest::builder().query("q").samples(3);
-    request = request.filter(MongoDbSearchFilter::eq("tenant", "a".into()));
+fn searched(
+    params: SearchParams,
+    threshold: Option<f64>,
+) -> anyhow::Result<(Document, Vec<Document>)> {
+    let mut request = VectorSearchRequest::new("q", 3);
+    request = request.with_filter(MongoDbSearchFilter::eq("tenant", "a".into()));
     if let Some(threshold) = threshold {
-        request = request.threshold(threshold);
+        request = request.with_threshold(threshold);
     }
     let project = doc! { "$project": { "features": 0 } };
-    let (search, request) = (("idx", "features"), request.build());
+    let search = ("idx", "features");
     let bounds = search_bounds(&params, request.samples())?;
-    let stages = search_pipeline(search, bounds, vec![0.5], &request, project);
+    let stages = search_pipeline(search, bounds, vec![0.5], request, project);
     let search = stages.first().context("no stages")?;
     Ok((search.get_document("$vectorSearch")?.clone(), stages))
 }

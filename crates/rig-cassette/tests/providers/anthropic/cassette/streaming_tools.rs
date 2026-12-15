@@ -2,10 +2,12 @@
 
 use rig::message::AssistantContent;
 use rig::streaming::Item;
+use rig::wasm_compat::WasmBoxedStream;
 use rig_cassette::agent::AgentReplayExt;
 
 use futures::StreamExt;
-use rig::agent::{MultiTurnStreamItem, StreamingResult};
+use rig::agent::MultiTurnStreamItem;
+use rig::completion::PromptError;
 use rig::message::{CallId, Message, UserContent};
 use rig::providers::anthropic;
 use rig::streaming::StreamEvent;
@@ -105,7 +107,7 @@ struct ConcurrentToolObservation {
 }
 
 async fn collect_concurrent_tool_observation(
-    stream: &mut StreamingResult,
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
 ) -> ConcurrentToolObservation {
     let mut observation = ConcurrentToolObservation::default();
     let mut tool_names_by_id = HashMap::new();
@@ -245,7 +247,7 @@ async fn streaming_tools_effect_log_is_the_golden_fixture() {
                     .preamble(STREAMING_TOOLS_PREAMBLE)
                     .tool(Adder)
                     .tool(Subtract)
-                    .default_max_turns(2)
+                    .max_turns(2)
                     .record_to(recorder.clone())
                     .build();
             let mut stream = agent.prompt(STREAMING_TOOLS_PROMPT).stream();

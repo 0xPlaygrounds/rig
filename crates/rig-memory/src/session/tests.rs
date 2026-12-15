@@ -138,7 +138,8 @@ fn a_halted_reset_naming_a_blob_reads_halted() -> Result<(), Box<dyn std::error:
         )],
     };
     let put = &mut |name: String, bytes: Vec<u8>| crate::blobs::put_blob(&*store, &name, &bytes);
-    let stored = crate::blobs::store_images_with(&image, put)?.into_owned();
+    let mut stored = image.clone();
+    crate::blobs::store_images_with(&mut stored, put)?;
     if stored == image {
         return Err("the image was not stored as a blob".into());
     }
@@ -722,6 +723,46 @@ fn an_async_store_keeps_a_conversation_as_a_local_one_does() {
 }
 
 #[test]
+fn a_session_confirms_outboxes_only_after_the_remote_drain() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let remote = Remote::default();
+    let mut session = Session::default();
+    session.agents.push(SavedAgent {
+        id: "main".to_owned(),
+        conversation: edited(),
+        ..SavedAgent::default()
+    });
+    let before = session.clone();
+    remote.held.store(true, SeqCst);
+    assert!(poll(session.save_async(&remote), 100).is_none());
+    assert_eq!(session, before);
+    remote.held.store(false, SeqCst);
+    remote.fail_once.store(true, SeqCst);
+    assert!(matches!(
+        poll(session.save_async(&remote), 100),
+        Some(Err(SessionError::Io(_)))
+    ));
+    assert_eq!(session, before);
+    let pending = |session: &Session| {
+        session
+            .agent("main")
+            .map(|agent| agent.conversation.unsaved().len())
+    };
+    assert_eq!(pending(&session), pending(&before));
+    assert!(matches!(
+        poll(session.save_async(&remote), 100),
+        Some(Ok(()))
+    ));
+    assert_eq!(pending(&session), Some(0));
+    assert!(load(&remote.store, "main").is_ok_and(|stored| {
+        session
+            .agent("main")
+            .is_some_and(|main| stored == main.conversation)
+    }));
+}
+
+#[test]
 fn a_save_cut_short_appends_nothing() {
     let remote = Remote::default();
     let mut conversation = Conversation::new();
@@ -943,7 +984,7 @@ fn a_missing_blob_does_not_hide_a_failed_read() {
             UserContent::image_url("blob:unread.png", Some(ImageMediaType::PNG), None),
         ],
     };
-    let failed = crate::blobs::load_images_with(&mut message, &|name| {
+    let failed = crate::blobs::load_images_with(&mut message, |name| {
         Err(match name {
             "gone.png" => std::io::ErrorKind::NotFound.into(),
             _ => std::io::Error::other("the disk is unplugged"),

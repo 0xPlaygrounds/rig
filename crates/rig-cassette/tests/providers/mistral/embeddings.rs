@@ -1,7 +1,7 @@
 //! Migrated from `examples/mistral_embeddings.rs`.
 
 use rig::Embed;
-use rig::embeddings::EmbeddingsBuilder;
+use rig::embeddings::EmbeddingBatch;
 use rig::providers::mistral;
 use rig::providers::openai::wire::MISTRAL;
 use rig::vector_store::VectorStoreIndex;
@@ -21,25 +21,22 @@ struct Greetings {
 async fn derive_embeddings_and_vector_search() {
     let client = OpenAiModels::from_env_for(&MISTRAL).expect("MISTRAL_API_KEY should be set");
     let embedding_model = client.embedding(mistral::embedding::MISTRAL_EMBED, None);
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .document(Greetings {
+    let embeddings = EmbeddingBatch::new([
+        Greetings {
             message: "Hello, world!".to_string(),
-        })
-        .expect("first document should build")
-        .document(Greetings {
+        },
+        Greetings {
             message: "Goodbye, world!".to_string(),
-        })
-        .expect("second document should build")
-        .build()
-        .await
-        .expect("embedding request should succeed");
+        },
+    ])
+    .expect("documents should build")
+    .embed(embedding_model.clone())
+    .await
+    .expect("embedding request should succeed");
 
     let vector_store = InMemoryVectorStore::from_documents(embeddings);
     let index = vector_store.index(embedding_model);
-    let request = VectorSearchRequest::builder()
-        .query("Hello world")
-        .samples(1)
-        .build();
+    let request = VectorSearchRequest::new("Hello world", 1);
     let results = index
         .top_n::<Greetings>(request)
         .await

@@ -16,12 +16,12 @@
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::completion::{FinishReason, Usage, token_sum};
+use crate::completion::{FinishReason, Usage};
 use crate::error::ProviderError;
-use crate::json_utils::Lenient;
+use crate::json_utils::{Lenient, value_to_json_cow};
 use crate::message::ToolName;
 use crate::operation::{Block, Completion, Finish};
-use crate::providers::internal::wire;
+use crate::providers::internal::{chat, wire};
 use crate::wire::reply::Note;
 use crate::wire::{Decoder, Flow, Out, WireEvent, WireFrame};
 
@@ -109,7 +109,7 @@ impl Decoder<Completion> for ChatDecoder {
         ChatRecord(fields): ChatRecord,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        let record = Value::Object(fields);
+        let mut record = Value::Object(fields);
         if let Some(error) = record.get("error").filter(|error| !error.is_null()) {
             let body = serde_json::json!({ "error": error }).to_string();
             return Err(ProviderError::from_provider_body(body));
@@ -120,7 +120,10 @@ impl Decoder<Completion> for ChatDecoder {
             out.note(Note::Record("gen_ai.response.model", model.to_owned()));
             self.model = Some(model.to_owned());
         }
-        let message = record.get("message").unwrap_or(&Value::Null);
+        let mut message = record
+            .get_mut("message")
+            .map(Value::take)
+            .unwrap_or_default();
         if let Some(thinking) = message
             .str("thinking")
             .filter(|thinking| !thinking.is_empty())
@@ -132,7 +135,7 @@ impl Decoder<Completion> for ChatDecoder {
         if let Some(content) = message.str("content").filter(|content| !content.is_empty()) {
             self.content(content, &mut out)?;
         }
-        for call in message.arr("tool_calls") {
+        for call in chat::take_array(&mut message, "tool_calls") {
             self.call(call, &mut out)?;
         }
         if record.bool("done") != Some(true) {
@@ -146,17 +149,12 @@ impl Decoder<Completion> for ChatDecoder {
             "length" => FinishReason::Length,
             other => FinishReason::Other(other.to_owned()),
         });
-        let (input, output) = (record.u64("prompt_eval_count"), record.u64("eval_count"));
-        let usage = Usage {
-            input_tokens: input,
-            output_tokens: output,
-            total_tokens: input
-                .zip(output)
-                .map(|(input, output)| token_sum([input, output]))
-                .transpose()?,
+        let usage = chat::with_total(Usage {
+            input_tokens: record.u64("prompt_eval_count"),
+            output_tokens: record.u64("eval_count"),
             cached_input_tokens: record.u64("prompt_eval_cached_count"),
             ..Usage::default()
-        };
+        })?;
         Ok(out.end(Finish {
             usage,
             reason,
@@ -188,12 +186,11 @@ impl ChatDecoder {
                 held.push_str(content);
                 let trimmed = held.trim_start();
                 if let Some(rest) = trimmed.strip_prefix(THINK_OPEN) {
-                    let rest = rest.to_owned();
                     self.split = Split::Inside {
                         held: String::new(),
                         started: false,
                     };
-                    self.content(&rest, out)
+                    self.content(rest, out)
                 } else if THINK_OPEN.starts_with(trimmed) {
                     self.split = Split::Opening(held);
                     Ok(())
@@ -241,7 +238,7 @@ impl ChatDecoder {
 
     /// Write one whole call. A call without a name is dropped: nothing can
     /// answer it.
-    fn call(&mut self, call: &Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
+    fn call(&mut self, call: Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
         let Ok(name) = ToolName::new(
             call.at("/function/name")
                 .and_then(Value::as_str)
@@ -252,19 +249,20 @@ impl ChatDecoder {
             ));
             return Ok(());
         };
-        let arguments = match call.at("/function/arguments") {
-            None | Some(Value::Null) => "{}".to_owned(),
-            Some(Value::String(arguments)) => arguments.clone(),
-            Some(arguments) => arguments.to_string(),
-        };
+        let arguments = call
+            .at("/function/arguments")
+            .map(|value| value_to_json_cow(value).into_owned());
         self.release(out)?;
         out.end_run()?;
         self.called = true;
         let id = out.call_id(call.str("id").unwrap_or_default());
         let index = out.fresh_index();
-        out.open(index, Block::Call { id, name }, call.clone())?;
-        out.push(index, &arguments)?;
-        out.finish(index)
+        out.whole(
+            index,
+            Block::Call { id, name },
+            call,
+            arguments.as_deref().unwrap_or("{}"),
+        )
     }
 }
 

@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::{SubagentsPlugin, TASK};
+use rig_core::Model;
 use rig_core::completion::CompletionRequest;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::pick::PickPlugin;
 use rig_harness::rig_ecs::session_log::SessionLogPlugin;
@@ -21,8 +22,8 @@ const MARKER: &str = "PIRATE-MARKER";
 /// The models every run of the test answers with: the main agent's and
 /// its subagent's.
 struct Scripts {
-    main: MockCompletionModel,
-    sub: MockCompletionModel,
+    main: Model<MockScript, MockRuntime>,
+    sub: Model<MockScript, MockRuntime>,
 }
 
 /// The app on session `id` of `home`, working in `project`, with the
@@ -73,7 +74,7 @@ fn markers(request: &CompletionRequest) -> usize {
 }
 
 /// How often the marker is in each of `model`'s requests from `from` on.
-fn markers_since(model: &MockCompletionModel, from: usize) -> Vec<usize> {
+fn markers_since(model: &Model<MockScript, MockRuntime>, from: usize) -> Vec<usize> {
     let requests = model.requests();
     requests.iter().skip(from).map(markers).collect()
 }
@@ -107,8 +108,8 @@ fn a_style_is_in_each_request_once_stays_out_of_subagents_and_resumes() {
     let mut main = vec![reply("r1"), calls("t1", TASK, task)];
     main.extend((0..10).map(|_| reply("ok")));
     let models = Scripts {
-        main: MockCompletionModel::from_stream_turns(main),
-        sub: MockCompletionModel::from_stream_turns((0..3).map(|_| reply("sub done"))),
+        main: Model::from_stream_turns(main),
+        sub: Model::from_stream_turns((0..3).map(|_| reply("sub done"))),
     };
     let id = SessionId::generate();
     let (mut app, wakes) = start(&home, &id, &project, &models);
@@ -194,8 +195,8 @@ fn a_failed_listing_keeps_the_styles() {
     let home = scratch_home("sp-output-styles-unavailable");
     let project = project(&home);
     let models = Scripts {
-        main: MockCompletionModel::from_stream_turns(vec![reply("ok")]),
-        sub: MockCompletionModel::from_stream_turns(vec![reply("ok")]),
+        main: Model::from_stream_turns(vec![reply("ok")]),
+        sub: Model::from_stream_turns(vec![reply("ok")]),
     };
     let (mut app, wakes) = start(&home, &SessionId::generate(), &project, &models);
     let agent = main_agent(&mut app);
@@ -242,8 +243,8 @@ fn styles_come_back_once_their_directory_opens() {
     let home_styles = home.root().join("styles");
     fs::create_dir_all(&home_styles).ok();
     let models = Scripts {
-        main: MockCompletionModel::from_stream_turns(vec![reply("ok")]),
-        sub: MockCompletionModel::from_stream_turns(vec![reply("ok")]),
+        main: Model::from_stream_turns(vec![reply("ok")]),
+        sub: Model::from_stream_turns(vec![reply("ok")]),
     };
     let (mut app, _wakes) = start(&home, &SessionId::generate(), &project, &models);
     let run_for = |app: &mut App, wait: std::time::Duration| {

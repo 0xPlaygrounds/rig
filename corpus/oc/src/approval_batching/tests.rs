@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{ReadTool, ShellTool};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::ask::AskPlugin;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
@@ -78,7 +79,7 @@ fn reply_one() -> Vec<MockStreamEvent> {
 /// first on `PATH`; with the terminal view when `at_terminal`.
 fn start(
     dir: &Path,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     at_terminal: bool,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
@@ -141,7 +142,7 @@ fn rows(app: &mut App) -> Vec<String> {
 #[test]
 fn one_question_for_a_reply_denies_the_unticked_and_an_interrupt_cancels() {
     let dir = project("terminal");
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply_one(),
         reply("Removed a.txt and pushed; kept b.txt."),
         vec![
@@ -213,7 +214,7 @@ fn one_question_for_a_reply_denies_the_unticked_and_an_interrupt_cancels() {
 #[test]
 fn with_nobody_to_answer_every_call_needing_approval_is_denied_without_a_question() {
     let dir = project("headless");
-    let model = MockCompletionModel::from_stream_turns([reply_one(), reply("Nothing removed.")]);
+    let model = Model::from_stream_turns([reply_one(), reply("Nothing removed.")]);
     let (mut app, wakes, agent) = start(&dir, &model, false);
     app.world_mut()
         .trigger(Deliver::new(agent, "clean up", DeliveryMode::Queue));

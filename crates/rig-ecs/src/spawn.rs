@@ -101,6 +101,7 @@ pub enum SpawnRefused {
 /// What a new agent takes from its origin.
 #[derive(QueryData)]
 struct Settings {
+    parent: Option<&'static SpawnedBy>,
     model: Option<&'static ModelChoice>,
     effort: &'static ReasoningSetting,
     prompt: &'static SystemPrompt,
@@ -119,7 +120,6 @@ pub(crate) struct PendingIds(HashSet<AgentId>);
 #[derive(SystemParam)]
 pub struct Spawner<'w, 's> {
     origins: Query<'w, 's, Settings, With<Agent>>,
-    lineage: Query<'w, 's, &'static SpawnedBy>,
     ids: Query<'w, 's, &'static AgentId>,
     pending: ResMut<'w, PendingIds>,
     tools: Query<'w, 's, (&'static ToolDef, Has<HostsProgram>)>,
@@ -147,26 +147,25 @@ impl Spawner<'_, '_> {
         origin: Origin,
         spec: AgentSpec,
     ) -> Result<EntityCommands<'_>, SpawnRefused> {
-        let (from, parent) = match origin {
-            Origin::Root => (None, None),
-            Origin::ChildOf(agent) => (Some(agent), Some(agent)),
-            Origin::Like(agent) => (
-                Some(agent),
-                self.lineage.get(agent).ok().map(SpawnedBy::parent),
+        let from = match origin {
+            Origin::Root => None,
+            Origin::ChildOf(agent) | Origin::Like(agent) => Some(
+                self.origins
+                    .get(agent)
+                    .map_err(|_| SpawnRefused::NotAnAgent)?,
             ),
         };
-        let from = from.map(|agent| self.origins.get(agent)).transpose();
-        let from = from.map_err(|_| SpawnRefused::NotAnAgent)?;
+        let from = from.as_ref();
         let id = spec.id.unwrap_or_default();
         if check_new_log_name(&id.0).is_err() {
             return Err(SpawnRefused::NotALogName(id));
         }
-        let taken = |other: &AgentId| same_log_name(&other.0, &id.0);
-        if self.pending.0.iter().any(taken) || self.ids.iter().any(taken) {
+        let mut taken = self.pending.0.iter().chain(self.ids.iter());
+        if taken.any(|other| same_log_name(&other.0, &id.0)) {
             return Err(SpawnRefused::IdTaken(id));
         }
-        let model = from.as_ref().and_then(|from| from.model);
-        let effort = from.as_ref().map(|from| *from.effort).unwrap_or_default();
+        let model = from.and_then(|from| from.model);
+        let effort = from.map(|from| *from.effort).unwrap_or_default();
         let fallback = Models::default();
         let models = self.models.as_deref().unwrap_or(&fallback);
         let (choice, effort) = ModelChoice::inherit(
@@ -176,32 +175,27 @@ impl Spawner<'_, '_> {
             spec.effort.as_deref(),
         )
         .map_err(SpawnRefused::Model)?;
-        let access = from
-            .as_ref()
-            .map(|from| from.access.clone())
-            .unwrap_or_default();
-        let access = match &spec.tools {
-            None => access,
+        let all = ToolAccess::all();
+        let access = from.map_or(&all, |from| from.access);
+        let access = match spec.tools {
+            None => access.clone(),
             Some(asked) => {
                 let registered = self.tools.iter().map(|(def, _)| def.0.name.as_str());
                 access
-                    .grant(asked, registered)
+                    .grant(&asked, registered)
                     .map_err(SpawnRefused::Tool)?
             }
         };
-        let prompt = spec.system_prompt.map(SystemPrompt);
-        let prompt = prompt.or_else(|| from.as_ref().map(|from| from.prompt.clone()));
-        let same = choice.is_some() && choice.as_ref() == model;
-        let connection = from
-            .as_ref()
-            .and_then(|from| from.connection)
-            .filter(|_| same)
-            .cloned();
-        let inherited_no_program = from.as_ref().is_some_and(|from| from.no_program_tools);
+        let prompt = spec
+            .system_prompt
+            .map(SystemPrompt)
+            .or_else(|| from.map(|from| from.prompt.clone()))
+            .unwrap_or_default();
         let under = spec
             .under
-            .or(from.and_then(|from| from.under).map(|under| under.0));
-        let no_program_tools = inherited_no_program || self.in_program_context(under);
+            .or(from.and_then(|from| from.under).map(|parent| parent.0));
+        let no_program_tools =
+            from.is_some_and(|from| from.no_program_tools) || self.in_program_context(under);
         let name = match spec.name.is_empty() {
             true => "agent".to_owned(),
             false => spec.name,
@@ -211,22 +205,25 @@ impl Spawner<'_, '_> {
         // the parent after the id, so the agent's log opens naming it.
         self.pending.0.insert(id.clone());
         let mut agent = self.commands.spawn(id.clone());
-        if let Some(connection) = connection {
-            agent.insert(connection);
-        }
         if let Some(choice) = choice {
+            if Some(&choice) == model
+                && let Some(connection) = from.and_then(|from| from.connection)
+            {
+                agent.insert(connection.clone());
+            }
             agent.insert(choice);
         }
+        let parent = match origin {
+            Origin::ChildOf(agent) => Some(agent),
+            _ => from.and_then(|from| from.parent).map(SpawnedBy::parent),
+        };
         if let Some(parent) = parent {
             agent.insert(SpawnedBy::new(parent));
         }
         if let Some(under) = under {
             agent.insert(EffectParent(under));
         }
-        if no_program_tools {
-            agent.insert(NoProgramTools);
-        }
-        let prompt = prompt.unwrap_or_default();
+        agent.insert_if(NoProgramTools, || no_program_tools);
         agent.insert((Agent::new(), Name::new(name), prompt, access, effort));
         let entity = agent.id();
         // Once the agent has its id, the world holds it.
@@ -253,18 +250,14 @@ impl Spawner<'_, '_> {
             else {
                 break;
             };
-            if is_caller {
+            if is_caller
+                || request.is_some_and(|request| {
+                    self.tools.iter().any(|(def, hosts_program)| {
+                        hosts_program && def.0.name.as_str() == request.call.function.name.as_str()
+                    })
+                })
+            {
                 return true;
-            }
-            if let Some(request) = request {
-                let name = request.call.function.name.as_str();
-                if self
-                    .tools
-                    .iter()
-                    .any(|(def, hosts_program)| hosts_program && def.0.name.as_str() == name)
-                {
-                    return true;
-                }
             }
             current = effect.parent;
         }

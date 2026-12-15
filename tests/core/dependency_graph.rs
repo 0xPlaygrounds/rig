@@ -11,24 +11,57 @@ use std::process::Command;
 use super::verification_checks;
 
 /// `(package, `cargo tree` feature arguments, forbidden dependency names,
-/// required dependency names)`. The three lists are space-separated; empty
-/// features select the package's defaults.
-type Graph = (&'static str, &'static str, &'static str, &'static str);
-
-const GRAPHS: &[Graph] = &[
+/// required dependency names)`. Names may include `tokio-tungstenite/feature`.
+/// The lists are space-separated. Empty features select the package's defaults.
+const GRAPHS: &[(&str, &str, &str, &str)] = &[
+    (
+        "rig-http",
+        "",
+        "tokio tokio-tungstenite reqwest socket2",
+        "",
+    ),
+    (
+        "rig-http",
+        "--features tungstenite-rustls",
+        "reqwest native-tls",
+        "tokio-tungstenite/rustls-tls-webpki-roots rustls webpki-roots",
+    ),
+    // Core's default TLS choice must not affect an independently selected socket.
+    (
+        "rig-core",
+        "--features rig-http/tungstenite-native-tls",
+        "reqwest rustls",
+        "tokio-tungstenite/native-tls native-tls",
+    ),
     ("rig-core", "", "tokio reqwest rig-cassette", ""),
-    // The `reqwest` and `tungstenite` features bring in the bundled transports,
-    // and with them reqwest and tokio: only through those two crates.
+    (
+        "rig-core",
+        "--features tungstenite",
+        "reqwest native-tls",
+        "tokio-tungstenite/rustls-tls-webpki-roots rustls",
+    ),
+    (
+        "rig-core",
+        "--no-default-features --features tungstenite",
+        "reqwest rustls native-tls",
+        "tokio-tungstenite/connect",
+    ),
+    (
+        "rig-core",
+        "--no-default-features --features tungstenite,native-tls",
+        "reqwest rustls",
+        "tokio-tungstenite/native-tls native-tls",
+    ),
     (
         "rig-core",
         "--all-features",
         "rig-agent rig-cassette rig-effect-log",
-        "rig-reqwest rig-tungstenite",
+        "rig-reqwest tokio-tungstenite",
     ),
     (
         "rig-core",
         "--no-default-features --features derive,rustls,pdf,epub",
-        "tokio reqwest rig-reqwest rig-tungstenite rig-cassette",
+        "tokio reqwest rig-reqwest tokio-tungstenite rig-cassette",
         "rig-http",
     ),
     (
@@ -61,6 +94,18 @@ const GRAPHS: &[Graph] = &[
     ("rig", "", "rig-cassette", "rig-core rig-agent"),
     (
         "rig",
+        "--no-default-features --features websocket",
+        "native-tls",
+        "rig-reqwest tokio-tungstenite/rustls-tls-webpki-roots rustls webpki-roots",
+    ),
+    (
+        "rig",
+        "--no-default-features --features websocket-native-tls",
+        "",
+        "rig-reqwest tokio-tungstenite/rustls-tls-webpki-roots tokio-tungstenite/native-tls rustls native-tls",
+    ),
+    (
+        "rig",
         "--no-default-features --features cassette",
         "tokio reqwest rig-agent",
         "rig-core rig-cassette",
@@ -90,24 +135,51 @@ fn cargo_stdout(args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("cargo output is utf-8")
 }
 
-/// `cargo tree -e normal --prefix none` for `package` under `features`, as the
-/// package names in the resolved graph.
-fn normal_dependency_names(package: &str, features: &str) -> Vec<String> {
+/// Include the socket's own features because reqwest can pull in the same TLS crates.
+fn normal_dependency_names(package: &str, features: &str, target: &str) -> Vec<String> {
     let mut args = vec![
-        "tree", "--locked", "-p", package, "-e", "normal", "--target", "all", "--prefix", "none",
+        "tree", "--locked", "-p", package, "-e", "normal", "--target", target, "--prefix", "none",
+        "--format", "{p}|{f}",
     ];
     args.extend(features.split_whitespace());
-    cargo_stdout(&args)
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .map(str::to_owned)
-        .collect()
+    let mut names = Vec::new();
+    for line in cargo_stdout(&args).lines() {
+        let (package, enabled) = line.split_once('|').expect("package and features");
+        let name = package.split_whitespace().next().expect("package name");
+        names.push(name.to_owned());
+        if name == "tokio-tungstenite" {
+            let features = enabled.split_whitespace().next().unwrap_or_default();
+            names.extend(
+                features
+                    .split(',')
+                    .map(|feature| format!("{name}/{feature}")),
+            );
+        }
+    }
+    names
+}
+
+#[test]
+fn browser_transport_contracts_stay_runtime_free() {
+    let names = normal_dependency_names("rig-http", "--all-features", "wasm32-unknown-unknown");
+    for native in [
+        "tokio",
+        "tokio-tungstenite",
+        "socket2",
+        "rustls",
+        "native-tls",
+    ] {
+        assert!(
+            !names.iter().any(|name| name == native),
+            "wasm pulled in {native}"
+        );
+    }
 }
 
 #[test]
 fn crate_boundaries_hold_in_the_resolved_dependency_graph() {
     for (package, features, forbidden, required) in GRAPHS {
-        let names = normal_dependency_names(package, features);
+        let names = normal_dependency_names(package, features, "all");
         let selection = if features.is_empty() {
             "default features"
         } else {

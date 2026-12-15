@@ -1,4 +1,4 @@
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::prelude::*;
 use rig_harness_test_support::{
@@ -27,7 +27,7 @@ fn run_session(
     script: Vec<Vec<rig_core::test_utils::MockStreamEvent>>,
     plugin: Option<RecallPlugin>,
 ) -> ToolOutputs {
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let id: SessionId = id.parse().unwrap_or_else(|_| SessionId::generate());
     let (mut app, wakes) = app_in(home, &id);
     app.insert_resource(scripted_models([("test/model", &model)]))

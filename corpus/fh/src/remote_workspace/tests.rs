@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use rig_basics::coding_tools::{ShellTool, WriteTool};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     Collected, Ended, ToolOutputs, app_in, calls, collect, connect, first_agent, log_ended,
@@ -56,7 +57,7 @@ fn tools_act_on_the_remote_and_a_failed_transport_fails_one_call() {
         return;
     };
     let remote_dir = base.join("remote");
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call(
                 "c1",

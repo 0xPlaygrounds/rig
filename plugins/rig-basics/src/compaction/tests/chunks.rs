@@ -3,6 +3,128 @@ use rig_memory::MIN_SUMMARY_OUTPUT;
 
 use super::*;
 
+/// A trailing tool exchange can leave nothing but the opening instruction to cut.
+#[test]
+fn pressure_from_the_first_result_keeps_the_short_prompt_verbatim() {
+    let model = Model::from_stream_turns([reply("done")]);
+    let Some(connection) = connect(&model) else {
+        return;
+    };
+    let spec = (*connection.spec).clone().with_context_window(40_000);
+    let settings = CompactionSettings {
+        keep_recent_tokens: 100,
+        ..Default::default()
+    };
+    let mut conversation = Conversation::default();
+    conversation.push(Message::user("Check offline only"));
+    conversation.extend(read("1", "src/big.rs", &"x".repeat(100_000)));
+    let limits = (&settings, &spec);
+    assert!(over_threshold(&conversation, 30_000, limits, 3).is_none());
+    // Once the whole exchange is eligible, summarize it before the next prompt.
+    conversation.push(Message::user("And now?"));
+    assert!(over_threshold(&conversation, 30_000, limits, 3).is_some());
+}
+
+/// A second cut in the same turn rewrites the checkpoint instead of appending a block.
+#[test]
+fn a_repeated_split_updates_the_previous_checkpoint() {
+    let prepared = CompactionPreparation {
+        replaces: Vec::new(),
+        to_summarize: Vec::new(),
+        turn_prefix: vec![Arc::new(Message::user("also verify offline"))],
+        previous: Some(SummaryState {
+            summary: "keep the export".to_owned(),
+            ..Default::default()
+        }),
+        files: Default::default(),
+    };
+    let plan = Summarizing::of(prepared, CompactReason::Threshold);
+    assert!(plan.history.is_none() && plan.turn_prefix.is_none());
+    assert_eq!(plan.messages.len(), 1);
+    assert_eq!(
+        plan.previous.as_ref().map(|state| state.summary.as_str()),
+        Some("keep the export")
+    );
+    assert!(plan.next("updated").is_none());
+}
+
+/// Bound each request, not the whole prefix: no message in the middle may disappear.
+#[test]
+fn a_large_split_turn_includes_its_middle_in_a_chunk() {
+    let model = Model::from_stream_turns([summary("done")]);
+    let Some(connection) = connect(&model) else {
+        return;
+    };
+    let spec = (*connection.spec).clone().with_context_window(17_000);
+    let messages: Vec<_> = (0..12)
+        .map(|i| Arc::new(Message::user(format!("item-{i}: {}", "data ".repeat(1200)))))
+        .collect();
+    let prepared = CompactionPreparation {
+        replaces: messages.clone(),
+        to_summarize: Vec::new(),
+        turn_prefix: messages,
+        previous: None,
+        files: Default::default(),
+    };
+    let mut plan = Some(Summarizing::of(prepared, CompactReason::Threshold));
+    let mut sent = Vec::new();
+    let mut offset = 0;
+    while let Some(chunk) = plan.take() {
+        let chunk = chunk.fit(&spec);
+        let end = offset + chunk.messages.len();
+        assert_eq!(
+            chunk.replaces.get(offset..end),
+            Some(chunk.messages.as_ref())
+        );
+        if sent.len() == 1 {
+            let retry = chunk.overflowed(&spec);
+            assert!(
+                retry.is_some_and(
+                    |retry| chunk.replaces.get(offset..) == Some(retry.messages.as_ref())
+                )
+            );
+        }
+        offset = end;
+        let request = chunk.request(&spec, None);
+        assert!(request.is_ok());
+        if let Ok(request) = request {
+            sent.push(request);
+        }
+        assert!(sent.len() <= 12);
+        plan = chunk.next("checkpoint");
+    }
+    assert!(sent.len() > 1);
+    let sent = bodies(&sent);
+    for i in 0..12 {
+        assert_eq!(
+            sent.iter()
+                .filter(|s| s.contains(&format!("item-{i}:")))
+                .count(),
+            1
+        );
+    }
+}
+
+/// An automatic recovery that would consume more space cannot replace the original.
+#[test]
+fn an_expanding_recovery_leaves_the_history_intact() {
+    let model = Model::from_stream_turns([too_long(), summary(&"long ".repeat(2000))]);
+    let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
+    let Some(agent) = agent(&mut app, &model, 200_000, turns(0, 4)) else {
+        return;
+    };
+    ask(&mut app, &wakes, agent, "next", 1);
+    assert!(summaries(&app, agent).is_empty());
+    assert!(
+        notices(&app)
+            .iter()
+            .any(|notice| notice.contains("would not reduce context")),
+        "{:?}",
+        notices(&app)
+    );
+    assert_eq!(model.requests().len(), 2);
+}
+
 /// A summary reply saying `text`.
 fn summary(text: &str) -> Vec<MockStreamEvent> {
     reply(&format!("## Goal\n{text}"))
@@ -43,7 +165,7 @@ fn leave_room(requests: &[CompletionRequest]) -> bool {
 #[test]
 fn a_history_over_one_request_is_summarized_in_chunks_and_spliced_once() {
     let script = ["S-ONE", "S-TWO", "S-THREE", "S-FOUR"].map(summary);
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &model, 17_000, turns(0, 60));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -81,7 +203,7 @@ fn a_history_over_one_request_is_summarized_in_chunks_and_spliced_once() {
 fn a_chunk_refused_as_too_long_goes_again_shorter() {
     let mut script = vec![summary("S-ONE"), too_long()];
     script.extend(["S-TWO", "S-THREE", "S-FOUR", "S-FIVE", "S-SIX"].map(summary));
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &model, 17_000, turns(0, 60));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -116,7 +238,7 @@ fn a_chunk_refused_as_too_long_goes_again_shorter() {
 /// half is nothing is not sent again; neither replaces anything.
 #[test]
 fn a_summary_refused_as_too_long_stops_shrinking() {
-    let always = MockCompletionModel::from_stream_turns((0..6).map(|_| too_long()));
+    let always = Model::from_stream_turns((0..6).map(|_| too_long()));
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &always, 200_000, turns(0, 6));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -139,7 +261,7 @@ fn a_summary_refused_as_too_long_stops_shrinking() {
     assert!(shrinking, "{sent:?}");
     assert_eq!(entries(app.world(), agent), before);
 
-    let tiny = MockCompletionModel::from_stream_turns((0..6).map(|_| too_long()));
+    let tiny = Model::from_stream_turns((0..6).map(|_| too_long()));
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     // Only "hi" is summarized, three tokens: halved once to one, then to nothing.
     let messages = vec![
@@ -183,7 +305,7 @@ enum Interrupt {
 fn a_compaction_interrupted_at_its_second_chunk_splices_nothing() {
     for interrupt in [Interrupt::Stop, Interrupt::Cancel, Interrupt::Edit] {
         let script = ["S-ONE", "S-TWO", "S-THREE", "S-FOUR"].map(summary);
-        let model = MockCompletionModel::from_stream_turns(script);
+        let model = Model::from_stream_turns(script);
         let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
             app.add_systems(AgentPass, hold_for_review.in_set(ReviewSystems::Act));
         });
@@ -245,7 +367,7 @@ fn a_compaction_interrupted_at_its_second_chunk_splices_nothing() {
 /// sends the request again, and the turn is answered.
 #[test]
 fn an_overflow_over_one_summary_request_recovers_in_chunks() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         too_long(),
         summary("S-ONE"),
         summary("S-TWO"),
@@ -281,7 +403,7 @@ fn an_overflow_over_one_summary_request_recovers_in_chunks() {
 /// prompt is not asked at all: `/compact` sends nothing, replaces nothing, and says why.
 #[test]
 fn a_window_with_no_room_for_the_conversation_sends_no_summary() {
-    let model = MockCompletionModel::from_stream_turns((0..200).map(|_| summary("S")));
+    let model = Model::from_stream_turns((0..200).map(|_| summary("S")));
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &model, 8_192, turns(0, 60));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -316,7 +438,7 @@ fn a_window_with_no_room_for_the_conversation_sends_no_summary() {
 fn a_chunk_refused_after_an_edit_is_not_sent_again() {
     let mut script = vec![summary("S-ONE"), too_long()];
     script.extend(["S-TWO", "S-THREE", "S-FOUR"].map(summary));
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
         app.add_systems(AgentPass, hold_for_review.in_set(ReviewSystems::Act));
     });
@@ -363,7 +485,7 @@ fn an_overflow_on_a_trailing_giant_tool_result_summarizes_it_and_goes_again() {
     text.push_str("TAIL-CANARY\n");
     files.put("big.rs", &text);
     let arguments = serde_json::json!({ "path": "big.rs" });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("call-0", "read", arguments),
             MockStreamEvent::final_response_with_default_usage(),
@@ -388,6 +510,12 @@ fn an_overflow_on_a_trailing_giant_tool_result_summarizes_it_and_goes_again() {
     let requests = sent(&model);
     assert_eq!(requests.len(), 4, "{:?}", notices(&app));
     assert!(requests.get(1).is_some_and(|it| it.contains("TAIL-CANARY")));
+    // The full result fits the summary budget, including evidence in its middle.
+    assert!(
+        requests
+            .get(2)
+            .is_some_and(|it| it.contains("line 0150:") && it.contains("TAIL-CANARY"))
+    );
     let resent = requests.get(3).map(String::as_str).unwrap_or_default();
     assert!(!resent.contains("TAIL-CANARY"), "{resent}");
     assert!(resent.contains("Turn Context (split turn)"), "{resent}");

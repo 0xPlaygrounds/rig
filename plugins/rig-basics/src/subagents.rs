@@ -5,13 +5,16 @@
 //! saved components. Leave [`SubagentsPlugin`] out of the app, or replace
 //! it, and there are no subagents.
 //!
-//! - `task` spawns a child with its own model, reasoning setting, tools
-//!   and what it must know of its [`Environment`], and answers with its id;
+//! - `task` spawns a child with its own model, reasoning setting, tools,
+//!   [`WorkDir`] (`cwd`) and [`Environment`]. It answers with the id or,
+//!   with `join: true`, waits for the final report. A `[subagent_fallback]`
+//!   route may explicitly authorize another bridge model on spent quota;
 //!   a call that names no model or tools gets the [`SubagentDefaults`] of
 //!   the `[subagents]` settings table, as `task`'s description says;
 //!   `message` sends a child or a peer a request, or any agent it can reach
 //!   a message; `wait` keeps the caller's turn open until an agent messages
-//!   it or ends its turn.
+//!   it or ends its turn without owing it a report. Ambiguous short ids
+//!   are refused.
 //! - Each request stays in the asker's [`Awaiting`] (saved) until the
 //!   report on it arrives: the asked agent's final answer is its report on
 //!   every request it owes, a message marked [`Report`] to each asker.
@@ -28,6 +31,8 @@
 //! - A subagent's [`Lifecycle`] says whether it works, waits on an agent
 //!   that owes it a report, or finished.
 //! - `/agents` ([`AgentPickerPlugin`]) lists the agents and shows one.
+//!   `/team` shows the live team. `/team inspect` follows dependencies
+//!   and retained message metadata.
 //!   With the default `tui` feature, each agent's status line says its
 //!   name and the agents at work.
 //! - Subagents are told their role in prompt sections of their own
@@ -96,6 +101,8 @@ use crate::approval::ApprovalPlugin;
 
 #[cfg(feature = "tui")]
 mod agents;
+mod fallback;
+mod join;
 mod lifecycle;
 #[cfg(feature = "tui")]
 mod looks;
@@ -126,6 +133,7 @@ impl Plugin for SubagentsPlugin {
         rig_harness::load::<ApprovalPlugin>(app, "rig-basics", "");
         rig_harness::load::<AgentPickerPlugin>(app, "rig-basics", "");
         app.init_resource::<rig_ecs::spawn::Subagents>()
+            .init_resource::<ProjectWorkspace>()
             .add_setting::<SubagentDefaults>("subagents")
             .keeps_saved::<Subtask>()
             .keeps_saved::<Helper>()
@@ -135,6 +143,8 @@ impl Plugin for SubagentsPlugin {
         spawn::add(app);
         tools::add(app);
         lifecycle::add(app);
+        join::add(app);
+        fallback::add(app);
         #[cfg(feature = "tui")]
         looks::add(app);
         #[cfg(feature = "tui")]
@@ -181,7 +191,7 @@ pub struct Peers;
 /// clearing go into the asker's log with one append, so a restore sends
 /// again a report that log lost, and never one it kept. A restore that
 /// finds a report there takes its requests off. Saved; a fork waits for none.
-#[derive(Component, Reflect, Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Component, Reflect, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[reflect(
     opaque,
     Component,
@@ -196,18 +206,37 @@ pub struct Peers;
 pub struct Awaiting(pub Vec<Request>);
 
 impl Awaiting {
-    /// Takes off the requests a message by `author` reports on: when it
-    /// names one of the requests to its agent, that one and those to the
-    /// same agent before it.
-    pub(super) fn settle(&mut self, author: &Author) {
-        let (Some(from), Some(named)) = (&author.from, &author.request) else {
-            return;
+    fn ask(commands: &mut Commands, from: Entity, to: &AgentId, id: RequestId) -> RequestId {
+        let request = Request {
+            id: id.clone(),
+            to: to.clone(),
         };
-        let to = |request: &Request| request.to.0 == *from;
-        let Some(last) = self.0.iter().rposition(|r| to(r) && r.id == *named) else {
-            return;
+        commands
+            .entity(from)
+            .entry::<Self>()
+            .or_default()
+            .and_modify(|mut open| open.0.push(request));
+        id
+    }
+
+    /// The prefix a report names. Only requests to its author are covered.
+    fn through(&self, author: &Author) -> Option<std::ops::RangeToInclusive<usize>> {
+        let from = author.from.as_ref()?;
+        let named = author.request.as_ref()?;
+        self.0
+            .iter()
+            .rposition(|r| &r.to.0 == from && &r.id == named)
+            .map(|last| ..=last)
+    }
+
+    fn settle(&mut self, author: &Author) -> bool {
+        let Some(prefix) = self.through(author) else {
+            return false;
         };
-        self.0.extract_if(..=last, |r| to(r)).for_each(drop);
+        self.0
+            .extract_if(prefix, |r| Some(&r.to.0) == author.from.as_ref())
+            .for_each(drop);
+        true
     }
 }
 
@@ -238,8 +267,8 @@ pub struct Environment(pub String);
 pub enum Lifecycle {
     /// A turn of it runs, or its task is about to start one.
     Working,
-    /// Its turn ended while this agent owes it a report, which carries it
-    /// on; it reports nothing meanwhile.
+    /// One agent whose report can carry it on. [`Awaiting`] holds the
+    /// full set of outstanding requests. It reports nothing meanwhile.
     WaitingOn(Entity),
     /// Its turn ended with this answer and nothing it asked is open: the
     /// answer is its report on every request it owes. A rewrite of the
@@ -247,13 +276,13 @@ pub enum Lifecycle {
     Finished(String),
 }
 
-/// On an open `wait` call: the agent whose message it waits for.
+/// On an open `wait` or joined `task` call: the agent it waits for.
 #[derive(Component, Reflect, Debug)]
 #[reflect(Component)]
 #[relationship(relationship_target = AwaitedBy)]
 pub struct Awaits(pub Entity);
 
-/// On an agent: the open `wait` calls waiting for a message from it.
+/// On an agent: the calls waiting for a message or final report from it.
 #[derive(Component, Reflect, Debug)]
 #[reflect(Component)]
 #[relationship_target(relationship = Awaits)]

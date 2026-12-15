@@ -9,8 +9,9 @@
 //! the corpus that is. It still holds the corpus contract: recorded once by
 //! this producer, replayed by rig-cassette with nothing behind the keys.
 
+use rig::Model;
 use rig::agent::AgentBuilder;
-use rig::test_utils::{MockCompletionModel, MockTurn};
+use rig::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig::tool::{Tool, ToolContext, ToolExecutionError};
 use rig_cassette::agent::AgentReplayExt;
 use serde::Deserialize;
@@ -43,8 +44,8 @@ impl Tool for Add {
     }
 }
 
-pub(crate) fn script() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+pub(crate) fn script() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::tool_call("call-1", "multiply", json!({"x": 2, "y": 3})),
         MockTurn::tool_call("call-2", "add", json!({"x": 2, "y": 3})),
         MockTurn::text("2 + 3 = 5"),

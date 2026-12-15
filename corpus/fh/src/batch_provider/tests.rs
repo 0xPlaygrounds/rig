@@ -3,7 +3,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use rig_core::catalog::Pricing;
-use rig_core::http_client::{self, BoxedStream, RequestBody, Response, StatusCode};
+use rig_core::http_client::{self, Error, RequestBody, Response, ResponseBody, StatusCode};
 use rig_core::wasm_compat::WasmCompatSend;
 use rig_harness::clock::ClockPlugin;
 use rig_harness::host::exit::ExitPlugin;
@@ -119,7 +119,7 @@ impl HttpClientExt for Fake {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         let (parts, body) = req.into_parts();
         let body = match body {
@@ -131,7 +131,7 @@ impl HttpClientExt for Fake {
             Value::String(lines) => Bytes::from(lines),
             other => Bytes::from(other.to_string()),
         };
-        let body: BoxedStream = Box::pin(futures::stream::iter([Ok(bytes)]));
+        let body = ResponseBody::Complete(bytes);
         let response = Response::builder().status(StatusCode::OK).body(body);
         future::ready(response.map_err(http_client::Error::Protocol))
     }

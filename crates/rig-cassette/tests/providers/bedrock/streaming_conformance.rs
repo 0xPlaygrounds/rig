@@ -16,11 +16,9 @@ use rig_core::test_utils::streaming_conformance::{
 };
 use serde_json::{Value, json};
 
-type Events = Vec<Result<Value, ProviderError>>;
-
 /// Replays scripted Converse events.
 #[derive(Clone)]
-struct Scripted(std::sync::Arc<std::sync::Mutex<Events>>);
+struct Scripted(std::sync::Arc<std::sync::Mutex<Vec<Result<Value, ProviderError>>>>);
 
 impl Transport<Converse> for Scripted {
     fn send(&self, _payload: ConverseRequest, _exchange: Exchange) -> Opening<ConverseFrame> {
@@ -41,7 +39,7 @@ impl Transport<Converse> for Scripted {
 fn driver() -> WireDriver {
     WireDriver::new("aws_bedrock", |chunks| {
         Box::pin(async move {
-            let events: Events = chunks
+            let events: Vec<Result<Value, ProviderError>> = chunks
                 .into_iter()
                 .map(|chunk| match chunk {
                     Ok(frame) => frame.downcast_event::<Value>().cloned().ok_or_else(|| {

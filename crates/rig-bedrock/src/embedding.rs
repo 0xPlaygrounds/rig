@@ -8,7 +8,6 @@
 //! # let _ = model;
 //! ```
 
-use aws_smithy_types::Blob;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::embeddings::{self, Embedding};
 use rig_core::error::{EncodeError, ProviderError};
@@ -17,7 +16,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::BedrockRuntime;
 use crate::completion::PROVIDER_NAME;
-use crate::types::errors::sdk_error;
 use rig_core::Model;
 
 #[derive(Serialize)]
@@ -93,7 +91,6 @@ impl Wire for Embeddings {
     type Op = rig_core::operation::Embedding;
     type Payload = EmbeddingBatch;
     type Frame = EmbeddingFrame;
-    type Event = EmbeddingFrame;
     type Decoder = EmbeddingsDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 
@@ -109,13 +106,14 @@ impl Wire for Embeddings {
     fn encode(&self, texts: Vec<String>, _mode: Mode) -> Result<EmbeddingBatch, EncodeError> {
         let texts = texts
             .into_iter()
-            .map(|text| {
-                let body = serde_json::to_string(&EmbeddingRequest {
-                    input_text: text.clone(),
+            .map(|input_text| {
+                let request = EmbeddingRequest {
+                    input_text,
                     dimensions: self.ndims.unwrap_or_default(),
                     normalize: true,
-                })?;
-                Ok((text, body))
+                };
+                let body = serde_json::to_string(&request)?;
+                Ok((request.input_text, body))
             })
             .collect::<Result<_, EncodeError>>()?;
         Ok(EmbeddingBatch {
@@ -136,19 +134,11 @@ impl Transport<Embeddings> for BedrockRuntime {
         // attempt's span; sequential requests limit load against account
         // quotas.
         Opening::new(async move {
-            let client = runtime.inner().await.clone();
+            let client = runtime.inner().await;
             let mut frames = Vec::with_capacity(batch.texts.len());
             for (document, body) in batch.texts {
-                let sent = client
-                    .invoke_model()
-                    .model_id(batch.model.as_str())
-                    .content_type("application/json")
-                    .accept("application/json")
-                    .body(Blob::new(body))
-                    .send()
-                    .await;
-                let reply = sent
-                    .map_err(sdk_error)
+                let reply = crate::client::invoke(client, &batch.model, body)
+                    .await
                     .and_then(|response| {
                         String::from_utf8(response.body.into_inner())
                             .map_err(|error| ProviderError::Response(error.to_string()))

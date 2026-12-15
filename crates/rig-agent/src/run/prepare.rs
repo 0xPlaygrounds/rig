@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use rig_core::completion::{CompletionRequest, Message, ProviderCapabilities, ToolDefinition};
 use rig_core::error::ProviderError;
-use rig_core::message::ToolName;
+use rig_core::message::{ToolChoice, ToolName};
 use rig_core::structured_output::{
     AUGMENTATION_SEPARATOR, OUTPUT_TOOL_DESCRIPTION, output_tool_augmentation,
     output_tool_callable, output_tool_name, prompted_augmentation,
@@ -69,15 +69,41 @@ pub fn prepare_request(
     committed_output_tool: Option<&str>,
     patch: Option<&RequestPatch>,
 ) -> Result<PreparedRequest, ProviderError> {
+    // Stepper callers own their forced choices, even for a named output tool.
+    prepare_agent_request(
+        spec,
+        capabilities.with_forced_tool_choice_rejected(false),
+        prompt,
+        history,
+        tools,
+        committed_output_tool,
+        patch,
+    )
+}
+
+pub(crate) fn prepare_agent_request(
+    spec: &RunSpec,
+    capabilities: ProviderCapabilities,
+    prompt: impl Into<Message>,
+    history: &[Arc<Message>],
+    tools: Vec<Arc<ToolDefinition>>,
+    committed_output_tool: Option<&str>,
+    patch: Option<&RequestPatch>,
+) -> Result<PreparedRequest, ProviderError> {
     let output_schema = spec.output_schema.as_ref();
-    let preamble = patch
-        .and_then(|o| o.preamble.as_deref())
-        .or(spec.preamble.as_deref());
-    let temperature = patch.and_then(|o| o.temperature).or(spec.temperature);
-    let max_tokens = patch.and_then(|o| o.max_tokens).or(spec.max_tokens);
+    // Only relax the agent's named output flow, before applying hook overrides.
+    let fallback = spec.output_tool_name.as_deref().filter(|_| {
+        capabilities.rejects_forced_tool_choice
+            && output_schema.is_some()
+            && matches!(
+                spec.tool_choice,
+                Some(ToolChoice::Required | ToolChoice::Specific { .. })
+            )
+    });
+    let native_fallback = fallback.is_some() && capabilities.composes_native_output_with_tools;
     let tool_choice = patch
         .and_then(|o| o.tool_choice.as_ref())
-        .or(spec.tool_choice.as_ref());
+        .or(spec.tool_choice.as_ref().filter(|_| fallback.is_none()));
     let additional_params = overlay_params(
         spec.additional_params.clone(),
         patch.and_then(|o| o.additional_params.clone()),
@@ -96,7 +122,6 @@ pub fn prepare_request(
             "additional_params must be a JSON object to carry provider tools, got {params}"
         )));
     }
-    let active_tools = patch.and_then(|o| o.active_tools.as_deref());
     // Hosted tools also arrive as raw `additional_params.tools`; providers
     // advertise both after the function tools.
     let hosted = !spec.provider_tools.is_empty()
@@ -106,43 +131,29 @@ pub fn prepare_request(
             .and_then(serde_json::Value::as_array)
             .is_some_and(|tools| !tools.is_empty());
 
-    // Reserve output names against the full tool set because filtered tools may
-    // return on later turns while the output name remains pinned.
-    let pre_filter_tool_names: Option<BTreeSet<String>> =
-        active_tools.map(|_| tools.iter().map(|tool| tool.name.to_string()).collect());
-
-    // Filter before computing executable names so request advertisements and
-    // runtime validation agree. Synthetic output remains independent of this filter.
+    // Reserve against all real tools. Filtered tools may return while the name stays pinned.
+    let available: BTreeSet<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
+    let candidate_output_tool = committed_output_tool.map_or_else(
+        || output_tool_name(|name| available.contains(name)),
+        str::to_owned,
+    );
     let mut tooldefs = tools;
-    if let Some(allow) = active_tools {
-        if let Some(missing) = allow
-            .iter()
-            .find(|name| !tooldefs.iter().any(|tool| tool.name == **name))
-        {
+    let active_tools = patch.and_then(|o| o.active_tools.as_deref());
+    let (executable_tool_names, pre_filter_tool_names) = if let Some(allow) = active_tools {
+        if let Some(missing) = allow.iter().find(|name| !available.contains(*name)) {
             return Err(ProviderError::request(format!(
                 "active_tools requested tool `{missing}`, which is not available this turn"
             )));
         }
         let allowed: BTreeSet<String> = allow.iter().cloned().collect();
         tooldefs.retain(|tool| allowed.contains(tool.name.as_str()));
-    }
-
-    // The synthetic output tool must never enter the executable set.
-    let executable_tool_names: BTreeSet<String> =
-        tooldefs.iter().map(|tool| tool.name.to_string()).collect();
-
-    // Resolve against the actual candidate name so Specific choices can permit
-    // the output tool. A committed name prevents changing output mode mid-run.
-    let candidate_output_tool = committed_output_tool.map_or_else(
-        || {
-            let taken = pre_filter_tool_names
-                .as_ref()
-                .unwrap_or(&executable_tool_names);
-            output_tool_name(|name| taken.contains(name))
-        },
-        str::to_owned,
-    );
-    let resolved_mode = if committed_output_tool.is_some() && output_schema.is_some() {
+        (allowed, Some(available))
+    } else {
+        (available, None)
+    };
+    let resolved_mode = if native_fallback {
+        OutputMode::Native
+    } else if committed_output_tool.is_some() && output_schema.is_some() {
         OutputMode::Tool
     } else {
         resolve_output_mode(
@@ -183,7 +194,18 @@ pub fn prepare_request(
     }
 
     let effective_preamble: Option<String> = {
-        let base = preamble.map(str::to_owned);
+        let patched = patch.and_then(|o| o.preamble.as_ref());
+        let base = patched.or(spec.preamble.as_ref()).cloned();
+        let guidance = fallback.filter(|_| patched.is_none()).map(|name| {
+            if native_fallback {
+                format!(
+                    "The `{name}` tool is not available for this model. Reply with only the JSON \
+                     object you would have passed to it."
+                )
+            } else {
+                format!("Call the `{name}` tool with your answer instead of replying in text.")
+            }
+        });
         let instruction = match &resolved_mode {
             OutputMode::Tool if spec.augment_output_preamble => {
                 output_tool_name.as_deref().map(output_tool_augmentation)
@@ -196,22 +218,19 @@ pub fn prepare_request(
             }),
             OutputMode::Native | OutputMode::Auto => None,
         };
-        match (base, instruction) {
-            (Some(b), Some(i)) => Some(format!("{b}{AUGMENTATION_SEPARATOR}{i}")),
-            (Some(b), None) => Some(b),
-            (None, Some(i)) => Some(i),
-            (None, None) => None,
-        }
+        [base, guidance, instruction]
+            .into_iter()
+            .flatten()
+            .reduce(|mut text, line| {
+                text.push_str(AUGMENTATION_SEPARATOR);
+                text.push_str(&line);
+                text
+            })
     };
 
     // Request history replacement must not mutate persisted conversation history.
-    let messages_history: &[Arc<Message>] =
-        patch.and_then(|o| o.history.as_deref()).unwrap_or(history);
-    let preamble = effective_preamble.map(|preamble| Arc::new(Message::system(preamble)));
-    let chat_history: Vec<Arc<Message>> = preamble
-        .into_iter()
-        .chain(messages_history.iter().cloned())
-        .collect();
+    let history = patch.and_then(|o| o.history.as_deref()).unwrap_or(history);
+    let preamble = effective_preamble.map(|text| Arc::new(Message::system(text)));
 
     if let (Some(name), Some(schema)) = (&output_tool_name, output_schema) {
         tooldefs.push(Arc::new(ToolDefinition {
@@ -230,15 +249,10 @@ pub fn prepare_request(
         }));
     }
 
-    let native_schema = match (&resolved_mode, output_schema) {
-        (OutputMode::Native, Some(schema)) => Some(schema.clone()),
-        _ => None,
-    };
-
-    let mut documents = spec.static_context.clone();
-    if let Some(patch) = patch {
-        documents.extend(patch.extra_context.iter().cloned());
-    }
+    let native_schema = output_schema
+        .filter(|_| matches!(resolved_mode, OutputMode::Native))
+        .cloned();
+    let extra_context = patch.into_iter().flat_map(|p| &p.extra_context);
 
     // Reject impossible choices before spending a provider request.
     let policy = TurnPolicy::resolve(
@@ -249,16 +263,15 @@ pub fn prepare_request(
         hosted,
     )?;
 
-    let mut request = CompletionRequest::new(prompt);
-    request.accept_unknown_finish_reasons = spec.accept_unknown_finish_reasons;
-    let request = request
-        .messages(chat_history)
-        .temperature(temperature)
-        .max_tokens(max_tokens)
+    let request = CompletionRequest::new(prompt)
+        .accept_unknown_finish_reasons(spec.accept_unknown_finish_reasons)
+        .messages(preamble.into_iter().chain(history.iter().cloned()))
+        .temperature(patch.and_then(|o| o.temperature).or(spec.temperature))
+        .max_tokens(patch.and_then(|o| o.max_tokens).or(spec.max_tokens))
         .additional_params(additional_params)
         .options(spec.options.clone())
         .provider_options(spec.provider_options.clone())
-        .documents(documents)
+        .documents(spec.static_context.iter().chain(extra_context).cloned())
         .tools(tooldefs)
         .provider_tools(spec.provider_tools.clone())
         .output_schema(native_schema);

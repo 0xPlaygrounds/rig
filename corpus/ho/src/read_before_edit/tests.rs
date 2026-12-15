@@ -1,5 +1,6 @@
 use rig_basics::coding_tools::{EditTool, ReadTool, WriteTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, calls, connect, log_ended, reply, run_until, scratch_dir,
 };
@@ -14,7 +15,7 @@ use rig_harness::rig_memory::summary_author;
 /// to `model`, after its first frame.
 fn app(
     store: &MemoryStore,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> (App, std::sync::mpsc::Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.add_plugins((AgentPlugin, SessionLogPlugin, ReadTool, EditTool, WriteTool))
@@ -60,7 +61,7 @@ fn edits_need_a_read_of_the_file_as_it_is() {
     let a = file.to_string_lossy().into_owned();
     let n = new.to_string_lossy().into_owned();
 
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         edit("1", &a, "one", "two"),
         calls("2", "read", json!({ "path": a })),
         edit("3", &a, "one", "two"),
@@ -102,10 +103,7 @@ fn edits_need_a_read_of_the_file_as_it_is() {
     drop(first);
 
     // A restart on the same session remembers the last read of `a.txt`.
-    let again = MockCompletionModel::from_stream_turns([
-        edit("7", &a, "three", "four"),
-        reply("third done"),
-    ]);
+    let again = Model::from_stream_turns([edit("7", &a, "three", "four"), reply("third done")]);
     let (mut second, wakes, agent) = app(&store, &again);
     turn(&mut second, &wakes, agent, 1);
     let sent = serde_json::to_string(&again.requests()).unwrap_or_default();

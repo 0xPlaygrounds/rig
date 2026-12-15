@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rig_basics::coding_tools::WriteTool;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::settings::Settings;
 use rig_harness_test_support::MemoryStore;
 
@@ -42,7 +42,7 @@ fn a_turn_that_writes_a_file_is_committed_with_the_model_subject_and_undone() {
     let processes = Processes::default();
     let git = |args: &[&str]| git(&processes, &dir, args).unwrap_or_default();
 
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls(
             "1",
             "write",
@@ -50,7 +50,7 @@ fn a_turn_that_writes_a_file_is_committed_with_the_model_subject_and_undone() {
         ),
         reply("added a"),
     ]);
-    let cheap = MockCompletionModel::from_stream_turns([reply("Add a.txt")]);
+    let cheap = Model::from_stream_turns([reply("Add a.txt")]);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.set_error_handler(bevy_ecs::error::warn)
         .insert_resource(Settings::from_toml(

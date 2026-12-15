@@ -24,8 +24,6 @@ use serde_json::json;
 
 use super::super::support::with_anthropic_cassette;
 
-type AnthropicModel = Model<Messages>;
-
 /// Emits `alpha`, `bravo`, `charlie`, `delta` on separate lines, so a stop
 /// sequence naming any of them cuts the turn at a known point.
 pub(super) const LIST_PROMPT: &str =
@@ -47,7 +45,10 @@ fn weather_tool() -> ToolDefinition {
 }
 
 /// Drain a provider-native stream and return its terminal record.
-async fn terminal_record(model: &AnthropicModel, request: CompletionRequest) -> CompletionResponse {
+async fn terminal_record(
+    model: &Model<Messages>,
+    request: CompletionRequest,
+) -> CompletionResponse {
     let mut stream = model
         .stream(request)
         .expect("stop-sequence stream should open");

@@ -7,6 +7,7 @@
 //! decoded and handed to the machine of the data channel, which places it
 //! in a reply.
 
+use std::convert::Infallible;
 use std::future::{Future, poll_fn};
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -38,18 +39,17 @@ enum Woke {
     Mic,
 }
 
-/// A machine that speaks the live vocabulary on some wire.
-pub trait Live: LiveMachine {}
-
-impl<M: LiveMachine> Live for M {}
-
 /// What a session told and its owner has not taken.
 fn told<M: Machine>(session: &mut LinkSession<M>) -> Vec<M::Event> {
     std::iter::from_fn(|| session.event()).collect()
 }
 
 /// Send a control command to a session that goes on.
-fn control<M: Live>(session: &mut LinkSession<M>, now: Duration, cmd: LiveControl) -> Result<()> {
+fn control<M: LiveMachine>(
+    session: &mut LinkSession<M>,
+    now: Duration,
+    cmd: LiveControl<M::NativeControl>,
+) -> Result<()> {
     match session.control(now, cmd)? {
         ControlFlow::Continue(_) => Ok(()),
         ControlFlow::Break(()) => bail!("the session is over"),
@@ -57,7 +57,11 @@ fn control<M: Live>(session: &mut LinkSession<M>, now: Duration, cmd: LiveContro
 }
 
 /// Send media input to a session that goes on.
-fn media<M: Live>(session: &mut LinkSession<M>, now: Duration, input: LiveMedia) -> Result<()> {
+fn media<M: LiveMachine>(
+    session: &mut LinkSession<M>,
+    now: Duration,
+    input: LiveMedia,
+) -> Result<()> {
     match session.media(now, input)? {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => bail!("the session is over"),
@@ -80,8 +84,8 @@ pub async fn call<M, S>(
     (clip, out): (&Path, &Path),
 ) -> Result<M>
 where
-    M: Live<Link = LiveChannel>,
-    S: Live,
+    M: LiveMachine<Link = LiveChannel>,
+    S: LiveMachine,
 {
     let clock = Instant::now();
     let edge = WebRtc::new(Udp::bind()?, clock).label(label);
@@ -134,8 +138,23 @@ where
         .await;
         let (ended, attached) = (turned?.is_break(), matches!(woke, Woke::Sideband));
         let (events, heard) = match woke {
-            Woke::Control => (told(&mut control_session), Vec::new()),
-            Woke::Sideband => (sideband.as_mut().map(told).unwrap_or_default(), Vec::new()),
+            Woke::Control => (
+                told(&mut control_session)
+                    .into_iter()
+                    .map(LiveEvent::into_common)
+                    .collect(),
+                Vec::new(),
+            ),
+            Woke::Sideband => (
+                sideband
+                    .as_mut()
+                    .map(told)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(LiveEvent::into_common)
+                    .collect(),
+                Vec::new(),
+            ),
             Woke::Speaker => (Vec::new(), told(&mut speaker)),
             Woke::Tick | Woke::Mic => (Vec::new(), Vec::new()),
         };
@@ -181,15 +200,16 @@ where
         let events = events.into_iter().map(|event| (attached, event));
         let placed = told(&mut control_session)
             .into_iter()
-            .map(|event| (false, event));
+            .map(|event| (false, event.into_common()));
         for (attached, event) in events.chain(placed) {
             let who = if attached { "sideband " } else { "" };
             match event {
-                LiveEvent::Ready { session, model } if attached => {
+                // A call's track has its own codec: no echo of a format is read here.
+                LiveEvent::Ready { session, model, .. } if attached => {
                     println!("sideband ready: {model} {}", session.unwrap_or_default());
                     next_frame = Some(now);
                 }
-                LiveEvent::Ready { session, model } => {
+                LiveEvent::Ready { session, model, .. } => {
                     println!("ready: {model} {}", session.unwrap_or_default());
                     if let Some(attach) = attach.take() {
                         sideband = attach(id.as_deref())?;
@@ -200,14 +220,18 @@ where
                 // The attached socket is told what the call is: say it once.
                 _ if attached
                     && !matches!(event, LiveEvent::ToolCall { .. } | LiveEvent::Error(_)) => {}
-                LiveEvent::Heard(text) => println!("heard: {text}"),
-                LiveEvent::Said { reply, text } => println!("reply {reply}: {text}"),
+                LiveEvent::Heard { text, done, .. } => {
+                    println!("heard{}: {text}", crate::mark(done))
+                }
+                LiveEvent::Said {
+                    reply, text, done, ..
+                } => println!("reply {reply}{}: {text}", crate::mark(done)),
                 LiveEvent::ReplyStarted { .. } => (spoke, quiet_since) = (false, None),
                 LiveEvent::Audio(chunk) => {
                     spoke = true;
                     sink.play(&chunk.data)?;
                 }
-                LiveEvent::PersonStarted => {
+                LiveEvent::PersonStarted { .. } => {
                     // The person speaks over a reply: what the edge and the speaker hold of it is not played.
                     sink.hush()?;
                     if speaker.command(now, Hush)?.is_break() {
@@ -215,38 +239,38 @@ where
                     }
                 }
                 LiveEvent::ToolCall {
+                    reply,
                     call,
                     name,
                     arguments,
-                    ..
                 } => {
                     println!("{who}tool call {call}: {name} {arguments}");
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    let result = LiveControl::ToolResult { call, output };
                     // One owner answers: the attached socket when there is one.
                     match (&mut sideband, attached) {
-                        (Some(side), true) => control(side, now, result)?,
-                        (None, false) => control(&mut control_session, now, result)?,
-                        _ => {}
-                    }
-                    quiet_since = None;
-                }
-                LiveEvent::ToolCallBatch { calls, .. } => {
-                    for item in calls {
-                        println!(
-                            "{who}tool call {}: {} {}",
-                            item.call, item.name, item.arguments
-                        );
-                        let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                        let result = LiveControl::ToolResult {
-                            call: item.call,
-                            output,
-                        };
-                        match (&mut sideband, attached) {
-                            (Some(side), true) => control(side, now, result)?,
-                            (None, false) => control(&mut control_session, now, result)?,
-                            _ => {}
+                        (Some(side), true) => {
+                            control(
+                                side,
+                                now,
+                                LiveControl::ToolResult {
+                                    reply,
+                                    call,
+                                    output,
+                                },
+                            )?;
                         }
+                        (None, false) => {
+                            control(
+                                &mut control_session,
+                                now,
+                                LiveControl::ToolResult {
+                                    reply,
+                                    call,
+                                    output,
+                                },
+                            )?;
+                        }
+                        _ => {}
                     }
                     quiet_since = None;
                 }
@@ -286,6 +310,9 @@ pub fn alone(_: Option<&str>) -> Result<Option<LinkSession<Unattached>>> {
 pub enum Unattached {}
 
 impl LiveMachine for Unattached {
+    type NativeControl = Infallible;
+    type NativeEvent = Infallible;
+
     fn next_command_id(&self) -> CommandId {
         match *self {}
     }
@@ -296,6 +323,14 @@ impl LiveMachine for Unattached {
 
     fn capabilities(&self) -> rig::live::LiveCapabilities {
         match *self {}
+    }
+
+    fn is_audio_wire_frame(_: &serde_json::Map<String, serde_json::Value>) -> bool {
+        false
+    }
+
+    fn is_startup_wire_frame(_: &serde_json::Map<String, serde_json::Value>) -> bool {
+        false
     }
 }
 
@@ -309,7 +344,7 @@ impl Machine for Unattached {
         _: Duration,
         _: rig::session::Input<LiveInput, Self::Link>,
         _: &mut rig::session::Tx<Self::Link, LiveEvent>,
-    ) -> rig::session::Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match *self {}
     }
 }

@@ -8,17 +8,18 @@
 //! to a tool that is not in its request (the corpus follow-up tried twice
 //! with Sonnet 4.6 and stopped).
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::effect::EffectFamily;
-use rig::test_utils::{MockCompletionModel, MockTurn};
+use rig::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig_cassette::agent::AgentReplayExt;
 use serde_json::json;
 
 use super::golden_recovery::Add;
 use crate::goldens::families;
 
-pub(crate) fn script() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+pub(crate) fn script() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::tool_call("call-1", "multiply", json!({"x": 2, "y": 3})),
         MockTurn::tool_call("call-2", "divide", json!({"x": 2, "y": 3})),
         MockTurn::tool_call("call-3", "add", json!({"x": 2, "y": 3})),

@@ -13,6 +13,7 @@ use rig::completion::PromptError;
 use rig::effect::EffectFamily;
 use rig::error::ErrorKind;
 use rig::providers::anthropic::completion::CLAUDE_SONNET_4_6;
+use rig::wasm_compat::WasmBoxedStream;
 use rig_cassette::agent::AgentReplayExt;
 use rig_test_support::cassette_models::AnthropicModels;
 
@@ -45,7 +46,9 @@ fn cancelled_reason(error: &PromptError) -> &str {
 }
 
 /// The reason the stream's error item carries, after draining the stream.
-async fn streamed_cancel(stream: &mut rig::agent::StreamingResult) -> String {
+async fn streamed_cancel(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> String {
     let mut reason = None;
     while let Some(item) = stream.next().await {
         match item {

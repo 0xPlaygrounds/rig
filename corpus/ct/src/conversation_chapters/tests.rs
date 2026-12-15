@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
@@ -28,9 +29,9 @@ fn count_judged(
 
 /// The scripted models: the agent's, the boundary model's, the summaries'.
 struct Models3 {
-    agent: MockCompletionModel,
-    boundary: MockCompletionModel,
-    summary: MockCompletionModel,
+    agent: Model<MockScript, MockRuntime>,
+    boundary: Model<MockScript, MockRuntime>,
+    summary: Model<MockScript, MockRuntime>,
 }
 
 fn start(home: &Home, id: &SessionId, models: &Models3) -> (App, Receiver<()>, Entity) {
@@ -116,7 +117,7 @@ fn folded(agent: Entity, n: usize) -> impl Fn(&World) -> bool {
 }
 
 /// The messages of the agent's last request, as text.
-fn last_request(model: &MockCompletionModel) -> String {
+fn last_request(model: &Model<MockScript, MockRuntime>) -> String {
     let requests = model.requests();
     requests
         .last()
@@ -145,8 +146,8 @@ fn chapters_split_fold_unfold_and_survive_a_restart() {
         ))
     };
     let models = Models3 {
-        agent: MockCompletionModel::from_stream_turns((1..=8).map(|n| reply(&format!("done {n}")))),
-        boundary: MockCompletionModel::from_stream_turns([
+        agent: Model::from_stream_turns((1..=8).map(|n| reply(&format!("done {n}")))),
+        boundary: Model::from_stream_turns([
             verdict(true, "Parser"),
             verdict(false, "Parser"),
             verdict(false, "Parser"),
@@ -156,7 +157,7 @@ fn chapters_split_fold_unfold_and_survive_a_restart() {
             verdict(false, "Release"),
             verdict(false, "Hotfix"),
         ]),
-        summary: MockCompletionModel::from_stream_turns([
+        summary: Model::from_stream_turns([
             reply(
                 "## What was done\n- Pratt parser for expressions\n## Decisions\n- Pratt over LALR",
             ),

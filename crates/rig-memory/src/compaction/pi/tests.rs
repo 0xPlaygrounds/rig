@@ -166,18 +166,11 @@ fn counting_and_cutting_go_by_utf16_units() {
         content.extend(more);
     }
     assert_eq!(estimate_message_tokens(&two), 2);
-    let cut = truncate_for_summary(&emoji, TOOL_RESULT_MAX_CHARS);
-    assert!(cut.starts_with(&"😀".repeat(1_000)));
-    assert!(
-        cut.ends_with("[... 1000 more characters truncated]"),
-        "{cut}"
-    );
-    let odd = format!("a{emoji}");
-    let cut = truncate_for_summary(&odd, TOOL_RESULT_MAX_CHARS);
-    assert!(
-        cut.starts_with(&format!("a{}\n", "😀".repeat(999))),
-        "{cut}"
-    );
+    let odd = format!("a{emoji}z");
+    let cut = serialize_conversation(&[result("1", &odd)]);
+    assert!(cut.contains("[Tool result]: a") && cut.ends_with('z'));
+    assert!(cut.contains("1004 characters truncated"), "{cut}");
+    assert!(cut.matches('😀').count() * 2 + 2 <= TOOL_RESULT_MAX_CHARS);
 }
 
 /// Text parts of a user message or a tool result are joined with nothing between them, as pi
@@ -271,6 +264,19 @@ fn a_summary_request_fits_its_output_and_writes_no_cache() {
     // in the 40k window.
     let asked = request.max_tokens.unwrap_or(0);
     assert!((12_000..13_500).contains(&asked), "{asked}");
+    let default_effort = summary_request(&messages, (None, ""), &spec, None, None);
+    assert_eq!(default_effort.ok().and_then(|r| r.max_tokens), Some(asked));
+    let spec = spec.with_reasoning(rig_core::catalog::ReasoningSupport::None);
+    let ordinary = summary_request(&messages, (None, ""), &spec, None, None);
+    assert_eq!(
+        ordinary.ok().and_then(|r| r.max_tokens),
+        Some(MIN_SUMMARY_OUTPUT)
+    );
+    let prefix = turn_prefix_request(&messages, "", &spec, None, None);
+    assert_eq!(
+        prefix.ok().and_then(|r| r.max_tokens),
+        Some(MIN_SUMMARY_OUTPUT)
+    );
     // 40000 - 30000 - 4500 leaves under 32768, so only the fixed 4096 margin is kept.
     assert_eq!(clamp_max_tokens(&spec, 30_000, 32_000), 5_904);
     assert_eq!(clamp_max_tokens(&spec, 1_000, 8_000), 8_000);

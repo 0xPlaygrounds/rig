@@ -8,7 +8,7 @@ use rig::sqlite::{
 use rig::vector_store::{InsertDocuments, VectorStoreIndex};
 use rig::{
     DynModel, Embed,
-    embeddings::{Embedding, EmbeddingsBuilder},
+    embeddings::{Embedding, EmbeddingBatch},
     providers::openai,
 };
 use rusqlite::ffi::{sqlite3, sqlite3_api_routines, sqlite3_auto_extension};
@@ -47,17 +47,19 @@ impl SqliteVectorStoreTable for Word {
     }
 }
 
-type SqliteExtensionFn =
-    unsafe extern "C" fn(*mut sqlite3, *mut *mut c_char, *const sqlite3_api_routines) -> i32;
-
 fn register_sqlite_vec_extension() {
     // Initialize the `sqlite-vec`extension
     // See: https://alexgarcia.xyz/sqlite-vec/rust.html
 
     unsafe {
-        sqlite3_auto_extension(Some(std::mem::transmute::<*const (), SqliteExtensionFn>(
-            sqlite3_vec_init as *const (),
-        )));
+        sqlite3_auto_extension(Some(std::mem::transmute::<
+            *const (),
+            unsafe extern "C" fn(
+                *mut sqlite3,
+                *mut *mut c_char,
+                *const sqlite3_api_routines,
+            ) -> i32,
+        >(sqlite3_vec_init as *const ())));
     }
 }
 
@@ -103,11 +105,8 @@ async fn vector_search_test() {
     let index = vector_store.index(model);
     let query = "What is a glarb?";
     let samples = 1;
-    let req = VectorSearchRequest::builder()
-        .samples(samples)
-        .query(query)
-        .filter(SqliteSearchFilter::eq("id", "doc1".into()))
-        .build();
+    let req = VectorSearchRequest::new(query, samples)
+        .with_filter(SqliteSearchFilter::eq("id", "doc1".into()));
 
     // Query the index
     let results = index.top_n::<serde_json::Value>(req).await.expect("");
@@ -183,10 +182,9 @@ async fn create_embeddings(
             definition: definition.to_string(),
         });
 
-    EmbeddingsBuilder::new(model)
-        .documents(words)
+    EmbeddingBatch::new(words)
         .expect("")
-        .build()
+        .embed(model)
         .await
         .expect("")
 }

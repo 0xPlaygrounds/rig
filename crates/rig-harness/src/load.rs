@@ -36,6 +36,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::observer::Observer;
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::{InternedScheduleLabel, Schedules, SystemKey};
+use bevy_ecs::system::ScheduleSystem;
 use bevy_log::error;
 use bevy_reflect::prelude::*;
 use rig_ecs::prelude::Notice;
@@ -87,14 +88,25 @@ impl<P: Plugin> PluginEntity<P> {
 /// neither; a system a plugin adds later, while the app runs, is no
 /// plugin's.
 #[derive(Resource, Default, Debug)]
-pub struct PluginSystems(HashMap<(String, String), Option<Entity>>);
+pub struct PluginSystems(HashMap<String, HashMap<String, Option<Entity>>>);
+
+/// A display name is attributable only while every declaration agrees.
+pub(crate) fn record_owner(
+    owners: &mut HashMap<String, Option<Entity>>,
+    name: String,
+    plugin: Entity,
+) {
+    let by = owners.entry(name).or_insert(Some(plugin));
+    if *by != Some(plugin) {
+        *by = None;
+    }
+}
 
 impl PluginSystems {
     /// The plugin that added the system `system` to the schedule labelled
     /// `schedule`, if one plugin did.
     pub fn plugin(&self, system: &str, schedule: &str) -> Option<Entity> {
-        let key = (system.to_owned(), schedule.to_owned());
-        self.0.get(&key).copied().flatten()
+        *self.0.get(schedule)?.get(system)?
     }
 
     /// Records each system added since `before` as `plugin`'s.
@@ -103,22 +115,14 @@ impl PluginSystems {
         before: &HashSet<(InternedScheduleLabel, SystemKey)>,
         plugin: Entity,
     ) {
-        let mut added = Vec::new();
-        if let Some(schedules) = world.get_resource::<Schedules>() {
-            for (label, schedule) in schedules.iter() {
-                for (key, system, _) in schedule.graph().systems.iter() {
-                    if !before.contains(&(schedule.label(), key)) {
-                        added.push((system.name().to_string(), format!("{label:?}")));
-                    }
-                }
-            }
-        }
-        let mut systems = world.get_resource_or_init::<PluginSystems>();
-        for key in added {
-            let by = systems.0.entry(key).or_insert(Some(plugin));
-            if *by != Some(plugin) {
-                *by = None;
-            }
+        let added: Vec<_> = systems(world)
+            .filter(|(key, _)| !before.contains(key))
+            .map(|((label, _), system)| (label, system.name().to_string()))
+            .collect();
+        let mut owners = world.get_resource_or_init::<PluginSystems>();
+        for (label, name) in added {
+            let schedule = owners.0.entry(format!("{label:?}")).or_default();
+            record_owner(schedule, name, plugin);
         }
     }
 }
@@ -137,62 +141,59 @@ pub fn stage_conflicts(world: &mut World) -> Vec<String> {
         // Named before the build, which moves the systems out of the graph
         // into the schedule a run has.
         let built = pass.systems().into_iter().flatten();
-        let names: HashMap<SystemKey, String> = (pass.graph().systems.iter())
+        let names: HashMap<SystemKey, _> = (pass.graph().systems.iter())
             .map(|(key, system, _)| (key, system))
             .chain(built)
-            .map(|(key, system)| (key, system.name().to_string()))
+            .map(|(key, system)| (key, system.name()))
             .collect();
         let failure = pass.initialize(world).err();
         let graph = pass.graph();
+        if let Some(failure) = failure
+            && graph.conflicting_systems().is_empty()
+        {
+            return vec![format!(
+                "the agent loop does not build: {}",
+                failure.to_string(graph, world)
+            )];
+        }
+        let systems = world.get_resource::<PluginSystems>();
+        let plugin = |system: &str| {
+            systems
+                .and_then(|systems| systems.plugin(system, &label))
+                .and_then(|plugin| world.get::<Name>(plugin))
+                .map_or_else(|| "the harness".to_owned(), |name| format!("`{name}`"))
+        };
         let name = |key| {
             names
                 .get(key)
-                .cloned()
-                .unwrap_or_else(|| "an unnamed system".to_owned())
+                .map_or("an unnamed system", std::ops::Deref::deref)
         };
-        let conflicts: Vec<(String, String, String)> = (graph.conflicting_systems().iter())
+        graph
+            .conflicting_systems()
+            .iter()
             .map(|(first, second, data)| {
-                let data = data
+                let (first, second) = (name(first), name(second));
+                let mut on = data
                     .iter()
-                    .filter_map(|id| world.components().get_name(*id));
-                let data = data.map(|name| name.to_string()).collect::<Vec<_>>();
-                (name(first), name(second), data.join(", "))
+                    .filter_map(|id| world.components().get_name(*id))
+                    .map(|name| name.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if first.is_empty() {
+                    return format!("the agent loop does not build: {on}");
+                }
+                if on.is_empty() {
+                    on = "the whole world".to_owned();
+                }
+                let plugins = match (plugin(first), plugin(second)) {
+                    (one, other) if one == other => one,
+                    (one, other) => format!("{one} and {other}"),
+                };
+                format!("{plugins}: {first} and {second}, on {on}")
             })
-            .collect();
-        match failure {
-            Some(failure) if conflicts.is_empty() => vec![(
-                String::new(),
-                String::new(),
-                failure.to_string(graph, world),
-            )],
-            _ => conflicts,
-        }
+            .collect()
     });
-    let systems = world.get_resource::<PluginSystems>();
-    let plugin = |system: &str| {
-        systems
-            .and_then(|systems| systems.plugin(system, &label))
-            .and_then(|plugin| world.get::<Name>(plugin))
-            .map_or_else(|| "the harness".to_owned(), |name| format!("`{name}`"))
-    };
-    let conflicts = conflicts.unwrap_or_default().into_iter();
-    conflicts
-        .map(|(first, second, data)| {
-            if first.is_empty() {
-                return format!("the agent loop does not build: {data}");
-            }
-            let on = if data.is_empty() {
-                "the whole world".to_owned()
-            } else {
-                data
-            };
-            let plugins = match (plugin(&first), plugin(&second)) {
-                (one, other) if one == other => one,
-                (one, other) => format!("{one} and {other}"),
-            };
-            format!("{plugins}: {first} and {second}, on {on}")
-        })
-        .collect()
+    conflicts.unwrap_or_default()
 }
 
 /// Shows each of the app's [`stage_conflicts`] as a warning notice at its
@@ -214,14 +215,21 @@ fn warn_stage_conflicts(world: &mut World) {
 }
 
 /// Every system of every schedule, by its schedule's label.
-fn systems(world: &World) -> HashSet<(InternedScheduleLabel, SystemKey)> {
-    let Some(schedules) = world.get_resource::<Schedules>() else {
-        return HashSet::new();
-    };
-    let systems = schedules.iter().flat_map(|(_, schedule)| {
-        (schedule.graph().systems.iter()).map(|(key, ..)| (schedule.label(), key))
-    });
-    systems.collect()
+fn systems(
+    world: &World,
+) -> impl Iterator<Item = ((InternedScheduleLabel, SystemKey), &ScheduleSystem)> {
+    world
+        .get_resource::<Schedules>()
+        .into_iter()
+        .flat_map(Schedules::iter)
+        .flat_map(|(_, schedule)| {
+            let label = schedule.label();
+            schedule
+                .graph()
+                .systems
+                .iter()
+                .map(move |(key, system, _)| ((label, key), system))
+        })
 }
 
 /// The plugin `P` added through [`load`], from `package` at `source`: how
@@ -287,11 +295,7 @@ pub fn load<P: Plugin + Default>(app: &mut App, package: &str, source: &str) {
     };
     // A plugin loaded in another's `build` ends the other's attribution,
     // which resumes once this one is built.
-    let outer = app
-        .world()
-        .get_resource::<Attributing>()
-        .map(|it| it.plugin);
-    Attribute::Close.bracket(app);
+    let outer = stop_attributing(app.world_mut());
     let mut entity = app
         .world_mut()
         .spawn((Name::new(plugin.name().to_owned()), source));
@@ -303,17 +307,11 @@ pub fn load<P: Plugin + Default>(app: &mut App, package: &str, source: &str) {
         entity,
         plugin: PhantomData,
     });
-    Attribute::Open(entity).bracket(app);
-    // `Attribute` before and after it brackets its `finish` and `cleanup`
-    // (and the plugins it adds), which run in the order plugins were
-    // added; after it, the outer's attribution resumes.
-    app.add_plugins(Attribute::Open(entity));
+    // Bevy preserves registration order for all three callbacks, including
+    // plugins added by the plugin itself.
+    app.add_plugins(Attribute(Some(entity)));
     app.add_plugins(plugin);
-    app.add_plugins(outer.map_or(Attribute::Close, Attribute::Open));
-    Attribute::Close.bracket(app);
-    if let Some(outer) = outer {
-        Attribute::Open(outer).bracket(app);
-    }
+    app.add_plugins(Attribute(outer));
 }
 
 /// What a plugin keeps with the session, on the entity [`load`] spawned for
@@ -457,18 +455,18 @@ fn attribute(world: &mut World, plugin: Entity) -> Entity {
         .id()
 }
 
-/// Spawns what was queued while still attributed, then stops.
-fn stop_attributing(world: &mut World, attribute: Entity) {
+/// Records the plugin's systems and flushes its queued spawns before
+/// removing its observer. A nested load resumes the returned plugin.
+fn stop_attributing(world: &mut World) -> Option<Entity> {
+    let active = world.remove_resource::<Attributing>()?;
+    PluginSystems::record(world, &active.before, active.plugin);
     world.flush();
-    world.despawn(attribute);
+    world.despawn(active.observer);
+    Some(active.plugin)
 }
 
-/// Attributes what a plugin spawns in its build, `finish` and `cleanup`,
-/// from its [`Attribute::Open`] to the next `Open` or [`Attribute::Close`].
-enum Attribute {
-    Open(Entity),
-    Close,
-}
+/// Changes attribution at the same plugin boundary in all three phases.
+struct Attribute(Option<Entity>);
 
 /// The plugin being built, finished or cleaned up, the observer
 /// attributing to it, and the systems before it.
@@ -479,36 +477,27 @@ struct Attributing {
     before: HashSet<(InternedScheduleLabel, SystemKey)>,
 }
 
-impl Attribute {
-    /// Ends the attribution open before it, if any, recording its systems;
-    /// an `Open` then starts its plugin's.
-    fn bracket(&self, app: &mut App) {
+impl Plugin for Attribute {
+    fn build(&self, app: &mut App) {
         let world = app.world_mut();
-        if let Some(attributing) = world.remove_resource::<Attributing>() {
-            PluginSystems::record(world, &attributing.before, attributing.plugin);
-            stop_attributing(world, attributing.observer);
-        }
-        if let Self::Open(plugin) = self {
-            let observer = attribute(world, *plugin);
-            let before = systems(world);
+        stop_attributing(world);
+        if let Some(plugin) = self.0 {
+            let observer = attribute(world, plugin);
+            let before = systems(world).map(|(key, _)| key).collect();
             world.insert_resource(Attributing {
-                plugin: *plugin,
+                plugin,
                 observer,
                 before,
             });
         }
     }
-}
-
-impl Plugin for Attribute {
-    fn build(&self, _app: &mut App) {}
 
     fn finish(&self, app: &mut App) {
-        self.bracket(app);
+        self.build(app);
     }
 
     fn cleanup(&self, app: &mut App) {
-        self.bracket(app);
+        self.build(app);
     }
 
     fn is_unique(&self) -> bool {

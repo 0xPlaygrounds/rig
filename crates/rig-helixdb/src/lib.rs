@@ -7,8 +7,8 @@
 use reqwest::{Client, StatusCode};
 use rig_core::{
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex, request::Filter,
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchRequest, VectorStoreError,
+        request::Filter,
     },
     wasm_compat::WasmCompatSend,
 };
@@ -167,8 +167,6 @@ pub struct HelixDBVectorStore {
     model: rig_core::DynModel<rig_core::operation::Embedding>,
 }
 
-pub type HelixDBFilter = Filter<serde_json::Value>;
-
 /// One `VectorSearch` hit, whose `score` is a cosine distance.
 #[derive(Deserialize, Serialize, Clone, Debug)]
 struct QueryResult {
@@ -186,7 +184,7 @@ impl QueryResult {
 
     fn matches(
         &self,
-        req: &rig_core::vector_store::VectorSearchRequest<HelixDBFilter>,
+        req: &VectorSearchRequest<Filter<serde_json::Value>>,
     ) -> Result<bool, VectorStoreError> {
         if req.threshold().is_some_and(|t| self.similarity() < t) {
             return Ok(false);
@@ -228,39 +226,6 @@ impl HelixDBVectorStore {
     pub fn client(&self) -> &HelixDB {
         &self.client
     }
-
-    /// Embeds the query, runs `VectorSearch` and keeps the hits that meet the
-    /// request's threshold and metadata filter, which is evaluated client-side
-    /// against each stored JSON payload. An absent request threshold is sent as
-    /// zero. Errors when a filter needs a payload that is not valid JSON.
-    async fn vector_search(
-        &self,
-        req: &rig_core::vector_store::VectorSearchRequest<HelixDBFilter>,
-    ) -> Result<Vec<QueryResult>, VectorStoreError> {
-        let vector = self.model.embed_text(req.query()).await?.vec;
-
-        let query_input = QueryInput {
-            vector,
-            limit: req.samples(),
-            threshold: req.threshold().unwrap_or_default(),
-        };
-
-        let result: VecResult = self
-            .client
-            .query::<QueryInput, VecResult>("VectorSearch", &query_input)
-            .await
-            .map_err(VectorStoreError::datastore)?;
-
-        result
-            .vec_docs
-            .into_iter()
-            .filter_map(|hit| match hit.matches(req) {
-                Ok(true) => Some(Ok(hit)),
-                Ok(false) => None,
-                Err(error) => Some(Err(error)),
-            })
-            .collect()
-    }
 }
 
 impl InsertDocuments for HelixDBVectorStore {
@@ -299,43 +264,44 @@ impl InsertDocuments for HelixDBVectorStore {
     }
 }
 
-impl VectorStoreIndex for HelixDBVectorStore {
-    type Filter = HelixDBFilter;
+impl ProjectedIndex for HelixDBVectorStore {
+    type Filter = Filter<serde_json::Value>;
 
     /// Returns matches scored by cosine similarity, discarding hits below the
     /// threshold or rejected by the request filter. Filtering runs after
     /// HelixDB's limit, so it can return fewer than `samples` results.
-    async fn top_n<T: for<'a> serde::Deserialize<'a> + WasmCompatSend>(
+    /// Metadata filters require valid JSON payloads even for ID searches.
+    async fn search<P: SearchProjection>(
         &self,
-        req: rig_core::vector_store::VectorSearchRequest<HelixDBFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        self.vector_search(&req)
-            .await?
-            .into_iter()
-            .map(|x| {
-                Ok(VectorSearchResult {
-                    score: x.similarity(),
-                    document: serde_json::from_str(&x.json_payload)?,
-                    id: x.id,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let vector = self.model.embed_text(req.query()).await?.vec;
+
+        let query_input = QueryInput {
+            vector,
+            limit: req.samples(),
+            threshold: req.threshold().unwrap_or_default(),
+        };
+
+        let result: VecResult = self
+            .client
+            .query::<QueryInput, VecResult>("VectorSearch", &query_input)
+            .await
+            .map_err(VectorStoreError::datastore)?;
+
+        let mut hits = Vec::new();
+        for hit in result.vec_docs {
+            if hit.matches(&req)? {
+                hits.push(hit);
+            }
+        }
+        hits.into_iter()
+            .map(|hit| {
+                P::project(hit.similarity(), hit.id, || {
+                    Ok(serde_json::from_str(&hit.json_payload)?)
                 })
             })
             .collect()
-    }
-
-    /// Like `top_n` but returns only scores and ids.
-    async fn top_n_ids(
-        &self,
-        req: rig_core::vector_store::VectorSearchRequest<HelixDBFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        Ok(self
-            .vector_search(&req)
-            .await?
-            .into_iter()
-            .map(|x| VectorSearchIdResult {
-                score: x.similarity(),
-                id: x.id,
-            })
-            .collect())
     }
 }
 

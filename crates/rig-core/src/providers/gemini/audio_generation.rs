@@ -4,7 +4,7 @@
 //! format of the audio a reply carries.
 //!
 //! ```no_run
-//! use rig_core::audio_generation::AudioGenerationRequestBuilder;
+//! use rig_core::audio_generation::AudioGenerationRequest;
 //! use rig_core::providers::gemini::Gemini;
 //! use rig_core::providers::gemini::audio_generation::{
 //!     AudioFormat, GEMINI_3_8_FLASH_TTS, Script, Turn,
@@ -12,7 +12,7 @@
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let model = Gemini::from_env()?.audio_generation(GEMINI_3_8_FLASH_TTS);
-//! let hello = AudioGenerationRequestBuilder::new("Have a wonderful day!", "Kore").build();
+//! let hello = AudioGenerationRequest::new("Have a wonderful day!", "Kore");
 //! let wav = model.call(hello).await?.audio;
 //!
 //! let podcast = Script::speakers([("Joe", "Puck"), ("Jane", "Kore")])
@@ -32,12 +32,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::interactions_api::streaming::usage_of;
-use super::interactions_api::{InteractionSpeech, InteractionSpeechConfig};
+use super::interactions_api::{InteractionSpeech, InteractionSpeechConfig, user_input};
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
 use crate::error::{EncodeError, ProviderError};
 use crate::json_utils::Lenient;
 use crate::operation::AudioGeneration;
 use crate::providers::internal::wire::classify_marker_keyed_frame;
+use crate::providers::internal::{chat, set_fields};
 use crate::wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame};
 
 /// `gemini-3.8-flash-tts`: the most expressive speech model.
@@ -85,32 +86,28 @@ impl Serialize for Turn {
     /// turn names a speaker or a style.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
+        #[serde(tag = "type", rename = "speech_metadata")]
         struct Metadata<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
             #[serde(skip_serializing_if = "Option::is_none")]
             speaker: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             style: Option<&'a str>,
         }
         #[derive(Serialize)]
+        #[serde(tag = "type", rename = "text")]
         struct Text<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
             text: &'a str,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            annotations: Vec<Metadata<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            annotations: Option<[Metadata<'a>; 1]>,
         }
         let annotations = match (&self.speaker, &self.style) {
-            (None, None) => Vec::new(),
-            (speaker, style) => vec![Metadata {
-                kind: "speech_metadata",
+            (None, None) => None,
+            (speaker, style) => Some([Metadata {
                 speaker: speaker.as_deref(),
                 style: style.as_deref(),
-            }],
+            }]),
         };
         Text {
-            kind: "text",
             text: &self.text,
             annotations,
         }
@@ -177,26 +174,21 @@ impl AudioFormat {
 }
 
 /// `response_format` for audio.
-#[derive(Serialize)]
-struct ResponseFormat {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(flatten)]
-    format: AudioFormat,
-}
-
-impl From<AudioFormat> for ResponseFormat {
-    fn from(format: AudioFormat) -> Self {
-        Self {
-            kind: "audio",
-            format,
-        }
+fn response_format(format: AudioFormat) -> Value {
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    enum Format {
+        Audio(AudioFormat),
     }
+    json!(Format::Audio(format))
 }
 
-/// One `user_input` step of `turns`.
-fn input(turns: &[Turn]) -> Value {
-    json!([{ "type": "user_input", "content": turns }])
+fn single_voice(voice: impl Into<String>) -> InteractionSpeechConfig {
+    InteractionSpeechConfig::voice(InteractionSpeech::voice(voice))
+}
+
+fn generation_config(speech: InteractionSpeechConfig) -> Value {
+    json!({ "speech_config": speech })
 }
 
 /// Turns spoken in one voice or one voice per speaker, in a format: a
@@ -212,9 +204,7 @@ pub struct Script {
 impl Script {
     /// A script spoken in `voice`, such as `"Kore"` or a custom voice id.
     pub fn voice(voice: impl Into<String>) -> Self {
-        Self::with(InteractionSpeechConfig::voice(InteractionSpeech::voice(
-            voice,
-        )))
+        Self::with(single_voice(voice))
     }
 
     /// A script whose turns each speaker of the `(speaker, voice)` pairs
@@ -260,19 +250,13 @@ impl Script {
             InteractionSpeechConfig::Voice([voice]) => voice.voice.clone().unwrap_or_default(),
             InteractionSpeechConfig::Speakers { .. } => String::new(),
         };
-        let mut params = json!({
-            "input": input(&self.turns),
-            "generation_config": { "speech_config": self.speech },
-        });
-        if let (Some(format), Some(fields)) = (self.format, params.as_object_mut()) {
-            fields.insert(
-                "response_format".to_owned(),
-                json!(ResponseFormat::from(format)),
-            );
-        }
-        crate::audio_generation::AudioGenerationRequestBuilder::new(text, voice)
-            .additional_params(params)
-            .build()
+        let items = self.turns.iter().map(|turn| json!(turn)).collect();
+        let params = set_fields([
+            ("input", Some(Value::Array(vec![user_input(items)]))),
+            ("generation_config", Some(generation_config(self.speech))),
+            ("response_format", self.format.map(response_format)),
+        ]);
+        AudioGenerationRequest::new(text, voice).additional_params(Value::Object(params))
     }
 }
 
@@ -325,19 +309,24 @@ pub struct Speech {
 /// with `additional_params` merged over it key by key. An `input` there,
 /// such as a [`Script`]'s, takes the place of the text.
 fn create_request_body(model: &str, request: AudioGenerationRequest) -> Value {
-    let mut body = json!({
-        "model": model,
-        "input": input(&[Turn::new(request.text)]),
-        "response_format": ResponseFormat::from(AudioFormat::default()),
-    });
-    if let (false, Some(fields)) = (request.voice.is_empty(), body.as_object_mut()) {
-        let speech = InteractionSpeechConfig::voice(InteractionSpeech::voice(request.voice));
-        fields.insert(
-            "generation_config".to_owned(),
-            json!({ "speech_config": speech }),
-        );
-    }
-    super::apply_params(&mut body, request.additional_params);
+    // Keep the input's slot in wire order, but do not build a turn the script replaces.
+    let params = request.additional_params;
+    let input = match params.as_ref().and_then(|params| params.get("input")) {
+        Some(_) => Value::Null,
+        None => Value::Array(vec![user_input(vec![chat::text(request.text)])]),
+    };
+    let voice = request.voice;
+    let config = (!voice.is_empty()).then(|| generation_config(single_voice(voice)));
+    let mut body = Value::Object(set_fields([
+        ("model", Some(Value::from(model))),
+        ("input", Some(input)),
+        (
+            "response_format",
+            Some(response_format(AudioFormat::default())),
+        ),
+        ("generation_config", config),
+    ]));
+    super::apply_params(&mut body, params);
     body
 }
 
@@ -345,7 +334,6 @@ impl Wire for Speech {
     type Op = AudioGeneration;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = Value;
     type Decoder = DocumentDecoder<AudioGeneration, Value>;
     type Reassembler = crate::wire::document::Unreassembled;
 
@@ -404,16 +392,6 @@ fn speech_of(event: Value) -> Result<AudioGenerationResponse, ProviderError> {
             .unwrap_or_default(),
         ..AudioGenerationResponse::new(audio)
     })
-}
-
-impl super::GeminiConfig {
-    /// The text-to-speech wire.
-    pub(crate) fn audio_generation(&self, model: impl Into<String>) -> Speech {
-        Speech {
-            provider: self.clone(),
-            model: model.into(),
-        }
-    }
 }
 
 #[cfg(test)]

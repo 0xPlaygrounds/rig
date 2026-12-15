@@ -3,6 +3,7 @@
 
 use crate::completion::FinishReason;
 use crate::error::ProviderError;
+use crate::json_utils::Lenient;
 use crate::providers::openai::wire::Quirks;
 
 /// The wire's in-band provider error envelope, when `value`, the frame
@@ -19,21 +20,16 @@ pub(crate) fn provider_error_envelope(
     value
         .get("error")
         .filter(|error| error.is_object() || error.as_str().is_some_and(|s| !s.is_empty()))?;
-    if value
-        .get("choices")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|choices| !choices.is_empty())
-    {
-        return None;
-    }
-    Some(ProviderError::from_provider_body(data))
+    value
+        .arr("choices")
+        .is_empty()
+        .then(|| ProviderError::from_provider_body(data))
 }
 
 /// The message the envelope `error` was made from states, for the reply's log.
 pub(crate) fn envelope_message(error: &ProviderError) -> Option<String> {
-    let body: serde_json::Value = serde_json::from_str(error.provider_response_body()?).ok()?;
-    let message = body.get("error")?.get("message")?.as_str()?;
-    Some(message.to_owned())
+    let body = error.provider_response_json().ok()??;
+    body.get("error")?.str("message").map(str::to_owned)
 }
 
 /// `reason` in the dialect's documented vocabulary

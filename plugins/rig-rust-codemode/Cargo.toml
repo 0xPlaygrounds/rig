@@ -19,9 +19,9 @@ futures = { workspace = true }
 futures-timer = { workspace = true }
 proc-macro2 = { workspace = true }
 rig-core = { workspace = true }
-rig-ecs = { path = "../../crates/rig-ecs", version = "0.47.2", default-features = false }
-rig-harness = { path = "../../crates/rig-harness", version = "0.47.2" }
-rig-tools = { path = "../../crates/rig-tools", version = "0.47.2" }
+rig-ecs = { path = "../../crates/rig-ecs", version = "0.48.0-rc.2", default-features = false }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.2" }
+rig-tools = { path = "../../crates/rig-tools", version = "0.48.0-rc.2" }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -29,5 +29,6 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
+rig-basics = { path = "../rig-basics", default-features = false }
 rig-core = { workspace = true, features = ["test-utils"] }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }

@@ -182,7 +182,6 @@ fn writer_execution_outlives_its_final_until_the_owned_future_finishes() {
 fn an_observer_never_changes_what_the_consumer_receives() {
     use crate::message::{AssistantContent, DocumentSourceKind, Image};
 
-    type Shape = fn() -> Reply;
     fn terminal() -> Result<Relayed, ErrorReport> {
         Ok(Relayed::Done(Arc::new(CompletionResponse::new(
             vec![AssistantContent::text("body")],
@@ -197,7 +196,7 @@ fn an_observer_never_changes_what_the_consumer_receives() {
     fn items(items: Vec<Result<Relayed, ErrorReport>>) -> Reply {
         Reply::Stream(Box::pin(futures::stream::iter(items)))
     }
-    let shapes: [(&str, Shape); 6] = [
+    let shapes: [(&str, fn() -> Reply); 6] = [
         ("a completed response with an image", || {
             Reply::Outcome(Ok(Answered::Completion(
                 CompletionResponse::new(
@@ -468,7 +467,7 @@ fn a_recorder_is_asked_to_keep_events_only_where_it_decides() {
         item(),
         Err(ErrorReport::new(crate::error::ErrorKind::Internal, "item")),
     ] {
-        observed.item(&relayed, None);
+        observed.item(&relayed);
     }
     assert_eq!(asked.0.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
@@ -513,6 +512,9 @@ fn sharing_and_erasing_keep_a_cheap_key() {
     assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(again.serves_custom("test"));
     assert!(!again.serves_custom("other"));
+    let mapped = again.map_stream("same", |_| |item| vec![item]);
+    assert!(mapped.serves_custom("test"));
+    assert!(!mapped.serves_custom("other"));
     assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 

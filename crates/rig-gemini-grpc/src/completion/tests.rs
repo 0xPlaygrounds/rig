@@ -3,7 +3,8 @@ use crate::proto;
 use rig_core::Model;
 use rig_core::completion::CompletionResponse;
 use rig_core::message;
-use rig_core::streaming::CompletionStream;
+use rig_core::operation::Completion;
+use rig_core::streaming::Streamed;
 
 /// The protobuf request `request` sends to `model`.
 fn create_grpc_request(
@@ -65,7 +66,7 @@ pub(crate) fn complete(
 /// The stream the endpoint yields for scripted chunks.
 pub(crate) fn stream_from_events(
     chunks: Vec<Result<GenerateContentResponse, ProviderError>>,
-) -> CompletionStream {
+) -> Streamed<Completion> {
     scripted(chunks).stream(hello()).expect("the stream opens")
 }
 

@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
+use rig_core::Model;
 use rig_core::message::{AssistantMessage, ToolName};
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness::prelude::{
     Agent, AgentPlugin, AppToolsExt, Deliver, DeliveryMode, Entity, On, SessionLogPlugin,
     SpawnedBy, ToolCalled, ToolOptions, TurnOutcome, With, Without,
@@ -178,7 +178,7 @@ fn lists_shrinks_drops_resumes_exports_and_refuses() {
     // `small` resumes in the harness, and its request carries the shrunk
     // result.
     let small_id = ok(locate(&home, "small")).and_then(|dir| dir.id());
-    let model = MockCompletionModel::from_stream_turns([reply("Glad to help.")]);
+    let model = Model::from_stream_turns([reply("Glad to help.")]);
     if let Some(small_id) = small_id {
         let (mut app, wakes) = app_in(&home, &small_id);
         app.insert_resource(scripted_models([("test/model", &model)]))

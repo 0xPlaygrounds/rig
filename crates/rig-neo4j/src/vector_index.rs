@@ -183,13 +183,13 @@ impl Neo4jVectorIndex {
     }
 
     /// Embeds the query and runs the search, deserializing each row as `R`.
-    /// Node data is always requested, even when `R` discards it.
     async fn run_search<R: for<'a> Deserialize<'a>>(
         &self,
         req: &VectorSearchRequest<Neo4jSearchFilter>,
+        return_node: bool,
     ) -> Result<Vec<R>, VectorStoreError> {
         let prompt_embedding = self.embedding_model.embed_text(req.query()).await?;
-        let query = self.build_vector_search_query(prompt_embedding, true, req);
+        let query = self.build_vector_search_query(prompt_embedding, return_node, req);
 
         Neo4jClient::execute_and_collect::<R>(&self.graph, query).await
     }
@@ -217,15 +217,11 @@ impl VectorStoreIndex for Neo4jVectorIndex {
         &self,
         req: VectorSearchRequest<Neo4jSearchFilter>,
     ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let rows = self.run_search::<RowResultNode<T>>(&req).await?;
+        let rows = self.run_search::<RowResultNode<T>>(&req, true).await?;
 
         Ok(rows
             .into_iter()
-            .map(|row| VectorSearchResult {
-                score: row.score,
-                id: row.element_id.to_string(),
-                document: row.node,
-            })
+            .map(|row| VectorSearchResult::new(row.score, row.element_id.to_string(), row.node))
             .collect())
     }
 
@@ -234,14 +230,11 @@ impl VectorStoreIndex for Neo4jVectorIndex {
         &self,
         req: VectorSearchRequest<Neo4jSearchFilter>,
     ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let rows = self.run_search::<RowResult>(&req).await?;
+        let rows = self.run_search::<RowResult>(&req, false).await?;
 
         Ok(rows
             .into_iter()
-            .map(|row| VectorSearchIdResult {
-                score: row.score,
-                id: row.element_id.to_string(),
-            })
+            .map(|row| VectorSearchIdResult::new(row.score, row.element_id.to_string()))
             .collect())
     }
 }
@@ -271,30 +264,25 @@ impl InsertDocuments for Neo4jVectorIndex {
             .unwrap_or(DEFAULT_NODE_LABEL);
         let embedding_property = &self.index_config.embedding_property;
 
-        let mut items: Vec<neo4rs::BoltType> = Vec::new();
-        for (document, embeddings) in documents {
-            let json_doc = serde_json::to_value(&document)?;
-
-            for embedding in embeddings {
-                let mut props = neo4rs::BoltMap::new();
-                if let serde_json::Value::Object(map) = &json_doc {
-                    for (key, value) in map {
-                        props.put(neo4rs::BoltString::new(key), value.to_bolt_type());
-                    }
-                } else {
-                    props.put(neo4rs::BoltString::new("document"), json_doc.to_bolt_type());
+        let items = rig_core::vector_store::flatten_embedded(documents, |document, embedding| {
+            let mut props = match document {
+                serde_json::Value::Object(map) => crate::bolt_map(map),
+                _ => {
+                    let mut map = neo4rs::BoltMap::new();
+                    map.put(neo4rs::BoltString::new("document"), document.to_bolt_type());
+                    map
                 }
-                props.put(
-                    neo4rs::BoltString::new("embedded_text"),
-                    neo4rs::BoltType::String(neo4rs::BoltString::new(&embedding.document)),
-                );
-                props.put(
-                    neo4rs::BoltString::new(embedding_property),
-                    embedding.vec.to_bolt_type(),
-                );
-                items.push(neo4rs::BoltType::Map(props));
-            }
-        }
+            };
+            props.put(
+                neo4rs::BoltString::new("embedded_text"),
+                neo4rs::BoltType::String(neo4rs::BoltString::new(&embedding.document)),
+            );
+            props.put(
+                neo4rs::BoltString::new(embedding_property),
+                embedding.vec.to_bolt_type(),
+            );
+            Ok(neo4rs::BoltType::Map(props))
+        })?;
 
         self.graph
             .run(neo4rs::query(&insert_documents_query(node_label)).param("items", items))

@@ -20,7 +20,7 @@ use rig_core::catalog::ModelSpec;
 use rig_core::completion::Message;
 use rig_core::conversation::{Author, Change, Conversation, Entry, MessageId, Spliced};
 
-use crate::session::replay;
+use crate::session::Fold;
 use crate::{SessionError, Store};
 
 mod pi;
@@ -30,8 +30,8 @@ pub use pi::{
     SUMMARIZATION_SYSTEM_PROMPT, SummaryFailure, clamp_max_tokens, estimate_message_tokens,
     estimate_tokens, find_cut_point, fit_prefix, merge_split_turn, no_history, prepare_compaction,
     prepare_compaction_at, request_tokens, serialize_bounded, serialize_conversation,
-    summarization_request, summary_budget, summary_input_budget, summary_request, summary_text,
-    turn_prefix_budget, turn_prefix_request,
+    serialize_turn_prefix, summarization_request, summary_budget, summary_input_budget,
+    summary_request, summary_text, turn_prefix_budget, turn_prefix_request,
 };
 
 /// What the summary's text opens with in the conversation.
@@ -60,13 +60,13 @@ impl SummaryState {
     /// as pi stores it: a summary with no text still carries its lists. `None` when both are
     /// empty, as before the first compaction.
     pub fn previous_summary(&self) -> Option<String> {
-        Some(self.with_files()).filter(|text| !text.is_empty())
+        Some(pi::with_files(self)).filter(|text| !text.is_empty())
     }
 
     /// The text that stands for the summarized messages in requests, `None` before the first
     /// compaction.
     pub fn message(&self) -> Option<String> {
-        self.previous_summary().map(|_| self.wrapped())
+        self.previous_summary().map(wrapped)
     }
 
     /// The state a summary entry's `text` holds: the summary, and the file lists rig put after
@@ -87,17 +87,10 @@ impl SummaryState {
             modified_files,
         }
     }
+}
 
-    /// The summary, without file lists a model wrote at its end, followed by its file lists.
-    fn with_files(&self) -> String {
-        let files = pi::format_file_operations(&self.read_files, &self.modified_files);
-        format!("{}{files}", pi::without_file_lists(&self.summary))
-    }
-
-    /// [`with_files`](Self::with_files) in the frame requests send it in.
-    fn wrapped(&self) -> String {
-        format!("{OPENS}{}{CLOSES}", self.with_files())
-    }
+fn wrapped(body: String) -> String {
+    format!("{OPENS}{body}{CLOSES}")
 }
 
 /// The end of `text`, a conversation another plugin summarizes for a model `spec` in at most
@@ -210,7 +203,7 @@ pub fn apply_summary(
     if !same || !pi::may_keep_from(now, end) {
         return None;
     }
-    let summary = Entry::new(Message::user(state.wrapped())).by(summary_author());
+    let summary = Entry::new(Message::user(wrapped(pi::with_files(state)))).by(summary_author());
     Some(conversation.splice(..end, [summary], summary_author()))
 }
 
@@ -240,7 +233,7 @@ pub fn summarized_in_log(
     log: &str,
 ) -> Result<BTreeMap<MessageId, Vec<Entry>>, SessionError> {
     let mut replaced = BTreeMap::new();
-    replay(store, log, |before, recorded| {
+    Fold::Replay(&mut |before, recorded| {
         let change = &recorded.change;
         let (Some(summary), Change::Splice { removed, with, .. }) = (summary_in(change), change)
         else {
@@ -253,7 +246,8 @@ pub fn summarized_in_log(
         let taken = removed.iter().filter(|id| !kept(id));
         let taken = taken.filter_map(|id| before.entry(before.index_of(*id)?));
         replaced.entry(summary).or_insert_with(|| taken.collect());
-    })?;
+    })
+    .read(store, log)?;
     Ok(replaced)
 }
 

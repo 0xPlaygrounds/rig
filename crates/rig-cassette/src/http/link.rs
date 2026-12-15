@@ -28,20 +28,21 @@ use std::time::{Duration, Instant};
 use axum::http;
 use futures::future::{BoxFuture, Either};
 use futures::{Sink, Stream};
-use rig_core::http_client::{Error, NoBody, Request, Result};
-use rig_core::ws_client::{
-    CloseFrame, ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt,
-};
+use rig_core::http_client::{Error, NoBody, Request};
+use rig_core::ws_client::{CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(test)]
+use super::CassetteResponse;
 use super::{
-    CassetteError, CassetteInteraction, CassetteResponse, DirectRecorder, IncomingRequest,
-    LinkFault, ReplayBody, ReplayState, recorded_request, recorded_response, request_line_matches,
-    unplayed_matching_index,
+    CassetteError, CassetteInteraction, DirectRecorder, IncomingRequest, LinkFault, ReplayState,
+    recorded_request, recorded_response, request_line_matches, unplayed_matching_index,
 };
 use crate::lock;
-use crate::scrub::{RequestBodyRef, Scrubber, decode_json, header_pairs};
+use crate::scrub::{
+    HeaderText, RequestBodyRef, Scrubber, decode_json, header_pairs, recordable_pairs,
+};
 
 mod media;
 mod player;
@@ -314,25 +315,6 @@ fn held(
     }
 }
 
-/// A close as it is held under its `layout`: its reason through [`held`]
-/// where the layout keeps it, and `''` otherwise. A reason the layout drops
-/// still teaches the scrubber. Replay holds a sent close the same way.
-fn held_close(
-    layout: Layout,
-    scrubber: &mut Scrubber,
-    close: Option<(u16, &str)>,
-) -> std::result::Result<Closed, &'static str> {
-    let Some((code, reason)) = close else {
-        return Ok(Closed::Bare {});
-    };
-    let reason = held(scrubber, reason, document(reason)?)?;
-    let reason = match layout {
-        Layout::Whole => reason,
-        Layout::Fields(_) => String::new(),
-    };
-    Ok(Closed::Status { code, reason })
-}
-
 /// The kind of a frame, as a refusal names it.
 fn kind(frame: &Frame) -> &'static str {
     match frame {
@@ -446,6 +428,12 @@ fn capture(
         }
         (rules.classify)(dir, message).ok_or("classify")
     };
+    let hold = |text: &str, json: Option<Value>| {
+        if sends.is_some() {
+            scrubbed(&mut lock(scrubber), text, json.clone());
+        }
+        held(&mut lock(sends.unwrap_or(scrubber)), text, json)
+    };
     let (text, binary) = match frame {
         Frame::Ping(_) | Frame::Pong(_) if dir == Dir::Down => return Ok(None),
         Frame::Ping(_) | Frame::Pong(_) => return Err("control"),
@@ -458,10 +446,17 @@ fn capture(
                 .as_ref()
                 .map(|close| (close.code, close.reason.as_str()));
             let layout = layout(&Message::Close(status))?;
-            if let (Some(_), Some((_, reason))) = (sends, status) {
-                scrubbed(&mut lock(scrubber), reason, document(reason)?);
-            }
-            let close = held_close(layout, &mut lock(sends.unwrap_or(scrubber)), status)?;
+            let close = match status {
+                None => Closed::Bare {},
+                Some((code, reason)) => {
+                    // Even a discarded reason must pass the gate and teach the scrubber.
+                    let mut reason = hold(reason, document(reason)?)?;
+                    if matches!(layout, Layout::Fields(_)) {
+                        reason = String::new();
+                    }
+                    Closed::Status { code, reason }
+                }
+            };
             return Ok(Some(What::Close { close }));
         }
         Frame::Text(text) => (text.as_str(), false),
@@ -473,10 +468,7 @@ fn capture(
         (Layout::Fields(kept), Some(json)) => described(json, kept)?,
         (Layout::Fields(_), None) => return Err("layout"),
     };
-    if sends.is_some() {
-        scrubbed(&mut lock(scrubber), text, json.clone());
-    }
-    let text = held(&mut lock(sends.unwrap_or(scrubber)), text, json)?;
+    let text = hold(text, json)?;
     Ok(Some(What::Text {
         text,
         media,
@@ -576,9 +568,6 @@ fn fields(
     }
 }
 
-type Live =
-    dyn Fn(Request<NoBody>, ConnectOptions) -> BoxFuture<'static, Result<WebSocket>> + Send + Sync;
-
 /// The links of one cassette session: its sockets, its clock and its driver.
 /// As a websocket backend, recording dials the real upstream origin, whatever
 /// host the request names, and copies each message to the tape through the
@@ -598,7 +587,11 @@ struct Shared {
 enum Mode {
     Record {
         recorder: DirectRecorder,
-        live: Box<Live>,
+        live: Box<
+            dyn Fn(Request<NoBody>, ConnectOptions) -> BoxFuture<'static, Result<WebSocket, Error>>
+                + Send
+                + Sync,
+        >,
         /// The start of [`Links::drive`]: time zero.
         zero: OnceLock<Instant>,
     },
@@ -838,7 +831,7 @@ impl WebSocketClientExt for Links {
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> Result<WebSocket> {
+    ) -> Result<WebSocket, Error> {
         let links = self;
         match &links.0.mode {
             Mode::Record {
@@ -859,7 +852,7 @@ async fn replay(
     deck: &Arc<Mutex<Deck>>,
     request: Request<NoBody>,
     options: ConnectOptions,
-) -> Result<WebSocket> {
+) -> Result<WebSocket, Error> {
     use rig_core::session::Clock;
     let (parts, _) = request.into_parts();
     let scrubber = Scrubber::for_request(&parts.uri.to_string(), &parts.headers);
@@ -879,23 +872,24 @@ async fn replay(
         let found = unplayed_matching_index(policy, &state.interactions, dialled, |_| 0);
         let found = found.and_then(|index| {
             let interaction = state.interactions.get_mut(index)?;
-            Some((index, interaction.link.clone()?, interaction))
+            let withheld = interaction.withheld().is_some();
+            Some((
+                index,
+                interaction.link.take()?,
+                interaction.reply.take()?,
+                withheld,
+            ))
         });
-        let Some((index, link, interaction)) = found else {
+        let Some((index, link, reply, withheld)) = found else {
             // The dial's request line is not named: no fixture vouches for it.
             let unnamed = "a dial matches no unplayed interaction that holds a link";
             return Err(missed(&mut state, unnamed.to_owned()));
         };
-        interaction.consumed = true;
-        let (reply, asked) = (&interaction.reply, &interaction.when.withheld);
-        // A dial's reply is parsed whole, never in chunks: the other arm is no reply.
-        let (ReplayBody::Whole(body), None, None) = (&reply.body, asked, &reply.withheld) else {
+        if withheld {
             // Refused as an HTTP exchange recorded without a body is.
             let bodiless = format!("interaction {index}, a dial, was recorded without a body");
             return Err(missed(&mut state, bodiless));
-        };
-        let body = String::from_utf8_lossy(body).into_owned();
-        let reply = (reply.status, reply.headers.clone(), body);
+        }
         // An `end` is a tape's only where the wire's rules keep one.
         let ended =
             |tape: &[Entry]| matches!(tape.last().map(|it| &it.what), Some(What::End { .. }));
@@ -906,49 +900,53 @@ async fn replay(
         }
         (index, link, reply)
     };
-    let (status, headers, body) = reply;
-    let clock = links;
+    let super::ReplayReply {
+        status,
+        headers,
+        body,
+        ..
+    } = reply;
     // The reply comes when it came: a refusal at its time, and the socket
     // when its tape's `open` is due. Either is before a timeout at its instant.
-    let (refused, tape) = match link.dial {
-        Dial::Rejected { rejected_us } => (Some(Duration::from_micros(rejected_us)), Vec::new()),
-        Dial::Accepted { tape } => (None, tape),
+    let opening = match link.dial {
+        Dial::Rejected { rejected_us } => Err(links.wait_until(Duration::from_micros(rejected_us))),
+        Dial::Accepted { tape } => Ok(tape),
     };
-    let refused = refused.map(|at| clock.wait_until(at));
     let dialled = async {
-        if let Some(refused) = refused {
-            refused.await;
-            return Err(Error::non_success_with_details(status, headers, body));
-        }
+        let tape = match opening {
+            Ok(tape) => tape,
+            Err(refused) => {
+                refused.await;
+                let body = String::from_utf8_lossy(&body).into_owned();
+                return Err(Error::non_success_with_details(status, headers, body));
+            }
+        };
         let slot = {
             let mut deck = lock(deck);
             let player = Player::new(index, tape, links.0.rules, scrubber);
             deck.players.push((player, None));
             deck.players.len() - 1
         };
-        let mut guard = OpeningGuard(deck.clone(), Some(slot));
-        let taped = Taped {
+        let mut taped = Taped {
             deck: deck.clone(),
             slot,
+            opening: true,
         };
-        let mut opening = taped.clone();
-        let opened = std::future::poll_fn(|cx| Pin::new(&mut opening).poll_next(cx));
-        if let Some(Err(error)) = opened.await {
-            return Err(error);
+        if let Some(open) = std::future::poll_fn(|cx| taped.read(cx)).await {
+            open?;
         }
-        guard.1 = None;
-        let (sink, stream) = (Box::pin(taped.clone()), Box::pin(taped));
+        taped.opening = false;
         Ok(WebSocket {
             status,
             headers,
-            sink,
-            stream,
+            sink: Box::pin(taped.clone()),
+            stream: Box::pin(futures::stream::poll_fn(move |cx| taped.read(cx))),
         })
     };
     let Some(within) = options.timeout else {
         return dialled.await;
     };
-    let late = std::pin::pin!(clock.wait_until(clock.now().saturating_add(within)));
+    let late = std::pin::pin!(links.wait_until(links.now().saturating_add(within)));
     match futures::future::select(std::pin::pin!(dialled), late).await {
         Either::Left((dialled, _)) => dialled,
         Either::Right(_) => {
@@ -965,13 +963,19 @@ fn missed(state: &mut ReplayState, diagnostic: String) -> Error {
     refused
 }
 
-/// Cancels a dial's player if `connect` times out or is dropped before `open`.
-struct OpeningGuard(Arc<Mutex<Deck>>, Option<usize>);
+/// Both halves of a taped socket.
+#[derive(Clone)]
+struct Taped {
+    deck: Arc<Mutex<Deck>>,
+    slot: usize,
+    /// The dial owns the only handle until it receives `open`.
+    opening: bool,
+}
 
-impl Drop for OpeningGuard {
+impl Drop for Taped {
     fn drop(&mut self) {
-        if let Some(slot) = self.1
-            && let Some((player, waiter)) = lock(&self.0).players.get_mut(slot)
+        if self.opening
+            && let Some((player, waiter)) = lock(&self.deck).players.get_mut(self.slot)
         {
             player.cancel();
             *waiter = None;
@@ -979,93 +983,79 @@ impl Drop for OpeningGuard {
     }
 }
 
-/// Both halves of a taped socket.
-#[derive(Clone)]
-struct Taped {
-    deck: Arc<Mutex<Deck>>,
-    slot: usize,
-}
-
-impl Taped {
-    fn with<T>(&self, play: impl FnOnce(&mut Deck, usize) -> T) -> T {
-        play(&mut lock(&self.deck), self.slot)
-    }
-}
-
 /// R1 and R6, driven or not. Always ready, and closing it matches nothing.
 impl Sink<Frame> for Taped {
     type Error = Error;
 
-    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         Poll::Ready(Ok(()))
     }
 
-    fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<()> {
-        self.with(|deck, slot| {
-            let played = match deck.players.get_mut(slot) {
-                Some((player, _)) => player.send(&frame),
-                None => Err(LinkFault::Undriven("a tape")),
-            };
-            played.map_err(|fault| deck.fault(fault))
-        })
+    fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<(), Error> {
+        let mut deck = lock(&self.deck);
+        let played = match deck.players.get_mut(self.slot) {
+            Some((player, _)) => player.send(&frame),
+            None => Err(LinkFault::Undriven("a tape")),
+        };
+        played.map_err(|fault| deck.fault(fault))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         Poll::Ready(Ok(()))
     }
 }
 
 /// R2 and R3: the entries the driver released, in tape order.
-impl Stream for Taped {
-    type Item = Result<Frame>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame>>> {
-        self.with(|deck, slot| {
-            if !deck.driving {
-                let fault = deck.fault(LinkFault::Undriven("a taped socket"));
-                return Poll::Ready(Some(Err(fault)));
+impl Taped {
+    fn read(&self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame, Error>>> {
+        let mut deck = lock(&self.deck);
+        if !deck.driving {
+            let fault = deck.fault(LinkFault::Undriven("a taped socket"));
+            return Poll::Ready(Some(Err(fault)));
+        }
+        let Some((player, waiter)) = deck.players.get_mut(self.slot) else {
+            return Poll::Ready(None);
+        };
+        let (index, what) = match player.take() {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Poll::Ready(None),
+            Err(()) => {
+                *waiter = Some(cx.waker().clone());
+                return Poll::Pending;
             }
-            let Some((player, waiter)) = deck.players.get_mut(slot) else {
-                return Poll::Ready(None);
-            };
-            let entry = match player.take() {
-                Ok(Some(entry)) => entry,
-                Ok(None) => return Poll::Ready(None),
-                Err(()) => {
-                    *waiter = Some(cx.waker().clone());
-                    return Poll::Pending;
+        };
+        let frame = match what {
+            // The dial consumes `open` before handing out the stream.
+            What::Open { .. } | What::End { .. } => return Poll::Ready(None),
+            What::Text {
+                text,
+                media,
+                binary,
+            } => {
+                let text = media::rebuild(text, media).map_err(|why| {
+                    Error::permanent(std::io::Error::other(format!("entry {index}: {why}")))
+                })?;
+                if *binary {
+                    Frame::Binary(text.into())
+                } else {
+                    Frame::Text(text)
                 }
-            };
-            let frame = match entry.what {
-                What::End { .. } => return Poll::Ready(None),
-                What::Text {
-                    text,
-                    media,
-                    binary,
-                } => match media::rebuild(&text, &media) {
-                    Ok(text) if binary => Frame::Binary(text.into()),
-                    Ok(text) => Frame::Text(text),
-                    Err(why) => {
-                        let why = format!("entry {}: {why}", player.taken.saturating_sub(1));
-                        let failed = Error::permanent(std::io::Error::other(why));
-                        return Poll::Ready(Some(Err(failed)));
-                    }
-                },
-                What::Close {
-                    close: Closed::Status { code, reason },
-                } => Frame::Close(Some(CloseFrame { code, reason })),
-                What::Close {
-                    close: Closed::Bare {},
-                } => Frame::Close(None),
-                // The connection's `open`: the dial reads it.
-                What::Open { .. } => Frame::Pong(Default::default()),
-            };
-            Poll::Ready(Some(Ok(frame)))
-        })
+            }
+            What::Close {
+                close: Closed::Status { code, reason },
+            } => Frame::Close(Some(CloseFrame {
+                code: *code,
+                reason: reason.clone(),
+            })),
+            What::Close {
+                close: Closed::Bare {},
+            } => Frame::Close(None),
+        };
+        Poll::Ready(Some(Ok(frame)))
     }
 }
 
@@ -1074,11 +1064,15 @@ impl Stream for Taped {
 async fn record(
     links: &Links,
     recorder: &DirectRecorder,
-    live: &Live,
+    live: &(
+         dyn Fn(Request<NoBody>, ConnectOptions) -> BoxFuture<'static, Result<WebSocket, Error>>
+             + Send
+             + Sync
+     ),
     zero: &OnceLock<Instant>,
     mut request: Request<NoBody>,
     options: ConnectOptions,
-) -> Result<WebSocket> {
+) -> Result<WebSocket, Error> {
     let invalid =
         |error: &dyn std::fmt::Display| Error::permanent(std::io::Error::other(error.to_string()));
     // The upstream origin, with the request's own path and query.
@@ -1113,89 +1107,76 @@ async fn record(
     recorder.exchange_opened();
     let dialling = Dialling(recorder, number);
     let sends = Scrubber::for_request(uri.as_str(), request.headers()).into();
-    let headers = request.headers().iter();
-    let headers = headers.filter_map(|(name, value)| Some((name.as_str(), utf8(value)?)));
+    let headers = recordable_pairs(header_pairs(request.headers()));
     let when = recorded_request(request.method().as_str(), uri.as_str(), headers, b"");
-    let reply = |status: http::StatusCode, headers: &http::HeaderMap, body: &str, link| {
-        let headers = headers
-            .iter()
-            .map(|(name, value)| (name.as_str(), String::from_utf8_lossy(value.as_bytes())));
-        let then = CassetteResponse {
-            link,
-            ..recorded_response(status.as_u16(), headers, body.as_bytes())
-        };
-        CassetteInteraction {
-            when: when.clone(),
-            then,
-        }
-    };
     let dialled = live(request, options).await;
     std::mem::forget(dialling);
-    // A reply teaches the scrubber when it comes: not every reply is kept.
-    let replied = match &dialled {
-        Ok(socket) => Some((&socket.headers, "")),
-        Err(Error::InvalidStatusCodeWithDetails { headers, body, .. }) => {
-            Some((headers, body.as_str()))
+    let (status, headers, rejection) = match &dialled {
+        Ok(socket) => (socket.status, &socket.headers, None),
+        Err(Error::InvalidStatusCodeWithDetails {
+            status,
+            headers,
+            body,
+        }) => (*status, headers, Some(body.as_str())),
+        Err(_) => {
+            recorder.refuse(format!("the dial of exchange {number} got no reply"));
+            recorder.exchange_closed();
+            return dialled.map_err(withheld);
         }
-        Err(_) => None,
     };
-    if let Some((headers, body)) = replied {
+    // Even a refused reply must teach the scrubber.
+    {
         let mut scrubber = lock(&recorder.scrubber);
         scrubber.learn_request("", header_pairs(headers));
-        scrubber.learn_body(body);
+        scrubber.learn_body(rejection.unwrap_or_default());
     }
-    let socket = match dialled {
-        Ok(socket) if readable(&socket.headers) => socket,
-        dialled => {
-            match &dialled {
-                Err(Error::InvalidStatusCodeWithDetails {
-                    status,
-                    body,
-                    headers,
-                }) if readable(headers) => {
-                    let rejected_us = since(*zero.get_or_init(Instant::now));
-                    let (v, dial) = (FORMAT, Dial::Rejected { rejected_us });
-                    let rejected = Link { v, dial };
-                    // Its body is captured as an HTTP reply's is: scrubbed, or withheld.
-                    let (none, text) = (RequestBodyRef::Bytes(b""), header_pairs(headers));
-                    let mut scrubber = lock(&recorder.scrubber);
-                    let raw = Some(body.as_bytes());
-                    let prepared = scrubber.prepare_exchange_with_headers("", [], none, text, raw);
-                    let withheld = prepared.response_withheld().cloned();
-                    let body = withheld
-                        .is_none()
-                        .then(|| prepared.response_body.map(|it| scrubber.scrub_prepared(it)))
-                        .flatten();
-                    let body = String::from_utf8_lossy(body.as_deref().unwrap_or_default());
-                    let mut kept = reply(*status, headers, &body, Some(rejected));
-                    if withheld.is_some() {
-                        (kept.then.body, kept.then.withheld) = (None, withheld);
-                    }
-                    drop(scrubber);
-                    recorder.keep(number, kept);
-                }
-                Err(Error::InvalidStatusCodeWithDetails { .. }) | Ok(_) => {
-                    recorder.refuse(UNREADABLE.to_owned());
-                }
-                Err(_) => recorder.refuse(format!("the dial of exchange {number} got no reply")),
-            }
-            recorder.exchange_closed();
-            return Err(match dialled {
-                Err(rejected @ Error::InvalidStatusCodeWithDetails { .. }) => rejected,
-                Err(error) => withheld(error),
-                Ok(_) => invalid(&UNREADABLE),
-            });
-        }
+    if !readable(headers) {
+        recorder.refuse(UNREADABLE.to_owned());
+        recorder.exchange_closed();
+        return Err(dialled.err().unwrap_or_else(|| invalid(&UNREADABLE)));
+    }
+    let reply = |body: &str| {
+        let headers = recordable_pairs(header_pairs(headers));
+        let then = recorded_response(status.as_u16(), headers, body.as_bytes());
+        CassetteInteraction { when, then }
     };
+    if let Some(body) = rejection {
+        let rejected_us = since(*zero.get_or_init(Instant::now));
+        let mut scrubber = lock(&recorder.scrubber);
+        let empty = RequestBodyRef::Bytes(b"");
+        let raw = Some(body.as_bytes());
+        let prepared =
+            scrubber.prepare_exchange_with_headers("", [], empty, header_pairs(headers), raw);
+        let withheld = prepared.response_withheld().cloned();
+        let bytes = prepared
+            .response_body
+            .filter(|_| withheld.is_none())
+            .map(|body| scrubber.scrub_prepared(body));
+        let mut kept = reply(&String::from_utf8_lossy(
+            bytes.as_deref().unwrap_or_default(),
+        ));
+        kept.then.link = Some(Link {
+            v: FORMAT,
+            dial: Dial::Rejected { rejected_us },
+        });
+        if withheld.is_some() {
+            (kept.then.body, kept.then.withheld) = (None, withheld);
+        }
+        drop(scrubber);
+        recorder.keep(number, kept);
+        recorder.exchange_closed();
+        return dialled;
+    }
     let taping = Arc::new(Taping {
         recorder: recorder.clone(),
         rules: links.0.rules,
         zero: *zero.get_or_init(Instant::now),
         number,
-        accepted: reply(socket.status, &socket.headers, "", None),
+        accepted: Some(reply("")),
         sends,
         held: Mutex::default(),
     });
+    let socket = dialled?;
     let open = What::Open { open: Open {} };
     taping.hold(Dir::Down, "open", Ok(Some(open)));
     let sink = Box::pin(Recording {
@@ -1242,11 +1223,7 @@ const UNREADABLE: &str = "a header of a dial or of its reply is not UTF-8";
 
 /// Whether every value is text, so that the scrubber learned it and it is recorded whole.
 fn readable(headers: &http::HeaderMap) -> bool {
-    headers.values().all(|value| utf8(value).is_some())
-}
-
-fn utf8(value: &http::HeaderValue) -> Option<&str> {
-    std::str::from_utf8(value.as_bytes()).ok()
+    header_pairs(headers).all(|(_, value)| matches!(value, HeaderText::Utf8(_)))
 }
 
 /// A live socket's failure as a recording session gets it: its kind, and
@@ -1278,7 +1255,7 @@ struct Taping {
     zero: Instant,
     number: u64,
     /// The dial and its reply, with no link yet.
-    accepted: CassetteInteraction,
+    accepted: Option<CassetteInteraction>,
     /// What replay's scrubber will know: the dial, and what was sent.
     sends: Mutex<Scrubber>,
     held: Mutex<Held>,
@@ -1287,9 +1264,8 @@ struct Taping {
 #[derive(Default)]
 struct Held {
     tape: Vec<Entry>,
-    /// How many entries were reached, kept or refused.
-    reached: usize,
-    refused: bool,
+    /// Entries reached but not kept.
+    refused: usize,
 }
 
 impl Taping {
@@ -1301,9 +1277,9 @@ impl Taping {
         captured: std::result::Result<Option<What>, &'static str>,
     ) {
         let mut held = lock(&self.held);
-        let place = (self.number, Some(held.reached));
+        let place = (self.number, Some(held.tape.len() + held.refused));
         match captured {
-            Ok(None) => return,
+            Ok(None) => {}
             Ok(Some(what)) => {
                 let us = since(self.zero);
                 self.recorder.mark(place.0, place.1, &[dir.name(), kind]);
@@ -1312,10 +1288,9 @@ impl Taping {
             Err(rule) => {
                 let refused = [dir.name(), kind, "refused by", rule];
                 self.recorder.mark(place.0, place.1, &refused);
-                held.refused = true;
+                held.refused += 1;
             }
         }
-        held.reached += 1;
     }
 
     /// The stream ended: hold `end` unless the peer's close was read or an
@@ -1336,7 +1311,7 @@ impl Taping {
     }
 
     /// A write the live socket failed refuses the recording.
-    fn wrote(&self, wrote: Poll<Result<()>>) -> Poll<Result<()>> {
+    fn wrote(&self, wrote: Poll<Result<(), Error>>) -> Poll<Result<(), Error>> {
         if matches!(wrote, Poll::Ready(Err(_))) {
             self.hold(Dir::Up, "error", Err("transport error"));
         }
@@ -1349,16 +1324,17 @@ impl Taping {
 /// of its dial or its payload.
 impl Drop for Taping {
     fn drop(&mut self) {
-        let Held { tape, refused, .. } = std::mem::take(&mut *lock(&self.held));
-        let mut interaction = self.accepted.clone();
-        let (v, dial) = (FORMAT, Dial::Accepted { tape });
-        let link = Link { v, dial };
-        match link.check() {
-            Ok(()) if !refused => {
+        let Held { tape, refused } = std::mem::take(&mut *lock(&self.held));
+        let link = Link {
+            v: FORMAT,
+            dial: Dial::Accepted { tape },
+        };
+        match (link.check(), self.accepted.take()) {
+            (Ok(()), Some(mut interaction)) if refused == 0 => {
                 interaction.then.link = Some(link);
                 self.recorder.keep(self.number, interaction);
             }
-            checked => {
+            (checked, _) => {
                 let why = checked
                     .err()
                     .unwrap_or_else(|| "a rule refused a message".to_owned());
@@ -1378,16 +1354,16 @@ struct Recording<H> {
     taping: Arc<Taping>,
 }
 
-impl Sink<Frame> for Recording<FrameSink> {
+impl Sink<Frame> for Recording<Pin<Box<dyn Sink<Frame, Error = Error> + Send>>> {
     type Error = Error;
 
-    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let Self { half, taping } = self.get_mut();
         taping.wrote(half.as_mut().poll_ready(cx))
     }
 
     /// A refused frame is not forwarded, and one the socket did not take is not held.
-    fn start_send(mut self: Pin<&mut Self>, frame: Frame) -> Result<()> {
+    fn start_send(mut self: Pin<&mut Self>, frame: Frame) -> Result<(), Error> {
         let (kind, captured) = (kind(&frame), self.taping.capture(Dir::Up, &frame));
         let sent = match captured {
             Ok(_) => self.half.as_mut().start_send(frame).map_err(withheld),
@@ -1402,21 +1378,24 @@ impl Sink<Frame> for Recording<FrameSink> {
         sent
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let Self { half, taping } = self.get_mut();
         taping.wrote(half.as_mut().poll_flush(cx))
     }
 
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let Self { half, taping } = self.get_mut();
         taping.wrote(half.as_mut().poll_close(cx))
     }
 }
 
-impl Stream for Recording<Pin<Box<dyn Stream<Item = Result<Frame>> + Send>>> {
-    type Item = Result<Frame>;
+impl Stream for Recording<Pin<Box<dyn Stream<Item = Result<Frame, Error>> + Send>>> {
+    type Item = Result<Frame, Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame>>> {
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame, Error>>> {
         let next = std::task::ready!(self.half.as_mut().poll_next(cx));
         let next = next.map(|next| next.map_err(withheld));
         // What the peer sent is the session's to read: a refusal fails the recording, not the read.

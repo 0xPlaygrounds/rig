@@ -1,6 +1,6 @@
 //! MiniMax speech and voice-cloning smoke tests.
 
-use rig::audio_generation::AudioGenerationRequestBuilder;
+use rig::audio_generation::AudioGenerationRequest;
 use rig::providers::minimax;
 use rig::providers::minimax::voice_clone::{CloneAudio, VoiceClone};
 
@@ -14,7 +14,10 @@ async fn audio_generation_smoke() {
         .audio_generation(minimax::SPEECH_2_8_TURBO);
 
     let response = model
-        .call(AudioGenerationRequestBuilder::new(AUDIO_TEXT, "English_Graceful_Lady").build())
+        .call(AudioGenerationRequest::new(
+            AUDIO_TEXT,
+            "English_Graceful_Lady",
+        ))
         .await
         .expect("audio generation should succeed");
 
@@ -29,10 +32,10 @@ async fn voice_cloning_smoke() {
     let client = minimax::from_env().expect("MINIMAX_API_KEY should be set");
     let sample = client
         .audio_generation(minimax::SPEECH_2_8_TURBO)
-        .call(
-            AudioGenerationRequestBuilder::new([AUDIO_TEXT; 8].join(" "), "English_Graceful_Lady")
-                .build(),
-        )
+        .call(AudioGenerationRequest::new(
+            [AUDIO_TEXT; 8].join(" "),
+            "English_Graceful_Lady",
+        ))
         .await
         .expect("the sample should synthesize")
         .audio;
@@ -51,7 +54,7 @@ async fn voice_cloning_smoke() {
 
     let speech = client
         .audio_generation(minimax::SPEECH_2_8_TURBO)
-        .call(AudioGenerationRequestBuilder::new(AUDIO_TEXT, voice.voice_id).build())
+        .call(AudioGenerationRequest::new(AUDIO_TEXT, voice.voice_id))
         .await
         .expect("the cloned voice should speak");
     assert_nonempty_bytes(&speech.audio);

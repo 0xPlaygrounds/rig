@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::completion::CompletionResponse;
 use crate::json_utils::remove_preserving_order;
 use crate::message::{AssistantContent, Source, SourceLocation, Text};
+use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
 use crate::test_utils::history::{assert_restated_agrees, decode};
 use crate::wire::{Mode, WireFrame};
 
@@ -13,8 +14,8 @@ use crate::wire::{Mode, WireFrame};
 /// and one character, so a span read in the wrong unit misses.
 const ANSWER: &str = "Spain won \u{2014} 2\u{2013}1. Nico Williams scored first. Oyarzabal won it.";
 
-fn wire() -> crate::providers::gemini::completion::GenerateContent {
-    crate::providers::gemini::GeminiConfig::new("k").completion("gemini-2.5-flash")
+fn wire() -> GenerateContent {
+    GenerateContent::new(GeminiConfig::new("k"), "gemini-2.5-flash")
 }
 
 fn frame(value: Value) -> WireFrame {
@@ -173,6 +174,34 @@ fn a_streamed_reply_cites_what_the_unary_reply_cites() {
     };
     assert_eq!(cited(text), expected_grounding());
     assert_restated_agrees(&wire(), [frame(unary)], streamed.map(frame));
+}
+
+/// The final chunk cites a block closed in an earlier chunk, one just
+/// closed by a thought, and one still open when the metadata arrives.
+#[test]
+fn grounding_borrows_closed_queued_and_open_answer_blocks() {
+    let (first, rest) = ANSWER.split_at(bytes_of("Nico"));
+    let (middle, last) = rest.split_at(bytes_of("Oyarzabal") - first.len());
+    let mut claims = supports(0);
+    claims.insert(0, support(0, 0, "Spain won", &[0], &[0.75]));
+    let streamed = [
+        chunk(
+            json!([{"text": first}, {"text": "checking", "thought": true}]),
+            json!({}),
+        ),
+        finished(chunk(
+            json!([
+                {"text": middle}, {"text": "checking", "thought": true}, {"text": last}
+            ]),
+            grounding(claims),
+        )),
+    ];
+    let reply = decode(&wire(), Mode::Streaming, streamed.map(frame)).expect("the stream decodes");
+    let [first, middle, last] = texts(&reply)[..] else {
+        panic!("three text blocks")
+    };
+    assert_eq!(cited(first)[0].0.as_deref(), Some("Spain won"));
+    assert_eq!([cited(middle), cited(last)].concat(), expected_grounding());
 }
 
 /// A grounding chunk from retrieval without a URI cites its document, with

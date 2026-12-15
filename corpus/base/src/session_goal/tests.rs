@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 
 use super::*;
@@ -18,7 +19,10 @@ fn record_replies(mut notices: MessageReader<Notice>, mut replies: ResMut<Replie
 
 /// The kernel and the plugin on `store`, after the first frame restored the
 /// session, with its one agent answered by `model`.
-fn start(store: &MemoryStore, model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn start(
+    store: &MemoryStore,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.set_error_handler(bevy_ecs::error::warn)
         .add_plugins((AgentPlugin, SessionLogPlugin, SessionGoalPlugin))
@@ -57,7 +61,12 @@ fn command(app: &mut App, agent: Entity, line: &str) -> String {
 }
 
 /// Asks `agent` something and returns the request the model got, as JSON.
-fn ask(app: &mut App, wakes: &Receiver<()>, agent: Entity, model: &MockCompletionModel) -> String {
+fn ask(
+    app: &mut App,
+    wakes: &Receiver<()>,
+    agent: Entity,
+    model: &Model<MockScript, MockRuntime>,
+) -> String {
     let before = model.request_count();
     let ask = Deliver::new(agent, "What next?", DeliveryMode::Queue);
     app.world_mut().trigger(ask);
@@ -74,7 +83,7 @@ fn ask(app: &mut App, wakes: &Receiver<()>, agent: Entity, model: &MockCompletio
 #[test]
 fn the_goal_is_in_every_request_survives_a_restart_and_is_absent_in_a_new_session() {
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns([reply("On it.")]);
+    let model = Model::from_stream_turns([reply("On it.")]);
     let (mut app, wakes, agent) = start(&store, &model);
     let set = command(&mut app, agent, "goal Ship   OAuth");
     assert_eq!(set, "Session goal set: Ship OAuth");
@@ -91,7 +100,7 @@ fn the_goal_is_in_every_request_survives_a_restart_and_is_absent_in_a_new_sessio
     drop(app);
 
     // A restart on the same session brings it back.
-    let model = MockCompletionModel::from_stream_turns([reply("Still on it.")]);
+    let model = Model::from_stream_turns([reply("Still on it.")]);
     let (mut app, wakes, agent) = start(&store, &model);
     assert_eq!(command(&mut app, agent, "goal"), "Session goal: Ship OAuth");
     assert_eq!(resume_label(&mut app), "◎ Ship OAuth");
@@ -102,7 +111,7 @@ fn the_goal_is_in_every_request_survives_a_restart_and_is_absent_in_a_new_sessio
         command(&mut app, agent, "goal clear"),
         "Session goal cleared."
     );
-    let model_after = MockCompletionModel::from_stream_turns([reply("Fine.")]);
+    let model_after = Model::from_stream_turns([reply("Fine.")]);
     if let Some(connection) = connect(&model_after) {
         app.world_mut().entity_mut(agent).insert(connection);
     }
@@ -112,7 +121,7 @@ fn the_goal_is_in_every_request_survives_a_restart_and_is_absent_in_a_new_sessio
     drop(app);
 
     // `/new` runs a session on a store of its own: no goal there.
-    let model = MockCompletionModel::from_stream_turns([reply("Hello.")]);
+    let model = Model::from_stream_turns([reply("Hello.")]);
     let (mut app, wakes, agent) = start(&MemoryStore::default(), &model);
     let shown = command(&mut app, agent, "goal");
     assert_eq!(shown, "No session goal; /goal <text> sets one.");

@@ -4,13 +4,14 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use rig_core::Model;
 use rig_core::catalog::Catalog;
 use rig_core::http_client::{
-    self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
+    self, Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
     StatusCode,
 };
 use rig_core::providers::registry::ConnectOptions;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_core::wasm_compat::WasmCompatSend;
 use rig_harness::settings::Settings;
 use rig_harness_test_support::{
@@ -24,27 +25,30 @@ use super::*;
 const CLAUDE: &str = "anthropic/claude-haiku-4-5";
 const CHANGELOG: &str = "https://github.com/hyperium/http/blob/master/CHANGELOG.md";
 
-/// One streamed reply: its SSE chunks, the last maybe a cut connection.
-type Script = Vec<Result<String, &'static str>>;
-
 /// An HTTP client serving Anthropic's Messages API from scripted streams,
 /// keeping each request body.
 #[derive(Clone, Default)]
-struct Fake(Arc<Mutex<(VecDeque<Script>, Vec<Value>)>>);
+struct Fake(Arc<Mutex<Exchange>>);
+
+#[derive(Default)]
+struct Exchange {
+    replies: VecDeque<Vec<Result<String, &'static str>>>,
+    sent: Vec<Value>,
+}
 
 impl Fake {
-    fn new(replies: impl IntoIterator<Item = Script>) -> Self {
-        Self(Arc::new(Mutex::new((
-            replies.into_iter().collect(),
-            Vec::new(),
-        ))))
+    fn new(replies: impl IntoIterator<Item = Vec<Result<String, &'static str>>>) -> Self {
+        Self(Arc::new(Mutex::new(Exchange {
+            replies: replies.into_iter().collect(),
+            sent: Vec::new(),
+        })))
     }
 
     fn sent(&self) -> Vec<Value> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .1
+            .sent
             .clone()
     }
 }
@@ -53,7 +57,7 @@ impl HttpClientExt for Fake {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         let body = match request.into_body() {
             RequestBody::Bytes(body) => body,
@@ -61,9 +65,9 @@ impl HttpClientExt for Fake {
         };
         let script = {
             let mut api = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            api.1
+            api.sent
                 .push(serde_json::from_slice(&body).unwrap_or_default());
-            api.0.pop_front().unwrap_or_default()
+            api.replies.pop_front().unwrap_or_default()
         };
         let chunks = script.into_iter().map(|chunk| match chunk {
             Ok(text) => Ok(Bytes::from(text)),
@@ -72,11 +76,10 @@ impl HttpClientExt for Fake {
                 why,
             ))),
         });
-        let stream: BoxedStream = Box::pin(futures::stream::iter(chunks));
         let response = Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/event-stream")
-            .body(stream);
+            .body(ResponseBody::stream(futures::stream::iter(chunks)));
         future::ready(response.map_err(http_client::Error::Protocol))
     }
 }
@@ -124,7 +127,7 @@ fn end(reason: &str, searches: u64) -> Vec<Result<String, &'static str>> {
 
 /// Text, a provider-run search streaming its query, its result, a cited
 /// text and a local `read`; cut inside the search when `cut`.
-fn searching(cut: bool) -> Script {
+fn searching(cut: bool) -> Vec<Result<String, &'static str>> {
     let mut script = vec![start()];
     script.extend(text(0, "Let me check."));
     script.push(block(
@@ -174,7 +177,7 @@ fn searching(cut: bool) -> Script {
     script
 }
 
-fn answering(answer: &str) -> Script {
+fn answering(answer: &str) -> Vec<Result<String, &'static str>> {
     let mut script = vec![start()];
     script.extend(text(0, answer));
     script.extend(end("end_turn", 0));
@@ -199,7 +202,7 @@ fn read(called: On<ToolCalled<Value>>, mut calls: Query<&mut Decision, ToolCalls
     }
 }
 
-fn app(fake: &Fake, other: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn app(fake: &Fake, other: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     let settings = format!(
         "[provider_tools.models.\"{CLAUDE}\"]\nserver_tools = [\"web_search\"]\n\
@@ -270,7 +273,7 @@ fn provider_run_search_is_kept_replayed_natively_and_sent_as_text_elsewhere() {
         answering("Timeouts are unchanged in http 1.3.0 [1]."),
         answering("You're welcome."),
     ]);
-    let other = MockCompletionModel::from_stream_turns([reply("No timeout changes.")]);
+    let other = Model::from_stream_turns([reply("No timeout changes.")]);
     let (mut app, wakes, agent) = app(&fake, &other);
     turn(
         &mut app,

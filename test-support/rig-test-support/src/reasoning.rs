@@ -18,7 +18,7 @@ use rig_agent::agent::HookContext;
 
 use rig_agent::agent::MultiTurnStreamItem;
 
-use rig_agent::agent::ObservationAction;
+use rig_agent::agent::HookAction;
 
 use rig_agent::agent::ReasoningDelta;
 
@@ -91,11 +91,7 @@ impl ReasoningDeltaHookRecorder {
 }
 
 impl AgentHook for ReasoningDeltaHookRecorder {
-    async fn on_reasoning_delta(
-        &self,
-        ctx: &HookContext,
-        event: ReasoningDelta<'_>,
-    ) -> ObservationAction {
+    async fn on_reasoning_delta(&self, ctx: &HookContext, event: ReasoningDelta<'_>) -> HookAction {
         assert!(
             ctx.is_streaming(),
             "ReasoningDelta must only be dispatched on the streaming surface"
@@ -109,7 +105,7 @@ impl AgentHook for ReasoningDeltaHookRecorder {
                 aggregated: Some(event.aggregated.to_owned()),
                 turn: ctx.turn(),
             }));
-        ObservationAction::continue_run()
+        HookAction::Continue
     }
 
     fn observes(&self, kind: StepEventKind) -> bool {

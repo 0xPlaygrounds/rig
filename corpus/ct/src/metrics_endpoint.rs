@@ -28,7 +28,7 @@ use serde::Deserialize;
 pub mod registry;
 mod server;
 
-use registry::{Labels, SharedRegistry};
+use registry::SharedRegistry;
 
 /// The option naming the address to serve on, such as `127.0.0.1:9464`.
 pub const METRICS: &str = "metrics";
@@ -198,7 +198,7 @@ fn turn_settled(
         let took = began.elapsed().as_secs_f64();
         registry
             .lock()
-            .observe(registry::TURN_DURATION, Labels::new(), took);
+            .observe(registry::TURN_DURATION, Vec::new(), took);
     }
 }
 
@@ -277,20 +277,20 @@ fn settled_activity(
     note_activity(settled.entity, &effects, &ids, &registry);
 }
 
-/// An agent as the gauges read it.
-type AgentGauge<'a> = (
-    &'a AgentId,
-    Has<ActiveTurn>,
-    Has<SpawnedBy>,
-    &'a LastUsage,
-    Option<&'a Connection>,
-    Has<ContextStale>,
-);
-
 /// Sets every gauge from the world as the frame left it, the session label,
 /// and each agent's activity from what streamed.
 fn gauges(
-    agents: Query<AgentGauge, With<Agent>>,
+    agents: Query<
+        (
+            &AgentId,
+            Has<ActiveTurn>,
+            Has<SpawnedBy>,
+            &LastUsage,
+            Option<&Connection>,
+            Has<ContextStale>,
+        ),
+        With<Agent>,
+    >,
     asks: Query<&HoldOf, (With<Ask>, Without<Outcome>, Without<Settled>)>,
     approvals: Query<(), With<NeedsApproval>>,
     mut deltas: MessageReader<StreamDelta>,
@@ -319,12 +319,9 @@ fn gauges(
         .filter(|&&HoldOf(held)| approvals.contains(held))
         .count();
     let mut gauges = vec![
-        ((registry::AGENTS_BUSY, Labels::new()), busy as f64),
-        (
-            (registry::SUBAGENTS_RUNNING, Labels::new()),
-            subagents as f64,
-        ),
-        ((registry::APPROVALS_WAITING, Labels::new()), waiting as f64),
+        ((registry::AGENTS_BUSY, Vec::new()), busy as f64),
+        ((registry::SUBAGENTS_RUNNING, Vec::new()), subagents as f64),
+        ((registry::APPROVALS_WAITING, Vec::new()), waiting as f64),
     ];
     let mut present = BTreeSet::new();
     for (id, _, _, last, connection, stale) in &agents {
@@ -345,10 +342,7 @@ fn gauges(
     registry.set_gauges(gauges);
 }
 
-/// What tells a logged warning or error from another.
-type Fingerprint = (NoticeLevel, String, String, Option<String>);
-
-fn fingerprint(logged: &Logged) -> Fingerprint {
+fn fingerprint(logged: &Logged) -> (NoticeLevel, String, String, Option<String>) {
     (
         logged.level,
         logged.target.clone(),
@@ -363,7 +357,7 @@ fn fingerprint(logged: &Logged) -> Fingerprint {
 /// last one counted.
 fn plugin_errors(
     diagnostics: Res<Diagnostics>,
-    mut last: Local<Option<Fingerprint>>,
+    mut last: Local<Option<(NoticeLevel, String, String, Option<String>)>>,
     registry: Res<SharedRegistry>,
 ) {
     let kept = &diagnostics.0;

@@ -177,11 +177,22 @@ impl Resolved {
     }
 }
 
-/// A position in reading order, by logical line start row and byte offset.
-type Point = (usize, usize);
-
-fn hull<T: Ord>(anchor: Range<T>, head: Range<T>) -> Range<T> {
+fn hull<T: Ord>(anchor: Range<T>, head: Option<Range<T>>) -> Range<T> {
+    let Some(head) = head else {
+        return anchor;
+    };
     anchor.start.min(head.start)..anchor.end.max(head.end)
+}
+
+/// Bytes selected on a single painted row or logical line.
+fn selected<T: Eq>(span: &Range<(T, usize)>, line: T, len: usize) -> Range<usize> {
+    let start = if line == span.start.0 {
+        span.start.1
+    } else {
+        0
+    };
+    let end = if line == span.end.0 { span.end.1 } else { len };
+    start..end
 }
 
 impl Gesture {
@@ -219,9 +230,8 @@ impl Gesture {
             pane,
             frame: &frame,
         });
-        if let Some((transcript, anchor)) = transcript
-            .as_ref()
-            .and_then(|transcript| Some((transcript, transcript.hit(self.from, false)?)))
+        if let Some(transcript) = transcript
+            && let Some(anchor) = transcript.hit(self.from, false)
         {
             let anchor = transcript.unit(anchor, self.unit)?;
             let area = transcript.text_area();
@@ -233,14 +243,10 @@ impl Gesture {
                     to.x = area.right().saturating_sub(1);
                 }
             }
-            let range = match transcript
+            let head = transcript
                 .hit(to, self.unit == SelectUnit::Char)
-                .and_then(|hit| transcript.unit(hit, self.unit))
-            {
-                Some(head) => hull(anchor, head),
-                None => anchor,
-            };
-            transcript.collect(range, &mut result);
+                .and_then(|hit| transcript.unit(hit, self.unit));
+            transcript.collect(hull(anchor, head), &mut result);
         } else {
             frame.collect(self.from, head, self.unit, &mut result)?;
         }
@@ -300,17 +306,10 @@ impl Surface<'_> {
             let bytes = unit_bytes(&text, bytes.clone(), unit)?;
             Some((at.y, bytes.start)..(at.y, bytes.end))
         };
-        let anchor = at(from, false)?;
-        let span = at(to, unit == SelectUnit::Char)
-            .map_or_else(|| anchor.clone(), |head| hull(anchor.clone(), head));
+        let span = hull(at(from, false)?, at(to, unit == SelectUnit::Char));
         for y in span.start.0..=span.end.0 {
             let (text, glyphs) = self.row(y);
-            let start = if y == span.start.0 { span.start.1 } else { 0 };
-            let end = if y == span.end.0 {
-                span.end.1
-            } else {
-                text.len()
-            };
+            let Range { start, end } = selected(&span, y, text.len());
             if let Some(selected) = text.get(start..end) {
                 if y != span.start.0 {
                     out.text.push('\n');
@@ -399,11 +398,7 @@ impl Transcript<'_> {
             return None;
         }
         let row = self.pane.on_screen.start + usize::from(at.y - self.pane.area.y);
-        let (raw, joint) = self
-            .pane
-            .transcript
-            .rows_in(&self.pane.parts, row..row + 1)
-            .next()?;
+        let (raw, joint) = self.pane.transcript.rows_in(row..row + 1).next()?;
         let raw = raw.to_string();
         if !self.matches_row(&raw, at.y) {
             return None;
@@ -419,17 +414,21 @@ impl Transcript<'_> {
     }
 
     fn line(&self, rows: Range<usize>) -> DrawnLine {
-        let source = self.pane.transcript.rows_in(&self.pane.parts, rows.clone());
+        let source = self.pane.transcript.rows_in(rows.clone());
         join_rows(rows, source.map(|(row, joint)| (row.to_string(), joint)))
     }
 
-    fn unit(&self, (row, local): (usize, Range<usize>), unit: SelectUnit) -> Option<Range<Point>> {
+    fn unit(
+        &self,
+        (row, local): (usize, Range<usize>),
+        unit: SelectUnit,
+    ) -> Option<Range<(usize, usize)>> {
         let state = self.pane;
         if unit == SelectUnit::Block {
-            let block = state.transcript.block_rows(&state.parts, row)?;
+            let block = state.transcript.block_rows(row)?;
             return Some((block.start, 0)..(block.end, 0));
         }
-        let line = self.line(state.transcript.logical_rows(&state.parts, row)?);
+        let line = self.line(state.transcript.logical_rows(row)?);
         let start = *line.starts.get(row - line.rows.start)?;
         if unit == SelectUnit::WordOrLink && local.is_empty() {
             return None;
@@ -438,17 +437,17 @@ impl Transcript<'_> {
         Some((line.rows.start, bytes.start)..(line.rows.start, bytes.end))
     }
 
-    fn collect(&self, span: Range<Point>, out: &mut Resolved) {
+    fn collect(&self, span: Range<(usize, usize)>, out: &mut Resolved) {
         let state = self.pane;
         let end_row = if span.end.1 == 0 {
             span.end.0
-        } else if let Some(rows) = state.transcript.logical_rows(&state.parts, span.end.0) {
+        } else if let Some(rows) = state.transcript.logical_rows(span.end.0) {
             rows.end
         } else {
             return;
         };
         let rows = span.start.0..end_row;
-        let source = state.transcript.rows_in(&state.parts, rows.clone());
+        let source = state.transcript.rows_in(rows.clone());
         let (mut line, mut byte, mut line_start) = (span.start.0, 0, out.text.len());
         for (row, (raw, joint)) in rows.zip(source) {
             let raw = raw.to_string();
@@ -457,16 +456,7 @@ impl Transcript<'_> {
                 out.text.push('\n');
                 (line, byte, line_start) = (row, 0, out.text.len());
             }
-            let start = if line == span.start.0 {
-                span.start.1
-            } else {
-                0
-            };
-            let end = if line == span.end.0 {
-                span.end.1
-            } else {
-                usize::MAX
-            };
+            let Range { start, end } = selected(&span, line, usize::MAX);
             let (gap, content) = unwrapped_row(&raw, joint);
             let content_start = byte + gap.len();
             if state.on_screen.contains(&row) {

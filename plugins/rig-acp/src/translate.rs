@@ -115,8 +115,8 @@ pub(crate) fn tool_asked(
 
 /// The directory an agent's relative paths start from: its [`WorkDir`],
 /// else the project's.
-pub(crate) fn cwd_of(work: Option<&WorkDir>, root: &ProjectRoot) -> std::path::PathBuf {
-    work.map_or_else(|| root.0.clone(), |WorkDir(dir)| dir.clone())
+pub(crate) fn cwd_of<'a>(work: Option<&'a WorkDir>, root: &'a ProjectRoot) -> &'a Path {
+    work.map_or(&root.0, |WorkDir(dir)| dir)
 }
 
 /// The call `id`'s update to `status`.
@@ -130,7 +130,7 @@ const NEVER_RAN: &str = "Never ran.";
 
 /// A call's last update: done, or failed when `failed`, with what it
 /// answered.
-pub(crate) fn tool_done(id: &str, failed: bool, output: String) -> acp::ToolCallUpdate {
+pub(crate) fn tool_done(id: String, failed: bool, output: String) -> acp::ToolCallUpdate {
     let status = match failed {
         true => acp::ToolCallStatus::Failed,
         false => acp::ToolCallStatus::Completed,
@@ -141,7 +141,7 @@ pub(crate) fn tool_done(id: &str, failed: bool, output: String) -> acp::ToolCall
         .status(status)
         .content(vec![content])
         .raw_output(Value::String(output));
-    acp::ToolCallUpdate::new(id.to_owned(), fields)
+    acp::ToolCallUpdate::new(id, fields)
 }
 
 /// What a tool result's `content` says, as text: the same for a call live
@@ -185,137 +185,117 @@ pub(crate) fn replay(
     cwd: &Path,
     workspace: &dyn Workspace,
 ) -> Vec<acp::SessionUpdate> {
-    let mut entries = Vec::new();
-    let mut expanded = HashSet::new();
-    for entry in conversation.entries() {
-        expand(entry.id, replaced, &mut expanded, &mut entries);
-        if !replaced.contains_key(&entry.id) && shown(entry.author) {
-            entries.push((Some(entry.id), std::sync::Arc::new(entry.message.clone())));
-        }
-    }
-    // Results answer the calls waiting with their id in call order, one
-    // each, as rig pairs them: a failed or stopped reply's calls wait for
-    // none. A message saved without an id has none to give its calls: they
-    // are numbered apart.
-    let (mut calls, mut waiting, mut results) = (Vec::new(), HashMap::new(), HashMap::new());
-    let mut unnumbered = 0;
-    for (id, message) in &entries {
-        match &**message {
-            message::Message::Assistant(reply) => {
-                let ran = !reply.stop.as_ref().is_some_and(StopReason::is_failure);
-                for (n, call) in reply.tool_calls().enumerate() {
-                    let acp_id = match id {
-                        Some(id) => call_id(agent, *id, n),
-                        None => {
-                            unnumbered += 1;
-                            format!("{agent}/-/{unnumbered}")
-                        }
-                    };
-                    if ran {
-                        let queue: &mut VecDeque<String> =
-                            waiting.entry(call.id.clone()).or_default();
-                        queue.push_back(acp_id.clone());
-                    }
-                    calls.push(acp_id);
-                }
-            }
-            message::Message::User { content } => {
-                for part in content.iter() {
-                    if let UserContent::ToolResult(result) = part
-                        && let Some(acp_id) =
-                            waiting.get_mut(&result.call).and_then(VecDeque::pop_front)
-                    {
-                        results.insert(acp_id, result);
-                    }
-                }
-            }
-            message::Message::System { .. } => {}
-        }
-    }
-    let mut calls = calls.into_iter();
     let mut updates = Vec::new();
-    for (id, message) in &entries {
-        match &**message {
-            message::Message::User { content } => {
-                for part in content.iter() {
-                    let block = match part {
-                        UserContent::Text(text) => Some(acp::ContentBlock::from(text.text.clone())),
-                        UserContent::Image(picture) => image(picture),
-                        _ => None,
-                    };
-                    if let Some(block) = block {
-                        let chunk = chunk(block, *id);
-                        updates.push(acp::SessionUpdate::UserMessageChunk(chunk));
+    let mut waiting: HashMap<_, VecDeque<(usize, String)>> = HashMap::new();
+    let mut unnumbered = 0;
+    let mut expanded = HashSet::new();
+    let mut emit = |id, message: &message::Message| match message {
+        message::Message::User { content } => {
+            for part in content.iter() {
+                let block = match part {
+                    UserContent::Text(text) => Some(acp::ContentBlock::from(text.text.clone())),
+                    UserContent::Image(picture) => image(picture),
+                    UserContent::ToolResult(result) => {
+                        if let Some((at, id)) =
+                            waiting.get_mut(&result.call).and_then(VecDeque::pop_front)
+                            && let Some(slot) = updates.get_mut(at)
+                        {
+                            let done = tool_done(id, result.is_error, tool_output(&result.content));
+                            *slot = Some(acp::SessionUpdate::ToolCallUpdate(done));
+                        }
+                        None
                     }
+                    _ => None,
+                };
+                if let Some(block) = block {
+                    updates.push(Some(acp::SessionUpdate::UserMessageChunk(chunk(block, id))));
                 }
             }
-            message::Message::Assistant(reply) => {
-                for part in &reply.content {
-                    match part {
-                        AssistantContent::Text(text) if !text.text.is_empty() => {
-                            let chunk = chunk(acp::ContentBlock::from(text.text.clone()), *id);
-                            updates.push(acp::SessionUpdate::AgentMessageChunk(chunk));
-                        }
-                        AssistantContent::Reasoning(reasoning) if !reasoning.text.is_empty() => {
-                            let block = acp::ContentBlock::from(reasoning.text.clone());
-                            let chunk = chunk(block, *id);
-                            updates.push(acp::SessionUpdate::AgentThoughtChunk(chunk));
-                        }
-                        AssistantContent::ToolCall(call) => {
-                            let Some(id) = calls.next() else { continue };
-                            let announced = tool_call(call, id.clone(), cwd, workspace);
-                            updates.push(acp::SessionUpdate::ToolCall(announced));
-                            if let Some(result) = results.get(&id) {
-                                let done =
-                                    tool_done(&id, result.is_error, tool_output(&result.content));
-                                updates.push(acp::SessionUpdate::ToolCallUpdate(done));
-                            } else if reply.stop.as_ref().is_some_and(StopReason::is_failure) {
-                                // A call of a reply that failed or was
-                                // stopped never ran, and has no result.
-                                let done = tool_done(&id, true, NEVER_RAN.to_owned());
-                                updates.push(acp::SessionUpdate::ToolCallUpdate(done));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            message::Message::System { .. } => {}
         }
+        message::Message::Assistant(reply) => {
+            let mut n = 0;
+            for part in &reply.content {
+                let update = match part {
+                    AssistantContent::Text(text) if !text.text.is_empty() => {
+                        let block = acp::ContentBlock::from(text.text.clone());
+                        acp::SessionUpdate::AgentMessageChunk(chunk(block, id))
+                    }
+                    AssistantContent::Reasoning(reasoning) if !reasoning.text.is_empty() => {
+                        let block = acp::ContentBlock::from(reasoning.text.clone());
+                        acp::SessionUpdate::AgentThoughtChunk(chunk(block, id))
+                    }
+                    AssistantContent::ToolCall(call) => {
+                        let id = match id {
+                            Some(id) => call_id(agent, id, n),
+                            None => {
+                                unnumbered += 1;
+                                format!("{agent}/-/{unnumbered}")
+                            }
+                        };
+                        n += 1;
+                        let announced = tool_call(call, id.clone(), cwd, workspace);
+                        updates.push(Some(acp::SessionUpdate::ToolCall(announced)));
+                        if reply.stop.as_ref().is_some_and(StopReason::is_failure) {
+                            let done = tool_done(id, true, NEVER_RAN.to_owned());
+                            acp::SessionUpdate::ToolCallUpdate(done)
+                        } else {
+                            // Reserve the result beside this call, in FIFO order
+                            // for providers that reuse a call id.
+                            waiting
+                                .entry(call.id.clone())
+                                .or_default()
+                                .push_back((updates.len(), id));
+                            updates.push(None);
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                };
+                updates.push(Some(update));
+            }
+        }
+        message::Message::System { .. } => {}
+    };
+    for entry in conversation.entries() {
+        expand(
+            Some(entry.id),
+            entry.author,
+            entry.message,
+            replaced,
+            &mut expanded,
+            &mut emit,
+        );
     }
-    updates
+    updates.into_iter().flatten().collect()
 }
 
-/// Whether a message of `author` is shown again: one the user typed or
-/// sent, such as a skill with the user's text, or the model's.
-fn shown(author: Option<&Author>) -> bool {
-    author.is_none_or(|author| author.kind == AuthorKind::User)
-}
-
-/// Adds the entries the summary `id` replaced, each after those it replaced
-/// in turn; each summary once, so a cycle ends.
+/// Visit the original user and model messages instead of summaries. Each
+/// summary expands once, so a cycle ends.
 fn expand(
-    id: MessageId,
+    id: Option<MessageId>,
+    author: Option<&Author>,
+    message: &message::Message,
     replaced: &BTreeMap<MessageId, Vec<Entry>>,
     expanded: &mut HashSet<MessageId>,
-    out: &mut Vec<(Option<MessageId>, std::sync::Arc<message::Message>)>,
+    emit: &mut impl FnMut(Option<MessageId>, &message::Message),
 ) {
-    let Some(entries) = replaced.get(&id) else {
-        return;
-    };
-    if !expanded.insert(id) {
-        return;
-    }
-    for entry in entries {
-        if let Some(inner) = entry.id {
-            expand(inner, replaced, expanded, out);
-            if replaced.contains_key(&inner) {
-                continue;
+    if let Some(id) = id
+        && let Some(entries) = replaced.get(&id)
+    {
+        if expanded.insert(id) {
+            for entry in entries {
+                expand(
+                    entry.id,
+                    entry.author.as_ref(),
+                    &entry.message,
+                    replaced,
+                    expanded,
+                    emit,
+                );
             }
         }
-        if shown(entry.author.as_ref()) {
-            out.push((entry.id, entry.message.clone()));
-        }
+    } else if author.is_none_or(|author| author.kind == AuthorKind::User) {
+        emit(id, message);
     }
 }
 
@@ -363,13 +343,13 @@ pub(crate) fn prompt(blocks: &[acp::ContentBlock]) -> Result<Vec<MessagePart>, R
                     MessagePart::Text(fenced(&text.uri, &text.text))
                 }
                 acp::EmbeddedResourceResource::BlobResourceContents(blob) => {
-                    let mime = blob.mime_type.clone().unwrap_or_default();
-                    match text_blob(&blob.blob, &mime) {
+                    let mime = blob.mime_type.as_deref().unwrap_or_default();
+                    match text_blob(&blob.blob, mime) {
                         Some(text) => MessagePart::Text(fenced(&blob.uri, &text)),
                         None if mime.starts_with("image/") => {
-                            attachment(&blob.blob, &mime, &blob.uri)?
+                            attachment(&blob.blob, mime, &blob.uri)?
                         }
-                        None => return Err(Refused::Binary(blob.uri.clone(), mime)),
+                        None => return Err(Refused::Binary(blob.uri.clone(), mime.to_owned())),
                     }
                 }
                 _ => return Err(Refused::Kind("resource of this kind")),

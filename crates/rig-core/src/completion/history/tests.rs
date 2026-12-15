@@ -135,6 +135,10 @@ fn another_model_replays_canonical_fields_only() {
     .with_native(json!({"type": "redacted_thinking", "data": "x"}));
     let empty = AssistantContent::Reasoning(Reasoning::new("  "));
     let text = AssistantContent::text("answer").with_native(json!({"id": "msg_1"}));
+    let mut edited = call("old").with_native(json!({"id": "old"}));
+    if let AssistantContent::ToolCall(call) = &mut edited {
+        call.id = CallId::from_wire("edited");
+    }
     let history = vec![turn(
         Some(other()),
         vec![
@@ -143,7 +147,9 @@ fn another_model_replays_canonical_fields_only() {
             empty,
             opaque(true),
             text,
+            edited,
             call("c|1"),
+            call("c|2").with_native(json!({"id": "c|2"})),
         ],
     )];
     let adapted = adapt(&history, &TARGET);
@@ -153,7 +159,9 @@ fn another_model_replays_canonical_fields_only() {
         vec![
             AssistantContent::Text(Text::new("thinking")),
             AssistantContent::text("answer"),
+            call("edited"),
             call("c_1"),
+            call("c_2"),
         ]
     );
 }
@@ -325,6 +333,25 @@ fn media_the_encoder_cannot_carry_becomes_a_placeholder_or_its_text() {
             ],
         }]
     );
+}
+
+#[test]
+fn normalized_media_reuses_the_user_message() {
+    let original = Arc::new(Message::User {
+        content: vec![
+            UserContent::audio_base64("SUQz", None),
+            UserContent::video_url("https://example.invalid/video", None),
+            UserContent::document_text("notes", None),
+            UserContent::document_base64("JVBERi0=", Some(crate::message::DocumentMediaType::PDF)),
+        ],
+    });
+    let sent = super::adapt_for(
+        vec![original.clone()],
+        &TARGET,
+        &Request::default(),
+        &mut Memo::default(),
+    );
+    assert!(matches!(sent.as_slice(), [only] if Arc::ptr_eq(only, &original)));
 }
 
 #[test]
@@ -756,12 +783,6 @@ fn a_same_model_item_whose_partner_is_gone_goes_with_it() {
     let reasoning = AssistantContent::reasoning("plan").with_native(json!({"type": "reasoning"}));
     let answer = AssistantContent::text("answer").with_native(json!({"type": "message"}));
     let blank = AssistantContent::text(" ");
-    let hosted = |kind: &str, id: &str| {
-        AssistantContent::Opaque(Opaque {
-            item: json!({"type": kind, "id": id}),
-            replay: true,
-        })
-    };
     let history = vec![
         Message::user("q"),
         turn(
@@ -773,7 +794,9 @@ fn a_same_model_item_whose_partner_is_gone_goes_with_it() {
                 hosted("server_result", "s1"),
                 hosted("server_use", "s2"),
                 reasoning.clone(),
+                reasoning.clone(),
                 answer.clone(),
+                reasoning.clone(),
                 reasoning.clone(),
                 AssistantContent::text("rebuilt"),
             ],
@@ -785,6 +808,7 @@ fn a_same_model_item_whose_partner_is_gone_goes_with_it() {
         vec![
             hosted("server_use", "s1"),
             hosted("server_result", "s1"),
+            reasoning.clone(),
             reasoning,
             answer,
             AssistantContent::text("rebuilt"),

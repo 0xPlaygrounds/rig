@@ -1,4 +1,4 @@
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::{Collected, collect, first_agent, scratch_home, scripted_models};
 
 use super::*;
@@ -54,7 +54,7 @@ fn keys_cycle_the_model_and_a_taken_key_needs_override() {
 "#;
     assert!(std::fs::write(home.root().join(USER_FILE), keys).is_ok());
 
-    let answers = MockCompletionModel::text("ok");
+    let answers = Model::text("ok");
     let served = [
         ("corpus-keys/flash", &answers),
         ("corpus-keys/pro", &answers),

@@ -231,13 +231,12 @@ fn a_sessions_folder_is_in_its_detail_and_whole_in_its_more() {
     assert!(entry("/x").detail().starts_with("/x · "));
     // Cut only where that is shorter.
     assert!(entry("/ab/c").detail().starts_with("/ab/c · "));
-    let shown = |entry: &SessionEntry| (entry.label(), Some(entry.detail()), Some(entry.more()));
     let filter = SessionFilter {
         text: "x/a".to_owned(),
         ..SessionFilter::default()
     };
-    assert!(filter.passes(&a, &shown(&a)));
-    assert!(!filter.passes(&b, &shown(&b)));
+    assert!(filter.item(&a, false).is_some());
+    assert!(filter.item(&b, false).is_none());
 }
 
 /// On Windows a share or a drive is the path's prefix, not one of its

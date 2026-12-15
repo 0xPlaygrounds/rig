@@ -155,32 +155,20 @@ impl PromptResponse {
     }
 }
 
-/// Replace calls and prose in a finished output-tool turn with final output text,
-/// retaining reasoning and images. Call only after finalization, when remaining
-/// calls are output-tool calls. Persisted history retains prose independently;
-/// returns `None` if no call is present.
-pub(crate) fn finalize_output_tool_choice(
-    choice: &[AssistantContent],
-    output: &str,
-) -> Option<Vec<AssistantContent>> {
-    let finalized_via_output_tool = choice
-        .iter()
-        .any(|item| matches!(item, AssistantContent::ToolCall(_)));
-    if !finalized_via_output_tool {
-        return None;
-    }
-    let mut items: Vec<AssistantContent> = choice
-        .iter()
-        .filter(|item| {
-            !matches!(
-                item,
-                AssistantContent::ToolCall(_) | AssistantContent::Text(_)
-            )
-        })
-        .cloned()
-        .collect();
-    items.push(AssistantContent::text(output.to_string()));
-    Some(items)
+/// Replace an output submission and its accompanying prose with the final
+/// answer, preserving reasoning, images and other non-text parts in order.
+pub(crate) fn output_content(
+    mut choice: Vec<AssistantContent>,
+    output: String,
+) -> Vec<AssistantContent> {
+    choice.retain(|item| {
+        !matches!(
+            item,
+            AssistantContent::ToolCall(_) | AssistantContent::Text(_)
+        )
+    });
+    choice.push(AssistantContent::text(output));
+    choice
 }
 
 use thiserror::Error;

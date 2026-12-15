@@ -21,7 +21,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::Entry;
 use rig_harness::rig_core::conversation::Note;
 use rig_harness::rig_core::message::Message as Chat;
-use rig_tui::MainInput;
+use rig_tui::{Editor, MainEditor};
 use serde::{Deserialize, Serialize};
 
 /// The author (a plugin name) of the transcript note, of the message that
@@ -425,7 +425,7 @@ fn resolve(
     )>,
     holds: Query<(Entity, &CrashHold)>,
     mut decisions: Query<(&mut Decision, Option<&Interrupted>), (With<Restored>, With<Holds>)>,
-    mut input: Option<MainInput>,
+    mut input: Option<Single<&mut Editor, With<MainEditor>>>,
     data: Option<Res<PluginData>>,
     mut commands: Commands,
 ) {

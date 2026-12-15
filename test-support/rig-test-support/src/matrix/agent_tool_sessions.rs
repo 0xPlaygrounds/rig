@@ -79,10 +79,7 @@ impl ComplexSession {
 
     /// Assert `log` holds one call of each tool, in order, with this session's arguments.
     pub fn assert_invocations(&self, log: &InvocationLog) {
-        let invocations = log
-            .lock()
-            .expect("tool invocation log lock should not be poisoned")
-            .clone();
+        let invocations = log.snapshot();
         let names = invocations.iter().map(|call| call.name).collect::<Vec<_>>();
         assert_eq!(
             names,
@@ -270,15 +267,28 @@ pub struct ToolInvocation {
 }
 
 /// The tool calls a session's tools record, in call order.
-pub type InvocationLog = Arc<Mutex<Vec<ToolInvocation>>>;
+#[derive(Clone, Default)]
+pub struct InvocationLog {
+    calls: Arc<Mutex<Vec<ToolInvocation>>>,
+}
 
-fn push_invocation<T: Serialize>(log: &InvocationLog, name: &'static str, args: &T) {
-    log.lock()
-        .expect("tool invocation log lock should not be poisoned")
-        .push(ToolInvocation {
-            name,
-            args: serde_json::to_value(args).expect("tool args should serialize"),
-        });
+impl InvocationLog {
+    fn snapshot(&self) -> Vec<ToolInvocation> {
+        self.calls
+            .lock()
+            .expect("tool invocation log lock should not be poisoned")
+            .clone()
+    }
+
+    fn record<T: Serialize>(&self, name: &'static str, args: &T) {
+        self.calls
+            .lock()
+            .expect("tool invocation log lock should not be poisoned")
+            .push(ToolInvocation {
+                name,
+                args: serde_json::to_value(args).expect("tool args should serialize"),
+            });
+    }
 }
 
 /// Zero-argument tool returning `EMPTY-OK`.
@@ -382,7 +392,7 @@ impl Tool for PingEmpty {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        push_invocation(&self.0, Self::NAME, &args);
+        self.0.record(Self::NAME, &args);
         Ok("EMPTY-OK".to_string())
     }
 }
@@ -432,7 +442,7 @@ impl Tool for InspectManifest {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        push_invocation(&self.0, Self::NAME, &args);
+        self.0.record(Self::NAME, &args);
         Ok(format!(
             "MANIFEST-OK project={} steps={} retries={}",
             args.project,
@@ -468,7 +478,7 @@ impl Tool for JoinLabels {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        push_invocation(&self.0, Self::NAME, &args);
+        self.0.record(Self::NAME, &args);
         Ok(format!("LABELS-OK {}", args.labels.join(&args.separator)))
     }
 }
@@ -504,7 +514,7 @@ impl Tool for OptionalNullableProbe {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        push_invocation(&self.log, Self::NAME, &args);
+        self.log.record(Self::NAME, &args);
         Ok(format!(
             "OPTIONAL-OK name={} note={} nullable={}",
             args.name,
@@ -537,7 +547,7 @@ impl Tool for EscapeEcho {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        push_invocation(&self.0, Self::NAME, &args);
+        self.0.record(Self::NAME, &args);
         Ok(format!("ESCAPE-OK {}", args.text))
     }
 }
@@ -567,7 +577,7 @@ macro_rules! agent_tool_sessions_case {
                 let agent = COMPLEX_SESSION
                     .equip($crate::matrix::session_agent!(client), &log)
                     .parallel_tool_calls(false)
-                    .default_max_turns(10)
+                    .max_turns(10)
                     .build();
                 $crate::matrix::agent_tool_sessions::chat_complex_session(&agent, &COMPLEX_SESSION, &log).await
             })
@@ -597,7 +607,7 @@ macro_rules! agent_tool_sessions_case {
                     .tool(AlphaSignal)
                     .tool(BetaSignal)
                     .parallel_tool_calls(true)
-                    .default_max_turns(5)
+                    .max_turns(5)
                     .build();
                 $crate::matrix::agent_tool_sessions::chat_parallel_signals(&agent).await
             })

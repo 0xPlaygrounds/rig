@@ -158,7 +158,7 @@ fn a_reasoning_budget_set_by_hand_is_shown_as_itself() {
     let mut shown = |tokens| {
         let agent = world
             .spawn((
-                ModelChoice("anthropic/claude-sonnet-4-5".to_owned()),
+                ModelChoice("anthropic/claude-haiku-4-5".to_owned()),
                 ReasoningSetting(Some(Reasoning::Budget { tokens })),
             ))
             .id();

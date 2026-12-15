@@ -207,10 +207,7 @@ fn every_kind_round_trips_and_names_itself() {
 
 #[test]
 fn retrieve_queries_round_trip() {
-    let req = VectorSearchRequest::builder()
-        .query("cats")
-        .samples(3)
-        .build();
+    let req = VectorSearchRequest::new("cats", 3);
     for query in [
         RetrieveQuery::TopN { req: req.clone() },
         RetrieveQuery::TopNIds { req },

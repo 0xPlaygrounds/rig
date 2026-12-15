@@ -1,7 +1,9 @@
 use super::*;
-use rig_core::effect::Answered;
+use rig_core::effect::{Answered, EffectKind, FamilyDescriptor, tool_key};
+use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::{ImageMediaType, ToolResultContent};
 use rig_core::tool::{ContextValue, ToolErrorKind, ToolOutput};
+use rig_core::tool::{DynamicTool, Tool};
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct Counter(u32);
@@ -128,7 +130,7 @@ async fn registered_tool_execute_keeps_inbound_values_on_every_ending() {
     context.insert(Counter(7)).unwrap();
     context.insert_result(Note("stale".to_string())).unwrap();
 
-    let echo = RegisteredTool::from_tool(Echo);
+    let echo = RegisteredTool::from(Echo);
     let result = echo.execute(r#"{"value":1}"#.into(), &mut context).await;
     assert!(result.is_success());
     assert_eq!(
@@ -294,7 +296,7 @@ async fn dynamic_failures_and_refusals_preserve_rich_model_output() {
             },
         );
         let mut set = ToolSet::default();
-        set.add_dynamic_tool(tool);
+        set.add_tool(tool);
 
         let result = set
             .execute("dynamic_rich_error", "{}", &mut ToolContext::new())

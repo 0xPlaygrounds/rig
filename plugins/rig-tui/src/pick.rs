@@ -232,14 +232,18 @@ impl Listing<'_> {
         }
     }
 
-    /// What the selected row says beyond its label, when the user asked
-    /// for it.
-    pub(crate) fn more(&self, choosing: &PickerInput) -> Option<&str> {
-        let rows = self.rows(choosing);
-        match rows.get(choosing.selected) {
-            Some(Row::Item(index)) if choosing.more => self.items.get(*index)?.more,
-            _ => None,
-        }
+    pub(crate) fn selection(&self, choosing: &PickerInput) -> Option<usize> {
+        self.rows(choosing).get(choosing.selected)?.index()
+    }
+
+    pub(crate) fn item(&self, row: &Row) -> Option<(usize, &Item<'_>)> {
+        let index = row.index()?;
+        Some((index, self.items.get(index)?))
+    }
+
+    fn picked(&self, index: usize) -> Option<(usize, String, String)> {
+        let item = self.items.get(index)?;
+        Some((index, item.id.to_owned(), item.label.to_owned()))
     }
 
     /// The rows that what `choosing` typed leaves: the items whose label,
@@ -251,18 +255,20 @@ impl Listing<'_> {
     /// holds.
     pub(crate) fn rows(&self, choosing: &PickerInput) -> Vec<Row> {
         let lower = choosing.filter.to_lowercase();
-        let holds = |said: &[Option<&str>]| holds(&lower, said);
+        let all = lower.trim().is_empty();
         let finds = |item: &Item<'_>| self.finds(&lower, item);
         let mut rows: Vec<Row> = if self.tree() {
-            let shown = self.shown(&choosing.open, (!lower.trim().is_empty()).then_some(&finds));
+            let shown = self.shown(&choosing.open, (!all).then_some(&finds));
             (shown.into_iter().enumerate())
                 .filter(|(_, shown)| *shown)
                 .map(|(index, _)| Row::Item(index))
                 .collect()
+        } else if all {
+            (0..self.items.len()).map(Row::Item).collect()
         } else {
             let found = (self.items.iter().enumerate()).filter(|(_, item)| finds(item));
             let (named, beside): (Vec<_>, Vec<_>) =
-                found.partition(|(_, item)| holds(&[Some(item.label)]));
+                found.partition(|(_, item)| holds(&lower, &[Some(item.label)]));
             (named.into_iter().chain(beside))
                 .map(|(index, _)| Row::Item(index))
                 .collect()
@@ -281,21 +287,19 @@ impl Listing<'_> {
         holds(lower, &[Some(item.label), item.detail, more])
     }
 
-    /// The row what `choosing` typed selects among `rows`: in a tree, the
+    /// The row what `choosing` typed selects: in a tree, the
     /// first item whose label or, as [`finds_more`](Self::finds_more)
     /// says, more is what was typed; else the first item whose label holds
     /// it and no such item under it follows; else the first item found
     /// with no item found under it. So a search lands on what it names
     /// rather than on what only mentions it. Without a tree, the first.
-    pub(crate) fn found_row(&self, choosing: &PickerInput, rows: &[Row]) -> usize {
-        let lower = choosing.filter.trim().to_lowercase();
-        if !self.tree() || lower.is_empty() {
+    pub(crate) fn found_row(&self, choosing: &PickerInput) -> usize {
+        if !self.tree() || choosing.filter.trim().is_empty() {
             return 0;
         }
-        let item = |row: &Row| match row {
-            Row::Item(index) => self.items.get(*index).map(|item| (*index, item)),
-            Row::Typed => None,
-        };
+        let lower = choosing.filter.trim().to_lowercase();
+        let rows = self.rows(choosing);
+        let item = |row: &Row| self.item(row);
         let is = |said: &str| said.to_lowercase() == lower;
         let named = |item: &Item<'_>| {
             is(item.label) || item.more.filter(|_| self.finds_more).is_some_and(is)
@@ -386,6 +390,15 @@ pub(crate) enum Row {
     Item(usize),
     /// What is typed, as the answer.
     Typed,
+}
+
+impl Row {
+    fn index(&self) -> Option<usize> {
+        match *self {
+            Self::Item(index) => Some(index),
+            Self::Typed => None,
+        }
+    }
 }
 
 /// The pickers and open questions the view can show.
@@ -507,10 +520,6 @@ fn carried(choosing: PickerInput, old: &Ask, new: &Ask) -> PickerInput {
     }
 }
 
-/// The pickers and questions shown, with what the user did in them: one at
-/// most.
-pub(crate) type Showing<'w, 's> = Query<'w, 's, (Entity, &'static mut PickerInput)>;
-
 /// Keeps the queue of pickers and questions in the order they came, and
 /// the first one shown: a new one waits, one closed or answered elsewhere
 /// leaves, a changed question's successor takes its place with what the
@@ -522,7 +531,7 @@ pub(crate) fn queue_choices(
     (pickers, filled): (Query<Entity, Added<Picker>>, Query<(), Changed<Picker>>),
     asks: Query<(Entity, &Effect, &Ask), Added<Ask>>,
     (superseded, every_ask): (Query<(&Ask, &SupersededBy)>, Query<&Ask>),
-    mut showing: Showing,
+    mut showing: Query<(Entity, &mut PickerInput)>,
     choices: Choices,
     mut commands: Commands,
 ) {
@@ -550,20 +559,18 @@ pub(crate) fn queue_choices(
     let mut before = None;
     for (entity, shown) in &showing {
         before = Some((entity, shown.in_input()));
-        let old = superseded.get(entity).ok();
-        let new = old.and_then(|(_, by)| Some((by.0, every_ask.get(by.0).ok()?)));
-        if let (Some((old, _)), Some((next, new))) = (old, new)
-            && let Some(listed) = choices.shown(next)
+        if let Ok((old, by)) = superseded.get(entity)
+            && let Ok(new) = every_ask.get(by.0)
+            && let Some(listed) = choices.shown(by.0)
         {
+            let next = by.0;
             // A successor answered elsewhere than the one shown, in the
             // input or over the transcript, is shown from the start, below,
             // which gives the draft back or takes the input.
             if shown.in_input() != listed.edit.is_some() {
                 continue;
             }
-            commands
-                .entity(entity)
-                .try_remove::<(PickerInput, Highlighted, Ticked)>();
+            take_down(entity, &mut commands);
             commands
                 .entity(next)
                 .try_insert(carried(shown.clone(), old, new));
@@ -578,18 +585,21 @@ pub(crate) fn queue_choices(
     let inline_before = state.inline.clone();
     let mut asked: Vec<(Entity, &Effect, &Ask)> = asks.iter().collect();
     asked.sort_by_key(|(_, effect, _)| effect.id());
-    let open = |entity: &Entity| choices.shown(*entity).is_some();
+    let open =
+        |entity: &Entity| choices.pickers.contains(*entity) || choices.asks.contains(*entity);
     state.queue.retain(open);
     state.inline.retain(open);
-    let (inline, asked): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(.., ask)| ask.inline);
-    for (entity, ..) in inline {
-        if !state.inline.contains(&entity) && open(&entity) {
-            state.inline.push(entity);
-        }
-    }
-    for entity in pickers.iter().chain(asked.into_iter().map(|(ask, ..)| ask)) {
-        if !state.queue.contains(&entity) && open(&entity) {
-            state.queue.push(entity);
+    let added = asked
+        .into_iter()
+        .map(|(entity, _, ask)| (entity, ask.inline));
+    for (entity, inline) in pickers.iter().map(|entity| (entity, false)).chain(added) {
+        let queue = if inline {
+            &mut state.inline
+        } else {
+            &mut state.queue
+        };
+        if !queue.contains(&entity) && open(&entity) {
+            queue.push(entity);
         }
     }
     if state.inline != inline_before {
@@ -606,9 +616,8 @@ pub(crate) fn queue_choices(
         {
             main.answer(ask, initial);
         }
-        let refilled = front.filter(|front| filled.contains(*front));
-        let shown = refilled.and_then(|front| Some((showing.get_mut(front).ok()?, front)));
-        if let Some(((_, mut state), front)) = shown
+        if let Some(front) = front.filter(|front| filled.contains(*front))
+            && let Ok((_, mut state)) = showing.get_mut(front)
             && let Some(listing) = choices.shown(front)
         {
             refill(&mut state, &listing);
@@ -651,20 +660,15 @@ fn refill(state: &mut PickerInput, shown: &Listing<'_>) {
         marked.dedup();
     }
     let rows = shown.rows(state);
-    let item = |row: &Row| match row {
-        Row::Item(index) => shown.items.get(*index).map(|item| (*index, item)),
-        Row::Typed => None,
-    };
-    let picked = state.picked.as_ref();
-    let find = |pred: fn((usize, &Item<'_>), &(usize, String, String)) -> bool| {
-        picked.and_then(|p| {
+    let found = state.picked.as_ref().and_then(|(at, id, label)| {
+        let find = |matches: &dyn Fn(usize, &Item<'_>) -> bool| {
             rows.iter()
-                .position(|row| item(row).is_some_and(|it| pred(it, p)))
-        })
-    };
-    let found = find(|(i, it), (at, id, l)| i == *at && it.id == id && it.label == l)
-        .or_else(|| find(|(_, it), (_, id, _)| !id.is_empty() && it.id == id))
-        .or_else(|| find(|(_, it), (_, _, l)| it.label == l));
+                .position(|row| shown.item(row).is_some_and(|(i, item)| matches(i, item)))
+        };
+        find(&|i, item| i == *at && item.id == id && item.label == label)
+            .or_else(|| find(&|_, item| !id.is_empty() && item.id == id))
+            .or_else(|| find(&|_, item| item.label == label))
+    });
     let selected = found.unwrap_or(state.selected);
     state.selected = selected.min(rows.len().saturating_sub(1));
 }
@@ -719,7 +723,7 @@ pub(crate) fn take_down(shown: Entity, commands: &mut Commands) {
 pub(crate) fn show_first(
     view: &TuiView,
     choices: &Choices,
-    (showing, input): (&Showing, &mut Editor),
+    (showing, input): (&Query<(Entity, &mut PickerInput)>, &mut Editor),
     commands: &mut Commands,
 ) {
     for (entity, shown) in showing {
@@ -742,16 +746,16 @@ pub(crate) fn show_first(
         let selected = shown.selected.min(shown.items.len().saturating_sub(1));
         // Noted at once, so a picker filled again before its first frame
         // finds the item it opened on, not the row at that index.
-        let item = shown.items.get(selected).filter(|_| !in_input);
-        let picked = item.map(|item| (selected, item.id.to_owned(), item.label.to_owned()));
+        let picked = if in_input {
+            None
+        } else {
+            shown.picked(selected)
+        };
         let mut state = PickerInput {
-            filter: String::new(),
             selected,
             touched: !ticked.is_empty(),
             ticked,
-            scroll: 0,
             in_input,
-            more: false,
             picked,
             // The branches above the item selected at first are open.
             open: if shown.open_all {
@@ -762,6 +766,7 @@ pub(crate) fn show_first(
                 shown.branches(selected).collect()
             },
             listed: listed(&shown),
+            ..Default::default()
         };
         let rows = shown.rows(&state);
         if let Some(row) = rows.iter().position(|row| *row == Row::Item(selected)) {
@@ -799,15 +804,8 @@ pub(crate) fn mark_highlighted(
                 .entity(entity)
                 .try_insert(Ticked(state.ticked.clone()));
         }
-        let rows = shown.rows(&state);
-        let index = match rows.get(state.selected) {
-            Some(Row::Item(index)) => Some(*index),
-            _ => None,
-        };
-        let picked = index.and_then(|index| {
-            let item = shown.items.get(index)?;
-            Some((index, item.id.to_owned(), item.label.to_owned()))
-        });
+        let index = shown.selection(&state);
+        let picked = index.and_then(|index| shown.picked(index));
         if state.picked != picked && !filled.contains(entity) {
             state.bypass_change_detection().picked = picked;
         }
@@ -840,71 +838,53 @@ pub(crate) fn choice_key(
     let bound = shown.keys.iter().find(|(code, _)| {
         *code == key.code && !control && !alt && !(typing && matches!(code, KeyCode::Char(_)))
     });
-    if let Some((_, action)) = bound {
-        return choice_action(*action, choosing, shown, &rows);
-    }
-    match key.code {
-        KeyCode::Up if shift => choosing.scroll = choosing.scroll.saturating_sub(1),
-        KeyCode::Down if shift => choosing.scroll = choosing.scroll.saturating_add(1),
-        KeyCode::Esc => return Some(None),
-        KeyCode::Char('c') if control => return Some(None),
-        KeyCode::Char(_) if control || alt => {}
-        KeyCode::Char(_) | KeyCode::Backspace => {
-            if let KeyCode::Char(c) = key.code {
-                choosing.filter.push(c);
-            } else {
-                choosing.filter.pop();
-            }
-            choosing.selected = shown.found_row(choosing, &shown.rows(choosing));
+    match bound.map(|(_, action)| *action) {
+        Some(ChoiceAction::Tick) if shown.ticks => {
+            tick(choosing, shown, &rows);
         }
-        KeyCode::Up => choosing.selected = choosing.selected.saturating_sub(1),
-        KeyCode::Down => choosing.selected = (choosing.selected + 1).min(last),
-        KeyCode::PageUp => choosing.selected = choosing.selected.saturating_sub(PAGE),
-        KeyCode::PageDown => choosing.selected = (choosing.selected + PAGE).min(last),
-        KeyCode::Right if shown.tree() => unfold(choosing, shown, &rows, true),
-        KeyCode::Left if shown.tree() => unfold(choosing, shown, &rows, false),
-        KeyCode::Right => choosing.more = true,
-        KeyCode::Left => choosing.more = false,
-        KeyCode::Tab if shown.ticks => {
-            if tick(choosing, shown, &rows) {
-                choosing.selected = (choosing.selected + 1).min(last);
-            }
-        }
-        KeyCode::Enter => return answer(choosing, shown, &rows),
-        _ => {}
-    }
-    None
-}
-
-/// Does `action` in the shown choice; returns what closes it, as
-/// [`choice_key`] does.
-fn choice_action(
-    action: ChoiceAction,
-    choosing: &mut PickerInput,
-    shown: &Listing<'_>,
-    rows: &[Row],
-) -> Option<Option<Chosen>> {
-    match action {
-        ChoiceAction::Tick if shown.ticks => {
-            tick(choosing, shown, rows);
-        }
-        ChoiceAction::TickAll if shown.multiple => {
-            let items = rows.iter().filter_map(|row| match row {
-                Row::Item(index) => Some(*index),
-                Row::Typed => None,
-            });
-            choosing.ticked = items.collect();
+        Some(ChoiceAction::TickAll) if shown.multiple => {
+            choosing.ticked = rows.iter().filter_map(Row::index).collect();
             choosing.ticked.sort_unstable();
             choosing.touched = true;
         }
-        ChoiceAction::TickNone if shown.ticks => {
+        Some(ChoiceAction::TickNone) if shown.ticks => {
             choosing.ticked.clear();
             choosing.touched = true;
         }
-        ChoiceAction::More => choosing.more = !choosing.more,
-        ChoiceAction::Answer => return answer(choosing, shown, rows),
-        ChoiceAction::Close => return Some(None),
-        ChoiceAction::Tick | ChoiceAction::TickAll | ChoiceAction::TickNone => {}
+        Some(ChoiceAction::More) => choosing.more = !choosing.more,
+        Some(ChoiceAction::Answer) => return answer(choosing, shown, &rows),
+        Some(ChoiceAction::Close) => return Some(None),
+        Some(_) => {}
+        None => match key.code {
+            KeyCode::Up if shift => choosing.scroll = choosing.scroll.saturating_sub(1),
+            KeyCode::Down if shift => choosing.scroll = choosing.scroll.saturating_add(1),
+            KeyCode::Esc => return Some(None),
+            KeyCode::Char('c') if control => return Some(None),
+            KeyCode::Char(_) if control || alt => {}
+            KeyCode::Char(_) | KeyCode::Backspace => {
+                if let KeyCode::Char(c) = key.code {
+                    choosing.filter.push(c);
+                } else {
+                    choosing.filter.pop();
+                }
+                choosing.selected = shown.found_row(choosing);
+            }
+            KeyCode::Up => choosing.selected = choosing.selected.saturating_sub(1),
+            KeyCode::Down => choosing.selected = (choosing.selected + 1).min(last),
+            KeyCode::PageUp => choosing.selected = choosing.selected.saturating_sub(PAGE),
+            KeyCode::PageDown => choosing.selected = (choosing.selected + PAGE).min(last),
+            KeyCode::Right if shown.tree() => unfold(choosing, shown, &rows, true),
+            KeyCode::Left if shown.tree() => unfold(choosing, shown, &rows, false),
+            KeyCode::Right => choosing.more = true,
+            KeyCode::Left => choosing.more = false,
+            KeyCode::Tab if shown.ticks => {
+                if tick(choosing, shown, &rows) {
+                    choosing.selected = (choosing.selected + 1).min(last);
+                }
+            }
+            KeyCode::Enter => return answer(choosing, shown, &rows),
+            _ => {}
+        },
     }
     None
 }
@@ -915,22 +895,18 @@ fn unfold(choosing: &mut PickerInput, shown: &Listing<'_>, rows: &[Row], open: b
     let Some(&Row::Item(index)) = rows.get(choosing.selected) else {
         return;
     };
-    let is_open = choosing.open.contains(&index);
-    let to = match (open, shown.is_branch(index), is_open) {
-        (true, true, false) => {
-            choosing.open.push(index);
-            return;
+    match (open, shown.is_branch(index), choosing.open.contains(&index)) {
+        (true, true, false) => choosing.open.push(index),
+        (true, true, true) => choosing.selected = (choosing.selected + 1).min(rows.len() - 1),
+        (false, true, true) => choosing.open.retain(|branch| *branch != index),
+        (false, _, _) => {
+            if let Some(parent) = shown.parent(index)
+                && let Some(at) = rows.iter().position(|row| *row == Row::Item(parent))
+            {
+                choosing.selected = at;
+            }
         }
-        (true, true, true) => rows.get(choosing.selected + 1).copied(),
-        (false, true, true) => {
-            choosing.open.retain(|branch| *branch != index);
-            return;
-        }
-        (false, _, _) => shown.parent(index).map(Row::Item),
-        (true, false, _) => None,
-    };
-    if let Some(at) = to.and_then(|to| rows.iter().position(|row| *row == to)) {
-        choosing.selected = at;
+        (true, false, _) => {}
     }
 }
 
@@ -953,15 +929,14 @@ fn tick(choosing: &mut PickerInput, shown: &Listing<'_>, rows: &[Row]) -> bool {
         }
         choosing.ticked.sort_unstable();
         choosing.ticked.dedup();
-        choosing.touched = true;
-        return true;
-    }
-    match choosing.ticked.binary_search(index) {
-        Ok(at) => {
-            choosing.ticked.remove(at);
+    } else {
+        match choosing.ticked.binary_search(index) {
+            Ok(at) => {
+                choosing.ticked.remove(at);
+            }
+            Err(_) if !shown.multiple => choosing.ticked = vec![*index],
+            Err(at) => choosing.ticked.insert(at, *index),
         }
-        Err(_) if !shown.multiple => choosing.ticked = vec![*index],
-        Err(at) => choosing.ticked.insert(at, *index),
     }
     choosing.touched = true;
     true
@@ -1106,7 +1081,7 @@ fn window(
         if aside.kind == TURN {
             continue;
         }
-        match TranscriptSlot::of_aside(aside, conversation) {
+        match TranscriptSlot::of_aside(aside, conversation, None) {
             TranscriptSlot::Top if start == 0 => {}
             TranscriptSlot::After(index) if index.saturating_add(1) == start => {
                 let top = Aside {

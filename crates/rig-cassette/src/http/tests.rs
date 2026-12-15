@@ -544,7 +544,7 @@ async fn replay_request_records_unexpected_misses() {
 #[test]
 fn sse_body_chunks_reconstruct_original_body() {
     let body = "data: {\"text\":\"hello\"}\n\ndata: {\"text\":\"snowman ☃\"}\n\n";
-    let chunks = sse_body_chunks(body);
+    let chunks: Vec<_> = sse_body_chunks(body.into()).collect();
     let reconstructed = chunks
         .iter()
         .map(|chunk| std::str::from_utf8(chunk).expect("chunk should be UTF-8"))
@@ -555,7 +555,7 @@ fn sse_body_chunks_reconstruct_original_body() {
 
 #[test]
 fn sse_response_body_uses_multiple_fragmented_chunks() {
-    let chunks = sse_body_chunks("data: one\n\ndata: two\n\n");
+    let chunks: Vec<_> = sse_body_chunks("data: one\n\ndata: two\n\n".into()).collect();
 
     assert!(
         chunks.len() > 2,
@@ -566,7 +566,7 @@ fn sse_response_body_uses_multiple_fragmented_chunks() {
 #[test]
 fn sse_response_body_can_split_inside_event() {
     let body = "data: one\n\ndata: two\n\n";
-    let chunks = sse_body_chunks(body);
+    let chunks: Vec<_> = sse_body_chunks(body.into()).collect();
     let first_event_end = body
         .find("\n\n")
         .map(|index| index + "\n\n".len())
@@ -641,9 +641,16 @@ async fn served_body(then: CassetteResponse) -> Bytes {
         then,
     })
     .expect("interaction should parse");
-    axum::body::to_bytes(interaction.reply.response().into_body(), usize::MAX)
-        .await
-        .expect("cassette body should collect")
+    axum::body::to_bytes(
+        interaction
+            .reply
+            .expect("unplayed reply")
+            .response()
+            .into_body(),
+        usize::MAX,
+    )
+    .await
+    .expect("cassette body should collect")
 }
 
 #[tokio::test]
@@ -1387,10 +1394,7 @@ async fn replay_shape_cache_tracks_authoritative_credentials() {
         misses: Vec::new(),
         policy: CassettePolicy::default(),
         snapshots: None,
-        shapes: Some(ReplayShapes {
-            keys: vec![shape::shape_key(&view)],
-            views: vec![view.clone()],
-        }),
+        shapes: Some(Arc::from([view.clone()])),
         contextual_shapes: None,
     }));
     let mut cached = None;
@@ -1907,12 +1911,14 @@ fn withheld_exchange_does_not_advance_scrubber_counters() {
         DirectHttpRequest {
             method: "POST",
             uri: "https://api.example.test/v1/token",
-            headers: [("authorization", &b"Bearer \xff"[..])],
+            headers: || std::iter::once(("authorization", HeaderText::from(&b"Bearer \xff"[..]))),
             body: b"{}",
         },
         DirectHttpResponse {
             status: 200,
-            headers: [("content-type", &b"application/json"[..])],
+            headers: || {
+                std::iter::once(("content-type", HeaderText::from(&b"application/json"[..])))
+            },
             body: br#"{"access_token":"tok_secret_a"}"#,
         },
     );
@@ -1921,12 +1927,14 @@ fn withheld_exchange_does_not_advance_scrubber_counters() {
         DirectHttpRequest {
             method: "POST",
             uri: "https://api.example.test/v1/token",
-            headers: [("authorization", &b"Bearer ok"[..])],
+            headers: || std::iter::once(("authorization", HeaderText::from(&b"Bearer ok"[..]))),
             body: b"{}",
         },
         DirectHttpResponse {
             status: 200,
-            headers: [("content-type", &b"application/json"[..])],
+            headers: || {
+                std::iter::once(("content-type", HeaderText::from(&b"application/json"[..])))
+            },
             body: br#"{"access_token":"tok_secret_b"}"#,
         },
     );

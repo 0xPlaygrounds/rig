@@ -15,6 +15,8 @@ More information about this crate can be found in the [crate documentation](http
 
 ## Features
 - Portable contracts for agent runtimes, including completions, messages, conversations, and tools
+- `tool::DynamicTool::typed` takes a runtime name, description and async callback. Its input type determines the parameter schema and decoder. `tool::RegisteredTool` binds a tool to its handler and dispatch key.
+- `tool::Review`: accept one local decision before a deadline on the session clock. Cancellation and expiry are checked when someone answers, even if the waiter has not run.
 - `conversation`: one conversation type with stable message ids, authors, asides, branches and a change log a store replays; `rig-memory` saves it
 - Provider facts a host acts on: calls a provider cut off, prefill support, foreign reasoning
 - `Model::check`: a dry run that lists the options a model would drop
@@ -24,6 +26,7 @@ More information about this crate can be found in the [crate documentation](http
 - A model catalog an application can correct: lay a fetched copy of models.dev (`Catalog::from_models_dev`, which skips what it cannot read) and the user's override file (`Catalog::from_overrides`, which rejects a misspelt vendor, field or model id with a "did you mean" hint) over `Catalog::builtin()` with `with_models_dev` (which keeps rig's hand-reviewed facts) and `with_overrides`, and connect through the result.
 - `catalog::Connector`: reach a catalog's models by `vendor/model`, with keys or a sign-in
 - 10+ vector store integrations, all under one singular unified interface
+- `EmbeddingBatch::new(documents)?.embed(model).await?` extracts text before choosing a model, then batches requests and restores document order.
 - Full support for LLM completion and embedding workflows
 - Support for transcription, audio generation and image generation model capabilities
 - Live voice sessions with OpenAI Realtime, GPT Live and Gemini Live over a WebSocket, and with the first two over WebRTC: one request and event vocabulary (`live`), with audio in and out, a cut, and tool calls
@@ -38,6 +41,12 @@ cargo add rig-core --features reqwest
 The `reqwest` feature gives provider clients a default HTTP transport, so
 `OpenAI::from_env()` needs no client of yours. Without it, pass a transport
 with `OpenAIConfig::from_env()?.connect(http)`.
+
+On native targets `tungstenite` enables `responses_websocket().connect()`
+without requiring reqwest. It uses rustls by default. For native TLS alone,
+disable defaults and enable `tungstenite,native-tls`. To supply your own
+backend, use `connect_with` and a `rig_core::ws_client::WebSocketClientExt`
+implementation, such as `rig_http::tungstenite::TungsteniteClient`.
 
 `rig-core` no longer forces serde_json's `preserve_order` or
 `float_roundtrip` features. Without them, JSON object keys sort by name,
@@ -138,6 +147,20 @@ The built-in `rig_core::vector_store::in_memory_store::InMemoryVectorStore`
 stores serializable documents without requiring `Eq` or `Default`. Its custom
 ID callbacks accept closures that capture and mutate application state.
 
+Backends that can share a query between full and ID-only searches can implement
+`ProjectedIndex`. Select fields with `SearchProjection::WITH_DOCUMENT` and pass
+the document decoder to `SearchProjection::project`. ID searches skip it.
+When wire rows differ, match `SearchProjection::COLUMNS` to select the row
+and return the corresponding result vector without copying it. Implement
+`VectorStoreIndex` directly if decoded documents must survive across awaits.
+`ProjectedIndex` accepts even non-`Send` documents on native targets.
+
+Pass `VectorSearchRequest::new("guide", 5)` to `top_n` or `top_n_ids`.
+For several queries with the same filter, keep a
+`VectorSearchRequest::template().with_samples(5).with_filter(filter)` and
+call `template.clone().with_query(text)`. The index accepts only requests
+with both the query and sample count supplied.
+
 Vector stores are available as separate companion-crates and as feature-gated modules on the root `rig` facade:
 
 ```toml
@@ -191,6 +214,13 @@ read the reply, on the client's transport. One driver runs every model.
 Chat-compatible dialects use the shared `Chat` wire and decoder with
 `Dialect` data and `BodyRewrite` hooks rather than duplicating request conversion.
 This keeps normalization, retry classification, and telemetry consistent.
+`Streamed::finish_with_omitted_retry_delay` pairs the original error with the
+retry delay when waiting would reach or exceed the total deadline.
+`Streamed::partial()` exposes the latest cumulative usage report published
+to the stream. A model keeps usage private until it commits to an attempt,
+even if only one attempt is running. The terminal response takes precedence.
+A relay should send `Relayed::Origin` before usage or content. Forwarding a
+fresh relay waits for that first frame rather than guessing its source.
 
 An operation (`wire::Operation`) names its request, event and response types,
 which event ends a reply, and the fold one reply's events pass through; it is
@@ -200,12 +230,21 @@ decoder over HTTP, or with `driver::Local` and a transport of its own for an
 in-process runtime.
 
 Each wire encodes requests without transport access and creates a fresh decoder
-for each reply. Buffered and streaming replies use the same classifier and event
-mapping. A buffered response with a distinct shape is another classified event,
-not a separate normalization path. The driver owns framing and asynchronous I/O;
+for each reply. The decoder names its classified event type, and the wire's
+reassembler consumes that same type. Buffered and streaming replies use the
+same classifier and event mapping. A buffered response with a distinct shape
+is another classified event, not a separate normalization path. The driver owns framing and asynchronous I/O;
 decoders can be exercised directly with frames without opening a connection.
+An HTTP transport returns a `Response<ResponseBody>` for every HTTP status.
+Use `ResponseBody::Complete(bytes)` for a single chunk and
+`ResponseBody::stream(source)` for a lazy source. A bounded read returns its
+prefix with a `BodyEnd` that distinguishes completion, truncation and failure.
+
 Credentials stored in configuration use `Secret`, whose serialized redaction
 must be replaced with a credential when the host reloads the configuration.
+A custom `TokenStore` uses `providers::auth::StoreError` on native and WASM.
+Wrap backend errors with `StoreError::new`. Keep secrets out of their messages:
+`Debug` omits the source but `Display` includes the backend message.
 
 Construct normalized completion responses through their builders so finish
 reasons reconcile with tool output. Preserve unknown terminal reasons in `Other`,
@@ -292,6 +331,39 @@ retargeted by an invalid handle. A 403 or 404 on an existing handle maps to
 also indicate credential or quota problems. Cache creation does not apply this
 mapping, so authorization failures do not become recreation loops.
 
+## Media requests
+
+`AudioGenerationRequest::new(text, voice)`, `ImageGenerationRequest::new(prompt)`
+and `TranscriptionRequest::from_file(path)?` return the requests directly.
+Chain options on those values and pass them to `model.call` without `build()`.
+
+## Decisions and original answers
+
+OpenAI Decisions and TypeSafe Jev return a read-only `CheckedAnswers` batch.
+`call` and `wire::decode_reply` check the same question contract. On GPT Live,
+`decision.answers.is_matched()` distinguishes a result checked against the
+questions of a tracked delegation from one checked only for intrinsic bounds.
+
+Original JSON retention is off by default. Set `DecisionRequest::source_limit`
+for a call or offline replay, or use `model.evaluate_with_sources(state, query,
+limit)` for typed evaluation. The limit covers the whole reply frame in bytes.
+An oversized reply is still decoded, without sources. On GPT Live,
+`with_decision_source_limit` instead limits the sum of the original answer
+tokens per event and excludes the surrounding frame.
+
+`response.answers.sources()` and `evaluation.sources()` expose retained data.
+`read::<T>(i)` deserializes the original answer at question index `i` even if
+named answers were reordered or a query mapped them to a single value. For
+unsolicited Live results the index is in provider order. `answer(i)` borrows
+the exact JSON token and `document()` borrows the HTTP or replay frame. The
+source can include sensitive fields. A projection is not provider validation.
+The byte limit does not bound normalized values or temporary parsing memory.
+
+OpenAI interprets `distribution`. A provider-specific `probabilities` array,
+row labels and unknown usage counters remain readable in the retained JSON.
+Jev interprets its own `probabilities` and `legend` fields. To inspect a
+refusal, use `call`: a typed leaf rejects it rather than inventing an answer.
+
 ## Live voice
 
 `rig_core::live` is the vocabulary of a live voice session: an app sends
@@ -306,6 +378,19 @@ and `providers::gemini::live::GeminiLive`. A `LinkSession` runs a machine on a
 link; `link::socket::Sockets` opens one over a WebSocket backend, and the
 provider's configuration builds the handshake request.
 
+Answer `LiveEvent::ToolCall { reply, call, .. }` with
+`LiveControl::ToolResult { reply, call, output }` using both original ids.
+A mismatched pair is refused with `LiveError::UnknownCall`.
+Track the pair until `LiveEvent::ToolCallEnded`, not
+`ReplyEnded`. `CallEnd::Queued` means the outgoing queue took the result,
+not that the provider accepted it. `CallEnd::Closed { why, unsent }` means
+the machine stopped waiting without queueing it. `unsent` identifies a
+result held for the reply's end. Drain events even on the final turn or an
+error. Dropping the session cannot deliver events. If you need the machine
+back, `session.into_machine_and_events()` returns it with the unread events
+in order. `into_machine()` discards them. An identifiable terminal decision
+may already be in the replay window even if you have not yet read it.
+
 ```rust,no_run
 use rig_core::link::socket::Sockets;
 use rig_core::live::{LiveControl, LiveEvent, LiveSetup};
@@ -317,19 +402,24 @@ let (config, model) = (OpenAIConfig::from_env()?, "gpt-realtime-mini");
 let setup = LiveSetup { model: model.into(), instructions: "Be brief.".into(), ..LiveSetup::default() };
 let clock = web_time::Instant::now();
 let mut session = LinkSession::open(Realtime::new(setup), &Sockets::new(backend), config.realtime_socket(model)?);
-while session.turn(&clock).await?.is_continue() {
+loop {
+    let turn = session.turn(&clock).await;
+    let active = turn.as_ref().is_ok_and(|flow| flow.is_continue());
     while let Some(event) = session.event() {
         match event {
             // A request before `Ready` is refused, all but a close and a
             // call's track frame: the setup is the first frame.
-            LiveEvent::Ready { .. } => {
+            LiveEvent::Ready { .. } if active => {
                 drop(session.control(clock.now(), LiveControl::Text("Say hello.".into()))?);
             }
             LiveEvent::Said { text, .. } => print!("{text}"),
-            LiveEvent::ReplyEnded { .. } => drop(session.control(clock.now(), LiveControl::Close)?),
+            LiveEvent::ReplyEnded { .. } if active => {
+                drop(session.control(clock.now(), LiveControl::Close)?);
+            }
             _ => {}
         }
     }
+    if turn?.is_break() { break; }
 }
 # Ok(())
 # }
@@ -340,8 +430,9 @@ send it ahead, GPT Live at the pace of speech. When the person speaks over a
 reply, the app drops what its player has queued and sends `LiveControl::Cut`
 with how much was heard: the machine emits no more audio of that reply and
 announces no new tool call of it, and where the provider keeps what was said
-(Realtime) it is truncated there, item by item. The calls the reply made take
-no result if it has not ended. A cut after the reply's end changes none of
+(Realtime) it is truncated there, item by item. Cutting an open reply retires
+its calls except GPT Live backend tools, which still need a result.
+A cut after the reply's end changes none of
 its calls: those the end left waiting still wait, and those it retired take
 no result. Every end of a turn retires them on Gemini Live, the provider's
 cancelling on Realtime, no end on GPT Live. A transcript that comes for a cut

@@ -10,7 +10,7 @@ fn dynamic_filter_compiles_to_native_aws_documents() {
         .expect("JSON values should compile to AWS documents");
 
     assert_eq!(
-        document_to_json_value(compiled.inner()),
+        document_to_json_value(compiled.into_inner()),
         serde_json::json!({
             "$and": [{
                 "$and": [
@@ -33,7 +33,7 @@ fn extension_operators_build_the_documented_filter_shapes() {
         .not();
 
     assert_eq!(
-        document_to_json_value(filter.inner()),
+        document_to_json_value(filter.into_inner()),
         serde_json::json!({
             "$not": {
                 "$or": [

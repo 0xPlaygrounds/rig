@@ -21,7 +21,6 @@ use rig::completion::{
     AssistantContent, CompletionRequest, CompletionResponse, FinishReason, ToolDefinition,
 };
 use rig::message::ToolChoice;
-use rig::providers::openai;
 use serde_json::{Value, json};
 
 use super::super::support::{recorded_request_id_headers, with_openai_cassette_result};
@@ -29,7 +28,7 @@ use crate::raw_capture::{assert_contracted_request_id, capture_completion_pair};
 use crate::support::{Observed, assert_matches_recorded_token};
 
 const PROVIDER: &str = "openai";
-const MODEL: &str = openai::GPT_4_1_NANO;
+const MODEL: &str = "gpt-4.1-nano";
 const TOOL_PROMPT: &str = "Call ping exactly once with no arguments.";
 /// The response header OpenAI contracts as the transport request id, on both
 /// routes — the datum `recorded_request_ids` reads back out of the fixture.

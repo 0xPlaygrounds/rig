@@ -11,7 +11,7 @@ use rig_harness::main_agent::ShownAgent;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::hints::{self, HintOrder, Key, KeyHint, KeyHints, fit_keys};
+use super::hints::{self, HintOrder, KeyHint, KeyHints, fit_keys};
 use super::input::InputContext;
 use super::keys::KeyFocus;
 use super::panel::PanelCanvas;
@@ -32,8 +32,9 @@ const MOST_LINES: usize = 10;
 /// panel with the [`KeyFocus`](crate::KeyFocus); Enter sends the main
 /// one's text to the shown agent. A plugin reads and edits a draft as the
 /// keys do (a template, a dictated message, the text an editor wrote), the
-/// main one through [`MainInput`]; `is_changed` on it says the draft was
-/// edited. Up and Down move between lines; Up on the first line goes to
+/// main one through `Single<&mut Editor, With<MainEditor>>`. A system
+/// requiring that editor is skipped when it is absent. `is_changed` says
+/// the draft was edited. Up and Down move between lines; Up on the first line goes to
 /// its start, and from there to the [`PromptHistory`](crate::PromptHistory),
 /// keeping the draft, which Down past the newest prompt brings back; Ctrl+P
 /// goes there from anywhere on the first line. While a prompt of it is
@@ -48,10 +49,10 @@ const MOST_LINES: usize = 10;
 ///
 /// ```no_run
 /// use rig_harness::prelude::*;
-/// use rig_tui::MainInput;
+/// use rig_tui::{Editor, MainEditor};
 ///
 /// /// Puts a template in the input.
-/// fn template(mut input: MainInput) {
+/// fn template(mut input: Single<&mut Editor, With<MainEditor>>) {
 ///     input.set("Review the diff for:\n- ");
 /// }
 /// ```
@@ -87,10 +88,6 @@ enum Mode {
 /// the default screen's. An app that builds its own screen marks its own.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct MainEditor;
-
-/// The main editor's text, to read or edit. A system with it is skipped
-/// when there is no such editor, as in an app without the default screen.
-pub type MainInput<'w, 's> = Single<'w, 's, &'static mut Editor, With<MainEditor>>;
 
 /// Where an editor drew the cursor of the keys, on screen, while it has
 /// them and no picker does.
@@ -138,24 +135,22 @@ impl Editor {
     /// before it.
     pub fn set_cursor(&mut self, offset: usize) {
         let starts = self.text.grapheme_indices(true).map(|(at, _)| at);
-        self.cursor = starts.take_while(|at| *at <= offset).last().unwrap_or(0);
-        if offset >= self.text.len() {
-            self.cursor = self.text.len();
-        }
+        self.cursor = if offset >= self.text.len() {
+            self.text.len()
+        } else {
+            starts.take_while(|at| *at <= offset).last().unwrap_or(0)
+        };
     }
 
-    /// Moves the cursor to the end of the grapheme it is in, if any, as
-    /// text typed before a combining mark, or deleted between two that
-    /// join, makes one.
-    fn settle(&mut self) {
-        let ends = self
+    /// Replaces `range` and moves past any grapheme joined across the edit.
+    fn replace(&mut self, range: std::ops::Range<usize>, text: &str) {
+        let after = range.start + text.len();
+        self.text.replace_range(range, text);
+        self.cursor = self
             .text
             .grapheme_indices(true)
-            .map(|(at, grapheme)| at + grapheme.len());
-        let mut ends = std::iter::once(0).chain(ends);
-        self.cursor = ends
-            .find(|end| *end >= self.cursor)
-            .unwrap_or(self.text.len());
+            .find(|(at, _)| *at >= after)
+            .map_or(self.text.len(), |(at, _)| at);
     }
 
     /// Shows `text`, with the cursor at its end, keeping the history's
@@ -170,12 +165,10 @@ impl Editor {
     /// the history.
     pub fn clear(&mut self) {
         let recalled = self.recalled();
-        self.stop_browsing();
-        let text = std::mem::take(&mut self.text);
+        let text = self.take();
         if !recalled {
             self.keep(text);
         }
-        self.cursor = 0;
     }
 
     /// Takes the text out, leaving the input empty, for the caller to send
@@ -293,24 +286,18 @@ impl Editor {
     /// Types `text` at the cursor, which ends up after it.
     pub fn insert(&mut self, text: &str) {
         let text = newlines(text.to_owned());
-        self.text.insert_str(self.cursor, &text);
-        self.cursor += text.len();
-        self.settle();
+        self.replace(self.cursor..self.cursor, &text);
     }
 
     /// Types `character` at the cursor, which ends up after it.
     pub fn insert_char(&mut self, character: char) {
-        self.text.insert(self.cursor, character);
-        self.cursor += character.len_utf8();
-        self.settle();
+        self.replace(self.cursor..self.cursor, character.encode_utf8(&mut [0; 4]));
     }
 
     /// Replaces the bytes `start..self.cursor()` with `text`.
     pub(crate) fn replace_before_cursor(&mut self, start: usize, text: &str) {
         if start <= self.cursor && self.text.is_char_boundary(start) {
-            self.text.replace_range(start..self.cursor, text);
-            self.cursor = start + text.len();
-            self.settle();
+            self.replace(start..self.cursor, text);
         }
     }
 
@@ -322,44 +309,34 @@ impl Editor {
             .get(..self.cursor)
             .is_some_and(|before| before.ends_with('\\'))
         {
-            self.cursor -= 1;
-            self.text.remove(self.cursor);
-            self.insert_char('\n');
+            self.replace(self.cursor - 1..self.cursor, "\n");
             return true;
         }
         false
     }
 
-    /// Where the grapheme before `from` starts, so an emoji or an accented
-    /// letter moves and deletes as one.
-    fn previous_boundary(&self, from: usize) -> usize {
-        self.text
-            .get(..from)
-            .and_then(|before| before.grapheme_indices(true).next_back())
-            .map_or(0, |(index, _)| index)
-    }
-
-    /// Where the grapheme at `from` ends.
-    fn next_boundary(&self, from: usize) -> usize {
-        self.text
-            .get(from..)
-            .and_then(|after| after.graphemes(true).next())
-            .map_or(self.text.len(), |grapheme| from + grapheme.len())
-    }
-
     /// A grapheme back.
     pub fn left(&mut self) {
-        self.cursor = self.previous_boundary(self.cursor);
+        self.cursor = self
+            .text
+            .get(..self.cursor)
+            .and_then(|before| before.grapheme_indices(true).next_back())
+            .map_or(0, |(index, _)| index);
     }
 
     /// A grapheme forward.
     pub fn right(&mut self) {
-        self.cursor = self.next_boundary(self.cursor);
+        self.cursor = self
+            .text
+            .get(self.cursor..)
+            .and_then(|after| after.graphemes(true).next())
+            .map_or(self.text.len(), |grapheme| self.cursor + grapheme.len());
     }
 
     /// The start of the word before the cursor.
-    fn word_start(&self) -> usize {
-        self.text
+    pub fn word_left(&mut self) {
+        self.cursor = self
+            .text
             .get(..self.cursor)
             .unwrap_or("")
             .grapheme_indices(true)
@@ -367,29 +344,20 @@ impl Editor {
             .skip_while(|(_, g)| !word_grapheme(g))
             .take_while(|(_, g)| word_grapheme(g))
             .last()
-            .map_or(0, |(at, _)| at)
+            .map_or(0, |(at, _)| at);
     }
 
     /// The end of the word after the cursor.
-    fn word_end(&self) -> usize {
-        self.text
+    pub fn word_right(&mut self) {
+        self.cursor = self
+            .text
             .get(self.cursor..)
             .unwrap_or("")
             .grapheme_indices(true)
             .skip_while(|(_, g)| !word_grapheme(g))
             .take_while(|(_, g)| word_grapheme(g))
             .last()
-            .map_or(self.text.len(), |(at, g)| self.cursor + at + g.len())
-    }
-
-    /// The start of the word before the cursor.
-    pub fn word_left(&mut self) {
-        self.cursor = self.word_start();
-    }
-
-    /// The end of the word after the cursor.
-    pub fn word_right(&mut self) {
-        self.cursor = self.word_end();
+            .map_or(self.text.len(), |(at, g)| self.cursor + at + g.len());
     }
 
     /// The start of the cursor's line.
@@ -420,50 +388,49 @@ impl Editor {
 
     /// Deletes the grapheme before the cursor.
     pub fn backspace(&mut self) {
-        self.remove(self.previous_boundary(self.cursor)..self.cursor);
+        self.delete_motion(Self::left);
     }
 
     /// Deletes the grapheme after the cursor.
     pub fn delete(&mut self) {
-        self.remove(self.cursor..self.next_boundary(self.cursor));
+        self.delete_motion(Self::right);
     }
 
     /// Deletes the word before the cursor.
     pub fn delete_word_before(&mut self) {
-        self.remove(self.word_start()..self.cursor);
+        self.delete_motion(Self::word_left);
     }
 
     /// Deletes the word after the cursor.
     pub fn delete_word_after(&mut self) {
-        self.remove(self.cursor..self.word_end());
+        self.delete_motion(Self::word_right);
     }
 
     /// Deletes to the start of the line, or the newline before it when the
     /// cursor is at the start already.
     pub fn delete_to_line_start(&mut self) {
-        let start = match self.line_start() {
-            start if start == self.cursor => self.previous_boundary(start),
-            start => start,
-        };
-        self.remove(start..self.cursor);
+        if !self.delete_motion(Self::home) {
+            self.backspace();
+        }
     }
 
     /// Deletes to the end of the line, or the newline after it when the
     /// cursor is at the end already.
     pub fn delete_to_line_end(&mut self) {
-        let end = match self.line_end() {
-            end if end == self.cursor => self.next_boundary(end),
-            end => end,
-        };
-        self.remove(self.cursor..end);
+        if !self.delete_motion(Self::end) {
+            self.delete();
+        }
     }
 
-    /// Deletes the bytes `range`, the cursor at their place, or past the
-    /// grapheme the text on each side joins into there.
-    fn remove(&mut self, range: std::ops::Range<usize>) {
-        self.cursor = range.start;
-        self.text.replace_range(range, "");
-        self.settle();
+    /// Deletes the text crossed by a cursor motion, returning whether it moved.
+    fn delete_motion(&mut self, motion: fn(&mut Self)) -> bool {
+        let from = self.cursor;
+        motion(self);
+        if from == self.cursor {
+            return false;
+        }
+        self.replace(from.min(self.cursor)..from.max(self.cursor), "");
+        true
     }
 
     /// The cursor's column on its line, in graphemes.
@@ -497,23 +464,11 @@ impl Editor {
         self.up_from(history, true);
     }
 
-    /// Ctrl+P: as [`up`](Self::up), but from anywhere on the first line
-    /// straight to the history.
-    pub(crate) fn line_up(&mut self, history: &[String]) {
-        self.up_from(history, false);
-    }
-
-    /// Up, going first to the start of the first line if `to_start`. A
-    /// question's answer is not a prompt, so Up stays in it.
-    fn up_from(&mut self, history: &[String], to_start: bool) {
-        let history = if self.answering().is_some() {
-            &[]
-        } else {
-            history
-        };
+    /// Up goes to the start of the first line first. Ctrl+P skips that stop.
+    pub(crate) fn up_from(&mut self, history: &[String], to_start: bool) {
         let start = self.line_start();
         if self.walking() || (start == 0 && (self.cursor == 0 || !to_start)) {
-            self.history_back(history);
+            self.browse(history, true);
             return;
         }
         if start == 0 {
@@ -534,7 +489,7 @@ impl Editor {
     /// line.
     pub fn down(&mut self, history: &[String]) {
         if self.walking() {
-            self.history_forward(history);
+            self.browse(history, false);
             return;
         }
         let end = self.line_end();
@@ -546,41 +501,32 @@ impl Editor {
         self.move_to_column(end + 1, column);
     }
 
-    fn history_back(&mut self, history: &[String]) {
+    /// Step through history, moving the draft with us until we pass the newest entry.
+    fn browse(&mut self, history: &[String], back: bool) {
         if !self.recalled() {
             self.stop_browsing();
         }
-        let (index, draft) = match &self.mode {
-            Mode::Browsing(index, entry, draft) => match place(*index, entry, history) {
-                0 => return,
-                index => (index - 1, draft.clone()),
-            },
+        let (at, draft) = match &mut self.mode {
             Mode::Answering { .. } => return,
-            Mode::Composing if history.is_empty() => return,
-            Mode::Composing => (history.len() - 1, self.text.clone()),
+            Mode::Browsing(index, entry, draft) => (place(*index, entry, history), draft),
+            Mode::Composing => (history.len(), &mut self.text),
         };
-        self.browse(history, index, draft);
-    }
-
-    fn history_forward(&mut self, history: &[String]) {
-        let Mode::Browsing(index, entry, draft) = &mut self.mode else {
-            return;
+        let index = if back {
+            let Some(previous) = at.checked_sub(1) else {
+                return;
+            };
+            previous
+        } else {
+            at + 1
         };
-        let next = place(*index, entry, history) + 1;
         let draft = std::mem::take(draft);
-        if next < history.len() {
-            self.browse(history, next, draft);
+        if let Some(entry) = history.get(index) {
+            self.mode = Mode::Browsing(index, entry.clone(), draft);
+            self.show(entry.clone());
         } else {
             self.mode = Mode::Composing;
             self.show(draft);
         }
-    }
-
-    /// Shows the history entry at `index`.
-    fn browse(&mut self, history: &[String], index: usize, draft: String) {
-        let text = history.get(index).cloned().unwrap_or_default();
-        self.mode = Mode::Browsing(index, text.clone(), draft);
-        self.show(text);
     }
 
     /// The rows it fits its text in, `width` columns wide with its border:
@@ -713,7 +659,7 @@ pub(crate) fn draw_editors(
 ) {
     let answering = state.answering().and_then(|ask| choices.shown(ask));
     let busy = shown.0.is_some_and(|agent| active.contains(agent));
-    let mut idle_keys: Option<Vec<Key>> = None;
+    let mut idle_keys: Option<Vec<(&'static str, u8)>> = None;
     for (entity, editor, line, mut canvas, mut caret) in &mut editors {
         let caret = &mut caret.bypass_change_detection().0;
         *caret = None;
@@ -723,7 +669,7 @@ pub(crate) fn draw_editors(
         }
         let layout = editor.layout(area.width - 2);
         let top = (layout.cursor_row + 1).saturating_sub(usize::from(area.height - 2));
-        let (mut title, mut keys): (_, &[Key]) = (Line::default(), &[]);
+        let (mut title, mut keys): (_, &[(&'static str, u8)]) = (Line::default(), &[]);
         if state.editor() == Some(entity) {
             let elsewhere = focus.0.is_some_and(|focused| focused != entity);
             keys = match &answering {

@@ -336,7 +336,7 @@ fn refuse_unknown(
 /// it as its [`AppliedProfile`].
 fn prompt_spawned(
     spawned: Query<(&SpawnSubagent, &SpawnedAgent), ReadyToSettle>,
-    agents: Query<Settings, Without<AppliedProfile>>,
+    agents: Query<(&ToolAccess, Option<&ModelChoice>, &ReasoningSetting), Without<AppliedProfile>>,
     profiles: Res<Profiles>,
     mut commands: Commands,
 ) {
@@ -389,16 +389,12 @@ pub struct AppliedProfile {
 #[derive(Component)]
 struct ProfilePrompt;
 
-/// The profile prompt sections, by agent.
-type ProfilePrompts<'w, 's> =
-    Query<'w, 's, (Entity, &'static SectionOf, &'static mut PromptSection), With<ProfilePrompt>>;
-
 /// Gives an agent the prompt section of the profile inserted on it, as
 /// `/profile`, `task` or a restore inserts it.
 fn show_prompt(
     inserted: On<Insert<AppliedProfile>>,
     applied: Query<&AppliedProfile>,
-    mut sections: ProfilePrompts,
+    mut sections: Query<(Entity, &SectionOf, &mut PromptSection), With<ProfilePrompt>>,
     mut commands: Commands,
 ) {
     let agent = inserted.entity;
@@ -428,20 +424,13 @@ fn show_prompt(
 /// Takes the profile's prompt section off its agent with the profile.
 fn hide_prompt(
     removed: On<Remove<AppliedProfile>>,
-    sections: ProfilePrompts,
+    sections: Query<(Entity, &SectionOf, &mut PromptSection), With<ProfilePrompt>>,
     mut commands: Commands,
 ) {
     for (section, ..) in sections.iter().filter(|(_, of, _)| of.0 == removed.entity) {
         commands.entity(section).try_despawn();
     }
 }
-
-/// What a profile changes of an agent.
-type Settings<'a> = (
-    &'a ToolAccess,
-    Option<&'a ModelChoice>,
-    &'a ReasoningSetting,
-);
 
 /// Gives `agent` the model `choice` and the reasoning setting `effort`
 /// together, connected here, so the setting is checked against the new
@@ -469,7 +458,14 @@ fn switch_model(
 /// `/profile <name>`, `/profile none`, or `/profile` to list them.
 fn apply_profile(
     In(args): In<CommandArgs>,
-    agents: Query<(Settings, Option<&AppliedProfile>, Has<ActiveTurn>), With<Agent>>,
+    agents: Query<
+        (
+            (&ToolAccess, Option<&ModelChoice>, &ReasoningSetting),
+            Option<&AppliedProfile>,
+            Has<ActiveTurn>,
+        ),
+        With<Agent>,
+    >,
     profiles: Res<Profiles>,
     models: Res<Models>,
     mut commands: Commands,

@@ -418,15 +418,12 @@ fn open(
     });
 }
 
-/// A reply across sessions: its agent and its [`MessageKey`], which a
-/// copy of the reply shares and a reply made after it does not.
-type ReplyKey = (String, MessageKey);
-
 /// What `/ratings --all` gathers: each reply once, with its model and its
 /// newest rating.
 #[derive(Default)]
 struct Gathered {
-    replies: BTreeMap<ReplyKey, (String, Option<(Rated, String)>)>,
+    /// A copied reply keeps its agent and [`MessageKey`] across sessions.
+    replies: BTreeMap<(String, MessageKey), (String, Option<(Rated, String)>)>,
 }
 
 impl Gathered {

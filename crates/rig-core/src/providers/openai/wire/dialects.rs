@@ -27,6 +27,19 @@ pub(super) const AZURE_AUDIO_API_VERSION_ENV: &str = "AZURE_AUDIO_API_VERSION";
 /// Default Azure speech API version.
 pub(super) const AZURE_DEFAULT_AUDIO_API_VERSION: &str = "2025-04-01-preview";
 
+// Gateways serving chat, embeddings and the model list below `/v1` on a bare host.
+const V1_PATHS: Quirks = Quirks {
+    completion_path: "/v1/chat/completions",
+    embeddings_path: "/v1/embeddings",
+    models_path: "/v1/models",
+    ..Quirks::openai()
+};
+
+const WITHOUT_CIPHERTEXT: ResponsesQuirks = ResponsesQuirks {
+    reasoning_ciphertext: false,
+    ..ResponsesQuirks::openai()
+};
+
 /// Official OpenAI: the Responses endpoint by default, Chat Completions
 /// beside it.
 pub const OPENAI: Dialect = Dialect {
@@ -107,10 +120,7 @@ pub const GROQ: Dialect = Dialect {
     quirks: Quirks {
         option_policy: &options::GROQ,
         // Its Responses route takes no `include`.
-        responses: ResponsesQuirks {
-            reasoning_ciphertext: false,
-            ..ResponsesQuirks::openai()
-        },
+        responses: WITHOUT_CIPHERTEXT,
         ..Quirks::openai()
     },
     ..Dialect::gateway(
@@ -128,15 +138,11 @@ pub const HYPERBOLIC: Dialect = Dialect {
         // structured-output support is unverified.
         supports_tools: false,
         supports_response_format: false,
-        completion_path: "/v1/chat/completions",
-        embeddings_path: "/v1/embeddings",
-        models_path: "/v1/models",
-        verify_path: "/models",
         image_generation_path: "/v1/image/generation",
         audio_generation_path: "/v1/audio/generation",
         image_body: ImageBody::Hyperbolic,
         speech_body: SpeechBody::Hyperbolic,
-        ..Quirks::openai()
+        ..V1_PATHS
     },
     // The bare host: the chat path carries its own `/v1`.
     ..Dialect::gateway(
@@ -196,15 +202,11 @@ pub const TOGETHER: Dialect = Dialect {
         // Structured-output support is per model on Together, so the schema
         // is dropped with a warning rather than sent and rejected.
         supports_response_format: false,
-        completion_path: "/v1/chat/completions",
-        embeddings_path: "/v1/embeddings",
-        models_path: "/v1/models",
-        verify_path: "/models",
         embedding: EmbeddingQuirks {
             requires_usage: false,
             ..EmbeddingQuirks::openai()
         },
-        ..Quirks::openai()
+        ..V1_PATHS
     },
     // The bare host: every path carries its own `/v1`.
     ..Dialect::gateway(
@@ -297,9 +299,6 @@ pub const MISTRAL: Dialect = Dialect {
         stream_include_usage: false,
         // pi's default fold of later system messages into the leading one.
         later_system: crate::completion::LaterSystem::Leading,
-        completion_path: "/v1/chat/completions",
-        embeddings_path: "/v1/embeddings",
-        models_path: "/v1/models",
         verify_path: "/v1/models",
         transcription_path: "/v1/audio/transcriptions",
         rewrite: BodyRewrite::Mistral,
@@ -310,7 +309,7 @@ pub const MISTRAL: Dialect = Dialect {
             widths: super::modality::MISTRAL_EMBEDDING_WIDTHS,
             ..EmbeddingQuirks::openai()
         },
-        ..Quirks::openai()
+        ..V1_PATHS
     },
     // The bare host: every path carries its own `/v1`.
     ..Dialect::gateway(
@@ -388,10 +387,7 @@ pub const DOUBLEWORD: Dialect = Dialect {
         // tokens, while `total_tokens` counts only the completion.
         reliable_reasoning_count: false,
         // Its Responses route returns no ciphertext.
-        responses: ResponsesQuirks {
-            reasoning_ciphertext: false,
-            ..ResponsesQuirks::openai()
-        },
+        responses: WITHOUT_CIPHERTEXT,
         ..Quirks::openai()
     },
     ..Dialect::gateway(
@@ -435,10 +431,7 @@ pub const MINIMAX: Dialect = Dialect {
         image_body: ImageBody::MiniMax,
         speech_body: SpeechBody::MiniMax,
         // Its Responses route documents no `include`.
-        responses: ResponsesQuirks {
-            reasoning_ciphertext: false,
-            ..ResponsesQuirks::openai()
-        },
+        responses: WITHOUT_CIPHERTEXT,
         ..Quirks::openai()
     },
     ..Dialect::gateway(
@@ -467,8 +460,7 @@ pub const MOONSHOT: Dialect = Dialect {
         // web search fields only.
         responses: ResponsesQuirks {
             system_role: "developer",
-            reasoning_ciphertext: false,
-            ..ResponsesQuirks::openai()
+            ..WITHOUT_CIPHERTEXT
         },
         ..Quirks::openai()
     },

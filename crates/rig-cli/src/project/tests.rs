@@ -67,7 +67,7 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
         );
     }
     assert!(main.contains("rig_harness::PluginGroupBuilder::start::<Self>()"));
-    let manifest = manifest(&home, &plugins, &source).unwrap_or_default();
+    let (manifest, used) = manifest(&home, &plugins, &source).unwrap_or_default();
     assert!(manifest.contains("\nrig-tui = "), "{manifest}");
     assert!(!manifest.contains("\nrig-steel = "), "off: {manifest}");
     assert!(
@@ -78,7 +78,6 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
         manifest.contains("default-features = false, features = [\"tui\"] }\n"),
         "{manifest}"
     );
-    let used = rig_crates(&plugins, &source).unwrap_or_default();
     for name in ["rig-memory", "rig-reqwest", "rig-tui", "rig-basics"] {
         assert!(used.contains(name), "{name} is used");
     }
@@ -120,9 +119,8 @@ fn enabling_database_sessions_builds_the_sql_stores() {
     assert!(plugins.is_ok(), "{plugins:?}");
     let plugins = plugins.unwrap_or_default();
     assert!(main_rs(&home, &plugins, &source).contains(&added(DB)));
-    let manifest = manifest(&home, &plugins, &source).unwrap_or_default();
+    let (manifest, used) = manifest(&home, &plugins, &source).unwrap_or_default();
     assert!(manifest.contains("\nrig-db-sessions = "), "{manifest}");
-    let used = rig_crates(&plugins, &source).unwrap_or_default();
     for name in ["rig-db-sessions", "rig-sqlite", "rig-postgres"] {
         assert!(used.contains(name), "{name} is used");
     }
@@ -142,14 +140,14 @@ fn enable_and_disable_change_the_programs_plugin_group() {
     let main = main_rs(&home, &plugins, &source);
     assert!(main.contains(&added(STEEL)), "{main}");
     assert!(!main.contains(&added(SKILLS)), "{main}");
-    let manifest = manifest(&home, &plugins, &source).unwrap_or_default();
+    let (manifest, _) = manifest(&home, &plugins, &source).unwrap_or_default();
     assert!(manifest.contains("\nrig-steel = "), "{manifest}");
     // Without the terminal view, nothing builds rig-tui, though its parts,
     // such as Key hints and the terminal title, stay on.
     let headless = home_with(&format!("[plugins]\ndisable = [\"{TUI}\"]\n")).unwrap_or_default();
     let main = main_rs(&home, &headless, &source);
     assert!(!main.contains("rig_tui::"), "{main}");
-    let manifest = super::manifest(&home, &headless, &source).unwrap_or_default();
+    let (manifest, _) = super::manifest(&home, &headless, &source).unwrap_or_default();
     assert!(
         !manifest.contains("rig-tui") && !manifest.contains("\"tui\""),
         "{manifest}"
@@ -178,12 +176,12 @@ fn a_path_plugin_gets_the_rig_crates_it_depends_on() {
         checkout.join("plugins/rig-tui"),
     )];
     let source = RigSource::Local(checkout);
-    let used = rig_crates(&only(&viz), &source).unwrap_or_default();
+    let (profile, used) =
+        manifest(&Home::at("/home/rig"), &only(&viz), &source).unwrap_or_default();
     assert!(used.contains("rig-harness") && used.contains("rig-ecs"));
     assert!(!used.contains("viz"));
     // What /reload rebuilds stays at opt-level 1 with line tables; the rest
     // builds at 3 with no debug info.
-    let profile = profile(&only(&viz), &source).unwrap_or_default();
     assert!(profile.contains("[profile.dev.package.\"*\"]\nopt-level = 3\ndebug = false\n"));
     for name in ["viz", "rig-harness", "rig-ecs"] {
         assert!(profile.contains(&format!(
@@ -223,7 +221,8 @@ fn a_path_plugins_own_path_dependencies_keep_line_tables() {
         fs::write(root.join(directory).join("Cargo.toml"), manifest).ok();
     }
     let outer = [extra("outer::OuterPlugin", "outer", root.join("outer"))];
-    let profile = profile(&only(&outer), &RigSource::Registry).unwrap_or_default();
+    let (profile, _) =
+        manifest(&Home::at("/home/rig"), &only(&outer), &RigSource::Registry).unwrap_or_default();
     fs::remove_dir_all(&root).ok();
     for name in ["outer", "inner-pkg", "deep", "shared"] {
         assert!(
@@ -322,7 +321,7 @@ fn the_lock_is_seeded_again_when_the_checkouts_changes() {
     assert_eq!(first.as_deref(), Ok("first"));
     assert_eq!(kept.as_deref(), Ok("first, resolved"));
     assert_eq!(pulled.as_deref(), Ok("pulled"));
-    assert_eq!(registry, Ok(()));
+    assert_eq!(registry, Ok(CORE_CRATES.map(str::to_owned).into()));
     assert_eq!(back.as_deref(), Ok("pulled"));
 }
 
@@ -402,7 +401,7 @@ fn a_home_with_a_line_break_still_generates_a_manifest_that_parses() {
     let plugins = home_with("[tui]\n").unwrap_or_default();
     let home = Home::at("/home/r\nig");
     let manifest = manifest(&home, &plugins, &source).map_err(|why| why.to_string());
-    let parsed = manifest.clone().and_then(|text| {
+    let parsed = manifest.clone().and_then(|(text, _)| {
         text.parse::<rig_harness_protocol::config::toml_edit::DocumentMut>()
             .map(|_| ())
             .map_err(|why| why.to_string())

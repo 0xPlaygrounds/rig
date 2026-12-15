@@ -24,6 +24,7 @@ use super::jsonl::{self, Kept};
 use super::keys::KeyPress;
 use super::pane::{PaneState, TranscriptPane, TranscriptSource};
 use super::selection::{ClickStreak, Selection, Surfaces};
+use super::transcript::ShownEntries;
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, NoticeLevel};
 use rig_ecs::inbox::Recalled;
 use rig_ecs::model::Connection;
@@ -116,7 +117,7 @@ pub enum CallItem {
 
 /// A transcript pane's view, as plugins read and steer it: on each
 /// [`TranscriptPane`] (the default screen's is the
-/// [`MainTranscript`](crate::MainTranscript)). A change to it draws the
+/// [`MainPane`](crate::MainPane)). A change to it draws the
 /// pane again.
 ///
 /// ```no_run
@@ -528,38 +529,42 @@ impl TranscriptSlot {
     /// follows while that is there, else after the first item of the entry
     /// that stands for it now, such as the summary of a compaction that
     /// took it out.
-    pub(crate) fn of_aside(aside: &Aside, conversation: &conversation::Conversation) -> Self {
+    pub(crate) fn of_aside(
+        aside: &Aside,
+        conversation: &conversation::Conversation,
+        shown: Option<&ShownEntries<'_>>,
+    ) -> Self {
         let Some(after) = aside.after else {
             return Self::Top;
         };
-        if let Some(index) = conversation.index_of(after) {
+        if let Some(index) = shown.and_then(|shown| shown.of_archived(after)) {
             return Self::After(index);
+        }
+        let live = |index| {
+            shown
+                .and_then(|shown| shown.of_live(index))
+                .unwrap_or(index)
+        };
+        if let Some(index) = conversation.index_of(after) {
+            return Self::After(live(index));
         }
         let Some(last) = conversation.messages().len().checked_sub(1) else {
             return Self::Top;
         };
         let standing = conversation.start_of(after).min(last);
-        match items(conversation, standing) {
-            0 | 1 => Self::After(standing),
-            _ => Self::Inside(standing, 1),
+        Self::after_items(live(standing), 1, items(conversation, standing))
+    }
+
+    fn after_items(index: usize, at: usize, total: usize) -> Self {
+        if at < total {
+            Self::Inside(index, at)
+        } else {
+            Self::After(index)
         }
     }
 }
 
 impl ShownNotice {
-    /// Whether it is shown with no agent shown: it is about every agent.
-    pub(crate) fn is_for_every_agent(&self) -> bool {
-        self.agent.is_none()
-    }
-
-    /// The message it was written after in the transcript of the agent
-    /// `id`, when it was written there, with how many of its content items
-    /// there were then.
-    pub(crate) fn message_in(&self, id: &AgentId) -> Option<(MessageId, usize)> {
-        let at = self.at.as_ref().filter(|at| &at.agent == id)?;
-        Some((at.message, at.items))
-    }
-
     /// Where it is drawn in the transcript of the agent `id` with
     /// `conversation`, or `None` when it is no part of it: it is about
     /// another agent, or about every agent and was written in another's.
@@ -568,6 +573,7 @@ impl ShownNotice {
         &self,
         id: &AgentId,
         conversation: &conversation::Conversation,
+        shown: &ShownEntries<'_>,
     ) -> Option<TranscriptSlot> {
         if self.agent.as_ref().is_some_and(|agent| agent != id) {
             return None;
@@ -578,15 +584,16 @@ impl ShownNotice {
         if &at.agent != id {
             return None;
         }
-        Some(match conversation.index_of(at.message) {
-            Some(index) if items(conversation, index) > at.items => {
-                TranscriptSlot::Inside(index, at.items)
-            }
-            Some(index) => TranscriptSlot::After(index),
-            None => match conversation.start_of(at.message).checked_sub(1) {
-                Some(index) => TranscriptSlot::After(index),
-                None => TranscriptSlot::Top,
-            },
+        let index = shown
+            .of_archived(at.message)
+            .or_else(|| shown.of_live(conversation.index_of(at.message)?));
+        if let Some(index) = index {
+            let total = message_items(shown.ordered.get(index)?.message);
+            return Some(TranscriptSlot::after_items(index, at.items, total));
+        }
+        Some(match conversation.start_of(at.message).checked_sub(1) {
+            Some(index) => TranscriptSlot::After(shown.of_live(index)?),
+            None => TranscriptSlot::Top,
         })
     }
 }
@@ -600,7 +607,7 @@ fn items(conversation: &conversation::Conversation, index: usize) -> usize {
 }
 
 /// The content items of `message`.
-pub(crate) fn message_items(message: &Message) -> usize {
+fn message_items(message: &Message) -> usize {
     match message {
         Message::User { content } => content.len(),
         Message::Assistant(assistant) => assistant.content.len(),
@@ -639,14 +646,12 @@ impl TranscriptView {
         self.width
     }
 
-    /// Notes the item and row at the top as the layout placed them.
-    pub(crate) fn set_top(&mut self, top: Option<(TranscriptItem, usize)>) {
-        self.top = top;
-    }
-
-    /// Notes the width the layout laid the pane out at.
-    pub(crate) fn set_width(&mut self, width: u16) {
-        self.width = Some(width);
+    /// Mark the view changed only when the placement changed.
+    pub(crate) fn place(mut view: Mut<Self>, top: Option<(TranscriptItem, usize)>, width: u16) {
+        if view.top != top || view.width != Some(width) {
+            view.top = top;
+            view.width = Some(width);
+        }
     }
 }
 
@@ -753,7 +758,7 @@ pub(crate) fn on_focus(
     for (_, mut state) in following {
         state.scroll.follow();
     }
-    let _ = view.completion.take_open();
+    view.completion.close();
 }
 
 /// Scrolls the pane a [`ScrollTo`] names to its item, which the next frame
@@ -785,12 +790,8 @@ pub(crate) fn collect_notices(
     }
     let mut read = std::mem::take(&mut kept.read);
     for notice in read.read(&notices) {
-        let about = match notice.agent {
-            Some(agent) => match agents.get(agent) {
-                Ok(about) => Some(about),
-                Err(_) => continue,
-            },
-            None => None,
+        let Ok(about) = notice.agent.map(|agent| agents.get(agent)).transpose() else {
+            continue;
         };
         let written = about.or_else(|| shown.0.and_then(|agent| agents.get(agent).ok()));
         kept.keep(ShownNotice {
@@ -833,27 +834,25 @@ pub(crate) fn recall_messages(
     let Ok(mut input) = input.single_mut() else {
         return;
     };
-    if input.answering().is_some() {
+    if waiting.is_empty() || input.answering().is_some() {
         return;
     }
-    let (now, later) = waiting
-        .drain(..)
-        .partition(|recalled| shown.0 == Some(recalled.agent));
-    *waiting = later;
+    let Some(agent) = shown.0 else { return };
+    let Ok((id, conversation, connected)) = agents.get(agent) else {
+        return;
+    };
     let mut back = Vec::new();
-    for recalled in now {
-        let agent = agents.get(recalled.agent).ok();
+    for recalled in waiting.extract_if(.., |message| message.agent == agent) {
         let (level, text) = match &recalled.why {
             Some(why) => {
                 view.refused = Some(recalled.text.clone());
-                let connected = agent.is_some_and(|(.., connected)| connected);
                 (NoticeLevel::Error, refused_notice(why, connected))
             }
             None => (NoticeLevel::Info, BACK.to_owned()),
         };
         notices.keep(ShownNotice {
-            agent: agent.map(|(id, ..)| id.clone()),
-            at: agent.and_then(|(id, conversation, _)| anchor(id, conversation)),
+            agent: Some(id.clone()),
+            at: anchor(id, conversation),
             level,
             text,
         });

@@ -4,10 +4,11 @@
 //! (`RunSpec::DEFAULT_OUTPUT_RETRIES`). No live model in the corpus
 //! produced either on request, so both are scripted from the mock model.
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::effect::EffectFamily;
 use rig::run::OutputMode;
-use rig::test_utils::{MockCompletionModel, MockTurn};
+use rig::test_utils::MockTurn;
 use rig_cassette::agent::AgentReplayExt;
 use serde_json::json;
 
@@ -25,7 +26,7 @@ fn event() -> serde_json::Value {
 #[tokio::test]
 async fn output_tool_text_reprompt_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::text("Seattle Rust Meetup, a technology meetup."),
         MockTurn::tool_call("call-1", "final_result", event()),
     ]))
@@ -54,7 +55,7 @@ async fn output_tool_text_reprompt_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn output_tool_missing_field_reprompt_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call(
             "call-1",
             "final_result",

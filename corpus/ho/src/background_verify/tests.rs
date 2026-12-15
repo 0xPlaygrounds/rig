@@ -3,7 +3,8 @@ use std::sync::mpsc::Receiver;
 use std::time::SystemTime;
 
 use rig_basics::coding_tools::{EditTool, ReadTool, ShellTool, WriteTool};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::clock::ClockPlugin;
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, calls, connect, first_agent, log_ended, reply, rewrites, run_until,
@@ -57,7 +58,7 @@ fn runs(root: &Path) -> usize {
 }
 
 /// Model request `index`, as JSON.
-fn request(model: &MockCompletionModel, index: usize) -> String {
+fn request(model: &Model<MockScript, MockRuntime>, index: usize) -> String {
     let requests = model.requests();
     let request = requests.get(index);
     request
@@ -67,7 +68,7 @@ fn request(model: &MockCompletionModel, index: usize) -> String {
 
 /// An app checking `dir` with the stand-in, its loop's wakes, and its
 /// agent on `model`.
-fn app(dir: &Path, model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn app(dir: &Path, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(Settings::from_toml(
         "[verify]\ncommand = \"sh check.sh\"\nquiet_ms = 3600000\n",
@@ -127,7 +128,7 @@ fn edits_are_checked_once_quiet_and_only_the_newest_result_reaches_an_idle_agent
     let dir = project("corpus-ho-background-verify-idle");
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         // Turn 1: two edits, the second breaks the check.
         edit("1", &dir, "ok", "fine"),
         edit("2", &dir, "fine", "bad"),
@@ -184,7 +185,7 @@ fn a_busy_agent_gets_its_note_with_its_next_call_unless_a_pass_overtakes_it() {
     let dir = project("corpus-ho-background-verify-busy");
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         write("1", &dir, "bad"),
         busy_until("2", &dir.join("go1")),
         write("3", &dir, "bad again"),
@@ -245,11 +246,7 @@ fn a_note_left_when_a_busy_agents_turn_ends_is_still_withdrawn_by_a_pass() {
     let dir = project("corpus-ho-background-verify-turn-end");
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
-    let model = MockCompletionModel::from_stream_turns([
-        write("1", &dir, "bad"),
-        reply("Done."),
-        reply("Next."),
-    ]);
+    let model = Model::from_stream_turns([write("1", &dir, "bad"), reply("Done."), reply("Next.")]);
     let (mut app, wakes, agent) = app(&dir, &model);
     app.init_resource::<SlowReview>()
         .add_systems(AgentPass, hold_ends.in_set(Stage::Review));

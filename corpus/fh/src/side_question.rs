@@ -27,7 +27,7 @@ use rig_tui::crossterm::event::KeyCode;
 use rig_tui::ratatui::layout::Constraint;
 use rig_tui::{
     AppKeyBindingsExt, Editor, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope,
-    MainInput, Placement, TranscriptPane, TranscriptSource, TuiPanel, TuiPlugin,
+    MainEditor, Placement, TranscriptPane, TranscriptSource, TuiPanel, TuiPlugin,
 };
 use serde::Deserialize;
 
@@ -444,7 +444,7 @@ fn close_on_key(pressed: On<KeyPressed>, mut chat: ResMut<SideChat>, mut command
 fn send_to_agent(
     pressed: On<KeyPressed>,
     mut chat: ResMut<SideChat>,
-    input: Option<MainInput>,
+    input: Option<Single<&mut Editor, With<MainEditor>>>,
     mut commands: Commands,
 ) {
     if pressed.released {

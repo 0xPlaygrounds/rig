@@ -284,17 +284,11 @@ pub use key::Key;
 
 fn prefixed_key(prefix: &str, suffix: &str) -> HandlerKey {
     let total = prefix.len() + suffix.len();
-    if total <= 64 {
-        let mut buf = [0u8; 64];
-        if let Some(head) = buf.get_mut(..prefix.len()) {
-            head.copy_from_slice(prefix.as_bytes());
-        }
-        if let Some(tail) = buf.get_mut(prefix.len()..total) {
-            tail.copy_from_slice(suffix.as_bytes());
-        }
-        if let Some(bytes) = buf.get(..total)
-            && let Ok(key) = std::str::from_utf8(bytes)
-        {
+    if let Some(bytes) = [0u8; 64].get_mut(..total) {
+        let (head, tail) = bytes.split_at_mut(prefix.len());
+        head.copy_from_slice(prefix.as_bytes());
+        tail.copy_from_slice(suffix.as_bytes());
+        if let Ok(key) = std::str::from_utf8(bytes) {
             return HandlerKey::from(key);
         }
     }

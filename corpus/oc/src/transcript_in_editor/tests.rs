@@ -2,10 +2,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::completion::{CompletionResponse, FinishReason, Usage};
 use rig_core::effect::Answered;
 use rig_core::message::{Origin, ToolFunction, ToolName};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::ExitStatus;
 use rig_harness_test_support::{
     AnswerAsks, Answers, Collected, Ended, MemoryStore, app_on, calls, collect, deliver,
@@ -57,7 +58,7 @@ fn shell(
 /// `model`; files under `home`.
 fn start(
     store: &MemoryStore,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     home: &Path,
 ) -> Option<(App, Receiver<()>, Entity)> {
     let (mut app, wakes) = app_on(store);
@@ -157,7 +158,7 @@ fn the_conversation_is_edited_in_the_editor_validated_kept_and_undone() {
     let home = scratch_home("oc-transcript-in-editor");
     let home = home.root().to_path_buf();
     assert!(std::fs::create_dir_all(&home).is_ok());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("Hello."),
         calls(
             "c1",
@@ -253,11 +254,7 @@ skip { next }
 
     // The edit is in the session's log; undo, after a restart, brings
     // turn 3 back and keeps the turn since.
-    let restarted = start(
-        &store,
-        &MockCompletionModel::from_stream_turns([reply("Unused.")]),
-        &home,
-    );
+    let restarted = start(&store, &Model::from_stream_turns([reply("Unused.")]), &home);
     assert!(restarted.is_some(), "the agent was restored");
     let Some((mut app, wakes, agent)) = restarted else {
         return;
@@ -357,7 +354,7 @@ fn a_reply_whose_calls_an_edit_moved_gets_a_new_id() {
     let home = home.root().to_path_buf();
     assert!(std::fs::create_dir_all(&home).is_ok());
     let command = |command: &str| serde_json::json!({ "command": command });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "shell", command("one")),
             MockStreamEvent::tool_call("c2", "shell", command("two")),
@@ -433,7 +430,7 @@ fn merge_moves_a_call(second: &str, ran: &str) {
     let home = home.root().to_path_buf();
     assert!(std::fs::create_dir_all(&home).is_ok());
     let command = |command: &str| serde_json::json!({ "command": command });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("Looking."),
             MockStreamEvent::tool_call("c1", "shell", command("one")),
@@ -533,7 +530,7 @@ fn an_edit_is_refused_when_it_moves_merges_or_takes_out_calls_sharing_an_id() {
     let home = scratch_home("oc-transcript-in-editor-repeated");
     let home = home.root().to_path_buf();
     assert!(std::fs::create_dir_all(&home).is_ok());
-    let model = MockCompletionModel::from_stream_turns([reply("Hello."), reply("Both ran.")]);
+    let model = Model::from_stream_turns([reply("Hello."), reply("Both ran.")]);
     let store = MemoryStore::default();
     let started = start(&store, &model, &home);
     assert!(started.is_some(), "the session has one agent");

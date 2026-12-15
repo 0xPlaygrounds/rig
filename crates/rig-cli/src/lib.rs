@@ -34,7 +34,7 @@ use std::process::ExitCode;
 use plugin::USAGE as PLUGIN_USAGE;
 use rig_harness_protocol::launch::Launch;
 use rig_harness_protocol::{
-    AgentDescription, Home, INVOCATION_USAGE, REFUSED_EXIT_CODE, text_words,
+    AgentDescription, Home, INVOCATION_USAGE, REFUSED_EXIT_CODE, RESERVED_COMMANDS, text_words,
 };
 use run::last_report;
 
@@ -57,9 +57,6 @@ pub(crate) const LONG_VERSION: &str = env!("RIG_LONG_VERSION");
 /// The commit the launcher was built from, when built in a rig checkout;
 /// else empty (`build.rs`).
 pub(crate) const COMMIT: &str = env!("RIG_COMMIT");
-
-/// Every launcher failure is reported to the user as its message.
-pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "\
 Usage: rig [-r <id|name>] [options] [-p prompt…] | rig [options] <command> [args…]
@@ -123,44 +120,30 @@ const AGENTS: &str = include_str!("help-agents.txt");
 /// Runs the `rig` command on this process's arguments and environment, and
 /// returns its exit code; every failure is printed to stderr first.
 pub fn main() -> ExitCode {
-    let launch = match Launch::from_process() {
+    let mut launch = match Launch::from_process() {
         Ok(launch) => launch,
         Err(failure) => {
             eprintln!("error: {failure}");
             return ExitCode::FAILURE;
         }
     };
-    let args: Vec<String> = match text_words(&launch.args) {
-        Ok(words) => words.into_iter().map(str::to_owned).collect(),
+    let words = std::mem::take(&mut launch.args);
+    let args = match text_words(&words) {
+        Ok(words) => words,
         Err(word) => {
             return run::refused(&format!("`{}` is not UTF-8", word.to_string_lossy()));
         }
     };
     let home = launch.home();
     let (safe, args) = run::safe_flag(args);
-    let launcher_command = matches!(
-        args.first().map(String::as_str),
-        Some(
-            "build"
-                | "update"
-                | "plugin"
-                | "help"
-                | "--help"
-                | "-h"
-                | "help-agents"
-                | "--version"
-                | "-V"
-        )
-    );
-    if safe && launcher_command {
+    if safe
+        && let Some(&first) = args.first()
+        && (RESERVED_COMMANDS.contains(&first)
+            || matches!(first, "--help" | "-h" | "--version" | "-V"))
+    {
         return run::refused("`--safe` only goes with a start of the agent");
     }
-    let result = match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+    let result = match args.as_slice() {
         ["build"] => build::build(&launch).map(|()| ExitCode::SUCCESS),
         ["update"] => Ok(update::update(&launch)),
         ["plugin", command @ ..] => plugin::run(&launch, command),
@@ -191,7 +174,10 @@ pub fn main() -> ExitCode {
 /// The launch of the launcher at `launcher` on `home`, with nobody at its
 /// terminal, as tests run one.
 #[cfg(test)]
-fn test_launch(home: &Home, launcher: &std::path::Path) -> Result<Launch> {
+fn test_launch(
+    home: &Home,
+    launcher: &std::path::Path,
+) -> Result<Launch, Box<dyn std::error::Error>> {
     let root = home.root().as_os_str();
     let envs = [(
         std::ffi::OsStr::new(rig_harness_protocol::env::HOME),

@@ -1,8 +1,9 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::SubagentsPlugin;
+use rig_core::Model;
 use rig_core::message::Message;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::settings::Settings;
 use rig_harness_test_support::{
     AnswerAsks, Answers, MemoryStore, app_on, calls, first_agent, reply, run_until, scripted_models,
@@ -27,8 +28,8 @@ fn read(called: On<ToolCalled<serde_json::Value>>, mut calls: Query<&mut Decisio
 
 /// An interviewer that reads a file, asks two questions and writes
 /// [`BRIEF`].
-fn interviewer() -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn interviewer() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         calls("r", "read", json!({ "path": "src/server.rs" })),
         calls(
             "q1",
@@ -49,8 +50,8 @@ fn interviewer() -> MockCompletionModel {
 /// `answers` unless it is `None`; and the main agent, on `test/main`.
 fn start(
     settings: &str,
-    main: &MockCompletionModel,
-    interviewer: &MockCompletionModel,
+    main: &Model<MockScript, MockRuntime>,
+    interviewer: &Model<MockScript, MockRuntime>,
     answers: Option<Vec<Answer>>,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
@@ -100,7 +101,13 @@ fn count_asks(added: On<Add<Ask>>, asks: Query<&Ask>, mut asked: ResMut<Asked>) 
 const SETTINGS: &str = "[clarify]\nmodel = \"test/interviewer\"";
 
 /// Sends `line` from the user and runs until the main agent answered.
-fn run(app: &mut App, wakes: &Receiver<()>, agent: Entity, main: &MockCompletionModel, line: &str) {
+fn run(
+    app: &mut App,
+    wakes: &Receiver<()>,
+    agent: Entity,
+    main: &Model<MockScript, MockRuntime>,
+    line: &str,
+) {
     app.world_mut()
         .trigger(Deliver::new(agent, line, DeliveryMode::Steer));
     run_until(app, wakes, |world| {
@@ -110,7 +117,7 @@ fn run(app: &mut App, wakes: &Receiver<()>, agent: Entity, main: &MockCompletion
 
 /// What the main agent's first request sent, and how many messages besides
 /// the system prompt; `clarify_ask` is never offered to it.
-fn first_request(main: &MockCompletionModel) -> (String, usize) {
+fn first_request(main: &Model<MockScript, MockRuntime>) -> (String, usize) {
     let requests = main.requests();
     let first = requests.first();
     let offered = first.is_some_and(|request| {
@@ -129,7 +136,7 @@ fn first_request(main: &MockCompletionModel) -> (String, usize) {
 
 #[test]
 fn the_agent_starts_with_the_task_and_a_brief_of_the_answers() {
-    let main = MockCompletionModel::from_stream_turns([reply("On it.")]);
+    let main = Model::from_stream_turns([reply("On it.")]);
     let interviewer = interviewer();
     let answers = vec![
         Answer::text("only /api routes"),
@@ -161,7 +168,7 @@ fn the_agent_starts_with_the_task_and_a_brief_of_the_answers() {
 
 #[test]
 fn just_start_ends_the_interview_with_the_defaults() {
-    let main = MockCompletionModel::from_stream_turns([reply("On it.")]);
+    let main = Model::from_stream_turns([reply("On it.")]);
     let interviewer = interviewer();
     let (mut app, wakes, agent) = start(
         SETTINGS,
@@ -189,7 +196,7 @@ fn just_start_ends_the_interview_with_the_defaults() {
 
 #[test]
 fn a_run_nobody_answers_asks_nothing_and_says_so() {
-    let main = MockCompletionModel::from_stream_turns([reply("On it.")]);
+    let main = Model::from_stream_turns([reply("On it.")]);
     let interviewer = interviewer();
     let (mut app, wakes, agent) = start(SETTINGS, &main, &interviewer, None);
     run(&mut app, &wakes, agent, &main, "/clarify add rate limiting");
@@ -211,7 +218,7 @@ fn a_run_nobody_answers_asks_nothing_and_says_so() {
 
 #[test]
 fn auto_mode_lets_a_short_prompt_straight_through() {
-    let main = MockCompletionModel::from_stream_turns([reply("Fixed.")]);
+    let main = Model::from_stream_turns([reply("Fixed.")]);
     let interviewer = interviewer();
     let settings = "[clarify]\nmode = \"auto\"\nmodel = \"test/interviewer\"";
     let (mut app, wakes, agent) = start(settings, &main, &interviewer, Some(Vec::new()));

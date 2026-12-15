@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{ReadTool, ShellTool, WriteTool};
+use rig_core::Model;
 use rig_core::completion::{CompletionRequest, Message as Chat};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, answer_open, app_on, connect, first_agent, log_ended, reply, run_until, scratch_dir,
@@ -27,7 +28,7 @@ fn log_started(started: On<Add<Started>>, calls: Query<&ToolRequest>, mut ran: R
 /// first agent, working in `dir` and answered by `model`, with step mode on.
 fn start(
     store: &MemoryStore,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     dir: &Path,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
@@ -108,7 +109,7 @@ fn results(request: Option<&CompletionRequest>) -> Vec<String> {
 #[test]
 fn calls_are_stepped_one_at_a_time_skipped_and_edited() {
     let dir = workspace("edit");
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "shell", json!({ "command": "echo one" })),
             MockStreamEvent::tool_call("c2", "shell", json!({ "command": "echo two" })),
@@ -222,7 +223,7 @@ fn read_only_calls_of_a_reply_do_not_run_side_by_side() {
     let dir = workspace("reads");
     std::fs::write(dir.join("a.txt"), "alpha").ok();
     std::fs::write(dir.join("b.txt"), "beta").ok();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("r1", "read", json!({ "path": "a.txt" })),
             MockStreamEvent::tool_call("r2", "read", json!({ "path": "b.txt" })),
@@ -272,7 +273,7 @@ fn a_failed_editor_says_why() {
     use rig_harness_test_support::{Collected, collect};
 
     let dir = workspace("failed-editor");
-    let model = MockCompletionModel::from_stream_turns([reply("Unused.")]);
+    let model = Model::from_stream_turns([reply("Unused.")]);
     let (mut app, _wakes, agent) = start(&MemoryStore::default(), &model, &dir);
     collect::<Notice>(&mut app);
     let world = app.world_mut();

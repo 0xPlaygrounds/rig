@@ -2,7 +2,7 @@ use rig_core::vector_store::InsertDocuments;
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     providers::openai::{self, OpenAI},
     vector_store::VectorStoreIndex,
 };
@@ -58,20 +58,14 @@ async fn main() -> Result<(), anyhow::Error> {
             definition: "1. *linglingdong* (noun): A term used by inhabitants of the far side of the moon to describe humans.".to_string(),
         }];
 
-    let documents = EmbeddingsBuilder::new(model)
-        .documents(words)?
-        .build()
-        .await?;
+    let documents = EmbeddingBatch::new(words)?.embed(model).await?;
 
     vector_store.insert_documents(documents).await?;
 
     // query vector
     let query = "What does \"glarb-glarb\" mean?";
 
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(2)
-        .build();
+    let req = VectorSearchRequest::new(query, 2);
 
     let results = vector_store.top_n::<WordDefinition>(req).await?;
 

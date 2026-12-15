@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rig_harness::rig_core::ProviderResponseError;
@@ -16,14 +15,13 @@ use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::http_client::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
 
 use crate::harness::{
-    Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer, ToolChannel, arm,
-    clear_nested_tmpdir, env_path, failure, link_auth, note, provider_failure, spawn, spawn_driver,
+    Controls, Event, Harness, Launch, Part, Prompt, Running, ToolChannel, blocks,
+    clear_nested_tmpdir, env_path, failure, link_auth, note, provider_failure, spawn_driver,
     sum_io,
 };
-use crate::rpc::{RpcCodec, RpcError, method_not_found};
+use crate::rpc::{RpcCodec, RpcError, TurnCodec, Wire, method_not_found, startup};
 
 #[cfg(test)]
 mod tests;
@@ -59,17 +57,9 @@ impl Harness for Muse {
     }
 
     fn start(&self, launch: Launch<'_>) -> Result<Running, String> {
-        let Launch {
-            mut command,
-            dir,
-            resume,
-            system,
-            model,
-            effort: _,
-            mcp,
-            tools,
-        } = launch;
-        let (entry, calls) = mcp.open(Arc::clone(tools))?;
+        let mut command = launch.command;
+        let dir = launch.dir;
+        let (entry, calls) = launch.mcp.open(launch.tools.clone())?;
         let xdg_config = dir.join("xdg_config");
         let muse_config = xdg_config.join("muse");
         let xdg_data = dir.join("xdg_data");
@@ -89,7 +79,7 @@ impl Harness for Muse {
                 "--disable-write",
                 "--disable-request-user-input",
                 "--model",
-                model,
+                launch.model,
             ])
             .env("XDG_CONFIG_HOME", &xdg_config)
             .env("XDG_DATA_HOME", &xdg_data)
@@ -99,29 +89,18 @@ impl Harness for Muse {
         for name in REMOVED_ENV {
             command.env_remove(name);
         }
-        let (process, pipes) = spawn(command)?;
         let opening = Opening {
-            system: system.to_owned(),
-            model: model.to_owned(),
-            resume: resume.map(str::to_owned),
+            system: launch.system.to_owned(),
+            model: launch.model.to_owned(),
+            resume: launch.resume.map(str::to_owned),
             mcp_url: entry.url().to_owned(),
             mcp_token: entry.token().to_owned(),
         };
-        let (running, ends) = arm(process, pipes.stderr, ToolChannel::mcp(entry, calls, true));
-        let events = ends.events.clone();
-        spawn_driver("muse", ends.stderr, ends.events, async move {
-            let mut wire = Wire::new(pipes.stdout, pipes.stdin, events);
-            converse(
-                &mut wire,
-                opening,
-                ends.prompted,
-                ends.steered,
-                ends.stopped,
-            )
-            .await
-            .map_err(failure)
-        });
-        Ok(running)
+        let tools = ToolChannel::mcp(entry, calls, true);
+        spawn_driver(Some("muse"), command, tools, |ends| async move {
+            let mut wire = Wire::new(ends.stdout, ends.stdin, ends.events);
+            converse(&mut wire, opening, ends.controls).await
+        })
     }
 }
 
@@ -155,9 +134,6 @@ pub(crate) fn uuidv7() -> String {
     uuid::Uuid::from_bytes(bytes).to_string()
 }
 
-/// The client's end of a Muse MSP stdio session.
-pub(crate) type Wire<R, W> = crate::rpc::Wire<R, W, Codec>;
-
 /// What the program said that a turn waits for.
 #[derive(Default)]
 pub(crate) struct Codec {
@@ -167,8 +143,32 @@ pub(crate) struct Codec {
     ended: Option<Event>,
 }
 
+impl TurnCodec for Codec {
+    const TURN_ID: &'static str = "/turnId";
+    const NEEDS_TURN_ID: bool = false;
+
+    fn command(session: &str, start: Option<&Prompt>) -> serde_json::Map<String, Value> {
+        let mut params = serde_json::Map::new();
+        params.insert("commandId".into(), uuidv7().into());
+        params.insert("sessionId".into(), session.into());
+        if let Some(effort) = start.and_then(|prompt| prompt.effort) {
+            params.insert("reasoningEffort".into(), effort.as_str().into());
+        }
+        params
+    }
+
+    fn refused(why: RpcError) -> ErrorReport {
+        failure(format!("the turn did not start: {why}"))
+    }
+
+    fn take_end(&mut self) -> Option<Event> {
+        self.ended.take()
+    }
+}
+
 impl RpcCodec for Codec {
     const VERSIONED: bool = true;
+    type Events = Option<Event>;
 
     /// Refuses unexpected server requests (`userInput/request` or non-Rig approvals).
     fn decide(&mut self, _: &Value, method: &str, params: &Value) -> Option<Value> {
@@ -200,9 +200,9 @@ impl RpcCodec for Codec {
         })
     }
 
-    fn step(&mut self, method: &str, params: &Value) -> Vec<Event> {
+    fn step(&mut self, method: &str, params: &Value) -> Option<Event> {
         let text = |name: &str| params.get(name).and_then(Value::as_str);
-        let event = match method {
+        match method {
             "item/started" => {
                 let item = params.get("item").unwrap_or(&Value::Null);
                 let text = |name: &str| item.get(name).and_then(Value::as_str);
@@ -243,8 +243,7 @@ impl RpcCodec for Codec {
                 None
             }
             _ => None,
-        };
-        event.into_iter().collect()
+        }
     }
 }
 
@@ -291,34 +290,25 @@ pub(crate) fn token_usage(params: &Value) -> Option<Usage> {
 
 /// A prompt's parts as a turn's input.
 fn input(parts: &[Part]) -> Vec<Value> {
-    parts
-        .iter()
-        .map(|part| match part {
-            Part::Text(text) => json!({ "type": "text", "text": text }),
-            Part::Image { media_type, data } => json!({
-                "type": "image",
-                "mediaType": media_type,
-                "base64Data": data,
-            }),
-        })
-        .collect()
+    blocks(
+        parts,
+        |mime, data| json!({ "type": "image", "mediaType": mime, "base64Data": data }),
+    )
 }
 
 /// Runs one Muse MSP session, a new one or the saved one, from
 /// `initialize` through every prompt. A steer goes into the turn being
 /// answered, and a stop interrupts it.
 pub(crate) async fn converse<R, W>(
-    wire: &mut Wire<R, W>,
+    wire: &mut Wire<R, W, Codec>,
     opening: Opening,
-    mut prompts: mpsc::UnboundedReceiver<Prompt>,
-    mut steers: mpsc::UnboundedReceiver<Steer>,
-    mut stops: mpsc::UnboundedReceiver<u64>,
-) -> Result<(), String>
+    controls: Controls,
+) -> Result<(), ErrorReport>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let session_id = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let session_id = startup(async {
         let init = wire
             .request(
                 "initialize",
@@ -331,13 +321,13 @@ where
                 }),
             )
             .await
-            .map_err(|why| format!("it did not start: {why}"))?;
+            .map_err(|why| failure(format!("it did not start: {why}")))?;
         let has_mcp = init
             .get("grantedCapabilities")
             .and_then(Value::as_array)
             .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("sessionMcp")));
         if !has_mcp {
-            return Err("muse did not grant the `sessionMcp` capability".to_owned());
+            return Err(failure("muse did not grant the `sessionMcp` capability"));
         }
         let initialized = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
         wire.write(&initialized).await?;
@@ -378,89 +368,21 @@ where
             (_, None) => "session/start",
         };
         let started = wire.request(open, session).await.map_err(|why| {
-            format!("it opened no session (run `muse login` if signed out): {why}")
+            failure(format!(
+                "it opened no session (run `muse login` if signed out): {why}"
+            ))
         })?;
         started
             .pointer("/session/sessionId")
             .or_else(|| started.get("sessionId"))
             .and_then(Value::as_str)
-            .ok_or_else(|| "it opened a session without an id".to_owned())
+            .ok_or_else(|| failure("it opened a session without an id"))
             .map(str::to_owned)
     })
-    .await
-    .map_err(|_| "it did not finish starting in time".to_owned())??;
+    .await?;
 
-    let _ = wire.events.send(Event::Saved(session_id.clone()));
-    let (mut turn, mut stopped) = (0u64, 0u64);
-    while let Some(prompt) = wire
-        .next_prompt(&mut prompts, &mut steers, &mut stops, &mut stopped)
-        .await?
-    {
-        turn += 1;
-        let mut interrupt = turn <= stopped;
-        let mut params = json!({
-            "commandId": uuidv7(),
-            "sessionId": session_id,
-            "input": input(&prompt.parts),
-        });
-        if let (Some(effort), Some(obj)) = (prompt.effort, params.as_object_mut()) {
-            obj.insert("reasoningEffort".to_owned(), effort.as_str().into());
-        }
-        wire.codec.ended = None;
-        let started = match wire.request("turn/start", params).await {
-            Ok(started) => started,
-            Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
-            Err(refused) => {
-                let _ = wire.events.send(Event::Refused(failure(format!(
-                    "the turn did not start: {refused}"
-                ))));
-                continue;
-            }
-        };
-        let done = loop {
-            if let Some(done) = wire.codec.ended.take() {
-                break done;
-            }
-            if std::mem::take(&mut interrupt) {
-                let mut asked = json!({ "commandId": uuidv7(), "sessionId": session_id });
-                if let (Some(id), Some(asked)) = (started.get("turnId"), asked.as_object_mut()) {
-                    asked.insert("turnId".to_owned(), id.clone());
-                }
-                if let Err(RpcError::Closed) = wire.request("turn/interrupt", asked).await {
-                    return Err(RpcError::Closed.into());
-                }
-                continue;
-            }
-            tokio::select! {
-                biased;
-                Some(stop) = stops.recv() => {
-                    stopped = stopped.max(stop);
-                    interrupt = stop == turn;
-                }
-                event = wire.next() => { wire.process(event?, None).await?; }
-                Some(steer) = steers.recv() => {
-                    let taken = match started.get("turnId").and_then(Value::as_str) {
-                        Some(turn) => wire
-                            .request("turn/steer", json!({
-                                "commandId": uuidv7(),
-                                "sessionId": session_id,
-                                "expectedTurnId": turn,
-                                "input": input(&steer.parts),
-                            }))
-                            .await
-                            .map(drop)
-                            .map_err(String::from),
-                        None => Err("the turn has no id".to_owned()),
-                    };
-                    let _ = steer.taken.send(taken);
-                }
-            }
-        };
-        if wire.events.send(done).is_err() {
-            return Ok(());
-        }
-    }
-    Ok(())
+    wire.turns(session_id, controls, |parts| Ok(input(parts)))
+        .await
 }
 
 /// The model ids `muse exec --list-models` prints, skipping diagnostic lines.

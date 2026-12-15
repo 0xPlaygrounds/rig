@@ -218,7 +218,11 @@ fn options(value: Option<&SteelVal>, what: &str) -> Result<Map<String, Value>, S
 /// Binds the host functions in `engine`, each to one [`Host`] method; the
 /// agent functions refuse every call when the host has no agents.
 fn register_host_functions(engine: &mut Engine, host: &Arc<Host>) {
-    let functions: [(&'static str, bool, HostFunction); 4] = [
+    let functions: [(
+        &'static str,
+        bool,
+        fn(&Host, &[SteelVal]) -> Result<String, String>,
+    ); 4] = [
         ("spawn-agent", true, |host, args| match args {
             [name] => host.spawn_agent(name, None),
             [name, options] => host.spawn_agent(name, Some(options)),
@@ -248,15 +252,12 @@ fn register_host_functions(engine: &mut Engine, host: &Arc<Host>) {
             };
             allowed
                 .and_then(|()| function(&host, args))
+                .map(|text| SteelVal::StringV(text.into()))
                 .map_err(|why| SteelErr::new(ErrorKind::Generic, format!("{name}: {why}")))
         };
         engine.register_value(name, SteelVal::anonymous_boxed_function(Arc::new(bound)));
     }
 }
-
-/// A host function: checks its Scheme arguments and makes one [`AgentCaller`]
-/// call.
-type HostFunction = fn(&Host, &[SteelVal]) -> Result<SteelVal, String>;
 
 /// One `run_steel` call's way to the host: the [`AgentCaller`] calls its
 /// program makes, as the calling agent.
@@ -317,11 +318,7 @@ impl Host {
             .map_err(|error| error.to_string())
     }
 
-    fn spawn_agent(
-        &self,
-        name: &SteelVal,
-        settings: Option<&SteelVal>,
-    ) -> Result<SteelVal, String> {
+    fn spawn_agent(&self, name: &SteelVal, settings: Option<&SteelVal>) -> Result<String, String> {
         let mut spec = AgentSpec {
             name: string(name, "the name")?,
             ..AgentSpec::default()
@@ -353,10 +350,10 @@ impl Host {
         if let Ok(mut spawned) = self.spawned.lock() {
             spawned.push(id.clone());
         }
-        Ok(SteelVal::StringV(id.0.into()))
+        Ok(id.0)
     }
 
-    fn send(&self, agent: &SteelVal, text: &SteelVal) -> Result<SteelVal, String> {
+    fn send(&self, agent: &SteelVal, text: &SteelVal) -> Result<String, String> {
         let to = AgentId(string(agent, "the agent id")?);
         let text = string(text, "the text")?;
         let mine = self
@@ -373,15 +370,13 @@ impl Host {
         let request = RequestId(format!("{}.{number}", self.call));
         let author = Author::agent(self.me.clone(), Some(request));
         let request = self.wait(self.caller.send(to, text, author))?;
-        Ok(SteelVal::StringV(request.0.into()))
+        Ok(request.0)
     }
 
-    fn reply(&self, request: &SteelVal) -> Result<SteelVal, String> {
+    fn reply(&self, request: &SteelVal) -> Result<String, String> {
         let request = RequestId(string(request, "the request id")?);
         match self.wait(self.caller.reply(request))? {
-            TurnOutcome::Answered(message) => Ok(SteelVal::StringV(
-                message.final_answer().unwrap_or_default().into(),
-            )),
+            TurnOutcome::Answered(message) => Ok(message.final_answer().unwrap_or_default()),
             TurnOutcome::Failed(why) => Err(format!("the agent's turn failed: {why}")),
             TurnOutcome::Stopped(stop) => match stop.cause() {
                 StopCause::User => Err("the agent was stopped before it answered".to_owned()),
@@ -390,7 +385,7 @@ impl Host {
         }
     }
 
-    fn call_tool(&self, name: &SteelVal, args: Option<&SteelVal>) -> Result<SteelVal, String> {
+    fn call_tool(&self, name: &SteelVal, args: Option<&SteelVal>) -> Result<String, String> {
         let name = string(name, "the tool name")?;
         let args = options(args, "the args")?;
         let result = self.wait(self.caller.call_tool(
@@ -405,10 +400,10 @@ impl Host {
             .map(|item| item.to_text("[image]"))
             .collect::<Vec<_>>()
             .join("\n");
-        if !result.is_success() {
-            Err(text)
+        if result.is_success() {
+            Ok(text)
         } else {
-            Ok(SteelVal::StringV(text.into()))
+            Err(text)
         }
     }
 }

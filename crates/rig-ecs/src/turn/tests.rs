@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use bevy_app::prelude::*;
 use bevy_ecs::message::Messages;
 use bevy_ecs::prelude::*;
+use rig_core::Model;
 use rig_core::catalog::Catalog;
 use rig_core::completion::message::Origin;
 use rig_core::completion::{CompletionRequest, CompletionResponse, Message, Usage};
@@ -16,7 +17,7 @@ use rig_core::operation::Completion;
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
 use rig_core::streaming::{Part, PartKind, StreamEvent};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::ToolResult;
 
 use super::{
@@ -260,7 +261,7 @@ fn step_tool(called: On<ToolCalled<serde_json::Value>>, mut started: ResMut<Star
 
 /// A headless kernel app with a scripted model and one conflicting open tool
 /// (`step`), returning `(app, wakes, agent)`.
-fn batch_app(model: &MockCompletionModel) -> Option<(App, Receiver<()>, Entity)> {
+fn batch_app(model: &Model<MockScript, MockRuntime>) -> Option<(App, Receiver<()>, Entity)> {
     let (sender, wakes) = channel();
     let mut app = App::new();
     app.add_plugins((TaskPoolPlugin::default(), AgentPlugin))
@@ -378,7 +379,7 @@ fn user_texts_in(request: &CompletionRequest) -> Vec<String> {
 
 #[test]
 fn user_steer_skips_unstarted_calls_in_conflicting_batch() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "step", serde_json::json!({ "file": "a.rs" })),
             MockStreamEvent::tool_call("c2", "step", serde_json::json!({ "file": "b.rs" })),
@@ -459,7 +460,7 @@ fn user_steer_skips_unstarted_calls_in_conflicting_batch() {
 
 #[test]
 fn agent_steer_does_not_skip_unstarted_calls() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
             MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
@@ -525,7 +526,7 @@ fn agent_steer_does_not_skip_unstarted_calls() {
 
 #[test]
 fn queued_message_does_not_skip_unstarted_calls() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
             MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
@@ -600,7 +601,7 @@ fn queued_message_does_not_skip_unstarted_calls() {
 
 #[test]
 fn user_steer_on_same_frame_as_call_completion_skips_next_call() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
             MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
@@ -683,7 +684,7 @@ fn user_steer_does_not_dismiss_plugin_held_call() {
         }
     }
 
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
             MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
@@ -782,7 +783,7 @@ fn results_of(app: &App, agent: Entity) -> Vec<(String, bool, String)> {
 /// outcome on both.
 #[test]
 fn a_stopped_call_settles_with_the_filtered_answer_the_conversation_keeps() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -858,7 +859,7 @@ fn decide_and_fail(
 /// with its decision, as a stop does, not as cancelled.
 #[test]
 fn a_failed_turn_answers_a_call_decided_that_pass_with_its_decision() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -919,7 +920,7 @@ fn supersede_c1_parentless(
 /// model intact.
 #[test]
 fn a_parentless_superseding_tool_call_survives_across_frames_while_sibling_is_held() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
             MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
@@ -1023,7 +1024,7 @@ fn capture_recorded(
 /// in `EffectRecord`.
 #[test]
 fn stopper_evaluates_result_filter_once_per_unsettled_stopped_call() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -1157,7 +1158,7 @@ fn supersede_pair_with_single_winner(
 /// filtered answer for both saved conversation slots.
 #[test]
 fn stopper_evaluates_result_filter_once_for_shared_superseding_winner() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
         MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
         MockStreamEvent::final_response_with_default_usage(),
@@ -1232,7 +1233,7 @@ fn stopper_evaluates_result_filter_once_for_shared_superseding_winner() {
 /// `ResultFilter` while preserving raw provenance in `EffectRecord`.
 #[test]
 fn stopper_does_not_overwrite_observer_outcome_with_discarded_fallback_review() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
         MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
         MockStreamEvent::final_response_with_default_usage(),
@@ -1372,7 +1373,7 @@ fn stopper_does_not_overwrite_observer_outcome_with_discarded_fallback_review() 
 /// discard the stale pre-stop review and re-filter the observer's replacement.
 #[test]
 fn stopper_refilters_existing_outcome_replaced_by_stop_observer() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
         MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
         MockStreamEvent::final_response_with_default_usage(),
@@ -1510,7 +1511,7 @@ fn stopper_refilters_existing_outcome_replaced_by_stop_observer() {
 /// stale cached review and settle with the freshly filtered live outcome.
 #[test]
 fn stopper_refilters_same_tick_fallback_edit_and_replaced_decision() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
         MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
         MockStreamEvent::final_response_with_default_usage(),
@@ -1647,7 +1648,7 @@ fn stopper_refilters_when_only_tool_error_source_changes() {
     }
     impl std::error::Error for SourceB {}
 
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -1746,7 +1747,7 @@ fn stopper_refilters_when_only_tool_error_source_changes() {
 /// commit the stopped tool result, end the turn, and emit a user notice once.
 #[test]
 fn double_stop_in_same_frame_commits_and_notifies_once() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -1791,7 +1792,7 @@ fn double_stop_in_same_frame_commits_and_notifies_once() {
 /// itself `Waiting` on its own footprint.
 #[test]
 fn wait_in_order_does_not_block_shared_superseding_winner_on_itself() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
         MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
         MockStreamEvent::final_response_with_default_usage(),
@@ -1848,7 +1849,7 @@ fn wait_in_order_does_not_block_shared_superseding_winner_on_itself() {
 /// waiting accepted Steer message at most once.
 #[test]
 fn two_unbuilt_turn_calls_in_one_admit_pass_deliver_steer_message_once() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
             MockStreamEvent::final_response_with_default_usage(),
@@ -1939,7 +1940,7 @@ fn fail_turn_on_reply(
 /// is saved to history while waiting carry-on inbox input stays unconsumed.
 #[test]
 fn failing_turn_does_not_consume_waiting_inbox_message_when_text_reply_settles() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("arrived reply"),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -2060,7 +2061,7 @@ fn failing_turn_does_not_consume_waiting_inbox_message_when_text_reply_settles()
 /// the continuation supply the turn's final answer.
 #[test]
 fn two_text_turn_calls_settling_in_one_commit_pass_consume_queued_message_once() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("continued final answer"),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -2253,7 +2254,7 @@ fn two_text_turn_calls_settling_in_one_commit_pass_consume_queued_message_once()
 /// pass (consuming `Steer`), leaving `Queue` waiting for the next continuation.
 #[test]
 fn two_text_turn_calls_with_steer_and_queue_spawn_one_continuation_per_pass() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("after steer"),
             MockStreamEvent::final_response_with_default_usage(),

@@ -10,8 +10,8 @@
         clippy::unreachable
     )
 )]
-//! Rig's classic agent runtime: builders, serializable run state, hooks, tools,
-//! and typed extraction.
+//! Direct model conversations and Rig's classic agent runtime. Import [`ModelExt`]
+//! for one-shot answers, caller-owned chat and explicit tool grants.
 //!
 //! Portable contracts live in `rig_core`; recording accepts
 //! [`rig_core::serve::Recorder`], with concrete replay adapters in `rig-cassette`.
@@ -46,8 +46,8 @@ pub mod tool;
 
 pub use agent::TypedPromptResponse;
 pub use agent::{
-    Agent, AgentBuilder, AgentHook, AgentRun, AgentRunner, HookContext, ModelHandle, ModelRef,
-    ModelSelection, ModelSelectionAction,
+    Agent, AgentBuilder, AgentHook, AgentRun, Chat, ChatReply, HookAction, HookContext, ModelExt,
+    ModelRef, ModelSelection,
 };
 
 #[cfg(feature = "derive")]
@@ -60,8 +60,8 @@ pub use rig_derive::rig_tool;
 const _: fn() = || {
     fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<Agent>();
-    assert_send_sync_static::<AgentRunner>();
-    assert_send_sync_static::<ModelHandle>();
+    assert_send_sync_static::<AgentBuilder<agent::Running>>();
+    assert_send_sync_static::<handlers::Handle<rig_core::completion::CompletionRequest>>();
     assert_send_sync_static::<agent::MultiTurnStreamItem>();
     assert_send_sync_static::<agent::RunEvents>();
     assert_send_sync_static::<agent::PromptResponse>();

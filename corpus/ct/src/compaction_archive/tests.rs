@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::compaction::{Compact, CompactionDefault, CompactionPlugin};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::rig_memory::{Messages, rewrite};
 use rig_harness_test_support::{
     Ended, MemoryStore, ToolOutputs, app_on, calls, connect, first_agent, log_ended,
@@ -65,7 +66,7 @@ fn agent_of(app: &mut App) -> Entity {
     first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER)
 }
 
-fn use_model(app: &mut App, agent: Entity, model: &MockCompletionModel) {
+fn use_model(app: &mut App, agent: Entity, model: &Model<MockScript, MockRuntime>) {
     if let Some(connection) = connect(model) {
         app.world_mut().entity_mut(agent).insert(connection);
     }
@@ -167,7 +168,7 @@ fn compacted_messages_are_found_across_compactions_restarts_and_removals() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
     let agent = agent_of(&mut app);
-    let early = MockCompletionModel::from_stream_turns([
+    let early = Model::from_stream_turns([
         reply("one"),
         calls("c2", "probe", json!({})),
         reply("the probe failed"),
@@ -203,7 +204,7 @@ fn compacted_messages_are_found_across_compactions_restarts_and_removals() {
     assert!(find(&app, agent, ARCHIVED_LINE) == summary, "{summary:?}");
 
     // The next turn searches, then reads the whole result.
-    let middle = MockCompletionModel::from_stream_turns([
+    let middle = Model::from_stream_turns([
         calls("s1", SEARCH, json!({ "query": "ERR_CODE_7731" })),
         calls("g1", GET, json!({ "id": error })),
         reply("found it"),

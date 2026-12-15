@@ -190,30 +190,20 @@ impl std::io::Write for Fnv {
     }
 }
 
-/// A JSON value (or object) that serializes canonically: object keys
+/// A JSON value, object or slice that serializes canonically: object keys
 /// sorted, and whole floats as integers (through `format!("{float:.0}")`
 /// parsed back, so `1e20` and `-0.0` come out as that parse writes them).
 pub(crate) struct Canonical<'a, T: ?Sized>(pub(crate) &'a T);
 
 impl Serialize for Canonical<'_, serde_json::Map<String, serde_json::Value>> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.0.len() <= 1
-            || self
-                .0
-                .keys()
-                .zip(self.0.keys().skip(1))
-                .all(|(left, right)| left <= right)
-        {
-            return serializer
-                .collect_map(self.0.iter().map(|(key, value)| (key, Canonical(value))));
-        }
-        let mut fields: Vec<_> = self.0.iter().collect();
-        fields.sort_unstable_by_key(|(left, _)| *left);
-        serializer.collect_map(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key, Canonical(value))),
-        )
+        crate::json_utils::serialize_sorted_object(self.0, serializer, Canonical)
+    }
+}
+
+impl Serialize for Canonical<'_, [serde_json::Value]> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(Canonical))
     }
 }
 
@@ -221,9 +211,7 @@ impl Serialize for Canonical<'_, serde_json::Value> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             serde_json::Value::Object(fields) => Canonical(fields).serialize(serializer),
-            serde_json::Value::Array(values) => {
-                serializer.collect_seq(values.iter().map(Canonical))
-            }
+            serde_json::Value::Array(values) => Canonical(values.as_slice()).serialize(serializer),
             serde_json::Value::Number(number) => {
                 if number.is_f64()
                     && let Some(float) = number.as_f64()

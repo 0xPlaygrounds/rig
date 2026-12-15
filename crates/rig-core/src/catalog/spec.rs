@@ -208,24 +208,12 @@ impl AudioPricing {
         self.input.is_none() && self.cache_read.is_none() && self.output.is_none()
     }
 
-    fn scale(self, factor: f64) -> Option<Self> {
-        let scale_opt = |rate: Option<f64>| -> Option<Option<f64>> {
-            match rate {
-                None => Some(None),
-                Some(rate) => {
-                    if !valid_rate(rate) {
-                        return None;
-                    }
-                    let scaled = rate * factor;
-                    valid_rate(scaled).then_some(Some(scaled))
-                }
-            }
-        };
-        Some(Self {
-            input: scale_opt(self.input)?,
-            cache_read: scale_opt(self.cache_read)?,
-            output: scale_opt(self.output)?,
-        })
+    fn from_rates(rates: Rates) -> Self {
+        Self {
+            input: rates.input_audio,
+            cache_read: rates.cache_read_audio,
+            output: rates.output_audio,
+        }
     }
 }
 
@@ -315,16 +303,18 @@ impl LongContext {
     /// The replacement rates that apply to a request of `input_tokens`, or
     /// `None` when `input_tokens` stays at or below every threshold.
     pub fn rates_for(&self, input_tokens: u64) -> Option<Rates> {
-        let mut best: Option<(u64, Rates)> =
-            (input_tokens > self.threshold).then_some((self.threshold, self.rates));
-        for bracket in &self.additional {
-            if input_tokens > bracket.threshold
-                && best.is_none_or(|(size, _)| bracket.threshold >= size)
-            {
-                best = Some((bracket.threshold, bracket.rates));
-            }
-        }
-        best.map(|(_, rates)| rates)
+        self.brackets()
+            .filter(|bracket| input_tokens > bracket.threshold)
+            .max_by_key(|bracket| bracket.threshold)
+            .map(|bracket| bracket.rates)
+    }
+
+    pub(super) fn brackets(&self) -> impl Iterator<Item = ContextBracket> {
+        std::iter::once(ContextBracket {
+            threshold: self.threshold,
+            rates: self.rates,
+        })
+        .chain(self.additional.iter().copied())
     }
 }
 
@@ -377,6 +367,18 @@ impl TierPricing {
     pub fn with_long_context(mut self, long_context: LongContext) -> Self {
         self.long_context = Some(long_context);
         self
+    }
+
+    fn rate_for(&self, input: u64, long_base: bool) -> TierRate {
+        let TierRate::Rates(rates) = self.rate else {
+            return self.rate;
+        };
+        TierRate::Rates(match &self.long_context {
+            Some(schedule) => schedule.rates_for(input).unwrap_or(rates),
+            // An unpriced tier still shadows standard fallback and later duplicates.
+            None if long_base => Rates::default(),
+            None => rates,
+        })
     }
 }
 
@@ -514,17 +516,9 @@ impl Pricing {
     /// duration-only catalog rows.
     pub(super) fn without_token_rates() -> Self {
         Self {
-            input: 0.0,
-            output: 0.0,
-            cache_read: None,
-            cache_write: None,
-            audio: None,
-            tiers: Vec::new(),
-            long_context: None,
-            session_per_minute: None,
-            bills_output: true,
             token_rates_listed: false,
             output_rate_listed: false,
+            ..Self::new(0.0, 0.0)
         }
     }
 
@@ -597,11 +591,7 @@ impl Pricing {
         next.output_rate_listed = rates.output.is_some();
         next.cache_read = rates.cache_read;
         next.cache_write = rates.cache_write;
-        let audio = AudioPricing {
-            input: rates.input_audio,
-            cache_read: rates.cache_read_audio,
-            output: rates.output_audio,
-        };
+        let audio = AudioPricing::from_rates(rates);
         next.audio = (!audio.is_empty()).then_some(audio);
         next.long_context = None;
         next
@@ -612,39 +602,13 @@ impl Pricing {
     /// [`Self::cost_for`] on the returned value agrees with calling
     /// [`Self::cost_for`] directly on `self`.
     pub fn for_input_tokens(&self, input_tokens: u64) -> Self {
-        let base_lc = self
-            .long_context
-            .as_ref()
-            .and_then(|schedule| schedule.rates_for(input_tokens));
-        let mut flat = match base_lc {
-            Some(rates) => self.at(rates),
-            None => {
-                let mut flat = self.clone();
-                flat.long_context = None;
-                flat
-            }
-        };
-        flat.tiers = self
-            .tiers
-            .iter()
-            .filter_map(|entry| match entry.rate {
-                TierRate::Factor(_) => Some(TierPricing {
-                    tier: entry.tier.clone(),
-                    rate: entry.rate,
-                    long_context: None,
-                }),
-                TierRate::Rates(rates) => {
-                    if let Some(schedule) = &entry.long_context {
-                        let resolved = schedule.rates_for(input_tokens).unwrap_or(rates);
-                        Some(TierPricing::rates(entry.tier.clone(), resolved))
-                    } else if base_lc.is_some() {
-                        None
-                    } else {
-                        Some(TierPricing::rates(entry.tier.clone(), rates))
-                    }
-                }
-            })
-            .collect();
+        let bracket = self.bracket(input_tokens);
+        let mut flat = bracket.map_or_else(|| self.clone(), |rates| self.at(rates));
+        flat.long_context = None;
+        for entry in &mut flat.tiers {
+            entry.rate = entry.rate_for(input_tokens, bracket.is_some());
+            entry.long_context = None;
+        }
         flat
     }
 
@@ -689,67 +653,41 @@ impl Pricing {
         operation: BilledOperation,
         served_tier: Option<&str>,
     ) -> Option<Cost> {
-        let input = usage.input_tokens?;
         let bills_output = self.bills_output && matches!(operation, BilledOperation::Completion);
-        let output = if bills_output {
-            usage.output_tokens?
-        } else {
-            0
-        };
-        let resolved = self.resolve_token_rates(input, served_tier, bills_output)?;
-        let written = usage.cache_creation_input_tokens.unwrap_or(0);
-        let write_cost = match written {
-            0 => Some(0.0),
-            tokens => resolved
-                .cache_write
-                .and_then(|rate| price_tokens_usd(tokens, rate)),
-        };
-        resolved.price_tokens(input, output, usage, write_cost)
+        self.price_tokens(usage, served_tier, bills_output, |_, rate| {
+            component(usage.cache_creation_input_tokens.unwrap_or(0), rate)
+        })
     }
 
-    /// What audio token `usage` costs at [`Self::audio`] rates, or `None` when
-    /// audio prices are unlisted or any non-zero audio token component has no
-    /// listed rate.
+    /// What audio token `usage` costs at standard-tier audio rates (applying
+    /// [`Self::long_context`] when audio input exceeds its threshold), or
+    /// `None` when audio prices are unlisted or any non-zero audio token
+    /// component has no listed rate.
     ///
-    /// When combining with [`Self::cost`], ensure the text [`Usage`] excludes
-    /// the audio tokens billed here so they are not counted twice.
+    /// For mixed text-and-audio requests whose total prompt token count
+    /// crosses [`Self::long_context`], flatten first with
+    /// [`Self::for_input_tokens`] using the combined prompt input count and
+    /// exclude audio tokens from the text [`Usage`] passed to [`Self::cost`].
     pub fn audio_cost(&self, usage: &AudioUsage) -> Option<Cost> {
         self.audio_cost_for(usage, None)
     }
 
-    /// What audio token `usage` costs at `served_tier`, or `None` when audio
-    /// prices are unlisted, the tier is unknown, or any non-zero audio token
+    /// What audio token `usage` costs at `served_tier`, applying
+    /// [`Self::long_context`] and [`Self::tiers`], or `None` when audio prices
+    /// are unlisted, the tier is unknown, or any non-zero audio token
     /// component has no listed rate.
+    ///
+    /// Uses the audio input tokens in `usage` to select a long-context bracket;
+    /// for mixed text-and-audio prompts, flatten first with
+    /// [`Self::for_input_tokens`] using the request's total input tokens.
     pub fn audio_cost_for(&self, usage: &AudioUsage, served_tier: Option<&str>) -> Option<Cost> {
-        let audio = match served_tier {
-            None => self.audio?,
-            Some(tier) => match self
-                .tiers
-                .iter()
-                .find(|entry| entry.tier.eq_ignore_ascii_case(tier))
-            {
-                Some(entry) => match entry.rate {
-                    TierRate::Factor(factor) if valid_rate(factor) => self.audio?.scale(factor)?,
-                    TierRate::Factor(_) => return None,
-                    TierRate::Rates(rates) => AudioPricing {
-                        input: rates.input_audio,
-                        cache_read: rates.cache_read_audio,
-                        output: rates.output_audio,
-                    },
-                },
-                None if is_standard_tier(tier) => self.audio?,
-                None => return None,
-            },
-        };
+        let total_input = usage.input_tokens.saturating_add(usage.cached_input_tokens);
+        let (rates, factor) = self.resolve_rates(total_input, served_tier)?;
+        let audio = AudioPricing::from_rates(rates);
         if audio.is_empty() {
             return None;
         }
-        let part = |tokens: u64, rate: Option<f64>| -> Option<f64> {
-            if tokens == 0 {
-                return Some(0.0);
-            }
-            price_tokens_usd(tokens, rate?)
-        };
+        let part = |tokens, rate| component(tokens, scaled(rate, factor));
         let input_usd = part(usage.input_tokens, audio.input)?;
         let cache_read_usd = part(usage.cached_input_tokens, audio.cache_read)?;
         let output_usd = part(usage.output_tokens, audio.output)?;
@@ -786,149 +724,95 @@ impl Pricing {
         usage: &Usage,
         compute_write: impl FnOnce(f64, Option<f64>) -> Option<f64>,
     ) -> Option<Cost> {
+        self.price_tokens(usage, None, self.bills_output, compute_write)
+    }
+
+    fn bracket(&self, input: u64) -> Option<Rates> {
+        self.long_context.as_ref()?.rates_for(input)
+    }
+
+    fn base_rates(&self) -> Rates {
+        let audio = self.audio.unwrap_or_default();
+        Rates {
+            input: self.token_rates_listed.then_some(self.input),
+            output: self.output_rate_listed.then_some(self.output),
+            cache_read: self.cache_read,
+            cache_write: self.cache_write,
+            input_audio: audio.input,
+            cache_read_audio: audio.cache_read,
+            output_audio: audio.output,
+            reasoning: None,
+        }
+    }
+
+    /// The applicable schedule and its multiplier, before selecting the billed components.
+    fn resolve_rates(&self, input: u64, served_tier: Option<&str>) -> Option<(Rates, f64)> {
+        let bracket = self.bracket(input);
+        let base = || bracket.unwrap_or_else(|| self.base_rates());
+        let Some(name) = served_tier else {
+            return Some((base(), 1.0));
+        };
+        let Some(tier) = self
+            .tiers
+            .iter()
+            .find(|tier| tier.tier.eq_ignore_ascii_case(name))
+        else {
+            return is_standard_tier(name).then(|| (base(), 1.0));
+        };
+        match tier.rate_for(input, bracket.is_some()) {
+            TierRate::Rates(rates) => Some((rates, 1.0)),
+            TierRate::Factor(factor) => valid_rate(factor).then(|| (base(), factor)),
+        }
+    }
+
+    fn price_tokens(
+        &self,
+        usage: &Usage,
+        served_tier: Option<&str>,
+        bills_output: bool,
+        compute_write: impl FnOnce(f64, Option<f64>) -> Option<f64>,
+    ) -> Option<Cost> {
         let input = usage.input_tokens?;
-        let output = if self.bills_output {
+        let output = if bills_output {
             usage.output_tokens?
         } else {
             0
         };
-        let resolved = self.resolve_token_rates(input, None, self.bills_output)?;
-        let write_cost =
-            compute_write(resolved.input, resolved.cache_write).filter(|cost| valid_rate(*cost));
-        resolved.price_tokens(input, output, usage, write_cost)
-    }
-
-    fn resolve_token_rates(
-        &self,
-        input_tokens: u64,
-        served_tier: Option<&str>,
-        bills_output: bool,
-    ) -> Option<ResolvedRates> {
-        let base_lc = self
-            .long_context
-            .as_ref()
-            .and_then(|schedule| schedule.rates_for(input_tokens));
-        let standard = || -> Option<ResolvedRates> {
-            match base_lc {
-                Some(rates) => ResolvedRates::from_override(rates, bills_output),
-                None => ResolvedRates::from_base(self, bills_output),
-            }
-        };
-        let Some(tier) = served_tier else {
-            return standard();
-        };
-        let Some(entry) = self
-            .tiers
-            .iter()
-            .find(|entry| entry.tier.eq_ignore_ascii_case(tier))
-        else {
-            return is_standard_tier(tier).then(standard).flatten();
-        };
-        match entry.rate {
-            TierRate::Factor(factor) => {
-                if !valid_rate(factor) {
-                    return None;
-                }
-                let base = standard()?;
-                base.scale(factor)
-            }
-            TierRate::Rates(rates) => {
-                if let Some(schedule) = &entry.long_context {
-                    let chosen = schedule.rates_for(input_tokens).unwrap_or(rates);
-                    ResolvedRates::from_override(chosen, bills_output)
-                } else if base_lc.is_some() {
-                    None
-                } else {
-                    ResolvedRates::from_override(rates, bills_output)
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ResolvedRates {
-    input: f64,
-    output: f64,
-    cache_read: Option<f64>,
-    cache_write: Option<f64>,
-}
-
-impl ResolvedRates {
-    fn from_base(pricing: &Pricing, bills_output: bool) -> Option<Self> {
-        if !pricing.token_rates_listed || !valid_rate(pricing.input) {
-            return None;
-        }
-        let output = if bills_output {
-            if !pricing.output_rate_listed || !valid_rate(pricing.output) {
-                return None;
-            }
-            pricing.output
+        let (rates, factor) = self.resolve_rates(input, served_tier)?;
+        let required = |rate| scaled(rate, factor).filter(|rate| valid_rate(*rate));
+        let input_rate = required(rates.input)?;
+        let output_rate = if bills_output {
+            required(rates.output)?
         } else {
             0.0
         };
-        Some(Self {
-            input: pricing.input,
-            output,
-            cache_read: pricing.cache_read,
-            cache_write: pricing.cache_write,
-        })
-    }
-
-    fn from_override(rates: Rates, bills_output: bool) -> Option<Self> {
-        let input = rates.input.filter(|rate| valid_rate(*rate))?;
-        let output = if bills_output {
-            rates.output.filter(|rate| valid_rate(*rate))?
-        } else {
-            0.0
-        };
-        Some(Self {
-            input,
-            output,
-            cache_read: rates.cache_read,
-            cache_write: rates.cache_write,
-        })
-    }
-
-    fn scale(self, factor: f64) -> Option<Self> {
-        let input = self.input * factor;
-        let output = self.output * factor;
-        if !valid_rate(input) || !valid_rate(output) {
-            return None;
-        }
-        let scale_opt = |rate: Option<f64>| {
-            rate.filter(|rate| valid_rate(*rate))
-                .map(|rate| rate * factor)
-                .filter(|scaled| valid_rate(*scaled))
-        };
-        Some(Self {
-            input,
-            output,
-            cache_read: scale_opt(self.cache_read),
-            cache_write: scale_opt(self.cache_write),
-        })
-    }
-
-    fn price_tokens(
-        self,
-        input: u64,
-        output: u64,
-        usage: &Usage,
-        write_cost: Option<f64>,
-    ) -> Option<Cost> {
+        let write_cost = compute_write(input_rate, scaled(rates.cache_write, factor))
+            .filter(|cost| valid_rate(*cost));
         let read = usage.cached_input_tokens.unwrap_or(0);
         let written = usage.cache_creation_input_tokens.unwrap_or(0);
         let uncached = input.checked_sub(read)?.checked_sub(written)?;
-        let input_usd = price_tokens_usd(uncached, self.input)?;
-        let output_usd = price_tokens_usd(output, self.output)?;
-        // No tokens cost nothing, whether or not the rate is listed.
-        let cache_read_usd = match (read, self.cache_read) {
-            (0, _) => Some(0.0),
-            (tokens, Some(rate)) => price_tokens_usd(tokens, rate),
-            _ => None,
-        };
+        let input_usd = price_tokens_usd(uncached, input_rate)?;
+        let output_usd = price_tokens_usd(output, output_rate)?;
+        let cache_read_usd = component(read, scaled(rates.cache_read, factor));
         let cost = Cost::priced(input_usd, output_usd, cache_read_usd, write_cost);
         valid_rate(cost.total).then_some(cost)
+    }
+}
+
+fn scaled(rate: Option<f64>, factor: f64) -> Option<f64> {
+    // A provider-specific cache-write calculation receives the original listed rate.
+    if factor == 1.0 {
+        return rate;
+    }
+    rate.filter(|rate| valid_rate(*rate))
+        .map(|rate| rate * factor)
+}
+
+/// No tokens cost nothing, whether or not the rate is listed.
+fn component(tokens: u64, rate: Option<f64>) -> Option<f64> {
+    match tokens {
+        0 => Some(0.0),
+        _ => price_tokens_usd(tokens, rate?),
     }
 }
 
@@ -1070,14 +954,11 @@ impl ModelSpec {
     /// cache when [`Self::caching`] lists it. A model whose caching the
     /// catalog does not know gets no cache option, which it could refuse.
     pub fn default_options(&self, reasoning: Option<Reasoning>) -> GenerationOptions {
-        let options = GenerationOptions {
+        let short = CacheRetention::Short;
+        GenerationOptions {
             reasoning,
+            cache: self.caching.retention.contains(&short).then_some(short),
             ..GenerationOptions::default()
-        };
-        if self.caching.retention.contains(&CacheRetention::Short) {
-            options.cache(CacheRetention::Short)
-        } else {
-            options
         }
     }
 
@@ -1184,7 +1065,7 @@ impl ModelSpec {
     /// The first option the model cannot take. The error names the option,
     /// the provider's vendor and this model.
     pub fn validate(&self, options: &GenerationOptions) -> Result<(), UnsupportedOption> {
-        match self.rules(options, None).into_iter().next() {
+        match self.rules(options, None).next() {
             Some(refusal) => Err(self.unsupported(refusal)),
             None => Ok(()),
         }
@@ -1209,7 +1090,6 @@ impl ModelSpec {
     /// (`DynModel::check` reports both).
     pub fn refusals(&self, request: &CompletionRequest) -> Vec<UnsupportedOption> {
         self.request_rules(request)
-            .into_iter()
             .map(|refusal| self.unsupported(refusal))
             .collect()
     }
@@ -1239,7 +1119,7 @@ impl ModelSpec {
     pub fn fit(&self, request: &mut CompletionRequest) -> Vec<UnsupportedOption> {
         let mut dropped = Vec::new();
         // Only a set option is refused, and each pass unsets one, so this ends.
-        while let Some(refusal) = self.request_rules(request).into_iter().next() {
+        while let Some(refusal) = self.request_rules(request).next() {
             refusal.option.clear(request);
             dropped.push(self.unsupported(refusal));
         }
@@ -1248,34 +1128,40 @@ impl ModelSpec {
 
     /// [`Self::refusals`] as the options and reasons the wires report under
     /// their own provider name.
-    pub(crate) fn request_rules(&self, request: &CompletionRequest) -> Vec<CatalogRefusal> {
-        if request.options.is_default() {
-            return Vec::new();
-        }
-        self.rules(&request.options, request.temperature)
+    pub(crate) fn request_rules(
+        &self,
+        request: &CompletionRequest,
+    ) -> impl Iterator<Item = CatalogRefusal> + use<> {
+        (!request.options.is_default())
+            .then(|| self.rules(&request.options, request.temperature))
+            .into_iter()
+            .flatten()
     }
 
-    /// The refusals of `options` and of a request's `temperature`.
-    fn rules(&self, options: &GenerationOptions, temperature: Option<f64>) -> Vec<CatalogRefusal> {
+    // Compute the refusals before a wire starts clearing options from the request.
+    fn rules(
+        &self,
+        options: &GenerationOptions,
+        temperature: Option<f64>,
+    ) -> impl Iterator<Item = CatalogRefusal> + use<> {
+        use OptionName::{Cache, Reasoning, Temperature, TopP};
         let reasoning = options.reasoning.as_ref();
         let reasons = self.reasons_with(reasoning);
-        let sampled = |option: OptionName, set: bool| {
-            let refusal = set.then(|| self.sampling_refusal(option.as_str(), reasons));
-            refusal.flatten()
+        let refusal = |option, reason| CatalogRefusal { option, reason };
+        let sampling = |option: OptionName| {
+            self.sampling_refusal(option.as_str(), reasons)
+                .map(|why| refusal(option, why))
         };
         let reasoned = reasoning.and_then(|it| self.reasoning.refusal(it));
-        let cached = (options.cache.as_ref()).and_then(|it| self.caching.refusal(it));
-        let temperature = sampled(OptionName::Temperature, temperature.is_some());
-        let top_p = sampled(OptionName::TopP, options.top_p.is_some());
+        let cached = options.cache.and_then(|it| self.caching.refusal(&it));
         [
-            (OptionName::Reasoning, reasoned),
-            (OptionName::Cache, cached),
-            (OptionName::Temperature, temperature),
-            (OptionName::TopP, top_p),
+            reasoned.map(|why| refusal(Reasoning, why)),
+            cached.map(|why| refusal(Cache, why)),
+            temperature.and_then(|_| sampling(Temperature)),
+            options.top_p.and_then(|_| sampling(TopP)),
         ]
         .into_iter()
-        .filter_map(|(option, reason)| reason.map(|reason| CatalogRefusal { option, reason }))
-        .collect()
+        .flatten()
     }
 
     /// Why the model takes no `field`, a sampling parameter, when it reasons
@@ -1383,42 +1269,25 @@ impl ReasoningSupport {
     /// and no levels. A model whose controls the catalog does not list
     /// offers only the default.
     pub fn choices(&self) -> Vec<ReasoningChoice> {
-        let mut choices = vec![ReasoningChoice {
-            name: "default",
-            reasoning: None,
-        }];
-        let Self::Listed {
-            levels,
-            budget,
-            can_disable,
-            ..
-        } = self
-        else {
-            return choices;
-        };
-        if *can_disable {
-            choices.push(ReasoningChoice {
-                name: "off",
-                reasoning: Some(Reasoning::Off),
-            });
+        let choice = |name, reasoning| ReasoningChoice { name, reasoning };
+        let mut choices = vec![choice("default", None)];
+        if self.can_disable() == Some(true) {
+            choices.push(choice("off", Some(Reasoning::Off)));
         }
-        choices.extend(levels.iter().map(|level| ReasoningChoice {
-            name: level.as_str(),
-            reasoning: Some(Reasoning::Effort(*level)),
-        }));
+        let levels = self.levels().unwrap_or_default();
         if levels.is_empty()
-            && let Some(range) = budget
+            && let Some(range) = self.budget()
         {
+            choices.extend(NAMED_BUDGETS.map(|(effort, tokens)| {
+                // Not `clamp`, which panics on an inverted range.
+                let tokens = tokens.max(*range.start()).min(*range.end());
+                choice(effort.as_str(), Some(Reasoning::Budget { tokens }))
+            }));
+        } else {
             choices.extend(
-                NAMED_BUDGETS
+                levels
                     .iter()
-                    .map(|&(effort, tokens)| ReasoningChoice {
-                        name: effort.as_str(),
-                        // Not `clamp`, which panics on an inverted range.
-                        reasoning: Some(Reasoning::Budget {
-                            tokens: tokens.max(*range.start()).min(*range.end()),
-                        }),
-                    }),
+                    .map(|&level| choice(level.as_str(), Some(Reasoning::Effort(level)))),
             );
         }
         choices

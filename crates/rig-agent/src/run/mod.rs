@@ -39,7 +39,9 @@ use rig_core::completion::{CompletionResponse, FinishReason, ToolDefinition};
 use rig_core::error::ProviderError;
 
 use rig_core::conversation::Aside;
-use rig_core::message::{AssistantContent, AssistantMessage, ToolCall, ToolName, UserContent};
+use rig_core::message::{
+    AssistantContent, AssistantMessage, StopReason, ToolCall, ToolName, UserContent,
+};
 use rig_core::tool::feedback::{
     invalid_arguments_feedback, invalid_call_feedback, not_executed, output_limit_feedback,
     tool_result_message,
@@ -66,10 +68,10 @@ pub use streamed::{
     StreamedTurnAssembler, StreamedTurnEvent,
 };
 
-enum ValidatedInvalidToolCallAction {
-    Retry { feedback: String },
-    Repair { tool_name: ToolName },
-    Skip { reason: String },
+enum Recovery {
+    Retry(String),
+    Repair(ToolName),
+    Skip(String),
 }
 
 /// Required driver action to advance an [`AgentRun`].
@@ -196,6 +198,7 @@ struct ResolvingState {
     /// Index of the next item to validate.
     next_index: usize,
     recovered: bool,
+    /// Format 7 stores this alongside `turn.skipped`. Derive it when parking.
     any_skipped: bool,
 }
 
@@ -209,26 +212,22 @@ impl ResolvingState {
     }
 }
 
-/// The invalid tool call resolution is currently parked on, if any: the item
-/// at `next_index` when it is a tool call outside the allowed set.
-fn pending_invalid_call(resolving: &ResolvingState) -> Option<&ToolCall> {
-    match resolving.turn.items.get(resolving.next_index) {
-        Some(AssistantContent::ToolCall(tool_call))
-            if !resolving
-                .turn
-                .policy
-                .allows(tool_call.function.name.as_str()) =>
-        {
-            Some(tool_call)
-        }
-        _ => None,
-    }
+/// Answer the rejected call by position and close every peer without execution.
+fn feedback_messages(
+    head: AssistantMessage,
+    items: Vec<AssistantContent>,
+    position: usize,
+    feedback: &str,
+) -> [Message; 2] {
+    let content = invalid_call_feedback(&items, position, feedback);
+    [
+        Message::Assistant(head.with_content(items)),
+        Message::User { content },
+    ]
 }
 
-fn has_tool_calls(items: &[AssistantContent]) -> bool {
-    items
-        .iter()
-        .any(|item| matches!(item, AssistantContent::ToolCall(_)))
+pub(crate) fn has_tool_calls(items: &[AssistantContent]) -> bool {
+    items.iter().any(|item| item.as_tool_call().is_some())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +243,69 @@ struct TurnState {
     /// The positions in `items` of the calls the reply was
     /// [cut off](CompletionResponse::cut_off_calls) in the middle of.
     cut_off: Vec<usize>,
+}
+
+impl TurnState {
+    /// Only the first submission decides the answer. Count its peers for the receipt.
+    fn submission(&self) -> Option<(usize, &ToolCall, usize)> {
+        let name = self.policy.output_tool()?;
+        let mut calls = self.items.iter().enumerate().filter_map(|(at, item)| {
+            let call = item.as_tool_call()?;
+            (call.function.name.as_str() == name).then_some((at, call))
+        });
+        let (at, call) = calls.next()?;
+        Some((at, call, 1 + calls.count()))
+    }
+
+    /// Tool mode accepts valid JSON text. Ordinary chat never needs parsing.
+    fn text_refusal(
+        &self,
+        schema: Option<&serde_json::Value>,
+    ) -> Option<(String, Vec<Problem>, String)> {
+        let name = self.policy.output_tool();
+        if schema.is_none() && name.is_none() {
+            return None;
+        }
+        let text = AssistantContent::concat_text(&self.items);
+        let problems = structured_output::validate_text(schema, &text).err()?;
+        let feedback = match name {
+            Some(name) => structured_output::reprompt_text_answer(name),
+            None => structured_output::prompted_augmentation(
+                &rig_core::json_utils::to_canonical_string(schema?),
+            ),
+        };
+        Some((text, problems, feedback))
+    }
+
+    /// Failed tool turns cannot replay their calls or paired results.
+    fn correct(
+        self,
+        history: &mut committed::CommittedLog,
+        output: Option<usize>,
+        feedback: String,
+    ) {
+        if let Some(at) = output
+            && !self.head.stop.as_ref().is_some_and(StopReason::is_failure)
+        {
+            history.commit(feedback_messages(self.head, self.items, at, &feedback));
+        } else {
+            if output.is_none() {
+                history.commit(assistant_turn(self.head, self.items));
+            }
+            history.commit([Message::user(feedback)]);
+        }
+    }
+
+    fn invalid_at(&self, index: usize) -> Option<&ToolCall> {
+        let call = self.items.get(index)?.as_tool_call()?;
+        // Cut-off calls are answered without execution, whatever their name.
+        (!self.policy.allows(call.function.name.as_str()) && !self.cut_off.contains(&index))
+            .then_some(call)
+    }
+
+    fn next_invalid(&self, start: usize) -> Option<(usize, &ToolCall)> {
+        (start..self.items.len()).find_map(|at| Some((at, self.invalid_at(at)?)))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -451,9 +513,9 @@ impl AgentRun {
         &mut self,
         prompt: impl Into<Message>,
     ) -> Result<(), PromptError> {
-        let started =
-            self.current_turn != 0 || !matches!(self.state, RunState::PreparingRequest { .. });
-        if let (false, Some(slot)) = (started, self.history.unstarted_prompt()) {
+        if self.initial_prompt().is_some()
+            && let Some(slot) = self.history.unstarted_prompt()
+        {
             *slot = Arc::new(prompt.into());
             return Ok(());
         }
@@ -531,34 +593,65 @@ impl AgentRun {
         self.chat_history.as_deref().unwrap_or_default()
     }
 
-    /// Whether the run may re-prompt for output that satisfies the schema:
-    /// both the output-retry budget and the total model-call budget must
-    /// remain. Otherwise the run fails on the mismatch rather than surface a
-    /// max-turns error.
-    fn can_reprompt_for_output(&self) -> bool {
-        self.output_retries < self.max_output_retries && self.current_turn < self.max_turns
-    }
-
-    /// The run's error for a final answer that misses the output schema.
-    fn schema_mismatch(
+    /// A cut-off call is no answer even if the partial arguments fit the schema.
+    fn output_refusal(
         &self,
-        output: String,
-        output_tool: Option<String>,
-        problems: Vec<Problem>,
-    ) -> PromptError {
-        PromptError::OutputSchemaMismatch {
-            output,
-            output_tool,
-            problems,
-            chat_history: self.full_history(),
+        call: &ToolCall,
+        cut_off: bool,
+        output: &str,
+    ) -> Option<(String, Vec<Problem>)> {
+        let name = call.function.name.as_str();
+        if cut_off || call.function.invalid_arguments.is_some() {
+            let (feedback, what) = if cut_off {
+                (
+                    output_limit_feedback(name, output),
+                    "cut off at the output limit",
+                )
+            } else {
+                (
+                    invalid_arguments_feedback(name, output),
+                    "not a JSON object",
+                )
+            };
+            return Some((
+                feedback,
+                vec![Problem {
+                    at: String::new(),
+                    what: what.to_owned(),
+                }],
+            ));
         }
+        let schema = self.output_schema.as_ref()?;
+        let args = call.function.arguments_value();
+        let problems = rig_core::tool::validate::validate(schema, &args).err()?;
+        let missing = structured_output::missing_required_fields(schema, &args);
+        let feedback = if missing.is_empty() {
+            structured_output::reprompt_schema_problems(name, &response::join_problems(&problems))
+        } else {
+            structured_output::reprompt_missing_fields(name, &missing)
+        };
+        Some((feedback, problems))
     }
 
-    /// Roll the run back to re-prompt for valid output. The caller must
-    /// have already appended the assistant turn and the corrective feedback
-    /// message to the history. Consumes one output-retry, then emits the retry
-    /// [`AgentRunStep::CallModel`].
-    fn reprompt_for_output(&mut self) -> Result<AgentRunStep, PromptError> {
+    /// Spend both budgets together. A refused answer stays out of history
+    /// when there is no room for the correction.
+    fn reprompt_for_output(
+        &mut self,
+        turn: TurnState,
+        position: Option<usize>,
+        output: String,
+        problems: Vec<Problem>,
+        feedback: String,
+    ) -> Result<AgentRunStep, PromptError> {
+        if self.output_retries >= self.max_output_retries || self.current_turn >= self.max_turns {
+            return Err(PromptError::OutputSchemaMismatch {
+                output,
+                output_tool: position.and(turn.policy.output_tool()).map(str::to_owned),
+                problems,
+                chat_history: self.full_history(),
+            });
+        }
+        turn.correct(&mut self.history, position, feedback);
         self.output_retries += 1;
         self.state = RunState::READY;
         self.next_step()
@@ -619,9 +712,12 @@ impl AgentRun {
         }
     }
 
-    /// The policy for an invalid tool call no hook resolves.
-    pub(crate) fn unhandled_invalid_tool_call(&self) -> UnhandledInvalidToolCall {
-        self.unhandled_invalid_tool_call
+    /// The fallback when no hook resolves the call. `None` drops it.
+    pub(crate) fn unhandled_action(&self) -> Option<InvalidToolCallAction> {
+        match self.unhandled_invalid_tool_call {
+            UnhandledInvalidToolCall::Fail => Some(InvalidToolCallAction::fail()),
+            UnhandledInvalidToolCall::Ignore => None,
+        }
     }
 
     /// Aggregated token usage across all completed model calls so far.
@@ -662,9 +758,12 @@ impl AgentRun {
     /// end, or the message holding a pending [`AgentRunStep::CallTools`]
     /// batch, so a resumed run announces the calls whose results it streams.
     pub fn projection_start(&self) -> usize {
-        let pending = matches!(self.state, RunState::ExecutingTools(..));
-        let holder = |message: &Arc<Message>| pending && matches!(**message, Message::Assistant(_));
-        (self.history.iter().rposition(holder)).unwrap_or(self.history.len())
+        let end = self.history.len();
+        if !matches!(self.state, RunState::ExecutingTools(..)) {
+            return end;
+        }
+        let holder = |message: &Arc<Message>| matches!(**message, Message::Assistant(_));
+        self.history.iter().rposition(holder).unwrap_or(end)
     }
 
     /// Canonical content for the accepted model turn awaiting advancement.
@@ -673,10 +772,7 @@ impl AgentRun {
             return None;
         };
 
-        if turn.items.is_empty() {
-            return None;
-        }
-        Some(turn.items.clone())
+        (!turn.items.is_empty()).then(|| turn.items.clone())
     }
 
     /// Replace accepted content before it enters history. Returns a cancellation
@@ -685,102 +781,49 @@ impl AgentRun {
         &mut self,
         choice: Vec<AssistantContent>,
     ) -> Result<(), PromptError> {
-        let replacement_has_tool_calls = has_tool_calls(&choice);
-        let parked_has_tool_calls = match &self.state {
-            RunState::AwaitingAdvance(turn) => has_tool_calls(&turn.items),
-            _ => {
-                return Err(self.protocol_violation(
-                    "replace_accepted_turn_choice called without an accepted turn awaiting advancement",
-                ));
-            }
+        let RunState::AwaitingAdvance(turn) = &mut self.state else {
+            return Err(self.protocol_violation(
+                "replace_accepted_turn_choice called without an accepted turn awaiting advancement",
+            ));
         };
-        if parked_has_tool_calls || replacement_has_tool_calls {
+        if has_tool_calls(&turn.items) || has_tool_calls(&choice) {
             return Err(self.cancel_error(
                 "a completion outcome replacement does not support tool-bearing model turns; patch or deny the tool dispatches instead",
             ));
         }
-        if let RunState::AwaitingAdvance(turn) = &mut self.state {
-            turn.items = choice;
-        }
+        turn.items = choice;
         Ok(())
     }
 
-    /// Reject the accepted, tool-free model turn and prepare another model call.
+    /// Reject the accepted model turn and prepare another model call.
+    ///
+    /// Text-only turns and turns carrying the synthetic output tool may be
+    /// retried. Turns whose tool calls include no synthetic output-tool call
+    /// cannot be retried through this operation because preserving them
+    /// without matching tool results would create invalid provider-visible
+    /// history; use tool-call hooks to steer those turns.
     ///
     /// [`RetryRequest::Repeat`] discards the rejected assistant response and
     /// reuses the same prompt and preceding history with fresh request
     /// preparation. [`RetryRequest::Feedback`] records the rejected response
-    /// followed by corrective user feedback. Canonical empty assistant turns
-    /// are omitted from history, matching normal turn advancement. Both modes
-    /// preserve completion-call and usage accounting, and the next call consumes
-    /// the existing total model-call budget.
-    /// Retry the accepted model turn instead of advancing it.
-    ///
-    /// Text-only turns and turns finalizing through the synthetic output tool
-    /// may be retried. Turns carrying executable tool calls cannot be retried
-    /// through this operation because preserving them without matching tool
-    /// results would create invalid provider-visible history; use tool-call
-    /// hooks to steer those turns.
+    /// followed by corrective feedback (as an error tool result for the
+    /// synthetic output call, with any sibling tool calls closed unexecuted,
+    /// or as a plain user message for text-only and failed/aborted turns).
+    /// Canonical empty assistant turns are omitted from history, matching
+    /// normal turn advancement. Both modes preserve completion-call and usage
+    /// accounting, and the next call consumes the existing total model-call
+    /// budget.
     pub fn retry_model_turn(&mut self, request: RetryRequest) -> Result<(), PromptError> {
-        let turn = match std::mem::replace(&mut self.state, RunState::Failed) {
-            RunState::AwaitingAdvance(turn) => turn,
-            other => {
-                self.state = other;
-                return Err(self.protocol_violation(
-                    "retry_model_turn called without an accepted turn awaiting advancement",
-                ));
-            }
-        };
-
-        if has_tool_calls(&turn.items) {
-            let output_position = turn.policy.output_tool().and_then(|output_tool_name| {
-                turn.items.iter().position(|item| {
-                    matches!(
-                        item,
-                        AssistantContent::ToolCall(tc) if tc.function.name == output_tool_name
-                    )
-                })
-            });
-            let Some(position) = output_position else {
-                return Err(self.fail(
-                    "model-turn retry does not support tool-bearing model turns; use tool-call hooks instead",
-                ));
-            };
-            match request {
-                RetryRequest::Repeat => {}
-                RetryRequest::Feedback(feedback) => {
-                    // A failed or aborted assistant turn is dropped (with its
-                    // paired results) on replay, which would lose the feedback.
-                    // Commit user feedback directly in that case so the model
-                    // still receives the correction with valid history.
-                    let non_replayable = turn.head.stop.as_ref().is_some_and(|stop| {
-                        stop.is_failure()
-                            || matches!(stop, rig_core::message::StopReason::Aborted(_))
-                    });
-                    if non_replayable {
-                        self.history.commit([Message::user(feedback)]);
-                    } else {
-                        self.history
-                            .commit(assistant_message(turn.head, turn.items.clone()));
-                        let content = invalid_call_feedback(&turn.items, position, &feedback);
-                        self.history.commit([Message::User { content }]);
-                    }
-                }
-            }
-            self.state = RunState::READY;
-            return Ok(());
+        let turn = self.take_turn("retry_model_turn")?;
+        let output = turn.submission().map(|(at, ..)| at);
+        if output.is_none() && has_tool_calls(&turn.items) {
+            return Err(self.cancel_error(
+                "model-turn retry does not support tool-bearing model turns; use tool-call hooks instead",
+            ));
         }
-
-        match request {
-            RetryRequest::Repeat => {}
-            RetryRequest::Feedback(feedback) => {
-                // Feedback may retry an empty answer, but empty assistant messages
-                // must not enter provider history.
-                self.history.commit(assistant_turn(turn.head, turn.items));
-                self.history.commit([Message::user(feedback)]);
-            }
+        if let RetryRequest::Feedback(feedback) = request {
+            turn.correct(&mut self.history, output, feedback);
         }
-
         self.state = RunState::READY;
         Ok(())
     }
@@ -791,7 +834,11 @@ impl AgentRun {
     /// [`close_pending`](rig_core::conversation::pairing::close_pending) (a pre-resolved
     /// result stands), so it resumes as a canonical transcript.
     pub fn full_history(&self) -> Vec<Message> {
-        self.owned_history(self.closure())
+        let closure = match &self.state {
+            RunState::ExecutingTools(batch, _) => Some(batch.close()),
+            _ => None,
+        };
+        self.owned_history(closure)
     }
 
     /// The input history and the run's messages, then `extra`, as owned
@@ -802,16 +849,6 @@ impl AgentRun {
             .map(|message| Message::clone(message))
             .chain(extra)
             .collect()
-    }
-
-    /// The user message closing the batch the host was told to run, while
-    /// it has not answered every call: the results so far, then the rest
-    /// closed.
-    fn closure(&self) -> Option<Message> {
-        let RunState::ExecutingTools(batch, _) = &self.state else {
-            return None;
-        };
-        Some(batch.interrupt())
     }
 
     /// Whether the run reached [`AgentRunStep::Done`].
@@ -833,27 +870,18 @@ impl AgentRun {
         PromptError::cancelled(self.canonical_history(), reason)
     }
 
-    /// [`Self::cancel_error`], then fail the run, its history ending as the
-    /// error's does.
-    fn fail(&mut self, reason: impl Into<String>) -> PromptError {
-        let error = self.cancel_error(reason);
-        let closure = self.closure();
-        self.history.commit(closure);
-        self.state = RunState::Failed;
-        error
-    }
-
-    /// The [`AgentRunStep::CallModel`] for the current turn.
-    fn call_model_step(&self) -> Result<AgentRunStep, PromptError> {
-        let Some((prompt, history)) = self.history.split_last() else {
-            return Err(self.cancel_error("prompt loop lost its pending prompt"));
-        };
-        let input = self.input_chat_history().iter();
-        Ok(AgentRunStep::CallModel {
-            prompt: Arc::clone(prompt),
-            history: input.chain(history).cloned().collect(),
-            turn: self.current_turn,
-        })
+    /// Take the turn for retry or settlement. A failed settlement is terminal,
+    /// but an out-of-order driver call leaves the interrupted step intact.
+    fn take_turn(&mut self, op: &str) -> Result<TurnState, PromptError> {
+        match std::mem::replace(&mut self.state, RunState::Failed) {
+            RunState::AwaitingAdvance(turn) => Ok(turn),
+            state => {
+                self.state = state;
+                Err(self.protocol_violation(format_args!(
+                    "{op} called without an accepted turn awaiting advancement"
+                )))
+            }
+        }
     }
 
     /// The invalid tool call currently awaiting
@@ -863,15 +891,23 @@ impl AgentRun {
         let RunState::ResolvingToolCalls(resolving) = &self.state else {
             return None;
         };
-        let tool_call = pending_invalid_call(resolving)?;
+        let tool_call = resolving.turn.invalid_at(resolving.next_index)?;
+        Some(self.invalid_context(&resolving.turn, &resolving.original_choice, tool_call))
+    }
 
-        Some(resolving.turn.policy.invalid_call_context(
+    fn invalid_context(
+        &self,
+        turn: &TurnState,
+        original: &[AssistantContent],
+        tool_call: &ToolCall,
+    ) -> InvalidToolCallContext {
+        turn.policy.invalid_call_context(
             tool_call,
             Some(tool_call.function.arguments_json()),
-            self.diagnostic_history(resolving),
+            self.diagnostic_history(turn, original),
             false,
-            resolving.turn.policy.name_reason(tool_call),
-        ))
+            turn.policy.name_reason(tool_call),
+        )
     }
 
     /// Advance the machine and return the next action for the driver.
@@ -901,11 +937,13 @@ impl AgentRun {
     ///   protocol (for example, calling this while an invalid tool-call
     ///   resolution is pending).
     pub fn next_step(&mut self) -> Result<AgentRunStep, PromptError> {
-        match std::mem::replace(&mut self.state, RunState::Failed) {
+        match &self.state {
             // Re-issuing a pending attempt consumes no turn; the interrupted
             // attempt stays recorded and billed if it was.
-            state @ (RunState::PreparingRequest { .. } | RunState::AwaitingModel { .. }) => {
-                if let RunState::PreparingRequest { .. } = state {
+            RunState::PreparingRequest { .. } | RunState::AwaitingModel { .. } => {
+                let fresh = matches!(self.state, RunState::PreparingRequest { .. });
+                self.state = RunState::Failed;
+                if fresh {
                     if self.current_turn >= self.max_turns
                         && let Some(prompt) = self.history.last()
                     {
@@ -917,213 +955,80 @@ impl AgentRun {
                     }
                     self.current_turn += 1;
                 }
-                let step = self.call_model_step()?;
+                let Some((prompt, history)) = self.history.split_last() else {
+                    return Err(self.cancel_error("prompt loop lost its pending prompt"));
+                };
                 self.state = RunState::AwaitingModel { recorded: false };
-                Ok(step)
+                Ok(AgentRunStep::CallModel {
+                    prompt: Arc::clone(prompt),
+                    history: self.input_chat_history().iter().chain(history).cloned().collect(),
+                    turn: self.current_turn,
+                })
             }
-            RunState::AwaitingAdvance(turn_state) => {
-                let TurnState {
-                    head,
-                    items,
-                    mut skipped,
-                    policy,
-                    cut_off,
-                } = turn_state;
-                let has_tool_calls = has_tool_calls(&items);
-                // A failed turn runs no tool and finalizes no output; reasoning
-                // alone is not an answer. A failed turn's calls never run, and
-                // the turn stays in the run's messages for display, as pi
-                // keeps it.
+            RunState::AwaitingAdvance(_) => {
+                let mut turn = self.take_turn("next_step")?;
+                let has_tool_calls = has_tool_calls(&turn.items);
+                // Failed calls remain visible for display but never execute.
                 let finish = self
                     .completion_calls
                     .last()
                     .and_then(|call| call.finish_reason.as_ref());
-                if let Some(message) = turn_failure(&items, head.stop.as_ref(), finish) {
+                if let Some(message) = turn_failure(&turn.items, turn.head.stop.as_ref(), finish) {
                     if has_tool_calls {
-                        self.history.commit(assistant_turn(head, items));
+                        self.history.commit(assistant_turn(turn.head, turn.items));
                     }
                     return Err(ProviderError::Response(message).into());
                 }
 
-                // The first output-tool call is the answer, not executable work;
-                // sibling calls must not run after finalization.
-                if has_tool_calls
-                    && let Some(output_tool_name) = policy.output_tool().map(str::to_owned)
-                    && let Some((position, tool_call)) =
-                        items
-                            .iter()
-                            .enumerate()
-                            .find_map(|(position, item)| match item {
-                                AssistantContent::ToolCall(tc)
-                                    if tc.function.name == output_tool_name =>
-                                {
-                                    Some((position, tc))
-                                }
-                                _ => None,
-                            })
-                {
-                    let output_tool_calls = items
-                        .iter()
-                        .filter(|item| {
-                            matches!(
-                                item,
-                                AssistantContent::ToolCall(tc)
-                                    if tc.function.name == output_tool_name
-                            )
-                        })
-                        .count();
-                    let args = tool_call.function.arguments_value();
-                    let output = args.to_string();
-
-                    // A call the reply was cut off in is no answer, whatever
-                    // its arguments: the model is told to send less while
-                    // the budget lasts. Arguments that are not a JSON object
-                    // are no answer either, and missing fields keep their
-                    // own, more pointed reprompt.
-                    let refusal = if cut_off.contains(&position) {
-                        let raw = tool_call.function.raw_arguments();
-                        Some((
-                            output_limit_feedback(&output_tool_name, &raw),
-                            raw,
-                            vec![Problem {
-                                at: String::new(),
-                                what: "cut off at the output limit".to_owned(),
-                            }],
-                        ))
-                    } else if let Some(raw) = &tool_call.function.invalid_arguments {
-                        Some((
-                            invalid_arguments_feedback(&output_tool_name, raw),
-                            raw.clone(),
-                            vec![Problem {
-                                at: String::new(),
-                                what: "not a JSON object".to_owned(),
-                            }],
-                        ))
-                    } else {
-                        self.output_schema.as_ref().and_then(|schema| {
-                            let problems =
-                                rig_core::tool::validate::validate(schema, &args).err()?;
-                            let missing = structured_output::missing_required_fields(schema, &args);
-                            let feedback = if missing.is_empty() {
-                                structured_output::reprompt_schema_problems(
-                                    &output_tool_name,
-                                    &response::join_problems(&problems),
-                                )
-                            } else {
-                                structured_output::reprompt_missing_fields(
-                                    &output_tool_name,
-                                    &missing,
-                                )
-                            };
-                            Some((feedback, output.clone(), problems))
-                        })
-                    };
-                    if let Some((feedback, answer, problems)) = refusal {
-                        if !self.can_reprompt_for_output() {
-                            return Err(self.schema_mismatch(
-                                answer,
-                                Some(output_tool_name),
-                                problems,
-                            ));
-                        }
-                        self.history.commit(assistant_message(head, items.clone()));
-                        let content = invalid_call_feedback(&items, position, &feedback);
-                        self.history.commit([Message::User { content }]);
-                        return self.reprompt_for_output();
+                if let Some((position, tool_call, output_tool_calls)) = turn.submission() {
+                    let output = tool_call.function.raw_arguments();
+                    if let Some((feedback, problems)) =
+                        self.output_refusal(tool_call, turn.cut_off.contains(&position), &output)
+                    {
+                        return self.reprompt_for_output(
+                            turn, Some(position), output, problems, feedback,
+                        );
                     }
 
-                    // Store output as text without tool calls so resumed history
-                    // cannot contain unanswered calls.
-                    let mut final_items: Vec<AssistantContent> = items
+                    // History keeps prose while the answer replaces both prose and tool calls.
+                    let mut history: Vec<_> = turn.items
                         .iter()
-                        .filter(|item| !matches!(item, AssistantContent::ToolCall(_)))
+                        .filter(|item| item.as_tool_call().is_none())
                         .cloned()
                         .collect();
-                    final_items.push(AssistantContent::text(output.clone()));
-                    self.history
-                        .commit(assistant_message(head, final_items.clone()));
-
-                    let content = response::finalize_output_tool_choice(&items, &output)
-                        .unwrap_or_else(|| vec![AssistantContent::text(output)]);
+                    history.push(AssistantContent::text(output.clone()));
+                    self.history.commit(assistant_message(turn.head, history));
+                    let content = response::output_content(turn.items, output);
                     return Ok(self.finish(content, output_tool_calls));
                 }
 
-                let slots: Option<Vec<ToolSlot>> = has_tool_calls.then(|| {
-                    items
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, item)| {
-                            Some(ToolSlot::classify(
-                                item.as_tool_call()?.clone(),
-                                skipped.remove(&index),
-                                cut_off.contains(&index),
-                            ))
-                        })
-                        .collect()
-                });
                 // A turn past the malformed-call limit never enters history.
-                if let Some(slots) = slots {
-                    self.count_malformed_tool_calls(&slots)?;
-                    self.history.commit(assistant_turn(head, items.clone()));
+                if has_tool_calls {
+                    let batch = ToolBatch::for_turn(&mut turn);
+                    self.count_malformed_tool_calls(&batch.slots)?;
+                    self.history.commit(assistant_turn(turn.head, turn.items));
                     // Output retries are budgeted per finalization attempt, not per run.
                     self.output_retries = 0;
-                    self.state = RunState::ExecutingTools(ToolBatch { slots }, policy);
-                    // A batch answered in full (a whole-turn skip) is
-                    // committed at once and the run moves on to the model.
+                    self.state = RunState::ExecutingTools(batch, turn.policy);
+                    // A whole-turn skip may have answered the entire batch.
                     self.answer_all([])?;
-                    self.next_step()
-                } else {
-                    // A run that asks for a schema ends only on text that
-                    // satisfies it, whatever enforced it (or did not): the
-                    // model is asked again while the budget lasts, then the
-                    // run fails. The reprompt names the output tool when the
-                    // turn offered one, else carries the schema, which a
-                    // provider that dropped it never showed the model.
-                    let reprompt = policy
-                        .output_tool()
-                        .map(structured_output::reprompt_text_answer)
-                        .or_else(|| {
-                            self.output_schema.as_ref().map(|schema| {
-                                structured_output::prompted_augmentation(
-                                    &rig_core::json_utils::to_canonical_string(schema),
-                                )
-                            })
-                        });
-                    let text = AssistantContent::concat_text(&items);
-                    let refusal = reprompt.zip(
-                        structured_output::validate_text(self.output_schema.as_ref(), &text).err(),
-                    );
-                    if let Some((reprompt, problems)) = refusal {
-                        // A refused answer the run fails on stays out of history.
-                        if !self.can_reprompt_for_output() {
-                            return Err(self.schema_mismatch(text, None, problems));
-                        }
-                        self.history.commit(assistant_turn(head, items));
-                        self.history.commit([Message::user(reprompt)]);
-                        return self.reprompt_for_output();
-                    }
-
-                    // Empty turns may succeed but cannot form provider history entries.
-                    self.history.commit(assistant_turn(head, items.clone()));
-                    Ok(self.finish(items, 0))
+                    return self.next_step();
                 }
+
+                if let Some((text, problems, feedback)) = turn.text_refusal(self.output_schema.as_ref())
+                {
+                    return self.reprompt_for_output(turn, None, text, problems, feedback);
+                }
+                self.history.commit(assistant_turn(turn.head, turn.items.clone()));
+                Ok(self.finish(turn.items, 0))
             }
-            RunState::ExecutingTools(batch, policy) => {
-                let calls = batch.pending(self.current_turn);
-                self.state = RunState::ExecutingTools(batch, policy);
-                Ok(AgentRunStep::CallTools { calls })
-            }
-            RunState::Done(response) => {
-                let step = AgentRunStep::Done(response.clone());
-                self.state = RunState::Done(response);
-                Ok(step)
-            }
-            state @ RunState::ResolvingToolCalls(_) => {
-                self.state = state;
-                Err(self.protocol_violation(
-                    "next_step called while an invalid tool-call resolution is pending; answer it via resolve_invalid_tool_call first",
-                ))
-            }
+            RunState::ExecutingTools(batch, _) => Ok(AgentRunStep::CallTools {
+                calls: batch.pending(self.current_turn),
+            }),
+            RunState::Done(response) => Ok(AgentRunStep::Done(response.clone())),
+            RunState::ResolvingToolCalls(_) => Err(self.protocol_violation(
+                "next_step called while an invalid tool-call resolution is pending; answer it via resolve_invalid_tool_call first",
+            )),
             RunState::Failed => Err(self.protocol_violation(
                 "next_step called after the run already failed or was misdriven",
             )),
@@ -1142,49 +1047,35 @@ impl AgentRun {
             ));
         }
 
-        let call = self.completion_call(turn.usage, turn.identity, turn.finish_reason, turn.raw);
-        self.push_completion_call(call);
-        self.pin_output_tool(&turn.policy);
-
-        self.state = RunState::ResolvingToolCalls(ResolvingState {
-            turn: TurnState {
-                head: turn.head,
-                items: turn.choice.clone(),
-                skipped: BTreeMap::new(),
-                policy: turn.policy,
-                cut_off: Vec::new(),
-            },
-            original_choice: turn.choice,
-            next_index: 0,
-            recovered: false,
-            any_skipped: false,
-        });
-
-        self.advance_resolution()
+        self.record_completion(turn.usage, turn.identity, turn.finish_reason, turn.raw);
+        let turn = TurnState {
+            head: turn.head,
+            items: turn.choice,
+            skipped: BTreeMap::new(),
+            policy: turn.policy,
+            cut_off: Vec::new(),
+        };
+        Ok(self.advance_resolution(turn, 0, None, false))
     }
 
-    /// This run's next completion call, carrying `raw`.
-    fn completion_call(
-        &self,
+    /// Bill the attempt once, returning the same entry for a streamed receipt.
+    fn record_completion(
+        &mut self,
         usage: Usage,
         identity: ResponseIdentity,
         finish_reason: Option<FinishReason>,
         raw: serde_json::Value,
-    ) -> CompletionCall {
-        CompletionCall {
-            call_index: self.completion_call_index,
+    ) -> &CompletionCall {
+        self.usage += usage;
+        let call_index = self.completion_call_index;
+        self.completion_call_index += 1;
+        self.completion_calls.push_mut(CompletionCall {
+            call_index,
             usage,
             identity,
             finish_reason,
             raw,
-        }
-    }
-
-    /// Record `call` and aggregate its usage.
-    fn push_completion_call(&mut self, call: CompletionCall) {
-        self.completion_call_index += 1;
-        self.usage += call.usage;
-        self.completion_calls.push(call);
+        })
     }
 
     /// Build the run's final [`PromptResponse`], park it in
@@ -1268,40 +1159,34 @@ impl AgentRun {
         action: InvalidToolCallAction,
         tool_call: &ToolCall,
         policy: &TurnPolicy,
-        history: &[Message],
-    ) -> Result<ValidatedInvalidToolCallAction, PromptError> {
-        let unknown = |name: String| policy.unknown_call(name, history.to_vec());
-        let rejected = || unknown(tool_call.function.name.to_string());
-        let result = match action {
-            InvalidToolCallAction::Fail => Err(rejected()),
-            InvalidToolCallAction::Retry { feedback } => {
-                if self.invalid_tool_call_retries >= self.max_invalid_tool_call_retries {
-                    Err(rejected())
-                } else {
-                    self.invalid_tool_call_retries += 1;
-                    Ok(ValidatedInvalidToolCallAction::Retry { feedback })
-                }
+        history: impl Fn(&Self) -> Vec<Message>,
+    ) -> Result<Recovery, PromptError> {
+        let unknown = |name| policy.unknown_call(name, history(self));
+        let error = match action {
+            InvalidToolCallAction::Retry { feedback }
+                if self.invalid_tool_call_retries < self.max_invalid_tool_call_retries =>
+            {
+                self.invalid_tool_call_retries += 1;
+                return Ok(Recovery::Retry(feedback));
             }
-            InvalidToolCallAction::Repair { tool_name } => match ToolName::new(tool_name.clone()) {
-                Ok(name) if policy.allows(&tool_name) => {
-                    Ok(ValidatedInvalidToolCallAction::Repair { tool_name: name })
-                }
-                _ => Err(unknown(tool_name)),
-            },
-            InvalidToolCallAction::Stop { reason } => Err(self.cancel_error(reason)),
-            InvalidToolCallAction::Skip { reason } => {
-                if policy.forbids_calls() {
-                    Err(rejected())
-                } else {
-                    Ok(ValidatedInvalidToolCallAction::Skip { reason })
-                }
+            InvalidToolCallAction::Skip { reason } if !policy.forbids_calls() => {
+                return Ok(Recovery::Skip(reason));
             }
+            InvalidToolCallAction::Repair { tool_name } => {
+                if policy.allows(&tool_name)
+                    && let Ok(name) = ToolName::new(&tool_name)
+                {
+                    return Ok(Recovery::Repair(name));
+                }
+                unknown(tool_name)
+            }
+            InvalidToolCallAction::Stop { reason } => self.cancel_error(reason),
+            InvalidToolCallAction::Fail
+            | InvalidToolCallAction::Retry { .. }
+            | InvalidToolCallAction::Skip { .. } => unknown(tool_call.function.name.to_string()),
         };
-
-        if result.is_err() {
-            self.state = RunState::Failed;
-        }
-        result
+        self.state = RunState::Failed;
+        Err(error)
     }
 
     /// Answer a pending [`ModelTurnOutcome::NeedsResolution`].
@@ -1323,100 +1208,86 @@ impl AgentRun {
         &mut self,
         action: InvalidToolCallAction,
     ) -> Result<ModelTurnOutcome, PromptError> {
-        let mut resolving = self.take_resolving(
-            "resolve_invalid_tool_call called without a pending invalid tool call",
-        )?;
-        let Some(tool_call) = pending_invalid_call(&resolving).cloned() else {
-            self.state = RunState::ResolvingToolCalls(resolving);
-            return Err(self.protocol_violation(
-                "resolve_invalid_tool_call called without a pending invalid tool call",
-            ));
-        };
-
-        let diagnostic_history = self.diagnostic_history(&resolving);
-        let action = self.validate_invalid_tool_call_action(
-            action,
-            &tool_call,
-            &resolving.turn.policy,
-            &diagnostic_history,
-        )?;
-
-        match action {
-            ValidatedInvalidToolCallAction::Retry { feedback } => {
-                self.history.commit(assistant_message(
-                    resolving.turn.head.clone(),
-                    resolving.original_choice.clone(),
-                ));
-                let content = invalid_call_feedback(
-                    &resolving.original_choice,
-                    resolving.original_position(),
-                    &feedback,
-                );
-                self.history.commit([Message::User { content }]);
-                self.state = RunState::READY;
-                Ok(ModelTurnOutcome::TurnRetried)
-            }
-            ValidatedInvalidToolCallAction::Repair { tool_name } => {
-                if let Some(AssistantContent::ToolCall(tool_call)) =
-                    resolving.turn.items.get_mut(resolving.next_index)
-                {
-                    tool_call.function.name = tool_name;
-                }
-                resolving.recovered = true;
-                self.state = RunState::ResolvingToolCalls(resolving);
-                self.advance_resolution()
-            }
-            ValidatedInvalidToolCallAction::Skip { reason } => {
-                let user_content = tool_result_message(
-                    tool_call.id.clone(),
-                    tool_call.function.name.clone(),
-                    reason,
-                );
-                // Keyed by the call's position: `next_index` is exactly the
-                // invalid call's slot in `items`, and later mutations only
-                // touch indices at or after it, so earlier keys stay stable.
-                resolving
-                    .turn
-                    .skipped
-                    .insert(resolving.next_index, user_content);
-                resolving.recovered = true;
-                resolving.any_skipped = true;
-                resolving.next_index += 1;
-                self.state = RunState::ResolvingToolCalls(resolving);
-                self.advance_resolution()
-            }
-        }
+        self.resolve_pending(Some(action), "resolve_invalid_tool_call")
     }
 
     /// Apply the configured unhandled-call policy after hooks decline resolution.
     /// `Fail` reports the invalid call; `Ignore` removes it without suppressing
     /// response hooks or sibling calls. Errors without a pending invalid call.
     pub fn resolve_unhandled_invalid_tool_call(&mut self) -> Result<ModelTurnOutcome, PromptError> {
-        match self.unhandled_invalid_tool_call {
-            UnhandledInvalidToolCall::Fail => {
-                self.resolve_invalid_tool_call(InvalidToolCallAction::fail())
-            }
-            UnhandledInvalidToolCall::Ignore => self.ignore_invalid_tool_call(),
+        match self.unhandled_action() {
+            Some(action) => self.resolve_invalid_tool_call(action),
+            None => self.ignore_invalid_tool_call(),
         }
     }
 
     /// Resolve the pending invalid tool call by ignoring it: the turn
     /// proceeds as if the model had not made the call.
     pub fn ignore_invalid_tool_call(&mut self) -> Result<ModelTurnOutcome, PromptError> {
-        let mut resolving = self.take_resolving(
-            "ignore_invalid_tool_call called without a pending invalid tool call",
-        )?;
+        self.resolve_pending(None, "ignore_invalid_tool_call")
+    }
 
-        if pending_invalid_call(&resolving).is_none() {
+    fn resolve_pending(
+        &mut self,
+        action: Option<InvalidToolCallAction>,
+        op: &str,
+    ) -> Result<ModelTurnOutcome, PromptError> {
+        let violation = |run: &Self| {
+            run.protocol_violation(format_args!(
+                "{op} called without a pending invalid tool call"
+            ))
+        };
+        let state = std::mem::replace(&mut self.state, RunState::Failed);
+        let RunState::ResolvingToolCalls(mut resolving) = state else {
+            self.state = state;
+            return Err(violation(self));
+        };
+        let at = resolving.next_index;
+        let Some(call) = resolving.turn.invalid_at(at) else {
             self.state = RunState::ResolvingToolCalls(resolving);
-            return Err(self.protocol_violation(
-                "ignore_invalid_tool_call called without a pending invalid tool call",
-            ));
+            return Err(violation(self));
+        };
+        if let Some(action) = action {
+            match self.validate_invalid_tool_call_action(
+                action,
+                call,
+                &resolving.turn.policy,
+                |run| run.diagnostic_history(&resolving.turn, &resolving.original_choice),
+            )? {
+                Recovery::Retry(feedback) => {
+                    let position = resolving.original_position();
+                    self.history.commit(feedback_messages(
+                        resolving.turn.head,
+                        resolving.original_choice,
+                        position,
+                        &feedback,
+                    ));
+                    self.state = RunState::READY;
+                    return Ok(ModelTurnOutcome::TurnRetried);
+                }
+                Recovery::Repair(tool_name) => {
+                    if let Some(AssistantContent::ToolCall(call)) = resolving.turn.items.get_mut(at)
+                    {
+                        call.function.name = tool_name;
+                    }
+                }
+                Recovery::Skip(reason) => {
+                    let result =
+                        tool_result_message(call.id.clone(), call.function.name.clone(), reason);
+                    resolving.turn.skipped.insert(at, result);
+                }
+            }
+            resolving.recovered = true;
+            resolving.next_index += 1;
+        } else {
+            resolving.turn.items.remove(at);
         }
-
-        resolving.turn.items.remove(resolving.next_index);
-        self.state = RunState::ResolvingToolCalls(resolving);
-        self.advance_resolution()
+        Ok(self.advance_resolution(
+            resolving.turn,
+            resolving.next_index,
+            Some(resolving.original_choice),
+            resolving.recovered,
+        ))
     }
 
     /// Apply one [`ToolAnswer`] for the pending [`AgentRunStep::CallTools`].
@@ -1438,14 +1309,13 @@ impl AgentRun {
         &mut self,
         answers: impl IntoIterator<Item = ToolAnswer>,
     ) -> Result<(), PromptError> {
-        let RunState::ExecutingTools(batch, policy) = &self.state else {
+        let RunState::ExecutingTools(batch, _) = &mut self.state else {
             return Err(self.protocol_violation("answer called without a pending CallTools step"));
         };
-        // The turn stays put until the batch is answered, so it names the batch.
-        let (mut batch, policy, turn) = (batch.clone(), policy.clone(), self.current_turn);
-        // A run-ending answer leaves its slot open for the closure, so it is
-        // held by call index until every answer has been checked.
-        let mut ends = BTreeMap::new();
+        let turn = self.current_turn;
+        // Stage only this submission. Call order decides which stop wins,
+        // but submission order decides which protocol violation to report.
+        let mut staged = BTreeMap::new();
         let mut any_executed = false;
         for ToolAnswer {
             turn: issued,
@@ -1456,120 +1326,97 @@ impl AgentRun {
         {
             let content = match (batch.slots.get(index), kind) {
                 _ if issued != turn => {
-                    return Err(self.protocol_violation(&format!(
+                    return Err(self.protocol_violation(format_args!(
                         "answer for tool call id `{call}` of model turn {issued}, but the pending calls are from turn {turn}"
                     )));
                 }
-                _ if ends.contains_key(&index) => {
-                    return Err(self.protocol_violation(&format!(
+                (slot, _)
+                    if matches!(slot, Some(ToolSlot::Answered(_)))
+                        || staged.contains_key(&index) =>
+                {
+                    return Err(self.protocol_violation(format_args!(
                         "answer for tool call id `{call}` that is already answered"
                     )));
                 }
                 (Some(ToolSlot::Execute(tool_call)), AnswerKind::Executed(result))
                     if tool_call.id == call =>
                 {
-                    if !result.is_skipped() {
-                        any_executed = true;
-                    }
-                    UserContent::ToolResult(tool_call.answer(&result))
+                    any_executed |= !result.is_skipped();
+                    Ok(UserContent::ToolResult(tool_call.answer(&result)))
                 }
                 (Some(ToolSlot::Malformed(tool_call)), AnswerKind::Malformed(action))
                     if tool_call.id == call =>
                 {
-                    match malformed_answer(tool_call, action) {
-                        Ok(content) => content,
-                        Err(end) => {
-                            ends.insert(index, end);
-                            continue;
-                        }
-                    }
-                }
-                (Some(ToolSlot::Answered(_)), _) => {
-                    return Err(self.protocol_violation(&format!(
-                        "answer for tool call id `{call}` that is already answered"
-                    )));
+                    malformed_answer(tool_call, action)
                 }
                 _ => {
-                    return Err(self.protocol_violation(&format!(
+                    return Err(self.protocol_violation(format_args!(
                         "answer for tool call id `{call}` does not match the pending call at position {index}"
                     )));
                 }
             };
-            if let Some(slot) = batch.slots.get_mut(index) {
-                *slot = ToolSlot::Answered(content);
+            staged.insert(index, content);
+        }
+        self.effect_committed |= any_executed;
+        let mut first_end = None;
+        for (index, answer) in staged {
+            match answer {
+                Ok(content) => {
+                    if let Some(slot) = batch.slots.get_mut(index) {
+                        *slot = ToolSlot::Answered(content);
+                    }
+                }
+                Err(end) => {
+                    first_end.get_or_insert(end);
+                }
             }
         }
-        if any_executed {
-            self.effect_committed = true;
+        if first_end.is_none() && !batch.complete() {
+            return Ok(());
         }
-        if let Some((_, end)) = ends.pop_first() {
-            // The run ends with the other answers kept and the rest of its
-            // batch closed, as the error reports it.
-            self.state = RunState::ExecutingTools(batch, policy);
+        self.history.commit([batch.take_results()]);
+        if let Some(end) = first_end {
+            self.state = RunState::Failed;
             return Err(match end {
-                Ok(reason) => self.fail(reason),
-                Err(error) => {
-                    let closure = self.closure();
-                    self.history.commit(closure);
-                    self.state = RunState::Failed;
-                    error
-                }
+                Ok(reason) => self.cancel_error(reason),
+                Err(error) => error,
             });
         }
-        self.state = match batch.complete() {
-            Ok(results) => {
-                self.history.commit([results]);
-                RunState::READY
-            }
-            Err(batch) => RunState::ExecutingTools(batch, policy),
-        };
+        self.state = RunState::READY;
         Ok(())
     }
 
-    /// Take the resolving state out of `self.state`, leaving `Failed` behind;
-    /// callers restore it on their rejection paths so an out-of-protocol call
-    /// does not corrupt a drivable run.
-    fn take_resolving(&mut self, violation: &str) -> Result<ResolvingState, PromptError> {
-        match std::mem::replace(&mut self.state, RunState::Failed) {
-            RunState::ResolvingToolCalls(resolving) => Ok(resolving),
-            other => {
-                self.state = other;
-                Err(self.protocol_violation(violation))
-            }
+    /// Only a suspended turn needs a second copy for diagnostics and retries.
+    fn advance_resolution(
+        &mut self,
+        turn: TurnState,
+        start: usize,
+        original: Option<Vec<AssistantContent>>,
+        recovered: bool,
+    ) -> ModelTurnOutcome {
+        if let Some((next_index, call)) = turn.next_invalid(start) {
+            self.pin_output_tool(&turn.policy);
+            let original_choice = original.unwrap_or_else(|| turn.items.clone());
+            let context = self.invalid_context(&turn, &original_choice, call);
+            self.state = RunState::ResolvingToolCalls(ResolvingState {
+                original_choice,
+                next_index,
+                recovered,
+                any_skipped: !turn.skipped.is_empty(),
+                turn,
+            });
+            return ModelTurnOutcome::NeedsResolution(context);
+        }
+        self.accept_turn(turn);
+        ModelTurnOutcome::Continue {
+            response_hook_suppressed: recovered,
         }
     }
 
-    /// Scan forward for the next invalid tool call; finish the turn when the
-    /// scan completes.
-    fn advance_resolution(&mut self) -> Result<ModelTurnOutcome, PromptError> {
-        let mut resolving =
-            self.take_resolving("internal: advance_resolution outside of tool-call resolution")?;
-        while resolving.next_index < resolving.turn.items.len()
-            && pending_invalid_call(&resolving).is_none()
-        {
-            resolving.next_index += 1;
-        }
-
-        if resolving.next_index < resolving.turn.items.len() {
-            self.state = RunState::ResolvingToolCalls(resolving);
-            return match self.pending_invalid_tool_call() {
-                Some(context) => Ok(ModelTurnOutcome::NeedsResolution(context)),
-                None => Err(self.protocol_violation(
-                    "internal: pending invalid tool call could not be derived",
-                )),
-            };
-        }
-
-        let ResolvingState {
-            mut turn,
-            recovered,
-            any_skipped,
-            ..
-        } = resolving;
-
-        // When any tool call was skipped, none of the turn's tool calls
-        // execute: peers get a synthetic "not executed" result.
-        if any_skipped {
+    fn accept_turn(&mut self, mut turn: TurnState) {
+        self.pin_output_tool(&turn.policy);
+        // A skip suppresses execution of every peer in the turn.
+        if !turn.skipped.is_empty() {
             for (index, item) in turn.items.iter().enumerate() {
                 if let AssistantContent::ToolCall(tool_call) = item {
                     turn.skipped
@@ -1578,11 +1425,7 @@ impl AgentRun {
                 }
             }
         }
-
         self.state = RunState::AwaitingAdvance(turn);
-        Ok(ModelTurnOutcome::Continue {
-            response_hook_suppressed: recovered,
-        })
     }
 
     /// Record a streamed attempt's terminal metadata and aggregate its usage.
@@ -1611,9 +1454,9 @@ impl AgentRun {
             ));
         }
 
-        let call = self.completion_call(usage, identity, finish_reason, raw);
-        self.push_completion_call(call.clone());
-        Ok(call)
+        Ok(self
+            .record_completion(usage, identity, finish_reason, raw)
+            .clone())
     }
 
     /// The recovery-hook context for an invalid tool call surfaced
@@ -1626,7 +1469,7 @@ impl AgentRun {
         invalid.policy.invalid_call_context(
             &invalid.tool_call,
             invalid.args.clone(),
-            self.streamed_diagnostic_history(partial, Some(invalid.tool_call.clone())),
+            self.streamed_diagnostic_history(partial, invalid),
             true,
             invalid.policy.name_reason(&invalid.tool_call),
         )
@@ -1648,27 +1491,23 @@ impl AgentRun {
         // A streamed turn abandoned here never reaches `streamed_turn`, so
         // it pins like a buffered turn that is later retried.
         self.pin_output_tool(&invalid.policy);
-        let diagnostic_history =
-            self.streamed_diagnostic_history(partial, Some(invalid.tool_call.clone()));
-        let action = self.validate_invalid_tool_call_action(
+        match self.validate_invalid_tool_call_action(
             action,
             &invalid.tool_call,
             &invalid.policy,
-            &diagnostic_history,
-        )?;
-
-        match action {
-            ValidatedInvalidToolCallAction::Retry { feedback } => {
-                self.abandon_streamed_turn(partial, invalid, feedback, !recorded)
+            |run| run.streamed_diagnostic_history(partial, invalid),
+        )? {
+            Recovery::Retry(feedback) | Recovery::Skip(feedback) => {
+                self.history
+                    .commit(partial.rollback_messages(invalid.tool_call.clone(), feedback));
+                self.state = RunState::PreparingRequest {
+                    rollback_owed: !recorded,
+                };
+                Ok(StreamedResolution::TurnAbandoned)
             }
-            ValidatedInvalidToolCallAction::Repair { tool_name } => {
-                Ok(StreamedResolution::Repaired {
-                    tool_name: tool_name.into(),
-                })
-            }
-            ValidatedInvalidToolCallAction::Skip { reason } => {
-                self.abandon_streamed_turn(partial, invalid, reason, !recorded)
-            }
+            Recovery::Repair(tool_name) => Ok(StreamedResolution::Repaired {
+                tool_name: tool_name.into(),
+            }),
         }
     }
 
@@ -1678,22 +1517,6 @@ impl AgentRun {
     pub fn ignore_streamed_invalid_tool_call(&mut self) -> Result<StreamedResolution, PromptError> {
         self.pending_attempt("ignore_streamed_invalid_tool_call")?;
         Ok(StreamedResolution::Ignored)
-    }
-
-    /// Shared rollback for the streamed Retry and Skip resolutions: push the
-    /// partial turn's rollback messages and abandon the turn. `rollback_owed`
-    /// says the abandoned attempt's completion call is still to be recorded.
-    fn abandon_streamed_turn(
-        &mut self,
-        partial: &PartialStreamedTurn,
-        invalid: &StreamedInvalidToolCall,
-        feedback: String,
-        rollback_owed: bool,
-    ) -> Result<StreamedResolution, PromptError> {
-        self.history
-            .commit(partial.rollback_messages(invalid.tool_call.clone(), feedback));
-        self.state = RunState::PreparingRequest { rollback_owed };
-        Ok(StreamedResolution::TurnAbandoned)
     }
 
     /// Feed the assembled streamed turn for the pending
@@ -1710,32 +1533,20 @@ impl AgentRun {
             ));
         }
 
-        // A call the reply was cut off in is answered as such whatever its
-        // name, as it never runs.
-        for (position, item) in turn.choice.iter().enumerate() {
-            let AssistantContent::ToolCall(tool_call) = item else {
-                continue;
-            };
-            if !turn.policy.allows(tool_call.function.name.as_str())
-                && !turn.cut_off.contains(&position)
-            {
-                let diagnostic_history =
-                    self.owned_history(assistant_turn(turn.head.clone(), turn.choice.clone()));
-                self.state = RunState::Failed;
-                return Err(turn
-                    .policy
-                    .unknown_call(tool_call.function.name.to_string(), diagnostic_history));
-            }
-        }
-
-        self.pin_output_tool(&turn.policy);
-        self.state = RunState::AwaitingAdvance(TurnState {
+        let turn = TurnState {
             head: turn.head,
             items: turn.choice,
             skipped: BTreeMap::new(),
             policy: turn.policy,
             cut_off: turn.cut_off,
-        });
+        };
+        if let Some((_, call)) = turn.next_invalid(0) {
+            let name = call.function.name.to_string();
+            let history = self.owned_history(assistant_turn(turn.head, turn.items));
+            self.state = RunState::Failed;
+            return Err(turn.policy.unknown_call(name, history));
+        }
+        self.accept_turn(turn);
         Ok(())
     }
 
@@ -1744,18 +1555,15 @@ impl AgentRun {
     fn streamed_diagnostic_history(
         &self,
         partial: &PartialStreamedTurn,
-        current_tool_call: Option<ToolCall>,
+        invalid: &StreamedInvalidToolCall,
     ) -> Vec<Message> {
-        self.owned_history(partial.assistant_message(current_tool_call))
+        self.owned_history(partial.assistant_message(Some(invalid.tool_call.clone())))
     }
 
     /// History used for invalid tool-call diagnostics: the run's messages plus
     /// the unmodified assistant turn under inspection.
-    fn diagnostic_history(&self, resolving: &ResolvingState) -> Vec<Message> {
-        self.owned_history(assistant_message(
-            resolving.turn.head.clone(),
-            resolving.original_choice.clone(),
-        ))
+    fn diagnostic_history(&self, turn: &TurnState, original: &[AssistantContent]) -> Vec<Message> {
+        self.owned_history(assistant_message(turn.head.clone(), original.to_vec()))
     }
 
     /// Whether the pending model attempt's streamed completion call is
@@ -1763,14 +1571,12 @@ impl AgentRun {
     fn pending_attempt(&self, op: &str) -> Result<bool, PromptError> {
         match self.state {
             RunState::AwaitingModel { recorded } => Ok(recorded),
-            _ => {
-                Err(self
-                    .protocol_violation(&format!("{op} called without a pending CallModel step")))
-            }
+            _ => Err(self
+                .protocol_violation(format_args!("{op} called without a pending CallModel step"))),
         }
     }
 
-    fn protocol_violation(&self, reason: &str) -> PromptError {
+    fn protocol_violation(&self, reason: impl std::fmt::Display) -> PromptError {
         self.cancel_error(format!("agent run driver protocol violation: {reason}"))
     }
 }
@@ -1789,24 +1595,20 @@ impl AgentRun {
         prompt: impl Into<Message>,
         history: Option<Vec<Arc<Message>>>,
     ) -> Self {
-        let mut run = AgentRun::new(prompt)
-            .max_turns(spec.effective_max_turns())
-            .max_invalid_tool_call_retries(spec.max_invalid_tool_call_retries)
-            .with_unhandled_invalid_tool_call(spec.unhandled_invalid_tool_call)
-            .with_output_validation(
-                spec.output_schema
-                    .as_ref()
-                    .map(|schema| schema.as_value().clone()),
-                spec.max_output_retries,
-            );
-        run.max_consecutive_malformed_tool_calls = spec.max_consecutive_malformed_tool_calls;
-        if let Some(history) = history {
-            run = run.with_history(history);
+        Self {
+            max_turns: spec.effective_max_turns(),
+            max_invalid_tool_call_retries: spec.max_invalid_tool_call_retries,
+            max_consecutive_malformed_tool_calls: spec.max_consecutive_malformed_tool_calls,
+            unhandled_invalid_tool_call: spec.unhandled_invalid_tool_call,
+            output_schema: spec
+                .output_schema
+                .as_ref()
+                .map(|schema| schema.as_value().clone()),
+            max_output_retries: spec.max_output_retries,
+            output_tool_name: spec.output_tool_name.clone(),
+            chat_history: history,
+            ..Self::new(prompt)
         }
-        if let Some(name) = spec.output_tool_name.clone() {
-            run = run.with_output_tool_name(name);
-        }
-        run
     }
 }
 
@@ -1833,7 +1635,7 @@ fn malformed_answer(
     tool_call: &ToolCall,
     action: Option<InvalidToolCallAction>,
 ) -> Result<UserContent, Result<String, PromptError>> {
-    let (id, name) = (tool_call.id.clone(), tool_call.function.name.clone());
+    let name = &tool_call.function.name;
     let raw = tool_call
         .function
         .invalid_arguments
@@ -1855,7 +1657,11 @@ fn malformed_answer(
             .into()));
         }
     };
-    Ok(tool_result_message(id, name, feedback))
+    Ok(tool_result_message(
+        tool_call.id.clone(),
+        name.clone(),
+        feedback,
+    ))
 }
 
 #[cfg(test)]

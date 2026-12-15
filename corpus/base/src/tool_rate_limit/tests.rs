@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::Shared;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, ToolOutputs, advance, app_on, connect, first_agent, log_ended, log_tool_outputs, reply,
@@ -82,7 +83,7 @@ impl Tool for GateTool {
 /// with the calls `tools` registers, and a message delivered.
 fn start(
     limits: &str,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     tools: impl FnOnce(&mut App),
 ) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
@@ -107,13 +108,13 @@ fn start(
 
 /// A model that calls `tool` once for each of `ids`, in one reply, then
 /// answers.
-fn model(tool: &str, ids: &[&str]) -> MockCompletionModel {
+fn model(tool: &str, ids: &[&str]) -> Model<MockScript, MockRuntime> {
     let mut calls: Vec<_> = ids
         .iter()
         .map(|id| MockStreamEvent::tool_call(*id, tool, json!({ "id": id })))
         .collect();
     calls.push(MockStreamEvent::final_response_with_default_usage());
-    MockCompletionModel::from_stream_turns([calls, reply("Done.")])
+    Model::from_stream_turns([calls, reply("Done.")])
 }
 
 /// The output of call `id`, as the model read it.

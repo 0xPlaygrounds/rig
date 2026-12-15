@@ -27,7 +27,7 @@ mod dialects;
 /// The merge that assembles a streamed provider object from its fragments.
 pub(crate) mod dto;
 mod modality;
-mod route;
+pub(super) mod route;
 
 use auth::default_user_agent;
 pub use auth::{Auth, AuthAlternative, CallerIdentity, Identity};
@@ -253,30 +253,23 @@ pub struct DialectHooks {
     /// Apply the completion envelope after shared authentication and identity.
     /// Called once by either completion encoder; builder errors remain attached
     /// and are returned when the encoder finishes the request.
-    pub completion_envelope: Option<CompletionEnvelope>,
+    pub completion_envelope: Option<
+        fn(
+            &OpenAIConfig,
+            &crate::completion::CompletionRequest,
+            http::request::Builder,
+        ) -> http::request::Builder,
+    >,
     /// Stamp the envelope every modality request (embeddings, listing,
     /// verification, transcription, images, speech) carries, on the finished
     /// request. Runs after shared authentication, so a hook may replace the
     /// credential header rather than add a second one.
-    pub modality_envelope: Option<ModalityEnvelope>,
+    pub modality_envelope:
+        Option<fn(&OpenAIConfig, &mut http::Request<crate::wire::Body>) -> Result<(), http::Error>>,
     /// Read the models from the listing reply's JSON body. `None` reads the
     /// shared `{ "data": [...] }` entries.
-    pub model_listing: Option<ModelCatalogue>,
+    pub model_listing: Option<fn(serde_json::Value) -> crate::model::ModelList>,
 }
-
-/// A dialect's modality-request headers, applied to the built request.
-pub type ModalityEnvelope =
-    fn(&OpenAIConfig, &mut http::Request<crate::wire::Body>) -> Result<(), http::Error>;
-
-/// A dialect's reading of its model catalogue, given the listing reply's body.
-pub type ModelCatalogue = fn(serde_json::Value) -> crate::model::ModelList;
-
-/// A dialect's completion headers, applied to the authenticated request builder.
-pub type CompletionEnvelope = fn(
-    &OpenAIConfig,
-    &crate::completion::CompletionRequest,
-    http::request::Builder,
-) -> http::request::Builder;
 
 impl PartialEq for DialectHooks {
     fn eq(&self, other: &Self) -> bool {

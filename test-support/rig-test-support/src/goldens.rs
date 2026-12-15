@@ -8,6 +8,8 @@
 //! and its golden. rig-cassette replays every golden with no provider at
 //! all. Goldens are re-recorded by their producer, never edited by hand.
 
+use rig_agent::agent::{HookAction, ModelRef, RequestPatch, RetryRequest};
+use rig_agent::handlers::Handle;
 use rig_core::effect::EffectFamily;
 
 use rig_core::message::Message;
@@ -326,14 +328,12 @@ impl rig_agent::agent::AgentHook for PreambleOverride {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> rig_agent::agent::CompletionCallAction {
-        rig_agent::agent::CompletionCallAction::patch(
-            rig_agent::agent::RequestPatch::new().preamble(PIRATE_PREAMBLE),
-        )
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(RequestPatch::new().preamble(PIRATE_PREAMBLE))
     }
 }
 
-/// `on_model_turn_finished` → `Retry` with feedback until the answer holds
+/// `on_model_turn_finished` → retry with feedback until the answer holds
 /// `DONE`: a second completion is a record, the decision is program.
 pub struct DemandDone;
 
@@ -342,7 +342,7 @@ impl rig_agent::agent::AgentHook for DemandDone {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ModelTurnFinished<'_>,
-    ) -> rig_agent::agent::ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         let text: String = event
             .content
             .iter()
@@ -352,9 +352,9 @@ impl rig_agent::agent::AgentHook for DemandDone {
             })
             .collect();
         if text.contains("DONE") {
-            rig_agent::agent::ModelTurnAction::continue_run()
+            HookAction::Continue
         } else {
-            rig_agent::agent::ModelTurnAction::retry_with_feedback(DONE_FEEDBACK)
+            HookAction::retry_with_feedback(DONE_FEEDBACK)
         }
     }
 }
@@ -369,7 +369,7 @@ impl rig_agent::agent::AgentHook for LookupBeforeRun {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         let tool = ctx
             .bind(
                 &rig_core::effect::Key::<rig_core::effect::ToolCallRequest>::new_unchecked(
@@ -385,11 +385,11 @@ impl rig_agent::agent::AgentHook for LookupBeforeRun {
             .await
             .expect("add answers");
         assert_eq!(answer.output().render(), "3");
-        rig_agent::agent::RunStartAction::continue_run()
+        HookAction::Continue
     }
 }
 
-/// `on_model_select` → `Select("fast")` on every turn after the first:
+/// `on_model_select` → `HookAction::select("fast")` on every turn after the first:
 /// the route answers once the default model has been asked once.
 pub struct RouteAfterFirstTurn;
 
@@ -398,11 +398,11 @@ impl rig_agent::agent::AgentHook for RouteAfterFirstTurn {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ModelSelection<'_>,
-    ) -> rig_agent::agent::ModelSelectionAction {
+    ) -> HookAction<ModelRef> {
         if event.previous_model.is_some() {
-            rig_agent::agent::ModelSelectionAction::select(ROUTE)
+            HookAction::select(ROUTE)
         } else {
-            rig_agent::agent::ModelSelectionAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -519,12 +519,12 @@ pub async fn facts_index(
     let store = if facts.is_empty() {
         rig_core::vector_store::in_memory_store::InMemoryVectorStore::<String>::default()
     } else {
-        let embeddings = rig_core::embeddings::EmbeddingsBuilder::new(model.clone())
-            .documents(facts.iter().map(|fact| (*fact).to_owned()))
-            .expect("documents should be added")
-            .build()
-            .await
-            .expect("fact embeddings should succeed");
+        let embeddings =
+            rig_core::embeddings::EmbeddingBatch::new(facts.iter().map(|fact| (*fact).to_owned()))
+                .expect("documents should be added")
+                .embed(model.clone())
+                .await
+                .expect("fact embeddings should succeed");
         rig_core::vector_store::in_memory_store::InMemoryVectorStore::from_documents(embeddings)
     };
     store.index(model)
@@ -538,10 +538,9 @@ pub async fn tool_index(
 ) -> rig_core::vector_store::in_memory_store::InMemoryVectorIndex<rig_core::embeddings::ToolSchema>
 {
     let model: rig_core::DynModel<rig_core::operation::Embedding> = model.into();
-    let embeddings = rig_core::embeddings::EmbeddingsBuilder::new(model.clone())
-        .documents(toolset.schemas().expect("tool schemas should build"))
+    let embeddings = rig_core::embeddings::EmbeddingBatch::new(toolset.schemas())
         .expect("documents should be added")
-        .build()
+        .embed(model.clone())
         .await
         .expect("tool schema embeddings should succeed");
     rig_core::vector_store::in_memory_store::InMemoryVectorStore::from_documents_with_id_f(
@@ -656,8 +655,8 @@ impl rig_agent::agent::AgentHook for StopAtStart {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
-        rig_agent::agent::RunStartAction::stop(STOP_AT_START)
+    ) -> HookAction<Message> {
+        HookAction::stop(STOP_AT_START)
     }
 }
 
@@ -668,8 +667,8 @@ impl rig_agent::agent::AgentHook for StopAtModelSelect {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::ModelSelection<'_>,
-    ) -> rig_agent::agent::ModelSelectionAction {
-        rig_agent::agent::ModelSelectionAction::stop(STOP_AT_MODEL_SELECT)
+    ) -> HookAction<ModelRef> {
+        HookAction::stop(STOP_AT_MODEL_SELECT)
     }
 }
 
@@ -680,8 +679,8 @@ impl rig_agent::agent::AgentHook for StopAtCompletionCall {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> rig_agent::agent::CompletionCallAction {
-        rig_agent::agent::CompletionCallAction::stop(STOP_AT_COMPLETION_CALL)
+    ) -> HookAction<RequestPatch> {
+        HookAction::stop(STOP_AT_COMPLETION_CALL)
     }
 }
 
@@ -748,8 +747,8 @@ impl rig_agent::agent::AgentHook for StopAfterTurn {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::ModelTurnFinished<'_>,
-    ) -> rig_agent::agent::ModelTurnAction {
-        rig_agent::agent::ModelTurnAction::stop(STOP_AFTER_TURN)
+    ) -> HookAction<RetryRequest> {
+        HookAction::stop(STOP_AFTER_TURN)
     }
 }
 
@@ -761,15 +760,15 @@ impl rig_agent::agent::AgentHook for StopAtAnswer {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ModelTurnFinished<'_>,
-    ) -> rig_agent::agent::ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         if event
             .content
             .iter()
             .any(|c| matches!(c, rig_core::message::AssistantContent::ToolCall(_)))
         {
-            rig_agent::agent::ModelTurnAction::continue_run()
+            HookAction::Continue
         } else {
-            rig_agent::agent::ModelTurnAction::stop(STOP_AT_ANSWER)
+            HookAction::stop(STOP_AT_ANSWER)
         }
     }
 }
@@ -781,8 +780,8 @@ impl rig_agent::agent::AgentHook for StopOnTextDelta {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::TextDelta<'_>,
-    ) -> rig_agent::agent::ObservationAction {
-        rig_agent::agent::ObservationAction::stop(STOP_ON_TEXT_DELTA)
+    ) -> HookAction {
+        HookAction::stop(STOP_ON_TEXT_DELTA)
     }
 }
 
@@ -793,8 +792,8 @@ impl rig_agent::agent::AgentHook for StopOnToolCallDelta {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::ToolCallDelta<'_>,
-    ) -> rig_agent::agent::ObservationAction {
-        rig_agent::agent::ObservationAction::stop(STOP_ON_TOOL_CALL_DELTA)
+    ) -> HookAction {
+        HookAction::stop(STOP_ON_TOOL_CALL_DELTA)
     }
 }
 
@@ -805,8 +804,8 @@ impl rig_agent::agent::AgentHook for StopOnReasoningDelta {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::ReasoningDelta<'_>,
-    ) -> rig_agent::agent::ObservationAction {
-        rig_agent::agent::ObservationAction::stop(STOP_ON_REASONING_DELTA)
+    ) -> HookAction {
+        HookAction::stop(STOP_ON_REASONING_DELTA)
     }
 }
 
@@ -969,9 +968,9 @@ impl rig_agent::agent::AgentHook for NoteAtStart {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         take_note(ctx, "start").await;
-        rig_agent::agent::RunStartAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -983,9 +982,9 @@ impl rig_agent::agent::AgentHook for NoteAtCompletionCall {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> rig_agent::agent::CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         take_note(ctx, "completion_call").await;
-        rig_agent::agent::CompletionCallAction::Continue
+        HookAction::Continue
     }
 }
 
@@ -1029,7 +1028,7 @@ impl rig_agent::agent::AgentHook for NoteTwice {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         let host = ctx.bind(&note_key()).expect("the host serves notes");
         let first = host.dispatch(Note {
             at: "first".to_owned(),
@@ -1040,7 +1039,7 @@ impl rig_agent::agent::AgentHook for NoteTwice {
         let (first, second) = futures::join!(first, second);
         assert_eq!(first.expect("acknowledged").at, "first");
         assert_eq!(second.expect("acknowledged").at, "second");
-        rig_agent::agent::RunStartAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -1053,14 +1052,14 @@ impl rig_agent::agent::AgentHook for NoteUnserved {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         let refused = ctx.bind(&note_key()).expect_err("no host serves notes");
         assert_eq!(
             refused.kind,
             rig_core::error::ErrorKind::HandlerUnavailable,
             "{refused:?}"
         );
-        rig_agent::agent::RunStartAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -1073,7 +1072,7 @@ impl rig_agent::agent::AgentHook for EmbedPrompt {
         &self,
         ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         let host = ctx.bind(&embed_key()).expect("the host serves embeddings");
         let text = event.prompt.rag_text().expect("a text prompt");
         let outputs = host
@@ -1086,7 +1085,7 @@ impl rig_agent::agent::AgentHook for EmbedPrompt {
             }
             rig_core::effect::EmbedOutputs::Images(_) => panic!("a text embedding"),
         }
-        rig_agent::agent::RunStartAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -1103,11 +1102,11 @@ impl rig_agent::agent::AgentHook for StopOnToolArgumentsDelta {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ToolCallDelta<'_>,
-    ) -> rig_agent::agent::ObservationAction {
+    ) -> HookAction {
         if !event.delta.is_empty() {
-            rig_agent::agent::ObservationAction::stop(STOP_ON_TOOL_ARGUMENTS_DELTA)
+            HookAction::stop(STOP_ON_TOOL_ARGUMENTS_DELTA)
         } else {
-            rig_agent::agent::ObservationAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -1139,7 +1138,7 @@ macro_rules! patch_hook {
 
         impl $name {
             /// Request patch produced by this hook on `turn`, if any.
-            pub fn patch($turn: usize) -> Option<rig_agent::agent::RequestPatch> {
+            pub fn patch($turn: usize) -> Option<RequestPatch> {
                 $patch
             }
         }
@@ -1149,11 +1148,8 @@ macro_rules! patch_hook {
                 &self,
                 _ctx: &rig_agent::agent::HookContext,
                 event: rig_agent::agent::CompletionCallEvent<'_>,
-            ) -> rig_agent::agent::CompletionCallAction {
-                match Self::patch(event.turn) {
-                    Some(patch) => rig_agent::agent::CompletionCallAction::patch(patch),
-                    None => rig_agent::agent::CompletionCallAction::Continue,
-                }
+            ) -> HookAction<RequestPatch> {
+                Self::patch(event.turn).map_or(HookAction::Continue, HookAction::Apply)
             }
         }
     };
@@ -1162,31 +1158,31 @@ macro_rules! patch_hook {
 patch_hook!(
     /// `tool_choice: Required` on the first turn only.
     PatchToolChoiceRequiredFirst,
-    |turn| (turn == 1).then(|| rig_agent::agent::RequestPatch::new()
+    |turn| (turn == 1).then(|| RequestPatch::new()
         .tool_choice(rig_core::message::ToolChoice::Required))
 );
 patch_hook!(
     /// `tool_choice: None` on the second turn only.
     PatchToolChoiceNoneSecond,
     |turn| (turn == 2)
-        .then(|| rig_agent::agent::RequestPatch::new()
+        .then(|| RequestPatch::new()
             .tool_choice(rig_core::message::ToolChoice::None))
 );
 patch_hook!(
     /// A context document on every turn.
     PatchExtraContext,
-    |_turn| Some(rig_agent::agent::RequestPatch::new().context(shaping_document()))
+    |_turn| Some(RequestPatch::new().context(shaping_document()))
 );
 patch_hook!(
     /// `max_tokens: 5` on the second turn only.
     PatchMaxTokensSecond,
-    |turn| (turn == 2).then(|| rig_agent::agent::RequestPatch::new().max_tokens(5))
+    |turn| (turn == 2).then(|| RequestPatch::new().max_tokens(5))
 );
 patch_hook!(
     /// Extended thinking (and the temperature it needs) on the second turn only.
     PatchThinkingSecond,
     |turn| (turn == 2).then(|| {
-        rig_agent::agent::RequestPatch::new()
+        RequestPatch::new()
             .temperature(1.0)
             .additional_params(
                 serde_json::json!({ "thinking": { "type": "enabled", "budget_tokens": 1024 } }),
@@ -1196,19 +1192,19 @@ patch_hook!(
 patch_hook!(
     /// The pirate preamble on the second turn only.
     PatchPreambleSecond,
-    |turn| (turn == 2).then(|| rig_agent::agent::RequestPatch::new().preamble(PIRATE_PREAMBLE))
+    |turn| (turn == 2).then(|| RequestPatch::new().preamble(PIRATE_PREAMBLE))
 );
 patch_hook!(
     /// No tools advertised on the second turn.
     PatchActiveToolsNoneSecond,
     |turn| (turn == 2)
-        .then(|| rig_agent::agent::RequestPatch::new().active_tools(Vec::<String>::new()))
+        .then(|| RequestPatch::new().active_tools(Vec::<String>::new()))
 );
 patch_hook!(
     /// A prior exchange as the first turn's history.
     PatchHistoryFirst,
     |turn| (turn == 1).then(|| {
-        rig_agent::agent::RequestPatch::new().history(vec![
+        RequestPatch::new().history(vec![
             rig_core::message::Message::user("My name is Ada."),
             rig_core::message::Message::assistant("Hello, Ada."),
         ])
@@ -1221,8 +1217,8 @@ pub struct PatchThinkingSecondWith(pub fn() -> serde_json::Value);
 
 impl PatchThinkingSecondWith {
     /// Request patch produced by this hook on `turn`, if any.
-    pub fn patch(&self, turn: usize) -> Option<rig_agent::agent::RequestPatch> {
-        (turn == 2).then(|| rig_agent::agent::RequestPatch::new().additional_params((self.0)()))
+    pub fn patch(&self, turn: usize) -> Option<RequestPatch> {
+        (turn == 2).then(|| RequestPatch::new().additional_params((self.0)()))
     }
 }
 
@@ -1235,15 +1231,13 @@ impl rig_agent::agent::AgentHook for PatchThinkingSecondWith {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> rig_agent::agent::CompletionCallAction {
-        match self.patch(event.turn) {
-            Some(patch) => rig_agent::agent::CompletionCallAction::patch(patch),
-            None => rig_agent::agent::CompletionCallAction::Continue,
-        }
+    ) -> HookAction<RequestPatch> {
+        self.patch(event.turn)
+            .map_or(HookAction::Continue, HookAction::Apply)
     }
 }
 
-/// `on_model_select` → `Select("fast")` on the first turn (no model asked
+/// `on_model_select` → `HookAction::select("fast")` on the first turn (no model asked
 /// yet), `Continue` after: the reverse of `RouteAfterFirstTurn`.
 pub struct RouteOnFirstTurn;
 
@@ -1252,16 +1246,16 @@ impl rig_agent::agent::AgentHook for RouteOnFirstTurn {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ModelSelection<'_>,
-    ) -> rig_agent::agent::ModelSelectionAction {
+    ) -> HookAction<ModelRef> {
         if event.previous_model.is_none() {
-            rig_agent::agent::ModelSelectionAction::select(ROUTE)
+            HookAction::select(ROUTE)
         } else {
-            rig_agent::agent::ModelSelectionAction::continue_run()
+            HookAction::Continue
         }
     }
 }
 
-/// `on_model_select` → `Select("late")` on every turn: a route the agent
+/// `on_model_select` → `HookAction::select("late")` on every turn: a route the agent
 /// registered after build (`register_model`), which the required row does
 /// not name.
 pub struct SelectLate;
@@ -1271,8 +1265,8 @@ impl rig_agent::agent::AgentHook for SelectLate {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::ModelSelection<'_>,
-    ) -> rig_agent::agent::ModelSelectionAction {
-        rig_agent::agent::ModelSelectionAction::select(LATE_ROUTE)
+    ) -> HookAction<ModelRef> {
+        HookAction::select(LATE_ROUTE)
     }
 }
 
@@ -1297,11 +1291,11 @@ impl rig_agent::agent::AgentHook for StopAfterTurnN {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ModelTurnFinished<'_>,
-    ) -> rig_agent::agent::ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         if event.turn == self.0 {
-            rig_agent::agent::ModelTurnAction::stop(stop_after_turn_reason(self.0))
+            HookAction::stop(stop_after_turn_reason(self.0))
         } else {
-            rig_agent::agent::ModelTurnAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -1383,7 +1377,7 @@ impl rig_agent::agent::AgentHook for RerankDocs {
         &self,
         ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         let host = ctx.bind(&rerank_key()).expect("the host serves reranking");
         let query = event.prompt.rag_text().expect("a text prompt");
         let ranked = host
@@ -1391,7 +1385,7 @@ impl rig_agent::agent::AgentHook for RerankDocs {
             .await
             .expect("the host reranks");
         assert_eq!(ranked.results.len(), 2, "{ranked:?}");
-        rig_agent::agent::RunStartAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -1515,7 +1509,7 @@ impl Lookup {
     async fn nest(&self, handlers: rig_agent::handlers::Handlers, args: LookupArgs) -> String {
         match self.nesting.child {
             NestedChild::Completion => {
-                let model: rig_agent::handlers::ModelHandle =
+                let model: Handle<rig_core::completion::CompletionRequest> =
                     handlers.handle(&self.model_key).expect("the model");
                 let mut request = rig_core::completion::CompletionRequest::new(args.q.as_str())
                     .preamble(NESTED_PREAMBLE);
@@ -1547,7 +1541,7 @@ impl Lookup {
                 format!("noted:{}", ack.at)
             }
             NestedChild::Same => {
-                let handle: rig_agent::handlers::ToolHandle = handlers
+                let handle: Handle<rig_core::effect::ToolCallRequest> = handlers
                     .handle(&rig_core::effect::HandlerKey::from(NESTING_TOOL_KEY))
                     .expect("the tool's own key");
                 let call = handle.call(
@@ -1865,16 +1859,18 @@ impl rig_core::serve::Intercept for ReplaceAddResultLayer {
     }
 }
 
-/// The world a suspending layer asks.
-pub type Asks = tokio::sync::mpsc::UnboundedSender<(
-    rig_core::effect::EffectId,
-    futures::channel::oneshot::Sender<rig_core::serve::BeforeServe>,
-)>;
+/// A suspended dispatch and the channel for its decision.
+pub struct ApprovalRequest {
+    /// The dispatch awaiting approval.
+    pub id: rig_core::effect::EffectId,
+    /// Send the decision to resume the layer.
+    pub decide: futures::channel::oneshot::Sender<rig_core::serve::BeforeServe>,
+}
 
 /// An approval gate: `before` sends the dispatch to the world and waits.
 pub struct ApprovalLayer {
     /// Channel carrying approval requests and their decision senders.
-    pub asks: Asks,
+    pub asks: tokio::sync::mpsc::UnboundedSender<ApprovalRequest>,
 }
 
 impl rig_core::serve::Intercept for ApprovalLayer {
@@ -1887,7 +1883,9 @@ impl rig_core::serve::Intercept for ApprovalLayer {
         _kind: &rig_core::effect::EffectKind,
     ) -> rig_core::serve::BeforeServe {
         let (decide, decided) = futures::channel::oneshot::channel();
-        self.asks.send((id, decide)).expect("the world listens");
+        self.asks
+            .send(ApprovalRequest { id, decide })
+            .expect("the world listens");
         match decided.await {
             Ok(decision) => decision,
             Err(futures::channel::oneshot::Canceled) => {
@@ -1914,11 +1912,14 @@ pub enum Answer {
 
 /// Spawn the world: answers as `answer` says; signals `reached` when it
 /// holds an answer forever.
-pub fn spawn_world(answer: Answer, reached: std::sync::Arc<tokio::sync::Notify>) -> Asks {
-    let (asks, mut asked): (Asks, _) = tokio::sync::mpsc::unbounded_channel();
+pub fn spawn_world(
+    answer: Answer,
+    reached: std::sync::Arc<tokio::sync::Notify>,
+) -> tokio::sync::mpsc::UnboundedSender<ApprovalRequest> {
+    let (asks, mut asked) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut held = Vec::new();
-        while let Some((_, decide)) = asked.recv().await {
+        while let Some(ApprovalRequest { decide, .. }) = asked.recv().await {
             match answer {
                 Answer::Approve => {
                     let _ = decide.send(rig_core::serve::BeforeServe::Proceed);
@@ -2007,7 +2008,7 @@ impl rig_agent::agent::AgentHook for NoteDeniedAtStart {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         let host = ctx.bind(&note_key()).expect("the host serves notes");
         let report = host
             .dispatch(Note {
@@ -2021,7 +2022,7 @@ impl rig_agent::agent::AgentHook for NoteDeniedAtStart {
             "{report:?}"
         );
         assert_eq!(report.message, HOST_DENY_REASON);
-        rig_agent::agent::RunStartAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -2075,7 +2076,7 @@ pub fn add_tool_under(
         rig_core::serve::ErasedHandler::new(rig_core::serve::adapters::ToolAdapter::new(Adder));
     rig_agent::tool::server::ToolServer::new()
         .owner("golden")
-        .registered_tool(
+        .tool(
             rig_agent::tool::RegisteredTool::from_handler(layers(adder))
                 .expect("a tool-family handler"),
         )
@@ -2176,7 +2177,7 @@ impl rig_agent::agent::AgentHook for NoteUnserializableAtStart {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         let host = ctx
             .bind(&unserializable_key())
             .expect("the host serves the kind");
@@ -2185,7 +2186,7 @@ impl rig_agent::agent::AgentHook for NoteUnserializableAtStart {
             .await
             .expect_err("no wire form, no dispatch");
         assert_unserializable(&report);
-        rig_agent::agent::RunStartAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -2201,10 +2202,10 @@ impl rig_agent::agent::AgentHook for NotesAtStart {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         for n in 0..self.0 {
             take_note(ctx, &format!("start-{n}")).await;
         }
-        rig_agent::agent::RunStartAction::continue_run()
+        HookAction::Continue
     }
 }

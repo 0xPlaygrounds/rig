@@ -10,14 +10,15 @@ use std::sync::Arc;
 
 use corpus_rf_02::{ChatService, Conversations, InMemoryConversations, decode};
 use rig_agent::AgentBuilder;
+use rig_core::Model;
 use rig_core::message::Message;
-use rig_core::test_utils::{MockCompletionModel, MockTurn};
+use rig_core::test_utils::MockTurn;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let repo = Arc::new(InMemoryConversations::default());
     repo.create("welcome", "alice", "Getting started", &["onboarding"]);
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::text("Hi Alice, how can I help?"),
         MockTurn::text("Your plan renews on the 1st."),
         MockTurn::text("Glad to help."),

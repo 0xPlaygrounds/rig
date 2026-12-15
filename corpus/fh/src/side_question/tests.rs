@@ -1,8 +1,9 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::SubagentsPlugin;
+use rig_core::Model;
 use rig_core::completion::CompletionRequest;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::settings::Settings;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{app_on, calls, reply, run_until, scripted_models};
@@ -30,8 +31,8 @@ fn held_shell(_: On<ToolCalled<Command>>) {}
 /// agent, on `test/main`.
 fn start(
     store: &MemoryStore,
-    main: &MockCompletionModel,
-    side: &MockCompletionModel,
+    main: &Model<MockScript, MockRuntime>,
+    side: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     let reads = || ToolOptions {
@@ -70,7 +71,7 @@ fn start(
 
 /// Whether `agent` asked `model` `requests` times and its turn ended.
 fn idle_after(
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     requests: usize,
     agent: Entity,
 ) -> impl Fn(&World) -> bool {
@@ -129,11 +130,11 @@ fn press(app: &mut App, label: &str) {
 #[test]
 fn a_side_question_is_answered_beside_a_running_turn_and_kept_apart() {
     let store = MemoryStore::default();
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         calls("c1", "shell", serde_json::json!({ "command": "migrate" })),
         reply("Migrated."),
     ]);
-    let side = MockCompletionModel::from_stream_turns([reply("X is Y"), reply("Z is W")]);
+    let side = Model::from_stream_turns([reply("X is Y"), reply("Z is W")]);
     let (mut app, wakes, agent) = start(&store, &main, &side);
 
     // The main turn's `shell` call runs and is held open.
@@ -260,10 +261,8 @@ fn a_side_question_is_answered_beside_a_running_turn_and_kept_apart() {
 
     // Resumed, the side exchange is its own entry, and the main agent's
     // next request does not carry it.
-    let main = MockCompletionModel::from_stream_turns([reply("Next.")]);
-    let side = MockCompletionModel::from_stream_turns(Vec::<
-        Vec<rig_core::test_utils::MockStreamEvent>,
-    >::new());
+    let main = Model::from_stream_turns([reply("Next.")]);
+    let side = Model::from_stream_turns(Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new());
     let (mut app, wakes, agent) = start(&store, &main, &side);
     let kept = side_entries(app.world(), agent);
     assert_eq!(kept.first(), entry.as_ref());

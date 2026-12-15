@@ -8,7 +8,7 @@
 use rig::providers::venice;
 
 use super::super::support::with_venice_cassette;
-use rig::image_generation::ImageGenerationRequestBuilder;
+use rig::image_generation::ImageGenerationRequest;
 
 #[tokio::test]
 async fn image_generation_smoke() {
@@ -18,7 +18,7 @@ async fn image_generation_smoke() {
             let model = client.image_generation(venice::VENICE_SD35);
             let response = model
                 .call(
-                    ImageGenerationRequestBuilder::new(
+                    ImageGenerationRequest::new(
                         "A lighthouse on a rocky cliff at sunrise, clean illustrative style.",
                     )
                     .width(256)
@@ -29,8 +29,7 @@ async fn image_generation_smoke() {
                         "steps": 4,
                         "safe_mode": true,
                         "embed_exif_metadata": false,
-                    }))
-                    .build(),
+                    })),
                 )
                 .await
                 .expect("Venice image generation should succeed");

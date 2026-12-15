@@ -13,8 +13,6 @@ pub const GLM_5_2: &str = "zai-org-glm-5-2";
 pub const QWEN3_5_9B: &str = "qwen3-5-9b";
 /// `qwen3-5-397b-a17b`
 pub const QWEN3_5_397B_A17B: &str = "qwen3-5-397b-a17b";
-/// Identifier for `qwen3-235b-a22b-thinking-2507`.
-pub const QWEN3_235B_A22B_THINKING: &str = "qwen3-235b-a22b-thinking-2507";
 /// Identifier for `qwen3-vl-235b-a22b`.
 pub const QWEN3_VL_235B_A22B: &str = "qwen3-vl-235b-a22b";
 /// Identifier for `qwen3-coder-480b-a35b-instruct-turbo`.

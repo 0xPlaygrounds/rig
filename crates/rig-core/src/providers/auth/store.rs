@@ -1,10 +1,63 @@
 //! Where sign-ins keep their credentials: the [`TokenStore`] trait, an
 //! in-memory store, and the owner-only file store native targets default to.
 
-use crate::error::BoxError;
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
 use std::collections::HashMap;
+use std::error::Error;
 use std::sync::{Arc, Mutex};
+
+/// A failed [`TokenStore`] operation. The source is the original backend error.
+/// `Debug` omits the source. `Display` includes its message, so stores must
+/// keep credentials out of their error messages.
+#[derive(thiserror::Error)]
+#[error("token store failed: {0}")]
+pub struct StoreError(
+    #[cfg(not(target_family = "wasm"))]
+    #[source]
+    Box<dyn Error + Send + Sync>,
+    #[cfg(target_family = "wasm")]
+    #[source]
+    Box<dyn Error>,
+);
+
+impl StoreError {
+    /// Keeps a backend error or an already erased box without reboxing it.
+    pub fn new(
+        #[cfg(not(target_family = "wasm"))] error: impl Into<Box<dyn Error + Send + Sync>>,
+        #[cfg(target_family = "wasm")] error: impl Into<Box<dyn Error>>,
+    ) -> Self {
+        Self(error.into())
+    }
+
+    /// Borrows the backend error if it has type `E`.
+    pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> {
+        self.0.downcast_ref()
+    }
+
+    /// Recovers the original box for owned downcasting or propagation.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn into_inner(self) -> Box<dyn Error + Send + Sync> {
+        self.0
+    }
+
+    /// Recovers the original box for owned downcasting or propagation.
+    #[cfg(target_family = "wasm")]
+    pub fn into_inner(self) -> Box<dyn Error> {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreError").finish_non_exhaustive()
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(error)
+    }
+}
 
 /// Keeps the credentials a sign-in writes and refreshes, each a JSON text
 /// under a key the provider names, such as `chatgpt` or `copilot`.
@@ -31,24 +84,24 @@ use std::sync::{Arc, Mutex};
 pub trait TokenStore: WasmCompatSend + WasmCompatSync {
     /// The record kept under `key`, or `None` when there is none. An error
     /// means the store could not answer, and fails the request.
-    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>>;
+    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>>;
 
     /// Keep `record` under `key`, replacing any record there.
     fn save<'a>(
         &'a self,
         key: &'a str,
         record: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), BoxError>>;
+    ) -> WasmBoxedFuture<'a, Result<(), StoreError>>;
 
     /// Forget the record under `key`; forgetting a missing record succeeds.
-    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>>;
+    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>>;
 
     /// Hold the record under `key` until the returned [`StoreLock`] is
     /// dropped, against every other holder of it, in this process or
     /// another (such as a refresh another rig runs at the same moment). The
     /// default holds nothing: a store no other process reads needs no
     /// lock beyond the authenticator's own.
-    fn lock<'a>(&'a self, _key: &'a str) -> WasmBoxedFuture<'a, Result<StoreLock, BoxError>> {
+    fn lock<'a>(&'a self, _key: &'a str) -> WasmBoxedFuture<'a, Result<StoreLock, StoreError>> {
         Box::pin(async { Ok(StoreLock::new(())) })
     }
 }
@@ -84,7 +137,7 @@ impl std::fmt::Debug for StoreLock {
 }
 
 impl<T: TokenStore + ?Sized> TokenStore for Arc<T> {
-    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>> {
+    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
         (**self).load(key)
     }
 
@@ -92,15 +145,15 @@ impl<T: TokenStore + ?Sized> TokenStore for Arc<T> {
         &'a self,
         key: &'a str,
         record: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    ) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         (**self).save(key, record)
     }
 
-    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         (**self).delete(key)
     }
 
-    fn lock<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<StoreLock, BoxError>> {
+    fn lock<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<StoreLock, StoreError>> {
         (**self).lock(key)
     }
 }
@@ -122,7 +175,7 @@ impl MemoryTokenStore {
 }
 
 impl TokenStore for MemoryTokenStore {
-    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>> {
+    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
         Box::pin(async move { Ok(self.records().get(key).cloned()) })
     }
 
@@ -130,14 +183,14 @@ impl TokenStore for MemoryTokenStore {
         &'a self,
         key: &'a str,
         record: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    ) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             self.records().insert(key.to_owned(), record.to_owned());
             Ok(())
         })
     }
 
-    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             self.records().remove(key);
             Ok(())
@@ -190,19 +243,19 @@ impl FileTokenStore {
 
 #[cfg(not(target_family = "wasm"))]
 impl TokenStore for FileTokenStore {
-    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>> {
-        Box::pin(async move { read_private(&self.path(key)) })
+    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
+        Box::pin(async move { read_private(&self.path(key)).map_err(StoreError::new) })
     }
 
     fn save<'a>(
         &'a self,
         key: &'a str,
         record: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    ) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         Box::pin(async move { Ok(write_private(&self.path(key), record.as_bytes())?) })
     }
 
-    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let path = self.path(key);
             match std::fs::remove_file(&path) {
@@ -218,7 +271,7 @@ impl TokenStore for FileTokenStore {
     /// [`with_lock_wait`](FileTokenStore::with_lock_wait) set another wait,
     /// then refusing with [`FileStoreError::Busy`]. A process that dies lets
     /// go of it.
-    fn lock<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<StoreLock, BoxError>> {
+    fn lock<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<StoreLock, StoreError>> {
         Box::pin(async move {
             let path = self.dir.join(format!("{key}.lock"));
             create_private_dir(&path)?;
@@ -237,11 +290,10 @@ impl TokenStore for FileTokenStore {
                         crate::wasm_compat::sleep(std::time::Duration::from_millis(50)).await;
                     }
                     Err(std::fs::TryLockError::WouldBlock) => {
-                        return Err(FileStoreError::Busy {
+                        return Err(StoreError::new(FileStoreError::Busy {
                             path,
                             waited: self.lock_wait,
-                        }
-                        .into());
+                        }));
                     }
                     Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
                 }
@@ -302,7 +354,9 @@ const RECORD_LIMIT: u64 = 64 * 1024;
 /// with the unfollowed path's, and on Windows the open does not follow a
 /// link.
 #[cfg(not(target_family = "wasm"))]
-fn read_private(path: &std::path::Path) -> Result<Option<String>, BoxError> {
+fn read_private(
+    path: &std::path::Path,
+) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
     use std::io::Read;
 
     let not_a_file = || FileStoreError::NotAFile {
@@ -431,7 +485,7 @@ pub(crate) async fn load_record<T: Default + serde::de::DeserializeOwned>(
     store: &dyn TokenStore,
     key: &str,
 ) -> Result<T, super::AuthError> {
-    match store.load(key).await.map_err(super::AuthError::Store)? {
+    match store.load(key).await? {
         Some(record) => Ok(serde_json::from_str(&record)?),
         None => Ok(T::default()),
     }
@@ -444,10 +498,8 @@ pub(crate) async fn save_record<T: serde::Serialize>(
     record: &T,
 ) -> Result<(), super::AuthError> {
     let text = serde_json::to_string_pretty(record)?;
-    store
-        .save(key, &text)
-        .await
-        .map_err(super::AuthError::Store)
+    store.save(key, &text).await?;
+    Ok(())
 }
 
 #[cfg(test)]

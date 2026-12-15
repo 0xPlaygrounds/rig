@@ -47,7 +47,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::error::{BevyError, ErrorContext, ErrorHandler, FallbackErrorHandler};
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
-use bevy_ecs::query::QueryData;
+use bevy_ecs::query::{ArchetypeFilter, QueryData, QueryFilter};
 use bevy_ecs::schedule::{InternedSystemSet, LogLevel, ScheduleBuildSettings, ScheduleLabel};
 use bevy_ecs::world::DeferredWorld;
 use bevy_log::tracing::Instrument;
@@ -66,15 +66,15 @@ use rig_core::{millis, now_ms};
 use web_time::SystemTime;
 
 use super::agent::{AgentId, CallOf, Calls, Conversation, Notice, Turn, TurnOf, TurnOutcome};
-use super::effects::{Effects, Handler, Ran};
+use super::effects::{Effects, Handler, HandlerOutput};
 use super::fork::{Forking, make_forks};
 use super::inbox::{Inboxes, Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
 use super::requests::RequestOf;
-use super::restore::{Interrupted, answer_interrupted, mark_started, stop_restored};
+use super::restore::{Interrupted, answer_interrupted, mark_call, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
 use super::tasks::{Running, Wake, drain_or_drop, finish};
 use super::tools::{
-    CallHandler, Footprint, InReply, ToolRequest, ToolStart, ToolStarts, complete_calls,
+    CallHandler, Footprint, InReply, Serves, ToolRequest, ToolStarts, complete_calls,
     compute_footprints, refuse_calls,
 };
 use super::turn::{
@@ -667,60 +667,99 @@ pub struct EffectRecorded(pub EffectRecord);
 #[reflect(Component, Default)]
 pub struct Waiting;
 
-/// Effects about to start: admitted, not waiting, not started, unanswered,
-/// unheld, not superseded and not a restored call the kernel answers
-/// ([`Interrupted`]). A gate's filter.
-pub type ReadyToStart = (
-    With<Admitted>,
-    Without<Waiting>,
-    Without<Started>,
-    Without<Outcome>,
-    Without<Holds>,
-    Without<Settled>,
-    Without<SupersededBy>,
-    Without<Interrupted>,
-);
+/// Calls eligible for a gate decision, including the kernel's fallbacks
+/// for interrupted and waiting calls.
+#[derive(QueryFilter)]
+pub(crate) struct PendingDecision {
+    _admitted: With<Admitted>,
+    _started: Without<Started>,
+    _outcome: Without<Outcome>,
+    _holds: Without<Holds>,
+    _settled: Without<Settled>,
+}
 
-/// Answered effects nothing holds, not settled yet. A reviewer's filter;
+/// A gate's filter. Matches [`Admitted`] effects without [`Waiting`],
+/// [`Started`], [`Outcome`], [`Holds`], [`Settled`], [`SupersededBy`] or
+/// [`Interrupted`].
+#[derive(QueryFilter)]
+pub struct ReadyToStart {
+    _pending: PendingDecision,
+    _waiting: Without<Waiting>,
+    _superseded_by: Without<SupersededBy>,
+    _interrupted: Without<Interrupted>,
+}
+
+/// A reviewer's filter. Matches [`Outcome`] without [`Holds`] or [`Settled`];
 /// it matches on every pass until Commit settles the effect, so a reviewer
 /// edits once, keeping a marker on what it edited.
-pub type ReadyToSettle = (With<Outcome>, Without<Holds>, Without<Settled>);
+#[derive(QueryFilter)]
+pub struct ReadyToSettle {
+    _outcome: With<Outcome>,
+    _holds: Without<Holds>,
+    _settled: Without<Settled>,
+}
 
-/// Tool calls ([`ToolRequest`]), so Bevy can see they are no other kind of
-/// effect: two queries of different kinds never conflict. Two queries in
-/// one system that write the same component must rule each other out like
-/// this, or the system panics when it is initialized.
-pub type ToolCalls = (
-    With<ToolRequest>,
-    Without<ModelRequest>,
-    Without<Incoming>,
-    Without<EffectRequest>,
-);
+/// Matches [`ToolRequest`] without [`ModelRequest`], [`Incoming`] or
+/// [`EffectRequest`]. These exclusions let Bevy prove that queries for
+/// different kinds of effects can write the same component in one system.
+#[derive(QueryFilter)]
+pub struct ToolCalls {
+    _tool_request: With<ToolRequest>,
+    _model_request: Without<ModelRequest>,
+    _incoming: Without<Incoming>,
+    _effect_request: Without<EffectRequest>,
+}
 
-/// Model calls whose request is built ([`ModelRequest`]).
-pub type ModelCalls = (
-    With<ModelRequest>,
-    Without<ToolRequest>,
-    Without<Incoming>,
-    Without<EffectRequest>,
-);
+/// Model calls whose request is built. Matches [`ModelRequest`] without
+/// [`ToolRequest`], [`Incoming`] or [`EffectRequest`].
+#[derive(QueryFilter)]
+pub struct ModelCalls {
+    _model_request: With<ModelRequest>,
+    _tool_request: Without<ToolRequest>,
+    _incoming: Without<Incoming>,
+    _effect_request: Without<EffectRequest>,
+}
 
-/// Messages on their way to an agent ([`Incoming`]).
-pub type IncomingMessages = (
-    With<Incoming>,
-    Without<ToolRequest>,
-    Without<ModelRequest>,
-    Without<EffectRequest>,
-);
+/// Messages on their way to an agent. Matches [`Incoming`] without
+/// [`ToolRequest`], [`ModelRequest`] or [`EffectRequest`].
+#[derive(QueryFilter)]
+pub struct IncomingMessages {
+    _incoming: With<Incoming>,
+    _tool_request: Without<ToolRequest>,
+    _model_request: Without<ModelRequest>,
+    _effect_request: Without<EffectRequest>,
+}
 
-/// Plugins' own effects ([`EffectRequest`]), such as a question. A system
-/// over one of them names its marker too, such as `With<Ask>`.
-pub type PluginEffects = (
-    With<EffectRequest>,
-    Without<ToolRequest>,
-    Without<ModelRequest>,
-    Without<Incoming>,
-);
+/// Plugins' own effects. Matches [`EffectRequest`] without [`ToolRequest`],
+/// [`ModelRequest`] or [`Incoming`]. A system for one kind of plugin effect
+/// also names its marker, such as `With<Ask>`.
+#[derive(QueryFilter)]
+pub struct PluginEffects {
+    _effect_request: With<EffectRequest>,
+    _tool_request: Without<ToolRequest>,
+    _model_request: Without<ModelRequest>,
+    _incoming: Without<Incoming>,
+}
+
+// Deriving QueryFilter computes IS_ARCHETYPAL but does not implement the
+// marker Bevy requires for exact iterator lengths. Check its precondition.
+const _: () = {
+    assert!(ReadyToStart::IS_ARCHETYPAL);
+    assert!(ReadyToSettle::IS_ARCHETYPAL);
+    assert!(ToolCalls::IS_ARCHETYPAL);
+    assert!(ModelCalls::IS_ARCHETYPAL);
+    assert!(IncomingMessages::IS_ARCHETYPAL);
+    assert!(PluginEffects::IS_ARCHETYPAL);
+    assert!(Due::IS_ARCHETYPAL);
+};
+
+impl ArchetypeFilter for ReadyToStart {}
+impl ArchetypeFilter for ReadyToSettle {}
+impl ArchetypeFilter for ToolCalls {}
+impl ArchetypeFilter for ModelCalls {}
+impl ArchetypeFilter for IncomingMessages {}
+impl ArchetypeFilter for PluginEffects {}
+impl ArchetypeFilter for Due {}
 
 /// How many passes a frame runs at most.
 const MAX_PASSES: usize = 16;
@@ -926,14 +965,15 @@ fn save_in_pass(world: &mut World) {
     if let Some(agent) = save_now(world)
         && let Some(mut passes) = world.get_resource_mut::<Passes>()
     {
-        saved_some(&mut passes, agent);
+        passes.moved::<Conversation>(agent);
     }
 }
 
-/// Counts the save of `agent`'s conversation as a move.
-fn saved_some(passes: &mut Passes, agent: Entity) {
-    passes.moved = passes.moved.wrapping_add(1);
-    passes.last = Some((std::any::type_name::<Conversation>(), agent));
+impl Passes {
+    fn moved<C: Component>(&mut self, entity: Entity) {
+        self.moved = self.moved.wrapping_add(1);
+        self.last = Some((std::any::type_name::<C>(), entity));
+    }
 }
 
 /// The marker system that opens `stage`.
@@ -1098,8 +1138,7 @@ fn closed(passes: &mut Passes, failure: Failure, what: &str) -> Option<Notice> {
 /// Counts a move of a stage entity, by the component `C`.
 pub(crate) fn moved<C: Component>(mut world: DeferredWorld, context: HookContext) {
     if let Some(mut passes) = world.get_resource_mut::<Passes>() {
-        passes.moved = passes.moved.wrapping_add(1);
-        passes.last = Some((std::any::type_name::<C>(), context.entity));
+        passes.moved::<C>(context.entity);
     }
 }
 
@@ -1197,23 +1236,19 @@ fn apply_decisions(
         .collect();
     decided.sort_unstable();
     for (_, entity) in decided {
-        commands.queue(move |world: &mut World| apply_decision(world, entity));
+        commands.entity(entity).queue_silenced(apply_decision);
     }
 }
 
-/// Applies `entity`'s decision as its [`Outcome`] at once, as Start
-/// would, unless it was answered, settled, or nobody decided it.
-pub(crate) fn apply_decision(world: &mut World, entity: Entity) {
-    let Ok(mut effect) = world.get_entity_mut(entity) else {
-        return;
-    };
-    if effect.contains::<Settled>() {
+/// Applies the effect's decision unless it was answered or settled meanwhile.
+pub(crate) fn apply_decision(mut effect: EntityWorldMut) {
+    if effect.contains::<Settled>() || effect.contains::<Outcome>() {
         return;
     }
     let decided = effect
         .get::<Decision>()
         .and_then(|decision| decision.0.clone());
-    let Some((outcome, by)) = decided.filter(|_| !effect.contains::<Outcome>()) else {
+    let Some((outcome, by)) = decided else {
         return;
     };
     if let Some(mut record) = effect.get_mut::<Effect>() {
@@ -1254,16 +1289,6 @@ fn answer_unprepared(
     notices.write_batch(closed(&mut passes, failure, what));
 }
 
-/// The agents' conversations as Start marks calls on them, and saves them.
-type Saving<'w, 's> = ParamSet<
-    'w,
-    's,
-    (
-        Drain<'static, 'static>,
-        Query<'static, 'static, &'static mut Conversation>,
-    ),
->;
-
 /// Starts every admitted, unheld, unanswered, undecided effect, unless a
 /// Gate system failed this pass: an effect request with a handler is
 /// dispatched on the kernel's recorded path, a model call and a tool call
@@ -1274,13 +1299,14 @@ fn start(
     agents: Query<&AgentId>,
     (turns, replies, inboxes): (
         Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
-        Query<ReplyCall>,
+        Query<ReplyCall, With<Decision>>,
         Inboxes,
     ),
     tools: ToolStarts,
     effects: Res<Effects>,
     wake: Res<Wake>,
-    (log, mut saving): (Res<SessionLog>, Saving),
+    log: Res<SessionLog>,
+    mut saving: ParamSet<(Drain, Query<&mut Conversation>)>,
     mut passes: ResMut<Passes>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -1300,18 +1326,20 @@ fn start(
     let mut ready: Vec<_> = ready
         .iter_mut()
         .filter(|item| {
-            let turn = item.of.and_then(|of| turns.get(of.0).ok());
-            let stopping = turn
-                .and_then(|(_, _, _, ending)| ending)
-                .is_some_and(TurnOutcome::is_stopping);
+            if item.message || item.decision.is_decided() {
+                return false;
+            }
+            let Some((&TurnOf(agent), state, calls, ending)) =
+                item.of.and_then(|of| turns.get(of.0).ok())
+            else {
+                return true;
+            };
             let steered = item.tool.is_some()
-                && turn.is_some_and(|(&TurnOf(agent), state, calls, _)| {
-                    state.reply.is_some_and(|reply| {
-                        inboxes.user_steering(agent)
-                            && is_reply_call(item.entity, reply, calls, &replies)
-                    })
+                && state.reply.is_some_and(|reply| {
+                    inboxes.user_steering(agent)
+                        && is_reply_call(item.entity, reply, calls, &replies)
                 });
-            !item.message && !item.decision.is_decided() && !stopping && !steered
+            !steered && !ending.is_some_and(TurnOutcome::is_stopping)
         })
         .collect();
     ready.sort_unstable_by_key(|item| item.effect.id());
@@ -1321,21 +1349,22 @@ fn start(
     // effect starts: a restart could not tell that it may have run. An
     // effect of no reply has no place to mark, but it too waits for that
     // write.
-    let changing: Vec<_> = (ready.iter())
+    let mut changing = ready
+        .iter()
         .filter(|item| changes(item.tool.is_some(), item.footprint))
-        .collect();
+        .peekable();
     let mut unsaved = None;
-    if !changing.is_empty() {
+    if changing.peek().is_some() {
         let mut conversations = saving.p1();
         for item in changing {
             if let (Some(agent), Some(tool), Some(at)) = (item.agent, item.tool, item.in_reply)
                 && let Ok(mut conversation) = conversations.get_mut(agent.0)
             {
-                mark_started(&mut conversation, (&tool.call.id, at.at()));
+                mark_call(&mut conversation, (&tool.call.id, at.at()), None);
             }
         }
         if let Some(agent) = saving.p0().save() {
-            saved_some(&mut passes, agent);
+            passes.moved::<Conversation>(agent);
         }
         unsaved = log.flush().err().map(|failure| {
             let why = format!(
@@ -1402,9 +1431,14 @@ fn start(
                 _,
             ) => (handler.clone(), kind.clone()),
             (_, Some(ToolRequest { call })) => {
-                match tools.start(call, item.handler, agent, item.from_caller) {
-                    ToolStart::Run(handler, kind) => (handler, kind),
-                    ToolStart::Open(open, tool) => {
+                // Recheck access at Start, even for a handler replaced in Prepare.
+                match (tools.tool(call, agent, item.from_caller), item.handler) {
+                    (Ok(_), Some(CallHandler(handler)))
+                    | (Ok((_, Serves::Handler(handler))), None) => {
+                        (handler.clone(), EffectKind::from(call))
+                    }
+                    (Ok((tool, Serves::Open(open))), None) => {
+                        let open = *open;
                         commands.queue(move |world: &mut World| {
                             if let Err(report) = open(world, tool, entity, Started { at })
                                 && let Ok(mut call) = world.get_entity_mut(entity)
@@ -1414,7 +1448,7 @@ fn start(
                         });
                         continue;
                     }
-                    ToolStart::Refused(report) => {
+                    (Err((report, _)), _) => {
                         started.try_insert_if_new(Outcome(Err(report)));
                         continue;
                     }
@@ -1455,14 +1489,14 @@ fn changes(tool: bool, footprint: Option<&Footprint>) -> bool {
 
 /// Puts what a handler's run left on its effect, unless it was answered
 /// meanwhile: what a tool published, then the outcome.
-fn answer(mut entity: EntityWorldMut, (outcome, published): Ran) {
+fn answer(mut entity: EntityWorldMut, output: HandlerOutput) {
     if entity.contains::<Outcome>() {
         return;
     }
-    if let Some(published) = published {
+    if let Some(published) = output.published {
         entity.insert(Published(published));
     }
-    entity.insert(Outcome(outcome));
+    entity.insert(Outcome(output.outcome));
 }
 
 /// An effect as Start finds it.
@@ -1491,11 +1525,12 @@ fn effect_pool() -> &'static AsyncComputeTaskPool {
 }
 
 /// The effects Commit settles: answered and unheld, or superseded.
-type Due = (
-    With<Effect>,
-    Without<Settled>,
-    Or<((With<Outcome>, Without<Holds>), With<SupersededBy>)>,
-);
+#[derive(QueryFilter)]
+struct Due {
+    _effect: With<Effect>,
+    _settled: Without<Settled>,
+    _answered_or_superseded: Or<((With<Outcome>, Without<Holds>), With<SupersededBy>)>,
+}
 
 /// Settles the answered effects nothing holds, and the superseded ones, in
 /// id order, unless a Review system failed this pass: cancels a handler
@@ -1506,21 +1541,19 @@ fn settle(
     due: &mut QueryState<(Entity, &Effect), Due>,
     live: &mut QueryState<&Effect, Without<Settled>>,
 ) {
-    let mut settling: Vec<(EffectId, Entity)> = due
-        .iter(world)
-        .map(|(entity, effect)| (effect.id, entity))
-        .collect();
     if let Some(failure) = failed_in(Stage::Review) {
-        let what = "nothing settled this pass";
-        let notice = world
-            .get_resource_mut::<Passes>()
-            .filter(|_| !settling.is_empty())
-            .and_then(|mut passes| closed(&mut passes, failure, what));
-        if let Some(notice) = notice {
+        if due.iter(world).next().is_some()
+            && let Some(mut passes) = world.get_resource_mut::<Passes>()
+            && let Some(notice) = closed(&mut passes, failure, "nothing settled this pass")
+        {
             world.write_message(notice);
         }
         return;
     }
+    let mut settling: Vec<_> = due
+        .iter(world)
+        .map(|(entity, effect)| (effect.id, entity))
+        .collect();
     settling.sort_unstable();
     for (_, entity) in settling {
         let superseded = world.get::<SupersededBy>(entity).is_some();
@@ -1585,15 +1618,13 @@ pub(crate) fn release(commands: &mut Commands, holds: Option<&Holds>) {
 /// it is answered with its [`IfStopped`], else `why`, unless it has an
 /// answer, its work is cancelled for `reason`, and its record is written.
 pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str, reason: CancelReason) {
-    let unsettled = world
-        .get_entity(entity)
-        .is_ok_and(|effect| effect.contains::<Effect>() && !effect.contains::<Settled>());
-    if !unsettled {
+    let Ok(mut effect) = world.get_entity_mut(entity) else {
+        return;
+    };
+    if !effect.contains::<Effect>() || effect.contains::<Settled>() {
         return;
     }
-    if let Ok(mut effect) = world.get_entity_mut(entity) {
-        effect.despawn_related::<Holds>();
-    }
+    effect.despawn_related::<Holds>();
     let Ok(mut effect) = world.get_entity_mut(entity) else {
         return;
     };
@@ -1634,84 +1665,86 @@ fn assemble(
     disposition: Option<Disposition>,
 ) -> Option<EffectRecord> {
     let buffer = world.get_resource::<Effects>()?.buffer();
-    let effect = world.get::<Effect>(entity)?;
-    let current = world
-        .get::<Outcome>(entity)
-        .map(|outcome| outcome.0.clone());
+    let entity = world.get_entity(entity).ok()?;
+    let effect = entity.get::<Effect>()?;
+    let current = entity.get::<Outcome>().map(|outcome| &outcome.0);
     // Applied, an outcome's ticks are equal; a review moves only `changed`.
-    let reviewed = world
-        .get_entity(entity)
-        .ok()
-        .and_then(|entity| entity.get_change_ticks::<Outcome>())
+    let reviewed = entity
+        .get_change_ticks::<Outcome>()
         .is_some_and(|ticks| ticks.changed != ticks.added);
-    let (outcome, reviewed) = match (reviewed, &effect.first_answer, current) {
-        (true, Some((_, raw)), current) => (Some(raw.clone()), current),
-        (_, _, current) => (current, None),
+    let (raw, reviewed) = match (&effect.first_answer, reviewed) {
+        (Some((_, raw)), true) => (Some(raw), current.cloned()),
+        _ => (current, None),
     };
     let answered = effect.first_answer.as_ref().map(|(how, _)| *how);
     let disposition = disposition
-        .or(answered.filter(|_| outcome.is_some()))
+        .or(answered.filter(|_| raw.is_some()))
         .unwrap_or(Disposition::Cancelled);
-    let outcome = outcome.unwrap_or_else(|| match disposition {
-        Disposition::Superseded => Err(ErrorReport::new(
-            ErrorKind::Cancelled,
-            "superseded before it was answered",
-        )),
-        _ => Err(cancelled()),
-    });
+    // A completed dispatch already owns its raw outcome in the buffer.
+    let outcome = || {
+        raw.cloned().unwrap_or_else(|| match disposition {
+            Disposition::Superseded => Err(ErrorReport::new(
+                ErrorKind::Cancelled,
+                "superseded before it was answered",
+            )),
+            _ => Err(cancelled()),
+        })
+    };
     let id = effect.id;
     let handled = buffer.take(id).or_else(|| {
         // Still in flight: its answer came from elsewhere, or none did.
-        buffer.contains(id).then(|| {
-            buffer.resolve(id, outcome.clone());
-            buffer.take(id)
-        })?
+        if !buffer.contains(id) {
+            return None;
+        }
+        buffer.resolve(id, outcome());
+        buffer.take(id)
     });
     let mut record = match handled {
         Some(mut record) => {
             if disposition != Disposition::Ran {
-                record.outcome = outcome;
+                record.outcome = outcome();
             }
             record
         }
         None => {
-            let (key, kind) = kind_of(world, entity)?;
+            let (key, kind) = kind_of(&entity)?;
+            let agent = entity
+                .get::<ForAgent>()
+                .and_then(|agent| world.get::<AgentId>(agent.0));
             EffectRecord {
-                published: world
-                    .get::<Published>(entity)
+                published: entity
+                    .get::<Published>()
                     .map(|published| published.0.clone()),
                 parent: effect.parent,
-                scope: scope_of(world, entity),
+                scope: agent.map(|id| Arc::from(id.0.as_str())),
                 purpose: effect.purpose.clone(),
-                started_ms: world
-                    .get::<Started>(entity)
-                    .map(|started| millis(started.at)),
+                started_ms: entity.get::<Started>().map(|started| millis(started.at)),
                 finished_ms: Some(now_ms()),
-                ..EffectRecord::new(id, key, kind, outcome)
+                ..EffectRecord::new(id, key, kind, outcome())
             }
         }
     };
     record.reviewed = reviewed;
     record.disposition = disposition;
     record.decided_by.clone_from(&effect.decided_by);
-    record.turn = world
-        .get::<CallOf>(entity)
+    record.turn = entity
+        .get::<CallOf>()
         .and_then(|call| world.get::<Turn>(call.0))
         .map(|turn| turn.index);
-    record.call = world.get::<InReply>(entity).map(InReply::at);
+    record.call = entity.get::<InReply>().map(InReply::at);
     Some(record)
 }
 
 /// The handler key and kind of an effect the kernel knows.
-fn kind_of(world: &World, entity: Entity) -> Option<(HandlerKey, EffectKind)> {
-    if let Some(ToolRequest { call }) = world.get::<ToolRequest>(entity) {
+fn kind_of(entity: &EntityRef) -> Option<(HandlerKey, EffectKind)> {
+    if let Some(ToolRequest { call }) = entity.get::<ToolRequest>() {
         let name = call.function.name.as_str();
-        let key = world
-            .get::<CallHandler>(entity)
+        let key = entity
+            .get::<CallHandler>()
             .map_or_else(|| tool_key(name), |handler| handler.0.0.key().clone());
         return Some((key, EffectKind::from(call)));
     }
-    if let Some(model) = world.get::<ModelRequest>(entity) {
+    if let Some(model) = entity.get::<ModelRequest>() {
         let key = model.connection.as_ref().map_or_else(
             || HandlerKey::new("completion"),
             |connection| connection.handler.0.key().clone(),
@@ -1722,10 +1755,10 @@ fn kind_of(world: &World, entity: Entity) -> Option<(HandlerKey, EffectKind)> {
         };
         return Some((key, kind));
     }
-    if let Some(message) = world.get::<Incoming>(entity) {
+    if let Some(message) = entity.get::<Incoming>() {
         return Some(message_kind(message));
     }
-    let request = world.get::<EffectRequest>(entity)?;
+    let request = entity.get::<EffectRequest>()?;
     let key = match &request.handler {
         Some(handler) => handler.0.key().clone(),
         None => match &request.kind {
@@ -1734,14 +1767,6 @@ fn kind_of(world: &World, entity: Entity) -> Option<(HandlerKey, EffectKind)> {
         },
     };
     Some((key, request.kind.clone()))
-}
-
-/// The stable id of the agent the effect works for.
-fn scope_of(world: &World, entity: Entity) -> Option<Arc<str>> {
-    let agent = world.get::<ForAgent>(entity)?.0;
-    world
-        .get::<AgentId>(agent)
-        .map(|id| Arc::from(id.0.as_str()))
 }
 
 #[cfg(test)]

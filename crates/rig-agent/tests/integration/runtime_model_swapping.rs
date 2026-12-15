@@ -2,7 +2,6 @@
 
 use std::{
     collections::VecDeque,
-    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -13,20 +12,20 @@ use futures::{StreamExt, stream};
 use rig_agent::{
     Agent, AgentBuilder, ModelRef,
     agent::{
-        AgentHook, AgentRunner, CompletionCallAction, HookContext, InvalidToolCallAction,
-        ModelSelection, ModelSelectionAction, ModelTurnAction, ModelTurnFinished, RequestPatch,
-        StreamingResult,
+        AgentHook, HookAction, HookContext, InvalidToolCallAction, ModelSelection,
+        ModelTurnFinished, MultiTurnStreamItem, RequestPatch, RetryRequest, Running,
     },
     completion::{
         CompletionRequest, CompletionResponse, Message, PromptError, ProviderCapabilities, Usage,
     },
-    extractor::{Extractor, ExtractorBuilder},
+    extractor::Extractor,
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
 use rig_core::error::ProviderError;
 use rig_core::operation::Finish;
 use rig_core::test_utils::{MockFrame, MockScript, MockStreamEvent};
+use rig_core::wasm_compat::WasmBoxedStream;
 use rig_core::wire::{Capabilities, Mode};
 use rig_core::{
     error::ErrorKind,
@@ -39,13 +38,13 @@ struct SelectWith<F>(F);
 
 impl<F> AgentHook for SelectWith<F>
 where
-    F: for<'a> Fn(&HookContext, ModelSelection<'a>) -> ModelSelectionAction + Send + Sync,
+    F: for<'a> Fn(&HookContext, ModelSelection<'a>) -> HookAction<ModelRef> + Send + Sync,
 {
     fn on_model_select(
         &self,
         context: &HookContext,
         event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
+    ) -> HookAction<ModelRef> {
         (self.0)(context, event)
     }
 }
@@ -240,37 +239,11 @@ fn stream_from_script(
     Ok(events)
 }
 
-type FakeReply = Pin<Box<dyn Future<Output = Opened<MockFrame>> + Send>>;
-type FakeSend = dyn Fn(CompletionRequest, Mode) -> Result<FakeReply, ProviderError> + Send + Sync;
-
-/// A test completion runtime: `send` answers each attempt. It is the
-/// transport of a scripted completion wire.
+/// The transport of a scripted completion wire.
 #[derive(Clone)]
 struct Fake {
-    send: Arc<FakeSend>,
-    /// The script a scripted model answers from.
-    script: Option<Arc<Script>>,
+    script: Arc<Script>,
 }
-
-impl Fake {
-    fn model(
-        provider: &'static str,
-        send: impl Fn(CompletionRequest, Mode) -> Result<FakeReply, ProviderError>
-        + Send
-        + Sync
-        + 'static,
-    ) -> FakeModel {
-        Model::new(
-            wire(provider, false),
-            Self {
-                send: Arc::new(send),
-                script: None,
-            },
-        )
-    }
-}
-
-type FakeModel = Model<MockScript, Fake>;
 
 /// The scripted completion wire of `provider`.
 fn wire(provider: &'static str, composes_native_output_with_tools: bool) -> MockScript {
@@ -281,10 +254,10 @@ fn wire(provider: &'static str, composes_native_output_with_tools: bool) -> Mock
 }
 
 /// A reply of `events`, ready at once.
-fn replied(events: Vec<MockStreamEvent>) -> FakeReply {
-    Box::pin(std::future::ready(Opened::new(stream::iter(
+fn replied(events: Vec<MockStreamEvent>) -> Opened<MockFrame> {
+    Opened::new(stream::iter(
         events.into_iter().map(|event| Ok(MockFrame::Event(event))),
-    ))))
+    ))
 }
 
 /// A whole `response`, its `raw` the reply's document.
@@ -295,33 +268,28 @@ fn answered(response: CompletionResponse) -> Opened<MockFrame> {
 
 impl Transport<MockScript> for Fake {
     fn send(&self, request: CompletionRequest, exchange: Exchange) -> Opening<MockFrame> {
-        match (self.send)(request, exchange.mode) {
-            Ok(reply) => Opening::new(async move { Ok(reply.await) }),
-            Err(error) => Opening::failed(error),
-        }
+        let reply = match exchange.mode {
+            Mode::Unary => completion_from_script(&self.script, request).map(answered),
+            Mode::Streaming => stream_from_script(&self.script, request).map(replied),
+        };
+        Opening::new(std::future::ready(reply))
     }
 }
 
 /// The script `model` answers from.
-fn script_of(model: &FakeModel) -> Arc<Script> {
-    Arc::clone(model.transport.script.as_ref().expect("a scripted model"))
+fn script_of(model: &Model<MockScript, Fake>) -> Arc<Script> {
+    Arc::clone(&model.transport.script)
 }
 
 /// A model answering from `script`.
-fn scripted(script: Arc<Script>) -> FakeModel {
-    let composes = script.composes_native_output_with_tools;
-    let kept = Arc::clone(&script);
-    let mut model = Fake::model(script.provider, move |request, mode| match mode {
-        Mode::Unary => completion_from_script(&script, request)
-            .map(|response| Box::pin(std::future::ready(answered(response))) as FakeReply),
-        Mode::Streaming => stream_from_script(&script, request).map(replied),
-    });
-    model.wire = wire(kept.provider, composes);
-    model.transport.script = Some(kept);
-    model
+fn scripted(script: Arc<Script>) -> Model<MockScript, Fake> {
+    Model::new(
+        wire(script.provider, script.composes_native_output_with_tools),
+        Fake { script },
+    )
 }
 
-fn alpha_static(text: &str) -> FakeModel {
+fn alpha_static(text: &str) -> Model<MockScript, Fake> {
     scripted(Script::new(
         "alpha",
         [],
@@ -329,7 +297,7 @@ fn alpha_static(text: &str) -> FakeModel {
     ))
 }
 
-fn beta_static(text: &str) -> FakeModel {
+fn beta_static(text: &str) -> Model<MockScript, Fake> {
     scripted(Script::new("beta", [], Turn::text(text, 2, "beta-message")))
 }
 
@@ -340,9 +308,9 @@ struct ExtractedValue {
 
 fn assert_agent(_: Agent) {}
 fn assert_builder(_: AgentBuilder) {}
-fn assert_prompt_request(_: AgentRunner) {}
+fn assert_prompt_request(_: AgentBuilder<Running>) {}
 fn assert_extractor(_: Extractor<ExtractedValue>) {}
-fn assert_agent_stream(_: StreamingResult) {}
+fn assert_agent_stream(_: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>) {}
 
 #[tokio::test]
 async fn downstream_models_keep_typed_low_level_apis_and_share_a_concrete_agent_type() {
@@ -357,7 +325,7 @@ async fn downstream_models_keep_typed_low_level_apis_and_share_a_concrete_agent_
     assert_agent(alpha_agent.clone());
     assert_builder(AgentBuilder::new(alpha.clone()));
     assert_prompt_request(alpha_agent.prompt("typed request"));
-    assert_extractor(ExtractorBuilder::<ExtractedValue>::new(alpha.clone()).build());
+    assert_extractor(AgentBuilder::new(alpha.clone()).extractor::<ExtractedValue>());
     assert_agent_stream(alpha_agent.prompt("stream type").stream());
 
     let unary = alpha
@@ -392,12 +360,12 @@ async fn downstream_models_keep_typed_low_level_apis_and_share_a_concrete_agent_
         usage: usage(3),
         message_id: "extract-message".to_owned(),
     };
-    let extracted = ExtractorBuilder::<ExtractedValue>::new(scripted(Script::new(
+    let extracted = AgentBuilder::new(scripted(Script::new(
         "extractor",
         [extraction_turn.clone()],
         extraction_turn,
     )))
-    .build()
+    .extractor::<ExtractedValue>()
     .extract("extract a value")
     .await
     .expect("custom model extraction");
@@ -508,7 +476,7 @@ async fn replacement_and_override_scopes_have_value_semantics() {
                             Some(event.default_model.to_string()),
                             Some(event.selected_model.to_string()),
                         ));
-                    ModelSelectionAction::select("beta")
+                    HookAction::select("beta")
                 }
             ))
             .await
@@ -562,11 +530,11 @@ impl AgentHook for RetryFirst {
         &self,
         _context: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-            ModelTurnAction::repeat()
+            HookAction::repeat()
         } else {
-            ModelTurnAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -594,7 +562,7 @@ async fn retries_reenter_selection_without_leaking_rejected_turn_state() {
                         .map(ModelRef::as_str)
                         .map(str::to_owned),
                 ));
-                ModelSelectionAction::select(if context.turn() == 1 { "alpha" } else { "beta" })
+                HookAction::select(if context.turn() == 1 { "alpha" } else { "beta" })
             },
         ))
         .await
@@ -645,11 +613,9 @@ impl AgentHook for RetryInvalidTool {
 
 /// Records what every selection event observed: (turn, previous_model label,
 /// merged-patch temperature, merged-patch preamble).
-type SelectionObservations = Arc<Mutex<Vec<(usize, Option<String>, Option<f64>, Option<String>)>>>;
-
 fn observing_selector(
-    observations: SelectionObservations,
-) -> SelectWith<impl for<'a> Fn(&HookContext, ModelSelection<'a>) -> ModelSelectionAction> {
+    observations: Arc<Mutex<Vec<(usize, Option<String>, Option<f64>, Option<String>)>>>,
+) -> SelectWith<impl for<'a> Fn(&HookContext, ModelSelection<'a>) -> HookAction<ModelRef>> {
     SelectWith(move |context: &HookContext, event: ModelSelection<'_>| {
         observations.lock().expect("observation lock").push((
             context.turn(),
@@ -660,13 +626,15 @@ fn observing_selector(
             event.request_patch.and_then(|patch| patch.temperature),
             event.request_patch.and_then(|patch| patch.preamble.clone()),
         ));
-        ModelSelectionAction::continue_run()
+        HookAction::Continue
     })
 }
 
 /// Drive a streaming run to its terminal item, returning the first error if
 /// the stream yields one.
-async fn drain_stream(mut stream: StreamingResult) -> Result<(), PromptError> {
+async fn drain_stream(
+    mut stream: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> Result<(), PromptError> {
     while let Some(item) = stream.next().await {
         item?;
     }
@@ -682,7 +650,7 @@ async fn failed_preparation_follows_selection_and_does_not_issue_an_attempt() {
         let alpha_turn = Turn::tool("lookup", 3, "alpha-tool-message");
         let model = scripted(Script::new("alpha", [alpha_turn.clone()], alpha_turn));
         let script = script_of(&model);
-        let observations: SelectionObservations = Arc::new(Mutex::new(Vec::new()));
+        let observations = Arc::new(Mutex::new(Vec::new()));
         let bad_patch = BadSecondTurnPatch;
         let agent = AgentBuilder::named_model("alpha", model.clone())
             .tool(LookupTool {
@@ -728,13 +696,11 @@ impl AgentHook for BadSecondTurnPatch {
         &self,
         context: &HookContext,
         _event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if context.turn() == 2 {
-            CompletionCallAction::patch(
-                RequestPatch::new().active_tools(["no_such_tool".to_owned()]),
-            )
+            HookAction::Apply(RequestPatch::new().active_tools(["no_such_tool".to_owned()]))
         } else {
-            CompletionCallAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -758,7 +724,7 @@ async fn an_errored_provider_attempt_still_counts_as_the_previous_model() {
             Turn::text("unreachable", 1, "unreachable-message"),
         ));
         let script = script_of(&flaky);
-        let observations: SelectionObservations = Arc::new(Mutex::new(Vec::new()));
+        let observations = Arc::new(Mutex::new(Vec::new()));
         let agent = AgentBuilder::named_model("flaky", flaky)
             .add_hook(observing_selector(observations.clone()))
             .build();
@@ -797,7 +763,7 @@ async fn an_errored_provider_attempt_still_counts_as_the_previous_model() {
     // committed.
     let invalid = Turn::tool("missing_tool", 2, "invalid-message");
     let alpha = scripted(Script::new("alpha", [invalid.clone()], invalid));
-    let observations: SelectionObservations = Arc::new(Mutex::new(Vec::new()));
+    let observations = Arc::new(Mutex::new(Vec::new()));
     let observations_for_router = observations.clone();
     let output = AgentBuilder::named_model("alpha", alpha)
         .model_route("beta", beta_static("recovered"))
@@ -817,10 +783,10 @@ async fn an_errored_provider_attempt_still_counts_as_the_previous_model() {
                             .previous_model
                             .map(ModelRef::as_str)
                             .map(str::to_owned),
-                        None,
-                        None,
+                        None::<f64>,
+                        None::<String>,
                     ));
-                ModelSelectionAction::select(if context.turn() == 1 { "alpha" } else { "beta" })
+                HookAction::select(if context.turn() == 1 { "alpha" } else { "beta" })
             },
         ))
         .await

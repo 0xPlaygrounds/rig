@@ -11,12 +11,9 @@ use crate::wire::Capabilities;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MockEmbeddings;
 
-/// A deterministic embedding model that returns a fixed vector for each input document.
-pub type MockEmbeddingModel = Model<Local<crate::operation::Embedding>, MockEmbeddings>;
-
 impl MockEmbeddings {
     /// The mock embedding model: its local wire over this runtime.
-    pub fn model() -> MockEmbeddingModel {
+    pub fn model() -> Model<Local<crate::operation::Embedding>, MockEmbeddings> {
         Model::new(
             Local::new(super::MOCK_PROVIDER).with_capabilities(Capabilities::embedding(5, 10)),
             Self,

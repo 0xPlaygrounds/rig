@@ -2,7 +2,7 @@ use rig_core::providers::openai::{self, OpenAI};
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     vector_store::{InsertDocuments, VectorStoreIndex},
 };
 use rig_postgres::PostgresVectorStore;
@@ -76,10 +76,7 @@ async fn main() -> Result<(), anyhow::Error> {
             ]
         }];
 
-    let documents = EmbeddingsBuilder::new(model.clone())
-        .documents(words)?
-        .build()
-        .await?;
+    let documents = EmbeddingBatch::new(words)?.embed(model.clone()).await?;
 
     // delete documents from table to have a clean start (optional, not recommended for production)
     sqlx::query("TRUNCATE documents").execute(&pool).await?;
@@ -90,10 +87,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // query vector
     let query = "What does \"glarb-glarb\" mean?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(2)
-        .build();
+    let req = VectorSearchRequest::new(query, 2);
 
     let results = vector_store.top_n::<WordDefinition>(req).await?;
 

@@ -3,8 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rig_harness::prelude::*;
+use rig_harness::rig_core::Model;
 use rig_harness::rig_core::serde_json::json;
-use rig_harness::rig_core::test_utils::MockCompletionModel;
+use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::rig_core::tool::ToolContext;
 use rig_harness_test_support::{
     Collected, MemoryStore, ToolOutputs, app_on, collect, connect, log_tool_outputs, reply,
@@ -143,7 +144,7 @@ fn attaching(
     collect::<Recalled>(&mut app);
     app.finish();
     app.update();
-    let model = MockCompletionModel::from_stream_turns([reply("read"), reply("read")]);
+    let model = Model::from_stream_turns([reply("read"), reply("read")]);
     let agent = match connect(&model) {
         Some(connection) => spawn_root(app.world_mut(), connection).id(),
         None => spawn_root(app.world_mut(), ()).id(),
@@ -535,14 +536,14 @@ fn a_resumed_session_draws_its_tool_rows_as_the_live_one_did() {
     std::fs::create_dir_all(&dir).ok();
     std::fs::write(dir.join("notes.txt"), "one\ntwo\nthree\n").ok();
     let edits = json!([{ "old_text": "two", "new_text": "TWO" }]);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("r1", "read", json!({ "path": "notes.txt" })),
         calls("e1", "edit", json!({ "path": "notes.txt", "edits": edits })),
         calls("s1", "shell", json!({ "command": "echo out; exit 3" })),
         reply("done"),
     ]);
     let store = MemoryStore::default();
-    let open = |model: &MockCompletionModel| {
+    let open = |model: &Model<MockScript, MockRuntime>| {
         let (mut app, wakes) = app_on(&store);
         app.insert_resource(Settings::default())
             .insert_resource(scripted_models([("test/model", model)]))
@@ -566,7 +567,7 @@ fn a_resumed_session_draws_its_tool_rows_as_the_live_one_did() {
     live.update();
     let rows = transcript(&mut live, agent);
     drop(live);
-    let (mut resumed, _) = open(&MockCompletionModel::from_stream_turns([reply("unused")]));
+    let (mut resumed, _) = open(&Model::from_stream_turns([reply("unused")]));
     let agent = first_agent(resumed.world_mut()).unwrap_or(Entity::PLACEHOLDER);
     let resumed_rows = transcript(&mut resumed, agent);
     for rows in [rows, resumed_rows] {

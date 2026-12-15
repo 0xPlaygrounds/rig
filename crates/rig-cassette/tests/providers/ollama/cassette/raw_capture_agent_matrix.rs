@@ -20,12 +20,14 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use rig::agent::{
-    AgentHook, HookContext, ModelTurnAction, ModelTurnFinished, MultiTurnStreamItem, OutcomeAction,
-    OutcomeEvent,
+    AgentHook, HookAction, HookContext, ModelTurnFinished, MultiTurnStreamItem, OutcomeAction,
+    OutcomeEvent, RetryRequest,
 };
 use rig::completion::Message;
+use rig::completion::PromptError;
 use rig::message::AssistantContent;
 use rig::tool::Tool;
+use rig::wasm_compat::WasmBoxedStream;
 use serde_json::Value;
 
 use super::super::support::with_ollama_cassette;
@@ -121,12 +123,12 @@ impl AgentHook for RawProbe {
         &self,
         _ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.model_turn_finished
             .lock()
             .expect("probe")
             .push(event.raw.clone());
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -138,7 +140,9 @@ struct StreamedRun {
     output: Option<String>,
 }
 
-async fn drain(mut stream: rig::agent::StreamingResult) -> StreamedRun {
+async fn drain(
+    mut stream: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> StreamedRun {
     let mut run = StreamedRun::default();
     while let Some(item) = stream.next().await {
         match item.expect("stream item should succeed") {

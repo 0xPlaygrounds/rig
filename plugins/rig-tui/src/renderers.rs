@@ -1,8 +1,9 @@
 //! Looks: how the transcript draws calls, notes, content, asides and text.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::time::Duration;
 
 use bevy_app::App;
@@ -10,12 +11,10 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::ScheduleLabel;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use rig_core::completion::AssistantContent;
 use rig_core::message::{
-    Audio, DocumentContent, Image, ToolCall, ToolFunction, ToolResult, ToolResultContent,
-    UserContent, Video,
+    Audio, DocumentContent, Image, ToolCall, ToolFunction, ToolResult, ToolResultContent, Video,
 };
-use rig_core::tool::{ExitStatus, KeptEnd, OutputCut, ToolResultContext};
+use rig_core::tool::{ExitStatus, ToolResultContext};
 use rig_ecs::prelude::{Aside, AsideId, Author, AuthorKind, MessageId};
 use rig_harness::rig_core::conversation::Note;
 
@@ -229,7 +228,7 @@ impl ToolRender {
     /// The whole result, indented under the header, red for an error but
     /// a stop's. A unified diff is
     /// coloured. The line that says the tool cut its output
-    /// ([`OutputCut`]), naming the file with all of it, is on its side.
+    /// ([`rig_core::tool::OutputCut`]), naming the file with all of it, stays where the tool put it.
     /// Before the result, a running call's progress.
     pub fn result_lines(&self) -> Vec<LookLine> {
         let Some(text) = self.result_text() else {
@@ -244,33 +243,11 @@ impl ToolRender {
         {
             return lines;
         }
-        let (output, marker) = self.cut_marker(&text);
         let failed = self.failed() && !self.stopped();
-        let rows = result_rows(output.into_iter(), marker, result_style(failed));
-        rows.into_iter().map(LookLine::from).collect()
-    }
-
-    /// The lines of `text`, the result, without the line that says the
-    /// tool cut its output, and that line with the end it is on, when the
-    /// call published [`OutputCut`] (a call without it, such as one saved
-    /// before calls kept their facts, has its marker as a line like any
-    /// other).
-    fn cut_marker<'t>(&self, text: &'t str) -> (Vec<&'t str>, Option<(&'t str, KeptEnd)>) {
-        let mut lines: Vec<&str> = text.lines().collect();
-        let cut = self
-            .facts
-            .as_ref()
-            .and_then(|facts| facts.get::<OutputCut>().ok().flatten());
-        let marker = cut.and_then(|cut| {
-            let line = match cut.kept {
-                // The output's ends are kept: the marker is its first line.
-                KeptEnd::Ends if lines.is_empty() => None,
-                KeptEnd::Ends => Some(lines.remove(0)),
-                KeptEnd::Start => lines.pop(),
-            };
-            Some((line?, cut.kept))
-        });
-        (lines, marker)
+        text_rows(&text, result_style(failed))
+            .into_iter()
+            .map(LookLine::from)
+            .collect()
     }
 
     /// A running call's progress, indented under the header, where its
@@ -280,13 +257,13 @@ impl ToolRender {
         let CallState::Running(Some(progress)) = &self.state else {
             return Vec::new();
         };
-        result_rows(progress.lines(), None, Style::new().yellow())
+        text_rows(progress, Style::new().yellow())
     }
 
     /// The look of a tool no render system draws: the name, the arguments and
     /// the result.
     pub fn default_lines(&self) -> Vec<LookLine> {
-        let arguments = serde_json::Value::Object(self.call.function.arguments.clone()).to_string();
+        let arguments = self.call.function.arguments_json();
         let mut lines = vec![self.header(self.name().to_owned(), arguments).into()];
         lines.extend(self.result_lines());
         lines
@@ -363,25 +340,6 @@ pub enum RenderContent {
 }
 
 impl RenderContent {
-    /// A user's block, if it is one.
-    pub(crate) fn of_user(content: &UserContent) -> Option<Self> {
-        match content {
-            UserContent::Image(image) => Some(Self::Image(image.clone())),
-            UserContent::Audio(audio) => Some(Self::Audio(audio.clone())),
-            UserContent::Video(video) => Some(Self::Video(video.clone())),
-            UserContent::Document(document) => Some(Self::Document(document.clone())),
-            UserContent::Text(_) | UserContent::ToolResult(_) => None,
-        }
-    }
-
-    /// A reply's block, if it is one.
-    pub(crate) fn of_assistant(content: &AssistantContent) -> Option<Self> {
-        match content {
-            AssistantContent::Image(image) => Some(Self::Image(image.clone())),
-            _ => None,
-        }
-    }
-
     /// Its kind.
     pub fn kind(&self) -> ContentKind {
         match self {
@@ -465,28 +423,12 @@ pub const OUTPUT_INDENT: &str = "   ";
 
 /// The lines of `text` in `style`, each indented by [`OUTPUT_INDENT`].
 pub fn text_rows(text: &str, style: Style) -> Vec<Line<'static>> {
-    result_rows(text.lines(), None, style)
-}
-
-/// `lines` of a result in `style`, indented, with `marker`
-/// before them when the output's ends were kept and after them when its
-/// start was.
-fn result_rows<'t>(
-    lines: impl Iterator<Item = &'t str>,
-    marker: Option<(&'t str, KeptEnd)>,
-    style: Style,
-) -> Vec<Line<'static>> {
-    let (before, after) = match marker {
-        Some((marker, KeptEnd::Ends)) => (Some(marker), None),
-        Some((marker, KeptEnd::Start)) => (None, Some(marker)),
-        None => (None, None),
-    };
-    let rows = before.into_iter().chain(lines).chain(after);
-    rows.map(|line| {
-        let line = line.replace('\t', "    ");
-        Line::styled(format!("{OUTPUT_INDENT}{line}"), style)
-    })
-    .collect()
+    text.lines()
+        .map(|line| {
+            let line = rig_markdown::code::untabbed(line);
+            Line::styled(format!("{OUTPUT_INDENT}{line}"), style)
+        })
+        .collect()
 }
 
 /// A line a look draws: styled text, from a [`Line`], or a line of
@@ -543,16 +485,16 @@ impl LookLine {
         if laid.get(*at..*at + text.len()) != Some(text.as_str()) {
             return self.line.clone();
         }
-        let mut runs = Vec::with_capacity(colors.len());
-        let mut end = *at;
-        for span in colors {
-            let start = end;
-            end += span.content.len();
-            runs.push((start..end, span.style));
-        }
-        // The laid-out spans and the colors' runs both run end to end over
-        // the line, so one pass cuts each span where a run starts or ends.
-        let mut runs = runs.into_iter().peekable();
+        // Both sequences cover consecutive byte ranges. Cut a span only at
+        // a color boundary, without retaining another copy of the runs.
+        let mut runs = colors
+            .into_iter()
+            .scan(*at, |end, span| {
+                let start = *end;
+                *end += span.content.len();
+                Some((start..*end, span.style))
+            })
+            .peekable();
         let mut spans = Vec::new();
         let mut start = 0;
         for span in &self.line.spans {
@@ -593,9 +535,6 @@ impl LookLine {
     }
 }
 
-/// Named line ranges within a rendered item.
-pub(crate) type Decorated = Vec<(String, std::ops::Range<usize>)>;
-
 /// An aside of a conversation, as a render system sees it.
 #[derive(Clone, PartialEq)]
 pub struct AsideRender {
@@ -616,17 +555,6 @@ pub(crate) fn user_lines(text: &str) -> Vec<LookLine> {
         Line::from(vec![Span::from(prefix).dim(), Span::from(text).bold()]).into()
     });
     rows.collect()
-}
-
-/// A reply's text as markdown wrapped to `width`, with the labels drawn
-/// inside it ([`TextMark`](crate::TextMark)), each before its byte.
-pub(crate) fn reply_lines(
-    text: &str,
-    marks: &[(usize, Span<'static>)],
-    width: usize,
-    theme: &Theme,
-) -> Vec<LookLine> {
-    markdown::render_marked(text, marks, theme, Some(width))
 }
 
 /// A reply's reasoning as dimmed, italic markdown wrapped to `width`.
@@ -691,7 +619,7 @@ impl RenderOutput {
         }
     }
 
-    fn drawn(&self) -> (Vec<LookLine>, Decorated) {
+    fn drawn(&self) -> (Vec<LookLine>, Vec<(String, Range<usize>)>) {
         let mut lines = self.lines.clone();
         let mut ranges = Vec::new();
         for (name, more) in &self.decorations {
@@ -844,42 +772,20 @@ pub(crate) fn add(app: &mut App) {
 /// changed are laid out again.
 #[derive(Default)]
 pub(crate) struct Renderers {
-    pub(crate) batch: RefCell<RenderBatch>,
-    pub(crate) pass: Pass,
-    /// The messages to lay out again in [`Pass::Finish`].
-    pub(crate) messages: HashSet<usize>,
+    batch: RefCell<RenderBatch>,
+    /// None during collection, then the messages whose outputs changed.
+    pub(crate) finish: Option<HashSet<usize>>,
     /// Outputs of items outside any message, kept between frames.
     pub(crate) cached: HashMap<RenderKey, RenderRequest>,
-    /// Where each request of this batch was made.
-    made: RefCell<HashMap<RenderKey, Place>>,
-    place: Cell<Place>,
+    collected: RefCell<HashMap<RenderKey, Collected>>,
 }
 
-/// Which traversal of a layout runs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Pass {
-    /// Draw default lines and collect the requests of the items not cached.
-    #[default]
-    Collect,
-    /// Lay out again the messages whose requests a system changed, drawing
-    /// the batch's outputs.
-    Finish,
-}
-
-/// Where the traversal is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Place {
-    /// Block `block` of message `index`, whose rows the transcript caches.
-    Message { index: usize, block: usize },
-    /// Outside any message: asides, the reply streaming in, and the call at
-    /// this position among those it streams.
-    Outside(usize),
-}
-
-impl Default for Place {
-    fn default() -> Self {
-        Self::Outside(0)
-    }
+/// Where a request was drawn and what the first pass displayed. A cache
+/// hit outside messages has no defaults to compare against.
+#[derive(Default)]
+struct Collected {
+    message: Option<usize>,
+    defaults: Option<Vec<LookLine>>,
 }
 
 impl Renderers {
@@ -902,156 +808,130 @@ impl Renderers {
         }
     }
 
-    pub(crate) fn at(&self, place: Place) {
-        self.place.set(place);
-    }
-
-    /// The message and block of the item drawn now, inside a message.
-    fn in_message(&self) -> Option<(usize, usize)> {
-        match self.place.get() {
-            Place::Message { index, block } => Some((index, block)),
-            Place::Outside(_) => None,
-        }
-    }
-
     /// Runs [`TranscriptRender`] over the collected requests and switches to
-    /// [`Pass::Finish`]. Returns whether a system changed any output, so the
+    /// the finish pass. Returns whether a system changed any output, so the
     /// layout must run again; otherwise the collected layout stands.
     pub(crate) fn run(&mut self, world: &mut World) -> bool {
-        let made = self.made.get_mut();
-        self.cached
-            .retain(|key, _| matches!(made.get(key), Some(Place::Outside(_))));
-        self.messages.clear();
-        self.pass = Pass::Finish;
+        let collected = std::mem::take(self.collected.get_mut());
+        self.cached.retain(|key, _| {
+            collected
+                .get(key)
+                .is_some_and(|item| item.message.is_none())
+        });
+        let messages = self.finish.insert(HashSet::new());
         let batch = std::mem::take(self.batch.get_mut());
         if batch.requests.is_empty() {
             return false;
         }
-        let defaults: HashMap<RenderKey, RenderOutput> = batch
-            .requests
-            .iter()
-            .map(|(key, request)| (key.clone(), request.output.clone()))
-            .collect();
         let previous = world.remove_resource::<RenderBatch>();
         world.insert_resource(batch);
         world.try_run_schedule(TranscriptRender).ok();
-        let batch = world.remove_resource::<RenderBatch>().unwrap_or_default();
+        let mut batch = world.remove_resource::<RenderBatch>().unwrap_or_default();
         if let Some(previous) = previous {
             world.insert_resource(previous);
         }
-        let made = self.made.get_mut();
         let mut changed = false;
-        for (key, request) in &batch.requests {
-            let place = made.get(key).copied().unwrap_or_default();
-            if matches!(place, Place::Outside(_)) {
-                self.cached.insert(key.clone(), request.clone());
-            }
-            if defaults.get(key) != Some(&request.output) {
+        // Move transient requests into the cache. Finish reads both stores.
+        let transient = batch.requests.extract_if(|key, request| {
+            let item = collected.get(key);
+            let message = item.and_then(|item| item.message);
+            let defaults = item.and_then(|item| item.defaults.as_ref());
+            if defaults != Some(&request.output.lines) || !request.output.decorations.is_empty() {
                 changed = true;
-                if let Place::Message { index, .. } = place {
-                    self.messages.insert(index);
+                if let Some(index) = message {
+                    messages.insert(index);
                 }
             }
+            message.is_none()
+        });
+        for (key, request) in transient {
+            self.cached.insert(key, request);
         }
         *self.batch.get_mut() = batch;
         changed
+    }
+
+    /// Draw the block at `key`. Asides use `aside` because only their
+    /// placement, not their identity, depends on the surrounding message.
+    pub(crate) fn block(
+        &self,
+        key: RenderKey,
+        input: impl FnOnce() -> RenderInput,
+    ) -> (Vec<LookLine>, Vec<(String, Range<usize>)>) {
+        let message = match key {
+            RenderKey::Content(at, _) | RenderKey::Entry(at, _) | RenderKey::Tool(at, _) => {
+                Some(at)
+            }
+            RenderKey::Streaming(_) | RenderKey::Aside(_) => None,
+        };
+        self.output(message, key, input)
     }
 
     /// The lines of the item `key` and its decorations. Only the collect
     /// pass builds its `input`, the finish pass draws the batch's output.
     fn output(
         &self,
+        message: Option<usize>,
         key: RenderKey,
         input: impl FnOnce() -> RenderInput,
-    ) -> (Vec<LookLine>, Decorated) {
-        match self.pass {
-            Pass::Collect => {
-                let input = input();
-                let lines = input.default_lines();
-                let place = self.place.get();
-                if matches!(place, Place::Outside(_))
-                    && let Some(previous) = self
-                        .cached
-                        .get(&key)
-                        .filter(|previous| previous.input == input)
-                {
-                    self.made.borrow_mut().insert(key, place);
-                    return previous.output.drawn();
-                }
-                self.made.borrow_mut().insert(key.clone(), place);
-                let output = RenderOutput {
-                    lines: lines.clone(),
-                    decorations: Vec::new(),
-                };
-                let request = RenderRequest { input, output };
-                self.batch.borrow_mut().requests.insert(key, request);
-                (lines, Vec::new())
-            }
-            Pass::Finish => {
-                let drawn = {
-                    let batch = self.batch.borrow();
-                    let request = batch.requests.get(&key).or_else(|| self.cached.get(&key));
-                    request.map(|request| request.output.drawn())
-                };
-                drawn.unwrap_or_else(|| (input().default_lines(), Vec::new()))
-            }
+    ) -> (Vec<LookLine>, Vec<(String, Range<usize>)>) {
+        if self.finish.is_some() {
+            let batch = self.batch.borrow();
+            let request = batch.requests.get(&key).or_else(|| self.cached.get(&key));
+            return request.map_or_else(
+                || (input().default_lines(), Vec::new()),
+                |r| r.output.drawn(),
+            );
         }
-    }
-
-    /// The lines of the call `call` builds and its decorations.
-    pub(crate) fn call_decorated(
-        &self,
-        call: impl FnOnce() -> ToolRender,
-    ) -> (Vec<LookLine>, Decorated) {
-        let key = match self.place.get() {
-            Place::Message { index, block } => RenderKey::Tool(index, block),
-            Place::Outside(at) => RenderKey::Streaming(at),
-        };
-        self.output(key, || RenderInput::Tool(call()))
-    }
-
-    /// The lines of the delivered text `entry` builds; only messages hold
-    /// one.
-    pub(crate) fn entry(&self, entry: impl FnOnce() -> EntryRender) -> Vec<LookLine> {
-        match self.in_message() {
-            Some((index, block)) => self.entry_at(RenderKey::Entry(index, block), entry),
-            None => RenderInput::Entry(entry()).default_lines(),
+        let input = input();
+        let mut collected = self.collected.borrow_mut();
+        if message.is_none()
+            && let Some(previous) = self.cached.get(&key).filter(|r| r.input == input)
+        {
+            collected.insert(key, Collected::default());
+            return previous.output.drawn();
         }
-    }
-
-    fn entry_at(&self, key: RenderKey, entry: impl FnOnce() -> EntryRender) -> Vec<LookLine> {
-        self.output(key, || RenderInput::Entry(entry())).0
-    }
-
-    /// A content block's lines; only messages hold one.
-    pub(crate) fn content(&self, content: ContentRender) -> Vec<LookLine> {
-        let Some((index, _)) = self.in_message() else {
-            return RenderInput::Content(content).default_lines();
+        let lines = input.default_lines();
+        collected.insert(
+            key.clone(),
+            Collected {
+                message,
+                defaults: Some(lines.clone()),
+            },
+        );
+        let output = RenderOutput {
+            lines: lines.clone(),
+            decorations: Vec::new(),
         };
-        let key = RenderKey::Content(index, content.index);
-        self.output(key, || RenderInput::Content(content)).0
+        self.batch
+            .borrow_mut()
+            .requests
+            .insert(key, RenderRequest { input, output });
+        (lines, Vec::new())
     }
 
     /// The lines of the aside `id` in `theme`'s colors: a note's as an entry's.
-    pub(crate) fn aside(&self, id: AsideId, aside: &Aside, theme: Theme) -> Vec<LookLine> {
-        let key = RenderKey::Aside(id);
-        if let Some(note) = Note::of(aside) {
-            let entry = EntryRender {
+    pub(crate) fn aside(
+        &self,
+        message: Option<usize>,
+        id: AsideId,
+        aside: &Aside,
+        theme: Theme,
+    ) -> Vec<LookLine> {
+        self.output(message, RenderKey::Aside(id), || match Note::of(aside) {
+            Some(note) => RenderInput::Entry(EntryRender {
                 id: None,
                 plugin: plugin_name(&aside.author).to_owned(),
                 title: note.title,
                 text: note.text,
-            };
-            return self.entry_at(key, || entry);
-        }
-        let input = || {
-            RenderInput::Aside(AsideRender {
+            }),
+            None => RenderInput::Aside(AsideRender {
                 id,
                 aside: aside.clone(),
                 theme,
-            })
-        };
-        self.output(key, input).0
+            }),
+        })
+        .0
     }
 }
 

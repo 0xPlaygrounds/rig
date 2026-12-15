@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, ReadTool, ShellTool, WriteTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::{
     Ended, MemoryStore, ToolOutputs, app_on, calls, connect, first_agent, log_ended,
     log_tool_outputs, reply, run_until, scratch_dir,
@@ -46,7 +46,7 @@ fn dry_run_previews_changes_keeps_them_with_the_session_and_applies_them() {
     std::fs::write(&file, "one").ok();
     let path = file.display().to_string();
     let edit = json!({ "path": "a.txt", "edits": [{ "old_text": "one", "new_text": "two" }] });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("e1", "edit", edit),
         calls("r1", "read", json!({ "path": "a.txt" })),
         calls("s1", "shell", json!({ "command": "touch b" })),

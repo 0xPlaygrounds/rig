@@ -21,13 +21,14 @@
 //!
 //! [`Connector`]: rig_harness::rig_core::catalog::Connector
 
-use std::borrow::Cow;
-
 use bevy_ecs::name::Name;
 use rig_ecs::commands::SlashCommand;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::{Connector, ReasoningSupport};
-use rig_harness::rig_core::providers::{chatgpt::PROVIDER_NAME, registry::ConnectError};
+use rig_harness::rig_core::providers::{
+    chatgpt::{DEFAULT_MODEL, PROVIDER_NAME},
+    registry::ConnectError,
+};
 use rig_harness::run::{RunStart, RunStartSystems};
 
 pub mod defaults;
@@ -159,20 +160,15 @@ impl FirstPick {
         {
             return Self::Checking;
         }
-        let signed_in = crate::login::default_model();
-        if statuses
+        let usable = statuses
             .iter()
-            .any(|(spec, status)| *status == ModelStatus::Usable && spec.reference() == signed_in)
-        {
-            return Self::Model(signed_in);
-        }
-        if let Some((spec, _)) = statuses
-            .iter()
-            .find(|(_, status)| *status == ModelStatus::Usable)
-        {
-            return Self::Model(spec.reference());
-        }
-        Self::Nothing(pick::unusable_reason_in(models, &statuses))
+            .filter(|(_, status)| *status == ModelStatus::Usable);
+        usable
+            .min_by_key(|(spec, _)| {
+                spec.provider.vendor() != PROVIDER_NAME || spec.id != DEFAULT_MODEL
+            })
+            .map(|(spec, _)| Self::Model(spec.reference()))
+            .unwrap_or_else(|| Self::Nothing(pick::unusable_reason_in(models, &statuses)))
     }
 }
 
@@ -246,29 +242,21 @@ fn start_on_first_pick(
         return;
     };
     let named = invoked.is_some_and(|invoked| invoked.args.model.is_some());
-    let busy = match unchosen.get(agent) {
-        Ok(busy) if !named => busy,
-        _ => {
-            settled.0 = true;
+    if !named && let Ok(busy) = unchosen.get(agent) {
+        if busy {
             return;
         }
-    };
-    if busy {
-        return;
-    }
-    match FirstPick::of(&models) {
-        // The answer wakes the loop and changes the models.
-        FirstPick::Checking => {}
-        FirstPick::Model(model) => {
-            settled.0 = true;
-            commands.trigger(SetModel {
+        match FirstPick::of(&models) {
+            FirstPick::Checking => return,
+            FirstPick::Model(model) => commands.trigger(SetModel {
                 entity: agent,
                 model,
                 kind: ChoiceKind::ForThisRun,
-            });
+            }),
+            FirstPick::Nothing(_) => {}
         }
-        FirstPick::Nothing(_) => settled.0 = true,
     }
+    settled.0 = true;
 }
 
 /// On an agent: what its model is, when no [`ModelChoice`] says it, such
@@ -282,22 +270,30 @@ pub struct ModelLabel(pub String);
 /// The name of the command that saves a key or signs in.
 const LOGIN: &str = "/login";
 
-/// Why a model of `vendor` has no key, none of the variables `tried` holding
-/// one, and how to give it one: the `/login` that does, when `login` says
-/// the command exists and it takes `vendor`, or the variables.
-fn no_key(login: bool, models: &Connector, vendor: &str, tried: &[Cow<'static, str>]) -> String {
-    let envs = tried.iter().map(|name| format!("`{name}`"));
-    let envs = envs.collect::<Vec<_>>().join(" or ");
-    let how = if !login {
-        format!("set {envs}")
-    } else if vendor == PROVIDER_NAME {
-        format!("sign in with /login {vendor} or set {envs}")
-    } else if crate::login::keys::key_vendors(models).contains(&vendor) {
-        format!("save one with /login {vendor} or set {envs}")
-    } else {
-        format!("set {envs}")
+/// Suggest `/login` only when the command exists and takes this vendor.
+fn no_key<'a>(
+    models: &Connector,
+    why: &ConnectError,
+    mut slash: impl Iterator<Item = &'a Name>,
+) -> Option<String> {
+    let ConnectError::MissingKey { vendor, tried } = why else {
+        return None;
     };
-    format!("no key for `{vendor}`: {how}")
+    let login = slash.any(|name| name.as_str() == LOGIN);
+    let vendor: &str = vendor;
+    let how = if login && vendor == PROVIDER_NAME {
+        format!("sign in with /login {vendor} or ")
+    } else if login && crate::login::keys::key_vendors(models).contains(&vendor) {
+        format!("save one with /login {vendor} or ")
+    } else {
+        String::new()
+    };
+    let envs = tried
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    Some(format!("no key for `{vendor}`: {how}set {envs}"))
 }
 
 /// Has refused models worded by [`connect_wording`], unless the app chose
@@ -309,13 +305,9 @@ pub(crate) fn word_refusals(app: &mut App) {
 /// Words a missing key as `--model` does, for every model refused; other
 /// errors keep their own text.
 fn connect_wording(world: &World, why: &ConnectError) -> Option<String> {
-    let ConnectError::MissingKey { vendor, tried } = why else {
-        return None;
-    };
     let models = world.get_resource::<Models>()?;
     let mut slash = world.try_query_filtered::<&Name, With<SlashCommand>>()?;
-    let login = slash.iter(world).any(|name| name.as_str() == LOGIN);
-    Some(no_key(login, &models.0, vendor, tried))
+    no_key(&models.0, why, slash.iter(world))
 }
 
 /// Gives the agent the user talks to the model `--model` names, once the
@@ -339,24 +331,20 @@ fn choose_invoked_model(
     if *done {
         return;
     }
-    let model = invoked.and_then(|invoked| invoked.args.model.clone());
+    let model = invoked
+        .as_ref()
+        .and_then(|invoked| invoked.args.model.as_ref());
     let (Some(model), Some(agent)) = (model, main_agent(&agents)) else {
         *done = true;
         return;
     };
-    let refused = match models.0.catalog().resolve(&model) {
+    let refused = match models.0.catalog().resolve(model) {
         Ok(found) => {
             let reference = found.spec.reference();
-            let why = match models.0.connect(&reference) {
-                Ok(_) => None,
-                Err(ConnectError::MissingKey { vendor, tried }) => {
-                    // `/login` is named only when a plugin added it.
-                    let login = slash.iter().any(|name| name.as_str() == LOGIN);
-                    Some(no_key(login, &models.0, &vendor, &tried))
-                }
-                Err(why) => Some(why.to_string()),
-            };
-            why.map(|why| format!("cannot use {reference}: {why}."))
+            models.0.connect(&reference).err().map(|why| {
+                let why = no_key(&models.0, &why, slash.iter()).unwrap_or_else(|| why.to_string());
+                format!("cannot use {reference}: {why}.")
+            })
         }
         Err(why) => {
             let stop = if why.suggestions.is_empty() { "." } else { "" };
@@ -382,7 +370,7 @@ fn choose_invoked_model(
     *done = true;
     commands.trigger(SetModel {
         entity: agent,
-        model,
+        model: model.clone(),
         kind: ChoiceKind::ForThisRun,
     });
 }

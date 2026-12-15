@@ -165,7 +165,7 @@ impl Catalog {
     /// The model `provider` lists as exactly `model`, for a caller that
     /// must not read a snapshot as its base model.
     pub fn get_exact(&self, provider: ProviderId, model: &str) -> Option<&ModelSpec> {
-        self.exact(provider.vendor(), model)
+        self.entry(provider.vendor(), model).map(Arc::as_ref)
     }
 
     /// The model a reference names, by [`Self::get`]'s rule. A reference is
@@ -187,13 +187,11 @@ impl Catalog {
 
     /// The miss [`Self::resolve`] reports for `reference`.
     pub(crate) fn not_found(&self, reference: &str) -> NotFound {
-        let mut suggestions = lookup::suggestions(reference, self.iter());
-        if suggestions.is_empty() {
-            suggestions = lookup::vendor_models(reference, self.iter());
-        }
         NotFound {
             reference: reference.to_owned(),
-            suggestions,
+            suggestions: lookup::suggestions(reference, self.iter(), true)
+                .map(|(name, _)| name)
+                .collect(),
         }
     }
 
@@ -211,16 +209,7 @@ impl Catalog {
     /// by hand, so lay a fetched copy of models.dev on with
     /// [`Self::with_models_dev`] instead.
     pub fn with_overrides(&self, overrides: &Catalog) -> Catalog {
-        let mut catalog = self.clone();
-        for entry in overrides.entries.iter() {
-            catalog.put(
-                entry.spec.provider,
-                &entry.spec.id,
-                Row::clone(&entry.row),
-                Row::overlay,
-            );
-        }
-        catalog
+        self.overlay(overrides, Row::overlay)
     }
 
     /// This catalog with `fetched`, a newer copy of models.dev read with
@@ -232,18 +221,18 @@ impl Catalog {
     /// limits models.dev changes but keeps those. A model only in `fetched`
     /// is added as models.dev lists it.
     pub fn with_models_dev(&self, fetched: &Catalog) -> Catalog {
+        self.overlay(fetched, Row::refresh)
+    }
+
+    fn overlay(&self, other: &Catalog, merge: fn(&Row, Row) -> Row) -> Catalog {
         let mut catalog = self.clone();
-        for entry in fetched.entries.iter() {
-            let (provider, id) = (entry.spec.provider, entry.spec.id.as_str());
-            let row = Row::clone(&entry.row);
-            let row = match catalog.position(provider.vendor(), id) {
-                Ok(index) => match catalog.entries.get(index) {
-                    Some(base) => row.without(base.row.pinned()),
-                    None => row,
-                },
-                Err(_) => row,
-            };
-            catalog.put(provider, id, row, Row::refresh);
+        for entry in other.entries.iter() {
+            catalog.put(
+                entry.spec.provider,
+                &entry.spec.id,
+                Row::clone(&entry.row),
+                merge,
+            );
         }
         catalog
     }
@@ -257,6 +246,10 @@ impl Catalog {
             row: Arc::new(Row::from_spec(&spec)),
             spec: Arc::new(spec),
         };
+        self.store(position, entry);
+    }
+
+    fn store(&mut self, position: Result<usize, usize>, entry: Entry) {
         let entries = Arc::make_mut(&mut self.entries);
         match position {
             Ok(index) => {
@@ -270,24 +263,22 @@ impl Catalog {
 
     /// [`Self::get`] by vendor name.
     pub(crate) fn get_vendor(&self, vendor: &str, model: &str) -> Option<Resolved<'_>> {
-        if let Some(shared) = self.entry(vendor, model) {
-            return Some(Resolved {
-                spec: shared,
-                matched: Matched::Exact,
-                shared,
-            });
-        }
-        lookup::snapshot_bases(model).find_map(|base| {
-            self.entry(vendor, base).map(|shared| Resolved {
-                spec: shared,
-                matched: Matched::SnapshotOf(shared.id.clone()),
-                shared,
-            })
+        let shared = self.matching_entry(vendor, model)?;
+        Some(Resolved {
+            spec: shared,
+            matched: if shared.id == model {
+                Matched::Exact
+            } else {
+                Matched::SnapshotOf(shared.id.clone())
+            },
+            shared,
         })
     }
 
-    fn exact(&self, vendor: &str, model: &str) -> Option<&ModelSpec> {
-        self.entry(vendor, model).map(|spec| &**spec)
+    // Facts need the shared spec without an owned description of the match.
+    fn matching_entry(&self, vendor: &str, model: &str) -> Option<&Arc<ModelSpec>> {
+        self.entry(vendor, model)
+            .or_else(|| lookup::snapshot_bases(model).find_map(|base| self.entry(vendor, base)))
     }
 
     fn entry(&self, vendor: &str, model: &str) -> Option<&Arc<ModelSpec>> {
@@ -304,28 +295,17 @@ impl Catalog {
     }
 
     /// Add `row` for `provider`'s `id`, laid over any row already there.
-    fn put(&mut self, provider: ProviderId, id: &str, row: Row, merge: fn(Row, Row) -> Row) {
+    fn put(&mut self, provider: ProviderId, id: &str, row: Row, merge: fn(&Row, Row) -> Row) {
         let position = self.position(provider.vendor(), id);
-        let entries = Arc::make_mut(&mut self.entries);
-        match position {
-            Ok(index) => {
-                if let Some(entry) = entries.get_mut(index) {
-                    let row = merge(Row::clone(&entry.row), row);
-                    entry.spec = Arc::new(row.spec(entry.spec.provider, id));
-                    entry.row = Arc::new(row);
-                }
-            }
-            Err(index) => {
-                let spec = Arc::new(row.spec(provider, id));
-                entries.insert(
-                    index,
-                    Entry {
-                        row: Arc::new(row),
-                        spec,
-                    },
-                );
-            }
-        }
+        let (provider, row) = match position.ok().and_then(|index| self.entries.get(index)) {
+            Some(base) => (base.spec.provider, merge(&base.row, row)),
+            None => (provider, row),
+        };
+        let entry = Entry {
+            spec: Arc::new(row.spec(provider, id)),
+            row: Arc::new(row),
+        };
+        self.store(position, entry);
     }
 }
 
@@ -355,22 +335,17 @@ impl<'a> Reference<'a> {
     /// first `:` is a [`Format`]'s name.
     pub(crate) fn parse(text: &'a str) -> Option<Self> {
         let (vendor, rest) = text.split_once('/')?;
-        if vendor.is_empty() || rest.is_empty() {
-            return None;
-        }
-        if let Some((format, model)) = rest.split_once(':')
-            && let Some(format) = Format::named(format)
+        let (format, model) = if let Some((name, model)) = rest.split_once(':')
+            && let Some(format) = Format::named(name)
         {
-            return (!model.is_empty()).then_some(Self {
-                vendor,
-                model,
-                format: Some(format),
-            });
-        }
-        Some(Self {
+            (Some(format), model)
+        } else {
+            (None, rest)
+        };
+        (!vendor.is_empty() && !model.is_empty()).then_some(Self {
             vendor,
-            model: rest,
-            format: None,
+            model,
+            format,
         })
     }
 }

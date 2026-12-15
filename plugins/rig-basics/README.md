@@ -56,6 +56,22 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   helpers included, in dollars (priced calls only) or tokens
   (`BudgetPlugin`);
 - `subagents`: the `task`, `message` and `wait` tools (`SubagentsPlugin`).
+  Give `task` an existing local directory by absolute path in `cwd` to
+  set the worker's `WorkDir`. Nested tasks inherit it. `/agents` shows
+  assigned directories and live activity, including open tool names.
+  `/team` shows a live, read-only team overview. Esc returns to chat.
+  `/team inspect` follows dependencies, open calls and retained message metadata.
+  `join: true` waits for a final report. Each worker can use a different
+  model. See [quota fallback](../../docs/agent/tools.md#choosing-models-and-handling-exhausted-quota)
+  for explicit opt-in routes.
+- `review_desk`: `evidence_review` and `trace_claim` for the main agent
+  (`ReviewDeskPlugin`, off by default). Adds Subagents. Workers have only
+  `read`. See [review workflows](../../docs/agent/tools.md#review-workflows).
+- `workflow`: register a typed async Rust policy with `register_read_only`.
+  `Workflow::join` dispatches a native task and returns a report usable as
+  evidence within that call. `probe` exercises the same policy with synthetic replies.
+- `workflow_writer`: draft, test, propose and run [saved Rust workflows](../../docs/agent/tools.md#saved-rust-workflows).
+  Adds Subagents. The worker tool limit does not sandbox native code.
 
 In TUI, print and JSON runs, `--tools=read,write` limits that run to those
 tools, and `--tools=` leaves it none. Each agent keeps its own access within
@@ -80,6 +96,10 @@ before anything is admitted, as it keeps each within its parents.
 A turn's request asks for its own output limit, else the model's, fitted to
 the room its input leaves in the window, as pi asks; compaction keeps
 `[compaction] reserve_tokens` of the model's input limit free for the reply.
+A history checkpoint targets under 2,000 tokens and replaces earlier progress
+rather than listing every step. On non-reasoning models the requested output
+is capped at 4,096 tokens when a limit is known. A provider can ignore it.
+The activity line distinguishes compacting history and a split turn's prefix.
 
 `/usage` reports what the agent, the agents below it (despawned ones
 included) and the session spent: provider-supplied cost when available, otherwise API list-price
@@ -101,7 +121,7 @@ from inside the agent. Each module is an area of the plugin tree:
 `rig plugin disable rig-basics/sessions` turns off every plugin of
 `sessions` in one line (`[plugins] off`), and `enable` brings each back as
 it was. `ApprovalPlugin`, `PreviewPlugin`, `HelpersPlugin`, `BudgetPlugin`, `SubagentsPlugin`,
-`EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are off by
+`ReviewDeskPlugin`, `WorkflowWriterPlugin`, `EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are off by
 default. A plugin that needs another adds it when it is missing, as
 `SessionsPlugin` adds `SessionPickerPlugin`, `SubagentsPlugin` adds
 `ApprovalPlugin`, and `HelpersPlugin` and `BudgetPlugin` add `UsagePlugin`.

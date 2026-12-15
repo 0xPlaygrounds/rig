@@ -1,5 +1,6 @@
+use rig_core::Model;
 use rig_core::message::Message;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     Collected, Ended, ToolOutputs, app_in, collect, first_agent, log_ended, log_tool_outputs,
@@ -49,7 +50,7 @@ fn broken_arguments_run_repaired_and_are_kept_repaired() {
     turn.extend(streamed("c3", &[r#"{"path": "#]));
     turn.extend(streamed("c4", &[VALID]));
     turn.push(MockStreamEvent::final_response_with_default_usage());
-    let model = MockCompletionModel::from_stream_turns([turn, reply("done")]);
+    let model = Model::from_stream_turns([turn, reply("done")]);
 
     let home = scratch_home("corpus-ho-tool-arg-repair");
     let (mut app, wakes) = app_in(&home, &SessionId::generate());

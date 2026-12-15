@@ -50,7 +50,11 @@
 //! `patternProperties` (and so `additionalProperties` beside it, since
 //! which keys a pattern allows is not checked), and any keyword not listed.
 
-use std::{cmp::Ordering, fmt};
+use std::{
+    cmp::Ordering,
+    fmt,
+    ops::ControlFlow::{self, Break, Continue},
+};
 
 use serde_json::{Map, Number, Value};
 
@@ -99,7 +103,7 @@ pub(crate) fn validate_object(
 fn validate_target(schema: &Value, target: Target<'_>) -> Result<(), Vec<Problem>> {
     let mut problems = Vec::new();
     let mut sink = Sink::Collect(&mut problems);
-    Validator { root: schema }.check(schema, target, &Path::Root, &Refs::Empty, &mut sink);
+    let _ = Validator { root: schema }.check(schema, target, &Path::Root, &Refs::Empty, &mut sink);
     if problems.is_empty() {
         Ok(())
     } else {
@@ -111,28 +115,20 @@ fn validate_target(schema: &Value, target: Target<'_>) -> Result<(), Vec<Problem
 /// `Probe` mode (for `anyOf`/`oneOf` checks), or collect every problem in
 /// document order in `Collect` mode.
 enum Sink<'a> {
-    Probe { failed: bool },
+    Probe,
     Collect(&'a mut Vec<Problem>),
 }
 
 impl Sink<'_> {
-    fn failed(&self) -> bool {
-        matches!(self, Self::Probe { failed: true })
-    }
-
-    /// Record a problem. Returns `true` when validation should stop early
-    /// (always in `Probe` mode).
-    fn push(&mut self, path: &Path<'_>, what: impl FnOnce() -> String) -> bool {
-        match self {
-            Self::Probe { failed } => {
-                *failed = true;
-                true
-            }
-            Self::Collect(problems) => {
-                problems.push(problem_at(path, what()));
-                false
-            }
-        }
+    fn push(&mut self, path: &Path<'_>, what: impl FnOnce() -> String) -> ControlFlow<()> {
+        let Self::Collect(problems) = self else {
+            return Break(());
+        };
+        problems.push(Problem {
+            at: path.to_pointer(),
+            what: what(),
+        });
+        Continue(())
     }
 }
 
@@ -180,9 +176,6 @@ impl Path<'_> {
     }
 
     fn to_pointer(&self) -> String {
-        if matches!(self, Self::Root) {
-            return String::new();
-        }
         let mut out = String::new();
         self.write_into(&mut out);
         out
@@ -216,9 +209,8 @@ struct Validator<'s> {
 impl<'s> Validator<'s> {
     /// Zero-allocation check whether `value` satisfies `schema`.
     fn fits(&self, schema: &'s Value, value: Target<'_>, refs: &Refs<'_, 's>) -> bool {
-        let mut probe = Sink::Probe { failed: false };
-        self.check(schema, value, &Path::Root, refs, &mut probe);
-        !probe.failed()
+        self.check(schema, value, &Path::Root, refs, &mut Sink::Probe)
+            .is_continue()
     }
 
     /// Checks `value`, at `path`, against `schema`, reporting mismatches to
@@ -231,67 +223,54 @@ impl<'s> Validator<'s> {
         path: &Path<'_>,
         refs: &Refs<'_, 's>,
         sink: &mut Sink<'_>,
-    ) {
+    ) -> ControlFlow<()> {
         let schema = match schema {
             Value::Object(schema) => schema,
             Value::Bool(false) => {
-                sink.push(path, || "no value is allowed here".to_owned());
-                return;
+                return sink.push(path, || "no value is allowed here".to_owned());
             }
-            _ => return,
+            _ => return Continue(()),
         };
         if let Some(Value::String(reference)) = schema.get("$ref")
             && !refs.contains(reference.as_str())
             && let Some(target) = self.resolve(reference)
         {
             let next_refs = Refs::Cons(reference.as_str(), refs);
-            self.check(target, value, path, &next_refs, sink);
-            if sink.failed() {
-                return;
-            }
+            self.check(target, value, path, &next_refs, sink)?;
         }
         if let Some(types) = schema.get("type") {
             if !fits_type(types, value) {
-                sink.push(path, || {
-                    format!(
-                        "expected {}, got {}",
-                        expected(types),
-                        got(names_integer(types), value)
-                    )
-                });
-                return;
+                return sink.push(path, || mismatch(&[types], value));
             }
             if schema.len() == 1 {
-                return;
+                return Continue(());
             }
         }
         if let Some(Value::Array(allowed)) = schema.get("enum")
             && !allowed.iter().any(|it| same(it, value))
-            && sink.push(path, || {
+        {
+            sink.push(path, || {
                 let allowed: Vec<String> = allowed.iter().map(Value::to_string).collect();
                 format!(
                     "expected one of {}, got {}",
                     allowed.join(", "),
                     shown(value)
                 )
-            })
-        {
-            return;
+            })?;
         }
         if let Some(constant) = schema.get("const")
             && !same(constant, value)
-            && sink.push(path, || {
-                format!("expected {constant}, got {}", shown(value))
-            })
         {
-            return;
+            sink.push(path, || {
+                format!("expected {constant}, got {}", shown(value))
+            })?;
         }
         match value {
             Target::Object(fields) | Target::Value(Value::Object(fields)) => {
-                self.check_object(schema, fields, path, sink);
+                self.check_object(schema, fields, path, sink)?;
             }
             Target::Value(Value::Array(items)) => {
-                self.check_array(schema, items, path, sink);
+                self.check_array(schema, items, path, sink)?;
             }
             Target::Value(Value::String(text)) => {
                 check_count(
@@ -302,82 +281,58 @@ impl<'s> Validator<'s> {
                     || text.chars().count(),
                     path,
                     sink,
-                );
+                )?;
             }
             Target::Value(Value::Number(number)) => {
-                check_bounds(schema, number, path, sink);
+                check_bounds(schema, number, path, sink)?;
             }
             Target::Value(Value::Null | Value::Bool(_)) => {}
         }
-        if sink.failed() {
-            return;
-        }
         if let Some(Value::Array(all)) = schema.get("allOf") {
             for alternative in all {
-                self.check(alternative, value, path, refs, sink);
-                if sink.failed() {
-                    return;
-                }
+                self.check(alternative, value, path, refs, sink)?;
             }
         }
         for (keyword, exactly_one) in [("anyOf", false), ("oneOf", true)] {
             let Some(Value::Array(alternatives)) = schema.get(keyword) else {
                 continue;
             };
-            match sink {
-                Sink::Probe { failed } => {
-                    let ok = if !exactly_one {
-                        alternatives.iter().any(|alt| self.fits(alt, value, refs))
-                    } else {
-                        alternatives
-                            .iter()
-                            .filter(|alt| self.fits(alt, value, refs))
-                            .take(2)
-                            .count()
-                            == 1
+            // Only a diagnostic needs the exact count beyond a second match.
+            let limit = match (exactly_one, &*sink) {
+                (false, _) => 1,
+                (true, Sink::Probe) => 2,
+                (true, Sink::Collect(_)) => usize::MAX,
+            };
+            let fitting = alternatives
+                .iter()
+                .filter(|alt| self.fits(alt, value, refs))
+                .take(limit)
+                .count();
+            match fitting {
+                1 => {}
+                0 => {
+                    let Sink::Collect(problems) = sink else {
+                        return Break(());
                     };
-                    if !ok {
-                        *failed = true;
-                        return;
-                    }
+                    let results = alternatives.iter().map(|alt| {
+                        let mut sub = Vec::new();
+                        let _ = self.check(alt, value, path, refs, &mut Sink::Collect(&mut sub));
+                        sub
+                    });
+                    problems.extend(closest(
+                        alternatives,
+                        results,
+                        value,
+                        path.to_pointer(),
+                        keyword,
+                    ));
                 }
-                Sink::Collect(problems) => {
-                    if !exactly_one {
-                        if alternatives.iter().any(|alt| self.fits(alt, value, refs)) {
-                            continue;
-                        }
-                    } else {
-                        let fitting = alternatives
-                            .iter()
-                            .filter(|alt| self.fits(alt, value, refs))
-                            .count();
-                        if fitting == 1 {
-                            continue;
-                        }
-                        if fitting > 1 {
-                            problems.push(problem_at(
-                                path,
-                                format!(
-                                    "fits {fitting} of its `oneOf` alternatives, not exactly one"
-                                ),
-                            ));
-                            continue;
-                        }
-                    }
-                    let results: Vec<Vec<Problem>> = alternatives
-                        .iter()
-                        .map(|alt| {
-                            let mut sub = Vec::new();
-                            let mut sub_sink = Sink::Collect(&mut sub);
-                            self.check(alt, value, path, refs, &mut sub_sink);
-                            sub
-                        })
-                        .collect();
-                    let at = path.to_pointer();
-                    problems.extend(closest(alternatives, results, value, &at, keyword));
-                }
+                _ => sink.push(path, || {
+                    format!("fits {fitting} of its `oneOf` alternatives, not exactly one")
+                })?,
             }
         }
+        Continue(())
     }
 
     /// Checks an object's fields: each against its property's schema or
@@ -390,7 +345,7 @@ impl<'s> Validator<'s> {
         fields: &Map<String, Value>,
         path: &Path<'_>,
         sink: &mut Sink<'_>,
-    ) {
+    ) -> ControlFlow<()> {
         let properties = schema.get("properties").and_then(Value::as_object);
         let additional = schema
             .get("additionalProperties")
@@ -403,15 +358,6 @@ impl<'s> Validator<'s> {
                 additional,
             ) {
                 (Some(_), _) if field.is_null() && !is_required(required, key) => {}
-                (Some(property), _) => {
-                    self.check(
-                        property,
-                        Target::Value(field),
-                        &child_path,
-                        &Refs::Empty,
-                        sink,
-                    );
-                }
                 (None, Some(Value::Bool(false))) => {
                     sink.push(&child_path, || {
                         let allowed: Vec<String> = properties
@@ -424,32 +370,28 @@ impl<'s> Validator<'s> {
                         } else {
                             format!("not allowed; the keys are {}", allowed.join(", "))
                         }
-                    });
+                    })?;
                 }
-                (None, Some(additional)) => {
+                (Some(property), _) | (None, Some(property)) => {
                     self.check(
-                        additional,
+                        property,
                         Target::Value(field),
                         &child_path,
                         &Refs::Empty,
                         sink,
-                    );
+                    )?;
                 }
                 (None, None) => {}
-            }
-            if sink.failed() {
-                return;
             }
         }
         if let Some(required) = required {
             for name in required.iter().filter_map(Value::as_str) {
-                if !fields.contains_key(name)
-                    && sink.push(&Path::Key(path, name), || "missing".to_owned())
-                {
-                    return;
+                if !fields.contains_key(name) {
+                    sink.push(&Path::Key(path, name), || "missing".to_owned())?;
                 }
             }
         }
+        Continue(())
     }
 
     /// Checks an array's items, by position (`prefixItems`, or a draft-07
@@ -460,7 +402,7 @@ impl<'s> Validator<'s> {
         items: &[Value],
         path: &Path<'_>,
         sink: &mut Sink<'_>,
-    ) {
+    ) -> ControlFlow<()> {
         check_count(
             schema,
             "minItems",
@@ -469,65 +411,38 @@ impl<'s> Validator<'s> {
             || items.len(),
             path,
             sink,
-        );
-        if sink.failed() {
-            return;
-        }
+        )?;
         let (prefix, rest) = match (schema.get("prefixItems"), schema.get("items")) {
             (Some(Value::Array(prefix)), rest) => (prefix.as_slice(), rest),
             (_, Some(Value::Array(prefix))) => (prefix.as_slice(), None),
             (_, rest) => (&[][..], rest),
         };
         for (index, item) in items.iter().enumerate() {
-            let subschema = prefix
-                .get(index)
-                .or_else(|| rest.filter(|_| index >= prefix.len()));
-            if let Some(subschema) = subschema {
-                let child_path = Path::Index(path, index);
-                self.check(
-                    subschema,
-                    Target::Value(item),
-                    &child_path,
-                    &Refs::Empty,
-                    sink,
-                );
-                if sink.failed() {
-                    return;
-                }
-            }
+            let Some(subschema) = prefix.get(index).or(rest) else {
+                break;
+            };
+            self.check(
+                subschema,
+                Target::Value(item),
+                &Path::Index(path, index),
+                &Refs::Empty,
+                sink,
+            )?;
         }
+        Continue(())
     }
 
     /// The subschema a local `$ref` (`#` or `#/a/b`) points to.
     fn resolve(&self, reference: &str) -> Option<&'s Value> {
         let pointer = reference.strip_prefix('#')?;
-        if pointer.is_empty() {
-            return Some(self.root);
-        }
-        let rest = pointer.strip_prefix('/')?;
-        let mut cur = self.root;
-        for token in rest.split('/') {
-            match cur {
-                Value::Object(map) => {
-                    cur = if token.bytes().any(|b| b == b'~') {
-                        let unescaped = token.replace("~1", "/").replace("~0", "~");
-                        map.get(&unescaped)?
-                    } else {
-                        map.get(token)?
-                    };
-                }
-                Value::Array(list) => {
-                    // RFC 6901 rejects leading zeroes on multi-digit array indices.
-                    if token.len() > 1 && token.starts_with('0') {
-                        return None;
-                    }
-                    let idx = token.parse::<usize>().ok()?;
-                    cur = list.get(idx)?;
-                }
-                _ => return None,
+        crate::json_utils::pointer_tokens(pointer)?.try_fold(self.root, |value, key| {
+            // Schema references historically also resolve signed positive indices.
+            if value.is_array() && key.starts_with('+') {
+                value.get(key.parse::<usize>().ok()?)
+            } else {
+                crate::json_utils::member(value, &key)
             }
-        }
-        Some(cur)
+        })
     }
 }
 
@@ -540,9 +455,9 @@ fn is_required(required: Option<&Vec<Value>>, key: &str) -> bool {
 /// failed only inside the value and had the fewest; else that none fits.
 fn closest(
     alternatives: &[Value],
-    results: Vec<Vec<Problem>>,
+    results: impl Iterator<Item = Vec<Problem>>,
     value: Target<'_>,
-    at: &str,
+    at: String,
     keyword: &str,
 ) -> Vec<Problem> {
     let types: Option<Vec<&Value>> = alternatives
@@ -554,26 +469,19 @@ fn closest(
         })
         .collect();
     if let Some(types) = types.filter(|types| !types.is_empty()) {
-        let integer = types.iter().any(|types| names_integer(types));
-        let names: Vec<String> = types.into_iter().map(expected).collect();
-        return vec![problem(
+        return vec![Problem {
             at,
-            format!(
-                "expected {}, got {}",
-                names.join(" or "),
-                got(integer, value)
-            ),
-        )];
+            what: mismatch(&types, value),
+        }];
     }
     results
-        .into_iter()
         .filter(|problems| problems.iter().all(|it| it.at.len() > at.len()))
         .min_by_key(Vec::len)
         .unwrap_or_else(|| {
-            vec![problem(
+            vec![Problem {
                 at,
-                format!("fits none of its `{keyword}` alternatives"),
-            )]
+                what: format!("fits none of its `{keyword}` alternatives"),
+            }]
         })
 }
 
@@ -595,32 +503,25 @@ fn check_count(
     length: impl FnOnce() -> usize,
     path: &Path<'_>,
     sink: &mut Sink<'_>,
-) {
+) -> ControlFlow<()> {
     let min_limit = count_limit(schema, min);
     let max_limit = count_limit(schema, max);
     if min_limit.is_none() && max_limit.is_none() {
-        return;
+        return Continue(());
     }
-    let plural = |n: u64| {
-        if n == 1 {
-            format!("{n} {unit}")
-        } else {
-            format!("{n} {unit}s")
-        }
-    };
     let length = u64::try_from(length()).unwrap_or(u64::MAX);
-    if let Some(min) = min_limit.filter(|min| length < *min)
-        && sink.push(path, || {
-            format!("expected at least {}, got {length}", plural(min))
-        })
-    {
-        return;
+    for (words, bound) in [
+        ("at least", min_limit.filter(|min| length < *min)),
+        ("at most", max_limit.filter(|max| length > *max)),
+    ] {
+        if let Some(n) = bound {
+            sink.push(path, || {
+                let plural = if n == 1 { "" } else { "s" };
+                format!("expected {words} {n} {unit}{plural}, got {length}")
+            })?;
+        }
     }
-    if let Some(max) = max_limit.filter(|max| length > *max) {
-        sink.push(path, || {
-            format!("expected at most {}, got {length}", plural(max))
-        });
-    }
+    Continue(())
 }
 
 const NUMBER_BOUNDS: [(&str, &str, fn(Ordering) -> bool); 4] = [
@@ -636,36 +537,29 @@ fn check_bounds(
     number: &Number,
     path: &Path<'_>,
     sink: &mut Sink<'_>,
-) {
+) -> ControlFlow<()> {
     for &(key, words, fits) in &NUMBER_BOUNDS {
         let Some(bound) = schema.get(key).and_then(Value::as_number) else {
             continue;
         };
-        if !compare_numbers(number, bound).is_none_or(fits)
-            && sink.push(path, || format!("expected {words} {bound}, got {number}"))
-        {
-            return;
+        if !compare_numbers(number, bound).is_none_or(fits) {
+            sink.push(path, || format!("expected {words} {bound}, got {number}"))?;
         }
     }
+    Continue(())
 }
 
 /// Whether `value` is of the type `types` names, or one of those it lists.
 /// An unknown type name accepts.
 fn fits_type(types: &Value, value: Target<'_>) -> bool {
-    let is = |name: &str| match (name, value) {
-        ("string", Target::Value(v)) => v.is_string(),
-        ("integer", Target::Value(v)) => {
-            v.as_number().is_some_and(|number| whole(number).is_some())
-        }
-        ("number", Target::Value(v)) => v.is_number(),
-        ("boolean", Target::Value(v)) => v.is_boolean(),
-        ("array", Target::Value(v)) => v.is_array(),
-        ("object", Target::Object(_)) => true,
-        ("object", Target::Value(v)) => v.is_object(),
-        ("null", Target::Value(v)) => v.is_null(),
-        ("string" | "integer" | "number" | "boolean" | "array" | "null", Target::Object(_)) => {
-            false
-        }
+    let is = |name: &str| match name {
+        "string" => matches!(value, Target::Value(Value::String(_))),
+        "integer" => matches!(value, Target::Value(Value::Number(n)) if whole(n).is_some()),
+        "number" => matches!(value, Target::Value(Value::Number(_))),
+        "boolean" => matches!(value, Target::Value(Value::Bool(_))),
+        "array" => matches!(value, Target::Value(Value::Array(_))),
+        "object" => matches!(value, Target::Object(_) | Target::Value(Value::Object(_))),
+        "null" => matches!(value, Target::Value(Value::Null)),
         _ => true,
     };
     match types {
@@ -675,62 +569,54 @@ fn fits_type(types: &Value, value: Target<'_>) -> bool {
     }
 }
 
-/// The type `types` names, or those it lists, as words: `a string or null`.
-fn expected(types: &Value) -> String {
-    let word = |name: &str| match name {
-        "string" | "number" | "boolean" => format!("a {name}"),
-        "integer" | "array" | "object" => format!("an {name}"),
-        _ => name.to_owned(),
-    };
-    match types {
-        Value::String(name) => word(name),
-        Value::Array(names) => {
-            let words: Vec<String> = names.iter().filter_map(Value::as_str).map(word).collect();
-            words.join(" or ")
+/// Describe one rejected `type` or a set of alternatives, each a name or list.
+fn mismatch(types: &[&Value], value: Target<'_>) -> String {
+    let mut message = String::from("expected ");
+    let mut integer = false;
+    for (i, &group) in types.iter().enumerate() {
+        let names = match group {
+            Value::Array(names) => names.as_slice(),
+            name => std::slice::from_ref(name),
+        };
+        if i > 0 {
+            message.push_str(" or ");
         }
-        other => other.to_string(),
-    }
-}
-
-/// Whether `types` (a name or a list of them) names `integer`.
-fn names_integer(types: &Value) -> bool {
-    match types {
-        Value::String(name) => name == "integer",
-        Value::Array(names) => names.iter().any(|name| name == "integer"),
-        _ => false,
-    }
-}
-
-/// [`kind`] for a value where an `integer` was or was not expected: a
-/// whole number out of its range says so only where one was.
-fn got(integer: bool, value: Target<'_>) -> &'static str {
-    match value {
-        Target::Value(Value::Number(number))
-            if integer
-                && whole(number).is_none()
-                && number.as_f64().is_some_and(|n| n.fract() == 0.0) =>
-        {
-            "a number out of an integer's range"
+        for (j, name) in names.iter().filter_map(Value::as_str).enumerate() {
+            if j > 0 {
+                message.push_str(" or ");
+            }
+            integer |= name == "integer";
+            message.push_str(match name {
+                "string" | "number" | "boolean" => "a ",
+                "integer" | "array" | "object" => "an ",
+                _ => "",
+            });
+            message.push_str(name);
         }
-        value => kind(value),
     }
+    message.push_str(", got ");
+    message.push_str(kind(value, integer));
+    message
 }
 
-/// `value`'s type as words, for a problem's "got".
-fn kind(value: Target<'_>) -> &'static str {
+/// A whole number outside the integer range says so only when an integer was expected.
+fn kind(value: Target<'_>, integer: bool) -> &'static str {
     match value {
-        Target::Object(_) => "an object",
+        Target::Object(_) | Target::Value(Value::Object(_)) => "an object",
         Target::Value(Value::Null) => "null",
         Target::Value(Value::Bool(_)) => "a boolean",
         Target::Value(Value::Number(number))
             if number.as_f64().is_some_and(|n| n.fract() == 0.0) =>
         {
-            "a number"
+            if integer && whole(number).is_none() {
+                "a number out of an integer's range"
+            } else {
+                "a number"
+            }
         }
         Target::Value(Value::Number(_)) => "a number with a fraction",
         Target::Value(Value::String(_)) => "a string",
         Target::Value(Value::Array(_)) => "an array",
-        Target::Value(Value::Object(_)) => "an object",
     }
 }
 
@@ -738,9 +624,11 @@ fn kind(value: Target<'_>) -> &'static str {
 fn shown(value: Target<'_>) -> String {
     match value {
         Target::Object(_) | Target::Value(Value::Array(_) | Value::Object(_)) => {
-            kind(value).to_owned()
+            kind(value, false).to_owned()
         }
-        Target::Value(Value::String(text)) if text.chars().count() > 40 => kind(value).to_owned(),
+        Target::Value(Value::String(text)) if text.chars().count() > 40 => {
+            kind(value, false).to_owned()
+        }
         Target::Value(scalar) => scalar.to_string(),
     }
 }
@@ -763,20 +651,6 @@ fn same(a: &Value, b: Target<'_>) -> bool {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, Target::Value(b)))
         }
         (a, Target::Value(b)) => a == b,
-    }
-}
-
-fn problem_at(path: &Path<'_>, what: impl Into<String>) -> Problem {
-    Problem {
-        at: path.to_pointer(),
-        what: what.into(),
-    }
-}
-
-fn problem(at: &str, what: impl Into<String>) -> Problem {
-    Problem {
-        at: at.to_owned(),
-        what: what.into(),
     }
 }
 

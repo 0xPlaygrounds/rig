@@ -6,7 +6,8 @@ use bevy_ecs::prelude::*;
 use rig_ecs::agent::Notice;
 use rig_tui::crossterm::event::KeyCode;
 use rig_tui::{
-    AppKeyBindingsExt, KeyBinding, KeyPress, KeyPressed, KeyScope, MainTranscript, TranscriptItem,
+    AppKeyBindingsExt, KeyBinding, KeyPress, KeyPressed, KeyScope, MainPane, TranscriptItem,
+    TranscriptView,
 };
 
 use super::rewind_at;
@@ -20,7 +21,7 @@ pub(super) fn add(app: &mut App) {
 /// Branches from the selected transcript message using the tree cut rules.
 fn rewind(
     pressed: On<KeyPressed>,
-    mut view: MainTranscript,
+    mut view: Single<&mut TranscriptView, With<MainPane>>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {

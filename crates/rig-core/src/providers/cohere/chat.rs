@@ -10,7 +10,6 @@
 //! ```
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -23,14 +22,15 @@ use crate::completion::{CompletionRequest, Document, ProviderCapabilities, Repla
 use crate::error::EncodeError;
 use crate::json_utils::Lenient;
 use crate::json_utils::remove_preserving_order;
+#[cfg(test)]
+use crate::message::DocumentSourceKind as Source;
 use crate::message::{
-    AssistantContent, AssistantMessage, DocumentData, DocumentSourceKind as Source, Message,
-    MimeType, ToolChoice, ToolResult, ToolResultContent, UserContent,
+    AssistantContent, AssistantMessage, DocumentData, ToolChoice, ToolResult, ToolResultContent,
+    UserContent,
 };
 use crate::operation::Completion;
-use crate::providers::internal::object;
 use crate::providers::internal::wire_ids::WireIds;
-use crate::wire::document::slot;
+use crate::providers::internal::{chat, object, set_fields};
 use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
 
 /// Where the native chat endpoint sits under the API root.
@@ -98,8 +98,14 @@ impl NativeChat {
         mode: Mode,
         input: &mut BaseInput<'_>,
     ) -> Result<Map<String, Value>, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-        let messages = self.messages(&request.chat_history, &model)?;
+        let (model, messages) = chat::conversation(
+            request,
+            self,
+            "Cohere",
+            user_message,
+            |result, ids| Ok(tool_message(result, ids)),
+            |turn, ids| self.assistant(turn, ids),
+        )?;
         let mut tools: Vec<Value> = request
             .tools
             .iter()
@@ -111,13 +117,7 @@ impl NativeChat {
                 }
                 _ => true,
             })
-            .map(|tool| {
-                json!({"type": "function", "function": {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.parameters,
-                }})
-            })
+            .map(|tool| chat::function(tool))
             .collect();
         tools.extend(input.raw_tools()?);
         let tool_choice = match &request.tool_choice {
@@ -134,16 +134,13 @@ impl NativeChat {
             .collect();
         let response_format = request
             .output_schema
-            .clone()
-            .map(|schema| json!({"type": "json_object", "schema": schema.to_value()}));
-        Ok(crate::providers::internal::set_fields([
+            .as_ref()
+            .map(|schema| json!({"type": "json_object", "schema": schema.as_value()}));
+        Ok(set_fields([
             ("model", Some(Value::String(model))),
             ("messages", Some(Value::Array(messages))),
-            (
-                "documents",
-                (!documents.is_empty()).then_some(Value::Array(documents)),
-            ),
-            ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
+            ("documents", chat::nonempty(documents)),
+            ("tools", chat::nonempty(tools)),
             ("tool_choice", tool_choice.map(Value::from)),
             (
                 "strict_tools",
@@ -159,39 +156,6 @@ impl NativeChat {
         ]))
     }
 
-    /// The history as Cohere messages, each call and result spelled by one
-    /// [`WireIds`].
-    fn messages(&self, history: &[Arc<Message>], model: &str) -> Result<Vec<Value>, EncodeError> {
-        let ids = WireIds::for_target(history, self, model);
-        let mut messages = Vec::new();
-        for message in history {
-            match &**message {
-                Message::System { content } => {
-                    messages.push(json!({"role": "system", "content": content}));
-                }
-                Message::User { content } => {
-                    let mut parts = Vec::new();
-                    for part in content {
-                        if let UserContent::ToolResult(result) = part {
-                            user_message(&mut messages, &mut parts);
-                            messages.push(tool_message(result, &ids));
-                        } else {
-                            parts.push(user_part(part)?);
-                        }
-                    }
-                    user_message(&mut messages, &mut parts);
-                }
-                Message::Assistant(turn) => messages.extend(self.assistant(turn, &ids)),
-            }
-        }
-        if messages.is_empty() {
-            return Err(EncodeError::request(
-                "Cohere chat request has no messages after conversion",
-            ));
-        }
-        Ok(messages)
-    }
-
     /// One assistant turn: text, thinking and unknown parts as content
     /// parts, a tool plan as `tool_plan`, each call under `tool_calls`, and
     /// the citations each block's item holds, pointed at the part they
@@ -202,7 +166,7 @@ impl NativeChat {
             (Vec::new(), String::new(), Vec::new(), Vec::new());
         for block in &turn.content {
             let replay = block.replay(self, ids);
-            let kind = replay_kind(&replay);
+            let plan_block = is_plan(&replay);
             let mut item = match replay {
                 Replay::Item(item) => match item.into_owned() {
                     Value::Object(item) => item,
@@ -214,17 +178,15 @@ impl NativeChat {
                 Some(Value::Array(cited)) => cited,
                 _ => Vec::new(),
             };
-            let part = match block {
-                AssistantContent::Text(text) if !text.text.is_empty() => {
-                    json!({"type": "text", "text": text.text})
-                }
-                AssistantContent::Reasoning(reasoning) if kind.as_deref() == Some(PLAN) => {
-                    citations.extend(pointed(cited, None));
+            let (kind, text) = match block {
+                AssistantContent::Text(text) if !text.text.is_empty() => ("text", &text.text),
+                AssistantContent::Reasoning(reasoning) if plan_block => {
+                    citations.extend(cited);
                     plan.push_str(&reasoning.text);
                     continue;
                 }
                 AssistantContent::Reasoning(reasoning) if !reasoning.text.is_empty() => {
-                    json!({"type": "thinking", "thinking": reasoning.text})
+                    ("thinking", &reasoning.text)
                 }
                 AssistantContent::Opaque(opaque)
                     if opaque.replay && opaque.item.get("type").is_some() =>
@@ -235,20 +197,9 @@ impl NativeChat {
                 AssistantContent::ToolCall(call) => {
                     item.entry("type")
                         .or_insert_with(|| Value::from("function"));
-                    item.insert("id".to_owned(), Value::String(ids.spell(&call.id)));
-                    if let Some(Value::Object(function)) =
-                        slot(&mut item, "function", Value::Object)
-                    {
-                        function
-                            .insert("name".to_owned(), Value::from(call.function.name.as_str()));
-                        function.insert(
-                            "arguments".to_owned(),
-                            Value::String(
-                                serde_json::to_string(&call.function.arguments).unwrap_or_default(),
-                            ),
-                        );
-                    }
-                    calls.push(Value::Object(item));
+                    let arguments =
+                        serde_json::to_string(&call.function.arguments).unwrap_or_default();
+                    calls.push(chat::call_item(item, call, ids, Value::String(arguments)));
                     continue;
                 }
                 AssistantContent::Text(_)
@@ -256,9 +207,14 @@ impl NativeChat {
                 | AssistantContent::Image(_)
                 | AssistantContent::Opaque(_) => continue,
             };
-            citations.extend(pointed(cited, Some(content.len())));
+            for mut citation in cited {
+                if let Some(fields) = citation.as_object_mut() {
+                    fields.insert("content_index".to_owned(), Value::from(content.len()));
+                }
+                citations.push(citation);
+            }
             content.push(if item.is_empty() {
-                part
+                json!({"type": kind, (kind): text})
             } else {
                 Value::Object(item)
             });
@@ -266,24 +222,15 @@ impl NativeChat {
         if content.is_empty() && calls.is_empty() {
             return None;
         }
-        Some(Value::Object(crate::providers::internal::set_fields([
+        Some(Value::Object(set_fields([
             ("role", Some(Value::from("assistant"))),
-            (
-                "content",
-                (!content.is_empty()).then_some(Value::Array(content)),
-            ),
+            ("content", chat::nonempty(content)),
             (
                 "tool_plan",
                 (!plan.is_empty()).then_some(Value::String(plan)),
             ),
-            (
-                "tool_calls",
-                (!calls.is_empty()).then_some(Value::Array(calls)),
-            ),
-            (
-                "citations",
-                (!citations.is_empty()).then_some(Value::Array(citations)),
-            ),
+            ("tool_calls", chat::nonempty(calls)),
+            ("citations", chat::nonempty(citations)),
         ])))
     }
 }
@@ -291,36 +238,14 @@ impl NativeChat {
 /// The item kind a tool plan's reasoning block holds.
 pub(crate) const PLAN: &str = "tool_plan";
 
-/// The kind of item replay hands the encoder for a block: the current
-/// item's `type`, or the one an edited block kept.
-fn replay_kind(replay: &Replay<'_>) -> Option<String> {
-    match replay {
-        Replay::Item(item) => item.str("type").map(str::to_owned),
-        Replay::Identity(identity) => identity
-            .get("type")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+/// An edited tool plan keeps its type in the replay identity.
+fn is_plan(replay: &Replay<'_>) -> bool {
+    let kind = match replay {
+        Replay::Item(item) => item.str("type"),
+        Replay::Identity(identity) => identity.get("type").and_then(Value::as_str),
         Replay::Rebuild => None,
-    }
-}
-
-/// The kind of item `block` replays as on `target`.
-fn kind(block: &AssistantContent, target: &NativeChat) -> Option<String> {
-    replay_kind(&block.replay(target, &WireIds::default()))
-}
-
-/// `citations` as a request sends them back: each at `content_index`, the
-/// position of the part it cites, or with none for a tool plan's.
-fn pointed(citations: Vec<Value>, content_index: Option<usize>) -> Vec<Value> {
-    citations
-        .into_iter()
-        .map(|mut citation| {
-            if let (Some(citation), Some(index)) = (citation.as_object_mut(), content_index) {
-                citation.insert("content_index".to_owned(), Value::from(index));
-            }
-            citation
-        })
-        .collect()
+    };
+    kind == Some(PLAN)
 }
 
 /// `document` as a Cohere document: its metadata and `text` under `data`,
@@ -345,18 +270,13 @@ fn document_value(position: usize, document: &Document) -> Value {
 /// text, or an image by URL. Replay leaves no other part.
 fn user_part(part: &UserContent) -> Result<Value, EncodeError> {
     Ok(match part {
-        UserContent::Text(text) => json!({"type": "text", "text": text.text}),
+        UserContent::Text(text) => chat::text(&text.text),
         UserContent::Image(image) => {
-            let mime = image.media_type.as_ref().map(MimeType::to_mime_type);
-            let url = match (&image.data, mime) {
-                (Source::Url(url), _) => url.clone(),
-                (Source::Base64(data), Some(mime)) => format!("data:{mime};base64,{data}"),
-                _ => return Err(unsendable("an image")),
-            };
+            let url = image.link().ok_or_else(|| unsendable("an image"))?.url();
             object! {"type": "image_url", "image_url": object! {"url": url}}
         }
         UserContent::Document(document) => match &document.data {
-            DocumentData::Text(text) => json!({"type": "text", "text": text}),
+            DocumentData::Text(text) => chat::text(text),
             DocumentData::File(_) => return Err(unsendable("a document")),
         },
         UserContent::Audio(_) => return Err(unsendable("audio")),
@@ -371,12 +291,9 @@ fn unsendable(what: &str) -> EncodeError {
     EncodeError::request(format!("Cohere chat cannot carry {what} in this form"))
 }
 
-/// Push the user parts gathered so far as one message.
-fn user_message(messages: &mut Vec<Value>, parts: &mut Vec<Value>) {
-    if parts.is_empty() {
-        return;
-    }
-    messages.push(object! {"role": "user", "content": std::mem::take(parts)});
+fn user_message(parts: &[UserContent]) -> Result<Value, EncodeError> {
+    let content = parts.iter().map(user_part).collect::<Result<Vec<_>, _>>()?;
+    Ok(object! {"role": "user", "content": content})
 }
 
 /// A result as the `tool` message that answers its call, its parts as text.
@@ -385,10 +302,8 @@ fn tool_message(result: &ToolResult, ids: &WireIds) -> Value {
         .content
         .iter()
         .filter_map(|part| match part {
-            ToolResultContent::Text(text) => Some(json!({"type": "text", "text": text.text})),
-            ToolResultContent::Json { value } => {
-                Some(json!({"type": "text", "text": value.to_string()}))
-            }
+            ToolResultContent::Text(text) => Some(chat::text(&text.text)),
+            ToolResultContent::Json { value } => Some(chat::text(value.to_string())),
             ToolResultContent::Image(_) => None,
         })
         .collect();
@@ -399,7 +314,6 @@ impl Wire for NativeChat {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = super::streaming::ChatEvent;
     type Decoder = ChatDecoder;
     type Reassembler = super::streaming::document::ChatResponse;
 
@@ -415,11 +329,6 @@ impl Wire for NativeChat {
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         let body = self.body(&request, mode)?;
-        crate::providers::internal::trace_json(
-            crate::providers::internal::LogTarget::Completions,
-            "Cohere chat request",
-            &body,
-        );
         let request = self.provider.post(CHAT_PATH).body(body.into_body())?;
         let framing = match mode {
             Mode::Streaming => Framing::Sse,
@@ -538,11 +447,7 @@ impl crate::completion::ReplayTarget for NativeChat {
     fn encodes(&self, _model: &str, media: crate::completion::Media<'_>) -> bool {
         use crate::completion::{Media, Place};
         match media {
-            Media::Image(image, Place::User) => match &image.data {
-                Source::Url(_) => true,
-                Source::Base64(_) => image.media_type.is_some(),
-                _ => false,
-            },
+            Media::Image(image, Place::User) => image.link().is_some(),
             Media::Document(document) => matches!(document.data, DocumentData::Text(_)),
             Media::Image(..) | Media::Audio(_) | Media::Video(_) => false,
         }
@@ -571,7 +476,7 @@ impl crate::completion::ReplayTarget for NativeChat {
         match block {
             AssistantContent::Text(text) => !text.text.is_empty(),
             AssistantContent::Reasoning(reasoning) => {
-                !reasoning.text.is_empty() && kind(block, self).as_deref() != Some(PLAN)
+                !reasoning.text.is_empty() && !is_plan(&block.replay(self, &WireIds::default()))
             }
             AssistantContent::Opaque(opaque) => opaque.item.get("type").is_some(),
             AssistantContent::ToolCall(_) => true,
@@ -580,5 +485,7 @@ impl crate::completion::ReplayTarget for NativeChat {
     }
 }
 
+#[cfg(test)]
+use crate::message::Message;
 #[cfg(test)]
 mod tests;

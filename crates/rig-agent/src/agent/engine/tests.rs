@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use crate::agent::{
-    CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent, HookStack,
-    InvalidToolCallAction, InvalidToolCallContext, ModelTurnAction, ModelTurnFinished,
-    ObservationAction, OutcomeAction, OutcomeEvent, ReasoningDelta, TextDelta, ToolCallDelta,
+    CompletionCallEvent, DispatchAction, DispatchEvent, HookAction, HookStack,
+    InvalidToolCallAction, InvalidToolCallContext, ModelTurnFinished, OutcomeAction, OutcomeEvent,
+    ReasoningDelta, RetryRequest, TextDelta, ToolCallDelta,
 };
 
 use std::sync::{
@@ -23,13 +23,14 @@ use crate::completion::{Message, PromptError, Usage};
 use crate::run::OutputMode;
 use crate::streaming::{Item, StreamEvent};
 use crate::test_utils::{
-    Counted, MockAddTool, MockCompletionModel, MockOperationArgs, MockScript, MockStreamEvent,
+    Counted, MockAddTool, MockOperationArgs, MockRuntime, MockScript, MockStreamEvent,
     MockSubtractTool, MockToolError, MockTurn, drive_to_final_response,
 };
 use crate::tool::{
     Tool, ToolContext, ToolExecutionError,
     server::{ToolServer, ToolServerHandle},
 };
+use rig_core::Model;
 use rig_core::driver::{Exchange, Opening};
 use rig_core::message::{
     AssistantContent, ToolCall as MessageToolCall, ToolChoice, ToolFunction, UserContent,
@@ -109,17 +110,17 @@ impl AgentHook for RecordingHook {
         &self,
         _: &HookContext,
         _: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         self.record(Event::CompletionCall);
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
     async fn on_model_turn_finished(
         &self,
         _: &HookContext,
         _: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.record(Event::ModelTurnFinished);
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
     async fn on_invalid_tool_call(
         &self,
@@ -151,21 +152,17 @@ impl AgentHook for RecordingHook {
         }
         OutcomeAction::proceed()
     }
-    async fn on_text_delta(&self, _: &HookContext, _: TextDelta<'_>) -> ObservationAction {
+    async fn on_text_delta(&self, _: &HookContext, _: TextDelta<'_>) -> HookAction {
         self.record(Event::TextDelta);
-        ObservationAction::continue_run()
+        HookAction::Continue
     }
-    async fn on_reasoning_delta(
-        &self,
-        _: &HookContext,
-        _: ReasoningDelta<'_>,
-    ) -> ObservationAction {
+    async fn on_reasoning_delta(&self, _: &HookContext, _: ReasoningDelta<'_>) -> HookAction {
         self.record(Event::ReasoningDelta);
-        ObservationAction::continue_run()
+        HookAction::Continue
     }
-    async fn on_tool_call_delta(&self, _: &HookContext, _: ToolCallDelta<'_>) -> ObservationAction {
+    async fn on_tool_call_delta(&self, _: &HookContext, _: ToolCallDelta<'_>) -> HookAction {
         self.record(Event::ToolCallDelta);
-        ObservationAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -190,9 +187,9 @@ impl AgentHook for FinishLifecycleHook {
         &self,
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         *self.pending_prompt.lock().expect("pending prompt") = Some(event.prompt.clone());
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
@@ -224,9 +221,9 @@ impl AgentHook for FinishLifecycleHook {
         &self,
         _ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.model_turns.fetch_add(1, SeqCst);
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -243,11 +240,9 @@ fn canonical_usage() -> Usage {
 /// cassette-tested per provider).
 #[tokio::test]
 async fn completion_response_hook_and_calls_carry_identity_metadata() {
-    type IdentityTriple = (Option<String>, Option<String>);
-
     #[derive(Clone, Default)]
     struct IdentityHook {
-        seen: Arc<Mutex<Vec<IdentityTriple>>>,
+        seen: Arc<Mutex<Vec<(Option<String>, Option<String>)>>>,
     }
 
     impl AgentHook for IdentityHook {
@@ -263,7 +258,7 @@ async fn completion_response_hook_and_calls_carry_identity_metadata() {
     }
 
     let hook = IdentityHook::default();
-    let response = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::text("reply")
+    let response = AgentBuilder::new(Model::from_turns([MockTurn::text("reply")
         .with_response_id("resp_1")
         .with_provider_request_id("req_1")]))
     .add_hook(hook.clone())
@@ -289,7 +284,7 @@ async fn completion_response_hook_and_calls_carry_identity_metadata() {
 #[tokio::test]
 async fn failed_attempt_error_carries_its_own_request_id() {
     let hook = TurnIdentityHook::default();
-    let error = AgentBuilder::new(MockCompletionModel::from_turns([
+    let error = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("tc1", "add", serde_json::json!({"x": 2, "y": 3}))
             .with_provider_request_id("req-success-1"),
         MockTurn::provider_response_error(
@@ -350,12 +345,12 @@ impl AgentHook for TurnIdentityHook {
         &self,
         _ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.turns
             .lock()
             .expect("turn identities")
             .push(event.identity.clone());
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
@@ -382,7 +377,7 @@ fn stream_final_with_id(response_id: &str) -> MockStreamEvent {
 #[tokio::test]
 async fn model_turn_finished_identity_blocking_tool_only_and_text() {
     let hook = TurnIdentityHook::default();
-    let response = AgentBuilder::new(MockCompletionModel::from_turns([
+    let response = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("tc1", "add", json!({"x": 2, "y": 3}))
             .with_provider_request_id("req-turn-1")
             .with_response_id("resp-turn-1"),
@@ -428,7 +423,7 @@ async fn model_turn_finished_identity_blocking_tool_only_and_text() {
 #[tokio::test]
 async fn model_turn_finished_identity_streamed_tool_only_and_text() {
     let hook = TurnIdentityHook::default();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_name_delta("tc1", "add"),
             MockStreamEvent::tool_call_arguments_delta("tc1", "{\"x\":2,\"y\":3}"),
@@ -489,19 +484,19 @@ async fn retried_turn_reports_the_retried_attempts_own_identity() {
             &self,
             _ctx: &HookContext,
             event: ModelTurnFinished<'_>,
-        ) -> ModelTurnAction {
+        ) -> HookAction<RetryRequest> {
             let mut seen = self.seen.lock().expect("retry identities");
             seen.push(event.identity.provider_request_id.clone());
             if seen.len() == 1 {
-                ModelTurnAction::repeat()
+                HookAction::repeat()
             } else {
-                ModelTurnAction::continue_run()
+                HookAction::Continue
             }
         }
     }
 
     let hook = RetryOnceCapturingIdentity::default();
-    AgentBuilder::new(MockCompletionModel::from_turns([
+    AgentBuilder::new(Model::from_turns([
         MockTurn::text("first attempt").with_provider_request_id("req-attempt-1"),
         MockTurn::text("second attempt").with_provider_request_id("req-attempt-2"),
     ]))
@@ -622,8 +617,8 @@ async fn frames_after_the_providers_end_are_not_read() {
     }
 }
 
-fn blocking_model() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn blocking_model() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::tool_call("tc1", "add", json!({"x": 2, "y": 3})),
         MockTurn::text("the answer is 5"),
     ])
@@ -633,8 +628,8 @@ fn blocking_model() -> MockCompletionModel {
 /// (`tc1`) *and* the wire restates it as one complete `ToolCall`. See
 /// [`streamed_tool_call_items_share_one_block_id`] for the
 /// correlation contract this pins.
-fn streaming_model() -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn streaming_model() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_name_delta("tc1", "add"),
             MockStreamEvent::tool_call_arguments_delta("tc1", "{\"x\":2,\"y\":3}"),
@@ -698,10 +693,11 @@ mod structured_tool_results {
         OutcomeAction, OutcomeEvent,
     };
     use crate::test_utils::{
-        MockAddTool, MockCompletionModel, MockDeniedTool, MockFailingTool, MockHandledFailureTool,
-        MockMetadataTool, MockRequestId, MockStreamEvent, MockTurn, drive_to_final_response,
+        MockAddTool, MockDeniedTool, MockFailingTool, MockHandledFailureTool, MockMetadataTool,
+        MockRequestId, MockRuntime, MockScript, MockStreamEvent, MockTurn, drive_to_final_response,
     };
     use crate::tool::{ToolErrorKind, ToolResult};
+    use rig_core::Model;
 
     /// Records, for every `ToolResult` event, a compact outcome label and the
     /// model-visible result string — the machine metadata a policy reads.
@@ -751,16 +747,16 @@ mod structured_tool_results {
     }
 
     /// A blocking model that calls `tool` once, then answers.
-    fn model_one_tool_then_text(tool: &str) -> MockCompletionModel {
-        MockCompletionModel::from_turns([
+    fn model_one_tool_then_text(tool: &str) -> Model<MockScript, MockRuntime> {
+        Model::from_turns([
             MockTurn::tool_call("tc1", tool, json!({})),
             MockTurn::text("done"),
         ])
     }
 
     /// A streaming model that calls `tool` once, then answers.
-    fn stream_model_one_tool_then_text(tool: &str) -> MockCompletionModel {
-        MockCompletionModel::from_stream_turns([
+    fn stream_model_one_tool_then_text(tool: &str) -> Model<MockScript, MockRuntime> {
+        Model::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call_name_delta("tc1", tool),
                 MockStreamEvent::tool_call_arguments_delta("tc1", "{}"),
@@ -824,7 +820,7 @@ mod structured_tool_results {
         }
 
         let observer = OutcomeHook::default();
-        let err = AgentBuilder::new(MockCompletionModel::from_turns([
+        let err = AgentBuilder::new(Model::from_turns([
             MockTurn::tool_call("tc1", "flaky_tool", json!({})),
             MockTurn::tool_call("tc2", "flaky_tool", json!({})),
             MockTurn::text("unreachable"),
@@ -1246,7 +1242,7 @@ mod structured_tool_results {
     #[tokio::test]
     async fn invalid_args_are_classified_as_invalid_args() {
         let hook = OutcomeHook::default();
-        AgentBuilder::new(MockCompletionModel::from_turns([
+        AgentBuilder::new(Model::from_turns([
             // `add` needs integers; a string is a hard parse failure.
             MockTurn::tool_call("tc1", "add", json!({ "x": "not-a-number", "y": 1 })),
             MockTurn::text("done"),
@@ -1434,20 +1430,17 @@ mod structured_tool_results {
         ]);
 
         let observer = OutcomeHook::default();
-        let response = AgentBuilder::new(MockCompletionModel::from_turns([
-            turn,
-            MockTurn::text("done"),
-        ]))
-        .tool(MockAddTool)
-        .tool(MockFailingTool::new(ToolErrorKind::Timeout))
-        .add_hook(observer.clone())
-        .build()
-        .prompt("go")
-        .max_turns(3)
-        .tool_concurrency(2)
-        .run()
-        .await
-        .expect("run should succeed");
+        let response = AgentBuilder::new(Model::from_turns([turn, MockTurn::text("done")]))
+            .tool(MockAddTool)
+            .tool(MockFailingTool::new(ToolErrorKind::Timeout))
+            .add_hook(observer.clone())
+            .build()
+            .prompt("go")
+            .max_turns(3)
+            .tool_concurrency(2)
+            .run()
+            .await
+            .expect("run should succeed");
 
         // Hook order may interleave under concurrency, so compare as a set.
         let mut outcomes = observer.outcomes();
@@ -1499,8 +1492,9 @@ mod span_safety_net {
 
     use crate::agent::{AgentBuilder, HookContext, OutcomeAction, OutcomeEvent};
     use crate::completion::Usage;
-    use crate::test_utils::{MockAddTool, MockCompletionModel, MockTurn, TraceCapture};
+    use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockTurn, TraceCapture};
     use crate::tool::{ToolContext, ToolExecutionError};
+    use rig_core::Model;
 
     fn usage(input: u64, output: u64) -> Usage {
         Usage::new().input_tokens(input).output_tokens(output)
@@ -1508,8 +1502,8 @@ mod span_safety_net {
 
     /// Two-turn tool scenario: the blocking driver emits chat -> execute_tool
     /// -> chat, exercising the `follows_from` chain.
-    fn tool_then_text_model() -> MockCompletionModel {
-        MockCompletionModel::from_turns([
+    fn tool_then_text_model() -> Model<MockScript, MockRuntime> {
+        Model::from_turns([
             MockTurn::tool_call("tc1", "add", serde_json::json!({"x": 2, "y": 3}))
                 .with_usage(usage(7, 11)),
             MockTurn::text("the answer is 5").with_usage(usage(13, 17)),
@@ -1604,9 +1598,7 @@ mod span_safety_net {
         )
         .layered(DenyLayer);
         let server = crate::tool::server::ToolServer::new()
-            .registered_tool(
-                crate::tool::RegisteredTool::from_handler(adder).expect("a tool handler"),
-            )
+            .tool(crate::tool::RegisteredTool::from_handler(adder).expect("a tool handler"))
             .run();
         AgentBuilder::new(tool_then_text_model())
             .tool_server_handle(server)
@@ -1637,7 +1629,7 @@ mod span_safety_net {
         tracing::callsite::rebuild_interest_cache();
         capture.clear();
 
-        let model = MockCompletionModel::from_turns([
+        let model = Model::from_turns([
             MockTurn::tool_call("tc1", "raw_output", serde_json::json!({})),
             MockTurn::text("ok"),
         ]);
@@ -1679,7 +1671,7 @@ mod span_safety_net {
         tracing::callsite::rebuild_interest_cache();
         capture.clear();
 
-        let result = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::tool_call(
+        let result = AgentBuilder::new(Model::from_turns([MockTurn::tool_call(
             "tc1",
             "raw_output",
             serde_json::json!({}),
@@ -1869,8 +1861,7 @@ async fn touch_log(paths: &[&str], ordered: bool) -> Vec<String> {
             ),
         ))
     });
-    let model =
-        MockCompletionModel::from_turns([MockTurn::from_contents(calls), MockTurn::text("done")]);
+    let model = Model::from_turns([MockTurn::from_contents(calls), MockTurn::text("done")]);
     let tool = TouchTool::default();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -1943,7 +1934,7 @@ async fn unordered_calls_on_one_file_overlap() {
 /// streaming driver.)
 #[tokio::test]
 async fn run_preserves_tool_call_order_under_out_of_order_completion() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::from_contents([
             tool_call_content("tc1", json!({"x": 1, "y": 0})),
             tool_call_content("tc2", json!({"x": 2, "y": 0})),
@@ -2038,7 +2029,7 @@ impl Tool for FirstCallSettlesLastTool {
 async fn duplicate_call_ids_keep_their_own_results_when_settling_out_of_order() {
     use crate::run::{AgentRun, AgentRunStep, ModelTurn, TurnPolicy};
 
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::text("done")]))
+    let agent = AgentBuilder::new(Model::from_turns([MockTurn::text("done")]))
         .tool(FirstCallSettlesLastTool {
             gate: Arc::new(Notify::new()),
         })
@@ -2110,7 +2101,7 @@ async fn duplicate_call_ids_keep_their_own_results_when_settling_out_of_order() 
 async fn a_resumed_call_to_an_unregistered_tool_lists_the_registered_ones() {
     use crate::run::{AgentRun, AgentRunStep, ModelTurn, TurnPolicy};
 
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::text("done")]))
+    let agent = AgentBuilder::new(Model::from_turns([MockTurn::text("done")]))
         .tool(MockSubtractTool)
         .build();
     let mut run = AgentRun::from_spec(&agent.run_spec(), Message::user("go"), None).max_turns(2);
@@ -2203,7 +2194,7 @@ fn tool_result_ids(messages: &[Message]) -> Vec<String> {
 /// the first call.
 #[tokio::test]
 async fn stream_preserves_history_order_under_out_of_order_completion() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tc1", "add", json!({"x": 1, "y": 0})),
             MockStreamEvent::tool_call("tc2", "add", json!({"x": 2, "y": 0})),
@@ -2247,7 +2238,7 @@ async fn stream_preserves_history_order_under_out_of_order_completion() {
 /// is still surfaced second, matching persisted history order.
 #[tokio::test]
 async fn stream_emits_tool_results_in_call_order_after_batch_settles_under_concurrency() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tc1", "add", json!({"x": 1, "y": 0})),
             MockStreamEvent::tool_call("tc2", "add", json!({"x": 2, "y": 0})),
@@ -2333,8 +2324,8 @@ impl AgentHook for OrderedTerminateHook {
     }
 }
 
-fn two_terminating_tools_blocking_model() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn two_terminating_tools_blocking_model() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::from_contents([
             tool_call_content("tc1", json!({"x": 1, "y": 1})),
             tool_call_content("tc2", json!({"x": 2, "y": 2})),
@@ -2343,8 +2334,8 @@ fn two_terminating_tools_blocking_model() -> MockCompletionModel {
     ])
 }
 
-fn two_terminating_tools_streaming_model() -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn two_terminating_tools_streaming_model() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tc1", "add", json!({"x": 1, "y": 1})),
             MockStreamEvent::tool_call("tc2", "add", json!({"x": 2, "y": 2})),
@@ -2593,7 +2584,7 @@ async fn stream_hook_skip_surfaces_result_without_execution_commit() {
     }
 
     let calls = Arc::new(AtomicU32::new(0));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tc1", "add", json!({"x": 1, "y": 2})),
             MockStreamEvent::final_response_with_total_tokens(0),
@@ -2656,12 +2647,12 @@ async fn required_with_empty_active_tools_errors_locally_without_provider_call()
             &self,
             _ctx: &HookContext,
             _event: CompletionCallEvent<'_>,
-        ) -> CompletionCallAction {
-            CompletionCallAction::patch(RequestPatch::new().active_tools(Vec::<String>::new()))
+        ) -> HookAction<RequestPatch> {
+            HookAction::Apply(RequestPatch::new().active_tools(Vec::<String>::new()))
         }
     }
 
-    let model = MockCompletionModel::from_turns([MockTurn::text("unreachable")]);
+    let model = Model::from_turns([MockTurn::text("unreachable")]);
     let probe = model.clone();
     let err = AgentBuilder::new(model)
         .tool(MockAddTool)
@@ -2698,12 +2689,12 @@ async fn specific_naming_filtered_out_tool_errors_locally_without_provider_call(
             &self,
             _ctx: &HookContext,
             _event: CompletionCallEvent<'_>,
-        ) -> CompletionCallAction {
-            CompletionCallAction::patch(RequestPatch::new().active_tools(["add"]))
+        ) -> HookAction<RequestPatch> {
+            HookAction::Apply(RequestPatch::new().active_tools(["add"]))
         }
     }
 
-    let model = MockCompletionModel::from_turns([MockTurn::text("unreachable")]);
+    let model = Model::from_turns([MockTurn::text("unreachable")]);
     let probe = model.clone();
     let err = AgentBuilder::new(model)
         .tool(MockAddTool)
@@ -2750,11 +2741,11 @@ impl AgentHook for TerminateOn {
         &self,
         _: &HookContext,
         _: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if self.0 == TerminatePoint::CompletionCall {
-            CompletionCallAction::stop("stop here")
+            HookAction::stop("stop here")
         } else {
-            CompletionCallAction::continue_run()
+            HookAction::Continue
         }
     }
     async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
@@ -2922,7 +2913,7 @@ async fn run_blocking_scenario(
     turns: &[ScriptedTurn],
     extra: impl AgentHook + 'static,
 ) -> ParityOutcome {
-    let model = MockCompletionModel::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn));
+    let model = Model::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn));
     let hook = RecordingHook::default();
     let response = AgentBuilder::new(model)
         .tool(MockAddTool)
@@ -2948,9 +2939,7 @@ async fn run_streaming_scenario(
     shape: StreamShape,
     extra: impl AgentHook + 'static,
 ) -> ParityOutcome {
-    let model = MockCompletionModel::from_stream_turns(
-        turns.iter().map(|turn| turn.as_stream_events(shape)),
-    );
+    let model = Model::from_stream_turns(turns.iter().map(|turn| turn.as_stream_events(shape)));
     let hook = RecordingHook::default();
     let mut stream = AgentBuilder::new(model)
         .tool(MockAddTool)
@@ -3179,13 +3168,13 @@ async fn check_tool_target_patch_is_refused(streaming: bool) {
         ScriptedTurn::Text("done"),
     ];
     let model = if streaming {
-        MockCompletionModel::from_stream_turns(
+        Model::from_stream_turns(
             turns
                 .iter()
                 .map(|turn| turn.as_stream_events(StreamShape::Complete)),
         )
     } else {
-        MockCompletionModel::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn))
+        Model::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn))
     };
     let observed = RecordingHook::default();
     let policy = ToolTargetPolicySpy::default();
@@ -3274,7 +3263,8 @@ impl AgentHook for CompletionDispatchPatch {
 /// the definitions or rewrites an ordinary tool goes through.
 #[tokio::test]
 async fn a_completion_dispatch_patch_cannot_change_the_tool_policy() {
-    type Patch = fn(&mut rig_core::completion::CompletionRequest);
+    use rig_core::completion::CompletionRequest;
+
     const OUTPUT_TOOL: &str = "final_result";
     let specific = ToolChoice::Specific {
         function_names: [
@@ -3285,7 +3275,7 @@ async fn a_completion_dispatch_patch_cannot_change_the_tool_policy() {
         .map(|name| rig_core::message::ToolName::new(name).expect("tool name"))
         .to_vec(),
     };
-    let cases: [(Option<ToolChoice>, Patch, bool); 9] = [
+    let cases: [(Option<ToolChoice>, fn(&mut CompletionRequest), bool); 9] = [
         (
             None,
             |request| request.tool_choice = Some(ToolChoice::None),
@@ -3359,7 +3349,7 @@ async fn a_completion_dispatch_patch_cannot_change_the_tool_policy() {
     ];
     for (index, (choice, patch, allowed)) in cases.into_iter().enumerate() {
         let executed = Arc::new(AtomicU32::new(0));
-        let model = MockCompletionModel::from_turns(
+        let model = Model::from_turns(
             [
                 ScriptedTurn::ToolCalls(vec![ScriptedToolCall {
                     id: "patched-completion",
@@ -3446,7 +3436,7 @@ struct PausingScript {
 impl PausingScript {
     /// `inner`'s script behind the pause, as a model.
     fn model(
-        inner: MockCompletionModel,
+        inner: Model<MockScript, MockRuntime>,
     ) -> (rig_core::Model<MockScript, Self>, Arc<Notify>, Arc<Notify>) {
         let request_started = Arc::new(Notify::new());
         let release_response = Arc::new(Notify::new());
@@ -3502,10 +3492,10 @@ fn one_hook_instance_attaches_to_distinct_completion_models() {
     impl AgentHook for ProviderIndependentHook {}
 
     let hook = ProviderIndependentHook;
-    let _mock_agent = AgentBuilder::new(MockCompletionModel::from_turns([]))
+    let _mock_agent = AgentBuilder::new(Model::from_turns([]))
         .add_hook(hook.clone())
         .build();
-    let (other_model, _, _) = PausingScript::model(MockCompletionModel::from_turns([]));
+    let (other_model, _, _) = PausingScript::model(Model::from_turns([]));
     let _other_agent = AgentBuilder::new(other_model).add_hook(hook).build();
 }
 
@@ -3578,8 +3568,8 @@ impl AgentHook for ExtraContextHook {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        CompletionCallAction::patch(RequestPatch::new().context(hook_doc(self.id, self.text)))
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(RequestPatch::new().context(hook_doc(self.id, self.text)))
     }
 }
 
@@ -3677,7 +3667,7 @@ async fn extra_context_appears_after_static_context_on_both_surfaces() {
         );
     }
 
-    let blocking_model = MockCompletionModel::from_turns([MockTurn::text("done")]);
+    let blocking_model = Model::from_turns([MockTurn::text("done")]);
     let blocking_probe = blocking_model.clone();
     AgentBuilder::new(blocking_model)
         .context("static context text")
@@ -3692,7 +3682,7 @@ async fn extra_context_appears_after_static_context_on_both_surfaces() {
         .expect("blocking run should succeed");
     assert_docs(blocking_probe.requests().first().expect("one request"));
 
-    let streaming_model = MockCompletionModel::from_stream_turns([one_text_stream_turn("done")]);
+    let streaming_model = Model::from_stream_turns([one_text_stream_turn("done")]);
     let streaming_probe = streaming_model.clone();
     let mut stream = AgentBuilder::new(streaming_model)
         .context("static context text")
@@ -3725,7 +3715,7 @@ async fn dynamic_context_preserves_query_selection_formatting_and_order_on_both_
     }
 
     let blocking_queries = Arc::new(Mutex::new(Vec::new()));
-    let blocking_model = MockCompletionModel::from_turns([MockTurn::text("done")]);
+    let blocking_model = Model::from_turns([MockTurn::text("done")]);
     let blocking_probe = blocking_model.clone();
     AgentBuilder::new(blocking_model)
         .context("static context")
@@ -3749,7 +3739,7 @@ async fn dynamic_context_preserves_query_selection_formatting_and_order_on_both_
     assert_documents(blocking_probe.requests().first().expect("one request"));
 
     let streaming_queries = Arc::new(Mutex::new(Vec::new()));
-    let streaming_model = MockCompletionModel::from_stream_turns([one_text_stream_turn("done")]);
+    let streaming_model = Model::from_stream_turns([one_text_stream_turn("done")]);
     let streaming_probe = streaming_model.clone();
     let mut stream = AgentBuilder::new(streaming_model)
         .dynamic_context(
@@ -3791,7 +3781,7 @@ async fn dynamic_context_preserves_query_selection_formatting_and_order_on_both_
 #[tokio::test]
 async fn dynamic_context_and_application_hooks_follow_registration_order() {
     let queries = Arc::new(Mutex::new(Vec::new()));
-    let model = MockCompletionModel::from_turns([MockTurn::text("done")]);
+    let model = Model::from_turns([MockTurn::text("done")]);
     let probe = model.clone();
     AgentBuilder::new(model)
         .context("static")
@@ -3847,7 +3837,7 @@ async fn dynamic_context_and_application_hooks_follow_registration_order() {
     );
 
     let skipped_queries = Arc::new(Mutex::new(Vec::new()));
-    let error = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::text("unused")]))
+    let error = AgentBuilder::new(Model::from_turns([MockTurn::text("unused")]))
         .add_hook(TerminateOn(TerminatePoint::CompletionCall))
         .dynamic_context(
             1,
@@ -3867,7 +3857,7 @@ async fn dynamic_context_and_application_hooks_follow_registration_order() {
 
 #[tokio::test]
 async fn dynamic_context_retrieval_failure_stops_before_provider_io_on_both_surfaces() {
-    let blocking_model = MockCompletionModel::from_turns([MockTurn::text("unused")]);
+    let blocking_model = Model::from_turns([MockTurn::text("unused")]);
     let blocking_probe = blocking_model.clone();
     let error = AgentBuilder::new(blocking_model)
         .dynamic_context(1, FailingContextIndex)
@@ -3883,7 +3873,7 @@ async fn dynamic_context_retrieval_failure_stops_before_provider_io_on_both_surf
     ));
     assert_eq!(blocking_probe.request_count(), 0);
 
-    let streaming_model = MockCompletionModel::from_stream_turns([one_text_stream_turn("unused")]);
+    let streaming_model = Model::from_stream_turns([one_text_stream_turn("unused")]);
     let streaming_probe = streaming_model.clone();
     let mut stream = AgentBuilder::new(streaming_model)
         .dynamic_context(1, FailingContextIndex)
@@ -3914,8 +3904,8 @@ async fn history_patch_changes_sent_messages_not_transcript_on_both_surfaces() {
             &self,
             _ctx: &HookContext,
             _event: CompletionCallEvent<'_>,
-        ) -> CompletionCallAction {
-            CompletionCallAction::patch(RequestPatch::new().history([Message::user(SENTINEL)]))
+        ) -> HookAction<RequestPatch> {
+            HookAction::Apply(RequestPatch::new().history([Message::user(SENTINEL)]))
         }
     }
 
@@ -3937,7 +3927,7 @@ async fn history_patch_changes_sent_messages_not_transcript_on_both_surfaces() {
         })
     }
 
-    let blocking_model = MockCompletionModel::from_turns([MockTurn::text("done")]);
+    let blocking_model = Model::from_turns([MockTurn::text("done")]);
     let blocking_probe = blocking_model.clone();
     let blocking = AgentBuilder::new(blocking_model)
         .add_hook(HistoryOverrideHook)
@@ -3955,7 +3945,7 @@ async fn history_patch_changes_sent_messages_not_transcript_on_both_surfaces() {
         "the persisted transcript is untouched by the per-turn history override"
     );
 
-    let streaming_model = MockCompletionModel::from_stream_turns([one_text_stream_turn("done")]);
+    let streaming_model = Model::from_stream_turns([one_text_stream_turn("done")]);
     let streaming_probe = streaming_model.clone();
     let stream = AgentBuilder::new(streaming_model)
         .add_hook(HistoryOverrideHook)
@@ -4122,26 +4112,26 @@ impl AgentHook for RegisterLateFinalResultTool {
         &self,
         ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         if ctx.turn() == 1 {
             self.handle.add_tool(FinalResultTool);
         }
 
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 
     async fn on_completion_call(
         &self,
         ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if ctx.turn() == 2
             && let Some(patch) = &self.second_turn_patch
         {
-            return CompletionCallAction::patch(patch.clone());
+            return HookAction::Apply(patch.clone());
         }
 
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -4166,7 +4156,7 @@ fn assert_structured_output_collision_error(message: &str) {
 #[tokio::test]
 async fn late_output_tool_collision_is_checked_after_active_tools_filtering() {
     let handle = ToolServer::new().tool(MockAddTool).run();
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("add-1", "add", json!({ "x": 1, "y": 2 })),
         MockTurn::tool_call("add-2", "add", json!({ "x": 3, "y": 4 })),
         MockTurn::tool_call(
@@ -4226,8 +4216,8 @@ impl AgentHook for ActiveToolsAddOnly {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        CompletionCallAction::patch(RequestPatch::new().active_tools(["add"]))
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(RequestPatch::new().active_tools(["add"]))
     }
 }
 
@@ -4246,7 +4236,7 @@ async fn active_tools_filter_does_not_let_output_tool_collide_with_a_filtered_re
     // run succeeds also exercises finalization: the model's call to
     // `final_result_1` must be intercepted as the output tool, so this fails if
     // the picked name and the intercept name ever drift apart.
-    let model = MockCompletionModel::from_turns([MockTurn::tool_call(
+    let model = Model::from_turns([MockTurn::tool_call(
         "out1",
         "final_result_1",
         json!({ "answer": "done" }),
@@ -4300,7 +4290,7 @@ async fn active_tools_filter_does_not_let_output_tool_collide_with_a_filtered_re
 /// Guards the narrowed `StreamAssistantItem` contract.
 #[tokio::test]
 async fn output_tool_finalization_emits_no_complete_tool_call_stream_item() {
-    let mut stream = AgentBuilder::new(MockCompletionModel::from_stream_turns([vec![
+    let mut stream = AgentBuilder::new(Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("out1", "final_result", json!({ "answer": "done" })),
         MockStreamEvent::final_response_with_total_tokens(0),
     ]]))
@@ -4479,8 +4469,7 @@ async fn human_in_the_loop_abort_terminates_the_run() {
     const ABORT_REASON: &str = "aborted by the human reviewer";
 
     // Blocking driver: the run resolves to a Cancelled error.
-    let blocking_model =
-        MockCompletionModel::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn));
+    let blocking_model = Model::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn));
     let err = AgentBuilder::new(blocking_model)
         .tool(MockAddTool)
         .build()
@@ -4497,7 +4486,7 @@ async fn human_in_the_loop_abort_terminates_the_run() {
 
     // Streaming driver: the stream yields an error carrying the same reason and
     // never reaches the "unreachable" final text.
-    let streaming_model = MockCompletionModel::from_stream_turns(
+    let streaming_model = Model::from_stream_turns(
         turns
             .iter()
             .map(|turn| turn.as_stream_events(StreamShape::Complete)),
@@ -4563,7 +4552,7 @@ impl AgentHook for BoundedResponseRetry {
         &self,
         ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         let has_rejected_text = event.content.iter().any(
             |content| matches!(content, AssistantContent::Text(text) if text.text == self.rejected_text),
         );
@@ -4572,7 +4561,7 @@ impl AgentHook for BoundedResponseRetry {
         let rejected =
             has_rejected_text || (self.rejected_text.is_empty() && event.content.is_empty());
         if !rejected {
-            return ModelTurnAction::continue_run();
+            return HookAction::Continue;
         }
 
         let attempt = ctx
@@ -4583,15 +4572,15 @@ impl AgentHook for BoundedResponseRetry {
                 *attempt
             });
         if attempt > self.max_retries {
-            return ModelTurnAction::stop(format!(
+            return HookAction::stop(format!(
                 "response retry limit ({}) exceeded",
                 self.max_retries
             ));
         }
 
         match self.mode {
-            TestRetryMode::Repeat => ModelTurnAction::repeat(),
-            TestRetryMode::Feedback(feedback) => ModelTurnAction::retry_with_feedback(feedback),
+            TestRetryMode::Repeat => HookAction::repeat(),
+            TestRetryMode::Feedback(feedback) => HookAction::retry_with_feedback(feedback),
         }
     }
 }
@@ -4610,7 +4599,7 @@ fn retry_usage(input_tokens: u64, output_tokens: u64) -> Usage {
 async fn blocking_empty_feedback_retry_omits_empty_assistant_history() {
     let first_usage = retry_usage(5, 1);
     let second_usage = retry_usage(7, 2);
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::text("").with_usage(first_usage),
         MockTurn::text("accepted").with_usage(second_usage),
     ]);
@@ -4658,8 +4647,8 @@ impl AgentHook for AlwaysRepeatModelTurn {
         &self,
         _ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
-        ModelTurnAction::repeat()
+    ) -> HookAction<RetryRequest> {
+        HookAction::repeat()
     }
 }
 
@@ -4667,7 +4656,7 @@ impl AgentHook for AlwaysRepeatModelTurn {
 async fn model_turn_retry_rejects_tool_turn_before_tool_hooks_or_execution() {
     let recorder = RecordingHook::default();
     let executions = Arc::new(AtomicU32::new(0));
-    let err = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::tool_call(
+    let err = AgentBuilder::new(Model::from_turns([MockTurn::tool_call(
         "tc1",
         "add",
         json!({"x": 1, "y": 2}),
@@ -4700,7 +4689,7 @@ async fn model_turn_retry_rejects_tool_turn_before_tool_hooks_or_execution() {
 async fn streaming_model_turn_retry_rejects_tool_turn_without_committed_execution() {
     let recorder = RecordingHook::default();
     let executions = Arc::new(AtomicU32::new(0));
-    let mut stream = AgentBuilder::new(MockCompletionModel::from_stream_turns([[
+    let mut stream = AgentBuilder::new(Model::from_stream_turns([[
         MockStreamEvent::tool_call_name_delta("tc1", "add"),
         MockStreamEvent::tool_call_arguments_delta("tc1", r#"{"x":1,"y":2}"#),
         MockStreamEvent::tool_call("tc1", "add", json!({"x": 1, "y": 2})),
@@ -4767,7 +4756,7 @@ impl AgentHook for BarrierResponseRetry {
         &self,
         ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         let rejected = event.content.iter().any(
             |content| matches!(content, AssistantContent::Text(text) if text.text == "rejected"),
         );
@@ -4784,7 +4773,7 @@ async fn concurrent_runs_of_same_agent_have_independent_retry_budgets() {
         inner: BoundedResponseRetry::new("rejected", 1, TestRetryMode::Repeat),
         barrier: Arc::new(Barrier::new(2)),
     };
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::text("rejected"),
         MockTurn::text("rejected"),
         MockTurn::text("accepted one"),
@@ -4810,7 +4799,7 @@ async fn concurrent_runs_of_same_agent_have_independent_retry_budgets() {
 
 mod run_lifecycle {
     use super::*;
-    use crate::agent::hook::{RunSettled, RunStart, RunStartAction, SettledOutcome};
+    use crate::agent::hook::{RunSettled, RunStart, SettledOutcome};
 
     /// Records run-start firings, the prompt each completion call carried,
     /// and every settle outcome — enough to pin the whole run lifecycle.
@@ -4824,28 +4813,32 @@ mod run_lifecycle {
     }
 
     impl AgentHook for LifecycleProbe {
-        async fn on_run_start(&self, _ctx: &HookContext, event: RunStart<'_>) -> RunStartAction {
+        async fn on_run_start(
+            &self,
+            _ctx: &HookContext,
+            event: RunStart<'_>,
+        ) -> HookAction<Message> {
             self.starts.fetch_add(1, SeqCst);
             if self.stop_on_start {
-                return RunStartAction::stop("vetoed at start");
+                return HookAction::stop("vetoed at start");
             }
             if self.rewrite_on_start {
                 let current = event.prompt.rag_text().unwrap_or_default();
-                return RunStartAction::rewrite(Message::user(format!("{current} (rewritten)")));
+                return HookAction::rewrite(Message::user(format!("{current} (rewritten)")));
             }
-            RunStartAction::Continue
+            HookAction::Continue
         }
 
         async fn on_completion_call(
             &self,
             _ctx: &HookContext,
             event: CompletionCallEvent<'_>,
-        ) -> CompletionCallAction {
+        ) -> HookAction<RequestPatch> {
             self.seen_prompts
                 .lock()
                 .expect("prompts")
                 .push(event.prompt.rag_text().unwrap_or_default());
-            CompletionCallAction::Continue
+            HookAction::Continue
         }
 
         async fn on_run_settled(&self, _ctx: &HookContext, event: RunSettled<'_>) {
@@ -4868,7 +4861,7 @@ mod run_lifecycle {
     #[tokio::test]
     async fn blocking_run_fires_start_once_rewrites_prompt_and_settles_ok() {
         let hook = probe(true, false);
-        let model = MockCompletionModel::from_turns([MockTurn::text("done")]);
+        let model = Model::from_turns([MockTurn::text("done")]);
         let response = AgentBuilder::new(model)
             .add_hook(hook.clone())
             .build()
@@ -4888,7 +4881,7 @@ mod run_lifecycle {
     #[tokio::test]
     async fn run_start_stop_terminates_before_any_provider_call_and_settles_err() {
         let hook = probe(false, true);
-        let model = MockCompletionModel::from_stream_turns([vec![
+        let model = Model::from_stream_turns([vec![
             MockStreamEvent::text("never sent"),
             MockStreamEvent::final_response_with_total_tokens(0),
         ]]);
@@ -4921,7 +4914,7 @@ mod run_lifecycle {
         let hook = probe(false, false);
         // A tool-calling turn with a one-call budget: the run errors after
         // the turn instead of finishing, exercising the error settle path.
-        let model = MockCompletionModel::from_stream_turns([vec![
+        let model = Model::from_stream_turns([vec![
             MockStreamEvent::tool_call_name_delta("tc1", "add"),
             MockStreamEvent::tool_call_arguments_delta("tc1", "{\"x\":2,\"y\":3}"),
             MockStreamEvent::tool_call("tc1", "add", json!({"x": 2, "y": 3})),
@@ -4988,7 +4981,7 @@ async fn outcome_stop_is_terminal_through_nested_hooks_on_both_surfaces() {
             };
             stack.push(Revive(later.clone()));
             let model = if streaming {
-                MockCompletionModel::from_stream_turns([
+                Model::from_stream_turns([
                     vec![
                         MockStreamEvent::tool_call("tc1", "add", json!({"x": 1, "y": 2})),
                         MockStreamEvent::final_response_with_total_tokens(0),
@@ -4999,7 +4992,7 @@ async fn outcome_stop_is_terminal_through_nested_hooks_on_both_surfaces() {
                     ],
                 ])
             } else {
-                MockCompletionModel::from_turns([
+                Model::from_turns([
                     MockTurn::tool_call("tc1", "add", json!({"x": 1, "y": 2})),
                     MockTurn::text("done"),
                 ])
@@ -5214,11 +5207,11 @@ impl AgentHook for CompletionPairingHook {
         OutcomeAction::proceed()
     }
 
-    async fn on_text_delta(&self, _: &HookContext, _: TextDelta<'_>) -> ObservationAction {
+    async fn on_text_delta(&self, _: &HookContext, _: TextDelta<'_>) -> HookAction {
         if self.stop_on_text_delta {
-            ObservationAction::stop("stop mid-stream")
+            HookAction::stop("stop mid-stream")
         } else {
-            ObservationAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -5240,13 +5233,11 @@ where
 #[tokio::test]
 async fn unary_provider_error_closes_its_completion_dispatch() -> anyhow::Result<()> {
     let hook = CompletionPairingHook::default();
-    let result = AgentBuilder::new(MockCompletionModel::from_turns([
-        MockTurn::provider_response_error(
-            http::StatusCode::TOO_MANY_REQUESTS,
-            r#"{"error":"rate limited"}"#,
-            "req-failed",
-        ),
-    ]))
+    let result = AgentBuilder::new(Model::from_turns([MockTurn::provider_response_error(
+        http::StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":"rate limited"}"#,
+        "req-failed",
+    )]))
     .add_hook(hook.clone())
     .build()
     .prompt(Message::user("hi"))
@@ -5267,7 +5258,7 @@ async fn unary_provider_error_closes_its_completion_dispatch() -> anyhow::Result
 #[tokio::test]
 async fn streamed_error_closes_its_completion_dispatch() -> anyhow::Result<()> {
     let hook = CompletionPairingHook::default();
-    let stream = AgentBuilder::new(MockCompletionModel::from_stream_turns([vec![
+    let stream = AgentBuilder::new(Model::from_stream_turns([vec![
         MockStreamEvent::text("partial"),
         MockStreamEvent::error("connection reset"),
     ]]))
@@ -5290,7 +5281,7 @@ async fn streamed_error_closes_its_completion_dispatch() -> anyhow::Result<()> {
 #[tokio::test]
 async fn streamed_delta_stop_closes_its_completion_dispatch() -> anyhow::Result<()> {
     let hook = CompletionPairingHook::stopping_on_text_delta();
-    let stream = AgentBuilder::new(MockCompletionModel::from_stream_turns([vec![
+    let stream = AgentBuilder::new(Model::from_stream_turns([vec![
         MockStreamEvent::text("partial"),
         MockStreamEvent::text(" more"),
         MockStreamEvent::final_response_with_total_tokens(0),
@@ -5325,7 +5316,7 @@ async fn retried_attempt_closes_its_completion_dispatch() -> anyhow::Result<()> 
     }
 
     let blocking_hook = CompletionPairingHook::default();
-    let blocking = AgentBuilder::new(MockCompletionModel::from_turns([
+    let blocking = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
         MockTurn::text("done"),
     ]))
@@ -5346,7 +5337,7 @@ async fn retried_attempt_closes_its_completion_dispatch() -> anyhow::Result<()> 
     );
 
     let streaming_hook = CompletionPairingHook::default();
-    let stream = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let stream = AgentBuilder::new(Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
             MockStreamEvent::final_response_with_total_tokens(0),
@@ -5378,7 +5369,7 @@ async fn retried_attempt_closes_its_completion_dispatch() -> anyhow::Result<()> 
 #[tokio::test]
 async fn recovered_turn_closes_its_completion_dispatch() -> anyhow::Result<()> {
     let blocking_hook = CompletionPairingHook::default();
-    let blocking = AgentBuilder::new(MockCompletionModel::from_turns([
+    let blocking = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
         MockTurn::text("the answer is 5"),
     ]))
@@ -5398,7 +5389,7 @@ async fn recovered_turn_closes_its_completion_dispatch() -> anyhow::Result<()> {
     );
 
     let streaming_hook = CompletionPairingHook::default();
-    let stream = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let stream = AgentBuilder::new(Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
             MockStreamEvent::final_response_with_total_tokens(0),
@@ -5441,7 +5432,7 @@ async fn denied_completion_has_no_outcome() -> anyhow::Result<()> {
     }
 
     let hook = CompletionPairingHook::default();
-    let result = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::text("unused")]))
+    let result = AgentBuilder::new(Model::from_turns([MockTurn::text("unused")]))
         .add_hook(hook.clone())
         .add_hook(DenyCompletion)
         .build()
@@ -5484,7 +5475,7 @@ async fn unsettled_close_ignores_a_replacement() -> anyhow::Result<()> {
     }
 
     let hook = ReplaceFirstOutcome::default();
-    let result = AgentBuilder::new(MockCompletionModel::from_turns([
+    let result = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
         MockTurn::text("done"),
     ]))
@@ -5518,7 +5509,7 @@ async fn streamed_abandoned_turn_closes_its_completion_dispatch() -> anyhow::Res
     }
 
     let hook = CompletionPairingHook::default();
-    let stream = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let stream = AgentBuilder::new(Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
             MockStreamEvent::final_response_with_total_tokens(0),
@@ -5552,7 +5543,7 @@ async fn streamed_abandoned_turn_closes_its_completion_dispatch() -> anyhow::Res
 #[tokio::test]
 async fn unknown_tool_under_fail_policy_closes_its_completion_dispatch() -> anyhow::Result<()> {
     let blocking_hook = CompletionPairingHook::default();
-    let blocking = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::tool_call(
+    let blocking = AgentBuilder::new(Model::from_turns([MockTurn::tool_call(
         "tc1",
         "default_api",
         json!({"x": 2, "y": 3}),
@@ -5572,7 +5563,7 @@ async fn unknown_tool_under_fail_policy_closes_its_completion_dispatch() -> anyh
     );
 
     let streaming_hook = CompletionPairingHook::default();
-    let stream = AgentBuilder::new(MockCompletionModel::from_stream_turns([vec![
+    let stream = AgentBuilder::new(Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
         MockStreamEvent::final_response_with_total_tokens(0),
     ]]))
@@ -5605,13 +5596,13 @@ async fn model_turn_stop_closes_its_completion_dispatch_once() -> anyhow::Result
             &self,
             _: &HookContext,
             _: ModelTurnFinished<'_>,
-        ) -> ModelTurnAction {
-            ModelTurnAction::stop("enough")
+        ) -> HookAction<RetryRequest> {
+            HookAction::stop("enough")
         }
     }
 
     let blocking_hook = CompletionPairingHook::default();
-    let blocking = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::text("hello")]))
+    let blocking = AgentBuilder::new(Model::from_turns([MockTurn::text("hello")]))
         .add_hook(blocking_hook.clone())
         .add_hook(StopOnTurn)
         .build()
@@ -5626,7 +5617,7 @@ async fn model_turn_stop_closes_its_completion_dispatch_once() -> anyhow::Result
     );
 
     let streaming_hook = CompletionPairingHook::default();
-    let stream = AgentBuilder::new(MockCompletionModel::from_stream_turns([vec![
+    let stream = AgentBuilder::new(Model::from_stream_turns([vec![
         MockStreamEvent::text("hello"),
         MockStreamEvent::final_response_with_total_tokens(0),
     ]]))
@@ -5709,7 +5700,7 @@ async fn wrong_outcome_closes_its_completion_dispatch_with_internal() -> anyhow:
 #[tokio::test]
 async fn unsettled_close_reports_the_dispatch_turn() -> anyhow::Result<()> {
     let hook = CompletionPairingHook::default();
-    let result = AgentBuilder::new(MockCompletionModel::from_turns([
+    let result = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("tc1", "add", json!({"x": 2, "y": 3})),
         MockTurn::provider_response_error(
             http::StatusCode::TOO_MANY_REQUESTS,
@@ -5803,7 +5794,7 @@ async fn resume_of_a_part_answered_batch_runs_only_the_unanswered_call() {
     use crate::run::{AgentRun, AgentRunStep, ModelTurn, TurnPolicy};
 
     let calls = Arc::new(AtomicU32::new(0));
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::text("done")]))
+    let agent = AgentBuilder::new(Model::from_turns([MockTurn::text("done")]))
         .tool(Counted(MockAddTool, calls.clone()))
         .build();
     let mut run = AgentRun::from_spec(&agent.run_spec(), Message::user("go"), None).max_turns(2);
@@ -5876,4 +5867,172 @@ async fn resume_of_a_part_answered_batch_runs_only_the_unanswered_call() {
     assert_eq!(*first, host_result, "tc1 keeps the host's answer, first");
     assert_eq!(second.call.to_string(), "tc2");
     assert!(!second.is_error, "tc2 ran: {second:?}");
+}
+
+struct RetryFirstOutputToolHook {
+    mode: TestRetryMode,
+}
+
+#[derive(Clone)]
+struct OutputToolRetryFired;
+
+impl AgentHook for RetryFirstOutputToolHook {
+    async fn on_model_turn_finished(
+        &self,
+        ctx: &HookContext,
+        event: ModelTurnFinished<'_>,
+    ) -> HookAction<RetryRequest> {
+        let has_output_tool = event.content.iter().any(|part| {
+            matches!(
+                part,
+                AssistantContent::ToolCall(call) if call.function.name == "final_result"
+            )
+        });
+        if !has_output_tool || ctx.scratchpad().get::<OutputToolRetryFired>().is_some() {
+            return HookAction::Continue;
+        }
+        ctx.scratchpad().insert(OutputToolRetryFired);
+        match self.mode {
+            TestRetryMode::Repeat => HookAction::repeat(),
+            TestRetryMode::Feedback(feedback) => HookAction::retry_with_feedback(feedback),
+        }
+    }
+}
+
+#[tokio::test]
+async fn blocking_output_tool_feedback_retry_allows_followup_tools() {
+    let recorder = RecordingHook::default();
+    let executions = Arc::new(AtomicU32::new(0));
+    let model = Model::from_turns([
+        MockTurn::tool_call("out1", "final_result", json!({"answer": "draft"})),
+        MockTurn::tool_call("t1", "add", json!({"x": 2, "y": 3})),
+        MockTurn::tool_call("out2", "final_result", json!({"answer": "5"})),
+    ]);
+    let response = AgentBuilder::new(model.clone())
+        .tool(Counted(MockAddTool, executions.clone()))
+        .output_schema::<Answer>()
+        .output_mode(OutputMode::Tool)
+        .add_hook(recorder.clone())
+        .add_hook(RetryFirstOutputToolHook {
+            mode: TestRetryMode::Feedback("double check with add"),
+        })
+        .build()
+        .prompt("what is 2 + 3?")
+        .max_turns(4)
+        .run()
+        .await
+        .expect("output-tool feedback retry recovers");
+
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response.output()).expect("json output"),
+        json!({"answer": "5"})
+    );
+    assert_eq!(executions.load(SeqCst), 1);
+    assert_eq!(recorder.count(Event::ToolDispatch), 2);
+    assert_eq!(recorder.tool_results(), ["5"]);
+    assert_eq!(response.completion_calls.len(), 3);
+
+    let requests = model.requests();
+    let second = requests.get(1).expect("second request");
+    let feedback_msg = second.chat_history.last().expect("feedback message");
+    let Message::User { content } = &**feedback_msg else {
+        panic!("expected user tool-result feedback, got {feedback_msg:?}");
+    };
+    let [UserContent::ToolResult(result)] = content.as_slice() else {
+        panic!("expected one paired tool result, got {content:?}");
+    };
+    assert_eq!(result.call.to_string(), "out1");
+    assert_eq!(result.name.as_str(), "final_result");
+    assert!(result.is_error);
+    assert_eq!(
+        result.content,
+        vec![rig_core::message::ToolResultContent::text(
+            "double check with add"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn blocking_output_tool_repeat_retry_discards_rejected_turn() {
+    let model = Model::from_turns([
+        MockTurn::tool_call("out1", "final_result", json!({"answer": "draft"})),
+        MockTurn::tool_call("out2", "final_result", json!({"answer": "final"})),
+    ]);
+    let response = AgentBuilder::new(model.clone())
+        .output_schema::<Answer>()
+        .output_mode(OutputMode::Tool)
+        .add_hook(RetryFirstOutputToolHook {
+            mode: TestRetryMode::Repeat,
+        })
+        .build()
+        .prompt("answer")
+        .max_turns(3)
+        .run()
+        .await
+        .expect("output-tool repeat retry recovers");
+
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response.output()).expect("json output"),
+        json!({"answer": "final"})
+    );
+    assert_eq!(response.completion_calls.len(), 2);
+
+    let requests = model.requests();
+    let first = requests.first().expect("first request");
+    let second = requests.get(1).expect("second request");
+    assert_eq!(first.chat_history, second.chat_history);
+}
+
+#[tokio::test]
+async fn streaming_output_tool_feedback_retry_emits_retried_and_recovers() {
+    let mut stream = AgentBuilder::new(Model::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("out1", "final_result", json!({"answer": "draft"})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::tool_call("out2", "final_result", json!({"answer": "revised"})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]))
+    .output_schema::<Answer>()
+    .output_mode(OutputMode::Tool)
+    .add_hook(RetryFirstOutputToolHook {
+        mode: TestRetryMode::Feedback("revise"),
+    })
+    .build()
+    .prompt("answer")
+    .max_turns(3)
+    .stream();
+
+    let mut retried_turns = Vec::new();
+    let mut projected_calls = Vec::new();
+    let mut projected_results = Vec::new();
+    let mut execution_commits = 0usize;
+    let mut final_response = None;
+    while let Some(item) = stream.next().await {
+        match item.expect("stream item should succeed") {
+            MultiTurnStreamItem::ModelTurnRetried { turn } => retried_turns.push(turn),
+            MultiTurnStreamItem::ToolCall { tool_call } => {
+                projected_calls.push(tool_call.id.to_string());
+            }
+            MultiTurnStreamItem::ToolResult { tool_result } => {
+                projected_results.push(tool_result.call.to_string());
+            }
+            MultiTurnStreamItem::ToolExecutionCommitted { .. } => execution_commits += 1,
+            MultiTurnStreamItem::FinalResponse(response) => final_response = Some(response),
+            _ => {}
+        }
+    }
+
+    assert_eq!(retried_turns, [1]);
+    assert_eq!(execution_commits, 0);
+    assert_eq!(projected_calls, ["out1"]);
+    assert_eq!(projected_results, ["out1"]);
+    let response = final_response.expect("final response");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response.output()).expect("json output"),
+        json!({"answer": "revised"})
+    );
+    assert_eq!(response.completion_calls.len(), 2);
 }

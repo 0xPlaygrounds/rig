@@ -3,7 +3,7 @@ use rig::integrations::cli_chatbot::ChatBot;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
 use rig::{
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     tool::{Tool, ToolEmbedding, ToolSet},
     vector_store::in_memory_store::InMemoryVectorStore,
 };
@@ -229,9 +229,8 @@ async fn main() -> Result<(), anyhow::Error> {
     let embedding_model = openai_client
         .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
         .erase();
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(toolset.schemas()?)?
-        .build()
+    let embeddings = EmbeddingBatch::new(toolset.schemas())?
+        .embed(embedding_model.clone())
         .await?;
 
     let vector_store =
@@ -239,7 +238,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let index = vector_store.index(embedding_model);
 
     // Create RAG agent with a single context prompt and a dynamic tool source
-    let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4))
+    let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4O))
         .preamble(
             "You are an assistant here to help the user select which tool is most appropriate to perform arithmetic operations.
             Follow these instructions closely.

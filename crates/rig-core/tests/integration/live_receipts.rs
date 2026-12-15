@@ -13,8 +13,8 @@ use rig_core::live::{
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::GptLive;
 use rig_core::session::{Clock as SessionClock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::json;
 
 #[derive(Clone)]
@@ -179,7 +179,11 @@ async fn receipts_correlate_out_of_order_by_id_and_timeout_on_deadline() -> Resu
                         .await;
                 let mut timed_out = Vec::new();
                 while let Some(ev) = session.event() {
-                    if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+                    if let LiveEvent::Refused {
+                        command,
+                        error: LiveError::ReceiptTimedOut,
+                    } = ev
+                    {
                         timed_out.push(command);
                     }
                 }
@@ -193,7 +197,11 @@ async fn receipts_correlate_out_of_order_by_id_and_timeout_on_deadline() -> Resu
                 let _ = tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock))
                     .await??;
                 while let Some(ev) = session.event() {
-                    if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+                    if let LiveEvent::Refused {
+                        command,
+                        error: LiveError::ReceiptTimedOut,
+                    } = ev
+                    {
                         timed_out.push(command);
                     }
                 }
@@ -210,7 +218,13 @@ async fn receipts_correlate_out_of_order_by_id_and_timeout_on_deadline() -> Resu
                         .await;
                 while let Some(ev) = session.event() {
                     ensure!(
-                        !matches!(ev, LiveEvent::Error(LiveError::ReceiptTimedOut { .. })),
+                        !matches!(
+                            ev,
+                            LiveEvent::Refused {
+                                error: LiveError::ReceiptTimedOut,
+                                ..
+                            } | LiveEvent::Error(LiveError::ReceiptTimedOut)
+                        ),
                         "receipt_deadline: None must never time out: {ev:?}"
                     );
                 }
@@ -308,7 +322,10 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
     // Pure machine check: filling MAX_PENDING_RECEIPTS with a finite deadline
     // refuses the next command with a typed error.
     let mut machine = GptLive::new(setup()).with_receipt_deadline(Some(Duration::from_secs(5)));
-    let mut tx = rig_core::session::Tx::<rig_core::live::LiveSocket, LiveEvent>::default();
+    let mut tx = rig_core::session::Tx::<
+        rig_core::live::LiveSocket,
+        LiveEvent<rig_core::providers::openai::gpt_live::GptLiveEvent>,
+    >::default();
     let _ = rig_core::session::Machine::step(
         &mut machine,
         Duration::ZERO,
@@ -370,14 +387,17 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
         tx.take(),
         Some(LiveEvent::Refused {
             command,
-            error: LiveError::Unsupported(_),
+            error: LiveError::Invalid(_),
         }) if command == dup_id
     ));
 
     // With receipt_deadline: None, sending past MAX_PENDING_RECEIPTS evicts the
     // oldest untimed entry instead of wedging the session permanently.
     let mut untimed = GptLive::new(setup());
-    let mut untimed_tx = rig_core::session::Tx::<rig_core::live::LiveSocket, LiveEvent>::default();
+    let mut untimed_tx = rig_core::session::Tx::<
+        rig_core::live::LiveSocket,
+        LiveEvent<rig_core::providers::openai::gpt_live::GptLiveEvent>,
+    >::default();
     let _ = rig_core::session::Machine::step(
         &mut untimed,
         Duration::ZERO,
@@ -472,7 +492,6 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
                 ev,
                 LiveEvent::Error(LiveError::Provider {
                     code: Some(ref c),
-                    command: None,
                     ..
                 }) if c == "content_filter"
             ) {
@@ -501,7 +520,11 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
         let _ =
             tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
         while let Some(ev) = session.event() {
-            if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+            if let LiveEvent::Refused {
+                command,
+                error: LiveError::ReceiptTimedOut,
+            } = ev
+            {
                 expired.push(command);
             }
         }
@@ -514,7 +537,11 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
         let _ =
             tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
         while let Some(ev) = session.event() {
-            if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+            if let LiveEvent::Refused {
+                command,
+                error: LiveError::ReceiptTimedOut,
+            } = ev
+            {
                 expired.push(command);
             }
         }
@@ -530,7 +557,11 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
         let _ =
             tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
         while let Some(ev) = session.event() {
-            if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+            if let LiveEvent::Refused {
+                command,
+                error: LiveError::ReceiptTimedOut,
+            } = ev
+            {
                 expired.push(command);
             }
         }

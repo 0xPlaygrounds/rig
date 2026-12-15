@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rig_basics::coding_tools::ShellTool;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness::rig_ecs::commands::CommandPlugin;
@@ -101,7 +102,7 @@ fn app(
     home: &Home,
     id: &SessionId,
     dir: &Path,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> (App, std::sync::mpsc::Receiver<()>, Entity) {
     let (mut app, wakes) = app_in(home, id);
     app.insert_resource(ProjectRoot(dir.to_path_buf()))
@@ -146,7 +147,7 @@ fn notices(app: &App) -> Vec<String> {
 fn processes_are_reported_stopped_kept_and_reaped_on_quit() {
     let dir = scratch("session");
     let [a, b, c] = ["a", "b", "c"].map(|name| dir.join(format!("{name}.port")));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         start_fixture("c1", &a),
         reply("Started it."),
         calls("c2", "processes", json!({})),
@@ -242,8 +243,7 @@ fn processes_are_reported_stopped_kept_and_reaped_on_quit() {
 fn a_crashed_runs_processes_are_reaped_on_the_next_start_and_nothing_else() {
     let dir = scratch("crash");
     let file = dir.join("d.port");
-    let model =
-        MockCompletionModel::from_stream_turns([start_fixture("c1", &file), reply("Started.")]);
+    let model = Model::from_stream_turns([start_fixture("c1", &file), reply("Started.")]);
     let (home, id) = (scratch_home("process-reaper-crash"), SessionId::generate());
     let (mut app, wakes, agent) = self::app(&home, &id, &dir, &model);
     ask(&mut app, &wakes, agent, 1);
@@ -280,7 +280,7 @@ fn a_crashed_runs_processes_are_reaped_on_the_next_start_and_nothing_else() {
     });
     std::fs::write(&saved_at, serde_json::to_vec(&saved).unwrap_or_default()).ok();
 
-    let model = MockCompletionModel::from_stream_turns([reply("Back.")]);
+    let model = Model::from_stream_turns([reply("Back.")]);
     let (mut app, wakes, _) = self::app(&home, &id, &dir, &model);
     run_until(&mut app, &wakes, |_| !orphan.runs());
     assert!(

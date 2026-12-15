@@ -18,15 +18,16 @@ use anyhow::Result;
 use rig_agent::{
     AgentBuilder,
     agent::{
-        AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
-        HookContext, OutcomeAction, OutcomeEvent,
+        AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction, HookContext,
+        OutcomeAction, OutcomeEvent, RequestPatch,
     },
     completion::Usage,
     tool::{Tool, ToolContext},
 };
+use rig_core::Model;
 use rig_core::effect::EffectKind;
 use rig_core::message::{AssistantContent, ToolName};
-use rig_core::test_utils::{MockCompletionModel, MockTurn};
+use rig_core::test_utils::MockTurn;
 
 /// What the run has used so far, kept in its scratchpad.
 #[derive(Clone, Default)]
@@ -61,15 +62,12 @@ impl AgentHook for RunBudget {
         &self,
         ctx: &HookContext,
         _: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let used = ctx.scratchpad().get::<Used>().unwrap_or_default().tokens;
         if used >= self.max_tokens {
-            return CompletionCallAction::stop(format!(
-                "token budget: {used} of {} used",
-                self.max_tokens
-            ));
+            return HookAction::stop(format!("token budget: {used} of {} used", self.max_tokens));
         }
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
 
     async fn on_dispatch(&self, ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
@@ -121,8 +119,7 @@ fn search(id: &str) -> MockTurn {
 #[tokio::main]
 async fn main() -> Result<()> {
     // Two 600-token turns against a 1,000-token budget: the third call never goes out.
-    let model =
-        MockCompletionModel::from_turns([search("s1"), search("s2"), MockTurn::text("done")]);
+    let model = Model::from_turns([search("s1"), search("s2"), MockTurn::text("done")]);
     let budget = RunBudget {
         max_tokens: 1_000,
         max_tool_calls: 10,
@@ -141,7 +138,7 @@ async fn main() -> Result<()> {
     let name = ToolName::new("search")?;
     let calls = ["s1", "s2", "s3"]
         .map(|id| AssistantContent::tool_call(id, name.clone(), serde_json::json!({})));
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::from_contents(calls),
         MockTurn::text("answered from two results"),
     ]);

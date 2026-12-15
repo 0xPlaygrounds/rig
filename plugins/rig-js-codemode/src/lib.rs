@@ -256,13 +256,13 @@ impl WorkerSpawner {
     /// serving [`SANDBOX_HTML`].
     #[cfg(target_arch = "wasm32")]
     pub fn sandbox_url(url: impl Into<String>) -> Self {
-        Self::new(browser::SandboxedWorkers::url(url.into()))
+        Self::new(browser::SandboxedWorkers::Url(url.into()))
     }
 
     /// Starts browser workers inside `<iframe sandbox="allow-scripts" srcdoc="...">`.
     #[cfg(target_arch = "wasm32")]
     pub fn srcdoc() -> Self {
-        Self::new(browser::SandboxedWorkers::srcdoc())
+        Self::new(browser::SandboxedWorkers::Srcdoc)
     }
 
     fn spawn(&self, limits: &Limits) -> Result<Box<dyn JsWorker>, WorkerError> {
@@ -292,24 +292,16 @@ pub(crate) fn validate_sandbox_url(url: &str) -> Result<&str, WorkerError> {
             "sandbox URL must not be protocol-relative".to_owned(),
         ));
     }
-    let prefix_end = url.find(['/', '?', '#']).unwrap_or(url.len());
-    if let Some(colon) = url[..prefix_end].find(':') {
-        let scheme = &url[..colon];
-        let rest = &url[colon..];
-        let Some(after_slashes) = rest.strip_prefix("://") else {
+    if let Some((scheme, rest)) = url.split_once(':')
+        && !scheme.contains(['/', '?', '#'])
+    {
+        let http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+        let Some(after_slashes) = rest.strip_prefix("//").filter(|_| http) else {
             return Err(WorkerError::Start(format!(
                 "sandbox URL scheme `{scheme}` is not allowed; use an http(s) or relative URL"
             )));
         };
-        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
-            return Err(WorkerError::Start(format!(
-                "sandbox URL scheme `{scheme}` is not allowed; use an http(s) or relative URL"
-            )));
-        }
-        let authority_end = after_slashes
-            .find(['/', '?', '#'])
-            .unwrap_or(after_slashes.len());
-        if authority_end == 0 {
+        if after_slashes.is_empty() || after_slashes.starts_with(['/', '?', '#']) {
             return Err(WorkerError::Start(
                 "sandbox URL must include a non-empty host".to_owned(),
             ));
@@ -391,22 +383,14 @@ async fn run(
 ) -> ToolResult {
     let bridge = match bridge {
         Ok(bridge) => bridge,
-        Err(too_large) => {
-            return bridge::failure_within(
-                &format!("The program did not run: {too_large}."),
-                max_output_bytes,
-            );
-        }
+        Err(too_large) => return bridge::did_not_run(too_large, max_output_bytes),
     };
     if stopped.try_recv().is_err() {
         return bridge.result(&bridge::Ended::Cancelled);
     }
     match spawner.spawn(bridge.limits()) {
         Ok(worker) => bridge::drive(worker, bridge, caller, agent, stopped).await,
-        Err(error) => bridge::failure_within(
-            &format!("The program did not run: {error}."),
-            max_output_bytes,
-        ),
+        Err(error) => bridge::did_not_run(error, max_output_bytes),
     }
 }
 

@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::MemoryStore;
 use serde_json::json;
@@ -15,8 +16,8 @@ use rig_harness_test_support::{
 /// questions when `someone_answers`, and its first agent, answered by a
 /// model that asks `DB?` and then answers; the agent was asked to set up
 /// storage.
-fn start(someone_answers: bool) -> (App, Receiver<()>, MockCompletionModel) {
-    let model = MockCompletionModel::from_stream_turns([
+fn start(someone_answers: bool) -> (App, Receiver<()>, Model<MockScript, MockRuntime>) {
+    let model = Model::from_stream_turns([
         calls(
             "1",
             "ask_user",

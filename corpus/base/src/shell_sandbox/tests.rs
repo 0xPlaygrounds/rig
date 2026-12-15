@@ -2,7 +2,8 @@ use std::io::ErrorKind;
 use std::net::TcpListener;
 
 use rig_basics::coding_tools::ShellTool;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, ToolOutputs, app_on, calls, collect, connect, first_agent, log_ended,
@@ -29,7 +30,7 @@ fn scratch(name: &str) -> Option<PathBuf> {
 fn run(
     base: &Path,
     search_path: OsString,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> (Vec<String>, ToolOutputs) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     let config = SandboxConfig {
@@ -89,7 +90,7 @@ fn commands_write_only_in_the_project_and_reach_no_network() {
     };
     assert!(listener.set_nonblocking(true).is_ok());
     let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         shell("escape", "touch $HOME/escape && echo done"),
         shell("inside", "echo hi > inside.txt"),
         shell(
@@ -131,10 +132,7 @@ fn without_a_sandbox_program_calls_are_refused() {
     let Some(base) = base else {
         return;
     };
-    let model = MockCompletionModel::from_stream_turns([
-        shell("inside", "echo hi > inside.txt"),
-        reply("Done."),
-    ]);
+    let model = Model::from_stream_turns([shell("inside", "echo hi > inside.txt"), reply("Done.")]);
     let (notices, outputs) = run(&base, OsString::new(), &model);
     let said = notices.iter().filter(|notice| notice.contains(UNAVAILABLE));
     assert_eq!(said.count(), 1, "said once: {notices:?}");

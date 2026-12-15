@@ -7,79 +7,52 @@ use serde_json::Value;
 
 use crate::json_utils::Lenient;
 use crate::message::{Source, SourceLocation};
-use crate::wire::{SpanUnit, WireCitation, WireSpan};
+use crate::operation::Completion;
+use crate::wire::{Out, SpanUnit, WireCitation, WireSpan};
 
-/// The answer text a reply wrote so far: each text block with its text, in
-/// order. Thought text is not answer text.
-#[derive(Debug, Default)]
-pub(super) struct AnswerText {
-    blocks: Vec<(usize, String)>,
+/// A borrowed view of the fold in wire order. GenerateContent opens only
+/// one run at a time, so closed blocks precede the active one.
+pub(super) struct AnswerText<'a, 'id> {
+    pub(super) indices: &'a [usize],
+    pub(super) out: &'a Out<'id, Completion>,
 }
 
-impl AnswerText {
-    /// Start the text block at `index` with `text`.
-    pub(super) fn open(&mut self, index: usize, text: &str) {
-        self.blocks.push((index, text.to_owned()));
-    }
-
-    /// Append `text` to the block at `index`, returning the byte offset it
-    /// starts at.
-    pub(super) fn push(&mut self, index: usize, text: &str) -> Option<usize> {
-        let (_, held) = self.blocks.iter_mut().find(|(at, _)| *at == index)?;
-        let offset = held.len();
-        held.push_str(text);
-        Some(offset)
-    }
-
-    /// The block and offset in it of byte `at` of the whole answer text, a
-    /// span's start.
-    fn locate(&self, at: usize) -> Option<(usize, usize)> {
+impl AnswerText<'_, '_> {
+    /// Each block's wire index, starting byte in the answer, and text.
+    fn blocks(&self) -> impl Iterator<Item = (usize, usize, &str)> {
         let mut start = 0;
-        for (index, text) in &self.blocks {
-            if at < start + text.len() {
-                return Some((*index, at - start));
-            }
-            start += text.len();
-        }
-        None
-    }
-
-    /// The position in the whole answer text of `offset` in block `index`.
-    fn absolute(&self, index: usize, offset: usize) -> Option<usize> {
-        let mut start: usize = 0;
-        for (at, text) in &self.blocks {
-            if *at == index {
-                return start.checked_add(offset);
-            }
-            start += text.len();
-        }
-        None
-    }
-
-    /// Whether block `index` holds `quoted` at `range`.
-    fn holds(&self, index: usize, range: std::ops::Range<usize>, quoted: &str) -> bool {
-        self.blocks
+        self.indices
             .iter()
-            .find(|(at, _)| *at == index)
-            .and_then(|(_, text)| text.get(range))
-            == Some(quoted)
+            .copied()
+            .zip(self.out.serial_text())
+            .map(move |(index, text)| {
+                let block = (index, start, text);
+                start += text.len();
+                block
+            })
     }
 
-    /// The occurrence of `quoted` nearest `near`, a position in the whole
-    /// answer text, as its block and offset.
+    fn locate(&self, at: usize) -> Option<(usize, usize)> {
+        let (index, start, _) = self
+            .blocks()
+            .find(|(_, start, text)| at < *start + text.len())?;
+        Some((index, at - start))
+    }
+
+    fn block(&self, index: usize) -> Option<(usize, &str)> {
+        let (_, start, text) = self.blocks().find(|(at, _, _)| *at == index)?;
+        Some((start, text))
+    }
+
+    /// The nearest occurrence wins. Equal distances prefer the first match.
     fn find(&self, quoted: &str, near: usize) -> Option<(usize, usize)> {
-        let mut start = 0;
-        let mut best: Option<(usize, usize, usize)> = None;
-        for (index, text) in &self.blocks {
-            for (offset, _) in text.match_indices(quoted) {
-                let distance = (start + offset).abs_diff(near);
-                if best.is_none_or(|(_, _, held)| distance < held) {
-                    best = Some((*index, offset, distance));
-                }
-            }
-            start += text.len();
-        }
-        best.map(|(index, offset, _)| (index, offset))
+        self.blocks()
+            .flat_map(|(index, start, text)| {
+                text.match_indices(quoted)
+                    .map(move |(offset, _)| ((start + offset).abs_diff(near), index, offset))
+            })
+            .min_by_key(|(distance, _, _)| *distance)
+            .map(|(_, index, offset)| (index, offset))
     }
 }
 
@@ -92,7 +65,7 @@ impl AnswerText {
 pub(super) fn grounding(
     metadata: &Value,
     placed: &[Option<(usize, usize)>],
-    answer: &AnswerText,
+    answer: &AnswerText<'_, '_>,
     streamed: bool,
 ) -> Vec<(usize, WireCitation)> {
     let chunks = metadata.arr("groundingChunks");
@@ -127,7 +100,7 @@ pub(super) fn grounding(
 fn segment(
     segment: &Value,
     placed: &[Option<(usize, usize)>],
-    answer: &AnswerText,
+    answer: &AnswerText<'_, '_>,
     streamed: bool,
 ) -> Option<(usize, WireSpan)> {
     let offset = |key: &str| usize::try_from(segment.u64(key).unwrap_or(0)).ok();
@@ -149,12 +122,14 @@ fn segment(
             .into_iter()
             .flatten()
             .find(|(index, at)| {
-                at.checked_add(len)
-                    .is_some_and(|stop| answer.holds(*index, *at..stop, quoted))
+                answer
+                    .block(*index)
+                    .and_then(|(_, text)| text.get(*at..at.checked_add(len)?))
+                    == Some(quoted)
             })
             .or_else(|| {
                 let near = in_part
-                    .and_then(|(index, at)| answer.absolute(index, at))
+                    .and_then(|(index, at)| answer.block(index)?.0.checked_add(at))
                     .unwrap_or(start);
                 answer.find(quoted, near)
             })
@@ -204,7 +179,10 @@ fn chunk_source(chunk: &Value) -> Option<Source> {
 /// Gemini API's `citationSources` count bytes of the answer text. Vertex
 /// AI's `citations` do not state their unit, so each cites the first text
 /// block whole.
-pub(super) fn recitations(metadata: &Value, answer: &AnswerText) -> Vec<(usize, WireCitation)> {
+pub(super) fn recitations(
+    metadata: &Value,
+    answer: &AnswerText<'_, '_>,
+) -> Vec<(usize, WireCitation)> {
     let source = |citation: &Value| {
         let mut source = Source::new(SourceLocation::Url {
             url: citation.str("uri")?.to_owned(),
@@ -228,7 +206,7 @@ pub(super) fn recitations(metadata: &Value, answer: &AnswerText) -> Vec<(usize, 
                 WireCitation::new(Some(span), vec![source(citation)?]),
             ))
         });
-    let first = answer.blocks.first().map(|(index, _)| *index);
+    let first = answer.indices.first().copied();
     let vertex = metadata
         .arr("citations")
         .iter()

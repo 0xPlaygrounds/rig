@@ -1,6 +1,6 @@
 //! Edge matrix for `additional_params` on OpenAI text-to-speech.
 //!
-//! `AudioGenerationRequestBuilder::additional_params` must reach the
+//! `AudioGenerationRequest::additional_params` must reach the
 //! `/v1/audio/speech` body through the default
 //! `RawAudioGenerationProvider::audio_generation_request_body`, as it does for
 //! providers that override the body. The parameters change the response:
@@ -19,7 +19,7 @@ use rig::providers::openai;
 use serde_json::json;
 
 use super::super::support::with_openai_audio_cassette;
-use rig::audio_generation::AudioGenerationRequestBuilder;
+use rig::audio_generation::AudioGenerationRequest;
 
 const TEXT: &str = "hello";
 const VOICE: &str = "alloy";
@@ -45,9 +45,8 @@ async fn response_format_flac_changes_the_container() {
                 .openai
                 .audio_generation(openai::TTS_1)
                 .call(
-                    AudioGenerationRequestBuilder::new(TEXT, VOICE)
-                        .additional_params(json!({ "response_format": "flac" }))
-                        .build(),
+                    AudioGenerationRequest::new(TEXT, VOICE)
+                        .additional_params(json!({ "response_format": "flac" })),
                 )
                 .await
                 .expect("speech synthesis should succeed");
@@ -70,9 +69,8 @@ async fn instructions_reach_the_tts_model() {
                 .openai
                 .audio_generation("gpt-4o-mini-tts")
                 .call(
-                    AudioGenerationRequestBuilder::new(TEXT, VOICE)
-                        .additional_params(json!({ "instructions": "Speak slowly and warmly." }))
-                        .build(),
+                    AudioGenerationRequest::new(TEXT, VOICE)
+                        .additional_params(json!({ "instructions": "Speak slowly and warmly." })),
                 )
                 .await
                 .expect("speech synthesis should succeed");
@@ -93,9 +91,8 @@ async fn non_object_additional_params_are_a_no_op() {
                 .openai
                 .audio_generation(openai::TTS_1)
                 .call(
-                    AudioGenerationRequestBuilder::new(TEXT, VOICE)
-                        .additional_params(json!("not-an-object"))
-                        .build(),
+                    AudioGenerationRequest::new(TEXT, VOICE)
+                        .additional_params(json!("not-an-object")),
                 )
                 .await
                 .expect("speech synthesis should succeed");

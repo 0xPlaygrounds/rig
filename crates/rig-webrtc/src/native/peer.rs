@@ -5,14 +5,13 @@
 //! socket or the timer fires, or when one link's poll made something ready
 //! for another.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use rig_core::ProviderError;
 use rig_core::session::Clock;
+use rig_core::wasm_compat::WasmBoxedFuture;
 use str0m::RtcError;
 use str0m::error::{ProtoError, SctpError};
 use str0m::media::{Frequency, MediaTime, Pt};
@@ -33,17 +32,15 @@ const BUDGET: usize = 64;
 /// A clock behind a pointer: [`Clock`] itself cannot be one.
 pub(crate) trait Time: Send {
     fn now(&self) -> Duration;
-    fn wait(&self, at: Duration) -> Timer;
+    fn wait(&self, at: Duration) -> WasmBoxedFuture<'static, ()>;
 }
-
-pub(crate) type Timer = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 impl<C: Clock + Send> Time for C {
     fn now(&self) -> Duration {
         Clock::now(self)
     }
 
-    fn wait(&self, at: Duration) -> Timer {
+    fn wait(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
         Box::pin(self.wait_until(at))
     }
 }
@@ -90,13 +87,8 @@ impl Wake for Fan {
 
     /// The wakers are taken out under the lock and woken after it.
     fn wake_by_ref(self: &Arc<Self>) {
-        let (inline, overflow) = {
-            let mut slots = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            (
-                std::mem::take(&mut slots.inline),
-                std::mem::take(&mut slots.overflow),
-            )
-        };
+        let FanSlots { inline, overflow } =
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()));
         inline
             .into_iter()
             .flatten()
@@ -113,7 +105,7 @@ pub(crate) struct Peer {
     base: Instant,
     latest: Instant,
     /// The timer armed, and the deadline it was armed for.
-    timer: Option<(Instant, Timer)>,
+    timer: Option<(Instant, WasmBoxedFuture<'static, ()>)>,
     fan: Arc<Fan>,
     fan_waker: Waker,
     /// The codecs agreed, each with its payload type.
@@ -182,7 +174,6 @@ impl Peer {
                 let at = deadline.saturating_duration_since(self.base);
                 self.timer = Some((deadline, self.time.wait(at)));
             }
-            let mut cx = Context::from_waker(&self.fan_waker);
             let fired = self
                 .timer
                 .as_mut()
@@ -221,7 +212,7 @@ impl Peer {
     /// acknowledgement in the same datagram as the end is not seen: still owed.
     pub(crate) fn delivered(&mut self) -> Result<bool, Error> {
         let state = &self.stack.state;
-        match state.ended || state.shut {
+        match state.channel_closed() {
             true if state.owed && !self.closing => Err(Error::Closed),
             true => Ok(true),
             false => Ok(self.unacknowledged(0)?.is_none_or(|held| held == 0)),
@@ -313,7 +304,7 @@ impl Shared {
         answer
     }
 
-    /// Run `ask` on a peer that has not failed, outside a poll. One that
+    /// Run `ask` on a peer that has not failed. One that
     /// failed, before the asking or in it, answers with its failure.
     pub(crate) fn ask<T>(
         &self,
@@ -341,13 +332,11 @@ impl Shared {
         cx: &mut Context<'_>,
         ask: impl FnOnce(&mut Peer) -> Poll<Result<T, Error>>,
     ) -> Poll<Result<T, ProviderError>> {
-        let polled = self.with(|peer| {
-            peer.stack.state.unless_failed(Ok(()))?;
+        self.ask(|peer| {
             peer.fan.add(cx.waker());
-            let more = peer.drive().or_else(|error| {
-                peer.stack.state.fail(error);
-                peer.stack.state.unless_failed(Ok(false))
-            })?;
+            let more = peer
+                .drive()
+                .inspect_err(|error| peer.stack.state.fail(error.clone()))?;
             peer.stack.state.unless_failed(Ok(()))?;
             // What `ask` does to the stack can move its deadline, and the
             // timer is armed for the one before.
@@ -358,11 +347,8 @@ impl Shared {
             if more || peer.stack.deadline() != armed {
                 peer.stack.state.note();
             }
-            peer.stack.state.unless_failed(Ok(asked))
-        });
-        match polled {
-            Ok(asked) => asked.map_err(ProviderError::from),
-            Err(failed) => Poll::Ready(Err(failed.into())),
-        }
+            Ok(asked)
+        })?
+        .map_err(ProviderError::from)
     }
 }

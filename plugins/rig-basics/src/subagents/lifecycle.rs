@@ -8,8 +8,7 @@ use rig_core::tool::feedback::not_finished;
 
 use super::tools::{MESSAGE, PEER_ROLE, SUBAGENT_ROLE, WAIT};
 use super::{
-    AwaitedBy, Awaiting, Awaits, Environment, Lifecycle, ORIGIN, Peers, Report, Request, Subtask,
-    answered,
+    AwaitedBy, Awaiting, Awaits, Environment, Lifecycle, ORIGIN, Peers, Report, Subtask, answered,
 };
 use rig_harness::prelude::*;
 
@@ -29,28 +28,23 @@ pub(super) fn add(app: &mut App) {
     .add_observer(|added: On<Add<Subtask>>, mut commands: Commands| {
         commands.spawn(role(added.entity, 0, "subagent_role", SUBAGENT_ROLE));
     })
-    .add_observer(|added: On<Add<Peers>>, mut commands: Commands| {
-        brief_peer(added.entity, &mut commands);
-    })
-    .add_observer(|set: On<Insert<ToolAccess>>, mut commands: Commands| {
-        brief_peer(set.entity, &mut commands);
-    })
+    .add_observer(brief_peer)
     .add_observer(brief_environment)
     .add_observer(
         |started: On<Add<ActiveTurn>>,
          spawned: Query<(), With<Subtask>>,
          mut commands: Commands| {
             if spawned.contains(started.entity) {
-                commands.entity(started.entity).insert(Lifecycle::Working);
+                commands
+                    .entity(started.entity)
+                    .remove::<StoppedEarly>()
+                    .insert(Lifecycle::Working);
             }
         },
     )
     .add_observer(step_on_turn_end)
     .add_observer(report_when_finished)
-    .add_observer(settle_report::<Started>)
-    .add_observer(settle_report::<Outcome>)
-    .add_observer(end_waits)
-    .add_observer(end_waits_on_turn_end)
+    .add_observer(settle_report)
     .add_systems(PostStartup, report_after_restore);
 }
 
@@ -64,29 +58,47 @@ pub(super) struct AgentData {
     pub(super) peers: Has<Peers>,
     pub(super) busy: Has<ActiveTurn>,
     pub(super) lifecycle: Option<&'static Lifecycle>,
-    pub(super) children: Option<&'static Spawned>,
     pub(super) parent: Option<&'static SpawnedBy>,
-    effect_parent: Option<&'static EffectParent>,
 }
 
 /// The agents, the reports they wait for and the open `wait` calls.
 #[derive(SystemParam)]
 pub(super) struct Agents<'w, 's> {
     pub(super) agents: Query<'w, 's, AgentData>,
-    awaiting: Query<'w, 's, (Entity, &'static Awaiting)>,
+    ledgers: Query<'w, 's, &'static mut Awaiting>,
+    work: Query<'w, 's, &'static AgentWork>,
     /// The messages to each agent its model has not read yet: accepted
     /// (`true`), or on their way.
-    pub(super) inboxes:
-        Query<'w, 's, (&'static mut Incoming, &'static ForAgent, Has<Started>), Without<Outcome>>,
-    waits: Query<'w, 's, (Entity, &'static Awaits, &'static CallOf)>,
+    inboxes: Query<
+        'w,
+        's,
+        (
+            &'static mut Incoming,
+            &'static ForAgent,
+            Has<Started>,
+            Has<Report>,
+        ),
+        Without<Outcome>,
+    >,
+    waits: Query<
+        'w,
+        's,
+        (&'static Awaits, &'static ForAgent, Has<super::join::Join>),
+        Without<Outcome>,
+    >,
     awaited_by: Query<'w, 's, &'static AwaitedBy>,
-    turns: Query<'w, 's, &'static TurnOf>,
     /// The open tool calls' answers.
     calls: Query<'w, 's, &'static mut Decision, ToolCalls>,
-    wake: Res<'w, Wake>,
     /// Where each reply call is, which names its request.
     pub(super) places: Query<'w, 's, &'static InReply>,
     pub(super) commands: Commands<'w, 's>,
+}
+
+/// Only a turn boundary can release waits belonging to other recipients.
+enum WaitEnd {
+    Turn,
+    Delivered(Entity),
+    Taken(Entity),
 }
 
 impl Agents<'_, '_> {
@@ -97,90 +109,62 @@ impl Agents<'_, '_> {
         }
     }
 
-    /// The agent with the id `id`.
-    pub(super) fn find(&self, id: &AgentId) -> Option<Entity> {
-        id.find_in(self.agents.iter().map(|agent| (agent.entity, agent.id)))
+    /// Whether `waiter` has an open `wait` for `awaited`.
+    pub(super) fn waits_for(&self, waiter: Entity, awaited: Entity) -> bool {
+        self.awaited_by
+            .relationship_sources::<AwaitedBy>(awaited)
+            .any(|call| {
+                self.waits
+                    .get(call)
+                    .is_ok_and(|(_, of, joined)| !joined && of.0 == waiter)
+            })
     }
 
-    /// Output of `agent`, titled with its task when it has one.
-    pub(super) fn author(&self, agent: Entity) -> Option<Author> {
-        let agent = self.agents.get(agent).ok()?;
-        let author = Author::agent(agent.id.clone(), None);
-        Some(match agent.title.filter(|_| agent.subtask) {
-            Some(title) => author.titled(title.0.clone()),
-            None => author,
-        })
+    /// The last obligation survives every earlier report. Only a report
+    /// naming this request can settle it before inbox acceptance.
+    pub(super) fn last(&self, asker: Entity, to: &AgentId) -> Option<&RequestId> {
+        let ledger = self.ledgers.get(asker).ok()?;
+        let last = &ledger.0.iter().rfind(|r| r.to == *to)?.id;
+        (!self.on_its_way(asker, to, Some(last))).then_some(last)
     }
 
-    /// The agent the open `wait` call `call` belongs to.
-    fn waiter(&self, call: Entity) -> Option<Entity> {
-        let (_, _, of) = self.waits.get(call).ok()?;
-        self.turns.get(of.0).ok().map(|turn| turn.0)
-    }
-
-    /// The open `wait` calls of `waiter` for a message from `awaited`.
-    pub(super) fn wait_calls(&self, waiter: Entity, awaited: Entity) -> Vec<Entity> {
-        let calls = self
-            .awaited_by
-            .get(awaited)
-            .into_iter()
-            .flat_map(|by| by.iter());
-        calls
-            .filter(|&call| self.waiter(call) == Some(waiter))
-            .collect()
-    }
-
-    /// The requests `agent` awaits, oldest first, but those a report on its way answers.
-    fn open(&self, agent: Entity) -> Vec<Request> {
-        let Ok((_, awaiting)) = self.awaiting.get(agent) else {
-            return Vec::new();
+    /// Can `from` block on `to`? Sending releases direct waits for the
+    /// sender, not indirect dependencies.
+    pub(super) fn reaches(&self, from: Entity, to: Entity, sending: bool) -> bool {
+        // An unrelated waiter is released at turn end. An asker needs
+        // the report, which may depend on further turns after this one.
+        let wakes_direct = sending
+            || self
+                .agents
+                .get(to)
+                .is_ok_and(|a| self.on_its_way(from, a.id, None));
+        let needs_report = |waiter, target| {
+            self.agents.get(target).is_ok_and(|worker| {
+                sending || !worker.busy || self.last(waiter, worker.id).is_some()
+            })
         };
-        let mut open = awaiting.clone();
-        for (message, ..) in self.inboxes.iter().filter(|(_, to, _)| to.0 == agent) {
-            open.settle(&message.author);
-        }
-        open.0
-    }
-
-    /// The agents awaiting a report from `owing`, each with its last request.
-    pub(super) fn askers(&self, owing: Entity) -> Vec<(Entity, RequestId)> {
-        let Ok(id) = self.agents.get(owing).map(|agent| agent.id) else {
-            return Vec::new();
-        };
-        let askers = self.awaiting.iter().filter_map(|(asker, _)| {
-            let open = self.open(asker);
-            let last = open.into_iter().rev().find(|request| request.to == *id)?;
-            Some((asker, last.id))
-        });
-        askers.collect()
-    }
-
-    /// The agents `agent` waits on: with `owing`, those that owe it a
-    /// report, as it waits for them once its turn ends; then those its
-    /// open `wait` calls wait for.
-    fn awaited(&self, agent: Entity, owing: bool) -> Vec<Entity> {
-        let open = if owing { self.open(agent) } else { Vec::new() };
-        let mut awaited: Vec<Entity> = open.iter().filter_map(|r| self.find(&r.to)).collect();
-        let calls = self
-            .waits
-            .iter()
-            .filter(|&(call, ..)| self.waiter(call) == Some(agent));
-        awaited.extend(calls.map(|(_, awaits, _)| awaits.0));
-        awaited
-    }
-
-    /// Whether `from` waits on `to`, directly or through other agents, by
-    /// their `wait` calls and, with `owing`, the reports owed them.
-    pub(super) fn reaches(&self, from: Entity, to: Entity, owing: bool) -> bool {
-        let (mut seen, mut stack) = (vec![from], vec![from]);
-        while let Some(agent) = stack.pop() {
-            for next in self.awaited(agent, owing) {
-                if next == to {
-                    return true;
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![(from, needs_report(to, from))];
+        while let Some((agent, report)) = stack.pop() {
+            if agent == to {
+                return true;
+            }
+            if !seen.insert((agent, report)) {
+                continue;
+            }
+            if report && self.ledgers.get(agent).is_ok_and(|a| !a.0.is_empty()) {
+                for worker in &self.agents {
+                    if self.last(agent, worker.id).is_some() {
+                        stack.push((worker.entity, true));
+                    }
                 }
-                if !seen.contains(&next) {
-                    seen.push(next);
-                    stack.push(next);
+            }
+            let work = self.work.relationship_sources::<AgentWork>(agent);
+            for (wait, _, joined) in self.waits.iter_many(work).flatten() {
+                if joined {
+                    stack.push((wait.0, true));
+                } else if !(wakes_direct && agent == from && wait.0 == to) {
+                    stack.push((wait.0, needs_report(agent, wait.0)));
                 }
             }
         }
@@ -189,42 +173,75 @@ impl Agents<'_, '_> {
 
     /// Whether a message from `from` to `to` is there that `to`'s model
     /// has not read yet.
-    pub(super) fn on_its_way(&self, to: Entity, from: &AgentId) -> bool {
-        let from = Some(from.0.as_str());
-        let mut inboxes = self.inboxes.iter();
-        inboxes.any(|(sent, at, _)| at.0 == to && sent.author.from.as_deref() == from)
+    pub(super) fn on_its_way(
+        &self,
+        to: Entity,
+        from: &AgentId,
+        request: Option<&RequestId>,
+    ) -> bool {
+        let work = self.work.relationship_sources::<AgentWork>(to);
+        self.inboxes
+            .iter_many(work)
+            .flatten()
+            .any(|(sent, _, _, report)| {
+                sent.author.from.as_ref() == Some(&from.0)
+                    && request.is_none_or(|id| report && sent.author.request.as_ref() == Some(id))
+            })
     }
 
-    /// Reports `text` from `agent` to each of `askers`: one message naming
-    /// the last request the asker waits on, marked [`Report`], with the
-    /// asker's next model call. A `note`, the report of a stopped agent, is
-    /// a note from this plugin that starts no turn.
-    pub(super) fn report(
-        &mut self,
-        agent: Entity,
-        askers: Vec<(Entity, RequestId)>,
-        text: &str,
-        note: bool,
-    ) {
-        let from = self.author(agent).unwrap_or_default();
-        for (asker, last) in askers {
-            let mode = match note {
-                true => DeliveryMode::Inform,
-                false => DeliveryMode::Steer,
-            };
-            let mut author = from.clone();
-            author.request = Some(last);
-            if note {
-                author.kind = AuthorKind::Plugin(ORIGIN.to_owned());
+    /// Whether a message has arrived. A wait takes queued messages with
+    /// the next model call, whether the wait or the message came first.
+    pub(super) fn steer(&mut self, to: Entity, from: &AgentId) -> bool {
+        let work = self.work.relationship_sources::<AgentWork>(to);
+        let mut inbox = self.inboxes.iter_many_mut(work).matched();
+        let mut found = false;
+        while let Some((mut message, _, accepted, _)) = inbox.fetch_next() {
+            if accepted && message.author.from.as_ref() == Some(&from.0) {
+                found = true;
+                if message.mode == DeliveryMode::Queue {
+                    message.mode = DeliveryMode::Steer;
+                }
             }
-            let parent = self.agents.get(asker).ok().and_then(|a| a.effect_parent);
-            self.commands.spawn((
-                Incoming::new(text, mode).with_author(author),
-                ForAgent(asker),
-                Effect::with_parent_id(parent.map(|parent| parent.0)),
-                Report,
-            ));
-            self.wake.wake();
+        }
+        found
+    }
+
+    /// End waits on delivery to one recipient, or at turn end for waiters
+    /// with no report or message still due.
+    fn release_waits(&mut self, sender: Entity, end: WaitEnd) {
+        let (Ok(by), Ok(agent)) = (
+            self.awaited_by.get_inner(sender),
+            self.agents.get_inner(sender),
+        ) else {
+            return;
+        };
+        let short = agent.id.short();
+        let mut released = false;
+        for call in by.iter() {
+            let Ok((_, of, false)) = self.waits.get(call) else {
+                continue;
+            };
+            let output = match end {
+                WaitEnd::Delivered(to) | WaitEnd::Taken(to) if to != of.0 => continue,
+                WaitEnd::Delivered(_) => format!("`{short}` sent you a message; it follows."),
+                _ if self.on_its_way(of.0, agent.id, None) => continue,
+                // Pending mail can justify a wait that would otherwise cycle.
+                // Once taken, only keep waiting for a reachable report.
+                WaitEnd::Taken(to) => {
+                    if self.last(to, agent.id).is_some() && !self.reaches(sender, to, false) {
+                        continue;
+                    }
+                    format!("A plugin handled the message from `{short}`.")
+                }
+                WaitEnd::Turn if self.last(of.0, agent.id).is_some() => continue,
+                WaitEnd::Turn => format!("`{short}` ended its turn without a message for you."),
+            };
+            self.commands.entity(call).remove::<Awaits>();
+            self.answer(call, answered(output));
+            released = true;
+        }
+        if released && let WaitEnd::Delivered(to) = end {
+            self.steer(to, agent.id);
         }
     }
 }
@@ -234,25 +251,26 @@ impl Agents<'_, '_> {
 /// again whenever its access is set, as when a restore inserts the saved one
 /// after its other components, or the kernel keeps it within its parent's.
 /// Decided as the commands apply, so two calls in one flush give one role.
-fn brief_peer(agent: Entity, commands: &mut Commands) {
+fn brief_peer(set: On<Insert<(Peers, ToolAccess)>>, mut commands: Commands) {
+    let agent = set.entity;
     commands.queue(move |world: &mut World| {
         let reaches = world
             .get::<ToolAccess>(agent)
             .filter(|_| world.get::<Peers>(agent).is_some())
             .is_some_and(|access| access.allows(MESSAGE) && access.allows(WAIT));
-        let mut roles = world.query::<(Entity, &Name, &SectionOf)>();
-        let shown: Vec<Entity> = (roles.iter(world))
-            .filter(|(_, name, of)| of.0 == agent && name.as_str() == PEER_TAG)
-            .map(|(section, ..)| section)
-            .collect();
-        match (reaches, shown.is_empty()) {
-            (true, true) => {
+        let shown = world.get::<AgentSections>(agent).and_then(|sections| {
+            sections.iter().find(|&e| {
+                world
+                    .get::<PromptSection>(e)
+                    .is_some_and(|s| s.tag == PEER_TAG)
+            })
+        });
+        match (reaches, shown) {
+            (true, None) => {
                 world.spawn(role(agent, 1, PEER_TAG, PEER_ROLE));
             }
-            (false, false) => {
-                for section in shown {
-                    world.despawn(section);
-                }
+            (false, Some(section)) => {
+                world.despawn(section);
             }
             _ => {}
         }
@@ -302,144 +320,167 @@ fn step_on_turn_end(
     let Ok((outcome, &ForAgent(agent), restored)) = turns.get(settled.entity) else {
         return;
     };
+    agents.release_waits(agent, WaitEnd::Turn);
     let Ok(conversation) = idle.get(agent) else {
         return;
     };
     // A restored turn that ends stopped ended with the restart.
     let early = matches!(outcome, TurnOutcome::Stopped(stop)
         if restored || !stop.alone());
-    let step = match agents.awaited(agent, true).first().filter(|_| !early) {
-        Some(&owing) => Lifecycle::WaitingOn(owing),
-        None => Lifecycle::Finished(finished(conversation).0),
-    };
-    let mut agent = agents.commands.entity(agent);
-    match early {
-        true => agent.insert((step, StoppedEarly)),
-        false => agent.remove::<StoppedEarly>().insert(step),
-    };
+    if !early && agents.park(agent, false) {
+        return;
+    }
+    let step = Lifecycle::Finished(finished(conversation).0);
+    agents
+        .commands
+        .entity(agent)
+        .insert_if(StoppedEarly, || early)
+        .insert(step);
 }
 
-/// Reports a [`Lifecycle::Finished`] agent's answer on every request it
-/// owes. An idle subagent waiting on a stopped one ([`waits_on`]) is
-/// stopped with it.
+/// One report per asker, naming the newest request it covers. A stopped
+/// worker sends a note that starts no turn.
 fn report_when_finished(
     inserted: On<Insert<Lifecycle>>,
     early: Query<(), With<StoppedEarly>>,
+    pending: Query<&super::join::Tracked, (Without<Started>, Without<Outcome>)>,
     mut agents: Agents,
 ) {
     let agent = inserted.entity;
-    let note = early.contains(agent);
-    let Ok(Some(Lifecycle::Finished(text))) = agents.agents.get(agent).map(|a| a.lifecycle) else {
+    let Ok(sender) = agents.agents.get(agent) else {
         return;
     };
-    let text = text.clone();
-    let askers = agents.askers(agent);
-    let waiting: Vec<Entity> = (askers.iter().map(|&(asker, _)| asker))
-        .filter(|&asker| note && waits_on(&agents, asker, agent))
-        .collect();
-    agents.report(agent, askers, &text, note);
-    let why = "the agent it waited on stopped before it answered";
-    let stopped = format!(
-        "{} {NO_ANSWER}",
-        not_finished(why, true, &Touches::Independent)
-    );
-    for asker in waiting {
-        let finished = Lifecycle::Finished(stopped.clone());
-        agents
-            .commands
-            .entity(asker)
-            .insert((finished, StoppedEarly));
+    let Some(Lifecycle::Finished(text)) = sender.lifecycle else {
+        return;
+    };
+    let mut from = Author::agent(sender.id.clone(), None);
+    if let Some(title) = sender.title.filter(|_| sender.subtask) {
+        from = from.titled(title.0.clone());
     }
-}
-
-/// Whether `asker` is an idle subagent waiting on `agent`: its lifecycle
-/// says so, or a restart took it.
-fn waits_on(agents: &Agents, asker: Entity, agent: Entity) -> bool {
-    agents.agents.get(asker).is_ok_and(|asker| {
-        let waits = match asker.lifecycle {
-            Some(Lifecycle::WaitingOn(on)) => *on == agent,
-            Some(_) => false,
-            None => true,
-        };
-        asker.subtask && !asker.busy && waits
-    })
-}
-
-/// Ends the `wait` calls for an agent whose turn ended of the agents it
-/// owes no report and sent no message they have yet to read: nothing
-/// more comes from it until it is sent something.
-fn end_waits_on_turn_end(
-    settled: On<Add<Settled>>,
-    turns: Query<&ForAgent, With<TurnOutcome>>,
-    awaited: Query<&AwaitedBy>,
-    mut agents: Agents,
-) {
-    let Ok(&ForAgent(agent)) = turns.get(settled.entity) else {
-        return;
+    let mode = if early.contains(agent) {
+        from.kind = AuthorKind::Plugin(ORIGIN.to_owned());
+        DeliveryMode::Inform
+    } else {
+        DeliveryMode::Steer
     };
-    let (Ok(by), Ok(id)) = (
-        awaited.get(agent),
-        agents.agents.get(agent).map(|a| a.id.clone()),
-    ) else {
-        return;
-    };
-    let owed = agents.askers(agent);
-    for call in by.iter() {
-        let Some(waiter) = agents.waiter(call) else {
+    for asker in &agents.agents {
+        let Some(last) = agents.last(asker.entity, sender.id) else {
             continue;
         };
-        let reports = owed.iter().any(|&(asker, _)| asker == waiter);
-        if reports || agents.on_its_way(waiter, &id) {
+        // A plugin can hold a non-waking brief while an unrelated turn ends.
+        if mode != DeliveryMode::Inform && pending.iter().any(|m| m.brief_for(agent, asker.entity))
+        {
             continue;
         }
-        let output = format!("`{}` ended its turn without a message for you.", id.short());
-        agents.commands.entity(call).remove::<Awaits>();
-        agents.answer(call, answered(output));
-    }
-}
-
-/// Ends the `wait` calls of the agent that accepted a message that wait
-/// for its sender. The message goes with the model call after them, even
-/// one sent to read after the agent's turn.
-fn end_waits(accepted: On<Add<Started>>, mut agents: Agents) {
-    let Ok((message, &ForAgent(to), _)) = agents.inboxes.get(accepted.entity) else {
-        return;
-    };
-    let Some(from) = message.author.from.clone().map(AgentId) else {
-        return;
-    };
-    let from = &from;
-    let Some(sender) = agents.find(from) else {
-        return;
-    };
-    let waits = agents.wait_calls(to, sender);
-    if !waits.is_empty()
-        && let Ok((mut message, ..)) = agents.inboxes.get_mut(accepted.entity)
-        && message.mode == DeliveryMode::Queue
-    {
-        message.mode = DeliveryMode::Steer;
-    }
-    for call in waits {
-        let output = answered(format!(
-            "`{}` sent you a message; it follows.",
-            from.short()
+        let mut author = from.clone();
+        author.request = Some(last.clone());
+        agents.commands.spawn((
+            Incoming::new(text.as_str(), mode).with_author(author),
+            ForAgent(asker.entity),
+            Report,
         ));
-        agents.commands.entity(call).remove::<Awaits>();
-        agents.answer(call, output);
+    }
+    agents.release_waits(agent, WaitEnd::Turn);
+}
+
+impl Agents<'_, '_> {
+    /// A held steering report will wake the asker. A stopped worker's note
+    /// will not, whether it appears before or after the asker's turn ends.
+    fn park(&mut self, agent: Entity, settled: bool) -> bool {
+        let Ok(ledger) = self.ledgers.get(agent) else {
+            return false;
+        };
+        if !settled && ledger.0.is_empty() {
+            return false;
+        }
+        let mut open = std::borrow::Cow::Borrowed(ledger);
+        // At report insertion the reverse AgentWork link may still be deferred.
+        for (report, of, _, is_report) in &self.inboxes {
+            if is_report && of.0 == agent && report.mode == DeliveryMode::Inform {
+                open.to_mut().settle(&report.author);
+            }
+        }
+        if let Some(next) = open
+            .0
+            .iter()
+            .find_map(|r| r.to.find_in(self.agents.iter().map(|a| (a.entity, a.id))))
+        {
+            self.commands
+                .entity(agent)
+                .insert(Lifecycle::WaitingOn(next));
+        } else {
+            let why = "the last report did not resume the waiting agent";
+            let stopped = not_finished(why, true, &Touches::Independent);
+            self.commands.entity(agent).insert((
+                Lifecycle::Finished(format!("{stopped} {NO_ANSWER}")),
+                StoppedEarly,
+            ));
+        }
+        true
     }
 }
 
-/// Takes the requests a report answers off its addressee's [`Awaiting`] as
-/// it arrives in its inbox or conversation, or is taken over.
-fn settle_report<C: Component>(
-    arrived: On<Add<C>>,
-    messages: Query<(&Incoming, &ForAgent)>,
-    mut awaiting: Query<&mut Awaiting>,
+/// Report emission, acceptance and takeover have different consequences.
+/// Only acceptance or takeover settles debt. Shutdown can leave no pass to
+/// accept a stop note, so propagate it as soon as it appears.
+fn settle_report(
+    arrived: On<Add<(Report, Started, Outcome)>>,
+    tracked: Query<&super::join::Tracked>,
+    restored: Query<(), With<Restored>>,
+    done: Query<(&Incoming, &ForAgent, Has<Report>), (With<Outcome>, Without<Started>)>,
+    mut agents: Agents,
 ) {
-    if let Ok((message, &ForAgent(to))) = messages.get(arrived.entity)
-        && let Ok(mut awaiting) = awaiting.get_mut(to)
+    let event = arrived.entity;
+    let (message, &ForAgent(to), report, end) = match agents.inboxes.get(event) {
+        Ok((m, of, started, report)) => {
+            (m, of, report, started.then_some(WaitEnd::Delivered(of.0)))
+        }
+        Err(_) => {
+            let Ok((m, of, report)) = done.get(event) else {
+                return;
+            };
+            (m, of, report, Some(WaitEnd::Taken(of.0)))
+        }
+    };
+    // Use one silent settlement path even when the joining call has ended.
+    let lost = end.as_ref().and_then(|end| {
+        tracked
+            .get(event)
+            .ok()?
+            .lost(message, to, report, matches!(end, WaitEnd::Delivered(_)))
+    });
+    let (author, to, report, end) = match &lost {
+        Some((parent, author)) => (author, *parent, true, Some(WaitEnd::Taken(*parent))),
+        None => (&message.author, to, report, end),
+    };
+    let Some(from) = &author.from else {
+        return;
+    };
+    let taken = matches!(end, Some(WaitEnd::Taken(_)));
+    let silent = message.mode == DeliveryMode::Inform || taken;
+    // Restored inbox messages carry their author but no transient Report marker.
+    let settled = end.is_some()
+        && (report || restored.contains(event))
+        && agents
+            .ledgers
+            .get_mut(to)
+            .is_ok_and(|mut open| open.settle(author));
+    let reconsider = report && silent && (settled || end.is_none());
+    // A wait can depend on a held message even after a newer report
+    // settled the whole prefix. Recheck the recipient on every takeover.
+    if let Some(end) = end
+        && !agents.awaited_by.is_empty()
+        && let Some(sender) = agents.agents.iter_inner().find(|a| a.id.0 == *from)
     {
-        awaiting.settle(&message.author);
+        agents.release_waits(sender.entity, end);
+    }
+    if reconsider
+        && let Ok(asker) = agents.agents.get(to)
+        && asker.subtask
+        && !asker.busy
+        && matches!(asker.lifecycle, None | Some(Lifecycle::WaitingOn(_)))
+    {
+        agents.park(to, settled);
     }
 }
 
@@ -448,32 +489,33 @@ fn settle_report<C: Component>(
 /// back) or whose agent is gone. An idle subagent that owes a report and
 /// waits on no one reports again.
 fn report_after_restore(
-    mut agents: Query<(&AgentId, &Conversation, Option<&mut Awaiting>)>,
-    idle: Query<(Entity, &AgentId, &Conversation), (With<Subtask>, Without<ActiveTurn>)>,
+    agents: Query<(Entity, &AgentId), With<Conversation>>,
+    mut ledgers: Query<(&Conversation, &mut Awaiting)>,
+    idle: Query<(Entity, &Conversation), (With<Subtask>, Without<ActiveTurn>)>,
     mut commands: Commands,
 ) {
-    let ids: Vec<AgentId> = agents.iter().map(|(id, ..)| id.clone()).collect();
-    let mut owing = Vec::new();
-    let mut waits = Vec::new();
-    for (id, conversation, awaiting) in &mut agents {
-        let Some(mut awaiting) = awaiting else {
+    let ids: std::collections::HashMap<_, _> =
+        agents.iter().map(|(entity, id)| (id, entity)).collect();
+    let mut owing = bevy_ecs::entity::EntityHashSet::default();
+    for (conversation, mut awaiting) in &mut ledgers {
+        let before = awaiting.0.len();
+        if before == 0 {
             continue;
-        };
-        let mut open = awaiting.clone();
+        }
+        // Restoration can only remove requests. Mark the ledger only when it shrank.
+        let open = awaiting.bypass_change_detection();
         for author in conversation.entries().filter_map(|entry| entry.author) {
             open.settle(author);
         }
-        open.0.retain(|request| ids.contains(&request.to));
-        if open.0 != awaiting.0 {
-            *awaiting = open;
-        }
-        owing.extend(awaiting.0.iter().map(|request| request.to.clone()));
-        if !awaiting.0.is_empty() {
-            waits.push(id.clone());
+        open.0.retain(|r| ids.contains_key(&r.to));
+        owing.extend(open.0.iter().filter_map(|r| ids.get(&r.to).copied()));
+        if open.0.len() != before {
+            awaiting.set_changed();
         }
     }
-    for (agent, id, conversation) in &idle {
-        if owing.contains(id) && !waits.contains(id) {
+    for (agent, conversation) in &idle {
+        let waiting = ledgers.get(agent).is_ok_and(|(_, a)| !a.0.is_empty());
+        if owing.contains(&agent) && !waiting {
             let (text, stopped) = finished(conversation);
             let mut agent = commands.entity(agent);
             agent.insert_if(StoppedEarly, || stopped);
@@ -482,21 +524,28 @@ fn report_after_restore(
     }
 }
 
+pub(super) fn final_answer(log: &Conversation) -> Option<String> {
+    let TurnEnd::Answered { answer } = log.turns().next_back()?.1.end? else {
+        return None;
+    };
+    log.messages().get(log.index_of(answer?)?)?.final_answer()
+}
+
 /// What a subagent whose last turn ended as `conversation` reports: its
 /// answer, or why there is none and what it said last, and whether a stop
 /// ended the turn, worded as rig-core's [`not_finished`].
 fn finished(conversation: &Conversation) -> (String, bool) {
-    let said = last_words(conversation).map(|said| format!("\n\nIt had said: {said}\n\n"));
-    let said = said.unwrap_or_else(|| " ".to_owned());
-    let failed = |why: &str| format!("{why}{said}{NO_ANSWER}");
+    let failed = |why: &str| match last_words(conversation) {
+        Some(said) => format!("{why}\n\nIt had said: {said}\n\n{NO_ANSWER}"),
+        None => format!("{why} {NO_ANSWER}"),
+    };
     let end = conversation
         .turns()
         .next_back()
         .and_then(|(_, turn)| turn.end);
     let by = match end {
-        Some(TurnEnd::Answered { answer }) => {
-            let at = answer.and_then(|id| conversation.index_of(id));
-            let answer = at.and_then(|at| conversation.messages().get(at)?.final_answer());
+        Some(TurnEnd::Answered { .. }) => {
+            let answer = final_answer(conversation);
             let none = "Failed: the subagent ended without a final message.";
             return (answer.unwrap_or_else(|| failed(none)), false);
         }
@@ -532,12 +581,8 @@ fn last_words(conversation: &Conversation) -> Option<String> {
                     return Some(text.join("\n\n"));
                 }
             }
-            Message::User { content } => {
-                let results = |part: &UserContent| matches!(part, UserContent::ToolResult(_));
-                if !content.iter().all(results) {
-                    return None;
-                }
-            }
+            Message::User { content }
+                if content.iter().all(|part| part.as_tool_result().is_some()) => {}
             _ => return None,
         }
     }

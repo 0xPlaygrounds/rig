@@ -1,7 +1,8 @@
 use rig_basics::coding_tools::{ReadTool, WriteTool};
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::completion::{CompletionRequest, Message};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness_test_support::MemoryStore;
 use serde_json::json;
 
@@ -33,7 +34,7 @@ fn a_plan_is_made_without_changes_then_executed_with_the_tools_back() {
     let dir = scratch_dir("corpus-plan-mode-test");
     let target = dir.join("x.txt");
     let write = json!({ "path": target.display().to_string(), "content": "hello" });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("w1", "write", write.clone()),
             MockStreamEvent::tool_call("s1", "schedule", json!({})),

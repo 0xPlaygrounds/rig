@@ -6,7 +6,9 @@
 //! carries the agent's tool registry alongside the `rig-core` tool contracts,
 //! which are always available. `use rig::prelude::*;` brings in
 //! [`Model`], [`DynModel`] and, with `agent`, the common agent types. The
-//! default `cli` feature adds no library items: on native targets it builds
+//! `ModelExt` trait adds direct questions, typed output and local conversation to
+//! completion models with `agent`. The default `cli` feature adds no library items:
+//! on native targets it builds
 //! the `rig` binary, the coding agent's launcher from `rig-cli`.
 //!
 //! Companion provider and vector-store crates are feature-gated modules, named
@@ -36,15 +38,12 @@ pub use rig_core::*;
 #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
 pub use rig_reqwest;
 
-/// The bundled `tokio-tungstenite` websocket backend (`rig-tungstenite`), on
-/// native targets. With the `websocket` feature,
-/// `model.responses_websocket().connect()` opens a session over it with no
-/// backend named; without it, rig has no websocket backend and a session is
-/// opened with `responses_websocket().connect_with(..)` and any
+/// Native websocket backend. `model.responses_websocket().connect()` uses
+/// it by default. Use `connect_with(..)` for another
 /// [`rig_core::ws_client::WebSocketClientExt`] implementation.
 #[cfg(all(feature = "websocket", not(target_family = "wasm")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
-pub use rig_tungstenite;
+pub use rig_http::tungstenite;
 
 /// A WebRTC peer connection as links (`rig-webrtc`), on native targets: a
 /// data channel of text messages and an audio track each way, opened with an
@@ -70,7 +69,9 @@ pub mod http_client {
 
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub use rig_agent::{Agent, AgentBuilder, AgentRun, AgentRunner, TypedPromptResponse};
+pub use rig_agent::{
+    Agent, AgentBuilder, AgentRun, Chat, ChatReply, ModelExt, TypedPromptResponse,
+};
 
 #[doc(hidden)]
 pub use rig_core as __core;
@@ -133,7 +134,7 @@ pub mod prelude {
     pub use crate::tool::{Tool, ToolContext};
     #[cfg(feature = "agent")]
     pub use rig_agent::prelude::{
-        Agent, AgentBuilder, MultiTurnStreamItem, PromptError, RunEvents, StreamingResult,
+        Agent, AgentBuilder, ModelExt, MultiTurnStreamItem, PromptError, RunEvents,
         StructuredOutputError, ToolSet,
     };
     pub use rig_core::prelude::*;
@@ -152,11 +153,11 @@ pub mod tool {
 
     #[cfg(feature = "agent")]
     #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-    pub use rig_agent::tool::{RegisteredTool, ToolCatalog, ToolSet};
+    pub use rig_agent::tool::{ToolCatalog, ToolSet};
     pub use rig_core::tool::builtin;
     pub use rig_core::tool::{
-        ContextValue, DynamicTool, Tool, ToolContext, ToolContextError, ToolEmbedding,
-        tool_definition, tool_name,
+        CancelReason, CancelScope, CancelToken, ContextValue, DynamicTool, RegisteredTool, Review,
+        ReviewEnd, Tool, ToolContext, ToolContextError, ToolEmbedding, tool_definition, tool_name,
     };
     pub use rig_core::tool::{
         IntoToolOutput, ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult,

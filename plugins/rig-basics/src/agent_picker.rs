@@ -4,7 +4,9 @@
 //! `/agents <id>`, shows it and makes its top-level agent the session's
 //! current one (the harness's `CurrentAgent`), which a resumed session
 //! shows again. [`AgentPickerPlugin`] is off by default; the plugins that
-//! make more than one agent add it.
+//! make more than one agent add it. `/team` shows a live overview in the
+//! terminal. `/team inspect` follows dependencies, retained message metadata
+//! and the [`TeamFact`]s other plugins publish.
 //!
 //! ```
 //! use rig_basics::agent_picker::{AgentColumn, ColumnOf};
@@ -16,7 +18,11 @@
 //! }
 //! ```
 
+use std::fmt::Write as _;
+
+use crate::activity::{Activity, ActivityStatus};
 use crate::sessions::forks::tree::family;
+use crate::subagents::Lifecycle;
 use bevy_ecs::query::QueryData;
 use bevy_ecs::system::SystemParam;
 use rig_core::conversation::short_id;
@@ -26,14 +32,18 @@ use rig_ecs::fork::ForkedFrom;
 use rig_ecs::model::ModelChoice;
 use rig_harness::pick::{PickItem, Picker};
 use rig_harness::prelude::{
-    AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, main_agent,
+    AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, WorkDir,
+    main_agent,
 };
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
 
-/// `/agents`.
+mod team;
+pub use team::{Evidence, TeamFact, TeamLabel};
+
+/// `/agents` and `/team`.
 #[derive(Default)]
 pub struct AgentPickerPlugin;
 
@@ -52,6 +62,7 @@ impl Plugin for AgentPickerPlugin {
         #[cfg(feature = "tui")]
         let relist = relist.before(rig_tui::ChoiceSystems);
         app.add_systems(Update, relist);
+        team::add(app);
     }
 }
 
@@ -112,6 +123,9 @@ struct Listed {
     name: &'static Name,
     model: Option<&'static ModelChoice>,
     busy: Has<ActiveTurn>,
+    activity: Option<&'static Activity>,
+    lifecycle: Option<&'static Lifecycle>,
+    dir: Option<&'static WorkDir>,
     from: Option<&'static ForkedFrom>,
     columns: Option<&'static AgentColumns>,
 }
@@ -132,6 +146,30 @@ struct Agents<'w, 's> {
 }
 
 impl Agents<'_, '_> {
+    fn state(&self, agent: &ListedItem<'_, '_>, working: bool) -> String {
+        if let Some(activity) = agent.activity.filter(|activity| activity.is_busy()) {
+            if activity.status == ActivityStatus::RunningTools && !activity.tools.is_empty() {
+                let names: Vec<_> = activity
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect();
+                return names.join(", ");
+            }
+            return activity.status.to_string();
+        }
+        match agent.lifecycle {
+            Some(Lifecycle::WaitingOn(other)) => self.agents.get(*other).map_or_else(
+                |_| "waiting".to_owned(),
+                |other| format!("waiting on {}", other.id.short()),
+            ),
+            Some(Lifecycle::Working) => "working".to_owned(),
+            _ if working => "working".to_owned(),
+            Some(Lifecycle::Finished(_)) => "finished".to_owned(),
+            None => "idle".to_owned(),
+        }
+    }
+
     /// A line per agent, top-level agents by id with the agents each
     /// spawned below it, and the position of `agent`'s line.
     fn items(&self, agent: Option<Entity>) -> (Vec<PickItem>, usize) {
@@ -140,84 +178,75 @@ impl Agents<'_, '_> {
             .filter(|agent| !self.parents.contains(agent.entity))
             .collect();
         roots.sort_by(|a, b| a.id.0.cmp(&b.id.0));
-        let mut representatives = std::collections::HashMap::new();
-        for root in &roots {
-            let owner = representatives
-                .entry(family(root.id, root.from))
-                .or_insert(root.entity);
-            if Some(root.entity) == main || (Some(*owner) != main && root.from.is_none()) {
-                *owner = root.entity;
-            }
-        }
-        let mut counts = std::collections::HashMap::<Entity, usize>::new();
-        let mut hidden = std::collections::HashSet::new();
-        let working = |agent| {
-            self.agents.get(agent).is_ok_and(|agent| agent.busy)
-                || self
-                    .spawned
-                    .iter_descendants_depth_first(agent)
-                    .any(|child| self.agents.get(child).is_ok_and(|child| child.busy))
-        };
+        let mut branches = std::collections::HashMap::new();
+        let busy = |agent| self.agents.get(agent).is_ok_and(|agent| agent.busy);
+        let working =
+            |agent| busy(agent) || self.spawned.iter_descendants_depth_first(agent).any(busy);
         if self.grouping.0 {
             for root in &roots {
-                if let Some(&owner) = representatives.get(family(root.id, root.from))
-                    && owner != root.entity
-                    && !working(root.entity)
-                {
-                    hidden.insert(root.entity);
-                    *counts.entry(owner).or_default() += 1;
+                let (owner, _) = branches
+                    .entry(family(root.id, root.from))
+                    .or_insert((root.entity, 0usize));
+                if Some(root.entity) == main || (Some(*owner) != main && root.from.is_none()) {
+                    *owner = root.entity;
                 }
             }
-        }
-        let listed = roots
-            .iter()
-            .filter(|root| !hidden.contains(&root.entity))
-            .flat_map(|root| {
-                std::iter::once(root.entity)
-                    .chain(self.spawned.iter_descendants_depth_first(root.entity))
+            roots.retain(|root| {
+                if let Some((owner, count)) = branches.get_mut(family(root.id, root.from))
+                    && *owner != root.entity
+                    && !working(root.entity)
+                {
+                    *count += 1;
+                    return false;
+                }
+                true
             });
+        }
+        let listed = roots.iter().flat_map(|root| {
+            std::iter::once(root.entity)
+                .chain(self.spawned.iter_descendants_depth_first(root.entity))
+        });
         let (mut items, mut selected) = (Vec::new(), 0);
         for listed in listed.filter_map(|listed| self.agents.get(listed).ok()) {
             if Some(listed.entity) == agent {
                 selected = items.len();
             }
             let depth = self.parents.iter_ancestors(listed.entity).count();
-            let from = (listed.from.and_then(|from| from.agents().next()))
-                .map(|from| format!(" · fork of {}", short_id(from)))
-                .unwrap_or_default();
-            let current = if Some(listed.entity) == main {
-                " · current"
-            } else {
-                ""
-            };
             let model = listed.model.map_or("no model", |model| model.0.as_str());
-            let state = if working(listed.entity) {
-                "working"
-            } else {
-                "idle"
-            };
+            let state = self.state(&listed, working(listed.entity));
+            let mut label = format!(
+                "{:indent$}{} {} · {model} · {state}",
+                "",
+                listed.name,
+                listed.id.short(),
+                indent = depth * 2,
+            );
+            if Some(listed.entity) == main {
+                label.push_str(" · current");
+            }
+            if let Some(from) = listed.from.and_then(|from| from.agents().next()) {
+                let _ = write!(label, " · fork of {}", short_id(from));
+            }
             let mut own: Vec<&AgentColumn> = (listed.columns.into_iter())
                 .flat_map(|of| of.iter())
                 .filter_map(|column| self.columns.get(column).ok())
                 .filter(|column| !column.text.is_empty())
                 .collect();
             own.sort_by(|a, b| a.tag.cmp(&b.tag));
-            let own: String = own
-                .iter()
-                .map(|column| format!(" · {}", column.text))
-                .collect();
-            let branches = counts
-                .get(&listed.entity)
-                .map_or_else(String::new, |count| {
-                    let noun = if *count == 1 { "branch" } else { "branches" };
-                    format!(" · {count} {noun} (/tree)")
-                });
-            let label = format!(
-                "{}{} {} · {model} · {state}{current}{from}{own}{branches}",
-                "  ".repeat(depth),
-                listed.name,
-                listed.id.short(),
-            );
+            for column in own {
+                label.push_str(" · ");
+                label.push_str(&column.text);
+            }
+            if let Some(&(owner, count)) = branches.get(family(listed.id, listed.from))
+                && owner == listed.entity
+                && count != 0
+            {
+                let noun = if count == 1 { "branch" } else { "branches" };
+                let _ = write!(label, " · {count} {noun} (/tree)");
+            }
+            if let Some(dir) = listed.dir {
+                let _ = write!(label, " · {}", dir.0.display());
+            }
             items.push(PickItem::new(label, format!("agents {}", listed.id.0)));
         }
         (items, selected)
@@ -227,6 +256,26 @@ impl Agents<'_, '_> {
 /// On the picker `/agents` opened, whose lines follow the agents.
 #[derive(Component)]
 struct AgentList;
+
+/// Resolve only among agents the caller may address. An exact id wins even
+/// when it is also a prefix. On ambiguity return the matching full ids.
+pub(crate) fn resolve<'a, T>(
+    wanted: &str,
+    candidates: impl Iterator<Item = (T, &'a AgentId)>,
+) -> Result<Option<T>, Vec<&'a str>> {
+    let mut found = None;
+    let mut ids = Vec::new();
+    for (item, id) in candidates {
+        if id.0 == wanted {
+            return Ok(Some(item));
+        }
+        if id.0.starts_with(wanted) {
+            ids.push(id.0.as_str());
+            found = Some(item);
+        }
+    }
+    if ids.len() > 1 { Err(ids) } else { Ok(found) }
+}
 
 /// `/agents`: picks an agent to show, each listed under the agent that
 /// spawned it, marked when it is current or a fork, with its
@@ -238,13 +287,13 @@ fn agents(
     mut notices: MessageWriter<Notice>,
 ) {
     if !args.args.is_empty() {
-        match (agents.agents.iter()).find(|agent| agent.id.0.starts_with(&args.args)) {
-            Some(agent) => show(agent.entity, &mut commands),
-            None => {
-                let why = format!("No agent's id starts with `{}`.", args.args);
-                notices.write(Notice::error(args.agent, why));
-            }
-        }
+        let candidates = agents.agents.iter().map(|a| (a.entity, a.id));
+        let why = match resolve(&args.args, candidates) {
+            Ok(Some(agent)) => return show(agent, &mut commands),
+            Ok(None) => format!("No agent's id starts with `{}`.", args.args),
+            Err(ids) => format!("Ambiguous agent id. Choose one of: {}.", ids.join(", ")),
+        };
+        notices.write(Notice::error(args.agent, why));
         return;
     }
     let (items, selected) = agents.items(Some(args.agent));

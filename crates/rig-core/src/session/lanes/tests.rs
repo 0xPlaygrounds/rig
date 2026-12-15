@@ -77,9 +77,6 @@ struct Real {
     failed: Option<ProviderError>,
 }
 
-/// What a session holds and what its edge was handed, as far as a test can see.
-type Holds = (LinkStats, [usize; 5], usize, usize);
-
 impl Real {
     fn new(folded: bool, limits: Limits) -> Self {
         let link = Memory::<Wire>::default();
@@ -148,7 +145,7 @@ impl Real {
         self.turn();
     }
 
-    fn holds(&self) -> Holds {
+    fn holds(&self) -> (LinkStats, [usize; 5], usize, usize) {
         let script = self.link.script();
         let queued = LANES.map(|lane| self.session.pending(lane));
         let (ends, sent) = (script.ends.len(), script.sent.len());
@@ -208,7 +205,14 @@ struct Refused {
 impl Refused {
     /// If `op` was refused, the model and the session are as they were
     /// before it, `was` and `held`: an error and a drop change nothing.
-    fn audit(&mut self, op: Op<L>, was: &Model<L>, held: &Holds, model: &Model<L>, real: &Real) {
+    fn audit(
+        &mut self,
+        op: Op<L>,
+        was: &Model<L>,
+        held: &(LinkStats, [usize; 5], usize, usize),
+        model: &Model<L>,
+        real: &Real,
+    ) {
         let went = model.calls.last().copied();
         let mut same = model.clone();
         match op {
@@ -465,6 +469,31 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
     lanes.sent(receipt, now);
     assert!(matches!(lanes.take(L::Both(1), now), super::Taken::Expired));
     assert_eq!((lanes.stats.expired, lanes.pending(false)), (3, 0));
+}
+
+#[test]
+fn only_reliable_main_handoffs_advance_a_tracked_frame() {
+    let mut tx = crate::session::Tx::<Wire, ()>::default();
+    tx.lanes.stats.reliable_main_taken = u64::MAX - 2;
+    assert!(tx.send_until(L::Main, 1, std::time::Duration::MAX).is_ok());
+    assert!(tx.send(L::Main, 2).is_ok());
+    let Ok(Some(target)) = tx.send_main_tracked(3) else {
+        unreachable!("the last position is available")
+    };
+    assert!(matches!(tx.send_main_tracked(4), Ok(None)));
+    assert_eq!(tx.lanes.queued(L::Main), 3);
+    let now = super::At::default();
+    for id in 1..=3 {
+        let super::Taken::Frame(frame, receipt) = tx.lanes.take(L::Main, now) else {
+            unreachable!("three queued frames")
+        };
+        assert_eq!(frame.taken(), id);
+        assert!(!tx.handed_over(target));
+        tx.lanes.sent(receipt, now);
+    }
+    assert!(tx.handed_over(target));
+    assert!(matches!(tx.send_main_tracked(4), Ok(None)));
+    assert_eq!(tx.lanes.queued(L::Main), 0);
 }
 
 #[test]

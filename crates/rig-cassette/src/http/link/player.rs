@@ -24,15 +24,18 @@ pub(crate) enum Due {
     Done,
 }
 
+/// Replay facts computed once per entry, in tape order.
+struct Cue {
+    json: Option<Value>,
+    /// First causal send at or after this entry, or the tape's length.
+    cause: usize,
+}
+
 /// The replay of one tape.
 pub(crate) struct Player {
     interaction: usize,
     tape: Vec<Entry>,
-    /// Each `text` entry as canonical JSON, when it is JSON.
-    json: Vec<Option<Value>>,
-    /// For each entry, the first `up` entry at or after it that is a cause
-    /// of what follows it: a close always is, and a message the rules mark.
-    cause: Vec<usize>,
+    cues: Vec<Cue>,
     rules: LinkRules,
     /// What the dial named, and what was sent since.
     scrubber: Mutex<Scrubber>,
@@ -41,7 +44,7 @@ pub(crate) struct Player {
     /// The `down` entries before it are readable.
     released: usize,
     /// The `down` entries before it were read.
-    pub(crate) taken: usize,
+    taken: usize,
     /// Stopped delivering entries (e.g. a timed-out dial).
     cancelled: bool,
 }
@@ -49,27 +52,31 @@ pub(crate) struct Player {
 impl Player {
     pub(crate) fn new(
         interaction: usize,
-        tape: Vec<Entry>,
+        mut tape: Vec<Entry>,
         rules: LinkRules,
         scrubber: Scrubber,
     ) -> Self {
-        let json = tape.iter().map(|entry| canonical_json(entry.text()?));
-        let json: Vec<Option<Value>> = json.collect();
-        let mut next = tape.len();
-        let mut cause = Vec::from_iter(tape.iter().zip(&json).enumerate().rev().map(
-            |(at, (entry, json))| {
-                let json = json.as_ref();
-                let marked = json.is_some_and(|json| rules.causes.iter().any(|like| like.is(json)));
-                if entry.dir == Dir::Up && (marked || entry.kind() == "close") {
-                    next = at;
-                }
-                next
-            },
-        ));
-        cause.reverse();
+        let mut cause = tape.len();
+        let mut cues = Vec::with_capacity(tape.len());
+        for (at, entry) in tape.iter_mut().enumerate().rev() {
+            // The order of a send's media fields is not part of its identity.
+            if entry.dir == Dir::Up
+                && let What::Text { media, .. } = &mut entry.what
+            {
+                media.sort_by(|a, b| a.at.cmp(&b.at));
+            }
+            let json = entry.text().and_then(canonical_json);
+            let marked = json
+                .as_ref()
+                .is_some_and(|json| rules.causes.iter().any(|like| like.is(json)));
+            if entry.dir == Dir::Up && (marked || entry.kind() == "close") {
+                cause = at;
+            }
+            cues.push(Cue { json, cause });
+        }
+        cues.reverse();
         Self {
-            json,
-            cause,
+            cues,
             interaction,
             tape,
             rules,
@@ -116,53 +123,45 @@ impl Player {
                 next,
             });
         };
-        let needed = self.json.get(at).and_then(Option::as_ref).and_then(|json| {
-            let pairs = self.rules.needs.iter().filter(|(send, _)| send.is(json));
-            pairs
-                .filter_map(|(_, event)| {
-                    let like = |index: &usize| {
-                        let json = self.json.get(*index).and_then(Option::as_ref);
-                        self.tape
-                            .get(*index)
-                            .is_some_and(|entry| entry.dir == Dir::Down)
-                            && json.is_some_and(|json| event.is(json))
-                    };
-                    (0..at).rev().find(like)
-                })
-                .find(|needed| *needed >= self.taken)
-        });
-        if let Some(needed) = needed {
-            let gap_us = recorded
-                .us
-                .saturating_sub(self.tape.get(needed).map_or(0, |e| e.us));
-            let (at, needs) = (self.place(at), self.place(needed));
-            return Err(LinkFault::Early { at, needs, gap_us });
+        let json = self.cues.get(at).and_then(|cue| cue.json.as_ref());
+        for (send, event) in self.rules.needs {
+            if !json.is_some_and(|json| send.is(json)) {
+                continue;
+            }
+            for index in (self.taken..at).rev() {
+                if let Some(entry) = self.tape.get(index)
+                    && entry.dir == Dir::Down
+                    && let Some(value) = self.cues.get(index).and_then(|cue| cue.json.as_ref())
+                    && event.is(value)
+                {
+                    let gap_us = recorded.us.saturating_sub(entry.us);
+                    let (at, needs) = (self.place(at), self.place(index));
+                    return Err(LinkFault::Early { at, needs, gap_us });
+                }
+            }
         }
         // Held by the recorder's own function, then compared. A send it refuses
         // is held by no tape, and differs from any entry.
         let sent = capture(&self.rules, (&self.scrubber, None), Dir::Up, frame);
         let differs = match (sent, &recorded.what) {
             (
-                Ok(Some(What::Text { text, media, .. })),
+                Ok(Some(What::Text {
+                    text, mut media, ..
+                })),
                 What::Text {
                     text: recorded,
                     media: held,
                     ..
                 },
-            ) => match (self.json.get(at), canonical_json(&text)) {
-                (Some(Some(recorded)), Some(sent)) => {
-                    let text = difference(recorded, &sent, String::new());
-                    // A message's keys have no order: its media are compared by place.
-                    let placed = |media: &[super::Media]| -> Vec<super::Media> {
-                        let mut placed = media.to_vec();
-                        placed.sort_by(|one, other| one.at.cmp(&other.at));
-                        placed
-                    };
-                    let media = placed(held) != placed(&media);
-                    text.or_else(|| media.then(|| "/media".to_owned()))
+            ) => match (json, canonical_json(&text)) {
+                (Some(recorded), Some(sent)) => {
+                    difference(recorded, &sent, String::new()).or_else(|| {
+                        media.sort_by(|a, b| a.at.cmp(&b.at));
+                        (*held != media).then(|| "/media".to_owned())
+                    })
                 }
                 // Text that is no document equals only the same text.
-                (Some(None), None) if *recorded == text => None,
+                (None, None) if *recorded == text => None,
                 _ => Some(String::new()),
             },
             (Ok(Some(sent)), recorded) => (sent != *recorded).then(String::new),
@@ -185,9 +184,9 @@ impl Player {
         let Some(waits) = self.next(Dir::Down, self.released) else {
             return Due::Done;
         };
-        match self.cause.get(self.sent).filter(|by| **by < waits) {
-            Some(by) => Due::Blocked { waits, by: *by },
-            None => Due::At(waits, self.tape.get(waits).map_or(0, |entry| entry.us)),
+        match self.cues.get(self.sent).map(|cue| cue.cause) {
+            Some(by) if by < waits => Due::Blocked { waits, by },
+            _ => Due::At(waits, self.tape.get(waits).map_or(0, |entry| entry.us)),
         }
     }
 
@@ -206,7 +205,7 @@ impl Player {
 
     /// Read the next readable `down` entry. `Ok(None)` is the stream's end,
     /// after the last one; `Err` is an entry that was not released yet.
-    pub(crate) fn take(&mut self) -> Result<Option<Entry>, ()> {
+    pub(crate) fn take(&mut self) -> Result<Option<(usize, &What)>, ()> {
         if self.cancelled {
             return Err(());
         }
@@ -217,7 +216,7 @@ impl Player {
             return Err(());
         }
         self.taken = next.saturating_add(1);
-        Ok(self.tape.get(next).cloned())
+        Ok(self.tape.get(next).map(|entry| (next, &entry.what)))
     }
 
     /// R4: the entries not played, `up` ones not matched and `down` ones not read.

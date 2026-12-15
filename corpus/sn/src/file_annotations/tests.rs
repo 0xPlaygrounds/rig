@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::ReadTool;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness_test_support::{
     Ended, ToolOutputs, app_in, calls, connect, log_ended, log_tool_outputs, reply, run_until,
@@ -14,7 +15,11 @@ use super::*;
 
 /// A new session of the project in `dir`, under `home`, with the `read`
 /// tool and the plugin, its agent talking to `model`.
-fn session(home: &Home, dir: &Path, model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn session(
+    home: &Home,
+    dir: &Path,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_in(home, &SessionId::generate());
     app.insert_resource(ProjectRoot(dir.to_path_buf()))
         .add_plugins((
@@ -95,8 +100,7 @@ fn notes_follow_the_code_across_sessions_and_go_stale() {
 
     // Session 1: the agent notes lines 4-5.
     let note = json!({ "path": "net.rs", "lines": "4-5", "note": "retry is intentional" });
-    let first =
-        MockCompletionModel::from_stream_turns([calls("a", "annotate", note), reply("noted")]);
+    let first = Model::from_stream_turns([calls("a", "annotate", note), reply("noted")]);
     let (mut app, wakes, agent) = session(&home, &dir, &first);
     turn(&mut app, &wakes, agent, 1);
     let added = output(&app, "a");
@@ -105,7 +109,7 @@ fn notes_follow_the_code_across_sessions_and_go_stale() {
     drop(app);
 
     // Session 2: a new app on the same project.
-    let second = MockCompletionModel::from_stream_turns([
+    let second = Model::from_stream_turns([
         read("r1", None),
         reply("read"),
         read("r2", None),

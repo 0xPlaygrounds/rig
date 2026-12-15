@@ -6,15 +6,14 @@
 //! `subject_reference` there. Rig asks for base64 and returns the first image.
 //!
 //! ```no_run
-//! use rig_core::image_generation::ImageGenerationRequestBuilder;
+//! use rig_core::image_generation::ImageGenerationRequest;
 //! use rig_core::providers::minimax;
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let model = minimax::from_env()?.image_generation(minimax::IMAGE_01);
-//! let request = ImageGenerationRequestBuilder::new("A lighthouse at dawn")
+//! let request = ImageGenerationRequest::new("A lighthouse at dawn")
 //!     .width(1024)
-//!     .height(768)
-//!     .build();
+//!     .height(768);
 //! let image = model.call(request).await?.image;
 //! # let _ = image;
 //! # Ok(())

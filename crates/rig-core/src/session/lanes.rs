@@ -5,9 +5,8 @@
 //! send or the peer's `Opened` until neither half is live. A lane that is
 //! not held is not open.
 //!
-//! The table touches no link, clock or waker. A call that can be refused is
-//! asked of `&self` first and committed after, and a hand-over is asked for
-//! one step at a time: [`Lanes::offer`] names the next lane with a frame,
+//! The table touches no link, clock or waker. Refusals leave it unchanged.
+//! A hand-over goes one step at a time: [`Lanes::offer`] names the next lane with a frame,
 //! [`Lanes::take`] gives the frame once the edge is ready, and
 //! [`Lanes::sent`] records that the edge took it.
 
@@ -58,14 +57,6 @@ struct Held<L, U> {
     moved: At,
 }
 
-/// What a shed took out of a lane's queue: its frames, and their bytes to
-/// report, which stop at `u64::MAX`.
-#[derive(Default)]
-struct Shed {
-    frames: Count,
-    bytes: u64,
-}
-
 /// The frames of one class queued on `lanes`, reliable or expirable, and
 /// their bytes. The queues are the only record of what is queued.
 fn queued<'a, L: 'a, U: 'a>(
@@ -95,6 +86,7 @@ enum Dropped {
 pub(super) struct LaneStats {
     pub(super) taken: u64,
     pub(super) taken_expirable: u64,
+    pub(super) reliable_main_taken: u64,
     pub(super) datagrams_taken: u64,
     pub(super) expired: u64,
     pub(super) evicted: u64,
@@ -104,25 +96,16 @@ pub(super) struct LaneStats {
 }
 
 impl LaneStats {
-    /// Count `frames` dropped frames of `bytes` in all: the one place a
-    /// drop is counted, so no cause has a frame without its bytes.
-    fn record_drop(&mut self, why: Dropped, frames: Count, bytes: u64) {
+    /// Record the frame and its bytes together, whatever the cause.
+    fn record_drop(&mut self, why: Dropped, size: Bytes) {
         let count = match why {
             Dropped::Expired => &mut self.expired,
             Dropped::Evicted => &mut self.evicted,
             Dropped::Cleared => &mut self.cleared,
             Dropped::Refused => &mut self.refused,
         };
-        tally(count, frames.get() as u64);
-        tally(&mut self.dropped_bytes, bytes);
-    }
-}
-
-impl Shed {
-    /// Count `frames` more frames of `bytes` in all.
-    fn add(&mut self, frames: Count, bytes: u64) {
-        self.frames = self.frames.plus(frames);
-        tally(&mut self.bytes, bytes);
+        tally(count, 1);
+        tally(&mut self.dropped_bytes, size.total());
     }
 }
 
@@ -156,45 +139,45 @@ impl<L: Lane, U> Held<L, U> {
         self.queue.iter().any(|queued| queued.until.is_none())
     }
 
-    /// Drop the queued frames `gone` selects.
-    fn shed(&mut self, mut gone: impl FnMut(&Queued<U>) -> bool) -> Shed {
-        let mut shed = Shed::default();
+    fn shed(
+        &mut self,
+        stats: &mut LaneStats,
+        why: Dropped,
+        mut gone: impl FnMut(&Queued<U>) -> bool,
+    ) {
         self.queue.retain(|queued| {
-            let goes = gone(queued);
-            if goes {
-                shed.add(Count::ONE, queued.size.total());
+            let drop_frame = gone(queued);
+            if drop_frame {
+                stats.record_drop(why, queued.size);
             }
-            !goes
+            !drop_frame
         });
-        shed
+    }
+
+    /// Keep the longest suffix of expirable frames that fits beside `size`.
+    /// Count backwards so even a saturated byte total never needs subtraction.
+    fn make_room(&mut self, size: Bytes, limits: Limits, stats: &mut LaneStats) {
+        let mut frames = Count::ZERO;
+        let mut bytes = Bytes::default();
+        let last = self.queue.iter().rposition(|q| {
+            if q.until.is_none() {
+                return false;
+            }
+            frames = frames.plus(Count::ONE);
+            bytes = bytes.plus(q.size);
+            frames.get() >= limits.expirable_frames || !bytes.fits(size, limits.expirable_bytes)
+        });
+        if let Some(last) = last {
+            let mut prefix = 0..=last;
+            self.shed(stats, Dropped::Evicted, |q| {
+                prefix.next().is_some() && q.until.is_some()
+            });
+        }
     }
 }
 
 fn name(lane: impl Lane) -> String {
     format!("{lane:?}")
-}
-
-/// A send the table said it would take: [`Lanes::admits`] makes one, and
-/// [`Lanes::commit`] carries it out.
-pub(super) struct Admit<L> {
-    lane: L,
-    size: Bytes,
-    /// Whether the send opens its lane.
-    opens: bool,
-}
-
-/// What an end the table allows does to its lane.
-enum Ends {
-    /// The receiving half ends, and the edge is told.
-    Stop,
-    /// The sending half finishes after its queue.
-    Finish,
-    /// A finish that is already under way.
-    Again,
-    /// The sending half is aborted, and the edge is told.
-    Reset,
-    /// The machine lets go of a lane the peer stopped: the edge has nothing to end.
-    LetGo,
 }
 
 /// Where a hand-over's scan of the lanes is: the class of frame it offers,
@@ -267,11 +250,11 @@ impl<P: Protocol> Default for Lanes<P> {
 }
 
 impl<P: Protocol> Lanes<P> {
-    fn held(&mut self, lane: P::Lane) -> Option<&mut Held<P::Lane, P::Up>> {
-        match lane == P::Lane::MAIN {
-            true => Some(&mut self.main),
-            false => self.rest.iter_mut().find(|out| out.lane == lane),
-        }
+    fn held(&mut self, lane: P::Lane) -> Option<(&mut Held<P::Lane, P::Up>, &mut LaneStats)> {
+        let out = std::iter::once(&mut self.main)
+            .chain(&mut self.rest)
+            .find(|out| out.lane == lane)?;
+        Some((out, &mut self.stats))
     }
 
     fn find(&self, lane: P::Lane) -> Option<&Held<P::Lane, P::Up>> {
@@ -286,37 +269,27 @@ impl<P: Protocol> Lanes<P> {
         std::iter::once(&self.main).chain(&self.rest)
     }
 
-    /// Count what a shed dropped.
-    fn dropped(&mut self, shed: Shed, why: Dropped) {
-        self.stats.record_drop(why, shed.frames, shed.bytes);
-    }
-
     /// A datagram left its queue to make room: dropped, and counted.
     pub(super) fn evicted(&mut self, size: usize) {
-        let bytes = Bytes::of(size).total();
-        self.stats.record_drop(Dropped::Evicted, Count::ONE, bytes);
+        self.stats.record_drop(Dropped::Evicted, Bytes::of(size));
     }
 
     /// What the edge said to a datagram of `size`.
     pub(super) fn posted(&mut self, sent: Sent, size: Bytes) {
         match sent {
             Sent::Taken => tally(&mut self.stats.datagrams_taken, 1),
-            Sent::Dropped => {
-                self.stats
-                    .record_drop(Dropped::Refused, Count::ONE, size.total());
-            }
+            Sent::Dropped => self.stats.record_drop(Dropped::Refused, size),
         }
     }
 
-    /// Whether a send of `size` bytes on `lane` may be queued, reliable or
-    /// not. Everything that can refuse the send is asked here, of a table
-    /// that does not change: no lane is opened and nothing is queued.
-    pub(super) fn admits(
-        &self,
+    /// Send `frame` on `lane`, opening it only after all checks have passed.
+    pub(super) fn send(
+        &mut self,
         lane: P::Lane,
-        size: Bytes,
-        reliable: bool,
-    ) -> Result<Admit<P::Lane>, ProviderError> {
+        frame: P::Up,
+        until: Option<Duration>,
+    ) -> Result<(), ProviderError> {
+        let size = Bytes::of(P::size(&frame));
         let wrong_way = || LinkError::WrongWay { lane: name(lane) }.into();
         if lane.dir() == Dir::Down {
             return Err(wrong_way());
@@ -333,94 +306,58 @@ impl<P: Protocol> Lanes<P> {
             let lane = name(lane);
             return Err(LinkError::Ended { lane, by }.into());
         }
-        let (frames, bytes) = queued(self.all(), true);
-        let (frames, room) = (frames.get(), bytes.fits(size, self.limits.reliable_bytes));
-        let opens = held.is_none();
-        if (opens && !self.room()) || (reliable && (frames >= self.limits.reliable_frames || !room))
-        {
-            let (lane, bytes) = (name(lane), bytes.get());
-            return Err(LinkError::Full {
-                lane,
-                frames,
-                bytes,
-            }
-            .into());
-        }
-        Ok(Admit { lane, size, opens })
-    }
-
-    /// Carry out a send the table admitted: its lane opens on first use, and
-    /// `frame` is queued unless it is an expirable one that can never fit.
-    pub(super) fn commit(&mut self, admit: Admit<P::Lane>, frame: P::Up, until: Option<At>) {
-        let Admit { lane, size, opens } = admit;
         let (at, limits) = (self.now, self.limits);
+        let opens = held.is_none();
+        let full = opens && !self.room();
+        if until.is_none() || full {
+            let (frames, bytes) = queued(self.all(), true);
+            if full
+                || frames.get() >= limits.reliable_frames
+                || !bytes.fits(size, limits.reliable_bytes)
+            {
+                return Err(LinkError::Full {
+                    lane: name(lane),
+                    frames: frames.get(),
+                    bytes: bytes.get(),
+                }
+                .into());
+            }
+        }
         if opens {
             self.rest.push(Held::new(lane, at));
         }
         let found = self.rest.iter_mut().find(|out| out.lane == lane);
         let out = found.unwrap_or(&mut self.main);
-        // An expirable frame larger than its lane's byte cap can never fit.
-        let fits = limits.expirable_frames > 0 && size.get() <= limits.expirable_bytes;
-        let mut evicted = Shed::default();
-        match until {
-            None => {
-                if !out.holds() {
-                    out.moved = at;
-                }
+        if until.is_some() {
+            if limits.expirable_frames == 0 || size.get() > limits.expirable_bytes {
+                self.stats.record_drop(Dropped::Evicted, size);
+                return Ok(());
             }
-            Some(_) => {
-                // Room is made from the lane's oldest expirable frames.
-                let full = |out: &Held<_, _>| {
-                    let (frames, bytes) = queued([out], false);
-                    let over = frames.get() >= limits.expirable_frames;
-                    !frames.is_zero() && (over || !bytes.fits(size, limits.expirable_bytes))
-                };
-                while fits && full(out) {
-                    let mut first = true;
-                    let shed = out.shed(|q| q.until.is_some() && std::mem::take(&mut first));
-                    evicted.add(shed.frames, shed.bytes);
-                }
-                if !fits {
-                    evicted.add(Count::ONE, size.total());
-                }
-            }
+            out.make_room(size, limits, &mut self.stats);
+        } else if !out.holds() {
+            out.moved = at;
         }
-        if until.is_none() || fits {
-            out.queue.push_back(Queued {
-                frame,
-                until,
-                size,
-                at,
-            });
-        }
-        self.dropped(evicted, Dropped::Evicted);
-    }
-
-    /// Send `frame` on `lane`, which opens on first use.
-    pub(super) fn send(
-        &mut self,
-        lane: P::Lane,
-        frame: P::Up,
-        until: Option<Duration>,
-    ) -> Result<(), ProviderError> {
-        let size = Bytes::of(P::size(&frame));
-        let admit = self.admits(lane, size, until.is_none())?;
-        self.commit(admit, frame, until.map(At::of));
+        out.queue.push_back(Queued {
+            frame,
+            until: until.map(At::of),
+            size,
+            at,
+        });
         Ok(())
     }
 
     /// Drop the expirable frames queued on `lane`, and say how many.
     pub(super) fn clear(&mut self, lane: P::Lane) -> usize {
-        let shed = self.held(lane).map(|out| out.shed(|q| q.until.is_some()));
-        let shed = shed.unwrap_or_default();
-        let frames = shed.frames.get();
-        self.dropped(shed, Dropped::Cleared);
-        frames
+        let Some((out, stats)) = self.held(lane) else {
+            return 0;
+        };
+        let before = out.queue.len();
+        out.shed(stats, Dropped::Cleared, |q| q.until.is_some());
+        before.saturating_sub(out.queue.len())
     }
 
-    /// Whether `how` may end a half of `lane`, and what it would do. The
-    /// table does not change.
-    fn ends(&self, lane: P::Lane, how: End) -> Result<Ends, ProviderError> {
+    /// End the receiving half for a stop, the sending half for a finish or reset.
+    pub(super) fn end(&mut self, lane: P::Lane, how: End) -> Result<(), ProviderError> {
         let lacks = match how {
             End::Stop(_) => Dir::Up,
             End::Finish | End::Reset(_) => Dir::Down,
@@ -429,50 +366,30 @@ impl<P: Protocol> Lanes<P> {
             return Err(LinkError::WrongWay { lane: name(lane) }.into());
         }
         let not_open = || LinkError::NotOpen { lane: name(lane) }.into();
-        let Some(out) = self.find(lane) else {
+        let Some((out, stats)) = self.held(lane) else {
             return Err(not_open());
         };
-        let ends = match how {
-            End::Stop(_) => out.hears.then_some(Ends::Stop),
-            End::Finish => match out.send {
-                Sending::Open => Some(Ends::Finish),
-                Sending::Finishing => Some(Ends::Again),
-                Sending::Stopped => Some(Ends::LetGo),
-                Sending::None | Sending::Over(_) => None,
-            },
-            End::Reset(_) => match out.send {
-                Sending::Open | Sending::Finishing => Some(Ends::Reset),
-                Sending::Stopped => Some(Ends::LetGo),
-                Sending::None | Sending::Over(_) => None,
-            },
-        };
-        ends.ok_or_else(not_open)
-    }
-
-    /// End a half of `lane`: its sending half for a finish or a reset, its
-    /// receiving half for a stop. A call the half's state does not allow is
-    /// an error and changes nothing.
-    pub(super) fn end(&mut self, lane: P::Lane, how: End) -> Result<(), ProviderError> {
-        let ends = self.ends(lane, how)?;
-        let (mut shed, mut due) = (Shed::default(), None);
-        if let Some(out) = self.held(lane) {
-            match ends {
-                Ends::Stop => {
-                    out.hears = false;
-                    due = Some(how);
+        match (how, out.send) {
+            (End::Stop(_), _) => {
+                if !out.hears {
+                    return Err(not_open());
                 }
-                Ends::Finish => out.send = Sending::Finishing,
-                Ends::Again => {}
-                Ends::Reset => {
-                    shed = out.shed(|_| true);
-                    out.send = Sending::Over(EndedBy::Reset);
-                    due = Some(how);
-                }
-                Ends::LetGo => out.send = Sending::Over(EndedBy::PeerStopped),
+                out.hears = false;
+                self.ends.push_back((lane, how));
+            }
+            (End::Finish | End::Reset(_), Sending::None | Sending::Over(_)) => {
+                return Err(not_open());
+            }
+            (End::Finish | End::Reset(_), Sending::Stopped) => {
+                out.send = Sending::Over(EndedBy::PeerStopped);
+            }
+            (End::Finish, Sending::Open | Sending::Finishing) => out.send = Sending::Finishing,
+            (End::Reset(_), Sending::Open | Sending::Finishing) => {
+                out.shed(stats, Dropped::Cleared, |_| true);
+                out.send = Sending::Over(EndedBy::Reset);
+                self.ends.push_back((lane, how));
             }
         }
-        self.dropped(shed, Dropped::Cleared);
-        self.ends.extend(due.map(|how| (lane, how)));
         self.rest.retain(Held::live);
         Ok(())
     }
@@ -481,7 +398,7 @@ impl<P: Protocol> Lanes<P> {
     /// the machine is stepped with it: only what a half's state allows is.
     pub(super) fn heard(&mut self, lane: P::Lane, event: Option<LaneEvent>) -> bool {
         let (now, room) = (self.now, self.room());
-        let Some(out) = self.held(lane) else {
+        let Some((out, stats)) = self.held(lane) else {
             let opens = room && event == Some(LaneEvent::Opened) && lane.dir() != Dir::Up;
             if opens {
                 self.rest.push(Held::new(lane, now));
@@ -502,8 +419,7 @@ impl<P: Protocol> Lanes<P> {
                     Sending::None | Sending::Stopped | Sending::Over(_) => return false,
                 }
                 out.send = Sending::Stopped;
-                let shed = out.shed(|_| true);
-                self.dropped(shed, Dropped::Cleared);
+                out.shed(stats, Dropped::Cleared, |_| true);
                 true
             }
         }
@@ -532,13 +448,12 @@ impl<P: Protocol> Lanes<P> {
     /// Readiness, or the step before, may have taken the frame past its
     /// time, so expiry is decided here, at the time of the admission.
     pub(super) fn take(&mut self, lane: P::Lane, now: At) -> Taken<P::Lane, P::Up> {
-        let head = self.held(lane).and_then(|out| out.queue.pop_front());
+        let head = self.held(lane).and_then(|(out, _)| out.queue.pop_front());
         let Some(queued) = head else {
             return Taken::Nothing;
         };
         if queued.until.is_some_and(|until| until <= now) {
-            let bytes = queued.size.total();
-            self.stats.record_drop(Dropped::Expired, Count::ONE, bytes);
+            self.stats.record_drop(Dropped::Expired, queued.size);
             return Taken::Expired;
         }
         let expirable = queued.until.is_some();
@@ -549,11 +464,14 @@ impl<P: Protocol> Lanes<P> {
     /// of its lane runs from the time the edge had the frame.
     pub(super) fn sent(&mut self, receipt: Receipt<P::Lane>, now: At) {
         let Receipt { lane, expirable } = receipt;
-        if let Some(out) = self.held(lane) {
+        if let Some((out, _)) = self.held(lane) {
             out.moved = now;
         }
         tally(&mut self.stats.taken, 1);
         tally(&mut self.stats.taken_expirable, u64::from(expirable));
+        if lane == P::Lane::MAIN && !expirable {
+            tally(&mut self.stats.reliable_main_taken, 1);
+        }
     }
 
     /// The next lane end that is due: a reset and a stop from their call,
@@ -595,14 +513,15 @@ impl<P: Protocol> Lanes<P> {
     /// had none of its frames taken for too long.
     pub(super) fn keep(&mut self, now: At, closing: bool) -> Result<(), ProviderError> {
         self.now = now;
-        let mut gone = Shed::default();
+        let why = if closing {
+            Dropped::Cleared
+        } else {
+            Dropped::Expired
+        };
         for out in std::iter::once(&mut self.main).chain(&mut self.rest) {
-            let shed = out.shed(|q| q.until.is_some_and(|until| closing || until <= now));
-            gone.add(shed.frames, shed.bytes);
-        }
-        match closing {
-            true => self.dropped(gone, Dropped::Cleared),
-            false => self.dropped(gone, Dropped::Expired),
+            out.shed(&mut self.stats, why, |q| {
+                q.until.is_some_and(|until| closing || until <= now)
+            });
         }
         let Some(stuck) = self.limits.stuck.filter(|_| !closing) else {
             return Ok(());
@@ -643,6 +562,16 @@ impl<P: Protocol> Lanes<P> {
 
     pub(super) fn queued(&self, lane: P::Lane) -> usize {
         self.find(lane).map_or(0, |out| out.queue.len())
+    }
+
+    /// The next reliable main frame's position. Expirable frames may disappear
+    /// before hand-over and other lanes may pass the main lane.
+    pub(super) fn next_reliable_main(&self) -> Option<u64> {
+        let ahead = self.main.queue.iter().filter(|q| q.until.is_none()).count();
+        self.stats
+            .reliable_main_taken
+            .checked_add(u64::try_from(ahead).ok()?)?
+            .checked_add(1)
     }
 
     /// The frames of one class queued now, on every lane.

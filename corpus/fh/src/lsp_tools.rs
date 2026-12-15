@@ -403,9 +403,6 @@ struct Job {
     steps: async_channel::Sender<Step>,
 }
 
-/// A call's result before it is one: text, or a failure.
-type Answer = Result<String, ToolExecutionError>;
-
 impl Job {
     fn run(&self) -> ToolResult {
         let answer = match &self.request {
@@ -593,7 +590,7 @@ impl Job {
         (path, extension)
     }
 
-    fn diagnostics(&self, path: Option<&str>) -> Answer {
+    fn diagnostics(&self, path: Option<&str>) -> Result<String, ToolExecutionError> {
         let started = Instant::now();
         let targets: Vec<(Arc<Server>, Option<PathBuf>, String)> = match path {
             Some(path) => {
@@ -710,7 +707,12 @@ impl Job {
     }
 
     /// Definitions or references of the symbol at `at`.
-    fn locate(&self, at: &PositionArgs, method: &str, what: &str) -> Answer {
+    fn locate(
+        &self,
+        at: &PositionArgs,
+        method: &str,
+        what: &str,
+    ) -> Result<String, ToolExecutionError> {
         let started = Instant::now();
         let (path, extension) = self.file(&at.path);
         let server = match self.server(&extension)? {
@@ -757,7 +759,7 @@ impl Job {
         Ok(text.trim_end().to_owned())
     }
 
-    fn hover(&self, at: &PositionArgs) -> Answer {
+    fn hover(&self, at: &PositionArgs) -> Result<String, ToolExecutionError> {
         let started = Instant::now();
         let (path, extension) = self.file(&at.path);
         let server = match self.server(&extension)? {
@@ -782,7 +784,7 @@ impl Job {
         Ok(text)
     }
 
-    fn symbols(&self, args: &SymbolArgs) -> Answer {
+    fn symbols(&self, args: &SymbolArgs) -> Result<String, ToolExecutionError> {
         let started = Instant::now();
         let servers: Vec<(Arc<Server>, String)> = match &args.ext {
             Some(extension) => {

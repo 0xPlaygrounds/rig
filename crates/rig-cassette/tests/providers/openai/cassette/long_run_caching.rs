@@ -57,7 +57,7 @@ fn support_agent(
         .max_tokens(800)
         .options(options)
         .provider_options(provider_options)
-        .default_max_turns(4)
+        .max_turns(4)
         .build()
 }
 

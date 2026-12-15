@@ -1,8 +1,9 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::{SubagentsPlugin, TASK};
+use rig_core::Model;
 use rig_core::completion::{CompletionRequest, Message};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, app_on, connect, first_agent, log_ended, run_until, scripted_models,
@@ -58,9 +59,9 @@ fn used(
 /// origin, after its first frame.
 fn start(
     store: &MemoryStore,
-    main: &MockCompletionModel,
-    sub: &MockCompletionModel,
-    probe: &MockCompletionModel,
+    main: &Model<MockScript, MockRuntime>,
+    sub: &Model<MockScript, MockRuntime>,
+    probe: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(scripted_models([("test/main", main), ("test/sub", sub)]))
@@ -105,7 +106,7 @@ fn spent(world: &World, origin: &str) -> (u64, u64, u64, u64) {
 #[test]
 fn every_call_is_spent_by_its_agent_subagent_or_plugin_and_kept() {
     let task = json!({ "description": "scout", "prompt": "Look around.", "model": "test/sub" });
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         used(
             vec![MockStreamEvent::tool_call("t1", TASK, task)],
             (100, 0, 10),
@@ -119,14 +120,10 @@ fn every_call_is_spent_by_its_agent_subagent_or_plugin_and_kept() {
             (300, 200, 30),
         ),
     ]);
-    let sub = MockCompletionModel::from_stream_turns([used(
-        vec![MockStreamEvent::text("Found it.")],
-        (50, 0, 5),
-    )]);
-    let probe = MockCompletionModel::from_stream_turns([used(
-        vec![MockStreamEvent::text("Spend audit")],
-        (7, 0, 3),
-    )]);
+    let sub =
+        Model::from_stream_turns([used(vec![MockStreamEvent::text("Found it.")], (50, 0, 5))]);
+    let probe =
+        Model::from_stream_turns([used(vec![MockStreamEvent::text("Spend audit")], (7, 0, 3))]);
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store, &main, &sub, &probe);
     let world = app.world_mut();

@@ -14,14 +14,15 @@ use std::io::{PipeWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rig_harness::rig_core::tool::CancelToken;
 use rig_harness::rig_tools::process::{Process, Scope, Spawn};
 
-use crate::error::DesktopError;
+use crate::error::{DesktopError, cancelled, failed};
+use crate::lock;
 use crate::sway_ipc;
 use crate::wl::{Engine, EngineHandle, PrivateSocket};
 
@@ -30,17 +31,6 @@ const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(15);
 const LAUNCH_WAIT: Duration = Duration::from_secs(8);
 const UNIT_PREFIX: &str = "rig-hd-";
-
-fn failed(why: impl Into<String>) -> DesktopError {
-    DesktopError::Failed(why.into())
-}
-
-fn cancelled(cancel: &CancelToken) -> Result<(), DesktopError> {
-    if cancel.is_cancelled() {
-        return Err(DesktopError::Cancelled);
-    }
-    Ok(())
-}
 
 /// Runs `work` in a process scope of its own, so processes it starts are not stopped with the
 /// calling tool's scope; the session stops them itself.
@@ -321,13 +311,9 @@ impl SessionResources {
                     .map_err(|e| failed(format!("cannot write unit.name: {e}")))?;
                 Ok((lock, Watchdog::spawn(&unit_prefix, &state_dir)?))
             });
-        let (lock, watchdog) = match created {
-            Ok(created) => created,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&state_dir);
-                return Err(e);
-            }
-        };
+        let (lock, watchdog) = created.inspect_err(|_| {
+            let _ = fs::remove_dir_all(&state_dir);
+        })?;
         drop(sweep);
         Ok(Self {
             swaysock: state_dir.join("rt/sway.sock"),
@@ -343,23 +329,19 @@ impl SessionResources {
         })
     }
 
-    fn live(&self) -> MutexGuard<'_, Option<Live>> {
-        self.live.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Runs `work` while the session is open, keeping [`cleanup`](Self::cleanup) from removing
     /// the state directory meanwhile. Refuses once the session is closed.
     fn while_open<T>(
         &self,
-        work: impl FnOnce() -> Result<T, DesktopError>,
+        cancel: &CancelToken,
+        work: impl FnOnce(&mut Live) -> Result<T, DesktopError>,
     ) -> Result<T, DesktopError> {
-        let live = self.live();
-        if live.is_none() {
-            return Err(failed("hidden desktop is closed"));
-        }
-        let out = work();
-        drop(live);
-        out
+        let mut live = lock(&self.live);
+        let live = live
+            .as_mut()
+            .ok_or_else(|| failed("hidden desktop is closed"))?;
+        cancelled(cancel)?;
+        work(live)
     }
 
     /// Spawns `program` logging to `log`, in scope `<unit_prefix>-<unit>` when systemd is
@@ -374,27 +356,24 @@ impl SessionResources {
         log: &Path,
         cancel: &CancelToken,
     ) -> Result<u32, DesktopError> {
-        let mut live = self.live();
-        let live = live
-            .as_mut()
-            .ok_or_else(|| failed("hidden desktop is closed"))?;
-        cancelled(cancel)?;
-        let out = File::create(log)
-            .map_err(|e| failed(format!("cannot create `{}`: {e}", log.display())))?;
-        let err = out
-            .try_clone()
-            .map_err(|e| failed(format!("cannot clone log fd: {e}")))?;
-        let unit = format!("{}-{unit}", self.unit_prefix);
-        let proc =
-            detached(|| spawn_isolated(self.use_systemd, &unit, env, program, args, out, err))?;
-        let pid = proc.id();
-        live.children.push(proc);
-        Ok(pid)
+        self.while_open(cancel, |live| {
+            let out = File::create(log)
+                .map_err(|e| failed(format!("cannot create `{}`: {e}", log.display())))?;
+            let err = out
+                .try_clone()
+                .map_err(|e| failed(format!("cannot clone log fd: {e}")))?;
+            let unit = format!("{}-{unit}", self.unit_prefix);
+            let proc =
+                detached(|| spawn_isolated(self.use_systemd, &unit, env, program, args, out, err))?;
+            let pid = proc.id();
+            live.children.push(proc);
+            Ok(pid)
+        })
     }
 
     /// Tells the watchdog which process group to stop if rig dies.
     fn watch(&self, pgid: u32) {
-        if let Some(live) = self.live().as_mut() {
+        if let Some(live) = lock(&self.live).as_mut() {
             let _ = writeln!(live.watchdog.pipe, "{pgid}");
             live.watched = Some(pgid);
         }
@@ -403,7 +382,7 @@ impl SessionResources {
     /// Takes the exit status of child `pid` once it has exited, and makes the watchdog forget
     /// its group, whose id may be reused once reaped.
     fn exited(&self, pid: u32) -> Option<ExitStatus> {
-        let mut live = self.live();
+        let mut live = lock(&self.live);
         let live = live.as_mut()?;
         let pos = live.children.iter().position(|c| c.id() == pid)?;
         let status = live.children.get_mut(pos)?.try_wait().ok()??;
@@ -416,14 +395,14 @@ impl SessionResources {
     }
 
     fn is_closed(&self) -> bool {
-        self.live().is_none()
+        lock(&self.live).is_none()
     }
 
     /// Stops the compositor, scopes, and children first, so blocked Wayland waits end, then
     /// deletes the state directory and disarms the watchdog. A concurrent caller waits for the
     /// first; each learns whether the state directory is gone.
     fn cleanup(&self) -> Result<(), DesktopError> {
-        let mut live = self.live();
+        let mut live = lock(&self.live);
         if let Some(Live {
             lock,
             children,
@@ -584,7 +563,7 @@ impl DesktopSession {
         &self,
         deadline: Instant,
         cancel: &CancelToken,
-        work: impl FnOnce(&mut Engine) -> Result<T, DesktopError> + Send + 'static,
+        work: impl FnOnce(&mut Engine, &CancelToken) -> Result<T, DesktopError> + Send + 'static,
     ) -> Result<T, DesktopError> {
         self.engine.run(deadline, cancel, work)
     }
@@ -594,7 +573,7 @@ impl DesktopSession {
     pub fn engine<T: Send + 'static>(
         &self,
         cancel: &CancelToken,
-        work: impl FnOnce(&mut Engine) -> Result<T, DesktopError> + Send + 'static,
+        work: impl FnOnce(&mut Engine, &CancelToken) -> Result<T, DesktopError> + Send + 'static,
     ) -> Result<T, DesktopError> {
         self.engine_until(Instant::now() + ENGINE_TIMEOUT, cancel, work)
     }
@@ -631,13 +610,10 @@ impl DesktopSession {
     ) -> Result<String, DesktopError> {
         let idx = self.app_counter.fetch_add(1, Ordering::Relaxed);
         let profile_dir = self.state_dir().join(format!("ff-profile-{idx}"));
-        self.res.while_open(|| {
-            cancelled(cancel)?;
-            match copy_profile {
-                Some(src) => prepare_copied_firefox_profile(src, &profile_dir),
-                None => create_fresh_dir(&profile_dir)
-                    .and_then(|()| write_disposable_firefox_prefs(&profile_dir)),
-            }
+        self.res.while_open(cancel, |_| match copy_profile {
+            Some(src) => prepare_copied_firefox_profile(src, &profile_dir),
+            None => create_fresh_dir(&profile_dir)
+                .and_then(|()| write_disposable_firefox_prefs(&profile_dir)),
         })?;
         let args = [
             "--no-remote".to_owned(),
@@ -649,7 +625,13 @@ impl DesktopSession {
             self.height.to_string(),
             url.to_owned(),
         ];
-        self.spawn_app("firefox", &args, cancel)
+        let mut note = self.spawn_app("firefox", &args, cancel)?;
+        note.push_str(if copy_profile.is_some() {
+            " (disposable profile copy; deleted on close)"
+        } else {
+            " (fresh disposable profile)"
+        });
+        Ok(note)
     }
 
     fn spawn_app(
@@ -716,13 +698,13 @@ impl DesktopSession {
 }
 
 fn remove_any(path: &Path) -> Result<(), DesktopError> {
-    let removed = match fs::symlink_metadata(path) {
+    match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
-    };
-    removed.map_err(|e| {
+    }
+    .map_err(|e| {
         failed(format!(
             "cannot remove `{}` from copied profile: {e}",
             path.display()
@@ -747,24 +729,20 @@ pub fn prepare_copied_firefox_profile(src: &Path, dst: &Path) -> Result<(), Desk
             src.display()
         )));
     }
+    copy_profile(&real_src, dst).inspect_err(|_| remove_tree_forcing_writable(dst))
+}
+
+fn copy_profile(src: &Path, dst: &Path) -> Result<(), DesktopError> {
     let mut cmd = Command::new("cp");
-    cmd.args(["-a", "--reflink=auto"]).arg(&real_src).arg(dst);
-    let copied = Process::start(cmd, Spawn::default())
+    cmd.args(["-a", "--reflink=auto"]).arg(src).arg(dst);
+    let out = Process::start(cmd, Spawn::default())
         .and_then(|p| p.output(Some(Duration::from_secs(60))))
-        .map_err(|e| failed(format!("failed to copy Firefox profile: {e}")))
-        .and_then(|out| {
-            if out.status.success() {
-                Ok(())
-            } else {
-                Err(failed(format!(
-                    "`cp -a --reflink=auto` failed with {}",
-                    out.status
-                )))
-            }
-        });
-    if let Err(err) = copied {
-        remove_tree_forcing_writable(dst);
-        return Err(err);
+        .map_err(|e| failed(format!("failed to copy Firefox profile: {e}")))?;
+    if !out.status.success() {
+        return Err(failed(format!(
+            "`cp -a --reflink=auto` failed with {}",
+            out.status
+        )));
     }
     let is_real_dir = fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir());
     if !is_real_dir {
@@ -773,23 +751,18 @@ pub fn prepare_copied_firefox_profile(src: &Path, dst: &Path) -> Result<(), Desk
             "copied Firefox profile destination is not a real directory",
         ));
     }
-    let prepared = sanitize_copied_profile(dst).and_then(|()| {
-        for entry in fs::read_dir(dst).map_err(|e| copy_io("list", dst, e))? {
-            let entry = entry.map_err(|e| copy_io("list", dst, e))?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if matches!(name.as_ref(), "lock" | ".parentlock" | "cache2")
-                || name.starts_with("sessionstore")
-            {
-                remove_any(&entry.path())?;
-            }
+    sanitize_copied_profile(dst)?;
+    for entry in fs::read_dir(dst).map_err(|e| copy_io("list", dst, e))? {
+        let entry = entry.map_err(|e| copy_io("list", dst, e))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if matches!(name.as_ref(), "lock" | ".parentlock" | "cache2")
+            || name.starts_with("sessionstore")
+        {
+            remove_any(&entry.path())?;
         }
-        write_disposable_firefox_prefs(dst)
-    });
-    if prepared.is_err() {
-        remove_tree_forcing_writable(dst);
     }
-    prepared
+    write_disposable_firefox_prefs(dst)
 }
 
 fn copy_io(what: &str, path: &Path, e: std::io::Error) -> DesktopError {

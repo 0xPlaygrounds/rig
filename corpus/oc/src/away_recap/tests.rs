@@ -1,12 +1,13 @@
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
 use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::adapters::ModelAdapter;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::prelude::*;
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, calls, first_agent, log_ended, pass_wall_clock, press, reply,
@@ -37,7 +38,7 @@ struct RecapsAsked(usize);
 
 /// The scripted `test/main` and `test/cheap`, and `stall/never`, which
 /// never answers.
-fn served(main: &MockCompletionModel, cheap: &MockCompletionModel) -> Models {
+fn served(main: &Model<MockScript, MockRuntime>, cheap: &Model<MockScript, MockRuntime>) -> Models {
     let mut models = scripted_models([("test/main", main), ("test/cheap", cheap)]);
     if let Ok(id) = ProviderId::declare("stall") {
         models.0.catalog_mut().insert(ModelSpec::new(id, "never"));
@@ -116,7 +117,7 @@ fn saved_messages(store: &MemoryStore) -> usize {
 #[test]
 fn a_resumed_session_is_recapped_beside_the_work() {
     let edit = |id: &str, path: &str| calls(id, "edit", serde_json::json!({ "path": path }));
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         edit("e1", "src/auth.rs"),
         reply("Edited auth."),
         edit("e2", "src/client.rs"),
@@ -128,7 +129,7 @@ fn a_resumed_session_is_recapped_beside_the_work() {
         reply("Continuing."),
         reply("On it."),
     ]);
-    let cheap = MockCompletionModel::from_stream_turns([reply(RECAP)]);
+    let cheap = Model::from_stream_turns([reply(RECAP)]);
     let store = MemoryStore::default();
 
     // Four turns that edit two files, saved and closed.

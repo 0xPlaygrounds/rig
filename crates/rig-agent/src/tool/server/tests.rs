@@ -23,13 +23,12 @@ async fn sync_snapshot_matches_async_prompt_less_read() {
         .tool(MockSubtractTool)
         .run();
 
-    let sync_defs = handle.snapshot().take_definitions();
+    let snapshot = handle.snapshot();
+    let sync_defs = snapshot.definitions();
     let async_defs = handle.tool_defs(None).await.unwrap();
     assert_eq!(sync_defs.len(), 2);
     assert_eq!(sync_defs, async_defs);
 
-    let snapshot = handle.snapshot();
-    assert_eq!(snapshot.definitions(), sync_defs.as_slice());
     assert_eq!(
         snapshot.names().collect::<Vec<_>>(),
         vec!["add", "subtract"]

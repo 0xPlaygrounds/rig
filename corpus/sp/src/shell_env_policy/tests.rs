@@ -3,7 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::ShellTool;
 use rig_basics::subagents::SubagentsPlugin;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::pick::PickPlugin;
 use rig_harness::rig_ecs::commands::CommandPlugin;
@@ -56,7 +57,7 @@ fn send(
     app: &mut App,
     wakes: &Receiver<()>,
     (agent, text): (Entity, &str),
-    main: &MockCompletionModel,
+    main: &Model<MockScript, MockRuntime>,
     requests: usize,
 ) {
     app.world_mut()
@@ -89,7 +90,7 @@ fn commands_see_only_what_the_policy_allows() {
     assert!(std::fs::create_dir_all(root.join(".rig")).is_ok());
     write_policy(&root, POLICY);
 
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         shell("e1", "env"),
         reply("Printed."),
         shell("e2", "echo $FOO_SECRET; touch ran.txt"),
@@ -108,7 +109,7 @@ fn commands_see_only_what_the_policy_allows() {
         shell("e5", "env"),
         reply("Still filtered."),
     ]);
-    let sub = MockCompletionModel::from_stream_turns([shell("s1", "env"), reply("Done.")]);
+    let sub = Model::from_stream_turns([shell("s1", "env"), reply("Done.")]);
 
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
     app.set_error_handler(rig_harness::error::warn)
@@ -237,7 +238,7 @@ fn a_policy_shell_keeps_the_calls_line_filter() {
     // Its own text holds no key: the model's call would be redacted.
     let printed =
         "printf 'GITHUB_TO''KEN=ghp_''abcdefghijklmnopqrstuvwxyz0123456789\\n'; seq 1 3000";
-    let main = MockCompletionModel::from_stream_turns([shell("k1", printed), reply("Done.")]);
+    let main = Model::from_stream_turns([shell("k1", printed), reply("Done.")]);
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
     app.set_error_handler(rig_harness::error::warn)
         .insert_resource(scripted_models([("test/main", &main)]))

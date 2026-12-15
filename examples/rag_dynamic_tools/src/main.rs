@@ -2,7 +2,7 @@ use anyhow::Result;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
 use rig::{
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     tool::{Tool, ToolEmbedding, ToolSet},
     vector_store::in_memory_store::InMemoryVectorStore,
 };
@@ -127,9 +127,8 @@ async fn main() -> Result<(), anyhow::Error> {
     let mut toolset = ToolSet::default();
     toolset.add_retrieved_tool(Add)?;
     toolset.add_retrieved_tool(Subtract)?;
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(toolset.schemas()?)?
-        .build()
+    let embeddings = EmbeddingBatch::new(toolset.schemas())?
+        .embed(embedding_model.clone())
         .await?;
 
     // Create vector store with the embeddings
@@ -140,12 +139,12 @@ async fn main() -> Result<(), anyhow::Error> {
     let index = vector_store.index(embedding_model);
 
     // Create RAG agent with a single context prompt and a dynamic tool source
-    let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4))
+    let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4O))
         .preamble("You are a calculator here to help the user perform arithmetic operations.")
         // Add a dynamic tool source with a sample rate of 2 (i.e.: only
         // 2 additional tools will be added to prompts)
         .retrieved_tools(2, index, toolset)
-        .default_max_turns(2)
+        .max_turns(2)
         .build();
 
     // Prompt the agent and print the response

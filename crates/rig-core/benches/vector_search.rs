@@ -115,10 +115,7 @@ fn index(
 
 /// The ids `index` returns for the `i`th query.
 fn top(index: &InMemoryVectorIndex<String>, i: usize) -> Vec<String> {
-    let request = VectorSearchRequest::builder()
-        .query(i.to_string())
-        .samples(SAMPLES)
-        .build();
+    let request = VectorSearchRequest::new(i.to_string(), SAMPLES);
     futures::executor::block_on(index.top_n_ids(request))
         .unwrap_or_default()
         .into_iter()
@@ -131,10 +128,7 @@ fn search(bencher: Bencher, index: &InMemoryVectorIndex<String>) {
     let mut next = 0;
     bencher.bench_local(|| {
         next = (next + 1) % QUERIES;
-        let request = VectorSearchRequest::builder()
-            .query(next.to_string())
-            .samples(SAMPLES)
-            .build();
+        let request = VectorSearchRequest::new(next.to_string(), SAMPLES);
         black_box(futures::executor::block_on(index.top_n_ids(request)))
     });
 }

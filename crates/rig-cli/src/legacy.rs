@@ -75,20 +75,6 @@ fn warning(old: &Path, what: &str, table: &str, settings: &Path, moves: &[String
     )
 }
 
-/// One `[[plugin]]` table of `plugins.toml`, on, or commented out (off).
-struct Entry {
-    on: bool,
-    /// Its keys and their values, in file order.
-    keys: Vec<(String, String)>,
-}
-
-impl Entry {
-    fn get(&self, key: &str) -> Option<&str> {
-        let found = self.keys.iter().find(|(name, _)| name == key);
-        found.map(|(_, value)| value.as_str())
-    }
-}
-
 /// The lines that rebuild the plugin list `text` in `settings`. A
 /// `rig plugin add` for each crate of another source comes first; a
 /// relative path is made absolute against the folder of `settings`, which
@@ -105,8 +91,8 @@ fn plugin_moves(text: &str, settings: &Path) -> Vec<String> {
         "  Add an empty [plugins] table to {}: the list was rig's defaults.",
         settings.display()
     );
-    let entries = match entries(text) {
-        Ok(entries) => entries,
+    let live = match text.parse::<toml_edit::DocumentMut>() {
+        Ok(document) => document,
         Err(why) => {
             return vec![format!(
                 "  It is not TOML ({}), so its plugins are not listed here: move them by hand, \
@@ -119,19 +105,18 @@ fn plugin_moves(text: &str, settings: &Path) -> Vec<String> {
     let mut commands = Vec::new();
     let mut gone = Vec::new();
     let mut adds = Vec::new();
-    for entry in &entries {
-        let Some(plugin) = entry.get("plugin") else {
-            continue;
-        };
+    let mut visit = |entry: &toml_edit::Table, on: bool| {
+        let get = |key: &str| entry.get(key).and_then(toml_edit::Item::as_str);
+        let Some(plugin) = get("plugin") else { return };
         let own = ["path", "git", "version"]
             .iter()
-            .all(|key| entry.get(key).is_none());
+            .all(|key| get(key).is_none());
         let plugin = renamed(plugin).filter(|_| own).unwrap_or(plugin);
         match built_in(plugin) {
-            Some(rigs) if rigs.on != entry.on => {
-                let verb = if entry.on { "enable" } else { "disable" };
+            Some(rigs) if rigs.on != on => {
+                let verb = if on { "enable" } else { "disable" };
                 commands.push(format!("  rig plugin {verb} {plugin}"));
-                if entry.on
+                if on
                     && plugin == MCP
                     && built_in(MCP_APPROVAL).is_some_and(|approval| !approval.on)
                 {
@@ -140,32 +125,39 @@ fn plugin_moves(text: &str, settings: &Path) -> Vec<String> {
             }
             Some(_) => {}
             None if own => {
-                if entry.on {
+                if on {
                     gone.push(format!("  {plugin} is no longer one of rig's plugins."));
                 }
             }
             None => {
                 let root = plugin.split("::").next().unwrap_or_default();
                 let mut add = format!("  rig plugin add {}", shell_word(plugin));
-                for (key, value) in &entry.keys {
-                    let value = match key.as_str() {
+                let base = settings.parent().unwrap_or(Path::new("."));
+                for (key, value) in fields(entry) {
+                    let word = match key {
                         "plugin" => continue,
                         "crate" if value == root => continue,
-                        "path" => (settings.parent().unwrap_or(Path::new(".")))
-                            .join(value)
-                            .display()
-                            .to_string(),
-                        _ => value.clone(),
+                        "path" => shell_word(&base.join(value).to_string_lossy()),
+                        _ => shell_word(value),
                     };
-                    add.push_str(&format!(" --{key} {}", shell_word(&value)));
+                    add.push_str(&format!(" --{key} {word}"));
                 }
                 adds.push(add);
-                if !entry.on {
+                if !on {
                     commands.push(format!("  rig plugin disable {plugin}"));
                 }
             }
         }
+    };
+    if let Some(tables) = live
+        .get("plugin")
+        .and_then(toml_edit::Item::as_array_of_tables)
+    {
+        for table in tables.iter() {
+            visit(table, true);
+        }
     }
+    commented_plugins(text, |entry| visit(entry, false));
     let mut moves = adds;
     if moves.is_empty() && commands.is_empty() {
         moves.push(empty);
@@ -180,64 +172,42 @@ fn plugin_moves(text: &str, settings: &Path) -> Vec<String> {
 const MCP: &str = "rig_mcp_client::McpPlugin";
 const MCP_APPROVAL: &str = "rig_mcp_client::approval::McpApprovalPlugin";
 
-/// The `[[plugin]]` tables of `text`, as v0.46.0 read them: each table of
-/// the TOML, on, then each one commented out, off, whose `[[plugin]]` line
-/// and the key lines right after it are each behind `#`.
-///
-/// # Errors
-///
-/// When `text` is not TOML.
-fn entries(text: &str) -> Result<Vec<Entry>, toml_edit::TomlError> {
-    let live = text.parse::<toml_edit::DocumentMut>()?;
-    let tables = live
-        .get("plugin")
-        .and_then(toml_edit::Item::as_array_of_tables);
-    let mut entries: Vec<Entry> = (tables.into_iter().flat_map(|tables| tables.iter()))
-        .map(|table| Entry {
-            on: true,
-            keys: keys(table),
-        })
-        .collect();
-    let commented = |line: &str| line.trim_start().strip_prefix('#').map(str::to_owned);
-    let lines: Vec<&str> = text.lines().collect();
-    for (at, line) in lines.iter().enumerate() {
-        if commented(line).is_none_or(|rest| rest.trim() != "[[plugin]]") {
+/// A disabled plugin in v0.46 was a commented header followed by
+/// consecutive comments each holding one recognized string field.
+fn commented_plugins(text: &str, mut visit: impl FnMut(&toml_edit::Table)) {
+    fn comment(line: &str) -> Option<&str> {
+        line.trim_start().strip_prefix('#')
+    }
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if comment(line).map(str::trim) != Some("[[plugin]]") {
             continue;
         }
         let mut table = String::new();
-        for line in lines.iter().skip(at + 1) {
-            let Some(key) = commented(line).filter(|rest| {
-                let parsed = rest.parse::<toml_edit::DocumentMut>().ok();
-                parsed.is_some_and(|line| {
-                    let keys = keys(line.as_table());
-                    keys.len() == 1 && line.as_table().len() == 1
-                })
-            }) else {
+        for key in lines.clone().map_while(comment) {
+            let Ok(parsed) = key.parse::<toml_edit::DocumentMut>() else {
                 break;
             };
-            table.push_str(&key);
+            if parsed.as_table().len() != 1 || fields(parsed.as_table()).next().is_none() {
+                break;
+            }
+            table.push_str(key);
             table.push('\n');
         }
         if let Ok(table) = table.parse::<toml_edit::DocumentMut>() {
-            entries.push(Entry {
-                on: false,
-                keys: keys(table.as_table()),
-            });
+            visit(table.as_table());
         }
     }
-    Ok(entries)
-}
-
-/// The keys of a `[[plugin]]` table v0.46.0 took, with their text.
-fn keys(table: &toml_edit::Table) -> Vec<(String, String)> {
-    (table.iter())
-        .filter(|(key, _)| KEYS.contains(key))
-        .filter_map(|(key, item)| Some((key.to_owned(), item.as_str()?.to_owned())))
-        .collect()
 }
 
 /// The keys a `[[plugin]]` table of `plugins.toml` held.
-const KEYS: [&str; 7] = ["plugin", "crate", "path", "git", "branch", "rev", "version"];
+fn fields(table: &toml_edit::Table) -> impl Iterator<Item = (&str, &str)> {
+    const KEYS: [&str; 7] = ["plugin", "crate", "path", "git", "branch", "rev", "version"];
+    table
+        .iter()
+        .filter(|(key, _)| KEYS.contains(key))
+        .filter_map(|(key, item)| Some((key, item.as_str()?)))
+}
 
 /// The model `defaults.json`'s text names under `"model"`; `None` for
 /// `null` or a file that names none.

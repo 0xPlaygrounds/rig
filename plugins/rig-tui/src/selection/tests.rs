@@ -130,17 +130,19 @@ fn a_character_drag_reaches_visible_and_covered_heads_on_the_anchor_surface() {
     let area = Rect::new(0, 0, 8, 2);
     let mut buf = Buffer::empty(area);
     let mut world = World::new();
+    let mut transcript = crate::transcript::Transcript::default();
+    transcript.commit(vec![Part::rows(
+        vec![Line::from("first").into(), Line::from("second").into()],
+        vec![],
+        8,
+    )]);
     let pane = PaneState {
-        parts: vec![Part::rows(
-            &[Line::from("first").into(), Line::from("second").into()],
-            &[],
-            8,
-        )],
+        transcript,
         area,
         on_screen: 0..2,
         ..PaneState::default()
     };
-    let rows = pane.transcript.rows_in(&pane.parts, 0..2);
+    let rows = pane.transcript.rows_in(0..2);
     for ((row, _), area) in rows.zip(area.rows()) {
         row.clone().render(area, &mut buf);
     }
@@ -178,13 +180,19 @@ fn a_logical_line_clips_a_wide_glyph_at_an_overlay_and_rejects_a_repainted_hit_r
     let mut buf = Buffer::empty(area);
     let mut world = World::new();
     let pane_id = world.spawn_empty().id();
+    let mut transcript = crate::transcript::Transcript::default();
+    transcript.commit(vec![Part::rows(
+        vec![Line::from("alpha 界a beta").into()],
+        vec![],
+        8,
+    )]);
     let pane = PaneState {
-        parts: vec![Part::rows(&[Line::from("alpha 界a beta").into()], &[], 8)],
+        transcript,
         area,
         on_screen: 0..2,
         ..PaneState::default()
     };
-    let rows = pane.transcript.rows_in(&pane.parts, pane.on_screen.clone());
+    let rows = pane.transcript.rows_in(pane.on_screen.clone());
     for ((row, _), area) in rows.zip(area.rows()) {
         row.clone().render(area, &mut buf);
     }

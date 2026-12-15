@@ -55,12 +55,12 @@ impl Backend {
             (Self::Mac, Use::ReadImage(_)) => ("pngpaste", &["-"]),
             (Self::Mac, Use::WriteText) => ("pbcopy", &[]),
         };
-        (program, args.to_vec())
+        Program(program, args.to_vec())
     }
 }
 
 /// A program and its arguments.
-type Program = (&'static str, Vec<&'static str>);
+struct Program(&'static str, Vec<&'static str>);
 
 /// How long a read waits for the clipboard's program before it gives up.
 const READ_LIMIT: Duration = Duration::from_secs(5);
@@ -126,7 +126,7 @@ fn output_of(
         return Err(no_clipboard());
     }
     let mut missing = Vec::new();
-    for (program, args) in programs {
+    for Program(program, args) in programs {
         let mut command = launcher.command(program);
         command.args(args);
         match Process::start(command, Spawn::default()).and_then(|it| it.output(Some(limit))) {
@@ -210,7 +210,7 @@ pub fn write_text(launcher: &Launcher, text: &str) -> io::Result<()> {
 fn write_with(launcher: &Launcher, programs: &[Program], text: &str) -> io::Result<()> {
     let mut failed = no_clipboard();
     let mut missing = Vec::new();
-    for (program, args) in programs {
+    for Program(program, args) in programs {
         let mut command = launcher.command(program);
         command
             .args(args)

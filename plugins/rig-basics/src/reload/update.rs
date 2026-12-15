@@ -20,7 +20,7 @@ impl Plugin for UpdatePlugin {
              build the agent with it and restart once no turn runs; `/update cancel` cancels",
             (|In(args): In<CommandArgs>| (args, Rebuild::Update)).pipe(super::queue),
         );
-        super::rebuilds(app);
+        app.ensure_plugin(super::RebuildPlugin);
     }
 }
 

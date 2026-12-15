@@ -23,7 +23,7 @@ use futures::StreamExt as _;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::http_client::{
-    self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
+    Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
 use rig_harness::rig_core::redact;
 use rig_harness::rig_core::serve::Serving;
@@ -376,7 +376,7 @@ impl Tap {
     }
 
     /// Records a chunk of the body, or its failure.
-    fn chunk(&self, chunk: &http_client::Result<Bytes>) {
+    fn chunk(&self, chunk: &Result<Bytes, Error>) {
         self.send(|| match chunk {
             Ok(bytes) => Entry::Chunk {
                 ms: self.ms(),
@@ -387,7 +387,7 @@ impl Tap {
     }
 
     /// The failure `error`, as an entry.
-    fn error(&self, error: &http_client::Error) -> Entry {
+    fn error(&self, error: &Error) -> Entry {
         Entry::Error {
             ms: self.ms(),
             error: error.to_string(),
@@ -395,7 +395,7 @@ impl Tap {
     }
 
     /// Records the response, or the failure, a send ended with.
-    fn sent<B>(&self, sent: &http_client::Result<Response<B>>) {
+    fn sent<B>(&self, sent: &Result<Response<B>, Error>) {
         match sent {
             Ok(response) => self.response(response),
             Err(error) => self.send(|| self.error(error)),
@@ -414,7 +414,7 @@ impl HttpClientExt for Tee {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         let tap = match req.body() {
             RequestBody::Bytes(body) => Tap::begin(&self.recorded, &req, body),
@@ -425,9 +425,8 @@ impl HttpClientExt for Tee {
             let sent = sent.await;
             tap.sent(&sent);
             sent.map(|response| {
-                response.map(|body| -> BoxedStream {
-                    Box::pin(body.inspect(move |chunk| tap.chunk(chunk)))
-                })
+                response
+                    .map(|body| ResponseBody::stream(body.inspect(move |chunk| tap.chunk(chunk))))
             })
         }
     }

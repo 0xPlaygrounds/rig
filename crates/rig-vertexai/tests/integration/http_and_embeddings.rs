@@ -11,17 +11,17 @@ use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use futures::StreamExt;
 use google_cloud_aiplatform_v1::client::PredictionService;
-use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequestBuilder};
+use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest};
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Model, Signed};
 use rig_core::http_client::{
-    BoxedStream, Bytes, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response,
-    StatusCode,
+    Bytes, Error, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response,
+    ResponseBody, StatusCode,
 };
 use rig_core::message::{Audio, AudioMediaType, DocumentSourceKind, Message, UserContent};
 use rig_core::streaming::{Item, StreamEvent};
 use rig_vertexai::client::VertexAiClientError;
-use rig_vertexai::completion::GEMINI_2_5_FLASH;
+use rig_vertexai::completion::GEMINI_3_8_FLASH;
 use rig_vertexai::embedding::{GEMINI_EMBEDDING_001, VertexEmbeddingTaskType};
 use rig_vertexai::google_tts::GoogleTts;
 use rig_vertexai::{AdcCredentials, VertexAi};
@@ -42,18 +42,13 @@ struct MockVertexHttp {
     calls: Arc<Mutex<Vec<CapturedCall>>>,
     count: Arc<AtomicUsize>,
     handler: Arc<
-        dyn Fn(usize, Request<RequestBody>) -> rig_core::http_client::Result<Response<BoxedStream>>
-            + Send
-            + Sync,
+        dyn Fn(usize, Request<RequestBody>) -> Result<Response<ResponseBody>, Error> + Send + Sync,
     >,
 }
 
 impl MockVertexHttp {
     fn new(
-        handler: impl Fn(
-            usize,
-            Request<RequestBody>,
-        ) -> rig_core::http_client::Result<Response<BoxedStream>>
+        handler: impl Fn(usize, Request<RequestBody>) -> Result<Response<ResponseBody>, Error>
         + Send
         + Sync
         + 'static,
@@ -74,9 +69,8 @@ impl HttpClientExt for MockVertexHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
-    + Send
-    + 'static {
+    ) -> impl std::future::Future<Output = Result<Response<ResponseBody>, Error>> + Send + 'static
+    {
         let calls = Arc::clone(&self.calls);
         let idx = self.count.fetch_add(1, Ordering::SeqCst);
         let handler = Arc::clone(&self.handler);
@@ -97,12 +91,11 @@ impl HttpClientExt for MockVertexHttp {
     }
 }
 
-fn json_ok(value: &Value) -> rig_core::http_client::Result<Response<BoxedStream>> {
-    let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(Bytes::from(value.to_string()))]));
+fn json_ok(value: &Value) -> Result<Response<ResponseBody>, Error> {
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, "application/json")
-        .body(stream)?)
+        .body(ResponseBody::Complete(Bytes::from(value.to_string())))?)
 }
 
 /// Vertex `GenerateContent` with `UserContent::Audio` and `with_headers` sends
@@ -117,7 +110,7 @@ async fn vertex_generate_content_sends_extra_headers_and_audio_part() -> Result<
                 "index": 0
             }],
             "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 3, "totalTokenCount": 15},
-            "modelVersion": GEMINI_2_5_FLASH,
+            "modelVersion": GEMINI_3_8_FLASH,
             "responseId": "resp_flex_1"
         }))
     });
@@ -152,7 +145,7 @@ async fn vertex_generate_content_sends_extra_headers_and_audio_part() -> Result<
         ],
     }]);
 
-    let reply = client.completion(GEMINI_2_5_FLASH).call(request).await?;
+    let reply = client.completion(GEMINI_3_8_FLASH).call(request).await?;
     ensure!(reply.text() == "heard audio");
 
     let calls = http.calls();
@@ -162,7 +155,7 @@ async fn vertex_generate_content_sends_extra_headers_and_audio_part() -> Result<
         .ok_or_else(|| anyhow::anyhow!("missing call"))?;
     ensure!(
         call.uri
-            == "https://us-central1-aiplatform.googleapis.com/v1/projects/rig-test-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
+            == "https://us-central1-aiplatform.googleapis.com/v1/projects/rig-test-proj/locations/us-central1/publishers/google/models/gemini-3.8-flash:generateContent"
     );
     ensure!(
         call.headers.get("x-vertex-ai-llm-request-type")
@@ -211,13 +204,13 @@ async fn vertex_generate_content_streams_sse_incrementally() -> Result<()> {
             .ok()
             .and_then(|mut g| g.take())
             .ok_or_else(|| rig_core::http_client::Error::permanent("consumed"))?;
-        let stream: BoxedStream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|chunk| (Ok(chunk), rx))
-        }));
+        });
         Ok(Response::builder()
             .status(StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "text/event-stream")
-            .body(stream)?)
+            .body(ResponseBody::stream(stream))?)
     });
 
     let creds = SentinelCredentials::rotating("stream-tok");
@@ -229,7 +222,7 @@ async fn vertex_generate_content_streams_sse_incrementally() -> Result<()> {
         .build()?;
 
     let mut stream = client
-        .completion(GEMINI_2_5_FLASH)
+        .completion(GEMINI_3_8_FLASH)
         .stream(CompletionRequest::new("Say hello"))?;
 
     let chunk1 = format!(
@@ -458,9 +451,8 @@ async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()
     let reply = client
         .google_tts(GoogleTts::regional("us")?.with_language("en-US"))
         .call(
-            AudioGenerationRequestBuilder::new("Hello.", "en-US-Chirp3-HD-Aoede")
-                .additional_params(json!({"audioConfig": {"volumeGainDb": 3.0}}))
-                .build(),
+            AudioGenerationRequest::new("Hello.", "en-US-Chirp3-HD-Aoede")
+                .additional_params(json!({"audioConfig": {"volumeGainDb": 3.0}})),
         )
         .await?;
     ensure!(reply.audio == wav);
@@ -475,10 +467,9 @@ async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()
     );
     let gemini_reply = gemini_model
         .call(
-            AudioGenerationRequestBuilder::new("Hola.", "Aoede")
+            AudioGenerationRequest::new("Hola.", "Aoede")
                 .format(AudioEncoding::Aac)
-                .instructions("Speak slowly.")
-                .build(),
+                .instructions("Speak slowly."),
         )
         .await?;
     ensure!(gemini_reply.audio == wav);
@@ -519,15 +510,13 @@ async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()
     let flac_res = client
         .google_tts(GoogleTts::global())
         .call(
-            AudioGenerationRequestBuilder::new("Hi", "en-US-Chirp3-HD-Aoede")
-                .format(AudioEncoding::Flac)
-                .build(),
+            AudioGenerationRequest::new("Hi", "en-US-Chirp3-HD-Aoede").format(AudioEncoding::Flac),
         )
         .await;
     ensure!(flac_res.is_err());
     let cleartext_res = client
         .google_tts(GoogleTts::global().with_base_url("http://remote.example/v1"))
-        .call(AudioGenerationRequestBuilder::new("Hi", "en-US-Chirp3-HD-Aoede").build())
+        .call(AudioGenerationRequest::new("Hi", "en-US-Chirp3-HD-Aoede"))
         .await;
     ensure!(cleartext_res.is_err());
     ensure!(http.calls().len() == 2);
@@ -631,7 +620,10 @@ async fn vertex_security_boundaries_resource_validation_universe_and_redacted_de
         .build()?;
     let tts_err = proxy_client
         .google_tts(GoogleTts::global())
-        .call(AudioGenerationRequestBuilder::new("Hello.", "en-US-Chirp3-HD-Aoede").build())
+        .call(AudioGenerationRequest::new(
+            "Hello.",
+            "en-US-Chirp3-HD-Aoede",
+        ))
         .await;
     ensure!(
         tts_err.is_err(),

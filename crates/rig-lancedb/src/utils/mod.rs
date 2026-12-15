@@ -34,10 +34,7 @@ pub(crate) fn filter_embeddings(schema: &Schema) -> Vec<String> {
         .fields()
         .iter()
         .filter_map(|field| match field.data_type() {
-            DataType::FixedSizeList(inner, ..) => match inner.data_type() {
-                DataType::Float64 => None,
-                _ => Some(field.name().clone()),
-            },
+            DataType::FixedSizeList(inner, ..) if inner.data_type() == &DataType::Float64 => None,
             _ => Some(field.name().clone()),
         })
         .collect()
@@ -99,8 +96,10 @@ pub(crate) fn unscorable_value(column: &Field, embedding: &[f64]) -> Option<f64>
         .find(|&value| !value.is_finite() || (narrowed && !(value as f32).is_finite()))
         .or_else(|| {
             let squared_length: f64 = values().map(|value| value * value).sum();
-            let largest = values().max_by(|a, b| a.abs().total_cmp(&b.abs()));
-            largest.filter(|_| !squared_length.is_finite())
+            if squared_length.is_finite() {
+                return None;
+            }
+            values().max_by(|a, b| a.abs().total_cmp(&b.abs()))
         })
 }
 

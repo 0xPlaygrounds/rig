@@ -21,7 +21,7 @@ use crate::{
     wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync},
 };
 
-use super::{IntoToolOutput, ToolContext, ToolExecutionError, ToolOutput, ToolResult, Touches};
+use super::{IntoToolOutput, ToolContext, ToolExecutionError, ToolOutput, Touches};
 
 /// A typed LLM tool.
 ///
@@ -114,37 +114,36 @@ pub(crate) fn parse_tool_args<A>(args: &str) -> Result<A, ToolExecutionError>
 where
     A: serde::de::DeserializeOwned,
 {
-    match crate::tool::decode::decode_text(args) {
-        Ok(parsed) => Ok(parsed),
-        Err(original) if args.trim() == "null" => serde_json::from_str("{}").map_err(|_| {
-            ToolExecutionError::invalid_args(format!("failed to parse tool arguments: {original}"))
-                .with_source(original)
-        }),
-        Err(error) => Err(ToolExecutionError::invalid_args(format!(
-            "failed to parse tool arguments: {error}"
-        ))
-        .with_source(error)),
-    }
+    crate::tool::decode::decode_text(args)
+        .or_else(|original| match args.trim() {
+            "null" => serde_json::from_str("{}").map_err(|_| original),
+            _ => Err(original),
+        })
+        .map_err(invalid_arguments)
 }
 
-pub(crate) fn tool_result_from<O>(outcome: Result<O, ToolExecutionError>) -> ToolResult
-where
-    O: IntoToolOutput,
-{
-    match outcome.and_then(IntoToolOutput::into_tool_output) {
-        Ok(output) => ToolResult::success(output),
-        Err(error) => ToolResult::failed(error),
-    }
+fn invalid_arguments(error: serde_json::Error) -> ToolExecutionError {
+    ToolExecutionError::invalid_args(format!("failed to parse tool arguments: {error}"))
+        .with_source(error)
 }
 
 /// Reports whether a tool's owner still serves it. Registries check lazily on
 /// reads or reconciliation; calls before retirement may fail with a transport
 /// error rather than `HandlerUnavailable`.
-#[cfg(not(target_family = "wasm"))]
-pub type LivenessFn = Arc<dyn Fn() -> bool + Send + Sync>;
-/// A liveness probe (browser wasm: no `Send + Sync`, no threads).
-#[cfg(target_family = "wasm")]
-pub type LivenessFn = Arc<dyn Fn() -> bool>;
+#[derive(Clone, Default)]
+pub struct ToolLiveness {
+    #[cfg(not(target_family = "wasm"))]
+    probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(target_family = "wasm")]
+    probe: Option<Arc<dyn Fn() -> bool>>,
+}
+
+impl ToolLiveness {
+    /// A tool without a probe is always live.
+    pub fn is_live(&self) -> bool {
+        self.probe.as_ref().is_none_or(|probe| probe())
+    }
+}
 
 /// A tool defined at runtime: its definition and a callback over JSON
 /// arguments. It is its own handler ([`Serve`](crate::serve::Serve)), keyed
@@ -169,10 +168,47 @@ pub struct DynamicTool {
             serde_json::Value,
         ) -> WasmBoxedFuture<'a, Result<ToolOutput, ToolExecutionError>>,
     >,
-    liveness: Option<LivenessFn>,
+    liveness: ToolLiveness,
 }
 
 impl DynamicTool {
+    /// Define a runtime tool whose callback determines both the argument schema
+    /// and the decoder. Returns an error for an empty name.
+    ///
+    /// ```
+    /// use rig_core::tool::DynamicTool;
+    /// #[derive(serde::Deserialize, schemars::JsonSchema)]
+    /// struct Add { x: i32, y: i32 }
+    /// let add = DynamicTool::typed("add", "Add x and y", |a: Add| async move { Ok(a.x + a.y) })?;
+    /// let run = |x| futures::executor::block_on(add.run(serde_json::json!({"x": x, "y": 4})));
+    /// assert_eq!(run(3.0)?.as_json(), Some(&serde_json::json!(7)));
+    /// assert!(run(3.5).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn typed<A, O, F>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        callback: impl Fn(A) -> F + WasmCompatSend + WasmCompatSync + 'static,
+    ) -> Result<Self, crate::message::EmptyToolName>
+    where
+        A: schemars::JsonSchema + serde::de::DeserializeOwned,
+        F: Future<Output = Result<O, ToolExecutionError>> + WasmCompatSend + 'static,
+        O: IntoToolOutput,
+    {
+        Ok(Self::new(
+            ToolName::new(name)?,
+            description,
+            super::args_schema::<A>(),
+            move |args| {
+                let call = super::decode_args(&args).map(&callback);
+                Box::pin(async move {
+                    let future = call.map_err(invalid_arguments)?;
+                    future.await?.into_tool_output()
+                })
+            },
+        ))
+    }
+
     /// Define a tool from a context-free callback over owned arguments.
     pub fn new<F>(
         name: ToolName,
@@ -215,7 +251,7 @@ impl DynamicTool {
         Self {
             definition: ToolDefinition::new(name, description, parameters),
             callback: Arc::new(callback),
-            liveness: None,
+            liveness: ToolLiveness::default(),
         }
     }
 
@@ -237,7 +273,7 @@ impl DynamicTool {
     where
         F: Fn() -> bool + WasmCompatSend + WasmCompatSync + 'static,
     {
-        self.liveness = Some(Arc::new(is_live));
+        self.liveness.probe = Some(Arc::new(is_live));
         self
     }
 
@@ -252,19 +288,18 @@ impl DynamicTool {
     }
 
     /// Consumes the tool into its definition, its erased handler, and its
-    /// optional liveness probe.
-    pub fn into_parts(self) -> (ToolDefinition, ErasedHandler, Option<LivenessFn>) {
-        let Self {
-            definition,
-            callback,
-            liveness,
-        } = self;
-        let handler = ErasedHandler::new(Self {
-            definition: definition.clone(),
-            callback,
-            liveness: None,
-        });
-        (definition, handler, liveness)
+    /// liveness policy.
+    pub fn into_parts(mut self) -> (ToolDefinition, ErasedHandler, ToolLiveness) {
+        let liveness = std::mem::take(&mut self.liveness);
+        // Only the registry uses the host metadata. The handler still needs
+        // its own name, description and schema to serve descriptor requests.
+        let model = ToolDefinition::new(
+            self.definition.name.clone(),
+            self.definition.description.clone(),
+            self.definition.parameters.clone(),
+        );
+        let definition = std::mem::replace(&mut self.definition, model);
+        (definition, ErasedHandler::new(self), liveness)
     }
 
     /// Runs the tool on JSON `args` with an empty [`ToolContext`], as
@@ -333,19 +368,14 @@ impl DynamicTool {
 
     /// Whether the tool's owner still serves it (`true` without a probe).
     pub fn is_live(&self) -> bool {
-        self.liveness.as_ref().is_none_or(|probe| probe())
+        self.liveness.is_live()
     }
 }
 
 impl crate::serve::Serve for DynamicTool {
     fn descriptor(&self) -> crate::effect::HandlerDescriptor {
-        let ToolDefinition {
-            name,
-            description,
-            parameters,
-            ..
-        } = &self.definition;
-        crate::effect::HandlerDescriptor::tool(name, description, parameters.clone())
+        let def = &self.definition;
+        crate::effect::HandlerDescriptor::tool(&def.name, &def.description, def.parameters.clone())
     }
 
     fn key(&self) -> crate::effect::HandlerKey {
@@ -419,8 +449,6 @@ pub fn tool_name<T: Tool>() -> ToolName {
 pub fn tool_definition<T: Tool>(tool: &T) -> ToolDefinition {
     let mut def = ToolDefinition::new(tool_name::<T>(), tool.description(), tool.parameters())
         .with_annotations(tool.annotations());
-    if let Some(provenance) = tool.provenance() {
-        def = def.with_provenance(provenance);
-    }
+    def.provenance = tool.provenance();
     def
 }

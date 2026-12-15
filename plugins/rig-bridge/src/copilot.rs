@@ -104,14 +104,8 @@ impl Agent for Copilot {
         opening: &Opening,
     ) -> Vec<(&'static str, Value)> {
         let mut requests = Vec::new();
-        let current = opened
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str);
-        if current != Some(opening.model.as_str()) {
-            requests.push((
-                "session/set_model",
-                json!({ "sessionId": session, "modelId": opening.model }),
-            ));
+        if !opening.current(opened) {
+            requests.push(opening.select(session));
         }
         // Apply startup effort via ACP config option (rather than CLI flag) so
         // `session/new` reports the model's unmodified default effort and models
@@ -130,10 +124,6 @@ impl Agent for Copilot {
 
     fn cumulative_usage(&self) -> bool {
         true
-    }
-
-    fn sign_in(&self, _: &Value) -> Option<String> {
-        None
     }
 
     fn login_hint(&self) -> &'static str {

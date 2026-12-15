@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::CandleError;
 #[cfg(not(target_family = "wasm"))]
 use rig_core::error::ProviderError;
+#[cfg(not(target_family = "wasm"))]
+use tokio::sync::mpsc::Sender;
 
 /// CPU execution state owned by a loaded model.
 ///
@@ -161,7 +163,7 @@ pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 8;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn spawn_stream<T: Send + 'static>(
     permit: tokio::sync::OwnedSemaphorePermit,
-    produce: impl FnOnce(&CancellationSignal, &Sender<T>) + Send + 'static,
+    produce: impl FnOnce(&CancellationSignal, &Sender<Result<T, ProviderError>>) + Send + 'static,
 ) -> ReceiverStream<Result<T, ProviderError>> {
     let cancellation = CancellationSignal::default();
     let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
@@ -178,21 +180,18 @@ pub(crate) fn spawn_stream<T: Send + 'static>(
         }
     });
     ReceiverStream {
+        _cancel: CancelOnDrop(cancellation),
         receiver,
-        cancellation,
     }
 }
-
-/// The sending half a [`spawn_stream`] producer delivers through.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) type Sender<T> = tokio::sync::mpsc::Sender<Result<T, ProviderError>>;
 
 /// A bounded channel's receiver as a stream. Dropping it signals
 /// cancellation to the worker that feeds it.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct ReceiverStream<T> {
+    // Signal cancellation before closing the receiver wakes a blocked sender.
+    _cancel: CancelOnDrop,
     receiver: tokio::sync::mpsc::Receiver<T>,
-    cancellation: CancellationSignal,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -204,13 +203,6 @@ impl<T> futures::Stream for ReceiverStream<T> {
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<T>> {
         self.get_mut().receiver.poll_recv(context)
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl<T> Drop for ReceiverStream<T> {
-    fn drop(&mut self) {
-        self.cancellation.cancel();
     }
 }
 

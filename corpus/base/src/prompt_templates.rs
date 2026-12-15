@@ -206,7 +206,11 @@ impl Template {
 
     /// The message this template sends for `args`, with the model its
     /// turn runs on; or why it cannot be used.
-    fn message(&self, args: &CommandArgs, models: Option<&Models>) -> Result<Sent, String> {
+    fn message(
+        &self,
+        args: &CommandArgs,
+        models: Option<&Models>,
+    ) -> Result<(Incoming, Option<TemplateModel>), String> {
         let text = self
             .expand(&split_args(&args.args))
             .map_err(|needed| self.usage(needed))?;
@@ -232,9 +236,6 @@ impl Template {
         Ok((incoming, model))
     }
 }
-
-/// A template's message, and the model its turn runs on.
-type Sent = (Incoming, Option<TemplateModel>);
 
 /// What was typed after a command, split at whitespace outside quotes.
 fn split_args(line: &str) -> Vec<String> {

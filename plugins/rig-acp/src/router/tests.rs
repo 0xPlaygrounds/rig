@@ -90,8 +90,7 @@ fn failed_open_on_new_session_removes_unsaved_session_dir() {
                     .on_receive_request(
                         async move |request: acp::NewSessionRequest, responder, cx| {
                             let at = (request.cwd.clone(), request.additional_directories.clone());
-                            let found = |router: &Router, cwd: &Path| router.new_session(cwd);
-                            opening(new.clone(), cx, request, responder, at, None, found)
+                            opening(&new, cx, request, responder, at, None)
                         },
                         agent_client_protocol::on_receive_request!(),
                     )
@@ -156,7 +155,6 @@ fn child_exiting_before_publish_never_leaves_dead_entry_in_sessions() {
                     let (stop, _) = watch::channel(false);
                     let child = Arc::new(Child {
                         cx,
-                        run: 7,
                         stop,
                         gone: futures::future::ready(()).boxed().shared(),
                         pending: Pending::new(),
@@ -200,11 +198,10 @@ fn child_process_exiting_immediately_leaves_no_entry_in_sessions() {
                 .name("rig-acp-router-exit-test")
                 .connect_with(agent_transport, async move |cx| {
                     let (id, lock) = router_ref.new_session(&cwd_ref)?;
-                    let _guard = UnsavedSessionGuard::new(
-                        router_ref.home.clone(),
-                        id.clone(),
-                        router_ref.writer.clone(),
-                    );
+                    let _guard = UnsavedSessionGuard {
+                        router: &router_ref,
+                        id: Some(&id),
+                    };
                     let res = router_ref
                         .start(&id, &cwd_ref, StartReason::New, lock, cx, Vec::new())
                         .await;
@@ -256,8 +253,10 @@ fn dropping_unsaved_guard_while_locked_leaves_directory_intact() {
         return;
     };
     {
-        let _guard =
-            UnsavedSessionGuard::new(router.home.clone(), id.clone(), router.writer.clone());
+        let _guard = UnsavedSessionGuard {
+            router: &router,
+            id: Some(&id),
+        };
     }
     assert!(
         dir.path().is_dir(),
@@ -265,8 +264,10 @@ fn dropping_unsaved_guard_while_locked_leaves_directory_intact() {
     );
     drop(lock);
     {
-        let _guard =
-            UnsavedSessionGuard::new(router.home.clone(), id.clone(), router.writer.clone());
+        let _guard = UnsavedSessionGuard {
+            router: &router,
+            id: Some(&id),
+        };
     }
     assert!(
         !dir.path().exists(),

@@ -67,7 +67,7 @@ fn a_plain_theme_marks_with_reverse_and_underline_instead_of_tints() {
 }
 
 /// WCAG's relative luminance of `rgb`.
-fn luminance((r, g, b): Rgb) -> f64 {
+fn luminance((r, g, b): (u8, u8, u8)) -> f64 {
     let channel = |value: u8| {
         let value = f64::from(value) / 255.0;
         match value <= 0.039_28 {
@@ -79,7 +79,7 @@ fn luminance((r, g, b): Rgb) -> f64 {
 }
 
 /// WCAG's contrast ratio of `a` and `b`, from 1 to 21.
-fn contrast(a: Rgb, b: Rgb) -> f64 {
+fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }

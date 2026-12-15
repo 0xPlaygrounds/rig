@@ -299,6 +299,29 @@ fn an_ignored_call_leaves_a_peer_with_its_id_in_the_turn() {
     assert_eq!(turn.choice, vec![AssistantContent::ToolCall(add)]);
 }
 
+#[test]
+fn a_cut_call_keeps_its_position_after_an_ignored_call_is_removed() {
+    let ignored = tool_call("ignored", "multiply");
+    let cut = tool_call("cut", "add");
+    let mut asm = assembler();
+    surface_invalid(&mut asm, &items([call(0, &ignored)]));
+    assert!(
+        asm.resolve_pending_invalid(&StreamedResolution::Ignored)
+            .is_none()
+    );
+    let id = cut.id.clone();
+    let reply = response(vec![
+        AssistantContent::ToolCall(ignored),
+        AssistantContent::text("working"),
+        AssistantContent::ToolCall(cut),
+        AssistantContent::ToolCall(tool_call("done", "add")),
+    ])
+    .with_unfinished_calls([id])
+    .with_finish_reason(rig_core::completion::FinishReason::Length);
+    let turn = asm.finish(&reply);
+    assert_eq!(turn.cut_off, [1]);
+}
+
 /// Nothing is ingested while an invalid call awaits its resolution.
 #[test]
 fn ingest_refuses_items_while_an_invalid_call_awaits_resolution() {

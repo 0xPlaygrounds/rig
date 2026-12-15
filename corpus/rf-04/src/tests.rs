@@ -3,7 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::approval::ApprovalPlugin;
 use rig_basics::coding_tools::{EditTool, ReadTool, ShellTool};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::ask::AskPlugin;
 use rig_harness_test_support::{
     AnswerAsks, Answers, MemoryStore, ToolOutputs, answer_open, app_on, calls, connect,
@@ -64,7 +65,7 @@ fn settled(id: &'static str) -> impl Fn(&World) -> bool {
 }
 
 /// A new agent answered by `model`.
-fn agent_on(app: &mut App, model: &MockCompletionModel) -> Entity {
+fn agent_on(app: &mut App, model: &Model<MockScript, MockRuntime>) -> Entity {
     let agent = match connect(model) {
         Some(connection) => {
             let choice = ModelChoice(connection.spec.reference());
@@ -194,7 +195,7 @@ fn a_held_edit_holds_back_only_what_depends_on_it_and_for_this_session_is_rememb
     };
     // One reply: an edit of a.rs, a read of b.rs, a read of a.rs; then,
     // in the next turn, another edit.
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("e1", "edit", edit("one", "two")),
             MockStreamEvent::tool_call("rb", "read", json!({ "path": b.display().to_string() })),
@@ -257,7 +258,7 @@ fn a_restart_while_a_call_waits_stops_it_and_keeps_only_this_sessions_approvals(
         "path": file.display().to_string(),
         "edits": [{ "old_text": "one", "new_text": "two" }],
     });
-    let model = MockCompletionModel::from_stream_turns([calls("e1", "edit", edit), reply("Ok.")]);
+    let model = Model::from_stream_turns([calls("e1", "edit", edit), reply("Ok.")]);
     let store = MemoryStore::default();
     let asked = |world: &World| !world.resource::<Answers>().asked.is_empty();
     let remembered = "shell default".to_owned();

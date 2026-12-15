@@ -1,8 +1,7 @@
 # rig-agent
 
-`rig-agent` contains Rig's classic agent runtime: builders, the serializable
-sans-I/O run state, blocking and streaming drivers, typed hooks, contextual
-tools, extraction, and runtime integrations.
+`rig-agent` provides direct conversations with completion models and a
+configurable agent runtime with hooks, tools, memory, and serializable run state.
 
 Most applications should use the root `rig` facade, where this runtime is
 enabled by default. Low-level provider and backend contracts live in
@@ -15,9 +14,45 @@ use rig_agent::prelude::*;
 use rig_core::{Model, providers::openai::{self, OpenAI}};
 
 let model = OpenAI::from_env()?.completion(openai::GPT_5_2);
-let agent = AgentBuilder::new(model).build();
-let answer = agent.prompt("Explain ownership briefly.").await?;
+let answer = model.ask("Explain ownership briefly.").await?;
+println!("{}", answer.output);
 ```
+
+`ModelExt` works on concrete and erased completion models. `model.ask(input)` and `model.extract::<T>(input)` send one logical request without an agent. Both require a normal stop and nonblank text. Extraction requests a native schema and checks it locally before deserialization, with no automatic correction. Use `model.call(input)` to inspect other finish reasons or non-text content.
+
+For hooks, tools and policy use an agent. `agent.prompt(input).stream_text(display).await?` borrows each provisional fragment, including text that a later tool call or retry may supersede. For retry boundaries or tool events, consume `.stream()` instead.
+
+`AgentBuilder::tool` accepts a typed `Tool`, a `DynamicTool` or a `RegisteredTool`. Use `tools` for an iterator. The live server and `ToolSet` accept the same inputs through `add_tool`. A retrievable tool still needs `add_retrieved_tool` to capture its embedding.
+
+`builder.extractor::<T>()` requests the `submit` tool and places the builder's preamble after the extraction instructions. Use `builder.without_preamble().extractor::<T>()` to start with just the extraction instructions. Without a `submit` call, the entire response text must decode as `T`.
+
+## Reusable settings
+
+Use the same function for a builder and an individual prompt. The type of the input keeps the operations available at that stage. A run changes only its own copy.
+
+```rust
+use rig_agent::agent::AgentBuilder;
+
+fn brief<S>(settings: AgentBuilder<S>) -> AgentBuilder<S> {
+    settings.max_turns(1).max_tokens(128).without_temperature()
+}
+```
+
+`brief(AgentBuilder::new(model)).build()` sets defaults. `brief(agent.prompt(input)).await?` applies the policy once. Whole option sets still replace defaults on the builder and overlay them on the run.
+
+## Local chat
+
+Use `model.chat()` for a direct conversation or `builder.build_chat()` to use a configured agent. `chat.prompt`, `chat.prompt_typed` and `chat.stream_text` append the canonical exchange only on success. A failed or dropped turn can still have displayed text or caused external effects. Explicit history bypasses automatic memory, even when empty.
+
+```rust,ignore
+let mut chat = model.with_tool(lookup).max_turns(2).build_chat();
+chat.prompt("Find the order").await?;
+let decision: Decision = chat.prompt_typed("Classify the issue").await?.output;
+let mut chat = chat.on(specialist);
+let answer = chat.stream_text("Explain the next step", |s| eprint!("{s}")).await?;
+```
+
+`chat.on(model)` switches to direct requests. `chat.delegate(agent)` uses that agent's tools, hooks and budgets. Both move the transcript, **including prior tool calls and results**, without transferring registrations. Only switch to a destination authorized to see that history. Use `agent.prompt` for per-run overrides and full final content.
 
 ## Conversation memory
 
@@ -137,7 +172,7 @@ cancels before request preparation and provider execution, and dropping an
 in-flight attempt still cancels it by dropping its retained future or stream.
 
 Extractors support the same run-local choice: `extract(...)` returns a
-`TypedRun`, so `extractor.extract(text).using_model(label)` or
+`AgentBuilder<Running<TypedOutput<T>>>`, so `extractor.extract(text).using_model(label)` or
 `.using_model_value(model)` sets that run's default candidate. That model is
 the default candidate for each extraction retry, routing hooks may replace it,
 and the extractor's default is unchanged for later calls.
@@ -151,11 +186,11 @@ impl AgentHook for RouteModels {
         &self,
         context: &HookContext,
         _event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
+    ) -> HookAction<ModelRef> {
         if context.turn() == 1 {
-            ModelSelectionAction::select("fast")
+            HookAction::select("fast")
         } else {
-            ModelSelectionAction::select("strong")
+            HookAction::select("strong")
         }
     }
 }
@@ -180,6 +215,12 @@ ordinary value semantics. Concurrent runs keep independent default and
 hook-stack snapshots; explicitly synchronized state captured by a hook follows
 that hook's own clone semantics. See the credential-free
 `runtime_model_routing` example for a complete two-model tool round trip.
+
+For hooks returning `HookAction<T>`, `Continue` keeps the current value and
+`Stop(reason)` cancels the run. `Apply` takes a `Message` at run start, a
+`RequestPatch` before a completion, a `ModelRef` at model selection, or a
+`RetryRequest` after a turn. Delta hooks return `HookAction` without a payload,
+so they can only continue or stop.
 
 Hook stacks preserve registration order, including nested stacks. Request patches
 merge; dispatch patches and outcome replacements feed later hooks. Denials,
@@ -207,7 +248,7 @@ appended during settlement do not enter the finished run. Context-bound handles
 use delegation rather than `Deref` so hooks cannot clone an owned dispatch
 capability out of their borrowed view.
 
-Retries of tool-free turns consume the ordinary model-call budget. Hooks may
+Retries of tool-free and output-tool turns consume the ordinary model-call budget. Hooks may
 impose narrower limits in run-local state. `ModelTurnFinished` exposes the
 attempt's terminal reason and effective output cap for portable truncation
 policies; the credential-free `retry_on_truncation` example demonstrates cap
@@ -249,6 +290,12 @@ registration it advertised even after the registry replaced it. Explicit keys
 are preserved verbatim: reusing one replaces its binding, even across tool
 names. Standalone registry execution runs inline rather than through an agent's
 handlers.
+
+`ToolCatalog::definitions()` collects a `Vec<Arc<ToolDefinition>>` in
+advertisement order. Pass it directly to `prepare_request`. The catalog keeps
+its pinned registrations, so later reads return the same shared definitions.
+For allocation-free inspection, use `catalog.iter()` and borrow each
+registration's definition with `tool.definition()`.
 
 ## Target support
 

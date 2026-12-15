@@ -30,7 +30,8 @@ use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::http_client::{
-    self, BoxedStream, DynHttpClient, HeaderValue, HttpClientExt, Request, RequestBody, Response,
+    self, BodyEnd, DynHttpClient, Error, HeaderValue, HttpClientExt, Request, RequestBody,
+    Response, ResponseBody,
 };
 use rig_harness::rig_core::providers::registry::{ConnectOptions, Format};
 use rig_harness::rig_core::serve::Serving;
@@ -415,7 +416,7 @@ impl Rotating {
     async fn send_keyed(
         self,
         request: Request<RequestBody>,
-    ) -> http_client::Result<Response<BoxedStream>> {
+    ) -> Result<Response<ResponseBody>, Error> {
         let serving = request.extensions().get::<Serving>();
         let call = serving.and_then(|serving| Some((serving.effect, serving.provider?)));
         let pool = call.and_then(|(effect, provider)| {
@@ -467,7 +468,9 @@ impl Rotating {
             // its body is the reply.
             let (reply, body) = response.into_parts();
             let reply = Response::from_parts(reply, ());
-            let read = http_client::read_bounded(body, http_client::DEFAULT_ERROR_BODY_LIMIT).await;
+            let read = body
+                .read_bounded(http_client::DEFAULT_ERROR_BODY_LIMIT)
+                .await;
             let failed = {
                 let mut shared = self.pools.lock();
                 let Shared { pools, calls } = &mut *shared;
@@ -481,9 +484,17 @@ impl Rotating {
                 failed
             };
             if !matches!(failed, Some(Failed::Next)) {
-                let bytes = (!read.bytes.is_empty()).then_some(Ok(read.bytes));
-                let chunks = bytes.into_iter().chain(read.failure.map(Err));
-                let body: BoxedStream = Box::pin(futures::stream::iter(chunks));
+                let body = match read.end {
+                    BodyEnd::Failed(error) => {
+                        let bytes = (!read.bytes.is_empty()).then_some(Ok(read.bytes));
+                        let chunks = bytes.into_iter().chain([Err(error)]);
+                        ResponseBody::stream(futures::stream::iter(chunks))
+                    }
+                    BodyEnd::Complete | BodyEnd::Truncated if read.bytes.is_empty() => {
+                        ResponseBody::Empty
+                    }
+                    BodyEnd::Complete | BodyEnd::Truncated => ResponseBody::Complete(read.bytes),
+                };
                 return Ok(reply.map(|()| body));
             }
         }
@@ -495,7 +506,7 @@ fn keyed(
     request: &Request<RequestBody>,
     stand_in: &str,
     key: &Secret,
-) -> http_client::Result<Request<RequestBody>> {
+) -> Result<Request<RequestBody>, Error> {
     let mut keyed = request.clone();
     let uri = request.uri().to_string();
     if uri.contains(stand_in) {
@@ -518,7 +529,7 @@ impl HttpClientExt for Rotating {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         self.clone().send_keyed(request)
     }

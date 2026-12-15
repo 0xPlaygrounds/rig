@@ -57,6 +57,23 @@ your PR description.## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/v0.
 
 * [mateobelanger](https://github.com/mateobelanger)
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+## [0.48.0-rc.2](https://github.com/0xPlaygrounds/rig/compare/v0.48.0-rc.1...v0.48.0-rc.2) - 2026-12-13
+
+### Fixed
+
+- *(driver)* refuse transport launches at the total deadline ([#3719](https://github.com/0xPlaygrounds/rig/pull/3719)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-bridge)* preserve active images and live limits during cold replay ([#3716](https://github.com/0xPlaygrounds/rig/pull/3716)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(compaction)* keep checkpoints small and retain split-turn evidence ([#3715](https://github.com/0xPlaygrounds/rig/pull/3715)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- *(live)* simplify close polling, language parsing and utterance deadlines ([#3718](https://github.com/0xPlaygrounds/rig/pull/3718)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* held-out v0.48 surface redesign (startup language, ready audio, transcript identity, shared admission) ([#3711](https://github.com/0xPlaygrounds/rig/pull/3711)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* centralize GPT Live receipts and fix event attribution ([#3714](https://github.com/0xPlaygrounds/rig/pull/3714)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/v0.47.0...v0.47.1) - 2026-11-25
 

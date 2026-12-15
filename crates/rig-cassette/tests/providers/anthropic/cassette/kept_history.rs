@@ -7,8 +7,10 @@
 
 use futures::StreamExt;
 use rig::agent::{MultiTurnStreamItem, PromptResponse};
+use rig::completion::PromptError;
 use rig::effect::EffectFamily;
 use rig::providers::anthropic::completion::CLAUDE_SONNET_4_6;
+use rig::wasm_compat::WasmBoxedStream;
 use rig_test_support::cassette_models::AnthropicModels;
 
 use super::super::support::with_anthropic_cassette;
@@ -20,7 +22,9 @@ use crate::support::{
 const PROMPT: &str = "Reply with the single word: ready.";
 const SECOND_PROMPT: &str = "Now reply with the single word: again.";
 
-async fn final_response(stream: &mut rig::agent::StreamingResult) -> PromptResponse {
+async fn final_response(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> PromptResponse {
     let mut response = None;
     while let Some(item) = stream.next().await {
         if let MultiTurnStreamItem::FinalResponse(last) = item.expect("the stream yields") {

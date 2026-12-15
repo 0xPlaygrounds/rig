@@ -23,16 +23,16 @@ use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use futures::{Sink, Stream};
 use http::{Request, Response};
 
-use crate::http_client::{BoxedStream, Error, HttpClientExt, NoBody, RequestBody, Result};
+use crate::http_client::{Error, HttpClientExt, NoBody, RequestBody, ResponseBody};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
-use crate::ws_client::{ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt};
+use crate::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 
 /// Unique identifier for one logical provider call across retries, hedges, and
 /// fallbacks.
@@ -148,19 +148,14 @@ thread_local! {
 /// Return the [`Observer`] bound to the current poll frame, if any.
 #[must_use]
 pub fn current_observer() -> Option<Arc<dyn Observer>> {
-    CURRENT_OBSERVER.with(|slot| slot.borrow().clone())
+    CURRENT_OBSERVER.with_borrow(Clone::clone)
 }
 
-struct ScopeReset {
-    previous: Option<Arc<dyn Observer>>,
-}
+struct ScopeReset(Option<Arc<dyn Observer>>);
 
 impl Drop for ScopeReset {
     fn drop(&mut self) {
-        let previous = self.previous.take();
-        CURRENT_OBSERVER.with(|slot| {
-            *slot.borrow_mut() = previous;
-        });
+        CURRENT_OBSERVER.set(self.0.take());
     }
 }
 
@@ -175,17 +170,9 @@ impl<F: Future> Future for Observing<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `observer` is never pinned; `future` is structurally pinned.
-        let (observer, future) = unsafe {
-            let this = self.get_unchecked_mut();
-            (
-                Arc::clone(&this.observer),
-                Pin::new_unchecked(&mut this.future),
-            )
-        };
-        let previous = CURRENT_OBSERVER.with(|slot| slot.borrow_mut().replace(observer));
-        let _reset = ScopeReset { previous };
-        future.poll(cx)
+        let _reset = ScopeReset(CURRENT_OBSERVER.replace(Some(self.observer.clone())));
+        // SAFETY: `future` is structurally pinned and never moved out.
+        unsafe { self.map_unchecked_mut(|this| &mut this.future) }.poll(cx)
     }
 }
 
@@ -239,22 +226,83 @@ struct ObservationGuard {
     observer: Arc<dyn Observer>,
     call: CallId,
     attempt: u32,
-    finished: bool,
+    // WebSocket halves share this guard. Claim the terminal event before calling out.
+    finished: AtomicBool,
 }
 
 impl ObservationGuard {
-    fn new(observer: Arc<dyn Observer>, call: CallId, attempt: u32) -> Self {
+    fn begin(observer: Arc<dyn Observer>, extensions: &http::Extensions, body: &[u8]) -> Self {
+        let AttemptMeta { call, attempt } = extensions
+            .get::<AttemptMeta>()
+            .copied()
+            .unwrap_or_else(|| AttemptMeta {
+                call: CallId::next(),
+                attempt: 1,
+            });
+        observer.observe(Observation::Request {
+            call,
+            attempt,
+            body,
+        });
         Self {
             observer,
             call,
             attempt,
-            finished: false,
+            finished: AtomicBool::new(false),
         }
     }
 
-    fn complete(&mut self) {
-        if !self.finished {
-            self.finished = true;
+    fn status(&self, status: http::StatusCode) {
+        self.observer.observe(Observation::Status {
+            call: self.call,
+            attempt: self.attempt,
+            status: status.as_u16(),
+        });
+    }
+
+    fn observe_request(&self, body: &[u8]) {
+        if !self.finished.load(Ordering::Acquire) {
+            self.observer.observe(Observation::Request {
+                call: self.call,
+                attempt: self.attempt,
+                body,
+            });
+        }
+    }
+
+    fn chunk(&self, bytes: &[u8]) {
+        self.observer.observe(Observation::Chunk {
+            call: self.call,
+            attempt: self.attempt,
+            bytes,
+        });
+    }
+
+    fn frame(&self, frame: Option<&Result<Frame, Error>>) {
+        match frame {
+            Some(Ok(Frame::Text(text))) => self.chunk_if_open(text.as_bytes()),
+            Some(Ok(Frame::Binary(bytes))) => self.chunk_if_open(bytes),
+            Some(Ok(Frame::Ping(_) | Frame::Pong(_))) => {}
+            Some(Ok(Frame::Close(close))) if close.as_ref().is_none_or(|c| c.code == 1000) => {
+                self.complete()
+            }
+            // EOF without a peer Close is an interruption.
+            Some(Ok(Frame::Close(_)) | Err(_)) | None => self.interrupt(),
+        }
+    }
+
+    fn chunk_if_open(&self, bytes: &[u8]) {
+        if !self.finished.load(Ordering::Acquire) {
+            self.chunk(bytes);
+        }
+    }
+
+    fn sink_result(&self, result: Poll<Result<(), Error>>) -> Poll<Result<(), Error>> {
+        result.map(|r| r.inspect_err(|_| self.interrupt()))
+    }
+
+    fn complete(&self) {
+        if !self.finished.swap(true, Ordering::AcqRel) {
             self.observer.observe(Observation::Completed {
                 call: self.call,
                 attempt: self.attempt,
@@ -262,9 +310,8 @@ impl ObservationGuard {
         }
     }
 
-    fn interrupt(&mut self) {
-        if !self.finished {
-            self.finished = true;
+    fn interrupt(&self) {
+        if !self.finished.swap(true, Ordering::AcqRel) {
             self.observer.observe(Observation::Interrupted {
                 call: self.call,
                 attempt: self.attempt,
@@ -279,42 +326,15 @@ impl Drop for ObservationGuard {
     }
 }
 
-struct ObservedStream {
-    inner: BoxedStream,
-    guard: ObservationGuard,
-}
-
-impl Stream for ObservedStream {
-    type Item = Result<bytes::Bytes>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        match ready!(this.inner.as_mut().poll_next(cx)) {
-            Some(Ok(chunk)) => {
-                this.guard.observer.observe(Observation::Chunk {
-                    call: this.guard.call,
-                    attempt: this.guard.attempt,
-                    bytes: &chunk,
-                });
-                Poll::Ready(Some(Ok(chunk)))
-            }
-            Some(Err(err)) => {
-                this.guard.interrupt();
-                Poll::Ready(Some(Err(err)))
-            }
-            None => {
-                this.guard.complete();
-                Poll::Ready(None)
-            }
-        }
-    }
-}
-
-fn attempt_for(extensions: &http::Extensions) -> (CallId, u32) {
-    extensions
-        .get::<AttemptMeta>()
-        .copied()
-        .map_or_else(|| (CallId::next(), 1), |meta| (meta.call, meta.attempt))
+fn observe_stream<S: Stream + Unpin>(
+    mut stream: S,
+    observe: impl Fn(Option<&S::Item>),
+) -> impl Stream<Item = S::Item> {
+    futures::stream::poll_fn(move |cx| {
+        let item = ready!(Pin::new(&mut stream).poll_next(cx));
+        observe(item.as_ref());
+        Poll::Ready(item)
+    })
 }
 
 impl<T> HttpClientExt for Observed<T>
@@ -324,270 +344,98 @@ where
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let inner = self.inner.clone();
         async move {
             let Some(observer) = current_observer() else {
                 return inner.send(req).await;
             };
-            let (call, attempt) = attempt_for(req.extensions());
-            let body_slice: &[u8] = match req.body() {
-                RequestBody::Bytes(bytes) => bytes.as_ref(),
+            let body: &[u8] = match req.body() {
+                RequestBody::Bytes(bytes) => bytes,
                 RequestBody::Multipart(_) => &[],
             };
-            observer.observe(Observation::Request {
-                call,
-                attempt,
-                body: body_slice,
-            });
-            let mut guard = ObservationGuard::new(Arc::clone(&observer), call, attempt);
-            match inner.send(req).await {
-                Ok(response) => {
-                    let (parts, body) = response.into_parts();
-                    observer.observe(Observation::Status {
-                        call,
-                        attempt,
-                        status: parts.status.as_u16(),
-                    });
-                    let observed_body: BoxedStream =
-                        Box::pin(ObservedStream { inner: body, guard });
-                    Ok(Response::from_parts(parts, observed_body))
-                }
-                Err(err) => {
-                    guard.interrupt();
-                    Err(err)
-                }
-            }
+            let guard = ObservationGuard::begin(observer, req.extensions(), body);
+            let response = inner.send(req).await?;
+            guard.status(response.status());
+            Ok(response.map(|inner| {
+                ResponseBody::stream(observe_stream(inner, move |item| match item {
+                    Some(Ok(chunk)) => guard.chunk(chunk),
+                    Some(Err(_)) => guard.interrupt(),
+                    None => guard.complete(),
+                }))
+            }))
         }
     }
 }
 
-#[derive(Clone)]
-struct SharedGuard(Arc<Mutex<ObservationGuard>>);
-
-impl SharedGuard {
-    fn new(guard: ObservationGuard) -> Self {
-        Self(Arc::new(Mutex::new(guard)))
-    }
-
-    fn observe_request(&self, body: &[u8]) {
-        let target = {
-            let guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (!guard.finished).then(|| (Arc::clone(&guard.observer), guard.call, guard.attempt))
-        };
-        if let Some((observer, call, attempt)) = target {
-            observer.observe(Observation::Request {
-                call,
-                attempt,
-                body,
-            });
-        }
-    }
-
-    fn observe_chunk(&self, bytes: &[u8]) {
-        let target = {
-            let guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (!guard.finished).then(|| (Arc::clone(&guard.observer), guard.call, guard.attempt))
-        };
-        if let Some((observer, call, attempt)) = target {
-            observer.observe(Observation::Chunk {
-                call,
-                attempt,
-                bytes,
-            });
-        }
-    }
-
-    fn complete(&self) {
-        let target = {
-            let mut guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.finished {
-                None
-            } else {
-                guard.finished = true;
-                Some((Arc::clone(&guard.observer), guard.call, guard.attempt))
-            }
-        };
-        if let Some((observer, call, attempt)) = target {
-            observer.observe(Observation::Completed { call, attempt });
-        }
-    }
-
-    fn interrupt(&self) {
-        let target = {
-            let mut guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.finished {
-                None
-            } else {
-                guard.finished = true;
-                Some((Arc::clone(&guard.observer), guard.call, guard.attempt))
-            }
-        };
-        if let Some((observer, call, attempt)) = target {
-            observer.observe(Observation::Interrupted { call, attempt });
-        }
-    }
+struct ObservedWsSink<S: ?Sized> {
+    inner: Pin<Box<S>>,
+    guard: Arc<ObservationGuard>,
 }
 
-struct ObservedWsSink {
-    inner: FrameSink,
-    guard: SharedGuard,
-}
-
-impl Sink<Frame> for ObservedWsSink {
+impl<S: Sink<Frame, Error = Error> + ?Sized> Sink<Frame> for ObservedWsSink<S> {
     type Error = Error;
 
-    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let this = self.get_mut();
-        let res = ready!(this.inner.as_mut().poll_ready(cx));
-        if res.is_err() {
-            this.guard.interrupt();
-        }
-        Poll::Ready(res)
+        this.guard.sink_result(this.inner.as_mut().poll_ready(cx))
     }
 
-    fn start_send(self: Pin<&mut Self>, item: Frame) -> Result<()> {
+    fn start_send(self: Pin<&mut Self>, item: Frame) -> Result<(), Error> {
         let this = self.get_mut();
         let observed = match &item {
             Frame::Text(text) => Some(bytes::Bytes::copy_from_slice(text.as_bytes())),
             Frame::Binary(bytes) => Some(bytes.clone()),
             Frame::Ping(_) | Frame::Pong(_) | Frame::Close(_) => None,
         };
-        if let Err(err) = this.inner.as_mut().start_send(item) {
-            this.guard.interrupt();
-            return Err(err);
-        }
+        this.inner
+            .as_mut()
+            .start_send(item)
+            .inspect_err(|_| this.guard.interrupt())?;
         if let Some(body) = observed {
             this.guard.observe_request(body.as_ref());
         }
         Ok(())
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let this = self.get_mut();
-        let res = ready!(this.inner.as_mut().poll_flush(cx));
-        if res.is_err() {
-            this.guard.interrupt();
-        }
-        Poll::Ready(res)
+        this.guard.sink_result(this.inner.as_mut().poll_flush(cx))
     }
 
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let this = self.get_mut();
-        let res = ready!(this.inner.as_mut().poll_close(cx));
-        if res.is_err() {
-            this.guard.interrupt();
-        }
-        Poll::Ready(res)
-    }
-}
-
-struct ObservedWsStream {
-    inner: crate::wasm_compat::WasmBoxedStream<'static, Result<Frame>>,
-    guard: SharedGuard,
-    saw_close: bool,
-}
-
-impl Stream for ObservedWsStream {
-    type Item = Result<Frame>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        match ready!(this.inner.as_mut().poll_next(cx)) {
-            Some(Ok(frame)) => {
-                match &frame {
-                    Frame::Text(text) => this.guard.observe_chunk(text.as_bytes()),
-                    Frame::Binary(bytes) => this.guard.observe_chunk(bytes.as_ref()),
-                    Frame::Close(close) => {
-                        this.saw_close = true;
-                        if close.as_ref().is_none_or(|c| c.code == 1000) {
-                            this.guard.complete();
-                        } else {
-                            this.guard.interrupt();
-                        }
-                    }
-                    Frame::Ping(_) | Frame::Pong(_) => {}
-                }
-                Poll::Ready(Some(Ok(frame)))
-            }
-            Some(Err(err)) => {
-                this.guard.interrupt();
-                Poll::Ready(Some(Err(err)))
-            }
-            None => {
-                if this.saw_close {
-                    this.guard.complete();
-                } else {
-                    this.guard.interrupt();
-                }
-                Poll::Ready(None)
-            }
-        }
+        this.guard.sink_result(this.inner.as_mut().poll_close(cx))
     }
 }
 
 impl<T> WebSocketClientExt for Observed<T>
 where
-    T: WebSocketClientExt + 'static,
+    T: WebSocketClientExt,
 {
     fn connect(
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> impl Future<Output = Result<WebSocket>> + WasmCompatSend {
+    ) -> impl Future<Output = Result<WebSocket, Error>> + WasmCompatSend {
         let inner = self.inner.clone();
         async move {
             let Some(observer) = current_observer() else {
                 return inner.connect(request, options).await;
             };
-            let (call, attempt) = attempt_for(request.extensions());
-            observer.observe(Observation::Request {
-                call,
-                attempt,
-                body: &[],
-            });
-            let mut guard = ObservationGuard::new(Arc::clone(&observer), call, attempt);
-            match inner.connect(request, options).await {
-                Ok(ws) => {
-                    observer.observe(Observation::Status {
-                        call,
-                        attempt,
-                        status: ws.status.as_u16(),
-                    });
-                    let shared = SharedGuard::new(guard);
-                    let sink: FrameSink = Box::pin(ObservedWsSink {
-                        inner: ws.sink,
-                        guard: shared.clone(),
-                    });
-                    let stream = Box::pin(ObservedWsStream {
-                        inner: ws.stream,
-                        guard: shared,
-                        saw_close: false,
-                    });
-                    Ok(WebSocket {
-                        status: ws.status,
-                        headers: ws.headers,
-                        sink,
-                        stream,
-                    })
-                }
-                Err(err) => {
-                    guard.interrupt();
-                    Err(err)
-                }
-            }
+            let guard = ObservationGuard::begin(observer, request.extensions(), &[]);
+            let ws = inner.connect(request, options).await?;
+            guard.status(ws.status);
+            let guard = Arc::new(guard);
+            Ok(WebSocket {
+                sink: Box::pin(ObservedWsSink {
+                    inner: ws.sink,
+                    guard: Arc::clone(&guard),
+                }),
+                stream: Box::pin(observe_stream(ws.stream, move |item| guard.frame(item))),
+                ..ws
+            })
         }
     }
 }

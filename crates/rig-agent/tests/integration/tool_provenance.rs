@@ -20,7 +20,7 @@ use rig_agent::{
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_core::{
-    http_client::{self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, RequestBody},
+    http_client::{self, Bytes, DynHttpClient, HttpClientExt, RequestBody, ResponseBody},
     providers::openai::OpenAIConfig,
     tool::{Caused, Produced},
 };
@@ -52,8 +52,9 @@ impl HttpClientExt for RecordingHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = http_client::Result<Response<BoxedStream>>> + Send + 'static
-    {
+    ) -> impl std::future::Future<Output = Result<Response<ResponseBody>, http_client::Error>>
+    + Send
+    + 'static {
         let replies = Arc::clone(&self.replies);
         let raw_requests = Arc::clone(&self.raw_requests);
         async move {
@@ -68,11 +69,10 @@ impl HttpClientExt for RecordingHttp {
                 .ok()
                 .and_then(|mut q| q.pop_front())
                 .ok_or_else(|| http_client::Error::transient("no scripted reply"))?;
-            let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(body)]));
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "application/json")
-                .body(stream)?)
+                .body(ResponseBody::Complete(body))?)
         }
     }
 }

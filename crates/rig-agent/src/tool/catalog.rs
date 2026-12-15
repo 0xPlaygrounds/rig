@@ -14,27 +14,30 @@ use indexmap::IndexMap;
 
 use rig_core::completion::ToolDefinition;
 
-use super::registry::RegisteredTool;
+use super::RegisteredTool;
 
 /// The tools one request advertises, with the exact registrations that
 /// serve them: a call runs the registration the catalog pinned, even after
 /// the registry replaced or removed it.
 #[derive(Clone)]
 pub struct ToolCatalog {
-    definitions: Vec<Arc<ToolDefinition>>,
     tools: IndexMap<String, RegisteredTool>,
 }
 
 impl ToolCatalog {
     /// A catalog over `tools`, advertised under their own definitions.
     pub(crate) fn from_registered(tools: IndexMap<String, RegisteredTool>) -> Self {
-        let definitions = tools.values().map(RegisteredTool::definition).collect();
-        Self { definitions, tools }
+        Self { tools }
     }
 
-    /// The advertised definitions.
-    pub fn definitions(&self) -> &[Arc<ToolDefinition>] {
-        &self.definitions
+    /// Collect the pinned definitions in advertisement order, cloning only the `Arc`s.
+    /// To borrow them instead, use [`Self::iter`] and [`RegisteredTool::definition`].
+    pub fn definitions(&self) -> Vec<Arc<ToolDefinition>> {
+        self.tools
+            .values()
+            .map(RegisteredTool::definition)
+            .cloned()
+            .collect()
     }
 
     /// The advertised names.
@@ -67,15 +70,8 @@ impl ToolCatalog {
         self.tools.iter().map(|(name, tool)| (name.as_str(), tool))
     }
 
-    /// Take the definitions out, leaving the registrations.
-    pub fn take_definitions(&mut self) -> Vec<Arc<ToolDefinition>> {
-        std::mem::take(&mut self.definitions)
-    }
-
     /// Keep only `names`.
     pub(crate) fn retain_names(&mut self, names: &BTreeSet<String>) {
-        self.definitions
-            .retain(|definition| names.contains(definition.name.as_str()));
         self.tools.retain(|name, _| names.contains(name));
     }
 }

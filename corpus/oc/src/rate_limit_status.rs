@@ -20,7 +20,7 @@ use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::error::{self, RateLimits};
 use rig_harness::rig_core::http_client::{
-    self, BoxedStream, DynHttpClient, HeaderMap, HttpClientExt, Request, RequestBody, Response,
+    DynHttpClient, Error, HeaderMap, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
 use rig_harness::rig_core::serve::Serving;
 use rig_harness::rig_core::wasm_compat::WasmCompatSend;
@@ -231,10 +231,7 @@ struct Observing {
 impl Observing {
     /// Sends `request` and reads the reply's headers, a non-success one's
     /// included, when the request serves a model call.
-    async fn observe(
-        self,
-        request: Request<RequestBody>,
-    ) -> http_client::Result<Response<BoxedStream>> {
+    async fn observe(self, request: Request<RequestBody>) -> Result<Response<ResponseBody>, Error> {
         let effect = request.extensions().get::<Serving>().map(|s| s.effect);
         let key = key_of(request.headers());
         let reply = self.inner.send(request).await;
@@ -251,7 +248,7 @@ impl HttpClientExt for Observing {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         self.clone().observe(request)
     }

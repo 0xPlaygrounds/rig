@@ -1,8 +1,8 @@
-//! Verifies that a `CompletionCallAction::Patch` hook steers the model request per
+//! Verifies that a `HookAction::Apply` hook steers the model request per
 //! turn, end-to-end through a real Anthropic round-trip.
 //!
 //! The agent registers two tools (`get_weather` and `get_time`). On the first
-//! turn a hook returns `CompletionCallAction::patch(...)` that narrows the advertised
+//! turn a hook returns `HookAction::Apply(...)` that narrows the advertised
 //! tools to `["get_weather"]` and forces `tool_choice = Required`. The recorded
 //! request to Anthropic therefore advertises only `get_weather` (not `get_time`)
 //! and carries a non-auto tool choice — proving the per-turn override reached the
@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rig::agent::{AgentHook, CompletionCallAction, CompletionCallEvent, RequestPatch};
+use rig::agent::{AgentHook, CompletionCallEvent, HookAction, RequestPatch};
 use rig::message::ToolChoice;
 use rig::providers::anthropic;
 use rig::tool::Tool;
@@ -120,15 +120,15 @@ impl AgentHook for ForceWeatherOnlyOnFirstTurn {
         &self,
         _ctx: &rig::agent::HookContext,
         event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if event.turn == 1 {
-            CompletionCallAction::patch(
+            HookAction::Apply(
                 RequestPatch::new()
                     .active_tools([GetWeather::NAME])
                     .tool_choice(ToolChoice::Required),
             )
         } else {
-            CompletionCallAction::continue_run()
+            HookAction::Continue
         }
     }
 }

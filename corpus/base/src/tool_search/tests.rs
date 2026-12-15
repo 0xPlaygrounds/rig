@@ -1,7 +1,7 @@
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::completion::CompletionRequest;
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, ToolOutputs, app_on, calls, collect, connect, first_agent, log_ended,
@@ -100,7 +100,7 @@ fn count_tools(app: &mut App) -> String {
 fn a_deferred_tool_is_offered_once_tool_search_found_or_the_model_called_it() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls(
             "1",
             TOOL_SEARCH,

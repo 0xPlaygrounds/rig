@@ -1,4 +1,7 @@
 use super::*;
+use crate::http_client::{self, Error, RequestBody, ResponseBody};
+use crate::wasm_compat::WasmCompatSend;
+use http::Response;
 
 /// A spec's cached-read ratio comes from its pricing; a spec with no price
 /// keeps the default, as does every other parameter.
@@ -7,14 +10,14 @@ fn a_policy_for_a_spec_reads_its_cached_ratio_from_its_pricing() {
     let gemini = crate::providers::registry::ProviderId::catalog(super::super::PROVIDER_NAME)
         .expect("a catalog vendor");
     let spec = crate::catalog::Catalog::builtin()
-        .get_exact(gemini, "gemini-2.5-flash-image")
+        .get_exact(gemini, "gemini-4-neon")
         .expect("listed");
-    let image = AutoCache::for_spec(spec);
-    assert!((image.cached_ratio - 0.25).abs() < 1e-9, "{image:?}");
+    let neon = AutoCache::for_spec(spec);
+    assert!((neon.cached_ratio - 0.05).abs() < 1e-9, "{neon:?}");
     assert_eq!(
         AutoCache {
             cached_ratio: AutoCache::default().cached_ratio,
-            ..image
+            ..neon
         },
         AutoCache::default()
     );
@@ -112,12 +115,13 @@ fn a_book_shows_its_policy_and_prefix() {
 /// Answers `cachedContents` creates with `cachedContents/cache-<n>`, extends
 /// with a 403 and every other request with a short reply, recording the cache
 /// each one read. A create waits for `.1`. A cache named in `.2` answers a
-/// read with 403.
+/// read with 403. `.3` keeps the last inline body.
 #[derive(Clone, Default)]
 struct CacheServer(
     Arc<Mutex<(usize, Vec<Option<String>>)>>,
     Arc<futures::lock::Mutex<()>>,
     Arc<Mutex<HashSet<String>>>,
+    Arc<Mutex<Vec<u8>>>,
 );
 
 impl crate::driver::Transport<super::super::completion::GenerateContent> for CacheServer {
@@ -152,6 +156,11 @@ impl crate::driver::Transport<super::super::completion::GenerateContent> for Cac
         }
         let body = crate::test_utils::json_body(&payload.request);
         let read = body.get("cachedContent").and_then(|name| name.as_str());
+        if read.is_none()
+            && let crate::wire::Body::Bytes(bytes) = payload.request.into_body()
+        {
+            *crate::lock(&self.3) = bytes;
+        }
         let mut seen = crate::lock(&self.0);
         seen.1.push(read.map(str::to_owned));
         if read.is_some_and(|name| self.2.lock().expect("refused").contains(name)) {
@@ -375,6 +384,47 @@ async fn an_expired_shared_prefix_cache_is_replaced() {
     assert!(stuck.leases().is_empty());
 }
 
+#[tokio::test]
+async fn cancelling_a_create_releases_the_next_request_to_create_and_replay_inline() {
+    use crate::driver::{Exchange, Model, Transport};
+    use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
+    use crate::wire::{Body, Mode, Wire};
+
+    let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    let server = CacheServer::default();
+    let wire = GenerateContent::new(GeminiConfig::new("test-key"), "gemini-2.5-flash");
+    let model = Model::new(wire, server.clone()).caching(&book);
+    model.call(ask(0)).await.expect("the call answers");
+
+    let gate = server.1.lock().await;
+    let mut first = Box::pin(model.call(ask(1)));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(book.create.try_lock().is_none());
+
+    let mut payload = model.wire.encode(ask(2), Mode::Unary).expect("encodes");
+    let Body::Bytes(bytes) = payload.request.body_mut() else {
+        panic!("expected JSON");
+    };
+    // Reserializing a parsed request would lose this whitespace.
+    bytes.extend_from_slice(b" \n");
+    let original = bytes.clone();
+    let mut next = Box::pin(model.transport.send(payload, Exchange::new(Mode::Unary)));
+    assert!(futures::poll!(next.as_mut()).is_pending());
+    drop(first);
+    assert!(futures::poll!(next.as_mut()).is_pending());
+    assert!(book.create.try_lock().is_none());
+    let name = "cachedContents/cache-1".to_owned();
+    crate::lock(&server.2).insert(name.clone());
+    drop(gate);
+    let opened = tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .expect("the cancelled creation released the lock");
+    assert!(opened.is_ok());
+    assert_eq!(*crate::lock(&server.0), (1, vec![None, Some(name), None]));
+    assert_eq!(*crate::lock(&server.3), original);
+    assert!(book.leases().is_empty());
+}
+
 /// A request extension a test puts on a request to find it again.
 #[derive(Clone)]
 struct Marker;
@@ -476,6 +526,99 @@ async fn a_read_refused_while_opening_is_resent_inline() {
     }
 }
 
+#[derive(Clone)]
+struct ReadRefusal {
+    status: http::StatusCode,
+    delayed: bool,
+    tail: Option<&'static [u8]>,
+    sends: Arc<Mutex<usize>>,
+}
+
+impl http_client::HttpClientExt for ReadRefusal {
+    fn send(
+        &self,
+        _: http::Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        use bytes::Bytes;
+        use futures::{StreamExt, stream};
+
+        *crate::lock(&self.sends) += 1;
+        let (status, delayed, tail) = (self.status, self.delayed, self.tail);
+        let prefix = stream::iter([Ok(Bytes::from_static(b"abc"))]);
+        let rest = stream::once(async move {
+            if delayed {
+                tokio::task::yield_now().await;
+            }
+            match tail {
+                Some(bytes) => Ok(Bytes::from_static(bytes)),
+                None => std::future::pending().await,
+            }
+        });
+        let body = ResponseBody::stream(prefix.chain(rest));
+        async move { Ok(Response::builder().status(status).body(body)?) }
+    }
+}
+
+#[tokio::test]
+async fn cached_refusals_respect_the_limit_before_inline_recovery() {
+    use crate::driver::{Limits, Model, StallPolicy};
+    use crate::error::ProviderError;
+    use crate::wire::Mode;
+    use http::StatusCode;
+
+    for mode in [Mode::Unary, Mode::Streaming] {
+        for delayed in [false, true] {
+            for (status, tail) in [
+                (StatusCode::FORBIDDEN, Some(b"de".as_slice())),
+                (StatusCode::FORBIDDEN, Some(b"d".as_slice())),
+                (StatusCode::UNAUTHORIZED, Some(b"de".as_slice())),
+                (StatusCode::UNAUTHORIZED, Some(b"d".as_slice())),
+                (StatusCode::UNAUTHORIZED, None),
+                (StatusCode::FORBIDDEN, None),
+            ] {
+                if tail.is_none() && mode == Mode::Unary {
+                    continue;
+                }
+                let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+                let wire = Phased::default().warmed(&book).await.wire;
+                let sends = Arc::new(Mutex::new(0));
+                let http = ReadRefusal {
+                    status,
+                    delayed,
+                    tail,
+                    sends: sends.clone(),
+                };
+                let mut model = Model::new(wire, http)
+                    .with_limits(Limits::max_response_bytes(4))
+                    .caching(&book);
+                if tail.is_none() {
+                    let stall = StallPolicy::new(Duration::from_millis(10));
+                    model = model.layer(stall.with_resend_before_output(1));
+                }
+                let reply = match mode {
+                    Mode::Unary => model.call_routed(ask(1)).await,
+                    Mode::Streaming => model.stream(ask(1)).expect("encodes").finish_routed().await,
+                };
+                let (error, route) = reply.expect_err("all sends are refused");
+                if status == StatusCode::UNAUTHORIZED {
+                    assert!(!route.is_empty(), "lost the refused request's route");
+                }
+                let recovered = status == StatusCode::FORBIDDEN && tail == Some(b"d".as_slice());
+                assert_eq!(*crate::lock(&sends), 1 + usize::from(recovered));
+                assert_eq!(book.leases().is_empty(), recovered);
+                if tail.is_some_and(|bytes| bytes.len() > 1) {
+                    assert!(matches!(error, ProviderError::TooLarge { limit: 4 }));
+                } else {
+                    assert_eq!(error.provider_response_status(), Some(status));
+                    let body = if tail.is_some() { "abcd" } else { "" };
+                    assert_eq!(error.provider_response_body(), Some(body));
+                }
+            }
+        }
+    }
+}
+
 /// A refused create records the provider's own message, also when the
 /// transport reports the refusal while opening.
 #[tokio::test]
@@ -514,10 +657,7 @@ async fn a_cached_send_keeps_its_http_version_and_extensions() {
     let mut payload = model.wire.encode(ask(1), Mode::Unary).expect("encodes");
     *payload.request.version_mut() = http::Version::HTTP_2;
     payload.request.extensions_mut().insert(Marker);
-    let exchange = Exchange {
-        mode: Mode::Unary,
-        extensions: http::Extensions::new(),
-    };
+    let exchange = Exchange::new(Mode::Unary);
     let sent = model.transport.send(payload, exchange).await;
 
     assert!(sent.is_ok());
@@ -623,9 +763,12 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
     use crate::providers::gemini::cached_content::{
         CacheExpiry, CachedContentRequest, NewCachedContent,
     };
-    use crate::providers::gemini::model_listing::Models;
-    use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
-    use crate::transcription::TranscriptionRequestBuilder;
+    use crate::providers::gemini::{
+        CachedContents, GeminiConfig, Models, VerifyKey, completion::GenerateContent,
+        embedding::Embeddings, image_generation::Images, interactions_api::Interactions,
+        transcription::Transcriptions,
+    };
+    use crate::transcription::TranscriptionRequest;
     use crate::wire::{Mode, Wire};
 
     const KEY: &str = "not-a-real-gemini-key";
@@ -637,38 +780,32 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
         );
         assert_eq!(header, Some(KEY), "{wire} sent no key header");
     };
-    let gemini = GeminiConfig::new(KEY);
-    let completion = || CompletionRequest::new("probe");
-    let cached = gemini.cached_contents();
+    let provider = || GeminiConfig::new(KEY);
+    let generate = GenerateContent::new(provider(), MODEL);
+    let completion = |mode| generate.encode(CompletionRequest::new("probe"), mode);
+    let cached = CachedContents::new(provider());
     let cache = |request| cached.encode(request, Mode::Unary);
     let name = || "cachedContents/abc".to_owned();
-    let mut encoded = vec![
-        (
-            "completion",
-            gemini.completion(MODEL).encode(completion(), Mode::Unary),
-        ),
-        (
-            "streaming completion",
-            gemini
-                .completion(MODEL)
-                .encode(completion(), Mode::Streaming),
-        ),
+    let encoded = [
+        ("completion", completion(Mode::Unary)),
+        ("streaming completion", completion(Mode::Streaming)),
         (
             "interactions",
-            gemini.interactions(MODEL).encode(completion(), Mode::Unary),
+            Interactions::new(provider(), MODEL)
+                .encode(CompletionRequest::new("probe"), Mode::Unary),
         ),
         (
             "embedding",
-            gemini
-                .embedding("gemini-embedding-001", None)
+            Embeddings::new(provider(), "gemini-embedding-001", None)
                 .encode(vec!["probe".to_owned()], Mode::Unary),
         ),
         (
             "transcription",
-            gemini.transcription(MODEL).encode(
-                TranscriptionRequestBuilder::new(b"audio".to_vec()).build(),
-                Mode::Unary,
-            ),
+            Transcriptions {
+                provider: provider(),
+                model: MODEL.into(),
+            }
+            .encode(TranscriptionRequest::new(b"audio".to_vec()), Mode::Unary),
         ),
         (
             "cache create",
@@ -692,19 +829,29 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
         (
             "model listing",
             Models {
-                provider: gemini.clone(),
+                provider: provider(),
             }
             .encode(None, Mode::Unary),
         ),
-    ];
-    encoded.push((
-        "image generation",
-        gemini.image_generation(MODEL).encode(
-            crate::image_generation::ImageGenerationRequestBuilder::new("probe").build(),
-            Mode::Unary,
+        (
+            "image generation",
+            Images {
+                provider: provider(),
+                model: MODEL.into(),
+            }
+            .encode(
+                crate::image_generation::ImageGenerationRequest::new("probe"),
+                Mode::Unary,
+            ),
         ),
-    ));
-    encoded.push(("credential check", gemini.verify().encode((), Mode::Unary)));
+        (
+            "credential check",
+            VerifyKey {
+                provider: provider(),
+            }
+            .encode((), Mode::Unary),
+        ),
+    ];
     for (wire, encoded) in encoded {
         let request = encoded.expect("the request encodes").request;
         let header = request
@@ -717,7 +864,7 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
     // The second conversation on a prefix makes a cache, on a request the
     // caching transport builds without a wire.
     let spy = KeySpy::default();
-    let model = crate::driver::Model::new(GenerateContent::new(gemini, MODEL), spy.clone())
+    let model = crate::driver::Model::new(generate, spy.clone())
         .caching(&CacheBook::new(AutoCache::default()));
     for n in 0..2 {
         let request = CompletionRequest::new(format!("question {n}")).preamble("x".repeat(8192));
@@ -775,6 +922,109 @@ fn lease(name: &str, digest: &str, covers: usize, expires_at: u64) -> Lease {
     }
 }
 
+#[test]
+fn signatures_affect_the_digest_but_not_the_estimate() {
+    use serde_json::json;
+
+    for signature in [json!("a\"b"), json!([null, {"thoughtSignature": 3}])] {
+        for siblings in [
+            json!({}),
+            json!({"a": 0}),
+            json!({"z": 1}),
+            json!({"a": 0, "z": 1}),
+        ] {
+            let mut signed = siblings.clone();
+            signed
+                .as_object_mut()
+                .expect("an object")
+                .insert("thoughtSignature".into(), signature.clone());
+            let with = json!([{"nested": signed}, 0]);
+            let without = json!([{"nested": siblings}, 0]);
+            let mut hash = Sha256::new();
+            let estimate = digest(&mut hash, &with.to_string());
+            let canonical = serde_json::to_vec(&crate::json_utils::canonical(with.clone()))
+                .expect("canonical JSON");
+            let unsigned = without.to_string().len();
+            assert_eq!(hash.finalize(), Sha256::digest(&canonical));
+            assert_eq!(signature_bytes(&with), canonical.len() - unsigned);
+            assert_eq!(estimate, (unsigned / 4) as u64);
+        }
+    }
+}
+
+#[test]
+fn cache_projections_retain_each_raw_content_at_every_split() {
+    let items = [
+        r#"{ "x":1, "x":2 }"#,
+        r#"{"text":"\u0062"}"#,
+        r#"{"value":1e-2}"#,
+    ];
+    let instruction = r#"{ "text":"\u0061" }"#;
+    let bytes = format!(
+        r#"{{"contents":false,"x":0,"y":null,"x":1e-2,"system_instruction":{instruction},"contents":[{}]}}"#,
+        items.join(", ")
+    );
+    let parsed = parse(bytes.as_bytes()).expect("last contents wins");
+    for split in 0..=items.len() {
+        let held = lease("cachedContents/c", "d", split, 4600);
+        let prefix = cache_body("m", &parsed, split, "desk", 60).expect("prefix");
+        let suffix = stripped(&parsed, &held).expect("suffix");
+        let prefix = parse(&prefix).expect("created cache");
+        let suffix = parse(&suffix).expect("read request");
+        assert_eq!(
+            prefix.prefix.first().copied().flatten().map(RawValue::get),
+            Some(instruction)
+        );
+        assert!(
+            suffix
+                .rest
+                .iter()
+                .filter(|(k, _)| k != "cachedContent")
+                .map(|(k, v)| (k.as_str(), v.get()))
+                .eq([("x", "1e-2"), ("y", "null")])
+        );
+        assert_eq!(prefix.contents.len(), split);
+        assert!(
+            prefix
+                .contents
+                .iter()
+                .chain(&suffix.contents)
+                .map(|v| v.get())
+                .eq(items)
+        );
+    }
+}
+
+#[test]
+fn raw_values_borrow_the_body_even_when_escaped_keys_replace_earlier_values() {
+    let bytes = std::str::from_utf8(CAMEL_PREFIX)
+        .expect("UTF-8")
+        .replace(r#""contents":"#, r#""contents":null,"cont\u0065nts":"#)
+        .replace(r#""tools":"#, r#""tools":[],"to\u006fls":"#)
+        .into_bytes();
+    let parsed = parse(&bytes).expect("last value wins");
+    let request = bytes.as_ptr_range();
+    let values = parsed
+        .contents
+        .iter()
+        .chain(parsed.prefix.iter().flatten())
+        .chain(parsed.rest.iter().map(|(_, value)| value));
+    assert_eq!(parsed.contents.len(), 2);
+    assert!(parsed.prefix.iter().all(Option::is_some));
+    assert_eq!(parsed.rest.len(), 1);
+    for raw in values {
+        let span = raw.get().as_bytes().as_ptr_range();
+        assert!(request.start <= span.start && span.end <= request.end);
+    }
+
+    let model = "gemini-2.5-flash";
+    let expected = digests(model, &parse(CAMEL_PREFIX).expect("the body parses"));
+    let actual = digests(model, &parsed);
+    assert_eq!(actual.d, expected.d);
+    assert_eq!(actual.prefix, expected.prefix);
+    assert_eq!(actual.contents, expected.contents);
+}
+
 /// A prefix field in its proto spelling is the prefix its camelCase one is:
 /// it is hashed, moves to the cache under the camelCase key, and leaves the
 /// request that reads the cache.
@@ -785,12 +1035,12 @@ fn a_snake_case_prefix_field_is_the_prefix_its_camel_case_one_is() {
     let model = "gemini-2.5-flash";
     let unprefixed = parse(br#"{"contents":[{"parts":[{"text":"Hi"}],"role":"user"},{"parts":[{"text":"Yo"}],"role":"model"}],"generationConfig":{"temperature":0.0}}"#)
         .expect("the body parses");
-    let digest = |parsed: &Parsed| digests(model, parsed).d;
+    let digest = |parsed: &Parsed<'_>| digests(model, parsed).d;
     assert_eq!(digest(&snake), digest(&camel));
     assert_ne!(digest(&snake), digest(&unprefixed));
     assert_eq!(digests(model, &snake).prefix, digests(model, &camel).prefix);
 
-    let body = |parsed: &Parsed| cache_body(model, parsed, 1, "rig", 300).expect("a cache body");
+    let body = |parsed: &Parsed<'_>| cache_body(model, parsed, 1, "rig", 300).expect("cache body");
     assert_eq!(body(&snake), body(&camel));
     let cache = String::from_utf8(body(&snake)).expect("utf-8");
     assert!(
@@ -912,7 +1162,8 @@ fn an_unrepresentable_deadline_is_neither_planned_nor_a_panic() {
             "contents": [{"parts": [{"text": question}], "role": "user"}],
             "systemInstruction": {"parts": [{"text": "x".repeat(8192)}]},
         });
-        let parsed = parse(body.to_string().as_bytes()).expect("the body parses");
+        let bytes = body.to_string();
+        let parsed = parse(bytes.as_bytes()).expect("the body parses");
         digests(model, &parsed)
     };
     // The second conversation on a prefix shares it, which plans its cache.

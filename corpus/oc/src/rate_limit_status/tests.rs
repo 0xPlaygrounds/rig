@@ -25,11 +25,8 @@ const STREAM: &str = concat!(
     "data: [DONE]\n\n",
 );
 
-/// A reply a stand-in gives: its status line and extra headers.
-type Script = (&'static str, String);
-
 /// A good reply with OpenAI's rate-limit headers.
-fn limits(requests: u32, tokens: u32) -> Script {
+fn limits(requests: u32, tokens: u32) -> (&'static str, String) {
     let headers = format!(
         "x-ratelimit-limit-requests: 50\r\nx-ratelimit-remaining-requests: {requests}\r\n\
          x-ratelimit-reset-requests: 34s\r\nx-ratelimit-limit-tokens: 40000\r\n\
@@ -40,7 +37,7 @@ fn limits(requests: u32, tokens: u32) -> Script {
 
 /// A local stand-in that answers each request with the next of `script`
 /// (a plain good reply once it runs out), and counts the requests.
-fn stand_in(script: Vec<Script>) -> Option<(SocketAddr, Arc<Mutex<usize>>)> {
+fn stand_in(script: Vec<(&'static str, String)>) -> Option<(SocketAddr, Arc<Mutex<usize>>)> {
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let address = listener.local_addr().ok()?;
     let seen = Arc::new(Mutex::new(0));
@@ -58,7 +55,7 @@ fn stand_in(script: Vec<Script>) -> Option<(SocketAddr, Arc<Mutex<usize>>)> {
     Some((address, seen))
 }
 
-fn answer(mut stream: TcpStream, (status, headers): Script) -> std::io::Result<()> {
+fn answer(mut stream: TcpStream, (status, headers): (&'static str, String)) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut length = 0;
     loop {

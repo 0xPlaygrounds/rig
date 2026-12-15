@@ -3,7 +3,7 @@
 //! deletes a cloned voice that goes unused for 7 days.
 //!
 //! ```no_run
-//! use rig_core::audio_generation::AudioGenerationRequestBuilder;
+//! use rig_core::audio_generation::AudioGenerationRequest;
 //! use rig_core::providers::minimax::{self, voice_clone::{CloneAudio, VoiceClone}};
 //!
 //! # async fn run(sample: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
@@ -11,7 +11,7 @@
 //! let cloning = minimax::voice_cloning(&client);
 //! let file = cloning.upload(CloneAudio::sample("sample.mp3", sample)).await?;
 //! let voice = cloning.clone_voice(VoiceClone::new(file.file_id, "MyVoice001")).await?;
-//! let request = AudioGenerationRequestBuilder::new("Hello", voice.voice_id).build();
+//! let request = AudioGenerationRequest::new("Hello", voice.voice_id);
 //! let audio = client.audio_generation(minimax::SPEECH_2_8_HD).call(request).await?;
 //! # let _ = audio;
 //! # Ok(())
@@ -255,7 +255,6 @@ impl VoiceClones {
 
 impl Wire for VoiceClones {
     type Op = VoiceCloning;
-    type Event = Vec<u8>;
     type Payload = Encoded;
     type Frame = WireFrame;
     type Decoder = VoiceClonesDecoder;

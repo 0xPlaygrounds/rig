@@ -52,7 +52,7 @@ const CONSULTANT_PROMPT: &str = "You are a consultant: another agent asks for yo
 ///
 /// ```toml
 /// [consult]
-/// models = ["openai/gpt-5.1", "anthropic/claude-sonnet-4-5"]
+/// models = ["openai/gpt-5.1", "anthropic/claude-sonnet-4-6"]
 /// max_steps = 8
 /// timeout = 120
 /// ```
@@ -263,14 +263,18 @@ struct ConsultArgs {
     paths: Vec<String>,
 }
 
-/// What a consult is asked from: the asking agent's model, tools,
-/// conversation and directory.
-type Asker<'a> = (&'a ToolAccess, &'a Conversation, Option<&'a WorkDir>);
-
 /// What starting a consult reads.
 #[derive(bevy_ecs::system::SystemParam)]
 struct Start<'w, 's> {
-    askers: Query<'w, 's, Asker<'static>>,
+    askers: Query<
+        'w,
+        's,
+        (
+            &'static ToolAccess,
+            &'static Conversation,
+            Option<&'static WorkDir>,
+        ),
+    >,
     tools: Query<'w, 's, (&'static ToolDef, &'static Footprint)>,
     config: Res<'w, ConsultConfig>,
     root: Res<'w, ProjectRoot>,

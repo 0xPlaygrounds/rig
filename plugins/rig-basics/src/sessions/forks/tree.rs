@@ -9,6 +9,7 @@ use rig_core::message::Message;
 use rig_ecs::agent::AgentId;
 use rig_ecs::fork::{ForkBase, ForkedFrom};
 use rig_ecs::session_log::{Never, ReflectSaved};
+use rig_harness::pick::{PickItem, Picker};
 use rig_memory::{LogRecord, Stamp, fork::at_rest, summary_author, summary_in};
 use serde::{Deserialize, Serialize};
 
@@ -69,12 +70,9 @@ pub(super) struct Cut {
 #[derive(Clone)]
 pub(super) enum Selection {
     SwitchToExistingTip(Entity),
-    BranchAfter {
+    Branch {
         cut: Cut,
-    },
-    RewindUser {
-        cut: Cut,
-        draft: String,
+        draft: Option<String>,
     },
     NotAtBoundary {
         fallback_target: Cut,
@@ -86,8 +84,7 @@ impl Selection {
     pub fn source(&self) -> Entity {
         match self {
             Self::SwitchToExistingTip(entity) => *entity,
-            Self::BranchAfter { cut, .. }
-            | Self::RewindUser { cut, .. }
+            Self::Branch { cut, .. }
             | Self::NotAtBoundary {
                 fallback_target: cut,
                 ..
@@ -109,75 +106,66 @@ struct Rest {
     tip: Option<(MessageId, u64)>,
 }
 
-struct Replay {
-    versions: HashMap<MessageId, Vec<Version>>,
-}
-
-impl Replay {
-    fn new(snapshot: &Snapshot) -> Option<Self> {
-        let mut conversation = Conversation::new();
-        let mut versions = HashMap::<_, Vec<Version>>::new();
-        let mut rest = Rest::default();
-        for (stamp, record) in &snapshot.history {
-            let LogRecord::Change(change) = record else {
-                continue;
-            };
-            let (start, count) = match &change.change {
-                Change::Push { entries } => (conversation.messages().len(), entries.len()),
-                Change::Splice { from, with, .. } => (*from, with.len()),
-                Change::Reset { .. } => (0, usize::MAX),
-                _ => (0, 0),
-            };
-            let summary = summary_in(&change.change);
-            let before_summary = match &change.change {
-                Change::Splice { from, removed, .. } if summary.is_some() => {
-                    // The summary is shown after its archive, not after the retained tail.
-                    conversation
-                        .entries()
-                        .take(from.saturating_add(removed.len()))
-                        .rev()
-                        .find_map(|entry| versions.get(&entry.id)?.last()?.after)
-                        .unwrap_or_default()
-                }
-                _ => rest,
-            };
-            conversation.apply(change).ok()?;
-            for entry in conversation.entries().skip(start).take(count) {
-                let own = conversation.entry(entry.index)?;
-                let versions = versions.entry(entry.id).or_default();
-                if matches!(change.change, Change::Reset { .. })
-                    || versions.last().is_none_or(|last| last.entry != own)
-                {
-                    versions.push(Version {
-                        entry: own,
-                        seq: stamp.seq,
-                        before: if summary == Some(entry.id) {
-                            before_summary
-                        } else {
-                            rest
-                        },
-                        after: None,
-                    });
-                }
+fn replay(snapshot: &Snapshot) -> Option<HashMap<MessageId, Vec<Version>>> {
+    let mut conversation = Conversation::new();
+    let mut versions = HashMap::<_, Vec<Version>>::new();
+    let mut rest = Rest::default();
+    for (stamp, record) in &snapshot.history {
+        let LogRecord::Change(change) = record else {
+            continue;
+        };
+        let (start, count) = match &change.change {
+            Change::Push { entries } => (conversation.messages().len(), entries.len()),
+            Change::Splice { from, with, .. } => (*from, with.len()),
+            Change::Reset { .. } => (0, usize::MAX),
+            _ => (0, 0),
+        };
+        let summary = summary_in(&change.change);
+        let before_summary = match &change.change {
+            Change::Splice { from, removed, .. } if summary.is_some() => {
+                // The summary is shown after its archive, not after the retained tail.
+                conversation
+                    .entries()
+                    .take(from.saturating_add(removed.len()))
+                    .rev()
+                    .find_map(|entry| versions.get(&entry.id)?.last()?.after)
+                    .unwrap_or_default()
             }
-            if at_rest(&conversation) {
-                let tip = conversation.entries().next_back().and_then(|entry| {
-                    let version = versions.get_mut(&entry.id)?.last_mut()?;
-                    let at = Rest {
-                        seq: stamp.seq,
-                        tip: Some((entry.id, version.seq)),
-                    };
-                    version.after.get_or_insert(at);
-                    at.tip
-                });
-                rest = Rest {
+            _ => rest,
+        };
+        conversation.apply(change).ok()?;
+        for entry in conversation.entries().skip(start).take(count) {
+            let own = conversation.entry(entry.index)?;
+            let versions = versions.entry(entry.id).or_default();
+            if matches!(change.change, Change::Reset { .. })
+                || versions.last().is_none_or(|last| last.entry != own)
+            {
+                versions.push(Version {
+                    entry: own,
                     seq: stamp.seq,
-                    tip,
-                };
+                    before: if summary == Some(entry.id) {
+                        before_summary
+                    } else {
+                        rest
+                    },
+                    after: None,
+                });
             }
         }
-        Some(Self { versions })
+        if at_rest(&conversation) {
+            rest = Rest {
+                seq: stamp.seq,
+                tip: None,
+            };
+            if let Some(entry) = conversation.entries().next_back()
+                && let Some(version) = versions.get_mut(&entry.id).and_then(|v| v.last_mut())
+            {
+                rest.tip = Some((entry.id, version.seq));
+                version.after.get_or_insert(rest);
+            }
+        }
     }
+    Some(versions)
 }
 
 struct Node {
@@ -185,7 +173,8 @@ struct Node {
     children: Vec<usize>,
     key: NodeKey,
     entry: Entry,
-    action: Selection,
+    cut: Cut,
+    at_boundary: bool,
     target: Option<NodeKey>,
     origin_lineage: Lineage,
 }
@@ -194,16 +183,12 @@ pub(super) struct Tree {
     nodes: Vec<Node>,
     roots: Vec<usize>,
     tips: Vec<(Entity, Option<usize>)>,
-    active: Entity,
+    pub active: Entity,
 }
 
-pub(super) struct Row {
-    pub label: String,
-    pub preview: String,
-    pub parent: Option<usize>,
-    pub selected: bool,
-    pub node: Option<usize>,
-    pub tip: Option<Entity>,
+pub(super) enum Row {
+    Message(usize, String),
+    Tip(Entity),
 }
 
 fn same_prefix(source: &Snapshot, child: &Snapshot, base: &ForkBase) -> bool {
@@ -265,7 +250,7 @@ pub(super) fn project_tree(family: &[Snapshot], active: Entity) -> Tree {
     };
     let mut known = HashMap::<_, usize>::new();
     for branch in family {
-        let Some(replay) = Replay::new(branch) else {
+        let Some(replay) = replay(branch) else {
             continue;
         };
         let key = |id, seq| {
@@ -290,7 +275,7 @@ pub(super) fn project_tree(family: &[Snapshot], active: Entity) -> Tree {
         let mut parent = None;
         for entry in expanded(branch) {
             let Some(id) = entry.id else { continue };
-            let Some(versions) = replay.versions.get(&id) else {
+            let Some(versions) = replay.get(&id) else {
                 continue;
             };
             let newest = || versions.iter().rev();
@@ -311,33 +296,10 @@ pub(super) fn project_tree(family: &[Snapshot], active: Entity) -> Tree {
                 parent = Some(index);
                 continue;
             }
-            let cut = |at: Rest| Cut {
-                source: branch.entity,
-                lineage: branch.live.lineage(),
-                seq: at.seq,
-            };
-            let (action, target) = if is_user(&entry) {
-                let text =
-                    rig_core::conversation::Conversation::from_messages([(*entry.message).clone()]);
-                let draft = rig_harness::prelude::typed(&text, 0).unwrap_or_default();
-                (
-                    Selection::RewindUser {
-                        cut: cut(version.before),
-                        draft,
-                    },
-                    version.before,
-                )
-            } else if let Some(after) = version.after {
-                (Selection::BranchAfter { cut: cut(after) }, after)
-            } else {
-                (
-                    Selection::NotAtBoundary {
-                        fallback_target: cut(version.before),
-                        notice: "Not a turn boundary; branched at the preceding resting point.",
-                    },
-                    version.before,
-                )
-            };
+            let target = version
+                .after
+                .filter(|_| !is_user(&entry))
+                .unwrap_or(version.before);
             let index = tree.nodes.len();
             let origin_lineage = by_id
                 .get(&node_key.origin.0)
@@ -347,7 +309,12 @@ pub(super) fn project_tree(family: &[Snapshot], active: Entity) -> Tree {
                 children: Vec::new(),
                 key: node_key,
                 entry,
-                action,
+                cut: Cut {
+                    source: branch.entity,
+                    lineage: branch.live.lineage(),
+                    seq: target.seq,
+                },
+                at_boundary: version.after.is_some(),
                 target: target.tip.map(|(id, seq)| key(id, seq)),
                 origin_lineage,
             });
@@ -385,13 +352,28 @@ impl Tree {
 
     pub fn resolve_selection(&self, index: usize, existing: bool) -> Option<Selection> {
         let node = self.nodes.get(index)?;
+        let cut = node.cut;
+        if is_user(&node.entry) {
+            let text = Conversation::from_messages([node.entry.message.clone()]);
+            let draft = rig_harness::prelude::typed(&text, 0).unwrap_or_default();
+            return Some(Selection::Branch {
+                cut,
+                draft: Some(draft),
+            });
+        }
         if existing
-            && !is_user(&node.entry)
             && let Some((entity, _)) = self.tips.iter().find(|(_, leaf)| *leaf == Some(index))
         {
             return Some(Selection::SwitchToExistingTip(*entity));
         }
-        Some(node.action.clone())
+        Some(if node.at_boundary {
+            Selection::Branch { cut, draft: None }
+        } else {
+            Selection::NotAtBoundary {
+                fallback_target: cut,
+                notice: "Not a turn boundary; branched at the preceding resting point.",
+            }
+        })
     }
 
     fn leaf(&self, entity: Entity) -> Option<usize> {
@@ -436,13 +418,33 @@ impl Tree {
             .collect()
     }
 
-    pub fn rows(
+    pub fn rows<'a>(
         &self,
+        picker: &mut Picker,
+        agent: impl Fn(Entity) -> Option<&'a AgentId>,
         filter: TreeFilter,
         label: impl Fn(&NodeKey, Lineage) -> Option<String>,
     ) -> Vec<Row> {
         let active: HashSet<_> = self.path(self.leaf(self.active)).collect();
         let mut rows = Vec::new();
+        let tip_item = |tip, parent, picker: &mut Picker| {
+            let marker = if tip == self.active {
+                picker.selected = picker.items.len();
+                "● current"
+            } else {
+                "○"
+            };
+            let label = match agent(tip) {
+                Some(id) => format!("{marker} branch tip · {}", id.short()),
+                None => format!("{marker} branch tip"),
+            };
+            picker.items.push(PickItem {
+                label,
+                parent,
+                ..Default::default()
+            });
+            Row::Tip(tip)
+        };
         let mut pending: Vec<_> = self
             .roots
             .iter()
@@ -501,17 +503,15 @@ impl Tree {
                 if node.children.len() > 1 {
                     owner = Some(rows.len());
                 }
-                rows.push(Row {
+                picker.items.push(PickItem {
                     label: format!(
                         "{gutter}{connector}{marker} {role} {}{bookmark} {excerpt}",
                         node.key.id
                     ),
-                    preview: text,
                     parent,
-                    selected: false,
-                    node: Some(index),
-                    tip: None,
+                    ..Default::default()
                 });
+                rows.push(Row::Message(index, text));
             }
             let split = node.children.len() > 1;
             for (at, &child) in node.children.iter().enumerate().rev() {
@@ -531,31 +531,18 @@ impl Tree {
                 };
                 pending.push((child, owner, gutter, connector));
             }
-            for (tip, leaf) in &self.tips {
-                if *leaf == Some(index) {
-                    rows.push(Self::tip_row(*tip, owner, self.active));
+            for &(tip, leaf) in &self.tips {
+                if leaf == Some(index) {
+                    rows.push(tip_item(tip, owner, picker));
                 }
             }
         }
-        rows.extend(
-            self.tips
-                .iter()
-                .filter(|(_, leaf)| leaf.is_none())
-                .map(|(tip, _)| Self::tip_row(*tip, None, self.active)),
-        );
-        rows
-    }
-
-    fn tip_row(tip: Entity, parent: Option<usize>, active: Entity) -> Row {
-        let marker = if tip == active { "● current" } else { "○" };
-        Row {
-            label: format!("{marker} branch tip"),
-            preview: String::new(),
-            parent,
-            selected: tip == active,
-            node: None,
-            tip: Some(tip),
+        for &(tip, leaf) in &self.tips {
+            if leaf.is_none() {
+                rows.push(tip_item(tip, None, picker));
+            }
         }
+        rows
     }
 }
 

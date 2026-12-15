@@ -151,9 +151,7 @@ impl Transport<Local<Embedding>> for Fastembed {
                 })
                 .map_err(|err| ProviderError::Provider(err.to_string()));
             // A failed embed fails the reply, as a transport failure does.
-            Ok(Opened::new(futures::stream::iter(
-                [embedded.map(Step::End)],
-            )))
+            Ok(Opened::once(embedded.map(Step::End)))
         })
     }
 }

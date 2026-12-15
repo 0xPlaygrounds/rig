@@ -3,10 +3,10 @@
 //! ```no_run
 //! use rig_core::DynModel;
 //! use rig_core::operation::Transcription;
-//! use rig_core::transcription::TranscriptionRequestBuilder;
+//! use rig_core::transcription::TranscriptionRequest;
 //!
 //! # async fn example(model: DynModel<Transcription>) -> Result<(), Box<dyn std::error::Error>> {
-//! let request = TranscriptionRequestBuilder::from_file("audio.wav")?.build();
+//! let request = TranscriptionRequest::from_file("audio.wav")?;
 //! let response = model.call(request).await?;
 //! # let _ = response;
 //! # Ok(())
@@ -78,23 +78,29 @@ impl From<WhisperLanguage> for String {
     }
 }
 
+/// Canonical filename extension, MIME type, and MIME aliases.
+pub(crate) const AUDIO_CONTAINERS: [(&str, &str, &[&str]); 7] = [
+    ("wav", "audio/wav", &["audio/wave", "audio/x-wav"]),
+    ("webm", "audio/webm", &[]),
+    ("mp3", "audio/mpeg", &["audio/mp3"]),
+    ("ogg", "audio/ogg", &["audio/opus"]),
+    ("flac", "audio/flac", &["audio/x-flac"]),
+    ("m4a", "audio/mp4", &["audio/m4a", "audio/x-m4a"]),
+    ("aac", "audio/aac", &[]),
+];
+
 /// Infer an audio container MIME type from a filename's extension, if known.
 #[must_use]
 pub fn infer_audio_mime(filename: &str) -> Option<&'static str> {
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("wav") => Some("audio/wav"),
-        Some("webm") => Some("audio/webm"),
-        Some("mp3") => Some("audio/mpeg"),
-        Some("ogg" | "oga" | "opus") => Some("audio/ogg"),
-        Some("flac") => Some("audio/flac"),
-        Some("m4a" | "mp4") => Some("audio/mp4"),
-        Some("aac") => Some("audio/aac"),
-        _ => None,
-    }
+    let ext = Path::new(filename).extension()?.to_str()?;
+    let ext = match ext {
+        s if s.eq_ignore_ascii_case("oga") || s.eq_ignore_ascii_case("opus") => "ogg",
+        s if s.eq_ignore_ascii_case("mp4") => "m4a",
+        other => other,
+    };
+    AUDIO_CONTAINERS
+        .into_iter()
+        .find_map(|(format, mime, _)| ext.eq_ignore_ascii_case(format).then_some(mime))
 }
 
 /// Transcript and normalized provider metadata, with provider-specific data
@@ -102,10 +108,10 @@ pub fn infer_audio_mime(filename: &str) -> Option<&'static str> {
 ///
 /// Timings and speaker labels are filled only when the provider returned
 /// them, which usually takes a provider option passed through
-/// [`TranscriptionRequestBuilder::additional_params`], such as
+/// [`TranscriptionRequest::additional_params`], such as
 /// `{"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"]}`
 /// on OpenAI-compatible endpoints.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TranscriptionResponse {
     /// The transcribed text.
     pub text: String,
@@ -156,17 +162,7 @@ impl TranscriptionResponse {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            usage: Usage::default(),
-            provider: String::new(),
-            model: None,
-            response_id: None,
-            provider_request_id: None,
-            language: None,
-            duration: None,
-            confidence: None,
-            segments: Vec::new(),
-            words: Vec::new(),
-            raw: serde_json::Value::Null,
+            ..Self::default()
         }
     }
 }
@@ -230,23 +226,17 @@ const DEFAULT_FILENAME: &str = "file";
 
 /// Builds a transcription request over the supplied audio. The audio is not
 /// validated for format or nonemptiness.
-pub struct TranscriptionRequestBuilder {
-    request: TranscriptionRequest,
-}
-
-impl TranscriptionRequestBuilder {
+impl TranscriptionRequest {
     /// A request over `data`, named `"file"` until [`Self::filename`] names it.
     pub fn new(data: Vec<u8>) -> Self {
         Self {
-            request: TranscriptionRequest {
-                data,
-                filename: DEFAULT_FILENAME.to_owned(),
-                content_type: None,
-                language: None,
-                prompt: None,
-                temperature: None,
-                additional_params: None,
-            },
+            data,
+            filename: DEFAULT_FILENAME.to_owned(),
+            content_type: None,
+            language: None,
+            prompt: None,
+            temperature: None,
+            additional_params: None,
         }
     }
 
@@ -262,7 +252,7 @@ impl TranscriptionRequestBuilder {
 
     /// Names the audio file; `None` restores the default name.
     pub fn filename(mut self, filename: impl Into<Option<String>>) -> Self {
-        self.request.filename = filename
+        self.filename = filename
             .into()
             .unwrap_or_else(|| DEFAULT_FILENAME.to_owned());
         self
@@ -271,39 +261,34 @@ impl TranscriptionRequestBuilder {
     /// Sets the audio container MIME type (for example `"audio/wav"` or
     /// `"audio/webm"`).
     pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
-        self.request.content_type = Some(content_type.into());
+        self.content_type = Some(content_type.into());
         self
     }
 
     /// Sets the language hint (accepts a [`WhisperLanguage`] or ISO-639 code).
     pub fn language(mut self, language: impl Into<String>) -> Self {
-        self.request.language = Some(language.into());
+        self.language = Some(language.into());
         self
     }
 
     /// Sets the prompt sent with the audio.
     pub fn prompt(mut self, prompt: String) -> Self {
-        self.request.prompt = Some(prompt);
+        self.prompt = Some(prompt);
         self
     }
 
     /// Sets the sampling temperature.
     pub fn temperature(mut self, temperature: f64) -> Self {
-        self.request.temperature = Some(temperature);
+        self.temperature = Some(temperature);
         self
     }
 
     /// Merges provider-specific parameters over earlier ones, key by key for
     /// JSON objects; `None` clears existing parameters.
     pub fn additional_params(mut self, params: impl Into<Option<serde_json::Value>>) -> Self {
-        self.request.additional_params =
-            json_utils::merge_params(self.request.additional_params.take(), params.into());
+        self.additional_params =
+            json_utils::merge_params(self.additional_params.take(), params.into());
         self
-    }
-
-    /// Builds the transcription request.
-    pub fn build(self) -> TranscriptionRequest {
-        self.request
     }
 }
 

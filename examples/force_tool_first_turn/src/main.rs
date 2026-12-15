@@ -1,6 +1,6 @@
 //! Forces a tool call on the first turn only.
 //!
-//! A [`RequestPatch`] returned with [`CompletionCallAction::patch`] applies to one
+//! A [`RequestPatch`] returned with [`HookAction::Apply`] applies to one
 //! turn, and the [`CompletionCallEvent`] fires on every turn. Patching
 //! `tool_choice = Required` unconditionally forces a tool on every turn, so the run
 //! never answers and fails with [`PromptError::MaxTurns`]. Gating the patch on
@@ -10,7 +10,7 @@
 //! Requires `OPENAI_API_KEY`.
 
 use anyhow::Result;
-use rig::agent::{AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, RequestPatch};
+use rig::agent::{AgentHook, CompletionCallEvent, HookAction, HookContext, RequestPatch};
 use rig::completion::PromptError;
 use rig::message::ToolChoice;
 use rig::prelude::*;
@@ -82,8 +82,8 @@ impl AgentHook for ForceToolEveryTurn {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        CompletionCallAction::patch(RequestPatch::new().tool_choice(ToolChoice::Required))
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(RequestPatch::new().tool_choice(ToolChoice::Required))
     }
 }
 
@@ -99,11 +99,11 @@ impl AgentHook for ForceToolOnFirstTurn {
         &self,
         ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if ctx.turn() == 1 {
-            CompletionCallAction::patch(RequestPatch::new().tool_choice(ToolChoice::Required))
+            HookAction::Apply(RequestPatch::new().tool_choice(ToolChoice::Required))
         } else {
-            CompletionCallAction::continue_run()
+            HookAction::Continue
         }
     }
 }

@@ -17,8 +17,6 @@ use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_famil
 
 use super::wire::Messages;
 
-type Policy = OptionPolicy<Messages>;
-
 /// The models fast mode runs on.
 const FAST_MODELS: &[&str] = &[
     super::completion::CLAUDE_FABLE_5_2,
@@ -98,22 +96,15 @@ fn claude_reasoning(
         Reasoning::Effort(Effort::Minimal) => {
             Mapping::unsupported("Claude has no `minimal` effort level")
         }
-        Reasoning::Effort(effort) => match spec {
-            Some(spec) if spec.reasoning.levels().is_some_and(<[Effort]>::is_empty) => {
+        Reasoning::Effort(effort) => match support.and_then(|support| support.levels()) {
+            Some([]) => {
                 Mapping::unsupported("this model takes a thinking budget, not an effort level")
             }
-            Some(spec)
-                if spec
-                    .reasoning
-                    .levels()
-                    .is_some_and(|levels| !levels.contains(effort)) =>
-            {
-                Mapping::unsupported(format!(
-                    "this model has no `{}` effort level",
-                    effort.as_str()
-                ))
-            }
-            Some(spec) if !spec.compat.adaptive_thinking => {
+            Some(levels) if !levels.contains(effort) => Mapping::unsupported(format!(
+                "this model has no `{}` effort level",
+                effort.as_str()
+            )),
+            _ if spec.is_some_and(|spec| !spec.compat.adaptive_thinking) => {
                 Mapping::Send(json!({"output_config": {"effort": effort.as_str()}}))
             }
             _ => Mapping::Send(json!({
@@ -162,13 +153,12 @@ fn claude_top_p(
 
 /// `parallel_tool_calls` on the Messages API: `false` sets
 /// `disable_parallel_tool_use` on the request's tool choice, the default
-/// `auto` when it names none. `has_tools` counts the request's tools and the
-/// raw `additional_params.tools` the base appends to them.
-fn parallel_tool_calls(request: &CompletionRequest, has_tools: bool, parallel: bool) -> Mapping {
+/// `auto` when it names none. Count raw tools as well as declared functions.
+fn parallel_tool_calls(request: &CompletionRequest, parallel: bool) -> Mapping {
     if parallel {
         return Mapping::Omit("parallel tool use is the default");
     }
-    if !has_tools {
+    if !declares_tools(request) {
         return Mapping::Omit("the request declares no tools to call in parallel");
     }
     match &request.tool_choice {
@@ -189,18 +179,18 @@ fn stop_sequences(stop: &[String]) -> Mapping {
 
 // Each Messages-format dialect's option policy, which its
 // `Quirks::option_policy` names.
-pub(super) static ANTHROPIC: Policy = OptionPolicy(anthropic);
-pub(super) static MINIMAX: Policy = OptionPolicy(|wire, request, fields| {
+pub(super) static ANTHROPIC: OptionPolicy<Messages> = OptionPolicy(anthropic);
+pub(super) static MINIMAX: OptionPolicy<Messages> = OptionPolicy(|wire, request, fields| {
     minimax(request.model.as_deref().unwrap_or(&wire.model), fields)
 });
-pub(super) static XIAOMIMIMO: Policy =
-    OptionPolicy(|_, request, fields| xiaomimimo(request, declares_tools(request), fields));
-pub(super) static OLLAMA: Policy = OptionPolicy(|_, _, fields| ollama(fields));
-pub(super) static IMPLICIT_CACHE: Policy =
+pub(super) static XIAOMIMIMO: OptionPolicy<Messages> =
+    OptionPolicy(|_, request, fields| xiaomimimo(request, fields));
+pub(super) static OLLAMA: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| ollama(fields));
+pub(super) static IMPLICIT_CACHE: OptionPolicy<Messages> =
     OptionPolicy(|_, _, fields| implicit_cache_gateway(fields));
 /// A gateway's: no option mapping is known, so every option set but
 /// `cache_key` is refused, and `cache_key` is omitted from the request body.
-pub(super) static GATEWAY: Policy = OptionPolicy(|_, _, fields| {
+pub(super) static GATEWAY: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| {
     crate::providers::internal::refuse_all(
         fields,
         "no option mapping is known for this Messages-format provider",
@@ -210,14 +200,11 @@ pub(super) static GATEWAY: Policy = OptionPolicy(|_, _, fields| {
 /// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).
 fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
     let model = request.model.as_deref().unwrap_or(&wire.model);
-    let max_tokens = wire.max_tokens(request, model);
-    // Not `options::param`, which calls `map_options`.
-    let has_tools = declares_tools(request);
     let spec = super::completion::spec(&wire.facts, model);
     let places = wire.prompt_caching || wire.static_prefix_cache_ttl.is_some();
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| {
-            claude_reasoning(spec, reasoning, max_tokens)
+            claude_reasoning(spec, reasoning, wire.max_tokens(request, model))
         }),
         cache: Mapping::of(fields.cache, |cache| match cache {
             CacheRetention::None if places => Mapping::unsupported(
@@ -243,18 +230,14 @@ fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<
             ),
             ServiceTier::Flex => Mapping::unsupported("Anthropic has no flex tier"),
         }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("Anthropic has no verbosity setting")
-        }),
+        verbosity: Mapping::refuse(fields.verbosity, "Anthropic has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| {
-            parallel_tool_calls(request, has_tools, parallel)
+            parallel_tool_calls(request, parallel)
         }),
         top_p: Mapping::of(fields.top_p, |top_p| {
             claude_top_p(spec, fields.reasoning, top_p, request.temperature.is_some())
         }),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("Anthropic has no seed parameter")
-        }),
+        seed: Mapping::refuse(fields.seed, "Anthropic has no seed parameter"),
         stop: Mapping::of_stop(fields.stop, stop_sequences),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
@@ -296,17 +279,13 @@ fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
                 Mapping::unsupported("MiniMax takes only the standard and priority tiers")
             }
         }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("MiniMax has no verbosity setting")
-        }),
+        verbosity: Mapping::refuse(fields.verbosity, "MiniMax has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| match parallel {
             true => Mapping::Omit("parallel tool use is the default"),
             false => Mapping::unsupported("unverified for minimax"),
         }),
         top_p: Mapping::of(fields.top_p, |top_p| Mapping::Send(json!({"top_p": top_p}))),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("MiniMax has no seed parameter")
-        }),
+        seed: Mapping::refuse(fields.seed, "MiniMax has no seed parameter"),
         stop: Mapping::of_stop(fields.stop, |_| {
             Mapping::unsupported("MiniMax documents `stop_sequences` as ignored")
         }),
@@ -315,7 +294,7 @@ fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
 }
 
 /// Xiaomi MiMo's Messages endpoint: thinking on or off, implicit caching.
-fn xiaomimimo(request: &CompletionRequest, has_tools: bool, fields: OptionFields<'_>) -> OptionMap {
+fn xiaomimimo(request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
             Reasoning::Off => Mapping::Send(json!({"thinking": {"type": "disabled"}})),
@@ -323,14 +302,10 @@ fn xiaomimimo(request: &CompletionRequest, has_tools: bool, fields: OptionFields
         }),
         cache: Mapping::of(fields.cache, implicit_cache),
         cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-        service_tier: Mapping::of(fields.service_tier, |_| {
-            Mapping::unsupported("unverified for xiaomimimo")
-        }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("unverified for xiaomimimo")
-        }),
+        service_tier: Mapping::refuse(fields.service_tier, "unverified for xiaomimimo"),
+        verbosity: Mapping::refuse(fields.verbosity, "unverified for xiaomimimo"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| {
-            parallel_tool_calls(request, has_tools, parallel)
+            parallel_tool_calls(request, parallel)
         }),
         top_p: Mapping::of(fields.top_p, |top_p| {
             if (0.01..=1.0).contains(&top_p) {
@@ -339,9 +314,7 @@ fn xiaomimimo(request: &CompletionRequest, has_tools: bool, fields: OptionFields
                 Mapping::unsupported("MiMo takes `top_p` from 0.01 to 1.0")
             }
         }),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("unverified for xiaomimimo")
-        }),
+        seed: Mapping::refuse(fields.seed, "unverified for xiaomimimo"),
         stop: Mapping::of_stop(fields.stop, stop_sequences),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
@@ -371,13 +344,11 @@ fn ollama(fields: OptionFields<'_>) -> OptionMap {
             }
         }),
         cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported(UNSUPPORTED)
-        }),
+        service_tier: Mapping::refuse(fields.service_tier, UNSUPPORTED),
+        verbosity: Mapping::refuse(fields.verbosity, UNSUPPORTED),
+        parallel_tool_calls: Mapping::refuse(fields.parallel_tool_calls, UNSUPPORTED),
         top_p: Mapping::of(fields.top_p, |top_p| Mapping::Send(json!({"top_p": top_p}))),
-        seed: Mapping::of(fields.seed, |_| Mapping::unsupported(UNSUPPORTED)),
+        seed: Mapping::refuse(fields.seed, UNSUPPORTED),
         stop: Mapping::of_stop(fields.stop, stop_sequences),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
@@ -401,17 +372,17 @@ fn implicit_cache(cache: &CacheRetention) -> Mapping {
 fn implicit_cache_gateway(fields: OptionFields<'_>) -> OptionMap {
     const UNVERIFIED: &str = "unverified for this Messages-format provider";
     OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |_| Mapping::unsupported(UNVERIFIED)),
+        reasoning: Mapping::refuse(fields.reasoning, UNVERIFIED),
         cache: Mapping::of(fields.cache, implicit_cache),
         cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNVERIFIED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNVERIFIED)),
+        service_tier: Mapping::refuse(fields.service_tier, UNVERIFIED),
+        verbosity: Mapping::refuse(fields.verbosity, UNVERIFIED),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| match parallel {
             true => Mapping::Omit("parallel tool use is the default"),
             false => Mapping::unsupported(UNVERIFIED),
         }),
-        top_p: Mapping::of(fields.top_p, |_| Mapping::unsupported(UNVERIFIED)),
-        seed: Mapping::of(fields.seed, |_| Mapping::unsupported(UNVERIFIED)),
+        top_p: Mapping::refuse(fields.top_p, UNVERIFIED),
+        seed: Mapping::refuse(fields.seed, UNVERIFIED),
         stop: Mapping::of_stop(fields.stop, |_| Mapping::unsupported(UNVERIFIED)),
         cache_key: Mapping::unrouted(fields.cache_key),
     }

@@ -7,13 +7,16 @@
 //! append. Every other field keeps its last non-null value, and a field that
 //! only ever arrived as `null` stays `null`, as the unary body states it.
 
-use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use super::{CallKind, ChatEvent, REASONING_DETAIL_KEYS, merge_details};
-use crate::json_utils::{ObjectCompleteness, remove_preserving_order};
-use crate::wire::document::{Reassemble, keep};
+use super::{
+    CallDelta, ChatEvent, REASONING_DETAIL_KEYS, complete, merge_details, opaque_call, stated_id,
+    wire_index,
+};
+use crate::json_utils::{Lenient, ObjectCompleteness, remove_preserving_order};
+use crate::wire::document::{Reassemble, keep, slot};
 
 /// The unary document's tag.
 const OBJECT: &str = "chat.completion";
@@ -35,16 +38,15 @@ pub struct ChatCompletion {
     /// Top-level fields, in arrival order. `choices` holds its place and is
     /// filled at the finish.
     envelope: Map<String, Value>,
-    /// Each choice in arrival order.
-    choices: Vec<Choice>,
+    /// Interleaved choices in unary order, even for sparse indices.
+    choices: BTreeMap<u64, Choice>,
     /// Whether a bare string answered.
     bare: bool,
 }
 
 /// One choice being rebuilt.
+#[derive(Default)]
 struct Choice {
-    /// Its `index` in the reply.
-    index: u64,
     fields: Map<String, Value>,
     /// Whether its last frame carried the whole message, so the choice is
     /// kept as sent.
@@ -63,8 +65,9 @@ impl ChatCompletion {
                         self.envelope
                             .insert("choices".to_owned(), Value::Array(Vec::new()));
                     }
-                    for choice in value.as_array().into_iter().flatten() {
-                        self.choice(choice);
+                    for chunk in value.as_array().into_iter().flatten() {
+                        let index = wire_index(chunk).unwrap_or_default();
+                        self.choices.entry(index).or_default().absorb(chunk);
                     }
                 }
                 // Per-chunk padding against size side channels (OpenAI's
@@ -80,50 +83,39 @@ impl ChatCompletion {
             }
         }
     }
+}
 
-    /// One choice of a frame: its `delta` into the message, or its whole
-    /// `message` in place of it, and its other fields kept.
-    fn choice(&mut self, chunk: &Value) {
-        let index = chunk.get("index").and_then(Value::as_u64).unwrap_or(0);
-        let position = self.choices.iter().position(|choice| choice.index == index);
-        let choice = match position.and_then(|position| self.choices.get_mut(position)) {
-            Some(choice) => choice,
-            None => {
-                self.choices.push(Choice {
-                    index,
-                    fields: Map::new(),
-                    whole: false,
-                    call_completeness: Vec::new(),
-                });
-                match self.choices.last_mut() {
-                    Some(choice) => choice,
-                    None => return,
-                }
-            }
-        };
+impl Choice {
+    fn absorb(&mut self, chunk: &Value) {
         // A choice that carries its whole message (a whole reply, or a
         // dialect that streams the message so far beside each delta) is
         // kept as sent.
-        choice.whole = chunk.get("message").is_some();
-        let fields = &mut choice.fields;
+        self.whole = chunk.get("message").is_some();
+        let fields = &mut self.fields;
         for (key, value) in chunk.as_object().into_iter().flatten() {
             match (key.as_str(), value) {
                 ("message", _) => {
                     fields.insert(key.clone(), value.clone());
                 }
-                ("delta", Value::Object(delta)) if !choice.whole => {
-                    if !fields.contains_key("message") {
-                        fields.insert("message".to_owned(), Value::Object(Map::new()));
-                    }
-                    if let Some(Value::Object(message)) = fields.get_mut("message") {
-                        merge_delta(message, delta, &mut choice.call_completeness);
+                ("delta", Value::Object(delta)) if !self.whole => {
+                    if let Some(message) = object_field(fields, "message") {
+                        merge_delta(message, delta, &mut self.call_completeness);
                     }
                 }
-                ("delta", _) if !choice.whole => {}
-                ("logprobs", _) if !choice.whole => merge_logprobs(fields, value),
+                ("delta", _) if !self.whole => {}
+                ("logprobs", _) if !self.whole => merge_logprobs(fields, value),
                 _ => keep(fields, key, value),
             }
         }
+    }
+
+    fn finish(mut self) -> Value {
+        if !self.whole
+            && let Some(Value::Object(message)) = self.fields.get_mut("message")
+        {
+            finish_message(message);
+        }
+        Value::Object(self.fields)
     }
 }
 
@@ -141,55 +133,56 @@ impl Reassemble<ChatEvent> for ChatCompletion {
     }
 
     fn finish(self) -> Value {
-        let Self {
-            mut envelope,
-            mut choices,
-            bare,
-            ..
-        } = self;
-        if bare || envelope.is_empty() {
+        let mut envelope = self.envelope;
+        if self.bare || envelope.is_empty() {
             return Value::Null;
         }
-        if envelope.contains_key("choices") {
-            // A unary body lists its choices in `index` order; a stream
-            // interleaves them.
-            choices.sort_by_key(|choice| choice.index);
-            let choices = choices
-                .into_iter()
-                .map(|mut choice| {
-                    if let (false, Some(Value::Object(message))) =
-                        (choice.whole, choice.fields.get_mut("message"))
-                    {
-                        finish_message(message);
-                    }
-                    Value::Object(choice.fields)
-                })
-                .collect();
-            envelope.insert("choices".to_owned(), Value::Array(choices));
+        if let Some(choices) = envelope.get_mut("choices") {
+            *choices = Value::Array(self.choices.into_values().map(Choice::finish).collect());
         }
         Value::Object(envelope)
     }
 }
 
-/// Append `fragment` to the text at `key`; a `null` there starts it.
+/// Initialize absent objects without displacing a previously stated non-object.
+fn object_field<'a>(
+    map: &'a mut Map<String, Value>,
+    key: &str,
+) -> Option<&'a mut Map<String, Value>> {
+    if !map.contains_key(key) {
+        map.insert(key.to_owned(), Value::Object(Map::new()));
+    }
+    map.get_mut(key)?.as_object_mut()
+}
+
 fn append_text(map: &mut Map<String, Value>, key: &str, fragment: &str) {
-    match map.get_mut(key) {
-        Some(Value::String(text)) => text.push_str(fragment),
-        _ => {
-            map.insert(key.to_owned(), Value::from(fragment));
-        }
+    if let Some(Value::String(text)) = slot(map, key, Value::String) {
+        text.push_str(fragment);
     }
 }
 
-/// Fold `part` into `map`: the strings at `appended` keys append, and the
-/// other fields are kept.
-fn merge_appending(map: &mut Map<String, Value>, part: &Map<String, Value>, appended: &[&str]) {
+fn append_list(map: &mut Map<String, Value>, key: &str, value: &Value) {
+    match (map.get_mut(key), value) {
+        (Some(Value::Array(entries)), Value::Array(more)) => entries.extend(more.iter().cloned()),
+        _ => keep(map, key, value),
+    }
+}
+
+fn merge_appending(
+    map: &mut Map<String, Value>,
+    key: &str,
+    part: &Map<String, Value>,
+    appended: &[&str],
+) {
+    let Some(merged) = object_field(map, key) else {
+        return;
+    };
     for (key, value) in part {
         match value {
             Value::String(fragment) if appended.contains(&key.as_str()) => {
-                append_text(map, key, fragment);
+                append_text(merged, key, fragment)
             }
-            _ => keep(map, key, value),
+            _ => keep(merged, key, value),
         }
     }
 }
@@ -211,27 +204,19 @@ fn merge_delta(
                 }
             }
             (reasoning, Value::Array(details)) if REASONING_DETAIL_KEYS.contains(&reasoning) => {
-                merge_details(message, reasoning, details.clone());
+                merge_details(message, reasoning, details);
             }
-            (list, Value::Array(entries)) if APPENDED_LISTS.contains(&list) => {
-                match message.get_mut(key) {
-                    Some(Value::Array(merged)) => merged.extend(entries.iter().cloned()),
-                    _ => {
-                        message.insert(key.clone(), value.clone());
-                    }
-                }
-            }
+            (list, _) if APPENDED_LISTS.contains(&list) => append_list(message, key, value),
             ("audio", Value::Object(audio)) => {
-                if !message.contains_key("audio") {
-                    message.insert("audio".to_owned(), Value::Object(Map::new()));
-                }
-                if let Some(Value::Object(merged)) = message.get_mut("audio") {
-                    merge_appending(merged, audio, &["data", "transcript"]);
-                }
+                merge_appending(message, key, audio, &["data", "transcript"]);
             }
             _ => keep(message, key, value),
         }
     }
+}
+
+fn arguments(call: &Value) -> Option<&str> {
+    call.at("/function/arguments").and_then(Value::as_str)
 }
 
 /// Fold one tool-call fragment into the call it continues, told apart as
@@ -247,64 +232,45 @@ fn merge_call(
     fragment: &Value,
     call_completeness: &mut Vec<ObjectCompleteness>,
 ) {
-    let Value::Object(fragment) = fragment else {
+    let Some(fields) = fragment.as_object() else {
         return;
     };
     if !matches!(message.get("tool_calls"), Some(Value::Array(_))) {
-        message.insert("tool_calls".to_owned(), Value::Array(Vec::new()));
         call_completeness.clear();
     }
-    let Some(Value::Array(calls)) = message.get_mut("tool_calls") else {
+    let Some(Value::Array(calls)) = slot(message, "tool_calls", Value::Array) else {
         return;
     };
     if call_completeness.len() < calls.len() {
         call_completeness.resize(calls.len(), ObjectCompleteness::default());
     }
-    let index = fragment.get("index").and_then(Value::as_u64);
-    let id = stated_id(fragment);
-    let named = |part: &str| {
-        fragment
-            .get(part)
-            .and_then(|part| part.get("name"))
-            .and_then(Value::as_str)
-            .is_some_and(|name| !name.is_empty())
-    };
-    let names = named("function") || named("custom");
-    let position = match index {
-        Some(index) => calls
+    let index = wire_index(fragment);
+    let delta = CallDelta::read(fragment);
+    let id = delta.id.as_deref();
+    let position = match (index, id) {
+        (Some(index), _) => calls
             .iter()
-            .rposition(|call| call.get("index").and_then(Value::as_u64) == Some(index))
-            .filter(|&position| {
-                calls.get(position).is_none_or(|held| {
-                    let replaced = id.as_deref().is_some_and(|id| {
-                        held.as_object()
-                            .and_then(stated_id)
-                            .is_some_and(|held| held.as_ref() != id)
-                    });
+            .rposition(|call| wire_index(call) == Some(index))
+            .filter(|&pos| {
+                calls.get(pos).is_some_and(|held| {
+                    let replaced =
+                        id.is_some_and(|id| stated_id(held).is_some_and(|held| held != id));
                     !(replaced
-                        && (arguments_complete(held, call_completeness.get(position)) || names))
+                        && (delta.named || complete(call_completeness.get(pos), arguments(held))))
                 })
             }),
-        None => match id.as_deref() {
-            Some(id) => calls
-                .iter()
-                .rposition(|call| call.as_object().and_then(stated_id).as_deref() == Some(id)),
-            None => {
-                let starts = names
-                    || fragment
-                        .get("function")
-                        .and_then(|function| function.get("arguments"))
-                        .map(crate::json_utils::value_to_json_cow)
-                        .is_some_and(|arguments| !arguments.is_empty());
-                calls.len().checked_sub(1).filter(|&last| {
-                    calls.get(last).is_some_and(|latest| {
-                        CallKind::of(latest) == CallKind::Unknown
-                            || !arguments_complete(latest, call_completeness.get(last))
-                            || !starts
-                    })
-                })
-            }
-        },
+        (None, Some(id)) => calls
+            .iter()
+            .rposition(|call| stated_id(call).as_deref() == Some(id)),
+        (None, None) => calls.len().checked_sub(1).filter(|&pos| {
+            calls.get(pos).is_some_and(|held| {
+                delta.continues(
+                    opaque_call(held),
+                    call_completeness.get(pos),
+                    arguments(held),
+                )
+            })
+        }),
     };
     let position = position.unwrap_or_else(|| {
         let mut call = Map::new();
@@ -318,57 +284,26 @@ fn merge_call(
     let Some(Value::Object(call)) = calls.get_mut(position) else {
         return;
     };
-    for (key, value) in fragment {
+    for (key, value) in fields {
         match (key.as_str(), value) {
             ("index", _) => {}
             ("function" | "custom", Value::Object(function)) => {
-                if !call.contains_key(key.as_str()) {
-                    call.insert(key.clone(), Value::Object(Map::new()));
-                }
-                if let Some(Value::Object(merged)) = call.get_mut(key.as_str()) {
-                    merge_appending(merged, function, &["arguments", "input"]);
-                }
+                merge_appending(call, key, function, &["arguments", "input"]);
                 if key == "function"
                     && let Some(tracker) = call_completeness.get_mut(position)
-                    && let Some(arg_val) = function.get("arguments")
+                    && let Some(arg_val) = delta.arguments
                 {
-                    match arg_val {
-                        Value::String(more) => tracker.push(more),
-                        _ => {
-                            let full = call
-                                .get("function")
-                                .and_then(|f| f.get("arguments"))
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            tracker.reset(full);
-                        }
+                    if let Some(more) = arg_val.as_str() {
+                        tracker.push(more);
+                    } else {
+                        let held = call.get("function").and_then(|f| f.str("arguments"));
+                        tracker.reset(held.unwrap_or_default());
                     }
                 }
             }
             _ => keep(call, key, value),
         }
     }
-}
-
-/// The id a fragment or a rebuilt call states, as the decoder reads it:
-/// some providers send `""` or `"null"` for a call they gave no id.
-pub(super) fn stated_id(call: &Map<String, Value>) -> Option<Cow<'_, str>> {
-    match call.get("id") {
-        Some(Value::String(id)) if !id.is_empty() && id != "null" => Some(Cow::Borrowed(id)),
-        Some(id @ Value::Number(_)) => Some(Cow::Owned(id.to_string())),
-        _ => None,
-    }
-}
-
-/// Whether a rebuilt call's arguments are already a whole JSON object.
-fn arguments_complete(call: &Value, completeness: Option<&ObjectCompleteness>) -> bool {
-    if completeness.is_some_and(|tracker| !tracker.is_candidate()) {
-        return false;
-    }
-    call.get("function")
-        .and_then(|function| function.get("arguments"))
-        .and_then(Value::as_str)
-        .is_some_and(crate::json_utils::is_whole_object)
 }
 
 /// Append a chunk's token log probabilities to the choice's.
@@ -380,10 +315,7 @@ fn merge_logprobs(choice: &mut Map<String, Value>, logprobs: &Value) {
         return;
     };
     for (key, value) in logprobs {
-        match (merged.get_mut(key), value) {
-            (Some(Value::Array(tokens)), Value::Array(more)) => tokens.extend(more.iter().cloned()),
-            _ => keep(merged, key, value),
-        }
+        append_list(merged, key, value);
     }
 }
 

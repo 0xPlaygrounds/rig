@@ -92,18 +92,12 @@ pub enum CallerError {
     InvalidToolName(String),
 }
 
-/// A job the world runs for an [`AgentCaller`] call.
-type Job = Box<dyn FnOnce(&mut World) + Send>;
-
-/// Where a call's answer goes: its value, or why it failed.
-type Answer<T> = oneshot::Sender<Result<T, CallerError>>;
-
 /// A handle that drives the agents from async code. Clone it out of the
 /// world; every call is answered in a later frame, so awaiting one never
 /// blocks the app's loop. Available from `PreStartup` on.
 #[derive(Resource, Clone)]
 pub struct AgentCaller {
-    jobs: Sender<Job>,
+    jobs: Sender<Box<dyn FnOnce(&mut World) + Send>>,
     wake: Wake,
     call: Option<Entity>,
 }
@@ -130,8 +124,7 @@ impl AgentCaller {
         spec: AgentSpec,
         parent: Option<AgentId>,
     ) -> Result<AgentId, CallerError> {
-        let call = self.call;
-        self.ask(move |world, answer: Answer<AgentId>| {
+        self.ask(move |world, call, answer| {
             answer.send(spawn_agent(world, spec, parent, call)).ok();
         })
         .await
@@ -148,8 +141,7 @@ impl AgentCaller {
         text: String,
         author: Author,
     ) -> Result<RequestId, CallerError> {
-        let call = self.call;
-        self.ask(move |world, answer: Answer<RequestId>| {
+        self.ask(move |world, call, answer| {
             answer.send(send(world, &to, text, author, call)).ok();
         })
         .await
@@ -160,10 +152,8 @@ impl AgentCaller {
     /// ends. Resolves at once when that turn already ended. The outcome is
     /// kept for one `reply`; another for the same request fails.
     pub async fn reply(&self, request: RequestId) -> Result<TurnOutcome, CallerError> {
-        self.ask(move |world, answer: Answer<TurnOutcome>| {
-            await_reply(world, request, answer);
-        })
-        .await
+        self.ask(move |world, _, answer| await_reply(world, request, answer))
+            .await
     }
 
     /// Calls the tool `name` with `args` as the agent `agent`, which must be
@@ -176,9 +166,8 @@ impl AgentCaller {
         name: &str,
         args: serde_json::Value,
     ) -> Result<ToolResult, CallerError> {
-        let call = self.call;
         let name = name.to_owned();
-        self.ask(move |world, answer: Answer<ToolResult>| {
+        self.ask(move |world, call, answer| {
             call_tool(world, &agent, name, args, call, answer);
         })
         .await
@@ -189,7 +178,9 @@ impl AgentCaller {
     /// works for ended.
     async fn ask<T: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut World, Answer<T>) + Send + 'static,
+        job: impl FnOnce(&mut World, Option<Entity>, oneshot::Sender<Result<T, CallerError>>)
+        + Send
+        + 'static,
     ) -> Result<T, CallerError> {
         let (answer, answered) = oneshot::channel();
         let call = self.call;
@@ -197,13 +188,11 @@ impl AgentCaller {
             Some(call) if !open(world, call) => {
                 answer.send(Err(CallerError::CallEnded)).ok();
             }
-            _ => job(world, answer),
+            _ => job(world, call, answer),
         };
-        let sent = self.jobs.try_send(Box::new(job)).is_ok();
+        // A closed queue drops the job and its answer just like shutdown.
+        self.jobs.try_send(Box::new(job)).ok();
         self.wake.wake();
-        if !sent {
-            return Err(CallerError::Closed);
-        }
         answered.await.unwrap_or(Err(CallerError::Closed))
     }
 }
@@ -211,8 +200,8 @@ impl AgentCaller {
 /// The channel [`AgentCaller`] calls come in on.
 #[derive(Resource)]
 struct Jobs {
-    sender: Sender<Job>,
-    receiver: Receiver<Job>,
+    sender: Sender<Box<dyn FnOnce(&mut World) + Send>>,
+    receiver: Receiver<Box<dyn FnOnce(&mut World) + Send>>,
 }
 
 impl Default for Jobs {
@@ -305,7 +294,7 @@ struct Receipt {
 
 /// A request's outcome, or who waits for it.
 enum ReplyState {
-    Waiting(Vec<Answer<TurnOutcome>>),
+    Waiting(Vec<oneshot::Sender<Result<TurnOutcome, CallerError>>>),
     Ended(TurnOutcome),
 }
 
@@ -347,7 +336,11 @@ fn send(
     Ok(request)
 }
 
-fn await_reply(world: &mut World, request: RequestId, answer: Answer<TurnOutcome>) {
+fn await_reply(
+    world: &mut World,
+    request: RequestId,
+    answer: oneshot::Sender<Result<TurnOutcome, CallerError>>,
+) {
     let mut receipts = world.query::<(Entity, &mut Receipt)>();
     let found = receipts
         .iter_mut(world)
@@ -405,7 +398,7 @@ fn end_replies(
 
 /// On a tool call made through an [`AgentCaller`]: where its result goes.
 #[derive(Component)]
-pub(crate) struct CallerCall(Option<Answer<ToolResult>>);
+pub(crate) struct CallerCall(Option<oneshot::Sender<Result<ToolResult, CallerError>>>);
 
 fn call_tool(
     world: &mut World,
@@ -413,7 +406,7 @@ fn call_tool(
     name: String,
     args: serde_json::Value,
     within: Option<Entity>,
-    answer: Answer<ToolResult>,
+    answer: oneshot::Sender<Result<ToolResult, CallerError>>,
 ) {
     let found = find(world, agent).and_then(|agent| {
         let name =

@@ -98,17 +98,13 @@ struct Implementing {
 #[derive(Component)]
 struct EditorFor(Entity);
 
-/// A listed file as the architect named it, and its text; `None` when
-/// there is no file there yet.
-type Listed = (String, Option<String>);
-
 /// The listed files read off the main thread, on an entity that is a
 /// child of the `implement` call.
 #[derive(Component)]
-struct Briefed(Result<Vec<Listed>, ToolExecutionError>);
+struct Briefed(Result<Vec<(String, Option<String>)>, ToolExecutionError>);
 
-impl From<Result<Vec<Listed>, ToolExecutionError>> for Briefed {
-    fn from(read: Result<Vec<Listed>, ToolExecutionError>) -> Self {
+impl From<Result<Vec<(String, Option<String>)>, ToolExecutionError>> for Briefed {
+    fn from(read: Result<Vec<(String, Option<String>)>, ToolExecutionError>) -> Self {
         Self(read)
     }
 }
@@ -379,8 +375,8 @@ fn read_listed(
     workspace: &dyn Workspace,
     base: &Path,
     files: Vec<String>,
-) -> Result<Vec<Listed>, ToolExecutionError> {
-    let mut listed: Vec<Listed> = Vec::new();
+) -> Result<Vec<(String, Option<String>)>, ToolExecutionError> {
+    let mut listed: Vec<(String, Option<String>)> = Vec::new();
     for file in files {
         if listed.iter().any(|(known, _)| *known == file) {
             continue;
@@ -446,7 +442,7 @@ fn brief_editor(
 
 /// The editor's first message: the change, then each listed file's text
 /// as it is.
-fn brief(description: &str, listed: &[Listed]) -> String {
+fn brief(description: &str, listed: &[(String, Option<String>)]) -> String {
     let mut brief = format!("The change to apply:\n\n{description}");
     for (file, text) in listed {
         match text {

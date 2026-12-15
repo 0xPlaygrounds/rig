@@ -13,18 +13,17 @@
 //!
 //! ```no_run
 //! use rig_core::providers::openrouter;
-//! use rig_core::transcription::TranscriptionRequestBuilder;
+//! use rig_core::transcription::TranscriptionRequest;
 //! use serde_json::json;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let model = openrouter::from_env()?.transcription("microsoft/mai-transcribe-2");
-//! let request = TranscriptionRequestBuilder::from_file("call.mp3")?
+//! let request = TranscriptionRequest::from_file("call.mp3")?
 //!     .additional_params(json!({
 //!         "response_format": "verbose_json",
 //!         "timestamp_granularities": ["segment", "word"],
 //!         "provider": {"options": {"azure": {"diarization": {"enabled": true}}}},
-//!     }))
-//!     .build();
+//!     }));
 //! for segment in model.call(request).await?.segments {
 //!     println!("{:?} {:.1}s: {}", segment.speaker, segment.start, segment.text);
 //! }

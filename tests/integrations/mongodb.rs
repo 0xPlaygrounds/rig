@@ -11,7 +11,7 @@ use rig::vector_store::request::VectorSearchRequest;
 use rig::{
     Embed,
     driver::Model,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     providers::openai,
     vector_store::{InsertDocuments, VectorStoreIndex},
 };
@@ -159,10 +159,7 @@ async fn vector_search(host: &str, port: u16) {
     );
 
     let query = "What is a linglingdong?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // The documents inserted after the index was made reach the search
     // service on its own time.
@@ -232,11 +229,10 @@ async fn insert_documents(host: &str, port: u16) {
         },
     ];
 
-    // Generate embeddings using EmbeddingsBuilder (returns Vec<(Word, Vec<Embedding>)>)
-    let documents_with_embeddings = EmbeddingsBuilder::new(model.clone())
-        .documents(test_words)
+    // Generate embeddings using EmbeddingBatch (returns Vec<(Word, Vec<Embedding>)>)
+    let documents_with_embeddings = EmbeddingBatch::new(test_words)
         .unwrap()
-        .build()
+        .embed(model.clone())
         .await
         .expect("Failed to create embeddings");
 
@@ -404,10 +400,9 @@ async fn create_embeddings(model: Model<openai::wire::Embeddings>) -> Vec<bson::
             definition: definition.to_string(),
         });
 
-    let embeddings = EmbeddingsBuilder::new(model)
-        .documents(words)
+    let embeddings = EmbeddingBatch::new(words)
         .unwrap()
-        .build()
+        .embed(model)
         .await
         .unwrap();
 

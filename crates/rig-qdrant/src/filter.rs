@@ -4,7 +4,7 @@ use qdrant_client::qdrant::{
 };
 use rig_core::vector_store::request::{FilterError, SearchFilter};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// Qdrant metadata filter built as a JSON condition tree and translated into a
 /// Qdrant `Filter` by [`QdrantFilter::interpret`].
@@ -12,301 +12,198 @@ use serde_json::json;
 /// Use this as the filter type for [`rig_core::vector_store::request::VectorSearchRequest`]
 /// when querying [`crate::QdrantVectorStore`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QdrantFilter(serde_json::Value);
+pub struct QdrantFilter(Value);
+
+// Move operands into their parent instead of serializing the entire subtree again.
+fn member(name: &str, value: Value) -> Value {
+    Value::Object([(name.to_owned(), value)].into_iter().collect())
+}
 
 impl SearchFilter for QdrantFilter {
-    type Value = serde_json::Value;
+    type Value = Value;
 
     fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
-        let key = key.as_ref().to_owned();
-
-        Self(json!({
-            "key": key,
-            "match": {
-                "value": value
-            }
-        }))
+        Self::field(key.as_ref(), "match", member("value", value))
     }
 
     fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        let key = key.as_ref().to_owned();
-
-        Self(json!({
-            "key": key,
-            "range": {
-                "gt": value
-            }
-        }))
+        Self::field(key.as_ref(), "range", member("gt", value))
     }
 
     fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        let key = key.as_ref().to_owned();
-
-        Self(json!({
-            "key": key,
-            "range": {
-                "lt": value
-            }
-        }))
+        Self::field(key.as_ref(), "range", member("lt", value))
     }
 
     fn and(self, rhs: Self) -> Self {
-        Self(json!({ "must": [ self.0, rhs.0 ]}))
+        Self(member("must", Value::Array(vec![self.0, rhs.0])))
     }
 
     fn or(self, rhs: Self) -> Self {
-        Self(json!({ "should": [ self.0, rhs.0 ]}))
+        Self(member("should", Value::Array(vec![self.0, rhs.0])))
     }
 }
 
 impl QdrantFilter {
-    pub fn not(self) -> Self {
-        Self(json!({ "must_not": [ self.0 ]}))
+    fn field(key: &str, operation: &str, operand: Value) -> Self {
+        let fields = [
+            ("key".to_owned(), Value::from(key)),
+            (operation.to_owned(), operand),
+        ];
+        Self(Value::Object(fields.into_iter().collect()))
     }
-    pub fn into_inner(self) -> serde_json::Value {
+
+    pub fn not(self) -> Self {
+        Self(member("must_not", Value::Array(vec![self.0])))
+    }
+
+    pub fn into_inner(self) -> Value {
         self.0
     }
 
     pub fn exists(key: &str) -> Self {
-        Self(json!({ "key": key, "is_null": { "value": false } }))
+        Self::field(key, "is_null", member("value", Value::Bool(false)))
     }
 
     pub fn is_null(key: &str) -> Self {
-        Self(json!({ "key": key, "is_null": { "value": true } }))
+        Self::field(key, "is_null", member("value", Value::Bool(true)))
     }
 
     pub fn is_empty(key: &str) -> Self {
-        Self(json!({ "is_empty": { "key": key } }))
+        Self(member("is_empty", member("key", Value::from(key))))
     }
 
     /// Range filter matching `lo < value < hi`.
-    pub fn range_exclusive(key: &str, lo: &serde_json::Value, hi: &serde_json::Value) -> Self {
-        Self(json!({
-            "key": key,
-            "range": {
-                "gt": lo,
-                "lt": hi
-            }
-        }))
+    pub fn range_exclusive(key: &str, lo: &Value, hi: &Value) -> Self {
+        Self::field(key, "range", json!({ "gt": lo, "lt": hi }))
     }
 
     /// Range filter matching `lo < value <= hi`.
-    pub fn range_lower_inclusive(
-        key: &str,
-        lo: &serde_json::Value,
-        hi: &serde_json::Value,
-    ) -> Self {
-        Self(json!({
-            "key": key,
-            "range": {
-                "gt": lo,
-                "lte": hi
-            }
-        }))
+    pub fn range_lower_inclusive(key: &str, lo: &Value, hi: &Value) -> Self {
+        Self::field(key, "range", json!({ "gt": lo, "lte": hi }))
     }
 
     /// Range filter matching `lo <= value < hi`.
-    pub fn range_higher_inclusive(
-        key: &str,
-        lo: &serde_json::Value,
-        hi: &serde_json::Value,
-    ) -> Self {
-        Self(json!({
-            "key": key,
-            "range": {
-                "gte": lo,
-                "lt": hi
-            }
-        }))
+    pub fn range_higher_inclusive(key: &str, lo: &Value, hi: &Value) -> Self {
+        Self::field(key, "range", json!({ "gte": lo, "lt": hi }))
     }
 
     /// Range filter matching `lo <= value <= hi`.
-    pub fn range_inclusive(key: &str, lo: &serde_json::Value, hi: &serde_json::Value) -> Self {
-        Self(json!({
-            "key": key,
-            "range": {
-                "gte": lo,
-                "lte": hi
-            }
-        }))
+    pub fn range_inclusive(key: &str, lo: &Value, hi: &Value) -> Self {
+        Self::field(key, "range", json!({ "gte": lo, "lte": hi }))
     }
 
     /// Translates the condition tree into a Qdrant filter, returning `None` when
     /// the filter is null, empty, or contains no conditions. Range bounds are
     /// compared as `f64`, and match values accept strings, booleans, and integers.
     pub fn interpret(self) -> Result<Option<Filter>, FilterError> {
-        use serde_json::Value::*;
-
-        let value = self.into_inner();
-
-        if let Null = value {
-            Ok(None)
-        } else if json!({}) == value {
-            Ok(None)
-        } else {
-            fn to_match(value: serde_json::Value) -> Result<MatchValue, FilterError> {
-                match value {
-                    String(s) => Ok(MatchValue::Keyword(s)),
-                    Bool(b) => Ok(MatchValue::Boolean(b)),
-                    Number(n) => {
-                        if let Some(as_int) = n.as_i64() {
-                            Ok(MatchValue::Integer(as_int))
-                        } else {
-                            Err(FilterError::Expected {
-                                expected: "Integer".into(),
-                                got: n.to_string(),
-                            })
-                        }
-                    }
-                    _ => Err(FilterError::TypeError(value.to_string())),
-                }
-            }
-
-            fn to_condition(value: serde_json::Value) -> Result<Condition, FilterError> {
-                if let Some(is_empty) = value.get("is_empty") {
-                    let key = is_empty
-                        .get("key")
-                        .and_then(|k| k.as_str())
-                        .ok_or_else(|| FilterError::MissingField("key".into()))?
-                        .to_string();
-
-                    Ok(Condition {
-                        condition_one_of: Some(
-                            qdrant_client::qdrant::condition::ConditionOneOf::IsEmpty(
-                                IsEmptyCondition { key },
-                            ),
-                        ),
-                    })
-                } else if let Some(is_null) = value.get("is_null") {
-                    let is_null_value = is_null
-                        .get("value")
-                        .and_then(serde_json::Value::as_bool)
-                        .ok_or_else(|| {
-                        FilterError::Must("is_null".into(), "have a 'value' field".into())
-                    })?;
-
-                    let key = value
-                        .get("key")
-                        .and_then(|k| k.as_str())
-                        .ok_or_else(|| {
-                            FilterError::Must("is_null".into(), "have a 'key' field".into())
-                        })?
-                        .to_string();
-
-                    if is_null_value {
-                        Ok(Condition {
-                            condition_one_of: Some(
-                                qdrant_client::qdrant::condition::ConditionOneOf::IsNull(
-                                    IsNullCondition { key },
-                                ),
-                            ),
-                        })
-                    } else {
-                        let is_empty_condition = Condition {
-                            condition_one_of: Some(ConditionOneOf::IsEmpty(IsEmptyCondition {
-                                key,
-                            })),
-                        };
-
-                        let filter = Filter {
-                            must_not: vec![is_empty_condition],
-                            ..Default::default()
-                        };
-
-                        Ok(Condition {
-                            condition_one_of: Some(ConditionOneOf::Filter(filter)),
-                        })
-                    }
-                } else if value.as_object().is_some_and(|o| {
-                    o.contains_key("must") || o.contains_key("must_not") || o.contains_key("should")
-                }) {
-                    let filter = QdrantFilter(value).interpret()?;
-
-                    Ok(Condition {
-                        condition_one_of: filter.map(ConditionOneOf::Filter),
-                    })
-                } else if let Some(key) = value.get("key").and_then(|k| k.as_str()) {
-                    let mut field_condition = FieldCondition {
-                        key: key.to_string(),
-                        ..Default::default()
-                    };
-
-                    if let Some(match_obj) = value.get("match")
-                        && let Some(val) = match_obj.get("value")
-                    {
-                        field_condition.r#match = Some(Match {
-                            match_value: Some(to_match(val.clone())?),
-                        });
-                    }
-
-                    if let Some(range_obj) = value.get("range") {
-                        let mut range = Range::default();
-
-                        if let Some(gt) = range_obj.get("gt") {
-                            range.gt = gt.as_f64();
-                        }
-                        if let Some(gte) = range_obj.get("gte") {
-                            range.gte = gte.as_f64();
-                        }
-                        if let Some(lt) = range_obj.get("lt") {
-                            range.lt = lt.as_f64();
-                        }
-                        if let Some(lte) = range_obj.get("lte") {
-                            range.lte = lte.as_f64();
-                        }
-
-                        field_condition.range = Some(range);
-                    }
-
-                    Ok(Condition {
-                        condition_one_of: Some(
-                            qdrant_client::qdrant::condition::ConditionOneOf::Field(
-                                field_condition,
-                            ),
-                        ),
-                    })
-                } else {
-                    Err(FilterError::TypeError(value.to_string()))
-                }
-            }
-
-            fn to_filter(value: serde_json::Value) -> Result<Option<Filter>, FilterError> {
-                if value.get("key").or(value.get("is_empty")).is_some() {
-                    // A leaf that also names a clause has no single reading.
-                    if ["must", "should", "must_not"]
-                        .iter()
-                        .any(|clause| value.get(clause).is_some())
-                    {
-                        return Err(FilterError::TypeError(value.to_string()));
-                    }
-
-                    return Ok(Some(Filter {
-                        must: vec![to_condition(value)?],
-                        ..Default::default()
-                    }));
-                }
-
-                let conditions = |key: &str| match value.get(key) {
-                    None => Ok(Vec::new()),
-                    Some(Array(arr)) => arr.iter().cloned().map(to_condition).collect(),
-                    Some(_) => Err(FilterError::Must(key.into(), "be an array".into())),
-                };
-                let filter = Filter {
-                    must: conditions("must")?,
-                    should: conditions("should")?,
-                    must_not: conditions("must_not")?,
-                    ..Default::default()
-                };
-
-                let empty = filter.must.is_empty()
-                    && filter.should.is_empty()
-                    && filter.must_not.is_empty();
-                Ok((!empty).then_some(filter))
-            }
-
-            to_filter(value)
-        }
+        to_filter(&self.0)
     }
+}
+
+fn has_clause(value: &Value) -> bool {
+    ["must", "should", "must_not"]
+        .iter()
+        .any(|name| value.get(*name).is_some())
+}
+
+fn to_filter(value: &Value) -> Result<Option<Filter>, FilterError> {
+    if value.get("key").is_some() || value.get("is_empty").is_some() {
+        // A leaf that also names a clause has no single reading.
+        if has_clause(value) {
+            return Err(FilterError::TypeError(value.to_string()));
+        }
+        return Ok(Some(Filter {
+            must: vec![to_condition(value)?],
+            ..Default::default()
+        }));
+    }
+
+    let conditions = |key: &str| match value.get(key) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(arr)) => arr.iter().map(to_condition).collect(),
+        Some(_) => Err(FilterError::Must(key.into(), "be an array".into())),
+    };
+    let filter = Filter {
+        must: conditions("must")?,
+        should: conditions("should")?,
+        must_not: conditions("must_not")?,
+        ..Default::default()
+    };
+    let empty = filter.must.is_empty() && filter.should.is_empty() && filter.must_not.is_empty();
+    Ok((!empty).then_some(filter))
+}
+
+fn empty_condition(key: String) -> Condition {
+    Condition {
+        condition_one_of: Some(ConditionOneOf::IsEmpty(IsEmptyCondition { key })),
+    }
+}
+
+fn to_condition(value: &Value) -> Result<Condition, FilterError> {
+    if let Some(empty) = value.get("is_empty") {
+        let key = empty
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FilterError::MissingField("key".into()))?;
+        return Ok(empty_condition(key.to_owned()));
+    }
+    let key = value.get("key").and_then(Value::as_str);
+    let condition_one_of = if let Some(null) = value.get("is_null") {
+        let required =
+            |name: &str| FilterError::Must("is_null".into(), format!("have a '{name}' field"));
+        let is_null = null
+            .get("value")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| required("value"))?;
+        let key = key.ok_or_else(|| required("key"))?.to_owned();
+        Some(if is_null {
+            ConditionOneOf::IsNull(IsNullCondition { key })
+        } else {
+            ConditionOneOf::Filter(Filter {
+                must_not: vec![empty_condition(key)],
+                ..Default::default()
+            })
+        })
+    } else if has_clause(value) {
+        to_filter(value)?.map(ConditionOneOf::Filter)
+    } else {
+        let key = key.ok_or_else(|| FilterError::TypeError(value.to_string()))?;
+        let r#match = value
+            .get("match")
+            .and_then(|m| m.get("value"))
+            .map(to_match)
+            .transpose()?;
+        let range = value.get("range").map(|bounds| Range {
+            gt: bounds.get("gt").and_then(Value::as_f64),
+            gte: bounds.get("gte").and_then(Value::as_f64),
+            lt: bounds.get("lt").and_then(Value::as_f64),
+            lte: bounds.get("lte").and_then(Value::as_f64),
+        });
+        Some(ConditionOneOf::Field(FieldCondition {
+            key: key.to_owned(),
+            r#match,
+            range,
+            ..Default::default()
+        }))
+    };
+    Ok(Condition { condition_one_of })
+}
+
+fn to_match(value: &Value) -> Result<Match, FilterError> {
+    let matched = match value {
+        Value::String(s) => MatchValue::Keyword(s.clone()),
+        Value::Bool(b) => MatchValue::Boolean(*b),
+        Value::Number(n) => {
+            MatchValue::Integer(n.as_i64().ok_or_else(|| FilterError::Expected {
+                expected: "Integer".into(),
+                got: n.to_string(),
+            })?)
+        }
+        _ => return Err(FilterError::TypeError(value.to_string())),
+    };
+    Ok(Match {
+        match_value: Some(matched),
+    })
 }
 
 #[cfg(test)]

@@ -124,7 +124,7 @@ async fn parallel_tool_calls_single_turn_nonstreaming() -> Result<()> {
                 .tool(BetaSignal)
                 .options(non_thinking())
                 .additional_params(json!({"parallel_tool_calls": true}))
-                .default_max_turns(5)
+                .max_turns(5)
                 .build();
             chat_parallel_signals(&agent).await
         },

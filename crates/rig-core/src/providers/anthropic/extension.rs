@@ -21,7 +21,9 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::completion::{IntoOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
+use crate::completion::{
+    IntoOpt, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
+};
 
 /// The `anthropic-beta` flag fast mode needs.
 pub const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
@@ -50,6 +52,7 @@ impl ProviderExtension for AnthropicExt {
 /// key sits in the shared section.
 #[derive(Clone, Copy, Debug)]
 pub struct AnthropicMessages(());
+const KEYS: Schema<AnthropicMessages> = Schema::new(AnthropicMessages(()));
 
 impl Supports<AnthropicMessages> for AnthropicExt {
     const SECTION: &'static str = SHARED;
@@ -61,42 +64,39 @@ impl OptionSchema for AnthropicMessages {
 
 /// `top_k`: sample from the `k` most likely tokens. Refused on models that
 /// fix their sampling.
-pub const TOP_K: Opt<AnthropicMessages, u32> = Opt::new(AnthropicMessages(()), &["top_k"]);
+pub const TOP_K: OptionKey<Schema<AnthropicMessages>, u32> = KEYS.option(&["top_k"]);
 /// `metadata.user_id`: an opaque id of the end user, at most 512
 /// characters.
-pub const METADATA_USER_ID: Opt<AnthropicMessages, String> =
-    Opt::new(AnthropicMessages(()), &["metadata", "user_id"]);
+pub const METADATA_USER_ID: OptionKey<Schema<AnthropicMessages>, String> =
+    KEYS.option(&["metadata", "user_id"]);
 /// `inference_geo`: where inference runs.
-pub const INFERENCE_GEO: Opt<AnthropicMessages, InferenceGeo> =
-    Opt::new(AnthropicMessages(()), &["inference_geo"]);
+pub const INFERENCE_GEO: OptionKey<Schema<AnthropicMessages>, InferenceGeo> =
+    KEYS.option(&["inference_geo"]);
 /// `speed`. [`Speed::Fast`] + beta [`FAST_MODE_BETA`], on Claude Fable 5.2,
 /// Opus 5.5, Opus 5 and Opus 4.8 only; refused on other listed models.
-pub const SPEED: Opt<AnthropicMessages, Speed> = Opt::new(AnthropicMessages(()), &["speed"]);
+pub const SPEED: OptionKey<Schema<AnthropicMessages>, Speed> = KEYS.option(&["speed"]);
 /// `output_config.task_budget` + beta [`TASK_BUDGETS_BETA`].
-pub const TASK_BUDGET: Opt<AnthropicMessages, TaskBudget> =
-    Opt::new(AnthropicMessages(()), &["output_config", "task_budget"]);
+pub const TASK_BUDGET: OptionKey<Schema<AnthropicMessages>, TaskBudget> =
+    KEYS.option(&["output_config", "task_budget"]);
 /// `fallbacks`: the models a refused request is re-run on, + beta
 /// [`SERVER_SIDE_FALLBACK_BETA`] or [`SERVER_SIDE_FALLBACK_MODELS_BETA`].
-pub const FALLBACKS: Opt<AnthropicMessages, Fallbacks> =
-    Opt::new(AnthropicMessages(()), &["fallbacks"]);
+pub const FALLBACKS: OptionKey<Schema<AnthropicMessages>, Fallbacks> = KEYS.option(&["fallbacks"]);
 /// `container`: the code-execution container to reuse, or the skills to
 /// load into it. It replaces the container the history names.
-pub const CONTAINER: Opt<AnthropicMessages, ContainerParam> =
-    Opt::new(AnthropicMessages(()), &["container"]);
+pub const CONTAINER: OptionKey<Schema<AnthropicMessages>, ContainerParam> =
+    KEYS.option(&["container"]);
 /// `context_management` + beta [`CONTEXT_MANAGEMENT_BETA`].
-pub const CONTEXT_MANAGEMENT: Opt<AnthropicMessages, ContextManagement> =
-    Opt::new(AnthropicMessages(()), &["context_management"]);
+pub const CONTEXT_MANAGEMENT: OptionKey<Schema<AnthropicMessages>, ContextManagement> =
+    KEYS.option(&["context_management"]);
 /// `mcp_servers` + beta [`MCP_CLIENT_BETA`]. Each server also needs an
 /// `mcp_toolset` tool naming it.
-pub const MCP_SERVERS: Opt<AnthropicMessages, Vec<McpServer>> =
-    Opt::new(AnthropicMessages(()), &["mcp_servers"]);
+pub const MCP_SERVERS: OptionKey<Schema<AnthropicMessages>, Vec<McpServer>> =
+    KEYS.option(&["mcp_servers"]);
 /// `diagnostics.previous_message_id` + beta [`CACHE_DIAGNOSIS_BETA`]: `None`
 /// sends `null` on a conversation's first request, `Some(id)` the previous
 /// reply's id.
-pub const DIAGNOSTICS_PREVIOUS_MESSAGE_ID: Opt<AnthropicMessages, Option<String>> = Opt::new(
-    AnthropicMessages(()),
-    &["diagnostics", "previous_message_id"],
-);
+pub const DIAGNOSTICS_PREVIOUS_MESSAGE_ID: OptionKey<Schema<AnthropicMessages>, Option<String>> =
+    KEYS.option(&["diagnostics", "previous_message_id"]);
 
 /// A one-key object: `{key: value}`.
 struct Nested<'a, T>(&'static str, &'a T);
@@ -308,9 +308,10 @@ impl McpServer {
 /// format, such as Z.AI, reads them on that route with `.on::<P>()`.
 #[derive(Clone, Copy, Debug)]
 pub struct AnthropicReply(());
+const REPLY: Schema<AnthropicReply> = Schema::new(AnthropicReply(()));
 
 impl Supports<AnthropicReply> for AnthropicExt {
-    const SECTION: &'static str = "anthropic.messages";
+    const SECTION: &'static str = super::wire::MESSAGES_API;
 }
 
 impl OptionSchema for AnthropicReply {
@@ -322,40 +323,37 @@ impl OptionSchema for AnthropicReply {
 pub mod reply {
     use serde_json::Value;
 
-    use super::{AnthropicReply, CacheCreation, Container, ServerToolUse, StopDetails};
-    use crate::completion::Extra;
+    use super::{AnthropicReply, CacheCreation, Container, REPLY, ServerToolUse, StopDetails};
+    use crate::completion::{ExtraKey, Schema};
 
     /// `stop_reason`, verbatim.
-    pub const STOP_REASON: Extra<AnthropicReply, String> =
-        Extra::new(AnthropicReply(()), &["stop_reason"]);
+    pub const STOP_REASON: ExtraKey<Schema<AnthropicReply>, String> = REPLY.extra(&["stop_reason"]);
     /// `stop_sequence`: the stop sequence the turn ended on.
-    pub const STOP_SEQUENCE: Extra<AnthropicReply, String> =
-        Extra::new(AnthropicReply(()), &["stop_sequence"]);
+    pub const STOP_SEQUENCE: ExtraKey<Schema<AnthropicReply>, String> =
+        REPLY.extra(&["stop_sequence"]);
     /// `stop_details`: why a refusal was declined.
-    pub const STOP_DETAILS: Extra<AnthropicReply, StopDetails> =
-        Extra::new(AnthropicReply(()), &["stop_details"]);
+    pub const STOP_DETAILS: ExtraKey<Schema<AnthropicReply>, StopDetails> =
+        REPLY.extra(&["stop_details"]);
     /// `usage.cache_creation`: the cache writes per lifetime.
-    pub const CACHE_CREATION: Extra<AnthropicReply, CacheCreation> =
-        Extra::new(AnthropicReply(()), &["usage", "cache_creation"]);
+    pub const CACHE_CREATION: ExtraKey<Schema<AnthropicReply>, CacheCreation> =
+        REPLY.extra(&["usage", "cache_creation"]);
     /// `usage.service_tier`: `standard`, `priority` or `batch`.
-    pub const SERVICE_TIER: Extra<AnthropicReply, String> =
-        Extra::new(AnthropicReply(()), &["usage", "service_tier"]);
+    pub const SERVICE_TIER: ExtraKey<Schema<AnthropicReply>, String> =
+        REPLY.extra(&["usage", "service_tier"]);
     /// `usage.inference_geo`: where inference ran.
-    pub const INFERENCE_GEO: Extra<AnthropicReply, String> =
-        Extra::new(AnthropicReply(()), &["usage", "inference_geo"]);
+    pub const INFERENCE_GEO: ExtraKey<Schema<AnthropicReply>, String> =
+        REPLY.extra(&["usage", "inference_geo"]);
     /// `usage.speed`: the speed the reply ran at.
-    pub const SPEED: Extra<AnthropicReply, String> =
-        Extra::new(AnthropicReply(()), &["usage", "speed"]);
+    pub const SPEED: ExtraKey<Schema<AnthropicReply>, String> = REPLY.extra(&["usage", "speed"]);
     /// `usage.server_tool_use`: the server tools' request counts.
-    pub const SERVER_TOOL_USE: Extra<AnthropicReply, ServerToolUse> =
-        Extra::new(AnthropicReply(()), &["usage", "server_tool_use"]);
+    pub const SERVER_TOOL_USE: ExtraKey<Schema<AnthropicReply>, ServerToolUse> =
+        REPLY.extra(&["usage", "server_tool_use"]);
     /// `container`: the code-execution container the reply ran in.
-    pub const CONTAINER: Extra<AnthropicReply, Container> =
-        Extra::new(AnthropicReply(()), &["container"]);
+    pub const CONTAINER: ExtraKey<Schema<AnthropicReply>, Container> = REPLY.extra(&["container"]);
     /// The model a leading `fallback` block switched to, when the request
     /// was refused and re-run on another model.
-    pub const FALLBACK_MODEL: Extra<AnthropicReply, String> =
-        Extra::with_decoder(AnthropicReply(()), &["content", "0"], fallback_model);
+    pub const FALLBACK_MODEL: ExtraKey<Schema<AnthropicReply>, String> =
+        REPLY.extra_with(&["content", "0"], fallback_model);
 
     fn fallback_model(block: &Value) -> Result<Option<String>, serde_json::Error> {
         if block.get("type").and_then(Value::as_str) != Some("fallback") {

@@ -17,13 +17,9 @@ use crate::protocol::{HostToWorker, ToolReply};
 /// How long a test waits for its run.
 const DEADLINE: Duration = Duration::from_secs(10);
 
-/// What the scripted worker answers each message the host posts: the
-/// messages it sends back.
-type Script = Box<dyn FnMut(&HostToWorker) -> Vec<Value> + Send>;
-
 /// A worker that follows a script instead of running JavaScript.
 struct Scripted {
-    script: Script,
+    script: Box<dyn FnMut(&HostToWorker) -> Vec<Value> + Send>,
     sent: UnboundedSender<String>,
     received: UnboundedReceiver<String>,
     terminated: Arc<AtomicBool>,
@@ -34,7 +30,10 @@ struct Scripted {
 impl Scripted {
     /// A worker that said it is ready and answers by `script`; the flag is
     /// set once it is killed.
-    fn new(script: Script, times_out: bool) -> (Self, Arc<AtomicBool>) {
+    fn new(
+        script: Box<dyn FnMut(&HostToWorker) -> Vec<Value> + Send>,
+        times_out: bool,
+    ) -> (Self, Arc<AtomicBool>) {
         let (sent, received) = unbounded();
         sent.unbounded_send(json!({ "type": "ready" }).to_string())
             .ok();
@@ -220,7 +219,7 @@ fn concurrent_tool_calls_run_on_the_dispatch_path_and_the_value_returns() {
     let offered = Arc::new(Mutex::new(Vec::new()));
     let seen = offered.clone();
     let mut replies = Vec::new();
-    let script: Script = Box::new(move |message| match message {
+    let script = Box::new(move |message: &HostToWorker| match message {
         HostToWorker::Exec { tools, .. } => {
             if let Ok(mut seen) = seen.lock() {
                 seen.clone_from(tools);
@@ -266,7 +265,7 @@ fn concurrent_tool_calls_run_on_the_dispatch_path_and_the_value_returns() {
 
 #[test]
 fn a_forged_call_id_stops_the_run_and_kills_the_worker() {
-    let script: Script = Box::new(|message| match message {
+    let script = Box::new(|message: &HostToWorker| match message {
         HostToWorker::Exec { .. } => vec![
             json!({ "type": "call_tool", "id": 1, "name": "echo", "args": {} }),
             json!({ "type": "call_tool", "id": 1, "name": "echo", "args": {} }),
@@ -302,7 +301,7 @@ fn a_program_past_its_deadline_is_stopped() {
 fn a_run_past_its_deadline_accepts_no_late_completion_though_the_timer_is_late() {
     // Booted in time, the program outlasts its timeout; the timer never
     // fires, so only the elapsed-time guard can stop the late `done`.
-    let script: Script = Box::new(|message| match message {
+    let script = Box::new(|message: &HostToWorker| match message {
         HostToWorker::Exec { .. } => {
             std::thread::sleep(Duration::from_millis(40));
             vec![json!({ "type": "done", "ok": true, "value": "ran", "error": null })]
@@ -325,7 +324,7 @@ fn a_run_past_its_deadline_accepts_no_late_completion_though_the_timer_is_late()
 
 #[test]
 fn a_boot_past_its_deadline_starts_no_work_though_the_timer_is_late() {
-    let script: Script = Box::new(|message| match message {
+    let script = Box::new(|message: &HostToWorker| match message {
         HostToWorker::Exec { .. } => {
             vec![json!({ "type": "done", "ok": true, "value": "ran", "error": null })]
         }
@@ -374,7 +373,7 @@ fn a_settled_call_lets_go_of_its_run() {
 
 #[test]
 fn ending_the_call_kills_the_worker_and_ends_its_open_tool_call() {
-    let script: Script = Box::new(|message| match message {
+    let script = Box::new(|message: &HostToWorker| match message {
         HostToWorker::Exec { .. } => {
             vec![json!({ "type": "call_tool", "id": 1, "name": "hold", "args": {} })]
         }

@@ -162,9 +162,6 @@ pub struct Observation {
     pub journal: Journal,
 }
 
-/// Shared slot the cell body fills and the post-cassette assertion reads.
-pub type Observed = Arc<Mutex<Option<Observation>>>;
-
 #[derive(Debug, thiserror::Error)]
 enum ToolFailure {
     #[error("unknown record {0}; the records are alpha and beta")]
@@ -313,7 +310,7 @@ pub async fn run(
     let mut builder = AgentBuilder::new(model)
         .preamble(PREAMBLE)
         .max_tokens(cell.max_tokens)
-        .default_max_turns(8);
+        .max_turns(8);
     if let Some(params) = (cell.params)() {
         builder = builder.additional_params(params);
     }

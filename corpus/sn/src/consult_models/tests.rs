@@ -7,7 +7,8 @@ use rig_basics::telemetry::{
     effect_log::{EffectLog, EffectLogPlugin},
     usage::UsagePlugin,
 };
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::clock::ClockPlugin;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
@@ -50,9 +51,9 @@ fn hold_calls(
 
 /// The scripted models.
 struct Models3 {
-    main: MockCompletionModel,
-    a: MockCompletionModel,
-    b: MockCompletionModel,
+    main: Model<MockScript, MockRuntime>,
+    a: Model<MockScript, MockRuntime>,
+    b: Model<MockScript, MockRuntime>,
 }
 
 /// A project with `src/cache.rs`, beside the test binary.
@@ -126,9 +127,9 @@ fn ask(app: &mut App, agent: Entity) {
 }
 
 /// The main agent's script: `consult`, then an answer.
-fn main_model() -> MockCompletionModel {
+fn main_model() -> Model<MockScript, MockRuntime> {
     let args = json!({ "question": QUESTION, "paths": ["src/cache.rs"] });
-    MockCompletionModel::from_stream_turns([calls("m1", CONSULT, args), reply("done")])
+    Model::from_stream_turns([calls("m1", CONSULT, args), reply("done")])
 }
 
 /// The rows of `agent`'s transcript as the terminal view lays it out.
@@ -142,12 +143,12 @@ fn transcript(app: &mut App, agent: Entity) -> Vec<String> {
 }
 
 /// What request `at` of `model` carried.
-fn asked(model: &MockCompletionModel, at: usize) -> String {
+fn asked(model: &Model<MockScript, MockRuntime>, at: usize) -> String {
     format!("{:?}", model.requests().get(at))
 }
 
 /// The tools request `at` of `model` offered.
-fn offered(model: &MockCompletionModel, at: usize) -> Vec<String> {
+fn offered(model: &Model<MockScript, MockRuntime>, at: usize) -> Vec<String> {
     let request = model.requests().into_iter().nth(at);
     let tools = request.map(|request| request.tools).unwrap_or_default();
     tools
@@ -160,11 +161,11 @@ fn offered(model: &MockCompletionModel, at: usize) -> Vec<String> {
 fn consultants_read_only_answer_side_by_side_and_a_failure_shows() {
     let models = Models3 {
         main: main_model(),
-        a: MockCompletionModel::from_stream_turns([
+        a: Model::from_stream_turns([
             calls("a1", "read", json!({ "path": "src/cache.rs" })),
             reply("Use a BTreeMap"),
         ]),
-        b: MockCompletionModel::from_stream_turns([vec![MockStreamEvent::error("overloaded")]]),
+        b: Model::from_stream_turns([vec![MockStreamEvent::error("overloaded")]]),
     };
     let store = MemoryStore::default();
     let dir = project("sn-consult-files");
@@ -223,7 +224,7 @@ fn consultants_read_only_answer_side_by_side_and_a_failure_shows() {
     let rows = transcript(&mut app, agent);
     assert!(nested(&rows), "{rows:#?}");
     // Nothing went back to work: the consultants retired with their consult.
-    let made = [&models.main, &models.a, &models.b].map(MockCompletionModel::request_count);
+    let made = [&models.main, &models.a, &models.b].map(Model::request_count);
     assert_eq!(made, [2, 2, 1]);
 }
 
@@ -231,8 +232,8 @@ fn consultants_read_only_answer_side_by_side_and_a_failure_shows() {
 fn a_consultant_that_never_answers_times_out() {
     let models = Models3 {
         main: main_model(),
-        a: MockCompletionModel::from_stream_turns([reply("Use a BTreeMap")]),
-        b: MockCompletionModel::from_stream_turns([reply("unused")]),
+        a: Model::from_stream_turns([reply("Use a BTreeMap")]),
+        b: Model::from_stream_turns([reply("unused")]),
     };
     let before = SystemTime::now();
     let (mut app, wakes, _) = consulting("sn-consult-timeout", &models, 120, &["test/scripted-b"]);
@@ -279,8 +280,8 @@ fn a_consultant_that_never_answers_times_out() {
 fn interrupting_the_agent_stops_its_consultants() {
     let models = Models3 {
         main: main_model(),
-        a: MockCompletionModel::from_stream_turns([reply("unused")]),
-        b: MockCompletionModel::from_stream_turns([reply("unused")]),
+        a: Model::from_stream_turns([reply("unused")]),
+        b: Model::from_stream_turns([reply("unused")]),
     };
     let both = ["test/scripted-a", "test/scripted-b"];
     let (mut app, wakes, agent) = consulting("sn-consult-interrupt", &models, 120, &both);

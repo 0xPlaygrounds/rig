@@ -8,11 +8,11 @@
 //! same bodies against recorded provider traffic.
 
 use super::*;
-use crate::agent::{
-    AgentBuilder, AgentHook, CompletionCallAction, CompletionCallEvent, HookContext,
-};
-use crate::test_utils::{MockAddTool, MockCompletionModel, MockSubtractTool, MockTurn};
+use crate::agent::{AgentBuilder, AgentHook, CompletionCallEvent, HookAction, HookContext};
+use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockSubtractTool, MockTurn};
+use rig_core::Model;
 use rig_core::completion::Document;
+use rig_core::message::ToolChoice;
 use serde_json::json;
 
 struct GoldenPatchHook;
@@ -22,8 +22,8 @@ impl AgentHook for GoldenPatchHook {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        CompletionCallAction::patch(
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(
             RequestPatch::new()
                 .preamble("patched preamble")
                 .temperature(0.25)
@@ -40,14 +40,14 @@ impl AgentHook for GoldenPatchHook {
     }
 }
 
-fn golden_model() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn golden_model() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::tool_call("tc1", "add", json!({"x": 2, "y": 3})),
         MockTurn::text("done"),
     ])
 }
 
-fn golden_agent(model: MockCompletionModel) -> Agent {
+fn golden_agent(model: Model<MockScript, MockRuntime>) -> Agent {
     AgentBuilder::new(model)
         .preamble("base preamble")
         .context("static context")

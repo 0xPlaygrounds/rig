@@ -3,9 +3,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use super::{Codec, Opening, Wire, converse, models, token_usage, uuidv7};
-use crate::harness::{Event, Part, Prompt, failure};
-use crate::rpc::RpcCodec;
+use super::{Codec, Opening, converse, models, token_usage, uuidv7};
+use crate::harness::{Controls, Event, Part, Prompt, failure};
+use crate::rpc::{RpcCodec, Wire};
 
 #[test]
 fn listed_models_skip_diagnostics_and_deduplicate() {
@@ -118,7 +118,10 @@ fn a_turn_ends_as_the_program_says_and_forgets_its_items() {
             codec.step("turn/completed", &params),
             codec.step("item/delta", &json!({ "itemId": "m", "delta": "late" })),
         ];
-        (reported.concat(), codec.ended.take())
+        (
+            reported.into_iter().flatten().collect::<Vec<_>>(),
+            codec.ended.take(),
+        )
     };
     let ended = |how: Event| (Vec::new(), Some(how));
 
@@ -224,7 +227,7 @@ async fn a_turn_the_program_refuses_to_start_fails_alone() {
     });
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
-    let mut wire = Wire::new(reader, writer, events);
+    let mut wire = Wire::<_, _, Codec>::new(reader, writer, events);
     let (prompts, prompted) = mpsc::unbounded_channel();
     for text in ["one", "two"] {
         let _ = prompts.send(Prompt {
@@ -241,7 +244,7 @@ async fn a_turn_the_program_refuses_to_start_fails_alone() {
         mcp_token: "secret".to_owned(),
     };
     let (steers, stops) = (mpsc::unbounded_channel().1, mpsc::unbounded_channel().1);
-    let ended = converse(&mut wire, opening, prompted, steers, stops).await;
+    let ended = converse(&mut wire, opening, Controls::new(prompted, steers, stops)).await;
     drop(wire);
     let _ = refusing.await;
 

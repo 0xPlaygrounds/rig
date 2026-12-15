@@ -60,7 +60,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `gemini_video_understanding` | Demonstrates Gemini video understanding with provider-specific request parameters. |
 | `http_middleware` | Adds an HTTP request header, logs request sizes, and reads response headers through `HttpMiddleware`. |
 | [`litellm`](litellm/README.md) | Runs an agent through a LiteLLM proxy using its OpenAI-compatible Chat Completions API. Includes local proxy setup. |
-| `live_voice` | Asks a live voice model a spoken question from a WAV file and writes its spoken answer to one. Over a WebSocket: the binaries `openai_realtime`, `gpt_live`, `gpt_live_sideband`, `gpt_live_delegated_work`, and `gemini_live`. Over WebRTC: `openai_realtime_webrtc` and `gpt_live_webrtc`, and `openai_realtime_sideband`, which steers the call from a second socket. With `--features devices` the name `device` in a file's place is the default microphone or speaker. |
+| `live_voice` | Asks a live voice model a spoken question from a WAV file and writes its spoken answer to one. Over a WebSocket: the binaries `openai_realtime`, `grok_live`, `gpt_live`, `gpt_live_sideband`, `gpt_live_delegated_work`, and `gemini_live`. Over WebRTC: `openai_realtime_webrtc` and `gpt_live_webrtc`, and `openai_realtime_sideband`, which steers the call from a second socket. With `--features devices` the name `device` in a file's place is the default microphone or speaker. |
 | `manual_tool_calls` | Demonstrates manual tool-call handling with an explicit raw `Model` request. |
 | `multi_agent` | See source. |
 | `multi_extract` | Demonstrates fan-out structured extraction with `try_parallel!`. |
@@ -74,7 +74,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `reasoning_loop` | See source. |
 | `request_hook` (bin of `agent`) | Demonstrates observing prompt/response/tool lifecycle events by stacking two `AgentHook`s with `add_hook`. |
 | `reqwest_middleware` | Demonstrates supplying a custom reqwest client with retry middleware. |
-| `retry_transient_failures` | Sends a prompt again after a rate limit or server error, waiting as long as the provider asked. A hook cannot: `ModelTurnAction::Retry` only re-asks after a successful call. `OPENAI_BASE_URL` points it at a local stub. |
+| `retry_transient_failures` | Sends a prompt again after a rate limit or server error, waiting as long as the provider asked. A hook cannot: `HookAction::repeat` only re-asks after a successful call. `OPENAI_BASE_URL` points it at a local stub. |
 | `rmcp_example` | Connects agents to MCP servers: a local server's tools and resources, and with `--bin remote -- <url>` any hosted streamable HTTP server. |
 | `sentiment_classifier` | Demonstrates the smallest typed extractor for classification. |
 | `transcription` | See source. |

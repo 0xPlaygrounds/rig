@@ -146,7 +146,7 @@ fn support_agent(
         .tool(LookupOrder)
         .max_tokens(800)
         .options(thinking_low())
-        .default_max_turns(4)
+        .max_turns(4)
         .build()
 }
 
@@ -601,7 +601,7 @@ async fn agent_loop_large_results() {
                 .tool(ReadLog)
                 .max_tokens(800)
                 .options(thinking_low())
-                .default_max_turns(70)
+                .max_turns(70)
                 .build();
             let mut log = RunLog::default();
             let mut history = Vec::new();

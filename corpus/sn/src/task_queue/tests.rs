@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, app_on, calls, collect, reply, run_until, scripted_models,
@@ -67,8 +68,8 @@ fn log_turn_ends(
 /// tasks' model `test/tasks`, after its first frame; and its main agent.
 fn session(
     store: &MemoryStore,
-    tasks: &MockCompletionModel,
-    main: &MockCompletionModel,
+    tasks: &Model<MockScript, MockRuntime>,
+    main: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     collect::<Notice>(&mut app);
@@ -156,14 +157,14 @@ fn notices(app: &App) -> Vec<String> {
 #[test]
 fn tasks_run_one_after_another_in_agents_of_their_own() {
     let store = MemoryStore::default();
-    let tasks = MockCompletionModel::from_stream_turns([
+    let tasks = Model::from_stream_turns([
         calls("t1", "shell", json!({ "command": "ls" })),
         reply("T1 listed the files"),
         calls("t2", "shell", json!({ "command": "date" })),
         reply("T2 told the date"),
         reply("T1 follow-up answered"),
     ]);
-    let main = MockCompletionModel::from_stream_turns([reply("main answered")]);
+    let main = Model::from_stream_turns([reply("main answered")]);
     let (mut app, wakes, agent) = session(&store, &tasks, &main);
     for line in [
         "/queue --model test/tasks T1 list the files",
@@ -258,12 +259,8 @@ fn tasks_run_one_after_another_in_agents_of_their_own() {
 #[test]
 fn a_quit_interrupts_the_running_task_and_the_restart_runs_the_pending_ones() {
     let store = MemoryStore::default();
-    let main = MockCompletionModel::from_stream_turns([reply("unused")]);
-    let tasks = MockCompletionModel::from_stream_turns([calls(
-        "t4",
-        "shell",
-        json!({ "command": "make" }),
-    )]);
+    let main = Model::from_stream_turns([reply("unused")]);
+    let tasks = Model::from_stream_turns([calls("t4", "shell", json!({ "command": "make" }))]);
     let (mut app, wakes, agent) = session(&store, &tasks, &main);
     send(&mut app, agent, "/queue --model test/tasks T4 build it");
     send(&mut app, agent, "/queue --model test/tasks T5 test it");
@@ -274,7 +271,7 @@ fn a_quit_interrupts_the_running_task_and_the_restart_runs_the_pending_ones() {
     app.update();
     drop(app);
 
-    let tasks = MockCompletionModel::from_stream_turns([
+    let tasks = Model::from_stream_turns([
         calls("t5", "shell", json!({ "command": "test" })),
         reply("T5 passed"),
         calls("t4b", "shell", json!({ "command": "make" })),
@@ -330,7 +327,7 @@ rig_defaults_test_support::stages_ordered_test!(TaskQueuePlugin);
 #[test]
 fn an_idle_queue_is_not_marked_changed_each_update() {
     let store = MemoryStore::default();
-    let unused = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let unused = Model::from_stream_turns([reply("unused")]);
     let (tasks, main) = (unused.clone(), unused);
     let (mut app, _wakes, _) = session(&store, &tasks, &main);
     let changed = |app: &App| {

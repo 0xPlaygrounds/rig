@@ -27,8 +27,8 @@ use rig_agent::{
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_core::{
-    driver::{Backoff, Retry, RetryPolicy},
-    http_client::{self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, RequestBody},
+    driver::{Backoff, RetryPolicy},
+    http_client::{self, Bytes, DynHttpClient, HttpClientExt, RequestBody, ResponseBody},
     providers::openai::OpenAIConfig,
     streaming::{Item, StreamEvent},
 };
@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 
 enum HttpAction {
     Json(StatusCode, Bytes),
-    Sse(Vec<http_client::Result<Bytes>>),
+    Sse(Vec<Result<Bytes, http_client::Error>>),
 }
 
 #[derive(Clone)]
@@ -62,28 +62,23 @@ impl HttpClientExt for ScriptedHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = http_client::Result<Response<BoxedStream>>> + Send + 'static
-    {
+    ) -> impl std::future::Future<Output = Result<Response<ResponseBody>, http_client::Error>>
+    + Send
+    + 'static {
         let actions = Arc::clone(&self.actions);
         let calls = Arc::clone(&self.calls);
         async move {
             calls.fetch_add(1, Ordering::SeqCst);
             let next = actions.lock().ok().and_then(|mut q| q.pop_front());
             match next {
-                Some(HttpAction::Json(status, body)) => {
-                    let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(body)]));
-                    Ok(Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(stream)?)
-                }
-                Some(HttpAction::Sse(chunks)) => {
-                    let stream: BoxedStream = Box::pin(futures::stream::iter(chunks));
-                    Ok(Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/event-stream")
-                        .body(stream)?)
-                }
+                Some(HttpAction::Json(status, body)) => Ok(Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(ResponseBody::Complete(body))?),
+                Some(HttpAction::Sse(chunks)) => Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(ResponseBody::stream(futures::stream::iter(chunks)))?),
                 None => Err(http_client::Error::transient("no scripted response left")),
             }
         }
@@ -177,8 +172,8 @@ fn server_error() -> HttpAction {
     )
 }
 
-fn zero_backoff_retry(retries: u32) -> Retry {
-    Retry::policy(RetryPolicy::new(retries).with_backoff(Backoff::fixed(Duration::ZERO)))
+fn zero_backoff_retry(retries: u32) -> RetryPolicy {
+    RetryPolicy::new(retries).with_backoff(Backoff::fixed(Duration::ZERO))
 }
 
 fn model_over(http: &ScriptedHttp) -> rig_core::DynModel<rig_core::operation::Completion> {

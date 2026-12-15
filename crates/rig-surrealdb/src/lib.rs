@@ -11,8 +11,8 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
+        Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
+        VectorSearchResult, VectorStoreError,
         request::{DynamicSearchFilter, Filter, FilterError, SearchFilter, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
@@ -90,18 +90,18 @@ impl SearchResult {
     pub fn into_result<T: DeserializeOwned>(
         self,
     ) -> Result<VectorSearchResult<T>, VectorStoreError> {
-        Ok(VectorSearchResult {
-            score: self.distance,
-            id: record_key_to_string(&self.id.key),
-            document: serde_json::from_str(&self.document).map_err(VectorStoreError::JsonError)?,
-        })
+        Ok(VectorSearchResult::new(
+            self.distance,
+            record_key_to_string(self.id.key),
+            serde_json::from_str(&self.document)?,
+        ))
     }
 }
 
-fn record_key_to_string(key: &RecordIdKey) -> String {
+fn record_key_to_string(key: RecordIdKey) -> String {
     match key {
         RecordIdKey::Number(value) => value.to_string(),
-        RecordIdKey::String(value) => value.clone(),
+        RecordIdKey::String(value) => value,
         RecordIdKey::Uuid(value) => value.to_string(),
         RecordIdKey::Array(_) | RecordIdKey::Object(_) | RecordIdKey::Range(_) => key.to_sql(),
     }
@@ -143,12 +143,6 @@ where
 /// own SQL escaping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SurrealSearchFilter(String);
-
-impl SurrealSearchFilter {
-    fn inner(self) -> String {
-        self.0
-    }
-}
 
 impl DynamicSearchFilter for SurrealSearchFilter {
     fn from_dynamic_filter(filter: Filter<serde_json::Value>) -> Result<Self, FilterError> {
@@ -280,97 +274,68 @@ where
     ) -> Self {
         Self::new(model, surreal, None, SurrealDistanceFunction::Cosine)
     }
+}
 
-    /// Embeds the query and runs the search. The request filter is bound as a
-    /// query parameter, defaulting to `true` when absent, and an absent threshold
-    /// binds zero.
-    async fn run_search_query(
+impl<C> ProjectedIndex for SurrealVectorStore<C>
+where
+    C: Connection,
+{
+    type Filter = SurrealSearchFilter;
+
+    /// Returns matches by descending distance. The filter defaults to true and
+    /// the threshold to zero. A document decoding error fails the search.
+    async fn search<P: SearchProjection>(
         &self,
-        req: &VectorSearchRequest<SurrealSearchFilter>,
-        with_document: bool,
-    ) -> Result<surrealdb::IndexedResults, VectorStoreError> {
-        let embedded_query: Vec<f64> = self.model.embed_text(req.query()).await?.vec;
-
-        self.surreal
-            .query(self.search_query(with_document).as_str())
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let embedded_query = self.model.embed_text(req.query()).await?.vec;
+        let fields = if P::WITH_DOCUMENT {
+            ", document, embedded_text"
+        } else {
+            ""
+        };
+        let distance = format!("{}($vec, embedding)", self.distance_function);
+        let query = format!(
+            "SELECT id{fields}, {distance} as distance \
+             from type::table($tablename) \
+             where {distance} >= $threshold AND $filter \
+             order by distance desc LIMIT $limit"
+        );
+        let mut response = self
+            .surreal
+            .query(query.as_str())
             .bind(("vec", embedded_query))
             .bind(("tablename", self.documents_table.clone()))
             .bind(("threshold", req.threshold().unwrap_or(0.)))
             .bind(("limit", req.samples() as usize))
             .bind((
                 "filter",
-                req.filter()
-                    .cloned()
-                    .map_or("true".into(), SurrealSearchFilter::inner),
+                req.into_filter()
+                    .map_or_else(|| "true".to_owned(), |filter| filter.0),
             ))
             .await
-            .map_err(VectorStoreError::datastore)
-    }
-
-    fn search_query(&self, with_document: bool) -> String {
-        let document = if with_document { ", document" } else { "" };
-        let embedded_text = if with_document { ", embedded_text" } else { "" };
-
-        let Self {
-            distance_function, ..
-        } = self;
-
-        format!(
-            "
-            SELECT id {document} {embedded_text}, {distance_function}($vec, embedding) as distance \
-              from type::table($tablename) \
-              where {distance_function}($vec, embedding) >= $threshold AND $filter \
-              order by distance desc \
-            LIMIT $limit",
-        )
-    }
-}
-
-impl<C> VectorStoreIndex for SurrealVectorStore<C>
-where
-    C: Connection,
-{
-    type Filter = SurrealSearchFilter;
-
-    /// Returns matches scored by distance and keyed by record id, ordered by descending
-    /// distance value. Errors when a stored document does not deserialize into `T`.
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
-        &self,
-        req: VectorSearchRequest<SurrealSearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let mut response = self.run_search_query(&req, true).await?;
-
-        let rows: Vec<SearchResult> = response.take(0).map_err(VectorStoreError::datastore)?;
-
-        let rows: Vec<VectorSearchResult<T>> = rows
-            .into_iter()
-            .map(SearchResult::into_result)
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(rows)
-    }
-
-    /// Like `top_n` but returns only scores and record ids, without
-    /// deserializing documents.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<SurrealSearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let mut response = self.run_search_query(&req, false).await?;
-
-        let rows: Vec<SearchResultOnlyId> = response
-            .take::<Vec<SearchResultOnlyId>>(0)
             .map_err(VectorStoreError::datastore)?;
-
-        let rows: Vec<VectorSearchIdResult> = rows
-            .into_iter()
-            .map(|row| VectorSearchIdResult {
-                score: row.distance,
-                id: record_key_to_string(&row.id.key),
-            })
-            .collect();
-
-        Ok(rows)
+        Ok(match P::COLUMNS {
+            Columns::Ids(ids) => {
+                let rows: Vec<SearchResultOnlyId> =
+                    response.take(0).map_err(VectorStoreError::datastore)?;
+                ids(rows
+                    .into_iter()
+                    .map(|row| {
+                        VectorSearchIdResult::new(row.distance, record_key_to_string(row.id.key))
+                    })
+                    .collect())
+            }
+            Columns::Documents(documents) => {
+                let rows: Vec<SearchResult> =
+                    response.take(0).map_err(VectorStoreError::datastore)?;
+                documents(
+                    rows.into_iter()
+                        .map(SearchResult::into_result)
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+        })
     }
 }
 

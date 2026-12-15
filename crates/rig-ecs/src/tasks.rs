@@ -84,9 +84,6 @@ pub(crate) fn run_settle_frames(wake: Res<Wake>, mut left: Local<u32>) {
     }
 }
 
-/// What a finished task does to its entity: inserts its output.
-type Finish = Box<dyn FnOnce(EntityWorldMut) + Send>;
-
 /// Work running off the main thread for its entity, such as a tool call's
 /// work: when
 /// it finishes, the kernel replaces it with its output in [`PollTasks`], as a
@@ -101,12 +98,17 @@ pub struct Running(Work);
 /// What a [`Running`] waits for.
 enum Work {
     /// One output, when the task finishes.
-    Task(Task<Finish>),
+    Task(Task<Box<dyn FnOnce(EntityWorldMut) + Send>>),
     /// An output per item, as they come, until the task ends.
     Stream {
-        items: Receiver<Finish>,
+        items: Receiver<Box<dyn FnOnce(EntityWorldMut) + Send>>,
         task: Task<()>,
     },
+}
+
+/// Takes only the items already queued, so a busy producer cannot hold the frame.
+pub(crate) fn arrived<T>(items: &Receiver<T>) -> impl Iterator<Item = T> + '_ {
+    std::iter::from_fn(move || items.try_recv().ok()).take(items.len())
 }
 
 impl Running {
@@ -157,7 +159,8 @@ impl Running {
         wake: &Wake,
         items: impl Stream<Item = T> + ConditionalSend + 'static,
     ) -> Self {
-        let (sender, received) = async_channel::bounded(STREAM_ITEMS);
+        let (sender, received) =
+            async_channel::bounded::<Box<dyn FnOnce(EntityWorldMut) + Send>>(STREAM_ITEMS);
         let wake = wake.clone();
         let task = pool.spawn(async move {
             let mut items = std::pin::pin!(items);
@@ -166,7 +169,7 @@ impl Running {
                     entity.insert(Done(item));
                 };
                 // Dropped with its entity: nothing reads the rest.
-                if sender.send(Box::new(insert) as Finish).await.is_err() {
+                if sender.send(Box::new(insert)).await.is_err() {
                     break;
                 }
                 wake.wake();
@@ -190,7 +193,8 @@ impl Running {
         Self(Work::Task(pool.spawn(async move {
             let output = work.await;
             wake.wake();
-            Box::new(move |entity: EntityWorldMut| finish(entity, output)) as Finish
+            Box::new(move |entity: EntityWorldMut| finish(entity, output))
+                as Box<dyn FnOnce(EntityWorldMut) + Send>
         })))
     }
 
@@ -206,11 +210,7 @@ impl Running {
         match &mut self.0 {
             Work::Task(task) => check_ready(task).is_some(),
             Work::Stream { items, task } => {
-                // Only what came before this look, as in `finish`.
-                let came = items.len();
-                std::iter::from_fn(|| items.try_recv().ok())
-                    .take(came)
-                    .for_each(drop);
+                arrived(items).for_each(drop);
                 check_ready(task).is_some()
             }
         }
@@ -368,13 +368,11 @@ pub(crate) fn finish<F: QueryFilter>(
                 }
             }
             Work::Stream { items, task } => {
-                // Every item was sent before the task ended. Only what came
-                // before this look is taken, so a source that keeps sending
-                // never holds the frame.
+                // Check completion first so the final batch includes every send.
                 let ended = check_ready(task).is_some();
-                let came = items.len();
+                let batch = arrived(items);
                 let mut entity = commands.entity(entity);
-                for insert in std::iter::from_fn(|| items.try_recv().ok()).take(came) {
+                for insert in batch {
                     entity.queue(insert);
                 }
                 if ended {

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
@@ -100,8 +100,7 @@ struct Seen {
 #[test]
 fn clients_watch_and_type_and_one_that_never_reads_is_dropped() {
     let big = "x".repeat(800_000);
-    let model =
-        MockCompletionModel::from_stream_turns([reply("hi there"), reply(&big), reply(&big)]);
+    let model = Model::from_stream_turns([reply("hi there"), reply(&big), reply(&big)]);
     let home = scratch_home("attach");
     let id = SessionId::generate();
     let (mut app, wakes) = app_in(&home, &id);

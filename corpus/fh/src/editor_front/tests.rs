@@ -1,7 +1,8 @@
 use std::time::Instant;
 
 use rig_basics::coding_tools::{EditTool, ReadTool, WriteTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, ToolOutputs, app_on, calls, connect as connect_model, first_agent, log_ended,
@@ -62,7 +63,7 @@ impl FakeEditor {
 /// An app with the file tools and the editor front on `model`, plus what
 /// `add` adds.
 fn app_with(
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     add: impl FnOnce(&mut App),
 ) -> (App, std::sync::mpsc::Receiver<()>) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
@@ -104,7 +105,7 @@ fn open_buffers_win_and_edits_are_reviewed() {
         { "old_text": "draft", "new_text": "DRAFT" },
         { "old_text": "end", "new_text": "END" },
     ]);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("r1", "read", json!({ "path": a_path })),
         calls("e1", "edit", json!({ "path": a_path, "edits": edits })),
         calls("w1", "write", json!({ "path": b_path, "content": "new\n" })),
@@ -220,7 +221,7 @@ fn a_gate_that_asks_goes_before_the_review() {
     std::fs::write(&a, "disk\n").ok();
     let a_path = a.display().to_string();
     let edits = json!([{ "old_text": "draft", "new_text": "DRAFT" }]);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("e1", "edit", json!({ "path": a_path, "edits": edits })),
         reply("Done."),
     ]);

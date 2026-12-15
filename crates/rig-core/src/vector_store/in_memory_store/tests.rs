@@ -92,12 +92,9 @@ async fn non_equality_documents_support_search_and_filters() -> anyhow::Result<(
     store.add_documents_with_ids([("sale", doc, embeddings)]);
     store.add_documents([product(4.5)]);
     let index = store.index(MockEmbeddings::model());
-    let request = VectorSearchRequest::builder()
-        .query("product")
-        .samples(2)
-        .threshold(0.9)
-        .filter(Filter::gt("price", serde_json::json!(2.0)))
-        .build();
+    let request = VectorSearchRequest::new("product", 2)
+        .with_threshold(0.9)
+        .with_filter(Filter::gt("price", serde_json::json!(2.0)));
     let documents = index.top_n::<Product>(request.clone()).await?;
     let ids = index.top_n_ids(request).await?;
     anyhow::ensure!(
@@ -492,7 +489,7 @@ async fn top_n_honors_filter_and_threshold() {
         }
     }
 
-    // `MockEmbeddingModel` embeds every query as this fixed 10-dim vector; give
+    // `MockEmbeddings::model()` embeds every query as this fixed 10-dim vector; give
     // every document the same embedding so all cosine similarities are 1.0 and
     // only the filter/threshold decide the result set.
     let vec = vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
@@ -523,38 +520,20 @@ async fn top_n_honors_filter_and_threshold() {
     };
 
     // No filter: every document is returned.
-    let all = ids(VectorSearchRequest::builder()
-        .query("q")
-        .samples(10)
-        .build())
-    .await;
+    let all = ids(VectorSearchRequest::new("q", 10)).await;
     assert_eq!(all, vec!["a", "b", "c"]);
 
     // Metadata filter: only documents whose `category` field is `fruit`.
-    let fruit = ids(VectorSearchRequest::builder()
-        .query("q")
-        .samples(10)
-        .filter(Filter::eq("category", json!("fruit")))
-        .build())
-    .await;
+    let category = Filter::eq("category", json!("fruit"));
+    let fruit = ids(VectorSearchRequest::new("q", 10).with_filter(category)).await;
     assert_eq!(fruit, vec!["a", "c"]);
 
     // Threshold above the maximum similarity (1.0): nothing qualifies.
-    let none = ids(VectorSearchRequest::builder()
-        .query("q")
-        .samples(10)
-        .threshold(2.0)
-        .build())
-    .await;
+    let none = ids(VectorSearchRequest::new("q", 10).with_threshold(2.0)).await;
     assert!(none.is_empty());
 
     // Threshold at or below the similarity keeps all matches.
-    let kept = ids(VectorSearchRequest::builder()
-        .query("q")
-        .samples(10)
-        .threshold(0.5)
-        .build())
-    .await;
+    let kept = ids(VectorSearchRequest::new("q", 10).with_threshold(0.5)).await;
     assert_eq!(kept, vec!["a", "b", "c"]);
 }
 
@@ -592,12 +571,7 @@ async fn top_n_excludes_non_finite_similarity() {
     .index(MockEmbeddings::model());
 
     let ids: Vec<String> = index
-        .top_n_ids(
-            VectorSearchRequest::builder()
-                .query("q")
-                .samples(10)
-                .build(),
-        )
+        .top_n_ids(VectorSearchRequest::new("q", 10))
         .await
         .unwrap()
         .into_iter()
@@ -697,10 +671,7 @@ async fn lsh_with_zero_tables_scores_every_document() -> anyhow::Result<()> {
         }))
         .build()
         .index(MockEmbeddings::model());
-    let request = VectorSearchRequest::builder()
-        .query("q")
-        .samples(10)
-        .build();
+    let request = VectorSearchRequest::new("q", 10);
     let ids: Vec<String> = index
         .top_n_ids(request)
         .await?
@@ -725,12 +696,7 @@ async fn a_sample_count_is_never_truncated() {
     let index = InMemoryVectorStore::from_documents_with_ids([("a", doc, embeddings)])
         .index(MockEmbeddings::model());
     let samples = u64::from(u32::MAX) + 1;
-    let request = || {
-        VectorSearchRequest::builder()
-            .query("q")
-            .samples(samples)
-            .build()
-    };
+    let request = || VectorSearchRequest::new("q", samples);
     let ids = index.top_n_ids(request()).await;
     let docs = index.top_n::<Product>(request()).await;
 

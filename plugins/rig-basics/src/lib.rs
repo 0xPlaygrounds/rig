@@ -5,7 +5,8 @@
 //! path: [`prompt`], [`agents_md`], [`skills`], [`models`], [`login`],
 //! [`sessions`], [`agent_picker`], [`compaction`], [`telemetry`],
 //! [`activity`], [`coding_tools`], [`redact`], [`approval`], [`preview`],
-//! [`reload`], [`print`](mod@print), [`helpers`], [`budget`], [`subagents`]
+//! [`reload`], [`print`](mod@print), [`helpers`], [`budget`], [`subagents`], [`review_desk`],
+//! [`workflow_writer`] (saved policies using [`workflow`])
 //! and [`welcome`]. [`session_picker`] is a service only some plugins add,
 //! and [`external_session`] holds the types a plugin shares with an external
 //! session front.
@@ -34,12 +35,15 @@ pub mod print;
 pub mod prompt;
 pub mod redact;
 pub mod reload;
+pub mod review_desk;
 pub mod session_picker;
 pub mod sessions;
 pub mod skills;
 pub mod subagents;
 pub mod telemetry;
 pub mod welcome;
+pub mod workflow;
+pub mod workflow_writer;
 
 /// Registers `/help` and `/quit`.
 #[derive(Default)]

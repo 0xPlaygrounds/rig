@@ -106,15 +106,12 @@ struct Tally {
     slowest: Option<(Duration, String)>,
 }
 
-/// Measurements by plugin name.
-type Table = BTreeMap<String, Tally>;
-
 /// The measurements, kept in memory only.
 #[derive(Resource, Default)]
 pub struct Perf {
-    session: Table,
+    session: BTreeMap<String, Tally>,
     /// The turns that run, and the last one.
-    turns: HashMap<Entity, Table>,
+    turns: HashMap<Entity, BTreeMap<String, Tally>>,
     last_turn: Option<Entity>,
     stalls: Vec<Stall>,
     /// The plugins named in a notice this session.
@@ -224,7 +221,7 @@ impl Tally {
 }
 
 /// `table` in whole milliseconds.
-fn perfs(table: &Table) -> BTreeMap<String, PluginPerf> {
+fn perfs(table: &BTreeMap<String, Tally>) -> BTreeMap<String, PluginPerf> {
     let perf = |tally: &Tally| PluginPerf {
         held_up_ms: millis(tally.held_up),
         background_ms: millis(tally.background),
@@ -374,28 +371,25 @@ fn turn_started(
         return;
     }
     perf.last_turn = Some(turn);
-    perf.turns.insert(turn, Table::default());
+    perf.turns.insert(turn, BTreeMap::default());
     let last = perf.last_turn;
     perf.turns
         .retain(|&turn, _| running.contains(turn) || Some(turn) == last);
 }
 
-/// What a held effect is, for [`hold_added`].
-type HeldEffect = (
-    Option<&'static ToolRequest>,
-    Has<ModelRequest>,
-    Has<Outcome>,
-    Option<&'static Turn>,
-    Option<&'static CallOf>,
-    Has<Incoming>,
-    Option<&'static EffectRequest>,
-);
-
 /// Starts timing a hold: what it holds and the turn it holds up.
 fn hold_added(
     added: On<Add<HoldOf>>,
     holds: Query<(&HoldOf, Has<Ask>)>,
-    effects: Query<HeldEffect>,
+    effects: Query<(
+        Option<&ToolRequest>,
+        Has<ModelRequest>,
+        Has<Outcome>,
+        Option<&Turn>,
+        Option<&CallOf>,
+        Has<Incoming>,
+        Option<&EffectRequest>,
+    )>,
     calls: Query<&Calls>,
     models: Query<(), With<ModelRequest>>,
     turns: Query<&Turn>,

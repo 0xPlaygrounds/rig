@@ -226,7 +226,7 @@ fn picked_rows(app: &mut App) -> Vec<Row> {
     let rows = pickers
         .iter(world)
         .next()
-        .map(|picker| picker.tree.rows.clone());
+        .map(|picker| picker.tree.rows().cloned().collect());
     rows.unwrap_or_default()
 }
 

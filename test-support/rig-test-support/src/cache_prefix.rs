@@ -13,10 +13,6 @@
 use rig_core::json_utils::remove_preserving_order;
 use serde_json::Value;
 
-/// One cache-ordered block of a request, tagged with the field it came from so a
-/// violation report says *where* the prefix moved.
-pub type PrefixBlock = (&'static str, String);
-
 /// Flatten a provider request body into cache-ordered blocks.
 ///
 /// Returns `None` for endpoints this check does not model — an unmodeled shape
@@ -25,8 +21,8 @@ pub type PrefixBlock = (&'static str, String);
 /// The block order per endpoint is the order the provider renders the prompt in,
 /// which is what the cache actually keys on. Getting that order wrong would make
 /// the check compare blocks that never sit next to each other on the wire.
-pub fn canonical_prefix_blocks(path: &str, body: &Value) -> Option<Vec<PrefixBlock>> {
-    let mut blocks: Vec<PrefixBlock> = Vec::new();
+pub fn canonical_prefix_blocks(path: &str, body: &Value) -> Option<Vec<(&'static str, String)>> {
+    let mut blocks: Vec<(&'static str, String)> = Vec::new();
 
     // A field may hold a list of blocks or a single one: Anthropic's `system` can
     // be a plain string, and Gemini's `systemInstruction` is one Content *object*.
@@ -307,13 +303,16 @@ const CONVERSATION_LEVELS: &[&str] = &["messages", "contents", "input"];
 /// while continuing the same conversation is exactly the prefix move this check
 /// exists to catch, so it must not be able to disguise itself as a new
 /// conversation.
-pub fn continues_the_same_conversation(earlier: &[PrefixBlock], later: &[PrefixBlock]) -> bool {
+pub fn continues_the_same_conversation(
+    earlier: &[(&'static str, String)],
+    later: &[(&'static str, String)],
+) -> bool {
     // On OpenAI-compatible wires the system prompt is itself a `messages` entry,
     // and it is identical across unrelated runs that share a preamble (a batch
     // extractor over different texts). Keying identity on it would merge those
     // into one conversation, so identity is the first message that is *not* a
     // system/developer instruction — the conversation's opening turn.
-    let first_message = |blocks: &[PrefixBlock]| {
+    let first_message = |blocks: &[(&'static str, String)]| {
         blocks
             .iter()
             .filter(|(level, _)| CONVERSATION_LEVELS.contains(level))
@@ -333,7 +332,7 @@ pub fn continues_the_same_conversation(earlier: &[PrefixBlock], later: &[PrefixB
             .map(|(_, block)| block.clone())
     };
 
-    let message_count = |blocks: &[PrefixBlock]| {
+    let message_count = |blocks: &[(&'static str, String)]| {
         blocks
             .iter()
             .filter(|(level, _)| CONVERSATION_LEVELS.contains(level))
@@ -384,8 +383,8 @@ impl std::fmt::Display for Violation {
 pub fn compare(
     scenario: &str,
     pair: usize,
-    earlier: &[PrefixBlock],
-    later: &[PrefixBlock],
+    earlier: &[(&'static str, String)],
+    later: &[(&'static str, String)],
 ) -> Option<Violation> {
     for (index, (earlier_level, earlier_block)) in earlier.iter().enumerate() {
         let Some((later_level, later_block)) = later.get(index) else {
@@ -428,7 +427,7 @@ pub fn compare(
 fn finished_turn_lost_its_signatures(
     earlier: &str,
     later: &str,
-    later_blocks: &[PrefixBlock],
+    later_blocks: &[(&'static str, String)],
     index: usize,
 ) -> bool {
     let (Ok(mut earlier), Ok(later)) = (

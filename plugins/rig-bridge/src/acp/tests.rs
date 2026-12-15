@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Agent, Opening, Peer, Steering, converse, step_cumulative};
-use crate::harness::{ContextSnapshot, Event, Part, Prompt, Steer, failure, parse_usage};
+use crate::harness::{ContextSnapshot, Controls, Event, Part, Prompt, Steer, failure, parse_usage};
 
 /// An agent with no system prompt channel, one sign-in and a model request.
 struct Plain {
@@ -40,13 +40,6 @@ impl Agent for Plain {
 
     fn session_meta(&self, _: &Value, _: &str) -> Option<Value> {
         None
-    }
-
-    fn choose(&self, session: &str, _: &Value, opening: &Opening) -> Vec<(&'static str, Value)> {
-        vec![(
-            "session/set_model",
-            json!({ "sessionId": session, "modelId": opening.model }),
-        )]
     }
 
     fn sign_in(&self, _: &Value) -> Option<String> {
@@ -84,9 +77,6 @@ impl Agent for Plain {
         result.get("status") == Some(&json!("queued"))
     }
 }
-
-/// What the scripted agent was sent, in order.
-type Received = Arc<Mutex<Vec<Value>>>;
 
 /// Runs `prompts` against a scripted ACP duplex responder, returning `(events, received)`.
 async fn run_acp(
@@ -129,7 +119,7 @@ async fn run_acp_on(
     mut responder: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
 ) -> (Vec<Event>, Vec<Value>) {
     let (client, server) = tokio::io::duplex(1 << 16);
-    let received = Received::default();
+    let received = Arc::<Mutex<Vec<Value>>>::default();
     let seen = received.clone();
     let task = tokio::spawn(async move {
         let (reader, mut writer) = tokio::io::split(server);
@@ -160,7 +150,7 @@ async fn run_acp_on(
         let _ = prompts_tx.send(prompt);
     }
     drop(prompts_tx);
-    let mut peer = Peer::new(reader, writer, events_tx, agent);
+    let mut peer = crate::rpc::Wire::with_codec(reader, writer, events_tx, Peer::new(agent), None);
     let ended = converse(
         &mut peer,
         Opening {
@@ -173,9 +163,7 @@ async fn run_acp_on(
             mcp_token: "secret".to_owned(),
             tools: vec!["read".to_owned()],
         },
-        prompts_rx,
-        steers,
-        stops,
+        Controls::new(prompts_rx, steers, stops),
     )
     .await;
     drop(peer);
@@ -341,6 +329,33 @@ async fn the_session_opens_signed_in_with_rig_s_server_and_the_model() {
             .and_then(|chosen| chosen.pointer("/params/modelId")),
         Some(&json!("model-1")),
     );
+}
+
+#[tokio::test]
+async fn a_request_sharing_the_open_id_is_not_the_answer() {
+    let (events, received) = run_acp(Arc::new(Plain::basic()), "", Vec::new(), |message| {
+        let id = message.get("id");
+        match message.get("method").and_then(Value::as_str) {
+            Some("session/new") => vec![
+                json!({ "id": id, "method": "fs/read_text_file" }),
+                json!({ "id": id, "method": null, "result": { "sessionId": "wrong" } }),
+                json!({ "id": id, "result": { "sessionId": "right" } }),
+            ],
+            Some(_) => vec![json!({ "id": id, "result": {} })],
+            None => Vec::new(),
+        }
+    })
+    .await;
+    assert_eq!(events, [Event::Saved("right".to_owned())]);
+    let open_id = sent(&received, "session/new")
+        .into_iter()
+        .next()
+        .and_then(|msg| msg.get("id"));
+    let refusal = received
+        .iter()
+        .find(|msg| msg.pointer("/error/code") == Some(&json!(-32601)));
+    assert!(open_id.is_some());
+    assert_eq!(refusal.and_then(|msg| msg.get("id")), open_id);
 }
 
 #[tokio::test]

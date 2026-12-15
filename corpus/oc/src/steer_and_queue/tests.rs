@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, calls, collect, first_agent, log_ended, press, reply,
@@ -23,7 +24,10 @@ fn shell(called: On<ToolCalled<serde_json::Value>>, mut shells: ResMut<Shells>) 
 
 /// The kernel, the journal, the terminal view and the plugin on `store`,
 /// with the scripted `model`, after the first frame; and the agent, shown.
-fn start(store: &MemoryStore, model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn start(
+    store: &MemoryStore,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(scripted_models([("test/model", model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, PickPlugin, SteerQueuePlugin))
@@ -48,7 +52,7 @@ fn start(store: &MemoryStore, model: &MockCompletionModel) -> (App, Receiver<()>
 }
 
 /// The messages of the model's request `at`, as text.
-fn request(model: &MockCompletionModel, at: usize) -> Vec<String> {
+fn request(model: &Model<MockScript, MockRuntime>, at: usize) -> Vec<String> {
     let requests = model.requests();
     let history = requests.get(at).map(|request| request.chat_history.clone());
     let messages = history.unwrap_or_default();
@@ -103,7 +107,7 @@ fn typed(app: &mut App) -> String {
 /// as the spec's scripted test runs them.
 #[test]
 fn steer_queue_edit_interrupt_and_restart() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "shell", serde_json::json!({})),
         reply("done 1"),
         calls("c2", "shell", serde_json::json!({})),

@@ -12,9 +12,7 @@ use rig::ws_client::WebSocketClientExt;
 use rig_cassette::http::link::Links;
 use rig_cassette::http::{CassetteMode, CassetteSpec};
 
-use super::super::support::{
-    Exchange, REALTIME_CALL_RULES, openai_call, with_openai_call_cassette,
-};
+use super::super::support::{REALTIME_CALL_RULES, openai_call, with_openai_call_cassette};
 use crate::voice::{
     Fault, Told, assert_two_turns_a_cut_and_a_tool, pin_causes_and_needs, refused_on,
     setup_for_a_call, two_turns_a_cut_and_a_tool_on_a_call, wrong,
@@ -26,13 +24,17 @@ const CELL: &str = "realtime_webrtc/two_voice_turns_a_cut_and_a_tool_call";
 /// The call's track is G.711: 8 kHz once decoded.
 const HEARD: AudioFormat = AudioFormat::PCM_8K;
 
-const EXCHANGE: Exchange = |config, http, offer| {
+fn exchange(
+    config: OpenAIConfig,
+    http: rig::rig_reqwest::ReqwestClient,
+    offer: String,
+) -> futures::future::BoxFuture<'static, Result<rig::live::Answer, rig::ProviderError>> {
     Box::pin(async move {
         let (_, session) = Realtime::for_call(setup_for_a_call(MODEL), HEARD)
             .map_err(|err| rig::error::ProviderError::request(err.to_string()))?;
         config.realtime_offer(&session, offer)?.post(&http).await
     })
-};
+}
 
 async fn session(config: OpenAIConfig, links: Links, backend: impl WebSocketClientExt) -> Told {
     let offer = config.realtime_calls().expect("the offer's request");
@@ -52,7 +54,7 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
     with_openai_call_cassette(
         "realtime_webrtc/two_voice_turns_a_cut_and_a_tool_call",
         REALTIME_CALL_RULES,
-        EXCHANGE,
+        exchange,
         |config, links| async move {
             let told = session(config, links.clone(), links.clone()).await;
             assert_two_turns_a_cut_and_a_tool(&told);
@@ -89,7 +91,7 @@ async fn a_session_that_is_wrong_on_the_channel_fails_the_replay() {
     for fault in [Fault::Hasty(0), Fault::Mute(0)] {
         let (spec, mode) = (CassetteSpec::new(CELL), CassetteMode::Replay);
         let (cassette, config, links) =
-            openai_call(spec, REALTIME_CALL_RULES, mode, EXCHANGE).await;
+            openai_call(spec, REALTIME_CALL_RULES, mode, exchange).await;
         let session = |backend| session(config, links.clone(), backend);
         let failed = wrong((cassette, links.clone()), fault, session).await;
         // The tracks are not made wrong: it is the channel's own tape that refuses it.
@@ -107,7 +109,7 @@ async fn a_session_that_skips_a_cause_or_is_early_for_a_need_fails_the_replay() 
         |fault| async move {
             let (spec, mode) = (CassetteSpec::new(CELL), CassetteMode::Replay);
             let (cassette, config, links) =
-                openai_call(spec, REALTIME_CALL_RULES, mode, EXCHANGE).await;
+                openai_call(spec, REALTIME_CALL_RULES, mode, exchange).await;
             let session = |backend| session(config, links.clone(), backend);
             wrong((cassette, links.clone()), fault, session).await
         },

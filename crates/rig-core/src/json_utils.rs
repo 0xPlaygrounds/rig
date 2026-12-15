@@ -1,8 +1,9 @@
-use serde::de::Deserializer;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::marker::PhantomData;
 use std::sync::LazyLock;
 
 use crate::tool::decode::{Whole, whole};
@@ -144,30 +145,30 @@ pub fn canonical(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Serializes borrowed fields in key order. The wrapper determines how
+/// nested values (notably numbers) are serialized.
+pub(crate) fn serialize_sorted_object<'a, S: serde::Serializer, T: Serialize>(
+    fields: &'a serde_json::Map<String, serde_json::Value>,
+    serializer: S,
+    wrap: impl Fn(&'a serde_json::Value) -> T,
+) -> Result<S::Ok, S::Error> {
+    let entries = fields.iter().map(|(key, value)| (key, wrap(value)));
+    if fields.keys().is_sorted() {
+        return serializer.collect_map(entries);
+    }
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    serializer.collect_map(entries)
+}
+
 /// Borrows a [`serde_json::Value`] and serializes object keys in
 /// lexicographic order without cloning or rebuilding the value tree.
-struct CanonicalRef<'a>(&'a serde_json::Value);
+pub(crate) struct CanonicalRef<'a>(pub(crate) &'a serde_json::Value);
 
 impl Serialize for CanonicalRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
-            serde_json::Value::Object(map) => {
-                if map.len() <= 1
-                    || map
-                        .keys()
-                        .zip(map.keys().skip(1))
-                        .all(|(left, right)| left <= right)
-                {
-                    return serializer
-                        .collect_map(map.iter().map(|(key, value)| (key, Self(value))));
-                }
-                let mut entries: Vec<(&str, &serde_json::Value)> = map
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value))
-                    .collect();
-                entries.sort_unstable_by_key(|(left, _)| *left);
-                serializer.collect_map(entries.into_iter().map(|(key, value)| (key, Self(value))))
-            }
+            serde_json::Value::Object(map) => serialize_sorted_object(map, serializer, Self),
             serde_json::Value::Array(items) => serializer.collect_seq(items.iter().map(Self)),
             other => other.serialize(serializer),
         }
@@ -200,16 +201,13 @@ pub fn remove_preserving_order(
 
 /// `b`'s top-level keys over `a`'s when both are objects, each replacing the
 /// whole value it covers; otherwise `a`. [`deep_merge`] merges nested objects.
-pub fn merge(a: serde_json::Value, b: serde_json::Value) -> serde_json::Value {
-    match (a, b) {
-        (serde_json::Value::Object(mut a_map), serde_json::Value::Object(b_map)) => {
-            b_map.into_iter().for_each(|(key, value)| {
-                a_map.insert(key, value);
-            });
-            serde_json::Value::Object(a_map)
+pub fn merge(mut a: serde_json::Value, b: serde_json::Value) -> serde_json::Value {
+    if let (serde_json::Value::Object(lower), serde_json::Value::Object(upper)) = (&mut a, b) {
+        for (key, value) in upper {
+            lower.insert(key, value);
         }
-        (a, _) => a,
     }
+    a
 }
 
 /// Merges `upper` into `body` in place: objects key by key, recursively; any
@@ -219,14 +217,17 @@ pub fn deep_merge(
     upper: serde_json::Map<String, serde_json::Value>,
 ) {
     for (key, value) in upper {
-        match (body.get_mut(&key), value) {
-            (Some(serde_json::Value::Object(lower)), serde_json::Value::Object(upper)) => {
-                deep_merge(lower, upper)
-            }
-            (_, value) => {
-                body.insert(key, value);
-            }
+        merge_value(body.entry(key).or_insert(serde_json::Value::Null), value);
+    }
+}
+
+/// Apply one layer at a single body key.
+pub(crate) fn merge_value(lower: &mut serde_json::Value, upper: serde_json::Value) {
+    match (lower, upper) {
+        (serde_json::Value::Object(lower), serde_json::Value::Object(upper)) => {
+            deep_merge(lower, upper)
         }
+        (lower, upper) => *lower = upper,
     }
 }
 
@@ -275,12 +276,10 @@ impl<'de> Deserializer<'de> for FieldNames<'_> {
         self,
         _: &'static str,
         fields: &'static [&'static str],
-        _: V,
+        visitor: V,
     ) -> Result<V::Value, Self::Error> {
         *self.0 = fields;
-        Err(serde::de::Error::custom(
-            "only a struct's field names are read",
-        ))
+        self.deserialize_any(visitor)
     }
 
     serde::forward_to_deserialize_any! {
@@ -308,10 +307,7 @@ pub(crate) fn merge_params(
 /// This deliberately unwraps [`serde_json::Value::String`] and is only for
 /// provider decoding, before a value enters Rig's canonical message model.
 pub fn value_to_json_string(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
+    value_to_json_cow(value).into_owned()
 }
 
 /// Borrow a provider-wire field as JSON text when it is already a string, or
@@ -331,59 +327,61 @@ pub(crate) fn value_to_json_cow(value: &serde_json::Value) -> std::borrow::Cow<'
 /// inside a JSON string ends with `}`.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ObjectCompleteness {
-    seen_non_ws: bool,
-    started_object: bool,
+    started: bool,
     depth: usize,
-    in_string: bool,
-    escaped: bool,
+    quote: Quote,
     trailing_or_invalid: bool,
+}
+
+/// String boundaries shared by the incremental and cut-off argument scans.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Quote {
+    #[default]
+    Outside,
+    Inside,
+    Escape,
+}
+
+impl Quote {
+    fn push(&mut self, byte: u8) {
+        *self = match (*self, byte) {
+            (Self::Outside, b'"') | (Self::Escape, _) => Self::Inside,
+            (Self::Inside, b'"') => Self::Outside,
+            (Self::Inside, b'\\') => Self::Escape,
+            _ => *self,
+        };
+    }
 }
 
 impl ObjectCompleteness {
     /// Feed the next streamed fragment into the tracker.
     pub(crate) fn push(&mut self, fragment: &str) {
-        if self.trailing_or_invalid || fragment.is_empty() {
+        if self.trailing_or_invalid {
             return;
         }
-        let mut bytes = fragment.as_bytes();
-        if !self.seen_non_ws {
-            let trimmed = fragment.trim_start();
-            if trimmed.is_empty() {
-                return;
-            }
-            bytes = trimmed.as_bytes();
-            self.seen_non_ws = true;
-            if bytes.first() == Some(&b'{') {
-                self.started_object = true;
-                self.depth = 1;
-                bytes = bytes.get(1..).unwrap_or_default();
-            } else {
-                self.trailing_or_invalid = true;
-                return;
-            }
-        }
-        for &b in bytes {
-            if self.in_string {
-                if self.escaped {
-                    self.escaped = false;
-                } else if b == b'\\' {
-                    self.escaped = true;
-                } else if b == b'"' {
-                    self.in_string = false;
-                }
-                continue;
-            }
-            if self.depth == 0 {
-                if !b.is_ascii_whitespace() {
+        let rest = if self.started {
+            fragment
+        } else {
+            fragment.trim_start()
+        };
+        for byte in rest.bytes() {
+            if !self.started {
+                self.started = true;
+                if byte != b'{' {
                     self.trailing_or_invalid = true;
                     return;
                 }
-                continue;
+            } else if self.depth == 0 {
+                if byte.is_ascii_whitespace() {
+                    continue;
+                }
+                self.trailing_or_invalid = true;
+                return;
             }
-            match b {
-                b'"' => self.in_string = true,
-                b'{' => self.depth += 1,
-                b'}' => self.depth -= 1,
+            self.quote.push(byte);
+            match (self.quote, byte) {
+                (Quote::Outside, b'{') => self.depth += 1,
+                (Quote::Outside, b'}') => self.depth -= 1,
                 _ => {}
             }
         }
@@ -397,8 +395,7 @@ impl ObjectCompleteness {
 
     /// Returns `false` when [`is_whole_object`] is guaranteed to be `false`.
     pub(crate) const fn is_candidate(&self) -> bool {
-        !self.trailing_or_invalid
-            && (!self.seen_non_ws || (self.started_object && !self.in_string && self.depth == 0))
+        !self.trailing_or_invalid && self.depth == 0
     }
 }
 
@@ -432,8 +429,7 @@ pub fn parse_partial_object(text: &str) -> Option<serde_json::Map<String, serde_
     // almost always near its end.
     const MAX_ATTEMPTS: usize = 256;
     let mut stack: Vec<u8> = Vec::new();
-    let mut in_string = false;
-    let mut escaped = false;
+    let mut quote = Quote::Outside;
     // Keep only the trailing `MAX_ATTEMPTS` cut points.
     let mut cuts: VecDeque<(usize, Vec<u8>, bool)> = VecDeque::with_capacity(MAX_ATTEMPTS);
     let mut record = |at: usize, stack: &[u8], quote: bool| {
@@ -442,44 +438,29 @@ pub fn parse_partial_object(text: &str) -> Option<serde_json::Map<String, serde_
         }
         cuts.push_back((at, stack.to_vec(), quote));
     };
-    let bytes = text.as_bytes();
-    for (at, byte) in bytes.iter().enumerate() {
-        if in_string {
-            match (escaped, *byte) {
-                (true, _) => escaped = false,
-                (false, b'\\') => escaped = true,
-                (false, b'"') => {
-                    in_string = false;
-                    record(at + 1, &stack, false);
-                }
-                (false, _) => {}
-            }
+    let literal = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+');
+    for (at, byte) in text.bytes().enumerate() {
+        quote.push(byte);
+        if quote != Quote::Outside {
             continue;
         }
         match byte {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                stack.push(*byte);
-                record(at + 1, &stack, false);
-            }
+            b'{' | b'[' => stack.push(byte),
             b'}' | b']' => {
                 stack.pop();
-                record(at + 1, &stack, false);
             }
-            b if b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-' || *b == b'+' => {
-                let next = bytes.get(at + 1).copied();
-                if !next.is_some_and(|n| {
-                    n.is_ascii_alphanumeric() || n == b'.' || n == b'-' || n == b'+'
-                }) {
-                    record(at + 1, &stack, false);
-                }
-            }
-            _ => {}
+            b'"' => {}
+            b if literal(b) && !text.as_bytes().get(at + 1).copied().is_some_and(literal) => {}
+            _ => continue,
         }
+        record(at + 1, &stack, false);
     }
-    if in_string {
-        let at = text.len() - usize::from(escaped);
-        record(at, &stack, true);
+    if quote != Quote::Outside {
+        record(
+            text.len() - usize::from(quote == Quote::Escape),
+            &stack,
+            true,
+        );
     }
     let mut candidate = String::with_capacity(text.len() + 16);
     cuts.iter().rev().find_map(|(at, open, quote)| {
@@ -529,23 +510,23 @@ pub fn parse_partial_arguments(text: &str) -> serde_json::Map<String, serde_json
     if text.trim().is_empty() {
         return serde_json::Map::new();
     }
-    if can_be_complete_json(text)
-        && let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
-    {
-        return match value {
+    let complete = |input: &str| {
+        if !can_be_complete_json(input) {
+            return None;
+        }
+        Some(match serde_json::from_str(input).ok()? {
             serde_json::Value::Object(object) => object,
             _ => serde_json::Map::new(),
-        };
+        })
+    };
+    if let Some(object) = complete(text) {
+        return object;
     }
     let repaired = repair_json(text);
-    if matches!(repaired, Cow::Owned(_))
-        && can_be_complete_json(&repaired)
-        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&repaired)
+    if let Cow::Owned(input) = &repaired
+        && let Some(object) = complete(input)
     {
-        return match value {
-            serde_json::Value::Object(object) => object,
-            _ => serde_json::Map::new(),
-        };
+        return object;
     }
     let cut = without_partial_escape(&repaired);
     parse_partial_object(cut)
@@ -557,118 +538,67 @@ pub fn parse_partial_arguments(text: &str) -> serde_json::Map<String, serde_json
 /// backslash that starts no valid escape doubled, as models sometimes write
 /// them. Borrows `text` without allocating when no repair is needed.
 fn repair_json(text: &str) -> Cow<'_, str> {
-    let bytes = text.as_bytes();
-    let mut in_string = false;
-    let mut i = 0;
-    let mut needs_repair_at = None;
-    while let Some(&b) = bytes.get(i) {
-        if !in_string {
-            if b == b'"' {
-                in_string = true;
-            }
-            i += 1;
+    use std::fmt::Write as _;
+    let mut repaired = None;
+    let mut from = 0;
+    let mut quote = Quote::Outside;
+    for (at, c) in text.char_indices() {
+        // Only ASCII bytes affect the quote state.
+        let byte = text.as_bytes().get(at).copied().unwrap_or_default();
+        let previous = quote;
+        quote.push(byte);
+        if previous != Quote::Inside {
             continue;
         }
-        match b {
-            b'"' => {
-                in_string = false;
-                i += 1;
-            }
-            b'\\' => match bytes.get(i + 1) {
-                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u') => {
-                    i += 2;
+        if c == '\\' {
+            // A trailing backslash may begin an escape the next fragment ends.
+            match text.as_bytes().get(at + 1) {
+                None | Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u') => {
+                    continue;
                 }
-                // A trailing backslash may begin an escape the next fragment ends.
-                None => i += 1,
-                Some(_) => {
-                    needs_repair_at = Some(i);
-                    break;
-                }
-            },
-            0x00..=0x1f | 0x7f => {
-                needs_repair_at = Some(i);
-                break;
+                Some(_) => quote = Quote::Inside,
             }
-            0xc2 if bytes
-                .get(i + 1)
-                .is_some_and(|next| (0x80..=0x9f).contains(next)) =>
-            {
-                needs_repair_at = Some(i);
-                break;
-            }
-            _ => i += 1,
+        } else if !c.is_control() {
+            continue;
         }
+        let out = repaired.get_or_insert_with(|| String::with_capacity(text.len() + 8));
+        out.push_str(text.get(from..at).unwrap_or_default());
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+        }
+        from = at + c.len_utf8();
     }
-    let Some(start) = needs_repair_at else {
+    let Some(mut out) = repaired else {
         return Cow::Borrowed(text);
     };
-    let mut repaired = String::with_capacity(text.len() + 8);
-    if let Some(prefix) = text.get(..start) {
-        repaired.push_str(prefix);
-    }
-    let mut in_string = true;
-    let mut chars = text.get(start..).unwrap_or_default().chars().peekable();
-    while let Some(c) = chars.next() {
-        if !in_string {
-            in_string = c == '"';
-            repaired.push(c);
-            continue;
-        }
-        match c {
-            '"' => {
-                in_string = false;
-                repaired.push(c);
-            }
-            '\\' => match chars.peek() {
-                Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') => {
-                    repaired.push(c);
-                    if let Some(next) = chars.next() {
-                        repaired.push(next);
-                    }
-                }
-                // A trailing backslash may begin an escape the next fragment ends.
-                None => repaired.push(c),
-                Some(_) => repaired.push_str("\\\\"),
-            },
-            '\n' => repaired.push_str("\\n"),
-            '\r' => repaired.push_str("\\r"),
-            '\t' => repaired.push_str("\\t"),
-            c if c.is_control() => {
-                use std::fmt::Write as _;
-                // Writing to a `String` cannot fail.
-                let _ = write!(repaired, "\\u{:04x}", u32::from(c));
-            }
-            c => repaired.push(c),
-        }
-    }
-    Cow::Owned(repaired)
+    out.push_str(text.get(from..).unwrap_or_default());
+    Cow::Owned(out)
 }
 
 /// `text` without a `\u` escape its end cuts short, which would otherwise
 /// cost the whole string it ends.
 fn without_partial_escape(text: &str) -> &str {
-    let bytes = text.as_bytes();
-    let tail = bytes.len().saturating_sub(5);
-    let Some(at) = (tail..bytes.len())
+    let digits = text
+        .bytes()
         .rev()
-        .find(|at| bytes.get(*at..*at + 2) == Some(b"\\u"))
+        .take(3)
+        .take_while(u8::is_ascii_hexdigit)
+        .count();
+    let Some(prefix) = text
+        .get(..text.len() - digits)
+        .and_then(|s| s.strip_suffix("\\u"))
     else {
         return text;
     };
-    let digits = bytes.get(at + 2..).unwrap_or_default();
-    // A preceding backslash run of odd length escapes this backslash itself.
-    let escaping = bytes
-        .get(..at)
-        .unwrap_or_default()
-        .iter()
-        .rev()
-        .take_while(|byte| **byte == b'\\')
-        .count();
-    if digits.len() < 4 && digits.iter().all(u8::is_ascii_hexdigit) && escaping % 2 == 0 {
-        text.get(..at).unwrap_or(text)
-    } else {
-        text
-    }
+    // An odd run escapes the backslash itself.
+    let escaping = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+    if escaping % 2 == 0 { prefix } else { text }
 }
 
 /// Deserializes `T`, mapping an explicit `null` to `T::default()`.
@@ -728,7 +658,7 @@ pub fn from_value_seed<S, V>(seed: S, value: &serde_json::Value) -> serde_json::
 where
     S: for<'de> serde::de::DeserializeSeed<'de, Value = V>,
 {
-    if !holds_literals() || !holds_wide_integer(value) {
+    if !needs_text(std::iter::once(value)) {
         return seed.deserialize(value);
     }
     let text = value.to_string();
@@ -738,8 +668,12 @@ where
     Ok(read)
 }
 
-/// Whether `value` holds an integer beyond u64 and i64.
-pub(crate) fn holds_wide_integer(value: &serde_json::Value) -> bool {
+/// Only arbitrary-precision builds can hold integers requiring text decoding.
+pub(crate) fn needs_text<'a>(mut values: impl Iterator<Item = &'a serde_json::Value>) -> bool {
+    holds_literals() && values.any(holds_wide_integer)
+}
+
+fn holds_wide_integer(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Number(number) => {
             !number.is_u64()
@@ -754,6 +688,81 @@ pub(crate) fn holds_wide_integer(value: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// A JSON string or key, borrowing its unescaped spelling from the input.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(crate) struct JsonText<'a>(#[serde(borrow)] pub(crate) Cow<'a, str>);
+
+/// Dispatch the JSON shapes a projection reads. Consume all others without
+/// copying transient strings, and propagate failures in selected containers.
+pub(crate) trait Field<'de>: Default {
+    fn read<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(FieldVisitor::<Self>(PhantomData))
+    }
+
+    fn from_bool(_: bool) -> Self {
+        Self::default()
+    }
+    fn from_u64(_: u64) -> Self {
+        Self::default()
+    }
+    // Defer copying a transient string until the field accepts it.
+    fn from_text(_: impl FnOnce() -> Cow<'de, str>) -> Self {
+        Self::default()
+    }
+    fn from_seq<A: SeqAccess<'de>>(seq: A) -> Result<Self, A::Error> {
+        IgnoredAny.visit_seq(seq)?;
+        Ok(Self::default())
+    }
+    fn from_map<A: MapAccess<'de>>(map: A) -> Result<Self, A::Error> {
+        IgnoredAny.visit_map(map)?;
+        Ok(Self::default())
+    }
+}
+
+struct FieldVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Field<'de>> Visitor<'de> for FieldVisitor<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<T, E> {
+        Ok(T::from_bool(v))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<T, E> {
+        Ok(u64::try_from(v).map(T::from_u64).unwrap_or_default())
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<T, E> {
+        Ok(T::from_u64(v))
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<T, E> {
+        Ok(T::default())
+    }
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<T, E> {
+        Ok(T::from_text(|| Cow::Borrowed(v)))
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<T, E> {
+        Ok(T::from_text(|| Cow::Owned(v.to_owned())))
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<T, E> {
+        Ok(T::from_text(|| Cow::Owned(v)))
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<T, E> {
+        Ok(T::default())
+    }
+    fn visit_none<E: de::Error>(self) -> Result<T, E> {
+        Ok(T::default())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<T, A::Error> {
+        T::from_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        T::from_map(map)
+    }
+}
 
 /// Lenient reads of a provider reply: each accessor gives `None`, or an
 /// empty slice, for a field that is missing or of another type, and never
@@ -821,7 +830,9 @@ impl Lenient for serde_json::Value {
     }
 
     fn at(&self, pointer: &str) -> Option<&serde_json::Value> {
-        resolve_pointer(self, pointer).filter(|value| !value.is_null())
+        pointer_tokens(pointer)?
+            .try_fold(self, |value, key| member(value, &key))
+            .filter(|value| !value.is_null())
     }
 
     fn as_u64_lenient(&self) -> Option<u64> {
@@ -836,62 +847,29 @@ impl Lenient for serde_json::Value {
     }
 }
 
-/// Resolves an RFC 6901 JSON Pointer without per-segment `String` allocations
-/// in the common unescaped case.
-fn resolve_pointer<'a>(
-    mut target: &'a serde_json::Value,
-    pointer: &str,
-) -> Option<&'a serde_json::Value> {
-    if pointer.is_empty() {
-        return Some(target);
-    }
-    let rest = pointer.strip_prefix('/')?;
-    for token in rest.split('/') {
-        target = match target {
-            serde_json::Value::Object(map) => {
-                if token.contains('~') {
-                    let unescaped = unescape_pointer_token(token);
-                    map.get(unescaped.as_str())?
-                } else {
-                    map.get(token)?
-                }
-            }
-            serde_json::Value::Array(list) => {
-                let index = parse_pointer_index(token)?;
-                list.get(index)?
-            }
-            _ => return None,
-        };
-    }
-    Some(target)
-}
-
-fn parse_pointer_index(token: &str) -> Option<usize> {
-    if token.starts_with('+') || (token.len() > 1 && token.starts_with('0')) {
+/// Decode an RFC 6901 path once, borrowing unescaped keys. Empty keys are
+/// significant, including a trailing one. Option writers validate escapes first.
+pub(crate) fn pointer_tokens(pointer: &str) -> Option<impl Iterator<Item = Cow<'_, str>>> {
+    if !pointer.is_empty() && !pointer.starts_with('/') {
         return None;
     }
-    token.parse::<usize>().ok()
+    Some(pointer.split('/').skip(1).map(|key| {
+        if key.contains('~') {
+            Cow::Owned(key.replace("~1", "/").replace("~0", "~"))
+        } else {
+            Cow::Borrowed(key)
+        }
+    }))
 }
 
-fn unescape_pointer_token(token: &str) -> String {
-    let mut out = String::with_capacity(token.len());
-    let mut rest = token;
-    while let Some(tilde) = rest.find('~') {
-        if let Some(before) = rest.get(..tilde) {
-            out.push_str(before);
+/// Read a decoded key. Only arrays require a canonical unsigned index.
+pub(crate) fn member<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if value.is_array() {
+        if key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+            return None;
         }
-        let after = rest.get(tilde + 1..).unwrap_or_default();
-        if let Some(tail) = after.strip_prefix('1') {
-            out.push('/');
-            rest = tail;
-        } else if let Some(tail) = after.strip_prefix('0') {
-            out.push('~');
-            rest = tail;
-        } else {
-            out.push('~');
-            rest = after;
-        }
+        value.get(key.parse::<usize>().ok()?)
+    } else {
+        value.get(key)
     }
-    out.push_str(rest);
-    out
 }

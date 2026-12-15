@@ -28,7 +28,7 @@ mechanism is listed in section 1.1.
 | 2 | Precedence lives in one place. | `options::request_params` is the one merge: base body, mapped options, provider options and `additional_params`, in that order. It returns a `FinalBody`, whose field is private to `completion::options`, so no wire can construct one. `FinalBody` has no `&mut` access, and `FinalBody::into_body` is how a completion wire gets its request bytes. | The `options-precedence` guard, over the completion-wire files, rejects reading `additional_params` as a field or through a struct pattern, any path to `Body::Bytes` or `Body::Multipart` (an expression or a pattern), an `impl` on `Body` (whose `Self::Bytes` it cannot resolve), a qualified `<Body>::..` path, `Body` itself in a macro's tokens, a `.body_mut()` call, any `.body(..)` call whose argument is not `FinalBody::into_body()` or `Body::empty()`, `FinalBody::deserialize` turbofished to `Value` or `Map`, and `serde_json::to_value`, `to_vec` or `to_string` of a function parameter typed `CompletionRequest`. It sees only the listed files and names, not types, so it does not stop every copy of a `FinalBody` or of the request into JSON, nor a `Body` built by a helper or macro in an unlisted file (section 1.1). |
 | 3 | The decoding path cannot depend on typed views. | Each provider's request and reply keys live in `providers::<p>::extension`, a module no other provider module names. Rust has no visibility that hides a module from its siblings while keeping it public, so the prompt makes a source guard this guarantee's mechanism. | The `extras-off-decode-path` guard parses each file with `syn` and resolves every `use` tree (grouped, aliased, glob, `self`, `super`) before matching. Outside an `extension` module, no non-test file under rig-core's `providers` tree or a companion provider crate's `src` may name a path through an `extension` module, or `ProviderExtension`. A `pub use` or `pub type` of an extension item is rejected everywhere. The guard's own tests cover each import form. |
 | 4 | Every public model constant has a catalog entry. | The catalog is data, and the constants are `pub const`. No type links them, so this guarantee is a guard test, as the prompt specifies. | A guard test walks every public string model constant in rig-core's provider modules and the companion provider crates (a `pub const` or `pub static`, a `pub` associated `const`, any `const` in a trait impl, a `pub` trait's default `const`, and a `pub use` of any of these, named or glob, a glob followed through its target module's own `pub use` items, filed under the re-exporting module's vendor, with `rig_core::` paths resolved in rig-core) and looks it up in `Catalog::builtin()`. An item is a string constant when its type is a reference to `str` by any path or a `type` alias of one, or when its value is a string literal or resolves to a string constant, whatever its type is spelled as. An item-level macro call the guard has not read fails it. A `pub use` whose target the guard cannot resolve to a constant (an external crate's item) is read as no constant. |
-| 5 | Streamed and unary `raw` agree for every API. | `Out::raw` moves behind `Emit = Free`, so a completion decoder cannot write `raw` (E0599). Every `Wire` names an associated `type Reassembler: Reassemble<Self::Event> + Serves<Self::Op>`, over its decoder's classified event. `Unreassembled`, which records nothing, serves only `Emit = Free` operations, so a completion wire must name a reassembler that rebuilds its document. The driver, not the decoder, feeds it every known event of a stream and records its `finish()` as `raw`, so no decoder can skip one. | A whole-document parity test runs over every recorded unary and streamed pair, and a guard test fails when the corpus records a turn both ways (the same request body, streaming switches aside, to the same endpoint) that has no parity row. |
+| 5 | Streamed and unary `raw` agree for every API. | `Out::raw` moves behind `Emit = Free`, so a completion decoder cannot write `raw` (E0599). Every `Wire` names a `Reassembler` that implements `Reassemble` for its decoder's classified `Event` and `Serves` for its operation. `Unreassembled`, which records nothing, serves only `Emit = Free` operations, so a completion wire must name a reassembler that rebuilds its document. The driver, not the decoder, feeds it every known event of a stream and records its `finish()` as `raw`, so no decoder can skip one. | A whole-document parity test runs over every recorded unary and streamed pair, and a guard test fails when the corpus records a turn both ways (the same request body, streaming switches aside, to the same endpoint) that has no parity row. |
 
 Provider options and citations have type checks of their own: a key set
 for a provider that does not support its schema is E0277, a value of the
@@ -797,20 +797,25 @@ provider docs. Every reply key reads `raw`. Sections are `"*"`
 (`SHARED`) and the route `Api` names.
 
 A provider's request options are typed keys, each a `pub const` in its
-`extension` module. `Opt<S, V>` is the value of type `V` at one body path,
-and `MapOpt<S, K, V>` an object whose entries are set one at a time. `S` is
+`extension` module. `OptionKey<Schema<S>, V>` is the value of type `V` at one body path,
+and `MapOptionKey<Schema<S>, K, V>` an object whose entries are set one at a time. `S` is
 a schema marker, such as `OpenAiChat`: a struct with a private field,
-`pub struct OpenAiChat(());`. A key is declared with a value of its schema,
-`Opt::new(OpenAiChat(()), &["logprobs"])`, so only the schema's own crate
-declares keys of it and no other crate can forge a built-in key; a
-companion crate declares its own schema the same way. A provider takes a
-schema's keys by implementing `Supports<S>`, whose `SECTION` (no default)
+`pub struct OpenAiChat(());`. The declaring module makes a private
+`const CHAT: Schema<OpenAiChat> = Schema::new(OpenAiChat(()));` and publishes
+only keys, such as `CHAT.option(&["logprobs"])` and `CHAT.map(&["logit_bias"])`.
+The private witness and factory prevent another crate from declaring keys for
+`OpenAiChat`. They do not reserve
+the destination: another crate can declare its own schema targeting the
+same provider, section and path. A provider takes a schema's keys by
+implementing `Supports<S>`, whose `SECTION` (no default)
 names the one route that sends them, or `SHARED` for every route.
 `OptionSchema::Provider` is the provider an unbound key sets, and
 `key.on::<P>()` binds it to any other `P: Supports<S>`, so a gateway or a
 companion crate reuses another provider's keys without copying them.
-`OptionKey` and `MapOptionKey` are sealed: only `Opt`, `MapOpt` and their
-bound forms implement them.
+Generic helpers take `OptionKey<impl KeyTarget, V>` or
+`MapOptionKey<impl KeyTarget, K, V>` for either form. A bound key has
+target `On<P>`. The key keeps the section chosen by `P` for the original
+schema.
 
 ```rust
 use rig_core::completion::CompletionRequest;
@@ -825,7 +830,7 @@ let request = CompletionRequest::new("hi")
 
 `opt` sets a key, `push_opt` appends one item to a list key, and
 `insert_opt` sets one entry of a map key; `CompletionRequest`,
-`AgentBuilder` and `AgentRunner` have all three, and `ProviderOptions` has
+`AgentBuilder` and `AgentBuilder<Running>` have all three, and `ProviderOptions` has
 them as `set`, `push` and `insert`. A value converts through `IntoOpt<V>`,
 which converts a number only by identity, so an unsuffixed literal infers
 as the key's own type, and a `&str`, an array or a slice converts to
@@ -863,12 +868,12 @@ A provider's reply fields are reply keys, each a `pub const` in the
 `reply` submodule of its `extension` module, so a reply key may share a
 request key's name: `openrouter::extension::PROVIDER` sets routing
 preferences, and `openrouter::extension::reply::PROVIDER` reads the
-upstream that served the reply. `Extra<S, V>` is the value of type `V` at
-one path of a reply's `raw` document, declared like a request key with a
-value of its schema, `Extra::new(OpenAiChat(()), &["system_fingerprint"])`,
+upstream that served the reply. `ExtraKey<Schema<S>, V>` is the value of type `V` at
+one path of a reply's `raw` document, declared like a request key with the
+same private factory, `CHAT.extra(&["system_fingerprint"])`,
 so no other crate forges a built-in reply key either. A path segment is an
 object key, or a list index where the value is a list. `.on::<P>()` gives a
-`BoundExtra<P, V>`, and a provider that reads another provider's reply
+`ExtraKey<On<P>, V>`, and a provider that reads another provider's reply
 schema re-exports its keys bound to its own marker: Azure's OpenAI keys, the
 Messages dialects' `STOP_REASON` and `STOP_SEQUENCE`, ChatGPT's Responses
 keys, and the gRPC and Vertex GenerateContent keys. Where a provider reads
@@ -879,7 +884,8 @@ reply-only schema: `OpenAiReply` (both OpenAI routes, both Azure routes, ChatGPT
 `GenerateContentReply` (Gemini, gRPC, Vertex). DeepSeek, Copilot,
 Perplexity and Xiaomi MiMo, which take no request key, declare a reply
 schema of their own, and OpenRouter splits its reply keys into a shared,
-a Chat and a Responses schema. `ExtraKey` is sealed like `OptionKey`.
+a Chat and a Responses schema. A helper taking `ExtraKey<impl KeyTarget, V>`
+can read both bound and unbound keys.
 
 `CompletionResponse::extra(key)` returns `Result<Option<V>,
 serde_json::Error>` and decodes only the key's own field. It is `Ok(None)`

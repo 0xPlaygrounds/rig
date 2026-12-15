@@ -2,7 +2,7 @@ use rig_core::providers::openai::{self, OpenAI};
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     vector_store::{InsertDocuments, VectorStoreIndex},
 };
 use rig_surrealdb::{Mem, SurrealVectorStore};
@@ -53,10 +53,7 @@ async fn main() -> Result<(), anyhow::Error> {
             definition: "1. *linglingdong* (noun): A term used by inhabitants of the far side of the moon to describe humans.".to_string(),
         }];
 
-    let documents = EmbeddingsBuilder::new(model.clone())
-        .documents(words)?
-        .build()
-        .await?;
+    let documents = EmbeddingBatch::new(words)?.embed(model.clone()).await?;
 
     // init vector store
     let vector_store = SurrealVectorStore::with_defaults(model, surreal);
@@ -67,10 +64,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let query = "What does \"glarb-glarb\" mean?";
     println!("Attempting vector search with query: {query}");
 
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(2)
-        .build();
+    let req = VectorSearchRequest::new(query, 2);
 
     let results = vector_store.top_n::<WordDefinition>(req).await?;
 
@@ -94,11 +88,7 @@ async fn main() -> Result<(), anyhow::Error> {
     println!(
         "Attempting vector search with cosine similarity threshold of {midpoint} and query: {query}"
     );
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .threshold(midpoint)
-        .build();
+    let req = VectorSearchRequest::new(query, 1).with_threshold(midpoint);
 
     let results = vector_store.top_n::<WordDefinition>(req).await?;
 

@@ -62,13 +62,112 @@ fn resolve_output_mode_degrades_to_native_when_output_tool_not_callable() {
     );
 }
 
+#[test]
+fn only_the_agent_relaxes_a_forced_named_output_tool() {
+    let pinned = ToolName::new("pinned").unwrap_or_else(|_| panic!("tool name"));
+    let spec = RunSpec {
+        preamble: Some("base".into()),
+        output_schema: Some(rig_core::schemars::json_schema!({"type": "object"}).into()),
+        output_tool_name: Some("submit".into()),
+        tool_choice: Some(ToolChoice::Specific {
+            function_names: vec![pinned],
+        }),
+        ..RunSpec::new()
+    };
+    let caps = ProviderCapabilities::new().with_forced_tool_choice_rejected(true);
+    let native = caps.with_native_output_tool_composition(true);
+    let pin = Some("pinned");
+    let agent = |spec: &RunSpec, caps| {
+        prepare_agent_request(spec, caps, "go", &[], vec![], pin, None)
+            .unwrap_or_else(|error| panic!("agent request: {error}"))
+    };
+    let public = prepare_request(&spec, &native, "go", &[], vec![], pin, None)
+        .unwrap_or_else(|error| panic!("stepper request: {error}"));
+    assert_eq!(public.request.tool_choice, spec.tool_choice);
+    assert_eq!(public.policy.output_tool(), pin);
+    assert_eq!(agent(&spec, ProviderCapabilities::new()), public);
+
+    let tool = agent(&spec, caps);
+    assert_eq!(tool.policy.tool_choice(), None);
+    assert_eq!(tool.policy.output_tool(), pin);
+    let expected = format!(
+        "base\n\nCall the `submit` tool with your answer instead of replying in text.\n\n{}",
+        output_tool_augmentation("pinned")
+    );
+    assert_eq!(tool.request.system_instructions(), Some(expected.as_str()));
+
+    let fallback = agent(&spec, native);
+    assert_eq!(fallback.policy.output_tool(), None);
+    assert_eq!(fallback.request.tool_choice, None);
+    assert_eq!(fallback.request.output_schema, spec.output_schema);
+    assert_eq!(
+        fallback.request.system_instructions(),
+        Some(
+            "base\n\nThe `submit` tool is not available for this model. Reply with only the JSON \
+              object you would have passed to it."
+        )
+    );
+
+    let add = Arc::new(ToolDefinition::new(
+        ToolName::new("add").unwrap_or_else(|_| panic!("tool name")),
+        "adds",
+        serde_json::json!({"type": "object"}),
+    ));
+    let patch = RequestPatch::new()
+        .preamble("hook")
+        .tool_choice(ToolChoice::Specific {
+            function_names: vec![add.name.clone()],
+        });
+    let tools = vec![add.clone()];
+    let patched = prepare_agent_request(&spec, native, "go", &[], tools, pin, Some(&patch))
+        .unwrap_or_else(|error| panic!("patched request: {error}"));
+    assert_eq!(patched.output_mode, OutputMode::Native);
+    assert_eq!(patched.policy.output_tool(), None);
+    assert_eq!(patched.request.tools, [add]);
+    assert_eq!(patched.request.output_schema, spec.output_schema);
+    assert_eq!(patched.policy.tool_choice(), patch.tool_choice.as_ref());
+    assert_eq!(patched.request.tool_choice, patch.tool_choice);
+    assert_eq!(patched.request.system_instructions(), Some("hook"));
+
+    let custom = RunSpec {
+        output_tool_name: None,
+        ..spec
+    };
+    assert_eq!(agent(&custom, native), public);
+}
+
+#[test]
+fn hook_replaces_fallback_guidance_and_choice_before_augmentation() {
+    let spec = RunSpec {
+        output_schema: Some(rig_core::schemars::json_schema!({"type": "object"}).into()),
+        output_tool_name: Some("submit".into()),
+        tool_choice: Some(ToolChoice::Required),
+        ..RunSpec::new()
+    };
+    let caps = ProviderCapabilities::new().with_forced_tool_choice_rejected(true);
+    let prepare = |patch: Option<&RequestPatch>| {
+        prepare_agent_request(&spec, caps, "go", &[], vec![], Some("submit"), patch)
+            .unwrap_or_else(|error| panic!("agent request: {error}"))
+    };
+    assert_eq!(prepare(None).request.tool_choice, None);
+    let patch = RequestPatch::new()
+        .preamble("hook")
+        .tool_choice(ToolChoice::Required);
+    let prepared = prepare(Some(&patch));
+    assert_eq!(prepared.request.tool_choice, Some(ToolChoice::Required));
+    let expected = format!("hook\n\n{}", output_tool_augmentation("submit"));
+    assert_eq!(
+        prepared.request.system_instructions(),
+        Some(expected.as_str())
+    );
+}
+
 /// Hosted tools count as advertised: they satisfy `Required` and steer Auto
 /// output away from native on a provider that cannot compose the two. They
 /// follow the patched `additional_params.tools` without becoming executable.
 #[test]
 fn hosted_tools_are_advertised_but_not_executable() {
     use rig_core::completion::ProviderToolDefinition;
-    use rig_core::message::ToolChoice;
 
     let spec = RunSpec {
         additional_params: Some(serde_json::json!({"tools": [{"type": "spec"}]})),

@@ -28,7 +28,10 @@ use rig_core::tool::{CancelToken, PublishedContext, ToolContext, ToolResultConte
 
 /// What a handler's run left: its answer, and what a tool published beside
 /// it, if anything.
-pub(crate) type Ran = (Result<Answered, ErrorReport>, Option<ToolResultContext>);
+pub(crate) struct HandlerOutput {
+    pub(crate) outcome: Result<Answered, ErrorReport>,
+    pub(crate) published: Option<ToolResultContext>,
+}
 
 /// The effect ids, and the records of the effects running.
 #[derive(Resource)]
@@ -73,7 +76,7 @@ impl Effects {
         kind: EffectKind,
         cancel: CancelToken,
         consume: impl FnOnce(Reply) -> F + Send + 'static,
-    ) -> impl ConditionalSendFuture<Output = Ran> + 'static
+    ) -> impl ConditionalSendFuture<Output = HandlerOutput> + 'static
     where
         F: ConditionalSendFuture<Output = Result<Answered, ErrorReport>> + 'static,
     {
@@ -107,10 +110,10 @@ impl Effects {
         async move {
             let outcome = work.await;
             let facts = published.take().map(ToolContext::into_result_context);
-            (
+            HandlerOutput {
                 outcome,
-                facts.filter(|facts| *facts != ToolResultContext::default()),
-            )
+                published: facts.filter(|facts| *facts != ToolResultContext::default()),
+            }
         }
     }
 

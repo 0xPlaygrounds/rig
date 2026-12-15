@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::EditTool;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, calls, connect, first_agent, log_ended, reply, run_until,
 };
@@ -51,7 +52,7 @@ fn say(app: &mut App, wakes: &Receiver<()>, agent: Entity, text: &str, turns: us
 }
 
 /// Request `index` to `model`, as text.
-fn sent(model: &MockCompletionModel, index: usize) -> String {
+fn sent(model: &Model<MockScript, MockRuntime>, index: usize) -> String {
     let requests = model.requests();
     let request = requests.get(index).map(|request| &request.chat_history);
     format!("{request:?}")
@@ -72,7 +73,7 @@ fn the_next_turn_hears_what_the_user_changed_and_only_that() {
     };
     let a = dir.join("a.rs").display().to_string();
     let edits = json!([{ "old_text": "fn a() {}", "new_text": "fn a() { todo!() }" }]);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("1", "edit", json!({ "path": a, "edits": edits })),
         reply("Edited a.rs."),
         reply("Seen."),

@@ -26,11 +26,20 @@ pub(crate) struct Settlement {
     pub(crate) error: Option<String>,
 }
 
-pub(crate) type SettlementCapture = Arc<Mutex<Option<Settlement>>>;
-
 /// The same named observer the corpus program declares; the producer
 /// retains its payload so an error cannot hide a wrongly committed turn.
-pub(crate) struct RecordSettled(pub SettlementCapture);
+#[derive(Clone, Default)]
+pub(crate) struct RecordSettled(Arc<Mutex<Option<Settlement>>>);
+
+impl RecordSettled {
+    pub(crate) fn take(&self) -> Settlement {
+        self.0
+            .lock()
+            .expect("settlement capture")
+            .take()
+            .expect("the error settled")
+    }
+}
 
 impl rig_agent::agent::AgentHook for RecordSettled {
     async fn on_run_settled(

@@ -389,7 +389,7 @@ impl<Up, Down> Folded<Up, Down> {
             up: Box::pin(up),
             down: Box::pin(down),
             side: fold::Up::Open { unflushed: false },
-            read: fold::Down::OPEN,
+            read: fold::Down::Open,
         }
     }
 
@@ -461,16 +461,12 @@ impl<Up, Down> Folded<Up, Down> {
                     self.sink(sent)?;
                     fold::Ask::StatusTaken
                 }
-                fold::Do::Shut => {
-                    let shut = ready!(self.up.as_mut().poll_close(cx));
-                    self.sink(shut)?;
-                    fold::Ask::Shut(call)
-                }
-                fold::Do::Push => {
-                    let Poll::Ready(shut) = self.up.as_mut().poll_close(cx) else {
-                        return Poll::Ready(Ok(()));
-                    };
-                    self.sink(shut)?;
+                fold::Do::Shut | fold::Do::Push => {
+                    match self.up.as_mut().poll_close(cx) {
+                        Poll::Pending if act == fold::Do::Push => return Poll::Ready(Ok(())),
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(shut) => self.sink(shut)?,
+                    }
                     fold::Ask::Shut(call)
                 }
                 fold::Do::Drain => break,
@@ -481,24 +477,17 @@ impl<Up, Down> Folded<Up, Down> {
         // end. Frames read meanwhile are discarded; a read error is the close's.
         // A peer that never stops sending must not keep this poll: the caller's bound is
         // checked between polls.
-        let (read, mut drain) = self.read.drain();
-        self.read = read;
-        loop {
-            match drain {
-                fold::Drain::Settled => return Poll::Ready(Ok(())),
-                fold::Drain::Yield => {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                fold::Drain::Poll => {}
+        let Some(reads) = self.read.drain() else {
+            return Poll::Ready(Ok(()));
+        };
+        for _ in reads {
+            match ready!(self.next::<D, L>(cx))? {
+                Recv::Closed(_) => return Poll::Ready(Ok(())),
+                Recv::Frame(..) | Recv::Datagram(_) | Recv::Lane(..) | Recv::Pong(_) => {}
             }
-            (self.read, drain) = match ready!(self.next::<D, L>(cx))? {
-                Recv::Closed(_) => self.read.drain(),
-                Recv::Frame(..) | Recv::Datagram(_) | Recv::Lane(..) | Recv::Pong(_) => {
-                    self.read.discarded()
-                }
-            };
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -555,19 +544,11 @@ where
         payload: bytes::Bytes,
     ) -> Poll<Result<bool, ProviderError>> {
         let this = self.get_mut();
-        match this.side {
-            fold::Up::Open { unflushed: true } => {
-                ready!(this.drive::<D, U, L>(cx, fold::Call::Flush, None))?;
-            }
-            fold::Up::Open { unflushed: false } => {}
-            fold::Up::Owed { .. }
-            | fold::Up::Finishing
-            | fold::Up::Shutting(_)
-            | fold::Up::Closed(_)
-            | fold::Up::Dropped => return Poll::Ready(Ok(false)),
+        // A ping follows frame readiness, but cannot precede an owed close status.
+        if !matches!(this.side, fold::Up::Open { .. }) {
+            return Poll::Ready(Ok(false));
         }
-        let ready = ready!(this.up.as_mut().poll_ready(cx));
-        this.sink(ready)?;
+        ready!(this.drive::<D, U, L>(cx, fold::Call::Offer, None))?;
         if let fold::Do::Refuse(_) = this.ask(fold::Ask::Frame) {
             return Poll::Ready(Ok(false));
         }

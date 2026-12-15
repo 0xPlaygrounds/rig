@@ -1,7 +1,8 @@
 use std::fs;
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::{Home, Invocation, SessionId};
 use rig_harness::rig_core::catalog::Catalog;
 use rig_harness_test_support::{
@@ -43,7 +44,7 @@ fn run(app: &mut App, agent: Entity, line: &str) {
 
 #[test]
 fn the_agent_starts_on_the_model_named_with_model() {
-    let model = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let model = Model::from_stream_turns([reply("hi")]);
     let mut app = App::new();
     app.insert_resource(Invoked {
         args: Invocation {
@@ -71,7 +72,7 @@ struct Told(Vec<String>);
 
 #[test]
 fn model_waits_for_the_turn_a_resumed_session_continues() {
-    let model = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let model = Model::from_stream_turns([reply("hi")]);
     let mut app = App::new();
     app.insert_resource(Invoked {
         args: Invocation {
@@ -232,7 +233,7 @@ const SAVED: &str = "# mine\n[model]\ndefault = \"corpus-test/saved\" # kept\n";
 /// loop's wakes, the home and the agent.
 fn remembering(
     name: &str,
-    chosen: &MockCompletionModel,
+    chosen: &Model<MockScript, MockRuntime>,
     (invoked, saved): (Option<&str>, Option<&str>),
     setup: impl FnOnce(&mut App),
 ) -> (App, Receiver<()>, Home, Entity) {
@@ -241,7 +242,7 @@ fn remembering(
     if let Some(saved) = saved {
         fs::write(home.settings(), saved).ok();
     }
-    let saved = MockCompletionModel::from_stream_turns([reply("saved")]);
+    let saved = Model::from_stream_turns([reply("saved")]);
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
     let served = [
         ("corpus-test/saved", &saved),
@@ -289,7 +290,7 @@ fn model_of(app: &App, agent: Entity) -> Option<&str> {
 
 #[test]
 fn a_model_named_with_model_is_used_for_that_run_only() {
-    let chosen = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let chosen = Model::from_stream_turns([reply("hi")]);
     let (mut app, wakes, home, agent) = remembering(
         "defaults-flag",
         &chosen,
@@ -306,7 +307,7 @@ fn a_model_named_with_model_is_used_for_that_run_only() {
 fn a_headless_runs_automatic_pick_is_used_for_that_run_only() {
     use crate::print::AppHeadlessExt;
 
-    let chosen = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let chosen = Model::from_stream_turns([reply("hi")]);
     let headless = |app: &mut App| {
         app.add_plugins(rig_harness::host::exit::ExitPlugin)
             .run_headless(Some("Hello.".to_owned()));
@@ -327,7 +328,7 @@ fn a_headless_runs_automatic_pick_is_used_for_that_run_only() {
 
 #[test]
 fn a_model_picked_with_model_is_remembered_once_it_answered() {
-    let chosen = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let chosen = Model::from_stream_turns([reply("hi")]);
     let (mut app, wakes, home, agent) =
         remembering("defaults-picked", &chosen, (None, Some(SAVED)), |_| {});
     assert!(model_of(&app, agent).is_some());
@@ -350,7 +351,7 @@ fn a_model_picked_with_model_is_remembered_once_it_answered() {
 #[test]
 fn a_model_picked_with_model_is_not_remembered_while_it_fails() {
     let failure = MockStreamEvent::error("no credit");
-    let chosen = MockCompletionModel::from_stream_turns([vec![failure], reply("hi")]);
+    let chosen = Model::from_stream_turns([vec![failure], reply("hi")]);
     let (mut app, wakes, home, agent) =
         remembering("defaults-failed", &chosen, (None, Some(SAVED)), |_| {});
     run(&mut app, agent, "model corpus-test/chosen");
@@ -372,7 +373,7 @@ fn a_model_picked_with_model_is_not_remembered_while_it_fails() {
 
 #[test]
 fn a_model_picked_while_a_turn_runs_is_not_remembered() {
-    let chosen = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let chosen = Model::from_stream_turns([reply("hi")]);
     let (mut app, wakes, home, agent) = remembering(
         "defaults-busy",
         &chosen,
@@ -394,7 +395,7 @@ fn a_model_picked_while_a_turn_runs_is_not_remembered() {
 fn a_choice_the_next_model_for_this_run_replaces_is_not_remembered() {
     use rig_harness::rig_core::completion::Reasoning;
 
-    let chosen = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let chosen = Model::from_stream_turns([reply("hi")]);
     let (mut app, wakes, home, agent) =
         remembering("defaults-replaced", &chosen, (None, Some(SAVED)), |_| {});
     run(&mut app, agent, "model corpus-test/chosen");
@@ -421,7 +422,7 @@ fn a_choice_the_next_model_for_this_run_replaces_is_not_remembered() {
 
 #[test]
 fn a_model_put_on_an_agent_without_a_choice_is_never_remembered() {
-    let chosen = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let chosen = Model::from_stream_turns([reply("hi")]);
     let (mut app, wakes, home, agent) =
         remembering("defaults-inserted", &chosen, (None, Some(SAVED)), |_| {});
     // As restoring a session or forking an agent does.
@@ -446,7 +447,7 @@ fn an_effort_picked_is_remembered_with_the_users_model_only() {
         ("defaults-effort-own", true),
         ("defaults-effort-flag", false),
     ] {
-        let model = MockCompletionModel::from_stream_turns([reply("hi")]);
+        let model = Model::from_stream_turns([reply("hi")]);
         let (mut app, wakes, home, agent) = remembering(name, &model, (None, Some(SAVED)), |_| {});
         let saved_before = match users {
             true => "[model]\ndefault = \"deepseek/deepseek-flash\"\n",
@@ -482,7 +483,7 @@ fn one_without_a_key(vendor: &str) -> Option<Models> {
     use rig_harness::rig_core::catalog::{ModelSpec, Transport};
     use rig_harness::rig_core::providers::registry::{ConnectError, ProviderId};
 
-    let small = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let small = Model::from_stream_turns([reply("hi")]);
     let Models(mut connector) = scripted_models([(format!("{vendor}/small").as_str(), &small)]);
     let locked = format!("{vendor}-locked");
     let corp = ProviderId::declare(&locked).ok()?;
@@ -945,7 +946,7 @@ fn builtin_without_a_key(vendor: &str, env: &'static str) -> Option<(String, Mod
 #[cfg(feature = "tui")]
 #[test]
 fn the_model_picker_opens_on_the_agents_model_and_says_it_is_current() {
-    let model = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let model = Model::from_stream_turns([reply("hi")]);
     let (mut app, agent) = routed();
     let served = [("corpus-test/one", &model), ("corpus-test/two", &model)];
     app.insert_resource(scripted_models(served));
@@ -969,7 +970,7 @@ fn the_model_picker_opens_on_the_agents_model_and_says_it_is_current() {
 
 /// The catalog's own models, each refusing HTTP but Claude Sonnet 4.5,
 /// which takes a reasoning budget and no effort level, answered by `model`.
-fn sonnet(model: &MockCompletionModel) -> Models {
+fn sonnet(model: &Model<MockScript, MockRuntime>) -> Models {
     use rig_core::catalog::{Connector, ModelSpec, Transport};
     use rig_core::http_client::DynHttpClient;
     use rig_core::operation::Completion;
@@ -993,14 +994,14 @@ fn sonnet(model: &MockCompletionModel) -> Models {
 }
 
 /// `[model]` naming Claude Sonnet 4.5.
-const SONNET: &str = "[model]\ndefault = \"anthropic/claude-sonnet-4-5\"\n";
+const HAIKU: &str = "[model]\ndefault = \"anthropic/claude-haiku-4-5\"\n";
 
 #[test]
 fn an_effort_level_in_settings_is_its_budget_on_a_model_that_takes_a_budget() {
     use rig_harness::rig_core::completion::Reasoning;
 
-    let model = MockCompletionModel::from_stream_turns([reply("hi")]);
-    let saved = format!("{SONNET}effort = \"high\"\n");
+    let model = Model::from_stream_turns([reply("hi")]);
+    let saved = format!("{HAIKU}effort = \"high\"\n");
     let (app, _, _, agent) = remembering(
         "defaults-budget-level",
         &model,
@@ -1010,7 +1011,7 @@ fn an_effort_level_in_settings_is_its_budget_on_a_model_that_takes_a_budget() {
             tell(app);
         },
     );
-    assert_eq!(model_of(&app, agent), Some("anthropic/claude-sonnet-4-5"));
+    assert_eq!(model_of(&app, agent), Some("anthropic/claude-haiku-4-5"));
     let high = ReasoningSetting(Some(Reasoning::Budget { tokens: 16384 }));
     assert_eq!(app.world().get::<ReasoningSetting>(agent), Some(&high));
     let told = &app.world().resource::<Told>().0;
@@ -1023,8 +1024,8 @@ fn an_effort_level_in_settings_is_its_budget_on_a_model_that_takes_a_budget() {
 /// An app on Claude Sonnet 4.5 from `[model]`, answering `turns` times,
 /// whose notices are [`Told`].
 fn on_sonnet(name: &str, turns: usize) -> (App, Receiver<()>, Home, Entity) {
-    let model = MockCompletionModel::from_stream_turns((0..turns).map(|_| reply("hi")));
-    remembering(name, &model, (None, Some(SONNET)), |app| {
+    let model = Model::from_stream_turns((0..turns).map(|_| reply("hi")));
+    remembering(name, &model, (None, Some(HAIKU)), |app| {
         app.insert_resource(sonnet(&model));
         tell(app);
     })
@@ -1032,8 +1033,8 @@ fn on_sonnet(name: &str, turns: usize) -> (App, Receiver<()>, Home, Entity) {
 
 #[test]
 fn an_effort_in_settings_the_model_does_not_take_is_reset_out_loud() {
-    let model = MockCompletionModel::from_stream_turns([reply("hi")]);
-    let written = format!("{SONNET}effort = \"xhigh\"\n");
+    let model = Model::from_stream_turns([reply("hi")]);
+    let written = format!("{HAIKU}effort = \"xhigh\"\n");
     let (app, _, home, agent) = remembering(
         "defaults-budget-xhigh",
         &model,
@@ -1061,7 +1062,7 @@ fn an_effort_level_picked_on_a_budget_model_is_saved_by_its_name() {
     let (mut app, wakes, home, agent) = on_sonnet("defaults-budget-picked", 1);
     run(&mut app, agent, "effort high");
     ask(&mut app, &wakes, agent, "Hello.");
-    assert_eq!(saved(&home), format!("{SONNET}effort = \"high\"\n"));
+    assert_eq!(saved(&home), format!("{HAIKU}effort = \"high\"\n"));
 }
 
 #[test]
@@ -1091,9 +1092,9 @@ fn an_effort_picked_is_kept_by_its_name_on_the_next_model() {
 
 #[test]
 fn an_effort_that_refuses_the_run_is_not_also_reset() {
-    let model = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let model = Model::from_stream_turns([reply("hi")]);
     for typo in ["hihg", "HIGHH", "4096 token"] {
-        let written = format!("{SONNET}effort = \"{typo}\"\n");
+        let written = format!("{HAIKU}effort = \"{typo}\"\n");
         let (app, _, _, _) = remembering(
             "defaults-budget-typo",
             &model,
@@ -1122,7 +1123,7 @@ fn an_effort_in_tokens_is_taken_and_saved() {
     let budget = ReasoningSetting(Some(Reasoning::Budget { tokens: 4096 }));
     assert_eq!(app.world().get::<ReasoningSetting>(agent), Some(&budget));
     ask(&mut app, &wakes, agent, "Hello.");
-    assert_eq!(saved(&home), format!("{SONNET}effort = \"4096 tokens\"\n"));
+    assert_eq!(saved(&home), format!("{HAIKU}effort = \"4096 tokens\"\n"));
 }
 
 #[test]
@@ -1145,12 +1146,12 @@ fn an_effort_no_setting_is_named_refuses_the_run() {
 #[test]
 fn an_effort_without_a_default_reaches_the_model_named_with_model() {
     use rig_harness::rig_core::completion::Reasoning;
-    let model = MockCompletionModel::from_stream_turns([reply("hi")]);
+    let model = Model::from_stream_turns([reply("hi")]);
     let (mut app, wakes, _, agent) = remembering(
         "defaults-effort-no-default",
         &model,
         (
-            Some("anthropic/claude-sonnet-4-5"),
+            Some("anthropic/claude-haiku-4-5"),
             Some("[model]\neffort = \"high\"\n"),
         ),
         |app| {
@@ -1159,7 +1160,7 @@ fn an_effort_without_a_default_reaches_the_model_named_with_model() {
         },
     );
     ask(&mut app, &wakes, agent, "Hello.");
-    assert_eq!(model_of(&app, agent), Some("anthropic/claude-sonnet-4-5"));
+    assert_eq!(model_of(&app, agent), Some("anthropic/claude-haiku-4-5"));
     let high = ReasoningSetting(Some(Reasoning::Budget { tokens: 16384 }));
     assert_eq!(app.world().get::<ReasoningSetting>(agent), Some(&high));
 }

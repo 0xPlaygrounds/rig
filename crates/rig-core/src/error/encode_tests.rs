@@ -6,9 +6,9 @@ use serde_json::json;
 use super::*;
 use crate::completion::{CompletionRequest, ToolDefinition};
 use crate::message::ToolChoice;
-use crate::providers::anthropic::AnthropicConfig;
+use crate::providers::anthropic::{self, AnthropicConfig};
 use crate::providers::cohere::CohereConfig;
-use crate::providers::gemini::GeminiConfig;
+use crate::providers::gemini::{GeminiConfig, VerifyKey, completion::GenerateContent};
 use crate::providers::ollama::OllamaConfig;
 use crate::providers::openai::OpenAIConfig;
 use crate::providers::openai::wire::{GROQ, LLAMACPP, OPENAI, PERPLEXITY};
@@ -64,7 +64,10 @@ fn every_encode_error_constructor_classifies_as_request_building() {
         .uri("http://bad host")
         .body(())
         .expect_err("bad uri");
-    let boxed: BoxError = Box::new(std::io::Error::other("io"));
+    #[cfg(not(target_family = "wasm"))]
+    let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::other("io"));
+    #[cfg(target_family = "wasm")]
+    let boxed: Box<dyn std::error::Error> = Box::new(std::io::Error::other("io"));
     let cases: Vec<(&str, EncodeError)> = vec![
         ("request", EncodeError::request("no endpoint")),
         ("from json", json.into()),
@@ -93,7 +96,11 @@ fn every_encode_error_constructor_classifies_as_request_building() {
 fn provider_encode_failures_classify_as_request_building() {
     let openai = OpenAIConfig::with_key(&OPENAI, "k").with_base_url(BAD);
     let perplexity = OpenAIConfig::with_key(&PERPLEXITY, "k");
-    let anthropic = AnthropicConfig::new("k").with_base_url(BAD);
+    let provider = AnthropicConfig::new("k").with_base_url(BAD);
+    let messages = provider.completion("claude-sonnet-4-5");
+    let verify = anthropic::Verify {
+        provider: provider.clone(),
+    };
     let gemini = GeminiConfig::new("k").with_base_url(BAD);
     let specific_tool = CompletionRequest::new("hi")
         .tool(ToolDefinition {
@@ -163,35 +170,30 @@ fn provider_encode_failures_classify_as_request_building() {
         ),
         (
             "anthropic messages",
-            failure(
-                anthropic
-                    .completion("claude-sonnet-4-5")
-                    .encode(request(), Mode::Unary),
-            ),
+            failure(messages.encode(request(), Mode::Unary)),
             "RequestError: invalid uri character",
         ),
         (
             "anthropic verify",
-            failure(anthropic.verify().encode((), Mode::Unary)),
+            failure(verify.encode((), Mode::Unary)),
             "RequestError: invalid uri character",
         ),
         (
             "anthropic models",
-            failure(anthropic.models().encode(None, Mode::Unary)),
+            failure(anthropic::Models { provider }.encode(None, Mode::Unary)),
             "RequestError: invalid uri character",
         ),
         (
             "gemini generateContent",
             failure(
-                gemini
-                    .completion("gemini-2.5-flash")
+                GenerateContent::new(gemini.clone(), "gemini-2.5-flash")
                     .encode(request(), Mode::Unary),
             ),
             "RequestError: invalid uri character",
         ),
         (
             "gemini verify",
-            failure(gemini.verify().encode((), Mode::Unary)),
+            failure(VerifyKey { provider: gemini }.encode((), Mode::Unary)),
             "RequestError: invalid uri character",
         ),
         (

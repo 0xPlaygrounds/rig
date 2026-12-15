@@ -2,7 +2,7 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, ReadTool, ShellTool};
 use rig_basics::compaction::{Compact, CompactionPlugin};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, app_on, calls, connect, first_agent, log_ended, reply, run_until, scratch_home,
@@ -56,7 +56,7 @@ fn the_working_set_follows_a_compaction_and_a_resume() {
     let (a, b) = (project.join("a.rs"), project.join("b.rs"));
     std::fs::write(&a, "fn a() {}\n").ok();
     std::fs::write(&b, "fn b() {\n    old();\n}\n").ok();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("r1", "read", json!({ "path": a.display().to_string() })),
         calls(
             "e1",

@@ -14,10 +14,9 @@
 //! # let _ = (ttl, CLAUDE_SONNET_4_6);
 //! ```
 
-use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::sync::Arc;
 
 #[doc(hidden)]
@@ -28,12 +27,15 @@ use crate::completion::{self, CompletionRequest, Replay, ReplayTarget};
 use crate::error::EncodeError;
 use crate::json_utils::Lenient;
 use crate::json_utils::remove_preserving_order;
+#[cfg(test)]
+use crate::message::DocumentMediaType;
 use crate::message::{
-    self, AssistantContent, DocumentData, DocumentMediaType, DocumentSourceKind, ImageMediaType,
-    Message, ToolResultContent, UserContent,
+    self, AssistantContent, Attachment, DocumentSourceKind, ImageMediaType, MediaLink, Message,
+    ToolResultContent, UserContent,
 };
-use crate::providers::internal::set_fields;
+use crate::providers::internal::chat::{nonempty, text};
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{object, set_fields};
 use crate::wire::Mode;
 
 /// Claude Fable 5.2, API ID `claude-fable-5-2`: 128K default `max_tokens`,
@@ -162,17 +164,15 @@ pub(super) fn drops_unbound_thinking(
 /// `body`'s `thinking` with `drop_block` set: the caller's adaptive
 /// settings, or the model's default adaptive thinking when it names none.
 pub(crate) fn drop_unbound_thinking(body: &mut Map<String, Value>) {
-    let binding = json!({ "prefix_mismatch_behavior": "drop_block" });
+    let binding = || json!({ "prefix_mismatch_behavior": "drop_block" });
     match body.get_mut("thinking") {
         Some(Value::Object(thinking)) => {
-            thinking.entry("block_binding").or_insert(binding);
+            thinking.entry("block_binding").or_insert_with(binding);
         }
         Some(_) => {}
         None => {
-            body.insert(
-                "thinking".into(),
-                json!({ "type": "adaptive", "block_binding": binding }),
-            );
+            let thinking = object! { "type": "adaptive", "block_binding": binding() };
+            body.insert("thinking".into(), thinking);
         }
     }
 }
@@ -192,12 +192,12 @@ pub(super) fn body(
     request: &CompletionRequest,
     mode: Mode,
 ) -> Result<FinalBody, EncodeError> {
-    let model = request.model.clone().unwrap_or_else(|| wire.model.clone());
+    let model = request.model.as_deref().unwrap_or(&wire.model);
     let max_tokens = wire
-        .max_tokens(request, &model)
+        .max_tokens(request, model)
         .ok_or_else(|| EncodeError::request("`max_tokens` must be set for Anthropic"))?;
     let mut rewrites = Vec::new();
-    if wire.binds_context(&model) {
+    if wire.binds_context(model) {
         rewrites.push(Rewrite::DropUnboundThinking);
     }
     if wire.provider.addressing == super::wire::Addressing::Url {
@@ -213,7 +213,7 @@ pub(super) fn body(
     let body = request_params(
         wire,
         request,
-        |input| base(wire, request, &model, max_tokens, input),
+        |input| base(wire, request, model, max_tokens, input),
         RawAt::Top,
         &rewrites,
     )?;
@@ -230,7 +230,11 @@ fn base(
     max_tokens: u64,
     input: &mut BaseInput<'_>,
 ) -> Result<Map<String, Value>, EncodeError> {
-    let top = top_level_cache_control(input.param("cache_control"))?;
+    let top = input
+        .param("cache_control")
+        .filter(|marker| !marker.is_null())
+        .map(marker_ttl)
+        .transpose()?;
     let supports_strict = wire.provider.dialect.quirks.strict_tool_schemas;
     let default_strict = wire.strict_tools && supports_strict;
     let eager = wire.tool_input_streaming == super::wire::ToolInputStreaming::Eager;
@@ -247,23 +251,21 @@ fn base(
     );
     let ids = WireIds::for_target(&history, wire, model);
     let mut messages: Vec<Value> = Vec::new();
-    // How many wire messages the first `n` turns became, at `n`. System
-    // messages are placed apart, so the turns are counted alone.
-    let mut after = vec![0];
-    // Each turn with the index its wire message takes, if it sends one.
+    // A turn's wire position and the end of its prefix differ when the
+    // turn is empty or a system block intervenes.
     let mut turns = Vec::new();
     for message in &history {
         let at = messages.len();
         messages.extend(message_json(message, wire, &ids)?);
-        if !matches!(&**message, Message::System { .. }) {
-            after.push(messages.len());
-            turns.push((at, message));
+        if !request.cache_points.is_empty() && !matches!(&**message, Message::System { .. }) {
+            turns.push((at, messages.len(), message.as_ref()));
         }
     }
-    let ending = |turns: usize| {
-        after
-            .get(turns)
-            .map(|wired| wired.checked_sub(1).map_or(Spot::System, Spot::last))
+    let ending = |count: usize| match count {
+        0 => Some(Spot::System),
+        n => turns
+            .get(n - 1)
+            .map(|(_, end, _)| end.checked_sub(1).map_or(Spot::System, Spot::last)),
     };
     let mut points = Vec::with_capacity(request.cache_points.len());
     for point in &request.cache_points {
@@ -275,22 +277,20 @@ fn base(
             }
             completion::CachePoint::Messages(turns) => ending(turns),
             completion::CachePoint::Within { message, items } => {
-                let Some(&(at, turn)) = turns.get(message) else {
+                let Some(&(at, _, turn)) = turns.get(message) else {
                     continue;
                 };
-                let blocks = match &**turn {
-                    Message::User { content } => {
-                        let mut blocks = 0;
-                        for part in content.iter().take(items) {
-                            blocks += usize::from(user_part(part, &ids)?.is_some());
-                        }
-                        blocks
-                    }
+                let blocks = match turn {
+                    Message::User { content } => content
+                        .iter()
+                        .take(items)
+                        .filter(|part| sends_user(part))
+                        .count(),
                     Message::Assistant(turn) => turn
                         .content
                         .iter()
                         .take(items)
-                        .filter_map(|block| assistant_part(block, wire, &ids))
+                        .filter(|block| wire.sends_alone(block))
                         .count(),
                     Message::System { .. } => 0,
                 };
@@ -310,14 +310,13 @@ fn base(
         wire,
         Markers {
             placed,
-            top: top.as_ref(),
+            top,
             points,
         },
         &mut system,
         &mut messages,
         &mut tools,
     )?;
-    let has_tools = !tools.is_empty();
     let output_format = wire.provider.dialect.quirks.supports_output_format;
     if request.output_schema.is_some() && !output_format {
         tracing::warn!(
@@ -333,7 +332,7 @@ fn base(
             if output.sanitize {
                 sanitize_schema(&mut schema);
             }
-            json!({ "format": { "type": "json_schema", "schema": schema } })
+            object! { "format": object! { "type": "json_schema", "schema": schema } }
         });
     let container = input
         .param("container")
@@ -344,27 +343,16 @@ fn base(
         ("model", Some(json!(model))),
         ("messages", Some(Value::Array(messages))),
         ("max_tokens", Some(json!(max_tokens))),
-        (
-            "system",
-            (!system.is_empty()).then_some(Value::Array(system)),
-        ),
-        (
-            "temperature",
-            request.temperature.map(|temperature| json!(temperature)),
-        ),
+        ("system", nonempty(system)),
+        ("temperature", request.temperature.map(Value::from)),
         (
             "tool_choice",
-            request.tool_choice.clone().map(tool_choice).transpose()?,
+            request.tool_choice.as_ref().map(tool_choice).transpose()?,
         ),
-        ("tools", has_tools.then_some(Value::Array(tools))),
+        ("tools", nonempty(tools)),
         ("output_config", output_config),
         ("container", container.map(Value::String)),
     ]))
-}
-
-/// A text content block.
-fn text(text: &str) -> Value {
-    json!({ "type": "text", "text": text })
 }
 
 /// `message` on the wire, its tool ids spelled by `ids`. `None` when no
@@ -379,17 +367,8 @@ fn message_json(
         Message::User { content } => {
             let mut parts = Vec::with_capacity(content.len());
             let mut images = Vec::new();
-            for part in content {
-                parts.extend(user_part(part, ids)?);
-                if let UserContent::ToolResult(result) = part
-                    && result.is_error
-                {
-                    for part in &result.content {
-                        if let ToolResultContent::Image(image) = part {
-                            images.push(image_part(image)?);
-                        }
-                    }
-                }
+            for part in content.iter().filter(|part| sends_user(part)) {
+                parts.push(user_part(part, ids, &mut images)?);
             }
             // Error results accept text only; keep their images after the result run.
             parts.extend(images);
@@ -399,23 +378,25 @@ fn message_json(
             "assistant",
             turn.content
                 .iter()
-                .filter_map(|block| assistant_part(block, target, ids))
+                .filter(|block| target.sends_alone(block))
+                .map(|block| assistant_part(block, target, ids))
                 .collect(),
         ),
     };
-    Ok((!content.is_empty()).then(|| {
-        Value::Object(set_fields([
-            ("role", Some(Value::from(role))),
-            ("content", Some(Value::Array(content))),
-        ]))
-    }))
+    Ok((!content.is_empty()).then(|| object! {"role": role, "content": content}))
 }
 
-/// One user block on the wire. `None` for blank text, which Anthropic
-/// rejects.
-fn user_part(part: &UserContent, ids: &WireIds) -> Result<Option<Value>, EncodeError> {
-    Ok(Some(match part {
-        UserContent::Text(part) if part.text.trim().is_empty() => return Ok(None),
+/// Blank text has no position on the wire.
+fn sends_user(part: &UserContent) -> bool {
+    !matches!(part, UserContent::Text(part) if part.text.trim().is_empty())
+}
+
+fn user_part(
+    part: &UserContent,
+    ids: &WireIds,
+    images: &mut Vec<Value>,
+) -> Result<Value, EncodeError> {
+    Ok(match part {
         UserContent::Text(part) => text(&part.text),
         UserContent::ToolResult(result) => {
             let mut content = Vec::with_capacity(result.content.len());
@@ -423,20 +404,21 @@ fn user_part(part: &UserContent, ids: &WireIds) -> Result<Option<Value>, EncodeE
                 content.push(match part {
                     ToolResultContent::Text(part) if part.text.trim().is_empty() => continue,
                     ToolResultContent::Text(part) => text(&part.text),
-                    ToolResultContent::Json { value } => text(&value.to_string()),
-                    ToolResultContent::Image(_) if result.is_error => continue,
+                    ToolResultContent::Json { value } => text(value.to_string()),
+                    ToolResultContent::Image(image) if result.is_error => {
+                        images.push(image_part(image)?);
+                        continue;
+                    }
                     ToolResultContent::Image(part) => image_part(part)?,
                 });
             }
-            let content = if content.is_empty() {
+            let content = nonempty(content).unwrap_or_else(|| {
                 Value::from(if result.is_error {
                     "Tool failed with no output."
                 } else {
                     ""
                 })
-            } else {
-                Value::Array(content)
-            };
+            });
             Value::Object(set_fields([
                 ("type", Some(json!("tool_result"))),
                 ("tool_use_id", Some(Value::from(ids.spell(&result.call)))),
@@ -447,15 +429,11 @@ fn user_part(part: &UserContent, ids: &WireIds) -> Result<Option<Value>, EncodeE
         UserContent::Image(part) => image_part(part)?,
         UserContent::Document(document) => document_part(document)?,
         UserContent::Audio(_) | UserContent::Video(_) => return Err(unsendable()),
-    }))
+    })
 }
 
 fn image_part(image: &message::Image) -> Result<Value, EncodeError> {
-    let source = image_source(image).ok_or_else(unsendable)?;
-    Ok(Value::Object(set_fields([
-        ("type", Some(Value::from("image"))),
-        ("source", Some(source)),
-    ])))
+    Ok(object! { "type": "image", "source": source(image_source(image))? })
 }
 
 /// A document block: its source, and the `title`, `context` and
@@ -472,10 +450,7 @@ fn document_part(document: &message::DocumentContent) -> Result<Value, EncodeErr
     };
     Ok(Value::Object(set_fields([
         ("type", Some(json!("document"))),
-        (
-            "source",
-            Some(document_source(document).ok_or_else(unsendable)?),
-        ),
+        ("source", Some(source(document_source(document))?)),
         ("title", text("title")),
         ("context", text("context")),
         ("citations", citations),
@@ -484,18 +459,8 @@ fn document_part(document: &message::DocumentContent) -> Result<Value, EncodeErr
 
 /// One assistant block on the wire: the current provider item without
 /// response-only thinking token estimates, else its canonical fields with the
-/// identity keys of an edited item. `None` for a block with
-/// nothing Anthropic takes.
-pub(super) fn assistant_part(
-    block: &AssistantContent,
-    target: &Messages,
-    ids: &WireIds,
-) -> Option<Value> {
-    if let AssistantContent::Opaque(opaque) = block {
-        // The reply's container is conversation state, sent as the
-        // request's `container`, never as content.
-        return (opaque.kind() != Some("container")).then(|| opaque.item.clone());
-    }
+/// identity keys of an edited item. Only called for blocks `sends_alone` accepts.
+fn assistant_part(block: &AssistantContent, target: &Messages, ids: &WireIds) -> Value {
     let identity = match block.replay(target, ids) {
         Replay::Item(item) => {
             let mut item = item.into_owned();
@@ -506,29 +471,22 @@ pub(super) fn assistant_part(
                 // Keep the signed text and signature unchanged, including in saved history.
                 remove_preserving_order(fields, "estimated_tokens");
             }
-            return Some(item);
+            return item;
         }
         Replay::Identity(identity) => identity,
         Replay::Rebuild => Map::new(),
     };
-    Some(match block {
+    match block {
         AssistantContent::Text(part) => text(&part.text),
-        // Thinking without its signature is text, as pi sends it. A
-        // redacted block's payload lives only in its item.
-        AssistantContent::Reasoning(reasoning) => {
-            if reasoning.redacted || reasoning.text.trim().is_empty() {
-                return None;
-            }
-            text(&reasoning.text)
-        }
+        AssistantContent::Reasoning(reasoning) => text(&reasoning.text),
         AssistantContent::ToolCall(call) => {
-            let mut part = set_fields([
-                ("type", Some(json!("tool_use"))),
-                ("id", Some(Value::from(ids.spell(&call.id)))),
-                ("name", Some(json!(call.function.name.as_str()))),
+            let mut part = Map::from_iter([
+                ("type".to_owned(), Value::from("tool_use")),
+                ("id".to_owned(), Value::String(ids.spell(&call.id))),
+                ("name".to_owned(), Value::from(call.function.name.as_str())),
                 (
-                    "input",
-                    Some(Value::Object(call.function.arguments.clone())),
+                    "input".to_owned(),
+                    Value::Object(call.function.arguments.clone()),
                 ),
             ]);
             part.extend(identity);
@@ -537,8 +495,8 @@ pub(super) fn assistant_part(
         // Assistant turns take no images; `adapt` downgrades every one, so
         // only a turn sent without it reaches here.
         AssistantContent::Image(_) => text(completion::history::IMAGE_OMITTED),
-        AssistantContent::Opaque(_) => return None,
-    })
+        AssistantContent::Opaque(opaque) => opaque.item.clone(),
+    }
 }
 
 /// The error for media [`Messages`]'s `encodes` refuses, which `adapt`
@@ -547,55 +505,42 @@ fn unsendable() -> EncodeError {
     EncodeError::request("Anthropic cannot receive this media in its form")
 }
 
-/// An image's source on the wire, in a user turn or a tool result: base64
-/// data of a type Anthropic reads, a URL, or a Files API id. `None` for any
-/// other form.
-pub(super) fn image_source(image: &message::Image) -> Option<Value> {
-    Some(match &image.data {
-        DocumentSourceKind::Base64(data) => {
-            let media_type = image.media_type.as_ref().filter(|media_type| {
-                use ImageMediaType::{GIF, JPEG, PNG, WEBP};
-                matches!(media_type, JPEG | PNG | GIF | WEBP)
-            })?;
-            let media_type = message::MimeType::to_mime_type(media_type);
-            json!({ "type": "base64", "media_type": media_type, "data": data })
-        }
-        DocumentSourceKind::Url(url) => json!({ "type": "url", "url": url }),
-        DocumentSourceKind::FileId(file_id) => json!({ "type": "file", "file_id": file_id }),
-        DocumentSourceKind::Raw(_) | DocumentSourceKind::Unknown => return None,
-    })
+/// Resolve the source without constructing its JSON during history checks.
+pub(super) fn image_source(image: &message::Image) -> Option<Attachment<'_>> {
+    use ImageMediaType::{GIF, JPEG, PNG, WEBP};
+    if let DocumentSourceKind::FileId(id) = &image.data {
+        return Some(Attachment::Id(id));
+    }
+    let mime = image
+        .media_type
+        .as_ref()
+        .filter(|kind| matches!(kind, JPEG | PNG | GIF | WEBP));
+    image.data.link(mime).map(Attachment::Link)
 }
 
-/// A document's source on the wire: a Files API id, a PDF as data or by
-/// URL, or any other document as the text it holds. `None` for any other
-/// form.
-pub(super) fn document_source(document: &message::DocumentContent) -> Option<Value> {
-    let text = |data: &str| json!({ "type": "text", "media_type": "text/plain", "data": data });
-    let source = match &document.data {
-        DocumentData::Text(data) => return Some(text(data)),
-        DocumentData::File(source) => source,
-    };
-    Some(match (source, &document.media_type) {
-        (DocumentSourceKind::FileId(file_id), _) => json!({ "type": "file", "file_id": file_id }),
-        // Anthropic's URL source is defined for PDFs and has no media-type
-        // field, so an untyped URL is one.
-        (DocumentSourceKind::Url(url), None | Some(DocumentMediaType::PDF)) => {
-            json!({ "type": "url", "url": url })
+/// A URL source names a PDF even without a declared media type.
+pub(super) fn document_source(document: &message::DocumentContent) -> Option<Attachment<'_>> {
+    document
+        .attachment(document.media_type.is_none())
+        .or_else(|| document.text().map(Attachment::Text))
+}
+
+fn source(attachment: Option<Attachment<'_>>) -> Result<Value, EncodeError> {
+    Ok(match attachment.ok_or_else(unsendable)? {
+        Attachment::Id(id) => object! { "type": "file", "file_id": id },
+        Attachment::Link(MediaLink::Url(url)) => object! { "type": "url", "url": url },
+        Attachment::Link(MediaLink::Inline(data, mime)) => {
+            object! { "type": "base64", "media_type": mime, "data": data }
         }
-        (DocumentSourceKind::Base64(data), Some(DocumentMediaType::PDF)) => {
-            json!({ "type": "base64", "media_type": "application/pdf", "data": data })
+        Attachment::Text(text) => {
+            object! { "type": "text", "media_type": "text/plain", "data": text.into_owned() }
         }
-        (DocumentSourceKind::Base64(data), Some(_)) => {
-            let bytes = BASE64_STANDARD.decode(data).ok()?;
-            text(&String::from_utf8(bytes).ok()?)
-        }
-        _ => return None,
     })
 }
 
 /// A `tool_choice` on the wire.
-fn tool_choice(choice: message::ToolChoice) -> Result<Value, EncodeError> {
-    Ok(match choice {
+fn tool_choice(choice: impl Borrow<message::ToolChoice>) -> Result<Value, EncodeError> {
+    Ok(match choice.borrow() {
         message::ToolChoice::Auto => json!({ "type": "auto" }),
         message::ToolChoice::None => json!({ "type": "none" }),
         message::ToolChoice::Required => json!({ "type": "any" }),
@@ -622,15 +567,12 @@ fn tools(
     eager: bool,
 ) -> Vec<Value> {
     let rig = tools.iter().map(|tool| {
-        let strict_wire = if supports_strict {
-            match tool.strict {
-                Some(completion::Strictness::ProviderDefault) => None,
-                Some(completion::Strictness::Off) => Some(false),
-                Some(completion::Strictness::On) => Some(true),
-                None => default_strict.then_some(true),
-            }
-        } else {
-            None
+        use completion::Strictness;
+        let strict_wire = match (supports_strict, tool.strict) {
+            (false, _) | (_, Some(Strictness::ProviderDefault)) => None,
+            (_, Some(Strictness::Off)) => Some(false),
+            (_, Some(Strictness::On)) => Some(true),
+            (_, None) => default_strict.then_some(true),
         };
         let mut schema = tool.parameters.clone();
         if strict_wire == Some(true) {
@@ -707,7 +649,7 @@ fn nest_root_combinators(schema: &mut Value) {
         })
         .collect();
     root.entry("type").or_insert_with(|| json!("object"));
-    root.insert("not".to_owned(), json!({ "not": nested }));
+    root.insert("not".to_owned(), object! { "not": nested });
 }
 
 /// The keywords whose value is a subschema or an array of them.
@@ -749,32 +691,32 @@ fn repoint_moved_references(schema: &mut Map<String, Value>, moved: &[String]) {
     for keyword in ["$ref", "$dynamicRef"] {
         if let Some(Value::String(reference)) = schema.get_mut(keyword)
             && let Some(pointer) = reference.strip_prefix("#/")
-            && moved.iter().any(|key| {
-                let token = key.replace('~', "~0").replace('/', "~1");
-                pointer.split('/').next() == Some(token.as_str())
+            && let Some(token) = pointer.split('/').next()
+            && moved.iter().any(|key| match key.contains(['~', '/']) {
+                true => key.replace('~', "~0").replace('/', "~1") == token,
+                false => key == token,
             })
         {
             *reference = format!("#/not/not/{pointer}");
         }
     }
-    let mut pending: Vec<&mut Value> = Vec::new();
-    for (key, value) in schema.iter_mut() {
-        if SUBSCHEMA_KEYWORDS.contains(&key.as_str()) {
-            match value {
-                Value::Array(items) => pending.extend(items.iter_mut()),
-                value => pending.push(value),
-            }
-        } else if SUBSCHEMA_MAP_KEYWORDS.contains(&key.as_str())
-            && let Value::Object(subschemas) = value
-        {
-            pending.extend(subschemas.values_mut());
-        }
-    }
-    for value in pending {
+    let visit = |value: &mut Value| {
         if let Value::Object(subschema) = value
             && !subschema.contains_key("$id")
         {
             repoint_moved_references(subschema, moved);
+        }
+    };
+    for (key, value) in schema {
+        if SUBSCHEMA_KEYWORDS.contains(&key.as_str()) {
+            match value {
+                Value::Array(items) => items.iter_mut().for_each(visit),
+                value => visit(value),
+            }
+        } else if SUBSCHEMA_MAP_KEYWORDS.contains(&key.as_str())
+            && let Value::Object(subschemas) = value
+        {
+            subschemas.values_mut().for_each(visit);
         }
     }
 }
@@ -793,96 +735,70 @@ pub(super) fn split_system(
     mid: bool,
 ) -> (Vec<Value>, usize, Vec<Cow<'_, Message>>) {
     let mut system = Vec::new();
-    let mut leading_system_blocks = 0usize;
     let mut remaining = Vec::new();
-    let mut deferred: Vec<&str> = Vec::new();
-    let lead = history
+    let mut deferred = Vec::new();
+    let mut users_left = history
         .iter()
-        .take_while(|message| matches!(&***message, Message::System { .. }))
+        .filter(|turn| matches!(&***turn, Message::User { .. }))
         .count();
-    for (index, message) in history.iter().enumerate() {
-        match &**message {
-            Message::System { content } if content.is_empty() => {}
-            // The system messages that lead the history are the prompt.
-            Message::System { content } if index < lead => {
+    let mut runs = history
+        .chunk_by(|_, next| matches!(&**next, Message::System { .. }))
+        .peekable();
+    let mut leading = 0;
+    // Each turn and the system messages following it share one slot.
+    while let Some(run) = runs.next() {
+        let Some((turn, following)) = run.split_first() else {
+            continue;
+        };
+        let prompt = matches!(&**turn, Message::System { .. });
+        let systems = if prompt {
+            run
+        } else {
+            remaining.push(Cow::Borrowed(&**turn));
+            following
+        };
+        let before_user = matches!(
+            runs.peek().and_then(|run| run.first()).map(Arc::as_ref),
+            Some(Message::User { .. })
+        );
+        let allowed = mid
+            && !before_user
+            && match &**turn {
+                Message::User { .. } => true,
+                Message::Assistant(turn) if !following.is_empty() => matches!(
+                    turn.content.iter().rev().find(|block| !matches!(block,
+                        AssistantContent::Opaque(opaque) if opaque.kind() == Some("container")
+                    )), Some(AssistantContent::Opaque(opaque))
+                        if opaque.kind().is_some_and(|kind| kind.ends_with("_tool_result"))
+                ),
+                _ => false,
+            };
+        let user = matches!(&**turn, Message::User { .. });
+        users_left -= usize::from(user);
+        if allowed && user && !deferred.is_empty() {
+            remaining.push(Cow::Owned(Message::System {
+                content: deferred.join("\n\n"),
+            }));
+            deferred.clear();
+        }
+        for message in systems.iter().map(Arc::as_ref) {
+            let Message::System { content } = message else {
+                continue;
+            };
+            if content.is_empty() {
+                continue;
+            }
+            if prompt || !mid || (!allowed && users_left == 0) {
                 system.push(text(content));
-                leading_system_blocks += 1;
-            }
-            Message::System { .. } if mid && valid_system_message(history, index) => {
-                remaining.push(Cow::Borrowed(&**message));
-            }
-            Message::System { content }
-                if mid
-                    && index > 0
-                    && (index + 1..history.len()).any(|slot| system_slot(history, slot)) =>
-            {
-                deferred.push(content);
-            }
-            Message::System { content } => system.push(text(content)),
-            other => {
-                remaining.push(Cow::Borrowed(other));
-                if !deferred.is_empty() && system_slot(history, index) {
-                    remaining.push(Cow::Owned(Message::System {
-                        content: deferred.join("\n\n"),
-                    }));
-                    deferred.clear();
-                }
+                leading += usize::from(prompt);
+            } else if allowed {
+                remaining.push(Cow::Borrowed(message));
+            } else {
+                deferred.push(content.as_str());
             }
         }
     }
-    (system, leading_system_blocks, remaining)
-}
-
-/// Whether a system message may sit right after `history[index]`: it is a
-/// user turn, and the next turn that is not a system message is an
-/// assistant turn or there is none, since Anthropic takes several system
-/// messages in a row there.
-fn system_slot(history: &[Arc<Message>], index: usize) -> bool {
-    matches!(
-        history.get(index).map(Arc::as_ref),
-        Some(Message::User { .. })
-    ) && assistant_or_end_follows(history, index)
-}
-
-/// Whether the next turn after `history[index]` that is not a system
-/// message is an assistant turn, or there is none.
-fn assistant_or_end_follows(history: &[Arc<Message>], index: usize) -> bool {
-    history
-        .get(index + 1..)
-        .into_iter()
-        .flatten()
-        .map(Arc::as_ref)
-        .find(|message| !matches!(message, Message::System { .. }))
-        .is_none_or(|message| matches!(message, Message::Assistant(_)))
-}
-
-/// Whether the system message at `index` sits where Anthropic takes one:
-/// after a user turn, or an assistant turn ending in a server tool's result,
-/// and before an assistant turn or the end.
-fn valid_system_message(history: &[Arc<Message>], index: usize) -> bool {
-    // A run of system messages shares one slot.
-    let not_system = |message: &&Message| !matches!(message, Message::System { .. });
-    let after = history
-        .get(..index)
-        .into_iter()
-        .flatten()
-        .map(Arc::as_ref)
-        .rev()
-        .find(not_system);
-    let follows = match after {
-        Some(Message::User { .. }) => true,
-        // The `container` block goes to the request's top level, not the turn.
-        Some(Message::Assistant(turn)) => matches!(
-            turn.content.iter().rev().find(|block| !matches!(
-                block,
-                AssistantContent::Opaque(opaque) if opaque.kind() == Some("container")
-            )),
-            Some(AssistantContent::Opaque(opaque))
-                if opaque.kind().is_some_and(|kind| kind.ends_with("_tool_result"))
-        ),
-        Some(Message::System { .. }) | None => false,
-    };
-    follows && assistant_or_end_follows(history, index)
+    (system, leading, remaining)
 }
 
 /// The id of the container the last turn holding one ran in. Anthropic
@@ -915,28 +831,17 @@ fn ephemeral(ttl: Option<&CacheTtl>) -> Value {
     }
 }
 
-/// Whether a `cache_control` marker has the one-hour TTL.
-fn is_1h(marker: &Value) -> bool {
-    marker.str("ttl") == Some("1h")
-}
-
 /// The most `cache_control` markers Anthropic takes in one request.
 const MAX_CACHE_CONTROL_MARKERS: usize = 4;
 
-/// The request's top-level `cache_control`, as the layers above the base
-/// set it: the mapped cache retention, or a raw one over it. `null` is no
-/// marker. The value is checked, never rebuilt, so it is sent as written.
-fn top_level_cache_control(marker: Option<&Value>) -> Result<Option<Value>, EncodeError> {
-    match marker {
-        None | Some(Value::Null) => Ok(None),
-        Some(marker) => {
-            match Option::<CacheTtl>::deserialize(marker.get("ttl").unwrap_or(&Value::Null)) {
-                Ok(_) if marker.str("type") == Some("ephemeral") => Ok(Some(marker.clone())),
-                _ => Err(EncodeError::request(format!(
-                    "Invalid Anthropic `additional_params.cache_control` payload: {marker}"
-                ))),
-            }
-        }
+/// A present marker with no TTL defaults to five minutes. Keep that omission
+/// distinct from an explicit `5m` when copying the TTL to block markers.
+fn marker_ttl(marker: &Value) -> Result<Option<CacheTtl>, EncodeError> {
+    match Option::<CacheTtl>::deserialize(marker.get("ttl").unwrap_or(&Value::Null)) {
+        Ok(ttl) if marker.str("type") == Some("ephemeral") => Ok(ttl),
+        _ => Err(EncodeError::request(format!(
+            "Invalid Anthropic `additional_params.cache_control` payload: {marker}"
+        ))),
     }
 }
 
@@ -954,17 +859,15 @@ fn validate_cache_control(body: &FinalBody) -> Result<(), EncodeError> {
         .filter_map(|block| block.get("cache_control"))
         .chain(body.get("cache_control"))
         .filter(|marker| !marker.is_null());
-    let mut count = 0;
     let mut short_seen = false;
-    for marker in markers {
-        top_level_cache_control(Some(marker))?;
-        count += 1;
-        if count > MAX_CACHE_CONTROL_MARKERS {
+    for (index, marker) in markers.enumerate() {
+        let ttl = marker_ttl(marker)?;
+        if index >= MAX_CACHE_CONTROL_MARKERS {
             return Err(EncodeError::request(
                 "Too many Anthropic `cache_control` markers: the final request exceeds the budget of four",
             ));
         }
-        if !is_1h(marker) {
+        if ttl != Some(CacheTtl::OneHour) {
             short_seen = true;
         } else if short_seen {
             return Err(EncodeError::request(
@@ -976,11 +879,11 @@ fn validate_cache_control(body: &FinalBody) -> Result<(), EncodeError> {
 }
 
 /// What asks for cache markers besides the wire's own settings.
-struct Markers<'a> {
+struct Markers {
     /// Whether the option mapping asked for block markers.
     placed: bool,
     /// The request's top-level marker, if any.
-    top: Option<&'a Value>,
+    top: Option<Option<CacheTtl>>,
     /// Where the request's cache points land.
     points: Vec<Spot>,
 }
@@ -1047,30 +950,31 @@ fn apply_cache_control(
         placed,
         top,
         mut points,
-    }: Markers<'_>,
+    }: Markers,
     system: &mut [Value],
     messages: &mut [Value],
     tools: &mut [Value],
 ) -> Result<(), EncodeError> {
+    let mut marked = 0;
     for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
-        if tool.get("cache_control").is_some_and(Value::is_null) {
-            remove_preserving_order(tool, "cache_control");
+        match tool.get("cache_control") {
+            Some(Value::Null) => {
+                remove_preserving_order(tool, "cache_control");
+            }
+            Some(_) => marked += 1,
+            None => {}
         }
     }
     let budget = MAX_CACHE_CONTROL_MARKERS - usize::from(top.is_some());
-    let marked = tools
-        .iter()
-        .filter(|tool| tool.get("cache_control").is_some())
-        .count();
     let Some(mut remaining) = budget.checked_sub(marked) else {
         return Err(EncodeError::request(format!(
             "Too many Anthropic tool `cache_control` markers: {marked} exceeds the available \
              prompt caching budget of {budget}"
         )));
     };
-    let top_ttl = top.and_then(|top| CacheTtl::deserialize(top.get("ttl")?).ok());
+    let top_ttl = top.as_ref().and_then(Option::as_ref);
     if wire.static_prefix_cache_ttl == Some(CacheTtl::FiveMinutes)
-        && top_ttl == Some(CacheTtl::OneHour)
+        && top_ttl == Some(&CacheTtl::OneHour)
     {
         return Err(EncodeError::request(
             "`with_static_prefix_cache_ttl(CacheTtl::FiveMinutes)` conflicts with the 1-hour \
@@ -1081,7 +985,7 @@ fn apply_cache_control(
     }
     let manual = wire.prompt_caching || placed;
     if manual || wire.static_prefix_cache_ttl.is_some() {
-        let marker = ephemeral(wire.static_prefix_cache_ttl.as_ref().or(top_ttl.as_ref()));
+        let ttl = wire.static_prefix_cache_ttl.as_ref().or(top_ttl);
         let last_tool = tools
             .iter_mut()
             .filter_map(Value::as_object_mut)
@@ -1096,14 +1000,14 @@ fn apply_cache_control(
                      cache point budget",
                 ));
             }
-            tool.insert("cache_control".into(), marker.clone());
+            tool.insert("cache_control".into(), ephemeral(ttl));
             remaining -= 1;
         }
         if remaining > 0
             && let Some(Value::Object(block)) = system.last_mut()
             && !block.contains_key("cache_control")
         {
-            block.insert("cache_control".into(), marker);
+            block.insert("cache_control".into(), ephemeral(ttl));
             remaining -= 1;
         }
     }
@@ -1117,7 +1021,7 @@ fn apply_cache_control(
         if let Some(block) = spot_block(spot, system, messages, tools)
             && !block.contains_key("cache_control")
         {
-            block.insert("cache_control".into(), ephemeral(top_ttl.as_ref()));
+            block.insert("cache_control".into(), ephemeral(top_ttl));
             remaining -= 1;
         }
     }
@@ -1202,46 +1106,43 @@ const STRICT_FORMATS: [&str; 10] = [
 /// applies conjunctively.
 fn inline_local_root_reference(schema: &mut Value) {
     let mut seen = std::collections::BTreeSet::new();
-    while let Some(reference) = schema
-        .get("$ref")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    {
-        let target = reference
+    while let Some(reference) = schema.str("$ref") {
+        let Some(Value::Object(mut referenced)) = reference
             .strip_prefix('#')
-            .and_then(|pointer| schema.pointer(pointer));
-        let (Some(Value::Object(mut referenced)), Some(mut root)) =
-            (target.cloned(), schema.as_object().cloned())
+            .and_then(|pointer| schema.pointer(pointer))
+            .cloned()
         else {
             return;
         };
-        if !seen.insert(reference) {
+        if !seen.insert(reference.to_owned()) {
             return;
         }
-        remove_preserving_order(&mut root, "$ref");
-        for keyword in DEFINITIONS {
-            if let Some(definitions) = remove_preserving_order(&mut root, keyword) {
-                let merged = merge_definitions(
-                    definitions,
-                    remove_preserving_order(&mut referenced, keyword),
-                );
-                referenced.insert(keyword.into(), merged);
-            }
-        }
-        merge_siblings(&mut referenced, root);
-        *schema = Value::Object(referenced);
+        let Value::Object(root) = schema else { return };
+        remove_preserving_order(root, "$ref");
+        inherit_definitions(&mut referenced, |keyword| {
+            remove_preserving_order(root, keyword)
+        });
+        merge_siblings(&mut referenced, std::mem::take(root));
+        *root = referenced;
     }
 }
 
-/// The root's definitions over the inlined schema's: absolute pointers
-/// still resolve from the document root.
-fn merge_definitions(root: Value, local: Option<Value>) -> Value {
-    match (root, local) {
-        (Value::Object(root), Some(Value::Object(mut local))) => {
-            local.extend(root);
-            Value::Object(local)
+/// Absolute pointers resolve from the document root, so its definitions win.
+fn inherit_definitions(
+    schema: &mut Map<String, Value>,
+    mut root: impl FnMut(&str) -> Option<Value>,
+) {
+    for keyword in DEFINITIONS {
+        if let Some(definitions) = root(keyword) {
+            let merged = match (definitions, remove_preserving_order(schema, keyword)) {
+                (Value::Object(root), Some(Value::Object(mut local))) => {
+                    local.extend(root);
+                    Value::Object(local)
+                }
+                (root, _) => root,
+            };
+            schema.insert(keyword.into(), merged);
         }
-        (root, _) => root,
     }
 }
 
@@ -1290,28 +1191,16 @@ fn merge_all_of(
         return;
     };
     let mut unsupported = Vec::new();
-    for branch in branches {
-        let Value::Object(mut branch) = branch else {
-            unsupported.push(branch);
-            continue;
-        };
-        if branch.contains_key("$ref") {
-            for keyword in DEFINITIONS {
-                if let Some(definitions) = schema.get(keyword).cloned() {
-                    let merged = merge_definitions(
-                        definitions,
-                        remove_preserving_order(&mut branch, keyword),
-                    );
-                    branch.insert(keyword.into(), merged);
-                }
-            }
-            let mut inlined = Value::Object(branch);
-            inline_local_root_reference(&mut inlined);
-            if let Value::Object(inlined) = inlined {
-                merge_siblings(schema, inlined);
-            }
-        } else {
-            merge_siblings(schema, branch);
+    for mut branch in branches {
+        if let Value::Object(fields) = &mut branch
+            && fields.contains_key("$ref")
+        {
+            inherit_definitions(fields, |keyword| schema.get(keyword).cloned());
+            inline_local_root_reference(&mut branch);
+        }
+        match branch {
+            Value::Object(fields) => merge_siblings(schema, fields),
+            other => unsupported.push(other),
         }
     }
     if !unsupported.is_empty() {
@@ -1332,7 +1221,7 @@ fn merge_properties(schema: &mut Map<String, Value>, sibling: Value) {
         let merged = match remove_preserving_order(properties, &name) {
             None => sibling,
             Some(existing) if existing == sibling => existing,
-            Some(existing) => json!({ "allOf": [existing, sibling] }),
+            Some(existing) => object! { "allOf": vec![existing, sibling] },
         };
         properties.insert(name, merged);
     }
@@ -1361,13 +1250,11 @@ fn strict_schema(schema: Value) -> Value {
     let Value::Object(mut source) = schema else {
         return schema;
     };
-    let each = |schemas: Map<String, Value>| {
-        Value::Object(
-            schemas
-                .into_iter()
-                .map(|(name, schema)| (name, strict_schema(schema)))
-                .collect(),
-        )
+    let each = |mut schemas: Map<String, Value>| {
+        for schema in schemas.values_mut() {
+            *schema = strict_schema(schema.take());
+        }
+        Value::Object(schemas)
     };
     let mut strict = Map::new();
     for keyword in DEFINITIONS {
@@ -1464,22 +1351,27 @@ fn strict_schema(schema: Value) -> Value {
         }
     }
     if !source.is_empty() {
-        let hints: Vec<String> = source
-            .into_iter()
-            .map(|(keyword, value)| match value {
-                Value::String(value) => format!("{keyword}: {value}"),
-                value => format!("{keyword}: {value}"),
-            })
-            .collect();
-        let suffix = format!("{{{}}}", hints.join(", "));
-        match strict.get_mut("description") {
-            Some(Value::String(description)) => {
+        let existing = strict.contains_key("description");
+        let description = strict
+            .entry("description")
+            .or_insert_with(|| Value::String(String::new()));
+        if let Value::String(description) = description {
+            if existing {
                 description.push_str("\n\n");
-                description.push_str(&suffix);
             }
-            _ => {
-                strict.insert("description".into(), Value::String(suffix));
+            description.push('{');
+            for (i, (keyword, value)) in source.into_iter().enumerate() {
+                if i != 0 {
+                    description.push_str(", ");
+                }
+                description.push_str(&keyword);
+                description.push_str(": ");
+                match value {
+                    Value::String(text) => description.push_str(&text),
+                    value => description.push_str(&value.to_string()),
+                }
             }
+            description.push('}');
         }
     }
     Value::Object(strict)

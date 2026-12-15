@@ -46,15 +46,11 @@ fn show(
         With<Agent>,
     >,
 ) {
+    let total = busy.iter().count();
     for (agent, name, spawned_by, spawned, mut items) in &mut agents {
-        let children: Vec<Entity> = spawned
-            .map(|spawned| spawned.iter().collect())
-            .unwrap_or_default();
-        let mine = busy.iter().filter(|other| children.contains(other)).count();
-        let others = busy
-            .iter()
-            .filter(|other| *other != agent && !children.contains(other));
-        let others = others.count();
+        let children = spawned.into_iter().flat_map(Spawned::iter);
+        let mine = children.filter(|&child| busy.contains(child)).count();
+        let others = total - mine - usize::from(busy.contains(agent));
         let title = if spawned_by {
             format!("⤷ {name}")
         } else {

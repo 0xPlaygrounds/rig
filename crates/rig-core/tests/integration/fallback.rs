@@ -3,6 +3,7 @@
 //! when configured), never falls back on an invalid/corrupt reply, and never
 //! falls back twice.
 
+use rig_core::wasm_compat::WasmCompatSend;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -11,8 +12,8 @@ use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::Fallback;
-use rig_core::error::FailureClass;
-use rig_core::http_client::{self, BoxedStream, DynHttpClient, HttpClientExt, RequestBody};
+use rig_core::error::{FailureClass, ProviderError};
+use rig_core::http_client::{self, DynHttpClient, Error, HttpClientExt, RequestBody, ResponseBody};
 use rig_core::providers::openai::OpenAIConfig;
 use serde_json::Value;
 
@@ -44,7 +45,7 @@ impl HttpClientExt for FallbackHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = http_client::Result<Response<BoxedStream>>> + Send + 'static
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         let actions = Arc::clone(&self.actions);
         let bodies = Arc::clone(&self.bodies);
@@ -61,13 +62,10 @@ impl HttpClientExt for FallbackHttp {
                 .and_then(|mut q| q.pop_front())
                 .unwrap_or(ReplyAction::TransportDrop);
             match action {
-                ReplyAction::Response(status, body) => {
-                    let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(body)]));
-                    Ok(Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(stream)?)
-                }
+                ReplyAction::Response(status, body) => Ok(Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(ResponseBody::Complete(body))?),
                 ReplyAction::TransportDrop => {
                     Err(http_client::Error::transient("connection reset"))
                 }
@@ -110,6 +108,23 @@ fn assert_only_model_changed(first: &Value, second: &Value) -> Result<()> {
         "fallback changed fields other than `model`:\nfirst={first}\nsecond={second}"
     );
     Ok(())
+}
+
+#[test]
+fn matching_checks_the_error_not_the_remaining_models() {
+    let policy = Fallback::to(Vec::<String>::new())
+        .on([FailureClass::Timeout])
+        .on_status([404]);
+    assert!(policy.matches(&ProviderError::TimedOut(std::time::Duration::ZERO)));
+    assert!(policy.matches(&ProviderError::from_http_response(
+        StatusCode::NOT_FOUND,
+        ""
+    )));
+    assert!(!policy.matches(&ProviderError::from_http_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        ""
+    )));
+    assert!(!policy.matches(&ProviderError::from_provider_body("404")));
 }
 
 #[tokio::test]

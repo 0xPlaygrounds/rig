@@ -6,9 +6,10 @@ use std::sync::{
 use serde_json::json;
 
 use super::*;
-use crate::agent::{HookContext, ModelTurnAction, OutcomeAction, OutcomeEvent};
+use crate::agent::{AgentHook, HookAction, HookContext, OutcomeAction, OutcomeEvent, RetryRequest};
 use crate::completion::{PromptError, StructuredOutputError, Usage};
-use crate::test_utils::{MockCompletionModel, MockTurn};
+use crate::test_utils::{MockRuntime, MockScript, MockTurn};
+use rig_core::Model;
 use rig_core::message::{AssistantContent, ToolCall, ToolFunction};
 use rig_core::vector_store::{
     VectorSearchIdResult, VectorSearchRequest, VectorSearchResult, VectorStoreError,
@@ -25,13 +26,39 @@ fn usage(total_tokens: u64) -> Usage {
     Usage::new().total_tokens(total_tokens)
 }
 
-fn extractor(model: MockCompletionModel, retries: usize) -> Extractor<Person> {
-    ExtractorBuilder::new(model).retries(retries).build()
+fn extractor(model: Model<MockScript, MockRuntime>, retries: usize) -> Extractor<Person> {
+    AgentBuilder::new(model).extractor().retries(retries)
 }
 
 fn submit_turn(name: &str) -> MockTurn {
     MockTurn::tool_call("id1", SUBMIT_TOOL_NAME, json!({ "name": name }))
         .with_response_id("extractor-message")
+}
+
+#[tokio::test]
+async fn extraction_keeps_instructions_on_either_side_of_the_preset() {
+    let model = Model::from_turns([submit_turn("Ada"), submit_turn("Ada"), submit_turn("Ada")]);
+    let instruction = "Keep given names only.";
+    let configured = AgentBuilder::new(model.clone()).preamble(instruction);
+    let appended = AgentBuilder::new(model.clone())
+        .extractor::<Person>()
+        .append_preamble(instruction);
+    let cleared = AgentBuilder::new(model.clone())
+        .preamble(instruction)
+        .without_preamble();
+    for extractor in [configured.extractor(), appended, cleared.extractor()] {
+        extractor.extract("Ada").await.expect("submission");
+    }
+    let requests = model.requests();
+    let [before, after, cleared] = requests.as_slice() else {
+        panic!("expected three requests")
+    };
+    let prompt = before.system_instructions().expect("system prompt");
+    assert_eq!(Some(prompt), after.system_instructions());
+    assert_eq!(prompt.matches(instruction).count(), 1);
+    let base = cleared.system_instructions().expect("extraction prompt");
+    assert!(base.contains("submit") && !base.contains(instruction));
+    assert!(prompt.starts_with(base));
 }
 
 fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> AssistantContent {
@@ -106,13 +133,13 @@ impl AgentHook for StopFirstBilledResponse {
         &self,
         _ctx: &HookContext,
         _event: crate::agent::ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         if matches!(self.phase, StopFirstBilledResponseAt::ModelTurnFinished)
             && self.calls.fetch_add(1, Ordering::SeqCst) == 0
         {
-            ModelTurnAction::stop("stop first billed model turn")
+            HookAction::stop("stop first billed model turn")
         } else {
-            ModelTurnAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -133,17 +160,17 @@ impl AgentHook for SkipUnexpected {
 
 #[tokio::test]
 async fn extractor_dynamic_context_uses_the_agent_hook_lifecycle() {
-    let model = MockCompletionModel::from_turns([submit_turn("John")]);
+    let model = Model::from_turns([submit_turn("John")]);
     let probe = model.clone();
     let queries = Arc::new(Mutex::new(Vec::new()));
-    let response = ExtractorBuilder::<Person>::new(model)
+    let response = AgentBuilder::new(model)
         .dynamic_context(
             2,
             ExtractorContextIndex {
                 queries: queries.clone(),
             },
         )
-        .build()
+        .extractor::<Person>()
         .extract("John")
         .await
         .expect("extraction should succeed");
@@ -165,7 +192,7 @@ async fn extractor_dynamic_context_uses_the_agent_hook_lifecycle() {
 
 #[tokio::test]
 async fn usage_accumulates_across_failed_attempts() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::text("no submit call").with_usage(usage(10)),
         submit_turn("John").with_usage(usage(5)),
     ]);
@@ -185,23 +212,29 @@ async fn usage_accumulates_across_failed_attempts() {
 }
 
 async fn assert_billed_hook_termination_usage(case: &str, phase: StopFirstBilledResponseAt) {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         submit_turn("ignored").with_usage(usage(10)),
         submit_turn("John").with_usage(usage(5)),
     ]);
-    let response = ExtractorBuilder::<Person>::new(model)
-        .retries(1)
+    let response = AgentBuilder::new(model)
         .add_hook(StopFirstBilledResponse {
             phase,
             calls: Arc::new(AtomicUsize::new(0)),
         })
-        .build()
+        .extractor::<Person>()
+        .retries(1)
         .extract("John")
         .await
         .unwrap_or_else(|error| panic!("{case}: second attempt should succeed: {error}"));
 
     assert_eq!(response.output.name, "John", "{case}");
     assert_eq!(response.usage.total_tokens, Some(15), "{case}");
+    assert_eq!(response.requests(), 1, "{case}");
+    assert_eq!(
+        response.completion_calls().last().map(|call| call.usage),
+        Some(usage(5)),
+        "{case}"
+    );
 }
 
 #[tokio::test]
@@ -222,7 +255,7 @@ async fn hook_termination_preserves_billed_usage_at_either_phase() {
 
 #[tokio::test]
 async fn unexpected_tool_call_preserves_usage_and_retries() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("unknown", "unexpected", json!({})).with_usage(usage(10)),
         submit_turn("John").with_usage(usage(5)),
     ]);
@@ -242,11 +275,11 @@ async fn skip_hook_preserves_valid_submit_sibling() {
         tool_call("unknown", "unexpected", json!({})),
         tool_call("submit", SUBMIT_TOOL_NAME, json!({ "name": "John" })),
     ]);
-    let model = MockCompletionModel::from_turns([turn]);
+    let model = Model::from_turns([turn]);
 
-    let response = ExtractorBuilder::<Person>::new(model)
+    let response = AgentBuilder::new(model)
         .add_hook(SkipUnexpected)
-        .build()
+        .extractor::<Person>()
         .extract("John")
         .await
         .expect("skipping an invalid sibling should preserve submit");
@@ -256,8 +289,7 @@ async fn skip_hook_preserves_valid_submit_sibling() {
 
 #[tokio::test]
 async fn exhausted_retries_return_last_error() {
-    let model =
-        MockCompletionModel::from_turns([MockTurn::text("no submit call").with_usage(usage(10))]);
+    let model = Model::from_turns([MockTurn::text("no submit call").with_usage(usage(10))]);
 
     let err = extractor(model, 0)
         .extract("John")
@@ -278,8 +310,7 @@ async fn exhausted_retries_return_last_error() {
 
 #[tokio::test]
 async fn exhausted_retries_return_error_from_final_attempt() {
-    let model =
-        MockCompletionModel::from_turns([MockTurn::error("first"), MockTurn::error("second")]);
+    let model = Model::from_turns([MockTurn::error("first"), MockTurn::error("second")]);
 
     let err = extractor(model, 1)
         .extract("John")

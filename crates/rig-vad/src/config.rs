@@ -20,28 +20,19 @@ impl SampleRate {
     /// Sample rate in Hz.
     #[must_use]
     pub const fn hz(self) -> u32 {
-        match self {
-            Self::Rate8k => 8_000,
-            Self::Rate16k => 16_000,
-        }
+        self.audio_format().rate()
     }
 
     /// Number of new samples consumed per Silero inference window (32 ms).
     #[must_use]
     pub const fn window_samples(self) -> usize {
-        match self {
-            Self::Rate8k => 256,
-            Self::Rate16k => 512,
-        }
+        self.hz() as usize * self.window_duration().as_millis() as usize / 1_000
     }
 
     /// Number of trailing samples prepended from the prior window as context.
     #[must_use]
     pub const fn context_samples(self) -> usize {
-        match self {
-            Self::Rate8k => 32,
-            Self::Rate16k => 64,
-        }
+        self.window_samples() / 8
     }
 
     /// Duration of one Silero inference window (32 ms at both 8 kHz and 16 kHz).
@@ -62,14 +53,7 @@ impl SampleRate {
     /// Exact duration of `samples` PCM samples at this sample rate.
     #[must_use]
     pub fn duration_of_samples(self, samples: usize) -> Duration {
-        let rate = u128::from(self.hz());
-        let nanos = u128::try_from(samples)
-            .unwrap_or(u128::MAX)
-            .saturating_mul(1_000_000_000)
-            / rate;
-        let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
-        let subsec_nanos = u32::try_from(nanos % 1_000_000_000).unwrap_or(0);
-        Duration::new(secs, subsec_nanos)
+        self.audio_format().sample_duration(samples as u64)
     }
 }
 

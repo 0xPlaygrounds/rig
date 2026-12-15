@@ -82,7 +82,7 @@ fn stepped(model: &str, seed: u128, records: &[Value]) -> Vec<Vec<StreamEvent>> 
     )
     .seeded(seed);
     let mut reply = crate::driver::Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
-    let mut out = crate::driver::Emitted::<Completion, _>::default();
+    let mut out = crate::session::Tx::default();
     let mut seen = Vec::new();
     let mut taken = Vec::new();
     for frame in frames(records) {
@@ -92,7 +92,7 @@ fn stepped(model: &str, seed: u128, records: &[Value]) -> Vec<Vec<StreamEvent>> 
             &mut out,
         );
         assert!(turn.is_ok(), "the record decodes: {turn:?}");
-        while let Some(item) = reply.state.take(&mut out.events) {
+        while let Some(item) = reply.state.deliver(out.events.pop_front()) {
             if let Ok(Item::Event(event)) = item {
                 taken.push(event);
             }

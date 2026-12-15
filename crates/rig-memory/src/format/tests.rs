@@ -24,6 +24,17 @@ fn a_torn_tail_is_no_line() {
 }
 
 #[test]
+fn only_the_original_last_line_can_be_a_tear() {
+    let mut log = LogLines::parse(b"\n{}\n\n{\n[\ntail".to_vec());
+    assert!(!log.check_tail());
+    assert_eq!(log.tail(), b"[\ntail");
+    assert_eq!(
+        log.iter().collect::<Vec<_>>(),
+        [(2, 4, b"{}".as_slice()), (4, 7, b"{".as_slice())]
+    );
+}
+
+#[test]
 fn stamp_of_fast_path_matches_serde_across_shapes() {
     use super::{Stamp, stamp_of};
 

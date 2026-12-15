@@ -1,7 +1,8 @@
 use std::fs;
 
 use rig_basics::coding_tools::{ShellTool, WriteTool};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_core::tool::content_hash;
 use rig_harness::harness_protocol::{Invocation, SessionId};
 use rig_harness::rig_ecs::spawn::spawn;
@@ -96,7 +97,7 @@ fn calls_are_logged_chained_and_checked() {
     app.update();
 
     // One reply: a command, a write, and a command the test plugin refuses.
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "shell", json!({ "command": "echo hi" })),
             MockStreamEvent::tool_call("c2", "write", json!({ "path": "a.txt", "content": "x" })),

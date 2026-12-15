@@ -32,7 +32,7 @@ impl ProviderExtension for XiaomiMimoExt {
 pub struct XiaomiMimoChat(());
 
 impl Supports<XiaomiMimoChat> for XiaomiMimoExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
 }
 
 impl OptionSchema for XiaomiMimoChat {
@@ -40,7 +40,7 @@ impl OptionSchema for XiaomiMimoChat {
 }
 
 impl Supports<AnthropicReply> for XiaomiMimoExt {
-    const SECTION: &'static str = "anthropic.messages";
+    const SECTION: &'static str = crate::providers::anthropic::wire::MESSAGES_API;
 }
 
 /// Xiaomi MiMo's reply keys: its own on the OpenAI-format API, and
@@ -49,20 +49,18 @@ pub mod reply {
     use serde_json::Value;
 
     use super::{XiaomiMimoChat, XiaomiMimoExt};
-    use crate::completion::{BoundExtra, Extra};
+    use crate::completion::{ExtraKey, On, Schema};
     use crate::providers::anthropic::extension::reply as anthropic;
 
     /// The first choice's `message.annotations`, such as web-search
     /// citations.
-    pub const ANNOTATIONS: Extra<XiaomiMimoChat, Vec<Value>> = Extra::new(
-        XiaomiMimoChat(()),
-        &["choices", "0", "message", "annotations"],
-    );
+    pub const ANNOTATIONS: ExtraKey<Schema<XiaomiMimoChat>, Vec<Value>> =
+        Schema::new(XiaomiMimoChat(())).extra(&["choices", "0", "message", "annotations"]);
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Xiaomi MiMo.
-    pub const STOP_REASON: BoundExtra<XiaomiMimoExt, String> = anthropic::STOP_REASON.on();
+    pub const STOP_REASON: ExtraKey<On<XiaomiMimoExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Xiaomi
     /// MiMo.
-    pub const STOP_SEQUENCE: BoundExtra<XiaomiMimoExt, String> = anthropic::STOP_SEQUENCE.on();
+    pub const STOP_SEQUENCE: ExtraKey<On<XiaomiMimoExt>, String> = anthropic::STOP_SEQUENCE.on();
 }
 
 #[cfg(test)]

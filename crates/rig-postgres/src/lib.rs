@@ -13,8 +13,8 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
+        Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
+        VectorSearchResult, VectorStoreError,
         request::{SearchFilter, SqlCondition, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
@@ -237,12 +237,11 @@ impl SearchResult {
     pub fn into_result<T: DeserializeOwned>(
         self,
     ) -> Result<VectorSearchResult<T>, VectorStoreError> {
-        Ok(VectorSearchResult {
-            score: self.distance,
-            id: self.id.to_string(),
-            document: rig_core::json_utils::from_value(&self.document)
-                .map_err(VectorStoreError::JsonError)?,
-        })
+        Ok(VectorSearchResult::new(
+            self.distance,
+            self.id.to_string(),
+            rig_core::json_utils::from_value(&self.document)?,
+        ))
     }
 }
 
@@ -272,28 +271,18 @@ impl PostgresVectorStore {
     /// Errors when the requested sample count exceeds `i64::MAX`.
     async fn run_search<R>(
         &self,
-        req: &VectorSearchRequest<PgSearchFilter>,
+        req: VectorSearchRequest<PgSearchFilter>,
         with_document: bool,
     ) -> Result<Vec<R>, VectorStoreError>
     where
         R: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
     {
-        if req.samples() > i64::MAX as u64 {
-            return Err(VectorStoreError::SamplesOutOfRange {
+        let limit =
+            i64::try_from(req.samples()).map_err(|_| VectorStoreError::SamplesOutOfRange {
                 requested: req.samples(),
                 max: i64::MAX as u64,
-            });
-        }
-
-        let embedded_query: pgvector::Vector = self
-            .model
-            .embed_text(req.query())
-            .await?
-            .vec
-            .iter()
-            .map(|&x| x as f32)
-            .collect::<Vec<f32>>()
-            .into();
+            })?;
+        let embedded_query = pgvector::Vector::from(req.embed_f32(&self.model).await?);
 
         let (search_query, params) = render_search_query(
             &self.distance_function,
@@ -303,9 +292,9 @@ impl PostgresVectorStore {
         );
         let builder = sqlx::query_as(sqlx::AssertSqlSafe(search_query))
             .bind(embedded_query)
-            .bind(req.samples() as i64);
+            .bind(limit);
 
-        let builder = params.iter().cloned().fold(builder, bind_value);
+        let builder = params.into_iter().fold(builder, bind_value);
 
         builder
             .fetch_all(&self.pg_pool)
@@ -324,7 +313,7 @@ fn render_search_query(
     distance_function: &PgVectorDistanceFunction,
     documents_table: &str,
     with_document: bool,
-    req: &VectorSearchRequest<PgSearchFilter>,
+    req: VectorSearchRequest<PgSearchFilter>,
 ) -> (String, Vec<serde_json::Value>) {
     let document = if with_document { ", document" } else { "" };
 
@@ -338,11 +327,11 @@ fn render_search_query(
         params.push(serde_json::Value::from(threshold));
     }
 
-    if let Some(filter) = req.filter() {
+    if let Some(filter) = req.into_filter() {
         let first = 3 + params.len();
         let expr = filter.0.render_placeholders(|i| format!("${}", first + i));
         conditions.push(format!("({expr})"));
-        params.extend_from_slice(filter.0.params());
+        params.extend(filter.0.into_parts().1);
     }
 
     let where_clause = if conditions.is_empty() {
@@ -372,25 +361,23 @@ impl InsertDocuments for PostgresVectorStore {
         &self,
         documents: Vec<(Doc, Vec<Embedding>)>,
     ) -> Result<(), VectorStoreError> {
+        let insert = format!(
+            "INSERT INTO {} (id, document, embedded_text, embedding) VALUES ($1, $2, $3, $4)",
+            self.documents_table
+        );
         for (document, embeddings) in documents {
             let id = Uuid::new_v4();
             let json_document = serde_json::to_value(&document)?;
 
             for embedding in embeddings {
-                let embedding_text = embedding.document;
-                let embedding: Vec<f64> = embedding.vec;
-
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "INSERT INTO {} (id, document, embedded_text, embedding) VALUES ($1, $2, $3, $4)",
-                    self.documents_table
-                )))
-                .bind(id)
-                .bind(&json_document)
-                .bind(&embedding_text)
-                .bind(&embedding)
-                .execute(&self.pg_pool)
-                .await
-                .map_err(VectorStoreError::datastore)?;
+                sqlx::query(sqlx::AssertSqlSafe(insert.clone()))
+                    .bind(id)
+                    .bind(&json_document)
+                    .bind(&embedding.document)
+                    .bind(&embedding.vec)
+                    .execute(&self.pg_pool)
+                    .await
+                    .map_err(VectorStoreError::datastore)?;
             }
         }
 
@@ -398,36 +385,33 @@ impl InsertDocuments for PostgresVectorStore {
     }
 }
 
-impl VectorStoreIndex for PostgresVectorStore {
+impl ProjectedIndex for PostgresVectorStore {
     type Filter = PgSearchFilter;
 
     /// Returns up to `samples` documents scored by distance, ordered by
     /// ascending distance. A row whose document fails to deserialize fails the
     /// search with [`VectorStoreError::JsonError`].
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<PgSearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let rows: Vec<SearchResult> = self.run_search(&req, true).await?;
-        rows.into_iter().map(SearchResult::into_result).collect()
-    }
-
-    /// Like `top_n` but returns only scores and ids, without deserializing documents.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<PgSearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let rows: Vec<SearchResultOnlyId> = self.run_search(&req, false).await?;
-
-        let rows: Vec<VectorSearchIdResult> = rows
-            .into_iter()
-            .map(|row| VectorSearchIdResult {
-                score: row.distance,
-                id: row.id.to_string(),
-            })
-            .collect();
-
-        Ok(rows)
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        Ok(match P::COLUMNS {
+            Columns::Ids(ids) => {
+                let rows: Vec<SearchResultOnlyId> = self.run_search(req, false).await?;
+                ids(rows
+                    .into_iter()
+                    .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
+                    .collect())
+            }
+            Columns::Documents(documents) => {
+                let rows: Vec<SearchResult> = self.run_search(req, true).await?;
+                documents(
+                    rows.into_iter()
+                        .map(SearchResult::into_result)
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+        })
     }
 }
 

@@ -16,7 +16,7 @@
 use serde_json::Value;
 
 use crate::completion::{
-    BoundMapOpt, BoundOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports,
+    MapOptionKey, On, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
 };
 use crate::providers::openai::extension::{
     self as openai, AudioOutput, Modality, OpenAiChat, OpenAiReply, Prediction, WebSearchOptions,
@@ -31,15 +31,16 @@ impl ProviderExtension for AzureExt {
 }
 
 impl Supports<OpenAiChat> for AzureExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = openai::CHAT_API;
 }
 
 /// The Chat Completions keys only Azure takes.
 #[derive(Clone, Copy, Debug)]
 pub struct AzureChat(());
+const CHAT: Schema<AzureChat> = Schema::new(AzureChat(()));
 
 impl Supports<AzureChat> for AzureExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = openai::CHAT_API;
 }
 
 impl OptionSchema for AzureChat {
@@ -47,29 +48,29 @@ impl OptionSchema for AzureChat {
 }
 
 /// OpenAI's [`LOGIT_BIAS`](openai::LOGIT_BIAS) on Azure.
-pub const LOGIT_BIAS: BoundMapOpt<AzureExt, u32, i32> = openai::LOGIT_BIAS.on();
+pub const LOGIT_BIAS: MapOptionKey<On<AzureExt>, u32, i32> = openai::LOGIT_BIAS.on();
 /// OpenAI's [`PREDICTION`](openai::PREDICTION) on Azure.
-pub const PREDICTION: BoundOpt<AzureExt, Prediction> = openai::PREDICTION.on();
+pub const PREDICTION: OptionKey<On<AzureExt>, Prediction> = openai::PREDICTION.on();
 /// OpenAI's [`LOGPROBS`](openai::LOGPROBS) on Azure.
-pub const LOGPROBS: BoundOpt<AzureExt, bool> = openai::LOGPROBS.on();
+pub const LOGPROBS: OptionKey<On<AzureExt>, bool> = openai::LOGPROBS.on();
 /// OpenAI's [`chat::TOP_LOGPROBS`](openai::chat::TOP_LOGPROBS) on Azure.
-pub const TOP_LOGPROBS: BoundOpt<AzureExt, u8> = openai::chat::TOP_LOGPROBS.on();
+pub const TOP_LOGPROBS: OptionKey<On<AzureExt>, u8> = openai::chat::TOP_LOGPROBS.on();
 /// OpenAI's [`FREQUENCY_PENALTY`](openai::FREQUENCY_PENALTY) on Azure.
-pub const FREQUENCY_PENALTY: BoundOpt<AzureExt, f64> = openai::FREQUENCY_PENALTY.on();
+pub const FREQUENCY_PENALTY: OptionKey<On<AzureExt>, f64> = openai::FREQUENCY_PENALTY.on();
 /// OpenAI's [`PRESENCE_PENALTY`](openai::PRESENCE_PENALTY) on Azure.
-pub const PRESENCE_PENALTY: BoundOpt<AzureExt, f64> = openai::PRESENCE_PENALTY.on();
+pub const PRESENCE_PENALTY: OptionKey<On<AzureExt>, f64> = openai::PRESENCE_PENALTY.on();
 /// OpenAI's [`MODALITIES`](openai::MODALITIES) on Azure.
-pub const MODALITIES: BoundOpt<AzureExt, Vec<Modality>> = openai::MODALITIES.on();
+pub const MODALITIES: OptionKey<On<AzureExt>, Vec<Modality>> = openai::MODALITIES.on();
 /// OpenAI's [`AUDIO`](openai::AUDIO) on Azure.
-pub const AUDIO: BoundOpt<AzureExt, AudioOutput> = openai::AUDIO.on();
+pub const AUDIO: OptionKey<On<AzureExt>, AudioOutput> = openai::AUDIO.on();
 /// OpenAI's [`WEB_SEARCH_OPTIONS`](openai::WEB_SEARCH_OPTIONS) on Azure.
-pub const WEB_SEARCH_OPTIONS: BoundOpt<AzureExt, WebSearchOptions> =
+pub const WEB_SEARCH_OPTIONS: OptionKey<On<AzureExt>, WebSearchOptions> =
     openai::WEB_SEARCH_OPTIONS.on();
 
 /// `data_sources`: the data sources the model answers from
 /// (<https://learn.microsoft.com/en-us/azure/ai-foundry/openai/references/on-your-data>),
 /// each sent as given.
-pub const DATA_SOURCES: Opt<AzureChat, Vec<Value>> = Opt::new(AzureChat(()), &["data_sources"]);
+pub const DATA_SOURCES: OptionKey<Schema<AzureChat>, Vec<Value>> = CHAT.option(&["data_sources"]);
 
 impl Supports<OpenAiReply> for AzureExt {
     const SECTION: &'static str = SHARED;
@@ -81,31 +82,31 @@ impl Supports<OpenAiReply> for AzureExt {
 pub mod reply {
     use serde_json::Value;
 
-    use super::{AzureChat, AzureExt};
-    use crate::completion::{BoundExtra, Extra};
+    use super::{AzureChat, AzureExt, CHAT};
+    use crate::completion::{ExtraKey, On, Schema};
     use crate::providers::openai::extension::reply as openai;
     use crate::providers::openai::extension::{CompletionTokensDetails, PromptTokensDetails};
 
     /// OpenAI's [`SERVICE_TIER`](openai::SERVICE_TIER) on Azure.
-    pub const SERVICE_TIER: BoundExtra<AzureExt, String> = openai::SERVICE_TIER.on();
+    pub const SERVICE_TIER: ExtraKey<On<AzureExt>, String> = openai::SERVICE_TIER.on();
     /// OpenAI's [`SYSTEM_FINGERPRINT`](openai::SYSTEM_FINGERPRINT) on Azure.
-    pub const SYSTEM_FINGERPRINT: BoundExtra<AzureExt, String> = openai::SYSTEM_FINGERPRINT.on();
+    pub const SYSTEM_FINGERPRINT: ExtraKey<On<AzureExt>, String> = openai::SYSTEM_FINGERPRINT.on();
     /// OpenAI's [`PROMPT_TOKENS_DETAILS`](openai::PROMPT_TOKENS_DETAILS) on
     /// Azure.
-    pub const PROMPT_TOKENS_DETAILS: BoundExtra<AzureExt, PromptTokensDetails> =
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<On<AzureExt>, PromptTokensDetails> =
         openai::PROMPT_TOKENS_DETAILS.on();
     /// OpenAI's [`COMPLETION_TOKENS_DETAILS`](openai::COMPLETION_TOKENS_DETAILS)
     /// on Azure.
-    pub const COMPLETION_TOKENS_DETAILS: BoundExtra<AzureExt, CompletionTokensDetails> =
+    pub const COMPLETION_TOKENS_DETAILS: ExtraKey<On<AzureExt>, CompletionTokensDetails> =
         openai::COMPLETION_TOKENS_DETAILS.on();
     /// `prompt_filter_results`: the content filter's verdicts on the
     /// prompt, one per prompt.
-    pub const PROMPT_FILTER_RESULTS: Extra<AzureChat, Vec<Value>> =
-        Extra::new(AzureChat(()), &["prompt_filter_results"]);
+    pub const PROMPT_FILTER_RESULTS: ExtraKey<Schema<AzureChat>, Vec<Value>> =
+        CHAT.extra(&["prompt_filter_results"]);
     /// The first choice's `content_filter_results`: the content filter's
     /// verdict on it.
-    pub const CONTENT_FILTER_RESULTS: Extra<AzureChat, Value> =
-        Extra::new(AzureChat(()), &["choices", "0", "content_filter_results"]);
+    pub const CONTENT_FILTER_RESULTS: ExtraKey<Schema<AzureChat>, Value> =
+        CHAT.extra(&["choices", "0", "content_filter_results"]);
 }
 
 #[cfg(test)]

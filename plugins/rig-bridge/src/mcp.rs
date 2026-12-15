@@ -16,9 +16,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use rig_harness::rig_core::completion::ToolDefinition;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 
-use crate::harness::{Call, Outcome, Part, lock};
+use crate::harness::{Call, Outcome, lock, mcp_blocks};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -35,8 +35,6 @@ struct Door {
     /// How many times the harness listed the tools.
     listed: watch::Sender<u64>,
 }
-
-type Doors = Arc<Mutex<HashMap<String, Door>>>;
 
 /// Lazily started loopback MCP server shared by sessions that use MCP.
 #[derive(Default)]
@@ -70,14 +68,14 @@ impl McpHost {
 #[derive(Clone)]
 pub(crate) struct Server {
     addr: SocketAddr,
-    doors: Doors,
+    doors: Arc<Mutex<HashMap<String, Door>>>,
 }
 
 /// A session's registration, removed from the server when dropped.
 pub(crate) struct Entry {
     token: String,
     url: String,
-    doors: Doors,
+    doors: Arc<Mutex<HashMap<String, Door>>>,
 }
 
 impl Entry {
@@ -119,7 +117,7 @@ impl Server {
         std_listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(std_listener)?;
         let addr = listener.local_addr()?;
-        let doors = Doors::default();
+        let doors = Arc::<Mutex<HashMap<String, Door>>>::default();
         let router = axum::Router::new()
             .route("/mcp", axum::routing::post(post).get(stream))
             .with_state(doors.clone());
@@ -166,7 +164,10 @@ fn named<'a>(doors: &'a mut HashMap<String, Door>, headers: &HeaderMap) -> Optio
 
 /// Opens a stream of the server's notifications to the harness, kept open
 /// until the harness closes it or the session ends.
-async fn stream(State(doors): State<Doors>, headers: HeaderMap) -> Response {
+async fn stream(
+    State(doors): State<Arc<Mutex<HashMap<String, Door>>>>,
+    headers: HeaderMap,
+) -> Response {
     let (sender, receiver) = mpsc::unbounded_channel::<Value>();
     {
         let mut doors = lock(&doors);
@@ -186,7 +187,11 @@ async fn stream(State(doors): State<Doors>, headers: HeaderMap) -> Response {
 }
 
 /// Answers one JSON-RPC message for the door the bearer token names.
-async fn post(State(doors): State<Doors>, headers: HeaderMap, body: String) -> Response {
+async fn post(
+    State(doors): State<Arc<Mutex<HashMap<String, Door>>>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     let door = {
         let mut doors = lock(&doors);
         named(&mut doors, &headers)
@@ -267,31 +272,14 @@ async fn call(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let (answer, answered) = oneshot::channel();
-        let sent = calls.send(Call {
-            name: name.to_owned(),
-            arguments,
-            answer,
-        });
-        match sent {
-            Ok(()) => answered.await.ok(),
-            Err(_) => None,
+        match Call::send(calls, name, arguments) {
+            Ok(answer) => answer.await,
+            Err(cancelled) => cancelled,
         }
-        .unwrap_or_else(|| Outcome::error("The call was cancelled."))
     } else {
         Outcome::error(format!("No tool named `{name}`."))
     };
-    let content: Vec<Value> = outcome
-        .content
-        .iter()
-        .map(|part| match part {
-            Part::Text(text) => json!({ "type": "text", "text": text }),
-            Part::Image { media_type, data } => {
-                json!({ "type": "image", "data": data, "mimeType": media_type })
-            }
-        })
-        .collect();
-    json!({ "content": content, "isError": outcome.is_error })
+    json!({ "content": mcp_blocks(&outcome.content), "isError": outcome.is_error })
 }
 
 /// A JSON-RPC error response.

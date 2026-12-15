@@ -248,7 +248,7 @@ struct Driven {
     transcript: Vec<String>,
 }
 
-async fn drive(runner: rig_agent::agent::AgentRunner, streaming: bool) -> Driven {
+async fn drive(runner: AgentBuilder<rig_agent::agent::Running>, streaming: bool) -> Driven {
     if !streaming {
         let ending = match runner.run().await {
             Ok(response) => answer(&response),
@@ -606,7 +606,7 @@ pub async fn replay(program: &Program, dir: &Path, from: usize) -> Result<Verdic
     for handler in &loaded.log.header.handlers {
         if handler.family.family() == EffectFamily::Tool {
             let replayer = EffectLogReplayer::for_key(tail, &handler.key).map_err(rig)?;
-            server.add_registered_tool(RegisteredTool::from_handler(replayer).map_err(rig)?);
+            server.add_tool(RegisteredTool::from_handler(replayer).map_err(rig)?);
         }
     }
     let recorder = EffectLogRecorder::keeping_stream_events();

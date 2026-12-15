@@ -13,9 +13,11 @@
 
 use futures::StreamExt;
 use rig::agent::MultiTurnStreamItem;
+use rig::completion::PromptError;
 use rig::effect::{Answered, EffectFamily, EffectKind};
 use rig::message::{AssistantContent, Message, UserContent};
 use rig::providers::anthropic::completion::CLAUDE_SONNET_4_6;
+use rig::wasm_compat::WasmBoxedStream;
 use rig_cassette::agent::AgentReplayExt;
 
 use super::super::support::with_anthropic_cassette;
@@ -86,7 +88,9 @@ pub(super) fn tool_record_outputs(log: &rig::cassette::effect_log::EffectLog) ->
         .collect()
 }
 
-async fn final_output(stream: &mut rig::agent::StreamingResult) -> String {
+async fn final_output(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> String {
     let mut output = None;
     while let Some(item) = stream.next().await {
         if let MultiTurnStreamItem::FinalResponse(response) = item.expect("the stream yields") {
@@ -377,7 +381,7 @@ async fn preamble_override_effect_log_is_the_golden_fixture() {
     .await;
 }
 
-/// `on_model_turn_finished` → `Retry` with feedback: the first answer lacks
+/// `on_model_turn_finished` → retry with feedback: the first answer lacks
 /// `DONE`, the hook asks again, the second has it. Two completions.
 #[tokio::test]
 async fn demand_done_effect_log_is_the_golden_fixture() {

@@ -59,7 +59,14 @@ pub enum VectorStoreError {
 
     /// Backend-specific datastore error.
     #[error("Datastore error: {0}")]
-    DatastoreError(#[from] crate::http_client::BoxError),
+    DatastoreError(
+        #[cfg(not(target_family = "wasm"))]
+        #[from]
+        Box<dyn std::error::Error + Send + Sync>,
+        #[cfg(target_family = "wasm")]
+        #[from]
+        Box<dyn std::error::Error>,
+    ),
 
     /// Filter construction or translation failed.
     #[error("Filter error: {0}")]
@@ -175,6 +182,116 @@ pub struct VectorSearchIdResult {
     pub score: f64,
     /// Backend document ID.
     pub id: String,
+}
+
+impl<T> VectorSearchResult<T> {
+    /// Creates a match with its original score, ID and decoded document.
+    pub fn new(score: f64, id: String, document: T) -> Self {
+        Self {
+            score,
+            id,
+            document,
+        }
+    }
+}
+
+impl VectorSearchIdResult {
+    /// Creates a match with its original score and ID.
+    pub fn new(score: f64, id: String) -> Self {
+        Self { score, id }
+    }
+}
+
+/// An index that implements both [`VectorStoreIndex`] searches with one query.
+/// Select columns using [`SearchProjection::WITH_DOCUMENT`] and pass each
+/// result's document decoder to [`SearchProjection::project`]. For different
+/// wire rows, match [`SearchProjection::COLUMNS`] to return a typed batch.
+pub trait ProjectedIndex: WasmCompatSend + WasmCompatSync {
+    /// The backend's search filter.
+    type Filter: SearchFilter + WasmCompatSend + WasmCompatSync;
+
+    /// Runs the requested projection, preserving backend scores and order.
+    fn search<P: SearchProjection>(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> impl std::future::Future<Output = Result<Vec<P>, VectorStoreError>> + WasmCompatSend;
+}
+
+mod sealed {
+    pub trait Projection {}
+    impl<T> Projection for super::VectorSearchResult<T> {}
+    impl Projection for super::VectorSearchIdResult {}
+}
+
+/// Identifies which typed batch a backend should return. Each variant carries
+/// an identity function that gives the chosen batch the generic result type.
+pub enum Columns<P: SearchProjection> {
+    /// Only IDs and scores are needed.
+    Ids(fn(Vec<VectorSearchIdResult>) -> Vec<P>),
+    /// The backend also needs to decode each document.
+    Documents(fn(Vec<VectorSearchResult<P::Document>>) -> Vec<P>),
+}
+
+/// The fields needed by a vector search result. Only [`VectorSearchResult`]
+/// and [`VectorSearchIdResult`] select a projection.
+pub trait SearchProjection: sealed::Projection + Sized {
+    /// The type to decode when a document is requested.
+    type Document: DeserializeOwned;
+    /// The requested batch shape for backends with different wire rows.
+    const COLUMNS: Columns<Self>;
+    /// Whether to request the document from the backend.
+    const WITH_DOCUMENT: bool = matches!(Self::COLUMNS, Columns::Documents(_));
+
+    /// Builds one hit. Only document projections invoke `decode`.
+    fn project(
+        score: f64,
+        id: String,
+        decode: impl FnOnce() -> Result<Self::Document, VectorStoreError>,
+    ) -> Result<Self, VectorStoreError>;
+}
+
+impl<T: DeserializeOwned> SearchProjection for VectorSearchResult<T> {
+    type Document = T;
+    const COLUMNS: Columns<Self> = Columns::Documents(std::convert::identity);
+
+    fn project(
+        score: f64,
+        id: String,
+        decode: impl FnOnce() -> Result<T, VectorStoreError>,
+    ) -> Result<Self, VectorStoreError> {
+        Ok(Self::new(score, id, decode()?))
+    }
+}
+
+impl SearchProjection for VectorSearchIdResult {
+    type Document = ();
+    const COLUMNS: Columns<Self> = Columns::Ids(std::convert::identity);
+
+    fn project(
+        score: f64,
+        id: String,
+        _: impl FnOnce() -> Result<(), VectorStoreError>,
+    ) -> Result<Self, VectorStoreError> {
+        Ok(Self::new(score, id))
+    }
+}
+
+impl<I: ProjectedIndex> VectorStoreIndex for I {
+    type Filter = I::Filter;
+
+    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
+        self.search(req).await
+    }
+
+    async fn top_n_ids(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
+        self.search(req).await
+    }
 }
 
 impl<T, F> Tool for T

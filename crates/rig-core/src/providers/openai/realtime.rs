@@ -49,37 +49,147 @@
 //! # }
 //! ```
 
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
-use super::OpenAIConfig;
+use super::{OpenAIConfig, encode_audio_format};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{MultipartForm, NoBody, Request};
-#[cfg(test)]
-use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, Delegation, DelegationKind,
-    ErrorClass, LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent,
-    LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
-    LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies,
-    ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId, admit, closed, decode,
-    encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
-    validate_extra_object, validate_named_voice, validate_tool_object_schema,
+    Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
+    LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
+    LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
+    Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyStatus, SetupError,
+    Stop, Voice, VoiceId, decode, encode_audio_frame, extra_overrides, merged, parse_object, send,
+    send_mic_frame, validate_extra_object, validate_tool_object_schema,
 };
-use crate::session::{Input, Machine, Turn, Tx};
+#[cfg(test)]
+use crate::live::{ReplyEndReason, encode, text};
+use crate::session::{Input, Machine, MainHandoff, Tx};
 
-/// The Realtime API's audio: PCM at 24 kHz, both ways.
+/// OpenAI Realtime–specific control commands sent via
+/// [`LinkSession::native`](crate::session::LinkSession::native) or
+/// [`LiveControl::Native`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RealtimeControl {
+    /// Update the input audio transcription language in place via
+    /// `session.update`. A language echo acknowledges the oldest matching
+    /// pending command whose frame the link has taken. The echo confirms
+    /// the observed language, not which command set it. A late echo after
+    /// timeout can match a newer request for the same language. Stepping
+    /// with a bare [`Tx`] queues frames without handing them to a link.
+    SetLanguage(LanguageTag),
+}
+
+/// Wire dialect spoken by [`Realtime`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum RealtimeDialect {
+    /// OpenAI Realtime GA wire (`session.type: "realtime"`, nested
+    /// `audio.input.turn_detection`, `gpt-4o-mini-transcribe`).
+    #[default]
+    OpenAi,
+    /// xAI Grok Voice Agent wire (`/v1/realtime`, top-level `voice` and
+    /// `turn_detection`, configurable `audio.{input,output}.format`,
+    /// `language_hint`).
+    Xai,
+}
+
+/// The Realtime API's default audio: PCM at 24 kHz, both ways.
 const FORMAT: AudioFormat = AudioFormat::PCM_24K;
 
+/// PCM16 at `rate` Hz, which must not be zero.
+const fn pcm(rate: u32) -> AudioFormat {
+    AudioFormat::pcm16(NonZeroU32::MIN.saturating_add(rate.saturating_sub(1)))
+}
+
+/// The formats xAI Grok Voice takes in its events, each way.
+const XAI_FORMATS: [AudioFormat; 9] = [
+    pcm(8_000),
+    pcm(16_000),
+    pcm(22_050),
+    pcm(24_000),
+    pcm(32_000),
+    pcm(44_100),
+    pcm(48_000),
+    AudioFormat::G711Mu,
+    AudioFormat::G711A,
+];
+
+/// Remember a new id, or report a repeat without refreshing its place.
+fn repeated(recent: &mut VecDeque<String>, id: &str) -> bool {
+    const KEPT: usize = 64;
+    if recent.iter().any(|seen| seen == id) {
+        return true;
+    }
+    if recent.len() == KEPT {
+        recent.pop_front();
+    }
+    recent.push_back(id.to_owned());
+    false
+}
+
+impl RealtimeDialect {
+    /// The formats a session on a WebSocket of this dialect can be set up
+    /// with, each way.
+    const fn formats(self) -> &'static [AudioFormat] {
+        match self {
+            Self::OpenAi => &[FORMAT],
+            Self::Xai => &XAI_FORMATS,
+        }
+    }
+}
+
+/// The input transcription object that sets `tag`, at startup or in place.
+fn transcription_json(dialect: RealtimeDialect, model: &str, tag: &LanguageTag) -> Value {
+    match dialect {
+        RealtimeDialect::OpenAi => json!({"model": model, "language": tag.as_str()}),
+        RealtimeDialect::Xai => json!({"language_hint": tag.as_str()}),
+    }
+}
+
+/// The format a session description names, where it is one this side
+/// represents. G.711 is at 8 kHz: a format naming another rate is none.
+fn decode_audio_format(value: &Value) -> Option<AudioFormat> {
+    let rate = value.get("rate").filter(|rate| !rate.is_null());
+    let g711 = rate.is_none_or(|rate| rate.as_u64() == Some(8_000));
+    match value.get("type")?.as_str()? {
+        "audio/pcm" => AudioFormat::try_pcm16(u32::try_from(rate?.as_u64()?).ok()?),
+        "audio/pcmu" if g711 => Some(AudioFormat::G711Mu),
+        "audio/pcma" if g711 => Some(AudioFormat::G711A),
+        _ => None,
+    }
+}
+
 impl OpenAIConfig {
+    /// Whether this configuration uses the named provider dialect.
+    pub(crate) fn is_dialect(&self, name: &str) -> bool {
+        self.dialect.name == name
+    }
+
     /// The handshake request of a Realtime WebSocket whose query names `value` as `name`.
     fn realtime_ws(&self, name: &str, value: &str) -> Result<Request<NoBody>, EncodeError> {
-        let url = crate::ws_client::websocket_url(&self.base_url, "realtime")
-            .map_err(EncodeError::request)?;
+        let base_has_v1 = url::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|u| {
+                u.path_segments()
+                    .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+                    .map(|last| last == "v1")
+            })
+            .unwrap_or(false);
+        let path = if self.dialect.name == crate::providers::xai::PROVIDER_NAME && !base_has_v1 {
+            "v1/realtime"
+        } else {
+            "realtime"
+        };
+        let url =
+            crate::ws_client::websocket_url(&self.base_url, path).map_err(EncodeError::request)?;
         let mut url = url::Url::parse(&url).map_err(EncodeError::request)?;
         url.query_pairs_mut().append_pair(name, value);
         let request = Request::builder()
@@ -129,8 +239,20 @@ impl OpenAIConfig {
     }
 }
 
-/// The OpenAI Realtime machine.
+/// The OpenAI Realtime (and OpenAI-Realtime-compatible) live voice machine.
+///
+/// [`LiveSetup::input_language`] goes in the startup transcription settings
+/// of a socket or a call's offer; a sideband refuses it. On a socket
+/// [`LiveEvent::Ready`] reports the formats the provider's first
+/// `session.updated` names, and the machine takes each one it reads as its
+/// own: [`Voice::input_format`] and [`Voice::output_format`] say which it
+/// uses. No reply audio is taken before then. Transcripts carry the
+/// provider's item and part, and the speech start of an item among the
+/// latest 64 that started is not told again. The machine also ignores
+/// repeats of the latest 64 distinct non-empty `session.updated` event ids.
 pub struct Realtime<W = LiveSocket> {
+    dialect: RealtimeDialect,
+    input_format: AudioFormat,
     setup: Option<LiveSetup>,
     options: LiveOptions,
     ids: CommandIds,
@@ -141,12 +263,16 @@ pub struct Realtime<W = LiveSocket> {
     transcription_model: Option<String>,
     /// Pending in-place `SetLanguage` commands waiting on a matching
     /// `session.updated` (bounded and deadline-tracked via [`Receipts`]).
-    pending_language_updates: Receipts<LanguageTag>,
+    pending_language_updates: Receipts<(LanguageTag, MainHandoff)>,
+    /// Server event ids, including the update that made the session ready.
+    updates: VecDeque<String>,
     /// The provider cancels a reply the person speaks over, by the setup as sent.
     interrupts: bool,
     replies: Replies,
     /// The provider heard the person over the reply in progress, and cancels it itself.
     interrupting: bool,
+    /// The items of the latest speech starts, oldest first.
+    starts: VecDeque<String>,
     /// The reply the provider plays on its track, and the status its
     /// generation ended with, once it has.
     playing: Option<(u64, Option<ReplyStatus>)>,
@@ -171,6 +297,25 @@ impl Realtime {
         self
     }
 
+    /// Set both input and output audio formats for event-carried WebSocket
+    /// audio (for dialects that support multiple formats, such as xAI Grok
+    /// Voice).
+    #[must_use]
+    pub fn with_audio_format(mut self, format: AudioFormat) -> Self {
+        self.input_format = format;
+        self.replies.format = format;
+        self
+    }
+
+    /// Set distinct input and output audio formats for event-carried WebSocket
+    /// audio.
+    #[must_use]
+    pub fn with_audio_formats(mut self, input: AudioFormat, output: AudioFormat) -> Self {
+        self.input_format = input;
+        self.replies.format = output;
+        self
+    }
+
     /// Validate `setup` and build a machine for the data channel of a call,
     /// together with the session the call's offer carries: give it to
     /// [`realtime_offer`](OpenAIConfig::realtime_offer). The machine sends no
@@ -182,10 +327,15 @@ impl Realtime {
         setup: LiveSetup,
         heard: AudioFormat,
     ) -> Result<(Realtime<LiveChannel>, Value), SetupError> {
-        validate_realtime_setup_for_wire::<LiveChannel>(&setup)?;
+        validate_realtime_setup_for_wire::<LiveChannel>(
+            &setup,
+            RealtimeDialect::OpenAi,
+            FORMAT,
+            heard,
+        )?;
         let mut machine = Realtime::on_wire(None, heard, "rt");
         let session = machine.session(setup);
-        machine.sync_session_flags(&session);
+        let _ = machine.sync_session_flags(&session);
         Ok((machine, session))
     }
 
@@ -203,6 +353,8 @@ impl Realtime {
 impl<W: LiveWire> Realtime<W> {
     fn on_wire(setup: Option<LiveSetup>, format: AudioFormat, prefix: &'static str) -> Self {
         Self {
+            dialect: RealtimeDialect::OpenAi,
+            input_format: format,
             setup,
             options: LiveOptions::default(),
             ids: CommandIds::new(prefix),
@@ -214,12 +366,23 @@ impl<W: LiveWire> Realtime<W> {
                 Some("gpt-4o-mini-transcribe".to_owned())
             },
             pending_language_updates: Receipts::default(),
+            updates: VecDeque::new(),
             interrupts: false,
             replies: Replies::new(format),
             interrupting: false,
+            starts: VecDeque::new(),
             playing: None,
             wire: PhantomData,
         }
+    }
+
+    pub(crate) fn with_dialect(mut self, dialect: RealtimeDialect) -> Self {
+        self.dialect = dialect;
+        if dialect == RealtimeDialect::Xai {
+            self.ids = CommandIds::new("xai");
+            self.transcription_model = Some(String::new());
+        }
+        self
     }
 
     /// Replace per-session [`LiveOptions`].
@@ -245,21 +408,20 @@ impl<W: LiveWire> Realtime<W> {
     }
 
     fn session(&self, setup: LiveSetup) -> Value {
-        let voice = setup
-            .voice
-            .as_ref()
-            .and_then(VoiceId::as_named)
-            .map(|voice| json!({"output": {"voice": voice}}));
-        let tools = setup.tools.iter().map(|tool| {
-            json!({"type": "function", "name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
-        });
-        let tools: Vec<_> = tools.collect();
+        let voice_name = setup.voice.as_ref().and_then(VoiceId::as_named);
+        let tools: Vec<_> = setup
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({"type": "function", "name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
+            })
+            .collect();
         // A sideband changes only what its setup holds: the call keeps the rest.
         if W::AUDIO == AudioRoute::Elsewhere {
-            let instructions = Some(json!({"instructions": setup.instructions}));
-            let instructions = instructions.filter(|_| !setup.instructions.is_empty());
+            let instructions = (!setup.instructions.is_empty())
+                .then(|| json!({"instructions": setup.instructions}));
             let tools = (!tools.is_empty()).then(|| json!({"tools": tools}));
-            let voice = voice.map(|voice| json!({"audio": voice}));
+            let voice = voice_name.map(|voice| json!({"audio": {"output": {"voice": voice}}}));
             let session = merged(json!({"type": "realtime"}), instructions);
             return merged(merged(merged(session, tools), voice), setup.extra);
         }
@@ -267,34 +429,54 @@ impl<W: LiveWire> Realtime<W> {
             true => Value::Null,
             false => json!({"type": "server_vad"}),
         };
-        let transcription = json!({"model": "gpt-4o-mini-transcribe"});
-        let audio = json!({"input": {"turn_detection": detection, "transcription": transcription}, "output": {}});
-        // A track's codec is its offer's: the format is named only where audio is in the events.
-        let format = json!({"type": "audio/pcm", "rate": FORMAT.rate()});
-        let formats = (W::AUDIO == AudioRoute::Events)
-            .then(|| json!({"input": {"format": format}, "output": {"format": format}}));
-        let audio = merged(merged(audio, formats), voice);
-        let session = json!({
-            "type": "realtime",
-            "output_modalities": ["audio"],
-            "instructions": setup.instructions,
-            "audio": audio,
-            "tools": tools,
+        let formats = (W::AUDIO == AudioRoute::Events).then(|| {
+            json!({
+                "input": {"format": encode_audio_format(self.input_format)},
+                "output": {"format": encode_audio_format(self.replies.format)},
+            })
         });
-        // A call's offer names the model: a socket's dial does.
-        let model = (W::AUDIO == AudioRoute::Track).then(|| json!({"model": setup.model}));
-        merged(merged(session, model), setup.extra)
-    }
-
-    /// Read from `session`, the setup as it is sent, who ends the turns
-    /// and whether the provider cancels a reply the person speaks over.
-    fn detects(&mut self, session: &Value) {
-        let detection = session.pointer("/audio/input/turn_detection");
-        let detection = detection.filter(|detection| !detection.is_null());
-        self.manual = detection.is_none();
-        let kept = Some(&Value::Bool(false));
-        self.interrupts = detection.is_some_and(|set| set.get("interrupt_response") != kept);
-        self.interrupting &= self.interrupts;
+        let transcription = |model: &str| match &setup.input_language {
+            Some(tag) => transcription_json(self.dialect, model, tag),
+            None => json!({"model": model}),
+        };
+        let session = match self.dialect {
+            RealtimeDialect::Xai => {
+                let voice = voice_name.map(|voice| json!({"voice": voice}));
+                let audio = formats.map(|formats| json!({"audio": formats}));
+                let language = setup
+                    .input_language
+                    .as_ref()
+                    .map(|_| json!({"audio": {"input": {"transcription": transcription("")}}}));
+                let base = json!({
+                    "instructions": setup.instructions,
+                    "turn_detection": detection,
+                    "tools": tools,
+                });
+                merged(merged(merged(base, voice), audio), language)
+            }
+            RealtimeDialect::OpenAi => {
+                let voice = voice_name.map(|voice| json!({"output": {"voice": voice}}));
+                let audio = json!({
+                    "input": {
+                        "turn_detection": detection,
+                        "transcription": transcription("gpt-4o-mini-transcribe"),
+                    },
+                    "output": {},
+                });
+                let audio = merged(merged(audio, formats), voice);
+                let base = json!({
+                    "type": "realtime",
+                    "output_modalities": ["audio"],
+                    "instructions": setup.instructions,
+                    "audio": audio,
+                    "tools": tools,
+                });
+                // A call's offer names the model: a socket's dial does.
+                let model = (W::AUDIO == AudioRoute::Track).then(|| json!({"model": setup.model}));
+                merged(base, model)
+            }
+        };
+        merged(session, setup.extra)
     }
 
     /// Queue the setup, if the machine still holds it.
@@ -302,36 +484,56 @@ impl<W: LiveWire> Realtime<W> {
         let Some(setup) = self.setup.take() else {
             return Ok(());
         };
-        validate_realtime_setup_for_wire::<W>(&setup)
-            .map_err(|err| ProviderError::request(err.to_string()))?;
+        validate_realtime_setup_for_wire::<W>(
+            &setup,
+            self.dialect,
+            self.input_format,
+            self.replies.format,
+        )
+        .map_err(|err| ProviderError::request(err.to_string()))?;
         let session = self.session(setup);
         // A sideband's setup says nothing of the turns: they are the call's.
         if W::AUDIO != AudioRoute::Elsewhere {
-            self.sync_session_flags(&session);
+            let _ = self.sync_session_flags(&session);
         }
         send(out, json!({"type": "session.update", "session": session}))
     }
 
-    /// The session is set up, as `session` describes it. A later description
-    /// is read for who ends the turns: an attached socket may change that.
-    /// Read turn-detection and transcription state from `session`.
-    fn sync_session_flags(&mut self, session: &Value) {
-        if session.pointer("/audio/input/turn_detection").is_some() {
-            self.detects(session);
+    /// Later descriptions may change turn ownership and transcription independently.
+    /// Return the reported language, if any, for receipt matching.
+    fn sync_session_flags<'a>(&mut self, session: &'a Value) -> Option<&'a str> {
+        let input = session.get("audio").and_then(|audio| audio.get("input"));
+        let source = match self.dialect {
+            RealtimeDialect::OpenAi => input,
+            RealtimeDialect::Xai => Some(session),
+        };
+        if let Some(detection) = source.and_then(|s| s.get("turn_detection")) {
+            self.manual = detection.is_null();
+            self.interrupts =
+                !self.manual && detection.get("interrupt_response") != Some(&Value::Bool(false));
+            self.interrupting &= self.interrupts;
         }
-        if let Some(transcription) = session.pointer("/audio/input/transcription") {
-            self.transcription_model = match transcription {
-                Value::Null => None,
-                Value::Object(map) => Some(
-                    map.get("model")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("gpt-4o-mini-transcribe")
-                        .to_owned(),
-                ),
-                _ => self.transcription_model.clone(),
-            };
+        let transcription = input?.get("transcription")?;
+        if transcription.is_null() {
+            self.transcription_model = None;
         }
+        let map = transcription.as_object()?;
+        let language = match self.dialect {
+            RealtimeDialect::OpenAi => {
+                let model = map
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gpt-4o-mini-transcribe");
+                self.transcription_model = Some(model.to_owned());
+                map.get("language")
+            }
+            RealtimeDialect::Xai => {
+                self.transcription_model = Some(String::new());
+                map.get("language_hint").or_else(|| map.get("language"))
+            }
+        };
+        language?.as_str().filter(|lang| !lang.is_empty())
     }
 
     fn set_up(
@@ -340,24 +542,25 @@ impl<W: LiveWire> Realtime<W> {
         session: Option<&RawValue>,
         out: &mut Tx<W, LiveEvent>,
     ) -> Result<(), ProviderError> {
-        let parsed: Option<Value> = session.and_then(|raw| serde_json::from_str(raw.get()).ok());
-        if let Some(session) = parsed.as_ref() {
-            self.sync_session_flags(session);
+        let event_id = event_id.filter(|id| !id.is_empty());
+        if event_id.is_some_and(|id| repeated(&mut self.updates, id)) {
+            return Ok(());
         }
+        let parsed = session
+            .and_then(|raw| serde_json::from_str(raw.get()).ok())
+            .unwrap_or(Value::Null);
+        let returned_lang = self.sync_session_flags(&parsed);
         if std::mem::replace(&mut self.ready, true) {
-            if let Some(returned_lang) = parsed
-                .as_ref()
-                .and_then(|s| s.pointer("/audio/input/transcription/language"))
-                .and_then(Value::as_str)
-                .filter(|lang| !lang.is_empty())
-                && let Some((command, _)) = self
-                    .pending_language_updates
-                    .take_first_matching(|tag| tag.as_str().eq_ignore_ascii_case(returned_lang))
+            let pending = &mut self.pending_language_updates;
+            if let Some(lang) = returned_lang
+                && let Some((command, _)) = pending.take(|_, (tag, frame)| {
+                    out.handed_over(*frame) && tag.as_str().eq_ignore_ascii_case(lang)
+                })
             {
                 out.emit(LiveEvent::Accepted {
                     command,
                     receipt: Receipt {
-                        event_id: event_id.filter(|id| !id.is_empty()).map(str::to_owned),
+                        event_id: event_id.map(str::to_owned),
                         start_ms: None,
                         end_ms: None,
                     },
@@ -365,15 +568,27 @@ impl<W: LiveWire> Realtime<W> {
             }
             return Ok(());
         }
-        let session = parsed
-            .as_ref()
-            .map(|s| text(s, "/id").to_owned())
-            .filter(|id| !id.is_empty());
-        let model = parsed
-            .as_ref()
-            .map(|s| text(s, "/model").to_owned())
-            .unwrap_or_default();
-        out.emit(LiveEvent::Ready { session, model })
+        let field = |key: &str| parsed.get(key).and_then(Value::as_str);
+        let session = field("id").filter(|id| !id.is_empty()).map(str::to_owned);
+        let model = field("model").unwrap_or_default().to_owned();
+        // A track's codec and a sideband's call are set up elsewhere: only a socket's echo is read.
+        let audio = parsed
+            .get("audio")
+            .filter(|_| W::AUDIO == AudioRoute::Events);
+        let echo = |side: &str| decode_audio_format(audio?.get(side)?.get("format")?);
+        let (input, output) = (echo("input"), echo("output"));
+        if let Some(format) = input {
+            self.input_format = format;
+        }
+        if let Some(format) = output {
+            self.replies.format = format;
+        }
+        out.emit(LiveEvent::Ready {
+            session,
+            model,
+            input,
+            output,
+        })
     }
 
     /// End `reply` with the provider's `status`, or as cut when it was: it is
@@ -387,14 +602,7 @@ impl<W: LiveWire> Realtime<W> {
         self.playing.take_if(|playing| playing.0 == reply);
         // A reply the provider cancelled takes no result for its calls.
         let retire = status == ReplyStatus::Cut;
-        let why = if status == ReplyStatus::Cut {
-            ReplyEndReason::Cut
-        } else {
-            ReplyEndReason::Provider
-        };
-        if let Some(ended) = self.replies.end(reply, status, why, retire) {
-            out.emit(ended)?;
-        }
+        self.replies.provider_end(reply, status, retire, out)?;
         self.answer(out)
     }
 
@@ -402,18 +610,14 @@ impl<W: LiveWire> Realtime<W> {
     /// reply is asked to go on once none of that reply's calls is left.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         while let Some(due) = self.replies.due() {
-            send_typed(
-                out,
-                &ItemCreate {
-                    kind: "conversation.item.create",
-                    item: OutputItem {
-                        kind: "function_call_output",
-                        call_id: &due.call,
-                        output: &due.output,
-                    },
-                },
-            )?;
-            if due.last {
+            let item = ResponseItem::FunctionCallOutput {
+                call_id: &due.call,
+                output: due.output,
+            };
+            send(out, ConversationCreate { item })?;
+            let last = due.last;
+            self.replies.queued(&due.call, out)?;
+            if last {
                 out.send(
                     LiveLane::Control,
                     r#"{"type":"response.create"}"#.to_owned(),
@@ -424,7 +628,44 @@ impl<W: LiveWire> Realtime<W> {
     }
 }
 
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ResponseItem<'a> {
+    Message {
+        role: &'static str,
+        content: [TextPart<'a>; 1],
+    },
+    FunctionCallOutput {
+        call_id: &'a str,
+        output: &'a str,
+    },
+    #[serde(untagged)]
+    Backend(&'a Value),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "input_text")]
+pub(super) struct TextPart<'a> {
+    text: &'a str,
+}
+
+impl<'a> ResponseItem<'a> {
+    pub(super) fn user(text: &'a str) -> Self {
+        Self::Message {
+            role: "user",
+            content: [TextPart { text }],
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "conversation.item.create")]
+struct ConversationCreate<'a> {
+    item: ResponseItem<'a>,
+}
+
 /// The provider's `error` object as an event, parsed lazily from its raw slice.
+#[derive(Default)]
 pub(super) struct ParsedProviderError {
     pub(super) code: Option<String>,
     pub(super) message: String,
@@ -434,13 +675,14 @@ pub(super) struct ParsedProviderError {
 }
 
 pub(super) fn parse_provider_error(error: Option<&RawValue>) -> ParsedProviderError {
-    let parsed: Option<Value> = error.and_then(|raw| serde_json::from_str(raw.get()).ok());
-    let field = |name: &str| {
-        parsed
-            .as_ref()
-            .and_then(|error| error.get(name)?.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+    let Some(Value::Object(mut parsed)) =
+        error.and_then(|raw| serde_json::from_str(raw.get()).ok())
+    else {
+        return ParsedProviderError::default();
+    };
+    let mut field = |name: &str| match parsed.get_mut(name).map(Value::take) {
+        Some(Value::String(s)) if !s.is_empty() => Some(s),
+        _ => None,
     };
     ParsedProviderError {
         code: field("code"),
@@ -451,47 +693,33 @@ pub(super) fn parse_provider_error(error: Option<&RawValue>) -> ParsedProviderEr
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RealtimeFrame<'a> {
-    #[serde(rename = "type", default, borrow)]
+    #[serde(rename = "type", borrow)]
     kind: OptStr<'a>,
-    #[serde(default, borrow)]
     event_id: OptStr<'a>,
-    #[serde(default, borrow)]
     response_id: OptStr<'a>,
-    #[serde(default, borrow)]
     item_id: OptStr<'a>,
-    #[serde(default)]
     content_index: OptU64,
-    #[serde(default, borrow)]
     delta: OptStr<'a>,
-    #[serde(default, borrow)]
     transcript: OptStr<'a>,
-    #[serde(default, borrow)]
     call_id: OptStr<'a>,
-    #[serde(default, borrow)]
     name: OptStr<'a>,
-    #[serde(default, borrow)]
     arguments: OptStr<'a>,
-    #[serde(default)]
     audio_end_ms: OptU64,
-    #[serde(default, borrow)]
     response: OptObj<RealtimeResponse<'a>>,
-    #[serde(default, borrow)]
     part: OptObj<RealtimePart<'a>>,
-    #[serde(default, borrow)]
     item: OptObj<RealtimeItem<'a>>,
-    #[serde(default, borrow)]
     session: Option<&'a RawValue>,
-    #[serde(default, borrow)]
     error: Option<&'a RawValue>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RealtimeResponse<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     id: OptStr<'a>,
-    #[serde(default, borrow)]
     status: OptStr<'a>,
 }
 
@@ -501,54 +729,18 @@ struct RealtimePart<'a> {
     kind: OptStr<'a>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RealtimeItem<'a> {
-    #[serde(rename = "type", default, borrow)]
+    #[serde(rename = "type", borrow)]
     kind: OptStr<'a>,
-    #[serde(default, borrow)]
     call_id: OptStr<'a>,
 }
 
-#[derive(Serialize)]
-struct ItemCreate<T: Serialize> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    item: T,
-}
-
-#[derive(Serialize)]
-struct OutputItem<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    call_id: &'a str,
-    output: &'a str,
-}
-
-#[derive(Serialize)]
-struct UserTextItem<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    role: &'static str,
-    content: [InputTextPart<'a>; 1],
-}
-
-#[derive(Serialize)]
-struct InputTextPart<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: &'a str,
-}
-
-#[derive(Serialize)]
-struct ItemTruncate<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    item_id: &'a str,
-    content_index: u64,
-    audio_end_ms: u64,
-}
-
 impl<W: LiveWire> LiveMachine for Realtime<W> {
+    type NativeControl = RealtimeControl;
+    type NativeEvent = Infallible;
+
     fn next_command_id(&self) -> CommandId {
         self.ids.next()
     }
@@ -558,39 +750,57 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
     }
 
     fn capabilities(&self) -> LiveCapabilities {
-        let (cut, input_formats, output_formats) = match W::AUDIO {
-            AudioRoute::Elsewhere => (CutSupport::None, Vec::new(), Vec::new()),
-            AudioRoute::Events | AudioRoute::Track => (
-                CutSupport::Provider,
-                vec![self.replies.format],
-                vec![self.replies.format],
-            ),
-        };
         LiveCapabilities {
-            delegation: vec![DelegationKind::Client],
-            context_channels: Vec::new(),
-            decision_items: false,
-            history_at_start: false,
-            history_mid_session: false,
             text_input: true,
-            cut,
             language_in_place: self.transcription_model.is_some(),
-            mute: false,
-            input_formats,
-            output_formats,
-            limits: LiveLimits::default(),
+            ..LiveCapabilities::for_wire::<W>(
+                CutSupport::Provider,
+                self.dialect.formats(),
+                self.input_format,
+                self.replies.format,
+            )
         }
     }
 
     fn validate_setup(&self) -> Result<(), SetupError> {
         if let Some(setup) = &self.setup {
-            validate_realtime_setup_for_wire::<W>(setup)?;
+            validate_realtime_setup_for_wire::<W>(
+                setup,
+                self.dialect,
+                self.input_format,
+                self.replies.format,
+            )?;
         }
         Ok(())
     }
+
+    fn is_audio_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
+        let kind = obj.get("type").and_then(Value::as_str);
+        if matches!(
+            kind,
+            Some(
+                "input_audio_buffer.append"
+                    | "response.output_audio.delta"
+                    | "response.audio.delta"
+            )
+        ) {
+            return true;
+        }
+        kind.is_some_and(|k| k.starts_with("conversation.item."))
+            && super::gpt_live::item_envelope_has_audio(obj)
+    }
+
+    fn is_startup_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
+        obj.get("type").and_then(Value::as_str) == Some("session.update")
+    }
 }
 
-fn validate_realtime_setup_for_wire<W: LiveWire>(setup: &LiveSetup) -> Result<(), SetupError> {
+fn validate_realtime_setup_for_wire<W: LiveWire>(
+    setup: &LiveSetup,
+    dialect: RealtimeDialect,
+    input_format: AudioFormat,
+    output_format: AudioFormat,
+) -> Result<(), SetupError> {
     if W::AUDIO == AudioRoute::Track && setup.model.trim().is_empty() {
         return Err(SetupError::new(
             "model",
@@ -598,48 +808,48 @@ fn validate_realtime_setup_for_wire<W: LiveWire>(setup: &LiveSetup) -> Result<()
             "model must not be empty for a Realtime WebRTC offer",
         ));
     }
+    if W::AUDIO == AudioRoute::Elsewhere
+        && let Some(language) = &setup.input_language
+    {
+        return Err(SetupError::new(
+            "input_language",
+            language.as_str(),
+            "a sideband sets no input transcription language: set it on the call",
+        ));
+    }
+    if W::AUDIO == AudioRoute::Events {
+        for (field, format) in [
+            ("input_format", input_format),
+            ("output_format", output_format),
+        ] {
+            if !dialect.formats().contains(&format) {
+                let reason = match dialect {
+                    RealtimeDialect::OpenAi => {
+                        "OpenAI Realtime WebSocket audio requires 24 kHz PCM16"
+                    }
+                    RealtimeDialect::Xai => {
+                        "xAI Grok Voice supports PCM16 at 8/16/22.05/24/32/44.1/48 kHz or G.711 u-law/a-law"
+                    }
+                };
+                return Err(SetupError::new(field, format!("{format:?}"), reason));
+            }
+        }
+        if let Some(extra) = setup.extra.as_ref().and_then(Value::as_object)
+            && (extra_overrides(extra, &["audio", "input", "format"])
+                || extra_overrides(extra, &["audio", "output", "format"]))
+        {
+            return Err(SetupError::new(
+                "extra",
+                "audio.format",
+                "configure WebSocket audio formats with Realtime::with_audio_format(s), not extra",
+            ));
+        }
+    }
     validate_realtime_setup(setup)
 }
 
 fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
-    if let Some(voice) = &setup.voice {
-        match voice {
-            VoiceId::Named(name) => validate_named_voice(name)?,
-            VoiceId::Custom { id } => {
-                return Err(SetupError::new(
-                    "voice",
-                    id,
-                    "OpenAI Realtime does not support custom voice ids",
-                ));
-            }
-        }
-    }
-    match &setup.delegation {
-        Delegation::Auto | Delegation::Client => {}
-        Delegation::None => {
-            if !setup.tools.is_empty() {
-                return Err(SetupError::new(
-                    "tools",
-                    setup.tools.len().to_string(),
-                    "Delegation::None cannot be combined with a non-empty tool list",
-                ));
-            }
-        }
-        Delegation::Decisions { .. } => {
-            return Err(SetupError::new(
-                "delegation",
-                "decisions",
-                "OpenAI Realtime does not support Decisions delegation",
-            ));
-        }
-        Delegation::Responses(_) => {
-            return Err(SetupError::new(
-                "delegation",
-                "responses",
-                "OpenAI Realtime does not support Responses backend delegation",
-            ));
-        }
-    }
+    setup.validate_named_voice("Realtime")?;
     for tool in &setup.tools {
         validate_tool_object_schema(tool, "tools", false)?;
     }
@@ -647,31 +857,24 @@ fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         return Err(SetupError::new(
             "history",
             setup.history.len().to_string(),
-            "OpenAI Realtime does not support startup history in LiveSetup",
+            "Realtime does not support startup history in LiveSetup",
         ));
     }
-    if setup.client.is_some() {
-        return Err(SetupError::new(
-            "client",
-            "permissions",
-            "OpenAI Realtime does not support GPT Live client data-channel permissions",
-        ));
+    let extra = validate_extra_object(&setup.extra, "extra")?;
+    // Typed and raw transcription language would race in one merged setup.
+    if setup.input_language.is_some()
+        && let Some(extra) = extra
+    {
+        for leaf in ["language", "language_hint"] {
+            if extra_overrides(extra, &["audio", "input", "transcription", leaf]) {
+                return Err(SetupError::new(
+                    "extra",
+                    "audio.input.transcription",
+                    "extra cannot set or replace the transcription language LiveSetup::input_language sets",
+                ));
+            }
+        }
     }
-    if setup.store.is_some() {
-        return Err(SetupError::new(
-            "store",
-            "unsupported",
-            "OpenAI Realtime does not support LiveSetup::store",
-        ));
-    }
-    if setup.resume.is_some() {
-        return Err(SetupError::new(
-            "resume",
-            "unsupported",
-            "OpenAI Realtime does not support LiveSetup::resume",
-        ));
-    }
-    let _ = validate_extra_object(&setup.extra, "extra")?;
     Ok(())
 }
 
@@ -681,30 +884,52 @@ impl Voice for Realtime {
     }
 
     fn input_format(&self) -> AudioFormat {
-        FORMAT
+        self.input_format
     }
 
     fn output_format(&self) -> AudioFormat {
-        FORMAT
+        self.replies.format
     }
 }
 
 impl<W: LiveWire> Machine for Realtime<W> {
     type Link = W;
-    type Command = LiveInput;
+    type Command = LiveInput<RealtimeControl>;
     type Event = LiveEvent;
 
     fn step(
         &mut self,
         now: Duration,
-        input: Input<LiveInput, W>,
+        input: Input<LiveInput<RealtimeControl>, W>,
         out: &mut Tx<W, LiveEvent>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
+        let turn = self.advance(now, input, out);
+        self.replies.finish_turn(turn, out)
+    }
+
+    fn transport_failed(&mut self, out: &mut Tx<W, LiveEvent>) {
+        let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        self.pending_language_updates.next_deadline()
+    }
+}
+
+impl<W: LiveWire> Realtime<W> {
+    fn advance(
+        &mut self,
+        now: Duration,
+        input: Input<LiveInput<RealtimeControl>, W>,
+        out: &mut Tx<W, LiveEvent>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let frame = match input {
             Input::Frame(_, frame) => frame,
-            Input::Command(command) => return self.ask(now, command, out),
-            Input::Closed(close) => return closed(close, out),
-            Input::Failed(error) => return Err(error),
+            Input::Command(command) => {
+                return command.apply(self.ready, out, |input, out| self.ask(now, input, out));
+            }
+            Input::Closed(close) => return self.replies.link_end(Ok(close), out),
+            Input::Failed(error) => return self.replies.link_end(Err(error), out),
             Input::Opened(_) => {
                 // An attached socket is told of no session: its setup opens it.
                 if W::AUDIO == AudioRoute::Elsewhere {
@@ -713,12 +938,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 return Ok(ControlFlow::Continue(()));
             }
             Input::Tick => {
-                for command in self.pending_language_updates.drain_expired(now) {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: LiveError::ReceiptTimedOut { command },
-                    })?;
-                }
+                self.pending_language_updates.expire(now, out)?;
                 return Ok(ControlFlow::Continue(()));
             }
             Input::Lane(..) | Input::Datagram(_) => {
@@ -730,23 +950,49 @@ impl<W: LiveWire> Machine for Realtime<W> {
         };
         let response_id = event.response_id.as_str();
         let reply = |replies: &Replies| replies.of(response_id);
+        // The item an event names, where it names one.
+        let item = event.item_id.as_option().filter(|item| !item.is_empty());
         // The part of a reply's audio an event names. No index is the first.
         let part = (
             event.item_id.as_str(),
             event.content_index.0.unwrap_or_default(),
         );
+        let mut mirror = false;
         match event.kind.as_str() {
             "session.created" => self.configure(out)?,
+            "conversation.created" if self.dialect == RealtimeDialect::Xai => {
+                self.configure(out)?
+            }
             "session.updated" if self.setup.is_none() => {
                 self.set_up(event.event_id.as_option(), event.session, out)?
             }
             "input_audio_buffer.speech_started" => {
+                // A repeated start must not mark a newer reply as interrupted.
+                if item.is_some_and(|id| repeated(&mut self.starts, id)) {
+                    return Ok(ControlFlow::Continue(()));
+                }
                 self.interrupting = self.interrupts && self.replies.open().is_some();
-                out.emit(LiveEvent::PersonStarted)?;
+                let item = item.map(str::to_owned);
+                out.emit(LiveEvent::PersonStarted { item })?;
             }
             "input_audio_buffer.speech_stopped" => out.emit(LiveEvent::PersonStopped)?,
-            "conversation.item.input_audio_transcription.completed" => {
-                out.emit(LiveEvent::Heard(event.transcript.into_owned()))?;
+            kind @ ("conversation.item.input_audio_transcription.delta"
+            | "conversation.item.input_audio_transcription.completed") => {
+                let done = kind.ends_with(".completed");
+                let text = if done {
+                    &event.transcript
+                } else {
+                    &event.delta
+                };
+                if let Some(text) = text.as_option() {
+                    out.emit(LiveEvent::Heard {
+                        item: item.map(str::to_owned),
+                        content_index: event.content_index.0,
+                        text: text.to_owned(),
+                        done,
+                    })?;
+                }
+                mirror = !done;
             }
             "response.created" => {
                 let id = event.response.0.as_ref().map_or("", |r| r.id.as_str());
@@ -756,7 +1002,13 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 }
             }
             // Where the audio is on a track or elsewhere, none is taken from an event.
-            "response.output_audio.delta" if W::AUDIO == AudioRoute::Events => {
+            "response.output_audio.delta" | "response.audio.delta"
+                if W::AUDIO == AudioRoute::Events =>
+            {
+                // Its format may change at Ready: audio before it is not taken.
+                if !self.ready {
+                    return Ok(ControlFlow::Continue(()));
+                }
                 let data = decode(event.delta.as_str())?;
                 // Audio names its own reply: a late chunk is not the next
                 // reply's, and audio that names none is held back.
@@ -765,13 +1017,26 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     out.emit(LiveEvent::Audio(chunk))?;
                 }
             }
-            "response.output_audio_transcript.delta" => {
-                if let Some(reply) = self.replies.saying(response_id) {
+            kind @ ("response.output_audio_transcript.delta"
+            | "response.audio_transcript.delta"
+            | "response.output_audio_transcript.done"
+            | "response.audio_transcript.done") => {
+                let done = kind.ends_with(".done");
+                // A piece is of a reply in progress; the whole text may correct one that ended.
+                let (reply, text) = match done {
+                    false => (self.replies.saying(response_id), &event.delta),
+                    true => (self.replies.of(response_id), &event.transcript),
+                };
+                if let (Some(reply), Some(text)) = (reply, text.as_option()) {
                     out.emit(LiveEvent::Said {
                         reply,
-                        text: event.delta.into_owned(),
+                        item: item.map(str::to_owned),
+                        content_index: event.content_index.0,
+                        text: text.to_owned(),
+                        done,
                     })?;
                 }
+                mirror = done;
             }
             "response.function_call_arguments.done" => {
                 let call = (event.call_id.as_str(), event.name.as_str());
@@ -836,7 +1101,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 if kind == "output_audio_buffer.cleared"
                     && let Some(reply) = self.replies.saying(response_id)
                 {
-                    let _unheard = self.replies.cut(reply, Duration::MAX);
+                    self.replies.interrupt(reply, out)?;
                 }
                 let named = self.replies.of(response_id);
                 // A stop that names another reply than the one playing is late: that one goes on.
@@ -850,7 +1115,8 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     && item.kind.as_str() == "function_call_output"
                 {
                     // Whichever connection gave the result, the call waits for none.
-                    self.replies.cancel(item.call_id.as_str());
+                    self.replies
+                        .cancel(item.call_id.as_str(), CallClosed::Withdrawn, out)?;
                 }
             }
             "conversation.item.truncated" => {
@@ -866,8 +1132,11 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     .client_event_id
                     .as_deref()
                     .or(parsed.event_id.as_deref())
-                    .and_then(|wire| self.ids.parse_wire_id(wire))
-                    .filter(|cmd| self.pending_language_updates.take_meta(*cmd).is_some());
+                    .and_then(|wire| {
+                        self.pending_language_updates
+                            .take_wire(&self.ids, wire, |(_, frame)| out.handed_over(*frame))
+                    })
+                    .map(|(command, _)| command);
                 let class = self.options.error_policy.classify(
                     parsed.code.as_deref(),
                     parsed.param.as_deref(),
@@ -877,65 +1146,31 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     code: parsed.code,
                     message: parsed.message,
                     param: parsed.param,
-                    command,
                     class,
                 };
                 if class == ErrorClass::EndsSession {
-                    for delegation in self.replies.drain_unsettled_calls() {
-                        out.emit(LiveEvent::DecisionFailed {
-                            delegation: Some(delegation),
-                            error: error.clone(),
-                        })?;
-                    }
-                    for pending_cmd in self.pending_language_updates.drain_all() {
-                        out.emit(LiveEvent::Refused {
-                            command: pending_cmd,
-                            error: error.clone(),
-                        })?;
-                    }
+                    self.replies
+                        .close_calls(CallClosed::Session(error.clone()), out)?;
                 }
-                match command {
-                    Some(cmd) => out.emit(LiveEvent::Refused {
-                        command: cmd,
-                        error,
-                    })?,
-                    None => out.emit(LiveEvent::Error(error))?,
-                }
-                if class == ErrorClass::EndsSession {
-                    out.close(None);
-                }
+                self.pending_language_updates.report(command, error, out)?;
             }
-            _ => {
-                if self.options.raw_events {
-                    out.emit(LiveEvent::Raw(RawFrame {
-                        kind: event.kind.into_owned(),
-                        body: frame,
-                    }))?;
-                }
-            }
+            _ => mirror = true,
+        }
+        if mirror && self.options.raw_events {
+            out.emit(LiveEvent::Raw(RawFrame {
+                kind: event.kind.into_owned(),
+                body: frame,
+            }))?;
         }
         Ok(ControlFlow::Continue(()))
     }
 
-    fn deadline(&self) -> Option<Duration> {
-        self.pending_language_updates.next_deadline()
-    }
-}
-
-impl<W: LiveWire> Realtime<W> {
-    fn ask(&mut self, now: Duration, input: LiveInput, out: &mut Tx<W, LiveEvent>) -> Turn {
-        if let Err(refused) = admit(W::AUDIO, self.ready, &input) {
-            match input {
-                LiveInput::Control(command, _) => {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: refused,
-                    })?;
-                }
-                LiveInput::Media(_) => out.emit(LiveEvent::Error(refused))?,
-            }
-            return Ok(ControlFlow::Continue(()));
-        }
+    fn ask(
+        &mut self,
+        now: Duration,
+        input: LiveInput<RealtimeControl>,
+        out: &mut Tx<W, LiveEvent>,
+    ) -> Result<(), Stop> {
         match input {
             LiveInput::Media(LiveMedia::Track(data)) => {
                 // A frame is of the reply the provider said it plays: one handed over
@@ -967,26 +1202,14 @@ impl<W: LiveWire> Realtime<W> {
                 out.send(lane, r#"{"type":"response.create"}"#.to_owned())?;
             }
             LiveInput::Control(_, LiveControl::Text(said)) => {
-                send_typed(
-                    out,
-                    &ItemCreate {
-                        kind: "conversation.item.create",
-                        item: UserTextItem {
-                            kind: "message",
-                            role: "user",
-                            content: [InputTextPart {
-                                kind: "input_text",
-                                text: &said,
-                            }],
-                        },
-                    },
-                )?;
+                let item = ResponseItem::user(&said);
+                send(out, ConversationCreate { item })?;
                 out.send(
                     LiveLane::Control,
                     r#"{"type":"response.create"}"#.to_owned(),
                 )?;
             }
-            LiveInput::Control(command, LiveControl::Cut { reply, played }) => {
+            LiveInput::Control(_, LiveControl::Cut { reply, played }) => {
                 let playing = self.playing.as_ref().filter(|playing| playing.0 == reply);
                 // The provider generates a reply until its `response.done`.
                 let generating = self.replies.open() == Some(reply)
@@ -994,17 +1217,10 @@ impl<W: LiveWire> Realtime<W> {
                 let (playing, in_events) = (playing.is_some(), W::AUDIO == AudioRoute::Events);
                 // The provider says where a track's cut is: this side's guess rules out no part.
                 let played = if in_events { played } else { Duration::MAX };
-                let unheard = match self.replies.cut(reply, played) {
-                    Ok(Some(unheard)) => unheard,
-                    Ok(None) => return Ok(ControlFlow::Continue(())),
-                    Err(unknown) => {
-                        out.emit(LiveEvent::Refused {
-                            command,
-                            error: unknown,
-                        })?;
-                        return Ok(ControlFlow::Continue(()));
-                    }
+                let Some(unheard) = self.replies.cut(reply, played)? else {
+                    return Ok(());
                 };
+                self.replies.cut_calls(reply, out)?;
                 // A reply the provider is cancelling itself takes no cancel.
                 if generating && !self.interrupting {
                     out.send(
@@ -1024,97 +1240,59 @@ impl<W: LiveWire> Realtime<W> {
                 }
                 for (item, index, heard) in unheard.into_iter().filter(|_| in_events) {
                     let end = u64::try_from(heard.as_millis()).unwrap_or(u64::MAX);
-                    send_typed(
+                    send(
                         out,
-                        &ItemTruncate {
-                            kind: "conversation.item.truncate",
-                            item_id: &item,
-                            content_index: index,
-                            audio_end_ms: end,
-                        },
+                        json!({
+                            "type": "conversation.item.truncate",
+                            "item_id": item,
+                            "content_index": index,
+                            "audio_end_ms": end,
+                        }),
                     )?;
                 }
             }
-            LiveInput::Control(command, LiveControl::ToolResult { call, output }) => {
-                if let Err(unknown) = self.replies.answer(&call, output) {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: unknown,
-                    })?;
-                }
+            LiveInput::Control(
+                _,
+                LiveControl::ToolResult {
+                    reply,
+                    call,
+                    output,
+                },
+            ) => {
+                self.replies.answer(reply, &call, output)?;
                 self.answer(out)?;
             }
-            LiveInput::Control(command, LiveControl::AppendHistory(_)) => {
-                out.emit(LiveEvent::Refused {
-                    command,
-                    error: LiveError::Unsupported(
-                        "OpenAI Realtime does not support appending history mid-session",
-                    ),
-                })?;
-            }
-            LiveInput::Control(command, LiveControl::SetLanguage(tag)) => {
-                let Some(model) = self.transcription_model.as_deref() else {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: LiveError::Unsupported(
-                            "OpenAI Realtime cannot change transcription language when input transcription is disabled",
-                        ),
-                    })?;
-                    return Ok(ControlFlow::Continue(()));
-                };
-                if let Err(limit_err) = self.pending_language_updates.register_with(
+            LiveInput::Control(command, LiveControl::Native(RealtimeControl::SetLanguage(tag))) => {
+                let model = self.transcription_model.as_deref().ok_or(LiveError::Unsupported(
+                    "Realtime session cannot change transcription language when input transcription is disabled",
+                ))?;
+                let (wire_id, register) = self.pending_language_updates.prepare(
+                    &mut self.ids,
                     command,
                     now,
                     self.options.receipt_deadline,
-                    tag.clone(),
-                ) {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: limit_err,
-                    })?;
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let wire_id = self.ids.wire_id(command);
-                send(
-                    out,
-                    json!({
-                        "type": "session.update",
-                        "event_id": wire_id,
-                        "session": {
-                            "type": "realtime",
-                            "audio": {
-                                "input": {
-                                    "transcription": {
-                                        "model": model,
-                                        "language": tag.as_str(),
-                                    }
-                                }
-                            }
-                        }
-                    }),
                 )?;
+                let transcription = transcription_json(self.dialect, model, &tag);
+                let audio = json!({"audio": {"input": {"transcription": transcription}}});
+                let session = match self.dialect {
+                    RealtimeDialect::OpenAi => merged(json!({"type": "realtime"}), Some(audio)),
+                    RealtimeDialect::Xai => audio,
+                };
+                let update = json!({
+                    "type": "session.update",
+                    "event_id": wire_id,
+                    "session": session,
+                });
+                let frame =
+                    out.send_main_tracked(update.to_string())?
+                        .ok_or(LiveError::Unsupported(
+                            "no more control frames can be tracked",
+                        ))?;
+                register((tag, frame));
             }
-            LiveInput::Control(
-                command,
-                LiveControl::Context { .. }
-                | LiveControl::AddDecisionItem(_)
-                | LiveControl::RemoveDecisionItem(_)
-                | LiveControl::Mute(_)
-                | LiveControl::Update(_)
-                | LiveControl::Describe
-                | LiveControl::BackendItem(_)
-                | LiveControl::RunBackend,
-            ) => {
-                out.emit(LiveEvent::Refused {
-                    command,
-                    error: LiveError::Unsupported(
-                        "OpenAI Realtime does not support this live control",
-                    ),
-                })?;
-            }
-            LiveInput::Control(_, LiveControl::Close) => out.close(None),
+            LiveInput::Control(_, LiveControl::Close) => self.replies.local_close(out)?,
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 }
 

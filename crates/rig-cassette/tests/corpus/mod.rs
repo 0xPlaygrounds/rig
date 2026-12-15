@@ -19,7 +19,7 @@ use rig_cassette::agent::AgentReplayExt;
 use std::time::Duration;
 
 use futures::StreamExt;
-use rig_agent::handlers::{Handlers, ModelHandle, ToolHandle};
+use rig_agent::handlers::{Handle, Handlers};
 use rig_agent::run::{OutputMode, UnhandledInvalidToolCall};
 use rig_agent::{
     AgentBuilder,
@@ -34,15 +34,15 @@ use rig_agent::{
 };
 use rig_cassette::effect_log::{EffectLog, EffectLogRecorder, EffectLogReplayer, RequestCheck};
 use rig_core::{
-    completion::Document,
-    effect::{EffectFamily, EffectRecord, HandlerKey},
+    completion::{CompletionRequest, Document},
+    effect::{EffectFamily, EffectRecord, HandlerKey, ToolCallRequest},
     error::{ErrorKind, ErrorReport},
     message::{AssistantContent, Message, ToolChoice},
     streaming::{Item, StreamEvent},
     tool::{ToolContext, ToolOutput},
 };
 pub use rig_test_support::goldens::{
-    Answer, ApprovalLayer, Asks, CANCEL_ADD_DISPATCH, CANCEL_ADD_OUTCOME, CANCEL_ANSWER,
+    Answer, ApprovalLayer, ApprovalRequest, CANCEL_ADD_DISPATCH, CANCEL_ADD_OUTCOME, CANCEL_ANSWER,
     CancelAddDispatch, CancelAddOutcome, CancelAnswer, CancelStreamLayer, DENY_REASON,
     DONE_FEEDBACK, DemandDone, DenyAdd, DenyAddLayer, DenyAllLayer, EmbedPrompt, Hold, LATE_ROUTE,
     LOOKUP_ARGS, Lookup, LookupArgs, LookupBeforeRun, NESTING_TOOL_KEY, NEVER_KEY, NOTE_KEY,
@@ -87,7 +87,7 @@ pub enum Hook {
     DemandDone,
     /// `on_run_start` dispatches `add(1, 2)` through the run's bus.
     LookupBeforeRun,
-    /// `on_model_select` → `Select(fast)` on every turn after the first.
+    /// `on_model_select` → `HookAction::select(fast)` on every turn after the first.
     RouteAfterFirstTurn,
     /// `on_run_start` → `Stop`.
     StopAtStart,
@@ -150,9 +150,9 @@ pub enum Hook {
     PatchActiveToolsNoneSecond,
     /// `on_completion_call` → a prior exchange as turn 1's history.
     PatchHistoryFirst,
-    /// `on_model_select` → `Select("fast")` on the first turn only.
+    /// `on_model_select` → `HookAction::select("fast")` on the first turn only.
     RouteOnFirstTurn,
-    /// `on_model_select` → `Select("late")` on every turn: a route
+    /// `on_model_select` → `HookAction::select("late")` on every turn: a route
     /// registered after build.
     SelectLate,
     /// `on_model_turn_finished` → `Stop` after turn `n`, named by `n`
@@ -303,7 +303,7 @@ pub struct Program {
     pub tool_choice: Option<Choice>,
     /// `output_schema_raw(schema)`.
     pub output_schema: Option<fn() -> serde_json::Value>,
-    /// The builder's `default_max_turns`, part of the run spec the header
+    /// The builder's `max_turns`, part of the run spec the header
     /// hashes; a runner-level `max_turns` is not.
     pub default_max_turns: Option<usize>,
     pub max_turns: Option<usize>,
@@ -482,7 +482,7 @@ pub fn layered(
     handler: rig_core::serve::ErasedHandler,
     program: &Program,
     at: LayerAt,
-    world: &Option<Asks>,
+    world: &Option<tokio::sync::mpsc::UnboundedSender<ApprovalRequest>>,
 ) -> rig_core::serve::ErasedHandler {
     let mut handler = handler;
     for spec in program.layers.iter().rev().filter(|spec| spec.at == at) {
@@ -827,7 +827,7 @@ pub struct Replay {
     /// answer forever (Matrix P's).
     pub reached: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// The world a suspending layer asks (Matrix P).
-    pub world: Option<Asks>,
+    pub world: Option<tokio::sync::mpsc::UnboundedSender<ApprovalRequest>>,
     /// How every replayer of this replay compares requests (Matrix R).
     pub check: RequestCheck,
 }
@@ -1029,9 +1029,9 @@ impl Replay {
                 }
             };
             if program.retrievable.contains(&name) {
-                retrievable.add_registered_tool(tool);
+                retrievable.add_tool(tool);
             } else {
-                server = server.registered_tool(tool);
+                server = server.tool(tool);
             }
         }
         if let Some(sample) = program.retrieved_tools {
@@ -1125,7 +1125,7 @@ pub fn build_agent_unchecked(
         builder = builder.output_mode(mode.mode());
     }
     if let Some(default_max_turns) = program.default_max_turns {
-        builder = builder.default_max_turns(default_max_turns);
+        builder = builder.max_turns(default_max_turns);
     }
     builder = with_program_hooks(builder, program);
     // A route is the agent's to register (`model_route_handler`), as the
@@ -1315,12 +1315,13 @@ pub async fn bus_engine_reproduces(program: &Program) {
 // over the bus handles the engine would use.
 
 /// The tool handles the program advertises, by tool name.
-pub fn tool_handles(replay: &Replay) -> Vec<(String, ToolHandle)> {
+pub fn tool_handles(replay: &Replay) -> Vec<(String, Handle<ToolCallRequest>)> {
     replay
         .tool_keys()
         .into_iter()
         .map(|key| {
-            let handle: ToolHandle = replay.handlers.handle(&key).expect("a tool handle");
+            let handle: Handle<ToolCallRequest> =
+                replay.handlers.handle(&key).expect("a tool handle");
             let rig_core::effect::FamilyDescriptor::Tool { name, .. } = handle.descriptor().family
             else {
                 panic!("`{key}` serves a tool");
@@ -1338,7 +1339,7 @@ pub fn tool_handles(replay: &Replay) -> Vec<(String, ToolHandle)> {
 /// tool's answer.
 pub async fn call_tools(
     calls: Vec<PendingToolCall>,
-    tools: &[(String, ToolHandle)],
+    tools: &[(String, Handle<ToolCallRequest>)],
     concurrency: usize,
     hooks: &[Hook],
     notes: Option<&rig_agent::handlers::Handle<Note>>,
@@ -1745,13 +1746,13 @@ async fn hand_drive(program: &Program, resume: Resume) {
             replay.handlers.handle(&key).expect("the context index")
         });
     let tools = tool_handles(&replay);
-    let model: ModelHandle = replay
+    let model: Handle<CompletionRequest> = replay
         .handlers
         .handle(&replay.model_key)
         .expect("the model");
     // The route, registered by the driver as the agent would register it,
     // selected on every turn after the first when the program's hook does.
-    let route: Option<ModelHandle> = program.route.map(|label| {
+    let route: Option<Handle<CompletionRequest>> = program.route.map(|label| {
         let key = replay.route_key(label);
         let replayer = replay
             .replayer(&replay.log, &key)
@@ -1762,7 +1763,7 @@ async fn hand_drive(program: &Program, resume: Resume) {
             .expect("a fresh key");
         replay.handlers.handle(&key).expect("the route")
     });
-    let late_route: Option<ModelHandle> = program.late_route.map(|label| {
+    let late_route: Option<Handle<CompletionRequest>> = program.late_route.map(|label| {
         replay
             .handlers
             .handle(&replay.route_key(label))
@@ -1987,10 +1988,10 @@ async fn hand_drive(program: &Program, resume: Resume) {
                 // as the stack merges them.
                 let mut turn_patch = patch_for_turn(program, turn);
                 if let (Some(context), Some(samples)) = (&context, program.dynamic_context) {
-                    let req = rig_core::vector_store::request::VectorSearchRequest::builder()
-                        .query(query.clone())
-                        .samples(samples as u64)
-                        .build();
+                    let req = rig_core::vector_store::request::VectorSearchRequest::new(
+                        query.clone(),
+                        samples as u64,
+                    );
                     let results = within(context.top_n::<serde_json::Value>(req))
                         .await
                         .expect("the replayer answered the context query");
@@ -2016,7 +2017,7 @@ async fn hand_drive(program: &Program, resume: Resume) {
                 }
                 let definitions = server
                     .snapshot_with_dynamic(&dynamic_tool_ids)
-                    .take_definitions();
+                    .definitions();
                 let prepared = prepare_request(
                     &spec,
                     &model.capabilities(),

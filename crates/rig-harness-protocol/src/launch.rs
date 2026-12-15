@@ -126,30 +126,25 @@ impl Carry {
     /// The state `vars` hold; an unset or empty variable is none. A value
     /// that does not read is an error naming its variable.
     fn read(vars: &BTreeMap<&OsStr, &OsStr>) -> Result<Self, LaunchError> {
-        let text = |name: &'static str| {
-            vars.get(OsStr::new(name))
-                .filter(|value| !value.is_empty())
-                .map(|value| {
-                    value
-                        .to_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| LaunchError::new(name, "it is not UTF-8"))
-                })
-                .transpose()
-        };
-        let session = |name: &'static str| -> Result<Option<SessionId>, LaunchError> {
-            text(name)?
-                .map(|id| id.parse().map_err(|why| LaunchError::new(name, why)))
-                .transpose()
-        };
-        let reason = text(env::START)?
-            .map(|reason| {
-                reason
-                    .parse()
-                    .map_err(|why| LaunchError::new(env::START, why))
-            })
-            .transpose()?;
-        let warned = match text(env::WARNED)?.as_deref() {
+        fn variable<T: std::str::FromStr>(
+            vars: &BTreeMap<&OsStr, &OsStr>,
+            name: &'static str,
+        ) -> Result<Option<T>, LaunchError>
+        where
+            T::Err: fmt::Display,
+        {
+            let Some(value) = vars.get(OsStr::new(name)).filter(|v| !v.is_empty()) else {
+                return Ok(None);
+            };
+            let text = value
+                .to_str()
+                .ok_or_else(|| LaunchError::new(name, "it is not UTF-8"))?;
+            text.parse()
+                .map(Some)
+                .map_err(|why| LaunchError::new(name, why))
+        }
+        let reason = variable(vars, env::START)?;
+        let warned = match variable::<String>(vars, env::WARNED)?.as_deref() {
             None => false,
             Some("1") => true,
             Some(other) => {
@@ -157,51 +152,36 @@ impl Carry {
             }
         };
         Ok(Self {
-            session: session(env::SESSION)?,
-            left: session(env::SWITCHED_FROM)?,
+            session: variable(vars, env::SESSION)?,
+            left: variable(vars, env::SWITCHED_FROM)?,
             reason,
             warned,
-            warnings: text(env::WARNING)?.map_or_else(Vec::new, |text| warnings(&text)),
-            notice: text(env::NOTICE)?,
-            build_failure: text(env::BUILD_FAILURE)?,
+            warnings: variable::<String>(vars, env::WARNING)?
+                .as_deref()
+                .map_or_else(Vec::new, warnings),
+            notice: variable(vars, env::NOTICE)?,
+            build_failure: variable(vars, env::BUILD_FAILURE)?,
         })
     }
 
-    /// Sets each of its present variables on `command` (`bare` already
-    /// removed them all). With `launcher`, includes launcher-only state.
-    fn write(&self, command: &mut Command, launcher: bool) {
-        let warning = (!self.warnings.is_empty()).then(|| warning_text(&self.warnings));
-        let vars = [
+    /// The state common to the agent and the replacing launcher.
+    fn write(&self, command: &mut Command) {
+        if !self.warnings.is_empty() {
+            // A TOML array preserves line breaks within each warning.
+            let warnings: toml_edit::Array = self.warnings.iter().map(String::as_str).collect();
+            command.env(env::WARNING, warnings.to_string());
+        }
+        for (name, value) in [
             (env::SESSION, self.session.as_ref().map(SessionId::as_str)),
-            (
-                env::SWITCHED_FROM,
-                self.left
-                    .as_ref()
-                    .filter(|_| launcher)
-                    .map(SessionId::as_str),
-            ),
             (env::START, self.reason.map(StartReason::as_str)),
-            (env::WARNED, (launcher && self.warned).then_some("1")),
-            (env::WARNING, warning.as_deref()),
             (env::NOTICE, self.notice.as_deref()),
             (env::BUILD_FAILURE, self.build_failure.as_deref()),
-        ];
-        command.envs(
-            vars.into_iter()
-                .filter_map(|(name, value)| Some((name, value?))),
-        );
+        ] {
+            if let Some(value) = value {
+                command.env(name, value);
+            }
+        }
     }
-}
-
-/// The text of [`env::WARNING`] for `warnings`: a TOML array of strings,
-/// so a line break in a warning stays in that warning. Read by
-/// [`warnings`](crate::warnings).
-fn warning_text(warnings: &[String]) -> String {
-    warnings
-        .iter()
-        .map(String::as_str)
-        .collect::<toml_edit::Array>()
-        .to_string()
 }
 
 /// Every variable a [`Launch`] command sets or drops, besides the secrets.
@@ -377,14 +357,22 @@ impl Launch {
         }
     }
 
+    /// State shared by an agent and a replacement launcher.
+    fn carry_to(&self, command: &mut Command, dir: Option<&Path>) {
+        self.paths(command);
+        self.carry.write(command);
+        if let Some(dir) = dir {
+            command.current_dir(dir);
+        }
+    }
+
     /// The agent `agent` says, told [`Self::carry`] but what only a
     /// launcher reads, and given the secrets.
     pub fn agent(&self, agent: &Agent<'_>) -> Command {
         let mut command = self.bare(agent.program);
-        command.args(agent.args);
-        self.paths(&mut command);
-        self.carry.write(&mut command, false);
+        self.carry_to(&mut command, agent.dir);
         command
+            .args(agent.args)
             .env(env::RUN, agent.run.path())
             .env(env::VERSION, agent.version)
             .envs(&self.secrets);
@@ -392,9 +380,6 @@ impl Launch {
             command
                 .env(env::LAUNCHER, &self.launcher)
                 .env(env::LAUNCHER_STAMP, stamp.text());
-        }
-        if let Some(dir) = agent.dir {
-            command.current_dir(dir);
         }
         command
     }
@@ -455,10 +440,12 @@ impl Launch {
     pub fn reexec(&self) -> Command {
         let mut command = self.bare(&self.launcher);
         command.args(&self.args).envs(&self.secrets);
-        self.paths(&mut command);
-        self.carry.write(&mut command, true);
-        if let Some(here) = &self.here {
-            command.current_dir(here);
+        self.carry_to(&mut command, self.here.as_deref());
+        if let Some(left) = &self.carry.left {
+            command.env(env::SWITCHED_FROM, left.as_str());
+        }
+        if self.carry.warned {
+            command.env(env::WARNED, "1");
         }
         command
     }

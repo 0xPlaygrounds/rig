@@ -168,11 +168,15 @@ fn a_registration_keeps_the_family_of_its_key() {
 #[tokio::test]
 async fn a_stream_cut_short_ends_truncated() {
     let handlers = Handlers::default();
+    let mut stream = handlers.dispatch_stream(&HandlerKey::from("cut"), completion(true));
+    // Lookup must see a registration made after the initial yield.
+    {
+        let mut next = tokio_test::task::spawn(stream.next());
+        assert!(next.poll().is_pending());
+        assert!(next.is_woken());
+    }
     handlers.register("cut", Cut).expect("a fresh key");
-    let items: Vec<_> = handlers
-        .dispatch_stream(&HandlerKey::from("cut"), completion(true))
-        .collect()
-        .await;
+    let items: Vec<_> = stream.collect().await;
     assert!(matches!(
         items.as_slice(),
         [Err(report)] if report.kind == rig_core::serve::stream_truncated().kind

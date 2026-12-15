@@ -1,5 +1,4 @@
 use super::*;
-use crate::audio_generation::AudioGenerationRequestBuilder;
 
 fn wire() -> Speech {
     Speech {
@@ -25,7 +24,7 @@ fn body(request: AudioGenerationRequest) -> Value {
 #[test]
 fn a_request_speaks_its_text_in_its_voice() {
     assert_eq!(
-        body(AudioGenerationRequestBuilder::new("Have a wonderful day!", "Kore").build()),
+        body(AudioGenerationRequest::new("Have a wonderful day!", "Kore")),
         json!({
             "model": "gemini-3.8-flash-lite-tts",
             "input": [{"type": "user_input", "content": [
@@ -35,7 +34,7 @@ fn a_request_speaks_its_text_in_its_voice() {
             "generation_config": {"speech_config": [{"voice": "Kore"}]}
         })
     );
-    let unvoiced = body(AudioGenerationRequestBuilder::new("Hi", "").build());
+    let unvoiced = body(AudioGenerationRequest::new("Hi", ""));
     assert!(unvoiced.get("generation_config").is_none(), "{unvoiced}");
 }
 
@@ -93,9 +92,7 @@ fn a_script_sends_its_turns_speakers_and_format() {
 /// The API has no speed, so a request that sets one is refused.
 #[test]
 fn a_speed_is_refused() {
-    let request = AudioGenerationRequestBuilder::new("Hi", "Kore")
-        .speed(1.5)
-        .build();
+    let request = AudioGenerationRequest::new("Hi", "Kore").speed(1.5);
     assert!(wire().encode(request, Mode::Unary).is_err());
 }
 
@@ -108,7 +105,7 @@ fn the_wire_decodes_a_speech_reply_and_its_format() {
     let reply: Value = serde_json::from_str(RECORDED_SPEECH_REPLY).expect("the reply is JSON");
     let response = crate::test_utils::decode_reply(
         &wire(),
-        &AudioGenerationRequestBuilder::new("Hi there!", "Kore").build(),
+        &AudioGenerationRequest::new("Hi there!", "Kore"),
         Mode::Unary,
         [WireFrame::Text(RECORDED_SPEECH_REPLY.to_owned())],
         reply,
@@ -136,7 +133,7 @@ fn a_reply_without_audio_is_an_error() {
     let reply = json!({"id": "v1_x", "status": "failed", "steps": []}).to_string();
     let err = crate::test_utils::decode_reply(
         &wire(),
-        &AudioGenerationRequestBuilder::new("Hi", "Kore").build(),
+        &AudioGenerationRequest::new("Hi", "Kore"),
         Mode::Unary,
         [WireFrame::Text(reply)],
         Value::Null,

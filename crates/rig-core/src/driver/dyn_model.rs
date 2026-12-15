@@ -5,7 +5,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::{Model, Sending, Transport};
+use super::{Exchange, Model, Transport};
 use crate::error::ProviderError;
 use crate::streaming::Streamed;
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
@@ -17,12 +17,8 @@ use crate::wire::{Capabilities, Descriptor, Mode, Operation, Wire};
 pub(crate) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
     fn describe(&self) -> Descriptor<'_>;
 
-    fn open(
-        &self,
-        request: Op::Request,
-        mode: Mode,
-        sending: Sending,
-    ) -> Result<Streamed<Op>, ProviderError>;
+    fn open(&self, request: Op::Request, exchange: Exchange)
+    -> Result<Streamed<Op>, ProviderError>;
 
     fn dry_run(&self, request: Op::Request) -> Result<(), ProviderError>;
 }
@@ -39,10 +35,9 @@ where
     fn open(
         &self,
         request: <W::Op as Operation>::Request,
-        mode: Mode,
-        sending: Sending,
+        exchange: Exchange,
     ) -> Result<Streamed<W::Op>, ProviderError> {
-        Model::open(self, request, mode, sending)
+        Model::open(self, request, exchange)
     }
 
     fn dry_run(&self, request: <W::Op as Operation>::Request) -> Result<(), ProviderError> {
@@ -59,20 +54,17 @@ where
 ///
 /// A model used by one consumer is passed as is; a model shared by several
 /// is erased once and the handle is cloned. A model a handler table serves
-/// is a `ModelHandle` in the agent runtime instead: its calls are
+/// is a `Handle<CompletionRequest>` in the agent runtime instead: its calls are
 /// dispatched, recorded and observed there.
 ///
 /// ```no_run
-/// use rig_core::embeddings::EmbeddingsBuilder;
+/// use rig_core::embeddings::EmbeddingBatch;
 /// use rig_core::vector_store::in_memory_store::InMemoryVectorStore;
 /// use rig_core::{Model, providers::openai::{self, OpenAIConfig}};
 ///
 /// # async fn example(http: rig_core::http_client::DynHttpClient) -> Result<(), Box<dyn std::error::Error>> {
 /// let model = OpenAIConfig::from_env()?.connect(http).embedding(openai::TEXT_EMBEDDING_3_SMALL, None).erase();
-/// let embeddings = EmbeddingsBuilder::new(model.clone())
-///     .documents(["a document".to_owned()])?
-///     .build()
-///     .await?;
+/// let embeddings = EmbeddingBatch::new(["a document".to_owned()])?.embed(model.clone()).await?;
 /// let index = InMemoryVectorStore::from_documents(embeddings).index(model);
 /// # let _ = index;
 /// # Ok(())
@@ -153,31 +145,23 @@ impl<Op: Operation> DynModel<Op> {
         &self,
         request: impl Into<Op::Request>,
     ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
-        self.finished(request.into(), Sending::default())
-    }
-
-    /// The call opens when first polled, as [`Model::call`] does.
-    pub(crate) fn finished(
-        &self,
-        request: Op::Request,
-        sending: Sending,
-    ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
-        let inner = self.inner.clone();
-        async move { inner.open(request, Mode::Unary, sending)?.finish().await }
+        let request = request.into();
+        let model = self.clone();
+        let exchange = Exchange::new(Mode::Unary);
+        async move { model.open(request, exchange)?.finish().await }
     }
 
     /// Open a streamed reply; [`Model::stream`] with the model erased.
     pub fn stream(&self, request: impl Into<Op::Request>) -> Result<Streamed<Op>, ProviderError> {
-        self.opened(request.into(), Sending::default())
+        self.open(request.into(), Exchange::new(Mode::Streaming))
     }
 
-    /// Open a streamed reply, sent as `sending` says.
-    pub(crate) fn opened(
+    pub(crate) fn open(
         &self,
         request: Op::Request,
-        sending: Sending,
+        exchange: Exchange,
     ) -> Result<Streamed<Op>, ProviderError> {
-        self.inner.open(request, Mode::Streaming, sending)
+        self.inner.open(request, exchange)
     }
 }
 

@@ -1,6 +1,6 @@
 use std::fs;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::{
     Ended, MemoryStore, ToolOutputs, app_on, calls, first_agent, log_ended, log_tool_outputs,
     reply, run_until, scratch_dir, scripted_models,
@@ -13,7 +13,7 @@ use super::*;
 fn a_call_is_answered_with_the_count() {
     let dir = scratch_dir(&format!("word-count-{}", std::process::id()));
     fs::write(dir.join("notes.txt"), "one two  three\nfour\n").ok();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls(
             "c1",
             "word_count",

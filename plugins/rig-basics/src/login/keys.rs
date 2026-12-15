@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, ModelStatus, Provide, Transport};
-use rig_core::providers::auth::{FileTokenStore, TokenStore};
+use rig_core::providers::auth::{FileTokenStore, StoreError, TokenStore};
 use rig_core::providers::registry::{ConnectError, ConnectOptions, ProviderId};
 use rig_core::serve::ErasedHandler;
 use rig_ecs::agent::{ActiveTurn, Agent, Notice};
@@ -64,9 +64,6 @@ struct Saved {
     key: String,
 }
 
-/// Why a key could not be saved or removed.
-type StoreError = Box<dyn std::error::Error + Send + Sync>;
-
 impl Keys {
     /// The keys of `home`, in `auth/keys/`.
     pub(crate) fn at(home: &Home) -> Self {
@@ -97,7 +94,7 @@ impl Keys {
         let record = match bevy_tasks::block_on(self.store.load(vendor)) {
             Ok(Some(record)) => record,
             Ok(None) => return Ok(None),
-            Err(why) => return Err(unreadable(&why)),
+            Err(why) => return Err(unreadable(&why.into_inner())),
         };
         // serde's message may quote the file, which holds the key.
         let saved: Saved = serde_json::from_str(&record).map_err(|why| {
@@ -112,17 +109,24 @@ impl Keys {
 
     /// Saves `key` as `vendor`'s, replacing the file whole. One file holds
     /// one key, so no lock is needed: the last save wins.
-    pub(crate) fn save(&self, vendor: &str, key: &str) -> Result<(), StoreError> {
+    pub(crate) fn save(
+        &self,
+        vendor: &str,
+        key: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let record = serde_json::to_string(&Saved {
             key: key.to_owned(),
         })?;
-        bevy_tasks::block_on(self.store.save(vendor, &record))
+        bevy_tasks::block_on(self.store.save(vendor, &record)).map_err(StoreError::into_inner)
     }
 
     /// Removes `vendor`'s key; whether there was one.
-    pub(crate) fn remove(&self, vendor: &str) -> Result<bool, StoreError> {
+    pub(crate) fn remove(
+        &self,
+        vendor: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let had = self.path(vendor).is_file();
-        bevy_tasks::block_on(self.store.delete(vendor))?;
+        bevy_tasks::block_on(self.store.delete(vendor)).map_err(StoreError::into_inner)?;
         Ok(had)
     }
 
@@ -133,19 +137,17 @@ impl Keys {
             Err(why) if why.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             entries => entries?,
         };
-        let paths = entries
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let mut vendors: Vec<String> = paths
-            .iter()
-            .filter_map(|path| {
-                let vendor = path.file_stem()?.to_str()?;
-                let json = path
-                    .extension()
-                    .is_some_and(|extension| extension == "json");
-                json.then(|| vendor.to_owned())
-            })
-            .collect();
+        let mut vendors = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && let Some(vendor) = path.file_stem().and_then(|stem| stem.to_str())
+            {
+                vendors.push(vendor.to_owned());
+            }
+        }
         vendors.sort();
         Ok(vendors)
     }
@@ -309,7 +311,8 @@ fn save_typed_key(
     entries: Query<&KeyEntry>,
     keys: Res<Keys>,
     mut models: ResMut<Models>,
-    agents: KeyAgents<'_, '_>,
+    agents: Query<(Has<Connection>, Option<&ModelChoice>), With<Agent>>,
+    idle: Query<(Entity, &Connection), (With<Agent>, Without<ActiveTurn>)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -337,7 +340,7 @@ fn save_typed_key(
         return;
     }
     provide(&mut models.0, vendor, &keys);
-    reconnect(vendor, &agents, &mut commands);
+    reconnect(vendor, &idle, &mut commands);
     notices.write(Notice::info(
         agent,
         format!(
@@ -346,7 +349,7 @@ fn save_typed_key(
             key_envs(vendor)
         ),
     ));
-    let Ok((_, connected, choice, _)) = agents.get(agent) else {
+    let Ok((connected, choice)) = agents.get(agent) else {
         return;
     };
     let catalog = models.0.catalog();
@@ -354,7 +357,7 @@ fn save_typed_key(
         let found = catalog.resolve(&choice.0);
         found.is_ok_and(|found| found.spec.provider.vendor() == vendor)
     });
-    if connected.is_none() && !chose_vendor {
+    if !connected && !chose_vendor {
         commands.queue(run_chosen(agent, "model"));
     }
 }
@@ -374,7 +377,7 @@ fn remove_key(
     remove: On<RemoveKey>,
     keys: Res<Keys>,
     mut models: ResMut<Models>,
-    agents: KeyAgents<'_, '_>,
+    idle: Query<(Entity, &Connection), (With<Agent>, Without<ActiveTurn>)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -382,7 +385,7 @@ fn remove_key(
     notices.write(match keys.remove(vendor) {
         Ok(true) => {
             models.set_changed();
-            reconnect(vendor, &agents, &mut commands);
+            reconnect(vendor, &idle, &mut commands);
             Notice::info(
                 agent,
                 format!("Removed the API key for {vendor}. Environment variables are unchanged."),
@@ -402,26 +405,16 @@ fn remove_key(
     });
 }
 
-/// The agents a saved or removed key may reconnect.
-type KeyAgents<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        Option<&'static Connection>,
-        Option<&'static ModelChoice>,
-        Has<ActiveTurn>,
-    ),
-    With<Agent>,
->;
-
 /// Drops the connections of the idle agents on `vendor`'s models, which
 /// the kernel connects again once [`Models`] changed, with the key now
 /// saved or none.
-fn reconnect(vendor: &str, agents: &KeyAgents<'_, '_>, commands: &mut Commands) {
-    for (agent, connection, _, busy) in agents {
-        if !busy && connection.is_some_and(|connection| connection.spec.provider.vendor() == vendor)
-        {
+fn reconnect(
+    vendor: &str,
+    idle: &Query<(Entity, &Connection), (With<Agent>, Without<ActiveTurn>)>,
+    commands: &mut Commands,
+) {
+    for (agent, connection) in idle {
+        if connection.spec.provider.vendor() == vendor {
             commands.entity(agent).remove::<Connection>();
         }
     }

@@ -833,12 +833,10 @@ fn vector_search(bencher: divan::Bencher, how: &str) {
         FixedEmbedding(Arc::new(vector(7_777))),
     );
     let index = InMemoryVectorStore::from_documents(documents).index(model);
-    let request = VectorSearchRequest::builder()
-        .query("the query")
-        .samples(10);
+    let request = VectorSearchRequest::new("the query", 10);
     let request = match how {
-        "filtered" => request.filter(Filter::eq("kind", json!(1))).build(),
-        _ => request.build(),
+        "filtered" => request.with_filter(Filter::eq("kind", json!(1))),
+        _ => request,
     };
     let search = || futures::executor::block_on(index.top_n_ids(request.clone()));
     let found = or_exit(search(), "the search");
@@ -1087,20 +1085,18 @@ fn cohere_cited_reply(unicode: bool, count: usize) -> serde_json::Value {
 }
 #[divan::bench(args = ["ascii", "unicode"])]
 fn cohere_citations_120(bencher: divan::Bencher, kind: &str) {
-    type NativeFrame = <rig_core::providers::cohere::NativeChat as rig_core::wire::Wire>::Frame;
-    let wire = rig_core::providers::cohere::NativeChat::new(
+    use rig_core::providers::cohere::NativeChat;
+    use rig_core::wire::Wire;
+    let wire = NativeChat::new(
         rig_core::providers::cohere::CohereConfig::new("bench"),
         "command-a-03-2025",
     );
     let raw = cohere_cited_reply(kind == "unicode", 120)
         .to_string()
         .into_bytes();
+    let frame = || <NativeChat as Wire>::Frame::from_bytes(raw.clone());
     let expected = or_exit(
-        rig_core::test_utils::history::decode(
-            &wire,
-            rig_core::wire::Mode::Unary,
-            [NativeFrame::from_bytes(raw.clone())],
-        ),
+        rig_core::test_utils::history::decode(&wire, rig_core::wire::Mode::Unary, [frame()]),
         "decode cited cohere reply",
     );
     let cited = expected
@@ -1114,13 +1110,11 @@ fn cohere_citations_120(bencher: divan::Bencher, kind: &str) {
     ensure(cited == 120, || {
         format!("{kind}: expected 120 citations, got {cited}")
     });
-    bencher
-        .with_inputs(|| NativeFrame::from_bytes(raw.clone()))
-        .bench_local_values(|frame| {
-            let reply = or_exit(
-                rig_core::test_utils::history::decode(&wire, rig_core::wire::Mode::Unary, [frame]),
-                "decode",
-            );
-            reply.choice.len()
-        });
+    bencher.with_inputs(frame).bench_local_values(|frame| {
+        let reply = or_exit(
+            rig_core::test_utils::history::decode(&wire, rig_core::wire::Mode::Unary, [frame]),
+            "decode",
+        );
+        reply.choice.len()
+    });
 }

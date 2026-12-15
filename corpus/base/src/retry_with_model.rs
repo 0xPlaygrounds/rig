@@ -241,20 +241,10 @@ fn author() -> Author {
     Author::plugin("retry-with-model")
 }
 
-type Agents<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static mut Conversation,
-        &'static mut Alternatives,
-        Has<ActiveTurn>,
-    ),
->;
-
 /// `/retry-with [--force] <vendor/model>`.
 fn retry_with(
     In(args): In<CommandArgs>,
-    mut agents: Agents,
+    mut agents: Query<(&mut Conversation, &mut Alternatives, Has<ActiveTurn>)>,
     models: Res<Models>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -353,7 +343,11 @@ fn alternatives(
 
 /// `/pick N`: the conversation takes alternative N, which takes the
 /// answer it replaces.
-fn pick(In(args): In<CommandArgs>, mut agents: Agents, mut notices: MessageWriter<Notice>) {
+fn pick(
+    In(args): In<CommandArgs>,
+    mut agents: Query<(&mut Conversation, &mut Alternatives, Has<ActiveTurn>)>,
+    mut notices: MessageWriter<Notice>,
+) {
     let agent = args.agent;
     let Ok((mut conversation, mut alternatives, busy)) = agents.get_mut(agent) else {
         return;

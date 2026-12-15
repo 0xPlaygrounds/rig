@@ -310,18 +310,22 @@ fn status_text(activity: &Activity) -> String {
     }
 }
 
-type AgentItem<'a> = (
-    Entity,
-    &'a Name,
-    &'a AgentId,
-    &'a Activity,
-    Has<SpawnedBy>,
-    Option<&'a Spawned>,
-);
-
 /// Keeps the agent list.
 fn list_agents(
-    (agents, main): (Query<AgentItem, With<Agent>>, MainAgentQuery),
+    (agents, main): (
+        Query<
+            (
+                Entity,
+                &Name,
+                &AgentId,
+                &Activity,
+                Has<SpawnedBy>,
+                Option<&Spawned>,
+            ),
+            With<Agent>,
+        >,
+        MainAgentQuery,
+    ),
     mut list: ResMut<GuiAgents>,
 ) {
     let main = main_agent(&main);
