@@ -1,0 +1,90 @@
+//! Allocations requested on one current-thread executor, not live memory or elapsed time.
+use anyhow::{Result, ensure};
+use rig_agent::{AgentBuilder, AgentRun, test_utils::MockAddTool};
+use rig_core::{
+    Model,
+    message::{AssistantContent, ToolCall, ToolFunction, ToolName},
+    test_utils::MockTurn,
+};
+use serde_json::json;
+
+thread_local!(static ALLOCATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// The system allocator, adding up the bytes each thread asks of it.
+struct Counted;
+
+#[global_allocator]
+static COUNTED: Counted = Counted;
+
+// SAFETY: both calls are the system allocator's, with the caller's layout.
+unsafe impl std::alloc::GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let _ = ALLOCATED.try_with(|bytes| bytes.set(bytes.get().saturating_add(layout.size())));
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, block: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(block, layout) }
+    }
+}
+
+async fn sample(bytes: usize, count: usize, resume: bool, ordered: bool) -> Result<usize> {
+    let text = "x".repeat(bytes);
+    let name = ToolName::new("add")?;
+    let mut script = Vec::new();
+    if count > 0 {
+        script.push(MockTurn::from_contents((0..count).map(|index| {
+            AssistantContent::ToolCall(ToolCall::from_wire(
+                format!("id-{index}"),
+                ToolFunction::new(name.clone(), json!({"x":index,"y":1})),
+            ))
+        })));
+    }
+    script.push(MockTurn::text(&text));
+    let model = Model::from_turns(script);
+    let agent = AgentBuilder::new(model.clone())
+        .tool(MockAddTool)
+        .max_turns(2)
+        .build();
+    let drive = if resume {
+        agent.resume(AgentRun::new(text.clone()).max_turns(2))
+    } else {
+        agent.prompt(text.clone())
+    }
+    .tool_concurrency(4)
+    .ordered_by_footprint(ordered);
+    let before = ALLOCATED.get();
+    let reply = drive.await?;
+    let allocated = ALLOCATED.get() - before;
+    ensure!(reply.output() == text);
+    ensure!(model.request_count() == if count == 0 { 1 } else { 2 });
+    ensure!(reply.completion_calls.len() == model.request_count());
+    ensure!(
+        reply
+            .messages
+            .iter()
+            .map(|m| m.results().count())
+            .sum::<usize>()
+            == count
+    );
+    Ok(allocated)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn matched_requests() -> Result<()> {
+    for (bytes, count, ordered) in [
+        (32, 0, false),
+        (65536, 0, false),
+        (32, 1, false),
+        (32, 64, false),
+        (32, 64, true),
+    ] {
+        for resume in [false, true] {
+            sample(bytes, count, resume, ordered).await?;
+            for trial in 0..3 {
+                let cost = sample(bytes, count, resume, ordered).await?;
+                println!("alloc {bytes} {count} {ordered} {resume} {trial} {cost}");
+            }
+        }
+    }
+    Ok(())
+}

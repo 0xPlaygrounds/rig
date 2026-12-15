@@ -62,6 +62,8 @@ jobs:
           cargo test --locked --no-fail-fast -p rig-core --features kit,test-utils --test voice --test duplex --test relay_probe --test observe --test temporal --test vector-head -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/core.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test application --test veto 2>&1 | tee "$RUNNER_TEMP/out/agent.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-harness-test-support --no-default-features --test plugin 2>&1 | tee "$RUNNER_TEMP/out/plugin.log" || fail=1
+          cp "$src/alloc.rs.in" crates/rig-agent/tests/alloc.rs
+          cargo test --locked -p rig-agent --features derive,test-utils --test alloc -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/alloc.log" || fail=1
           dest=crates/rig-agent/tests/validation
           mkdir "$dest"
           cp "$src/validation/main.rs.in" "$dest/main.rs"
@@ -79,7 +81,8 @@ jobs:
             cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test "held_$exercise" -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/$exercise.log" || fail=1
           done
           cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test integration model_chat:: 2>&1 | tee "$RUNNER_TEMP/out/model-chat.log" || fail=1
-          for suite in pairing model-chat; do
+          cargo test --locked -p rig-ecs --lib caller::tests:: 2>&1 | tee "$RUNNER_TEMP/out/caller.log" || fail=1
+          for suite in pairing model-chat caller; do
             grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/out/$suite.log" || fail=1
           done
           exit "$fail"

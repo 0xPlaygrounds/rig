@@ -67,6 +67,33 @@ fn receipt(answers: &[Order]) -> Result<Message> {
     })
 }
 
+fn check_batch(messages: &[Arc<Message>], orders: &[Order], expected: &Message) -> Result<()> {
+    let [assistant, results] = messages else {
+        bail!("expected one batch and one receipt")
+    };
+    let Message::Assistant(batch) = assistant.as_ref() else {
+        bail!("missing assistant batch")
+    };
+    ensure!(batch.content.len() == orders.len());
+    for (item, &(id, page)) in batch.content.iter().zip(orders) {
+        let AssistantContent::ToolCall(call) = item else {
+            bail!("missing call for {page}")
+        };
+        ensure!(
+            call.id == CallId::from_wire(id),
+            "{page}: expected {id}, got {}",
+            call.id
+        );
+        ensure!(call.function.name.as_str() == "print");
+        ensure!(call.function.arguments_value() == json!({"page":page}));
+    }
+    ensure!(
+        results.as_ref() == expected,
+        "receipt {results:?}, expected {expected:?}"
+    );
+    Ok(())
+}
+
 fn check_cost(state: &State, model: &Script, calls: usize, tokens: u64) -> Result<()> {
     ensure!(
         model.request_count() == calls,
@@ -150,32 +177,30 @@ async fn queue_restarts_redelivery_and_reused_ids() -> Result<()> {
     ensure!(first.chat_history == [Arc::new(Message::user(PROMPT))]);
     let first_receipt = receipt(&[("z", "tray 3"), ("a", "tray 2"), ("m", "tray 1")])?;
     let second_receipt = receipt(&[("z", "bin B"), ("a", "bin A")])?;
+    let [prompt, batches @ .., _final_answer] = state.messages() else {
+        bail!("missing stored conversation")
+    };
+    ensure!(prompt.as_ref() == &Message::user(PROMPT));
+    ensure!(batches.len() == 4);
+    let (stored_first, stored_second) = batches.split_at(2);
+    check_batch(stored_first, &FIRST, &first_receipt)?;
+    check_batch(stored_second, &SECOND, &second_receipt)?;
+
+    // Replay replaces colliding one-character ids with the first free counters,
+    // rewriting the matching results without changing the stored conversation.
+    let projected = [("1", "invoice"), ("2", "label")];
+    let projected_receipt = receipt(&[("1", "bin B"), ("2", "bin A")])?;
     for (before, after, orders, expected) in [
-        (first, second, FIRST.as_slice(), first_receipt),
-        (second, third, SECOND.as_slice(), second_receipt),
+        (first, second, FIRST.as_slice(), &first_receipt),
+        (second, third, projected.as_slice(), &projected_receipt),
     ] {
-        let Some([assistant, results]) = after
+        let Some(new_batch) = after
             .chat_history
             .strip_prefix(before.chat_history.as_slice())
         else {
-            bail!("expected one new batch and one receipt")
+            bail!("outbound history lost its prefix")
         };
-        let Message::Assistant(batch) = assistant.as_ref() else {
-            bail!("missing assistant batch")
-        };
-        ensure!(batch.content.len() == orders.len());
-        for (item, &(id, page)) in batch.content.iter().zip(orders) {
-            let AssistantContent::ToolCall(call) = item else {
-                bail!("missing call for {page}")
-            };
-            ensure!(call.id == CallId::from_wire(id));
-            ensure!(call.function.name.as_str() == "print");
-            ensure!(call.function.arguments_value() == json!({"page":page}));
-        }
-        ensure!(
-            results.as_ref() == &expected,
-            "receipt {results:?}, expected {expected:?}"
-        );
+        check_batch(new_batch, orders, expected)?;
     }
     Ok(())
 }
