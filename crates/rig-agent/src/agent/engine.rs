@@ -363,7 +363,10 @@ pub(super) fn drive_agent(
                                             if cut {
                                                 assembler.keep_pending_cut_off()
                                             } else {
-                                                let partial = assembler.partial_turn(&partial);
+                                                let partial = assembler.partial_with_buffered(
+                                                    &partial,
+                                                    ahead.iter().flatten().filter_map(|item| item.as_ref().ok()),
+                                                );
                                                 let action = if has_hooks {
                                                     let context = run.streamed_invalid_tool_call_context(&partial, &invalid);
                                                     hooks.on_invalid_tool_call(&hook_ctx, &context).await

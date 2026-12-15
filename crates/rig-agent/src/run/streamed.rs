@@ -465,9 +465,26 @@ impl StreamedTurnAssembler {
         &self,
         partial: &rig_core::completion::CompletionResponse,
     ) -> PartialStreamedTurn {
+        self.partial_with_buffered(partial, std::iter::empty())
+    }
+
+    pub(crate) fn partial_with_buffered<'a>(
+        &'a self,
+        partial: &rig_core::completion::CompletionResponse,
+        buffered: impl Iterator<Item = &'a Item<StreamEvent>>,
+    ) -> PartialStreamedTurn {
+        // Lookahead has already folded these calls into the response. Reserve
+        // their occurrences without publishing them in the rejected turn.
+        let unseen = buffered.filter_map(|item| match item {
+            Item::Event(StreamEvent::End {
+                part,
+                content: AssistantContent::ToolCall(call),
+            }) => Some((*part, call)),
+            _ => None,
+        });
         PartialStreamedTurn {
             head: partial.continued(Vec::new()),
-            content: self.resolved(&partial.choice),
+            content: self.resolved(&partial.choice, unseen),
             pending_tool_calls: self
                 .ended_calls
                 .iter()
@@ -482,7 +499,7 @@ impl StreamedTurnAssembler {
     /// left out and the ones it repaired renamed. Calls sharing an id must
     /// occur in part order within that id.
     pub fn finish(self, response: &rig_core::completion::CompletionResponse) -> StreamedTurn {
-        let choice = self.resolved(&response.choice);
+        let choice = self.resolved(&response.choice, std::iter::empty());
         // An ignored call shifts positions, so mark them in the resolved choice.
         let cuts: Vec<_> = response.cut_off_calls().collect();
         let cut_off = choice
@@ -503,7 +520,11 @@ impl StreamedTurnAssembler {
 
     /// A wire can reorder the choice, but issues distinct ids. A replay
     /// may repeat an id, in which case its occurrences follow part order.
-    fn resolved(&self, choice: &[AssistantContent]) -> Vec<AssistantContent> {
+    fn resolved<'a>(
+        &'a self,
+        choice: &[AssistantContent],
+        unseen: impl Iterator<Item = (Part, &'a ToolCall)>,
+    ) -> Vec<AssistantContent> {
         let pending = self
             .pending_invalid
             .as_ref()
@@ -513,6 +534,7 @@ impl StreamedTurnAssembler {
             .iter()
             .map(|ended| (ended.part, &ended.call, ended.ignored))
             .chain(pending)
+            .chain(unseen.map(|(part, call)| (part, call, true)))
             .collect();
         ended
             .make_contiguous()
