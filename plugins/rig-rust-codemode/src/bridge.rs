@@ -19,7 +19,7 @@ use futures::channel::oneshot;
 use futures::future::{Either, Shared, select};
 use rig_core::tool::ToolResult;
 use rig_ecs::agent::AgentId;
-use rig_ecs::caller::{AgentCaller, CallerError};
+use rig_ecs::caller::AgentCaller;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -50,10 +50,36 @@ struct Open {
     calls: Mutex<Calls>,
 }
 
+/// What the host observed by the time admission closed. No arguments or replies.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Attempts {
+    submitted: usize,
+    succeeded: usize,
+    unsuccessful: usize,
+}
+
+impl Attempts {
+    pub(super) fn failure_note(self) -> String {
+        let Self {
+            submitted,
+            succeeded,
+            unsuccessful,
+        } = self;
+        if submitted == 0 {
+            return String::new();
+        }
+        let unconfirmed = submitted - succeeded - unsuccessful;
+        format!(
+            "Rig tool requests attempted: {submitted}. Host results: {succeeded} successful, \
+            {unsuccessful} unsuccessful, {unconfirmed} unconfirmed. Check effects before retrying.\n"
+        )
+    }
+}
+
 /// The connections of the calls not yet answered, so the end closes what
 /// one still reads or writes. A call takes its own out when it is done.
 struct Calls {
-    requests: usize,
+    attempts: Attempts,
     /// Taking the sender closes admission and wakes every waiting call.
     cancel: Option<oneshot::Sender<()>>,
     streams: HashMap<RawFd, Arc<UnixStream>>,
@@ -97,7 +123,7 @@ impl Bridge {
             agent,
             cancelled: cancelled.shared(),
             calls: Mutex::new(Calls {
-                requests: 0,
+                attempts: Attempts::default(),
                 cancel: Some(cancel),
                 streams: HashMap::new(),
             }),
@@ -119,10 +145,10 @@ impl Bridge {
     }
 
     /// Stop accepting tool requests and count attempts, including calls without a reply.
-    pub(crate) fn close(&self) -> usize {
+    pub(super) fn close(&self) -> Attempts {
         let mut calls = self.open.calls();
         drop(calls.cancel.take());
-        calls.requests
+        calls.attempts
     }
 
     /// The socket the program connects to.
@@ -215,24 +241,31 @@ impl Open {
         if calls.cancel.is_none() {
             return (false, ENDED.to_owned());
         }
-        calls.requests += 1;
+        calls.attempts.submitted += 1;
         let answered = call.as_mut().now_or_never();
         drop(calls);
-        if let Some(answered) = answered {
-            return reply_of(answered);
-        }
-        match futures::executor::block_on(select(call, self.cancelled.clone())) {
-            Either::Left((answered, _)) => reply_of(answered),
-            Either::Right(_) => (false, ENDED.to_owned()),
+        let answered = match answered {
+            Some(answer) => answer,
+            None => match futures::executor::block_on(select(call, self.cancelled.clone())) {
+                Either::Left((answer, _)) => answer,
+                Either::Right(_) => return (false, ENDED.to_owned()),
+            },
+        };
+        match answered {
+            Ok(result) => (self.record(&result), result.output().render()),
+            Err(error) => (false, error.to_string()),
         }
     }
-}
 
-/// Whether a call succeeded, and its text.
-fn reply_of(answered: Result<ToolResult, CallerError>) -> (bool, String) {
-    match answered {
-        Ok(result) => (result.is_success(), result.output().render()),
-        Err(error) => (false, error.to_string()),
+    fn record(&self, result: &ToolResult) -> bool {
+        let success = result.is_success();
+        let mut calls = self.calls();
+        if success {
+            calls.attempts.succeeded += 1;
+        } else {
+            calls.attempts.unsuccessful += 1;
+        }
+        success
     }
 }
 

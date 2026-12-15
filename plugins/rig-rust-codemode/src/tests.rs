@@ -255,6 +255,7 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         agent,
         json!({"code": r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
             rig_host::call_tool("echo", rig_host::json!({"text":"private argument"}))?;
+            assert!(rig_host::call_tool("run_js", rig_host::json!({})).is_err());
             println!("before");
             Err("main failed".into())
         }"#}),
@@ -264,7 +265,11 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         "{text}"
     );
     assert!(text.contains("[exit code 1]"), "{text}");
-    assert!(text.contains("requests attempted: 1"), "{text}");
+    assert!(text.contains("requests attempted: 2"), "{text}");
+    assert!(
+        text.contains("1 successful, 1 unsuccessful, 0 unconfirmed"),
+        "{text}"
+    );
     assert!(!text.contains("private argument"), "{text}");
 
     // A program that does not build answers with cargo's errors.

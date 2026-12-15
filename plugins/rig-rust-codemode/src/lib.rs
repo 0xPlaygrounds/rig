@@ -200,7 +200,7 @@ async fn run(
     };
     let argv = argv.into_iter().map(OsString::from).collect();
     let ran = shell.run_program(program, argv, stdin, timeout).await;
-    let requests = bridge.as_ref().map_or(0, Bridge::close);
+    let attempts = bridge.as_ref().map(Bridge::close);
     match ran {
         Ok(ran) => {
             output.push_str(&ran.output);
@@ -210,13 +210,8 @@ async fn run(
         }
         Err(error) => output.push_str(&format!("Could not run the program: {error}")),
     }
-    if requests > 0 {
-        output.insert_str(
-            0,
-            &format!(
-                "Rig tool requests attempted: {requests}. Check their effects before retrying.\n"
-            ),
-        );
+    if let Some(attempts) = attempts {
+        output.insert_str(0, &attempts.failure_note());
     }
     failure(output)
 }

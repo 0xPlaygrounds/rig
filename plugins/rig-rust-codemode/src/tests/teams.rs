@@ -148,8 +148,11 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
         use rig_host::Worker;
         let blind = Worker { model: Some("claude-code/primary"), tools: Some(&[]), ..Worker::default() };
         let normal = Worker { model: Some("muse/other"), ..Worker::default() };
-        let invalid = Worker { tools: Some(&["not_a_registered_tool"]), ..normal };
-        assert!(matches!(invalid.delegate("Invalid grant", "Do not run."), Err(rig_host::ToolError::Failed(_))));
+        for denied in ["not_a_registered_tool", "withheld"] {
+            let tools = [denied];
+            let invalid = Worker { tools: Some(&tools), ..normal };
+            assert!(matches!(invalid.delegate("Invalid grant", "Do not run."), Err(rig_host::ToolError::Failed(_))));
+        }
         let [left, right] = rig_host::parallel([
             (blind, "left", "Compare."),
             (normal, "right", "Review."),
@@ -181,10 +184,16 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
         ))
         .add_plugins((AgentPlugin, SessionLogPlugin, RustCodeModePlugin))
         .add_open_tool("echo", "Echo text.", ToolOptions::default(), echo)
+        .add_open_tool("withheld", "Unavailable to this parent.", ToolOptions::default(), echo)
         .init_resource::<ToolOutputs>()
         .add_observer(log_tool_outputs);
     rig_harness::load::<SubagentsPlugin>(&mut app, "rig-basics", "path plugins/rig-basics");
-    let agent = spawn_root(app.world_mut(), ModelChoice("codex/parent".into())).id();
+    let access = ToolAccess::only([RUN_RUST, "task", "echo"]);
+    let agent = spawn_root(
+        app.world_mut(),
+        (ModelChoice("codex/parent".into()), access),
+    )
+    .id();
     app.finish();
     app.update();
     app.world_mut()
@@ -207,13 +216,7 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
             .flat_map(|request| &request.tools)
             .map(|tool| tool.name.as_str())
             .collect();
-        assert_eq!(tools.contains(&"echo"), has_echo, "{tools:?}");
-        assert!(
-            tools
-                .iter()
-                .all(|name| matches!(*name, "echo" | "message" | "wait")),
-            "{tools:?}"
-        );
+        assert_eq!(tools, if has_echo { vec!["echo"] } else { vec![] });
     }
     let _ = std::fs::remove_dir_all(root);
 }

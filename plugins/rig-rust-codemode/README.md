@@ -94,9 +94,11 @@ Inline builds read Cargo JSON and show compiler diagnostics, including
 warnings, before the program's interleaved stdout, stderr and exit status.
 Direct `cargo` commands keep their own output format. An exit code other
 than 0 fails the call. If an inline program fails after contacting Rig, the
-failure shows how many tool requests it attempted, including refused and
-unfinished requests. Check for partial effects before retrying. Native Rust
-operations outside the tool bridge are not counted.
+failure counts attempted requests and host results: successful, unsuccessful
+(including refusals), or unconfirmed when the bridge closed. These counts
+cannot establish which side effects committed or which replies reached the
+guest. Check before retrying. Native operations outside the bridge are not
+counted.
 
 Inline builds happen under `RIG_HOME/cache/rust-codemode`, in one target directory
 shared across calls for dependency reuse; cargo runs from the working
