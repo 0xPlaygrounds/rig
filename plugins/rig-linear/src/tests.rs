@@ -2228,22 +2228,21 @@ fn state_updates(linear: &StandIn) -> Vec<Value> {
 }
 
 #[test]
-fn done_moves_the_issue_to_the_pull_request_state_only_after_a_pull_request_was_opened() {
+fn done_moves_the_issue_to_the_pull_request_state_only_after_a_ready_pull_request_was_opened() {
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return;
     };
     let states = "done_state = \"Diagnostic Done\"\npull_request_state = \"In Review\"\n";
-    for (opens_pull_request, expected) in [(true, "state-review"), (false, "state-diagnostic")] {
+    for (command, expected) in [
+        ("gh pr create --fill", "state-review"),
+        ("gh pr create --draft --fill", "state-diagnostic"),
+        ("gh pr list", "state-diagnostic"),
+    ] {
         let linear = StandIn::start();
         let mut app = active_app(&linear.url, states, &runtime);
         wait_until_started(&mut app);
         let Some(main) = main_agent_of(&mut app) else {
             return;
-        };
-        let command = if opens_pull_request {
-            "gh pr create --fill"
-        } else {
-            "gh pr list"
         };
         recorded(
             &mut app,
@@ -2267,10 +2266,6 @@ fn done_moves_the_issue_to_the_pull_request_state_only_after_a_pull_request_was_
         );
         app.world_mut().write_message(AppExit::Success);
         app.update();
-        assert_eq!(
-            state_updates(&linear),
-            vec![json!(expected)],
-            "opens a pull request: {opens_pull_request}"
-        );
+        assert_eq!(state_updates(&linear), vec![json!(expected)], "{command}");
     }
 }

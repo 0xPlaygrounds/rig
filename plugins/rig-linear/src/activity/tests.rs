@@ -151,3 +151,25 @@ fn ephemerality_and_outcome_per_activity() {
         assert_eq!((activity.ephemeral(), activity.outcome()), expected);
     }
 }
+
+#[test]
+fn opens_draft_reads_only_the_draft_flags_of_gh_pr_create() {
+    for draft in [
+        "gh pr create --draft --fill",
+        "gh pr create -d --fill",
+        "git push && gh pr create --base main --draft=true",
+        "gh pr create --title 'Fix' \\\n  --draft",
+    ] {
+        assert!(opens_draft(draft), "{draft}");
+    }
+    for ready in [
+        "gh pr create --fill",
+        "gh pr create --draft=false --fill",
+        "gh pr create --title \"Add --draft support\" --fill",
+        "gh pr create --fill; gh pr list --draft",
+        "gh pr ready --draft",
+        "gh pr create --body-file draft.md",
+    ] {
+        assert!(!opens_draft(ready), "{ready}");
+    }
+}

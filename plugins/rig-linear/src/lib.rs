@@ -41,7 +41,7 @@ pub use rig_basics::external_session::{
     SessionLink, SessionPlan,
 };
 
-use crate::activity::{Activity, Call, Redactor, Reply, head, pull_request};
+use crate::activity::{Activity, Call, Redactor, Reply, head, opens_draft, pull_request};
 use crate::api::{Credentials, Started};
 use crate::plan::Plan;
 use crate::send::{Config, InitialPlan, Job, Listen, Target, Told};
@@ -102,7 +102,7 @@ pub const NEEDS_INPUT_STATE_ENV: &str = "RIG_LINEAR_NEEDS_INPUT_STATE";
 pub const DONE_STATE_ENV: &str = "RIG_LINEAR_DONE_STATE";
 
 /// Variable naming the workflow state to transition into when reporting `done`
-/// after the run opened a pull request (e.g. `"In Review"`).
+/// after the run opened a pull request that is not a draft (e.g. `"In Review"`).
 pub const PULL_REQUEST_STATE_ENV: &str = "RIG_LINEAR_PULL_REQUEST_STATE";
 
 /// Comma-separated list of workflow state names that automated claim, resume,
@@ -208,7 +208,8 @@ pub struct LinearSettings {
     /// Workflow state name to transition into on `done` (e.g. `"Triaged"`).
     pub done_state: Option<String>,
     /// Workflow state name to transition into on `done` when a `gh pr create`
-    /// in the run printed its pull request (e.g. `"In Review"`), instead of
+    /// in the run printed a pull request it did not open as a draft (e.g.
+    /// `"In Review"`), instead of
     /// `done_state` (overridden by [`PULL_REQUEST_STATE_ENV`]).
     pub pull_request_state: Option<String>,
     /// Workflow state names that automated claim, resume, and outcome
@@ -323,7 +324,8 @@ struct Linear {
     done_state: Option<String>,
     /// Workflow state name on `done` once the run opened a pull request.
     pull_request_state: Option<String>,
-    /// Whether a `gh pr create` in the run printed its pull request.
+    /// Whether a `gh pr create` in the run printed a pull request it did not
+    /// open as a draft.
     opened_pull_request: bool,
     /// Pre-fetched, redacted, immutable `<issue>` section rendered at session start.
     issue_section: Option<String>,
@@ -445,11 +447,10 @@ impl Linear {
                 }
                 let call = Call::new(name, args, outcome, record.published.as_ref());
                 if name == "shell"
-                    && let Some(link) = call
-                        .arg("command")
-                        .and_then(|command| pull_request(command, call.output()))
+                    && let Some(command) = call.arg("command")
+                    && let Some(link) = pull_request(command, call.output())
                 {
-                    self.opened_pull_request = true;
+                    self.opened_pull_request |= !opens_draft(command);
                     commands.spawn(link);
                 }
                 if !show {

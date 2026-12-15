@@ -398,6 +398,41 @@ pub(crate) fn pull_request(command: &str, output: &str) -> Option<SessionLink> {
         .last()
 }
 
+/// Whether the `gh pr create` in `command` opens a draft (`--draft`,
+/// `--draft=true` or `-d`). Quoted words and later commands do not count.
+pub(crate) fn opens_draft(command: &str) -> bool {
+    let Some(at) = command.find("gh pr create") else {
+        return false;
+    };
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for c in command.get(at..).unwrap_or_default().chars() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (Some(_), _) => word.push(c),
+            (None, c) if escaped => {
+                escaped = false;
+                if c == '\n' {
+                    words.push(std::mem::take(&mut word));
+                } else {
+                    word.push(c);
+                }
+            }
+            (None, '\\') => escaped = true,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, ';' | '&' | '|' | '\n') => break,
+            (None, c) if c.is_whitespace() => words.push(std::mem::take(&mut word)),
+            (None, c) => word.push(c),
+        }
+    }
+    words.push(word);
+    words
+        .iter()
+        .any(|word| matches!(word.as_str(), "--draft" | "--draft=true" | "-d"))
+}
+
 /// Whether `part` reads as a GitHub owner or repository name.
 fn is_name(part: &str) -> bool {
     !part.is_empty()
