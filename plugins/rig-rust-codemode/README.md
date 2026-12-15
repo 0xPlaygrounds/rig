@@ -143,6 +143,29 @@ model, a tool other than `task`, or a borrowed report. It runs one thread
 per item in a small fixed array and returns one `Result` per input in order.
 `delegate_all` uses this same operation for pairs of descriptions and prompts.
 
+`Worker` combines model choice, effort and tool grants with either a plain
+answer (`delegate`) or a linkable `Report` (`report`). Omitting `tools` uses
+host defaults. `Some(&[])` requests no tools beyond the implicit `message`
+and `wait` when available. Requests cannot widen the parent grant.
+
+```rust,ignore
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let reviewer = rig_host::Worker { tools: Some(&["read"]), ..Default::default() };
+    let evidence = reviewer.report("Read contract", "What does README.md promise?", &[])?;
+    let judge = rig_host::Worker { tools: Some(&[]), ..Default::default() };
+    let question = format!("Which promise is ambiguous?\n{}", evidence.text);
+    let decision = judge.report("Check wording", &question, &[&evidence])?;
+    println!("{}", decision.text);
+    Ok(())
+}
+```
+
+The input slice declares links. The prompt determines which text is sent.
+Set `model: Some("vendor/model")` to request a catalog model. When comparing
+models, check the recorded provider requests or per-agent usage: a configured
+quota fallback can change the answering model. A report alone cannot verify
+routing. Saved workflows have a separate, read-only worker interface.
+
 Delegations use `task` with `join: true`. The worker has its own conversation.
 Use self-contained briefs: the calling agent cannot answer a question while
 blocked. A stopped worker, failed turn or intercepted report gives an error.

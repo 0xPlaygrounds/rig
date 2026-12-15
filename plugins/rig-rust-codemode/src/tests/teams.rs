@@ -118,12 +118,10 @@ fn review(root: &Path, plan: &str, dependencies: Value, blind: bool) {
 #[test]
 fn a_program_collects_native_reports_by_role() {
     let root = scratch_dir("rust-codemode-team");
-    review(
-        &root,
-        include_str!("../../examples/teams/typed.rs"),
-        json!({}),
-        false,
-    );
+    let plan = include_str!("../../examples/teams/typed.rs");
+    review(&root, plan, json!({}), false);
+    let blind = plan.replace("\"right\", Input::Shared", "\"right\", Input::Blind");
+    review(&root, &blind, json!({}), true);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -147,11 +145,16 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
 
     let root = scratch_dir("rust-codemode-routes");
     let code = r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
+        use rig_host::Worker;
+        let blind = Worker { model: Some("claude-code/primary"), tools: Some(&[]), ..Worker::default() };
+        let normal = Worker { model: Some("muse/other"), ..Worker::default() };
+        let invalid = Worker { tools: Some(&["not_a_registered_tool"]), ..normal };
+        assert!(matches!(invalid.delegate("Invalid grant", "Do not run."), Err(rig_host::ToolError::Failed(_))));
         let [left, right] = rig_host::parallel([
-            ("claude-code/primary", "left", "Compare."),
-            ("muse/other", "right", "Review."),
-        ], |(model, role, prompt)| rig_host::delegate_on(model, role, prompt));
-        println!("{} / {}", left?, right?);
+            (blind, "left", "Compare."),
+            (normal, "right", "Review."),
+        ], |(worker, role, prompt)| worker.report(role, prompt, &[]));
+        println!("{} / {}", left?.text, right?.text);
         Ok(())
     }"#;
     let parent = Model::from_stream_turns([
@@ -174,9 +177,10 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
             ("muse/other", &other),
         ]))
         .insert_resource(Settings::from_toml(
-            "[subagent_fallback]\n\"claude-code/primary\" = [\"grok-build/next\"]",
+            "[subagents]\ntools = [\"echo\"]\n[subagent_fallback]\n\"claude-code/primary\" = [\"grok-build/next\"]",
         ))
         .add_plugins((AgentPlugin, SessionLogPlugin, RustCodeModePlugin))
+        .add_open_tool("echo", "Echo text.", ToolOptions::default(), echo)
         .init_resource::<ToolOutputs>()
         .add_observer(log_tool_outputs);
     rig_harness::load::<SubagentsPlugin>(&mut app, "rig-basics", "path plugins/rig-basics");
@@ -193,8 +197,23 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
         text.is_some_and(|t| t.contains("replacement / original") && t.contains("exit code 0")),
         "{text:?}"
     );
-    for worker in [&primary, &fallback, &other] {
-        assert_eq!(worker.request_count(), 1);
+    // Check the requests each provider actually received. The exhausted worker
+    // keeps its empty grant after fallback; its sibling inherits the default.
+    for (worker, has_echo) in [(&primary, false), (&fallback, false), (&other, true)] {
+        let requests = worker.requests();
+        assert_eq!(requests.len(), 1);
+        let tools: Vec<_> = requests
+            .iter()
+            .flat_map(|request| &request.tools)
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert_eq!(tools.contains(&"echo"), has_echo, "{tools:?}");
+        assert!(
+            tools
+                .iter()
+                .all(|name| matches!(*name, "echo" | "message" | "wait")),
+            "{tools:?}"
+        );
     }
     let _ = std::fs::remove_dir_all(root);
 }

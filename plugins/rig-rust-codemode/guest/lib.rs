@@ -73,23 +73,88 @@ pub fn call_tool(name: &str, args: impl serde::Serialize) -> Result<String, Tool
     }
 }
 
+/// A final report with a handle local to this run.
+pub struct Report {
+    handle: String,
+    pub text: String,
+}
+
+/// Settings for one or more joined tasks. Omitted fields use the host's defaults.
+/// The requested model can differ from the one that answers after quota fallback.
+#[derive(Clone, Copy, Default)]
+pub struct Worker<'a> {
+    /// A catalog `vendor/model`.
+    pub model: Option<&'a str>,
+    /// Reasoning effort, where supported.
+    pub effort: Option<&'a str>,
+    /// A subset of the parent's tools. `Some(&[])` keeps only the implicit
+    /// communication tools (`message` and `wait` when available).
+    pub tools: Option<&'a [&'a str]>,
+}
+
+impl Worker<'_> {
+    fn request(self, description: &str, prompt: &str) -> serde_json::Value {
+        let mut args = json!({"description": description, "prompt": prompt, "join": true});
+        if let Some(model) = self.model {
+            args["model"] = json!(model);
+        }
+        if let Some(effort) = self.effort {
+            args["effort"] = json!(effort);
+        }
+        if let Some(tools) = self.tools {
+            args["tools"] = json!(tools);
+        }
+        args
+    }
+
+    /// Wait for the worker's final answer through the ordinary `task` gates.
+    pub fn delegate(self, description: &str, prompt: &str) -> Result<String, ToolError> {
+        call_tool("task", self.request(description, prompt))
+    }
+
+    /// Declare which earlier reports informed this task, without forwarding
+    /// their text. An empty slice starts a chain. Handles belong to this run.
+    pub fn report(
+        self,
+        description: &str,
+        prompt: &str,
+        inputs: &[&Report],
+    ) -> Result<Report, ToolError> {
+        let mut args = self.request(description, prompt);
+        args["public_inputs"] = inputs.iter().map(|input| json!(input.handle)).collect();
+        let answer = call_tool("task", args)?;
+        let invalid = || ToolError::Unreachable("missing report handle".into());
+        let reply: serde_json::Value = serde_json::from_str(&answer).map_err(|_| invalid())?;
+        Ok(Report {
+            handle: reply["handle"].as_str().ok_or_else(invalid)?.to_owned(),
+            text: reply["text"].as_str().ok_or_else(invalid)?.to_owned(),
+        })
+    }
+}
+
 /// Start a native subagent and block for its final report, not its first turn.
 /// Requires `task`. The parent also receives the normal report. A failed or
 /// intercepted report returns an error. Dropping the guest does not undo work.
 pub fn delegate(description: &str, prompt: &str) -> Result<String, ToolError> {
-    call_tool(
-        "task",
-        json!({"description": description, "prompt": prompt, "join": true}),
-    )
+    Worker::default().delegate(description, prompt)
 }
 
-/// Like [`delegate`], requesting a `vendor/model` for this worker. Host
-/// plugins can change the request, and configured quota routes apply.
+/// Like [`delegate`], requesting a `vendor/model` for this worker.
 pub fn delegate_on(model: &str, description: &str, prompt: &str) -> Result<String, ToolError> {
-    call_tool(
-        "task",
-        json!({"description": description, "prompt": prompt, "model": model, "join": true}),
-    )
+    Worker {
+        model: Some(model),
+        ..Worker::default()
+    }
+    .delegate(description, prompt)
+}
+
+/// Like [`Worker::report`] with the worker defaults.
+pub fn delegate_with_inputs(
+    description: &str,
+    prompt: &str,
+    inputs: &[&Report],
+) -> Result<Report, ToolError> {
+    Worker::default().report(description, prompt, inputs)
 }
 
 /// Delegate a small fixed set of independent tasks concurrently, one thread
@@ -119,31 +184,5 @@ pub fn parallel<T: Send, R: Send, const N: usize>(
                 .join()
                 .unwrap_or_else(|_| Err(ToolError::Unreachable("delegation thread stopped".into())))
         })
-    })
-}
-
-/// A final report with a handle local to this run.
-pub struct Report {
-    handle: String,
-    pub text: String,
-}
-
-/// Like `delegate`, declaring public inputs for `/team`. Only the relation
-/// is published. You still decide what to send in the prompt.
-pub fn delegate_with_inputs(
-    description: &str,
-    prompt: &str,
-    inputs: &[&Report],
-) -> Result<Report, ToolError> {
-    let handles: Vec<_> = inputs.iter().map(|report| &report.handle).collect();
-    let answer = call_tool(
-        "task",
-        json!({"description":description,"prompt":prompt,"join":true,"public_inputs":handles}),
-    )?;
-    let invalid = || ToolError::Unreachable("missing report handle".into());
-    let reply: serde_json::Value = serde_json::from_str(&answer).map_err(|_| invalid())?;
-    Ok(Report {
-        handle: reply["handle"].as_str().ok_or_else(invalid)?.to_owned(),
-        text: reply["text"].as_str().ok_or_else(invalid)?.to_owned(),
     })
 }

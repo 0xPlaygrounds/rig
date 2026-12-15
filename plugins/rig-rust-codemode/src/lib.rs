@@ -52,6 +52,9 @@ const DESCRIPTION: &str = "Run native Rust or Cargo without a shell. Unsandboxed
      for a specific vendor/model. `let [a, b] = rig_host::delegate_all([(title1, prompt1), \
      (title2, prompt2)]);` runs tasks in parallel. Each result is a `Result<String, rig_host::ToolError>`. \
      For mixed tools or models, `rig_host::parallel(array, |item| ...)` preserves each result in input order. \
+     `rig_host::Worker { model: Some(model), tools: Some(&[]), ..Default::default() }` can \
+     `.delegate(title, prompt)` or `.report(title, prompt, &[&prior])` for declared links. \
+     Supply evidence in the prompt. Empty tools retain implicit communication tools. \
      Give full instructions in each prompt, not the title. Returns build errors or the program's \
      interleaved stdout and stderr and its exit code.";
 

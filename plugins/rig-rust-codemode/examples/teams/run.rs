@@ -25,12 +25,16 @@ impl Branch {
     ) -> Result<rig_host::Report, rig_host::ToolError> {
         let mut prompt =
             format!("Did the change help? Give a short verdict.\nObservation: {evidence}");
+        let reviewer = rig_host::Worker {
+            tools: Some(&[]),
+            ..Default::default()
+        };
         if let Input::Shared = self.input {
             prompt.push_str("\nBaseline: ");
             prompt.push_str(&shared.text);
-            return rig_host::delegate_with_inputs(&self.role, &prompt, &[shared]);
+            return reviewer.report(&self.role, &prompt, &[shared]);
         }
-        rig_host::delegate_with_inputs(&self.role, &prompt, &[])
+        reviewer.report(&self.role, &prompt, &[])
     }
 }
 
