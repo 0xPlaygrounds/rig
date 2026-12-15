@@ -164,8 +164,8 @@ async fn a_switched_model_sees_the_saved_branch_even_when_the_totals_match() {
             MockStreamEvent::text("ok"),
             MockStreamEvent::final_response_with_total_tokens(7),
         ]]);
-        let mut switched = chat.on(next.clone());
-        switched.history = restored.into_messages();
+        chat.history = restored.into_messages();
+        let mut switched = chat.delegate(AgentBuilder::new(next.clone()).tool(MockAddTool).build());
         let last = switched
             .stream_text("which inputs?", |_| {})
             .await
@@ -188,6 +188,25 @@ async fn a_switched_model_sees_the_saved_branch_even_when_the_totals_match() {
         assert_eq!(first.completion_calls.len(), 2);
         assert_eq!(last.usage.total_tokens, Some(7));
         assert_eq!(parent.messages().len(), 2);
+
+        let plain = Model::text("done");
+        let mut reader = switched.on(plain.clone());
+        reader.prompt("again").await.expect("tool-free follow-up");
+        let requests = plain.requests();
+        let [request] = requests.as_slice() else {
+            panic!("one tool-free follow-up")
+        };
+        let [_, _, _, proposal, result, ..] = request.chat_history.as_slice() else {
+            panic!("missing projected branch")
+        };
+        assert!(matches!(proposal.as_ref(), Message::Assistant(turn)
+            if turn.tool_calls().next().is_none() && turn.text().contains("add")));
+        assert!(
+            result
+                .rag_text()
+                .is_some_and(|text| text.contains("add") && text.contains('5'))
+        );
+        assert!(reader.history.starts_with(branch.messages()));
     }
 }
 
