@@ -142,6 +142,25 @@ fn repeated_ids_are_answered_once_per_occurrence() {
 }
 
 #[test]
+fn missing_answers_do_not_steal_the_first_occurrence_after_text() {
+    let calls = assistant(vec![call("x"), call("x")]);
+    let reply = Message::User {
+        content: vec![UserContent::text("note"), result("x")],
+    };
+    let paired = repair(vec![calls, reply]);
+    let [_, Message::User { content }] = paired.messages.as_slice() else {
+        panic!("expected one exchange")
+    };
+    assert_eq!(
+        content.first(),
+        Some(&result("x")),
+        "real answer must precede synthetic answer"
+    );
+    assert!(matches!(content.get(1), Some(UserContent::ToolResult(answer)) if answer.is_error));
+    assert_eq!(content.last(), Some(&UserContent::text("note")));
+}
+
+#[test]
 fn a_failed_turn_owes_no_results_and_its_results_are_orphans() {
     for stop in [
         StopReason::Error("boom".to_owned()),
