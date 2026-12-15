@@ -11,7 +11,10 @@
 //! assert_eq!(assembler.excluded_assistant_content(), 0);
 //! ```
 
-use std::{collections::BTreeMap, ops::ControlFlow};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::ControlFlow,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -58,15 +61,15 @@ pub struct PartialStreamedTurn {
     /// keeps no provider item, so the rolled back turn replays canonically.
     #[serde(default)]
     pub head: AssistantMessage,
-    /// The parts that arrived so far, in the order they started, text still
+    /// The parts that arrived so far, in response order, text still
     /// streaming included.
     pub content: Vec<AssistantContent>,
-    /// Tool calls already validated (or repaired) this turn.
+    /// Tool calls already validated (or repaired) this turn, in end order.
     pub pending_tool_calls: Vec<ToolCall>,
 }
 
 impl PartialStreamedTurn {
-    /// The assistant message representing this partial turn, in arrival
+    /// The assistant message representing this partial turn, in response
     /// order: each validated call as validated, `current_tool_call` in its
     /// own place, and any other call left out. A call keeps a provider item
     /// only where the partial reply kept it, which a reply cut before its
@@ -81,14 +84,14 @@ impl PartialStreamedTurn {
     }
 
     /// The content of [`Self::assistant_message`], and the position in it
-    /// of `current_tool_call`. Each call part takes the first call still
-    /// unmatched with its id, so calls sharing an id pair in arrival order.
+    /// of `current_tool_call`. In the resolved content, validated names
+    /// are allowed and the current invalid name is not.
     fn content_with(
         &self,
         current_tool_call: Option<ToolCall>,
     ) -> (Vec<AssistantContent>, Option<usize>) {
         let current_slot = self.pending_tool_calls.len();
-        let mut calls: Vec<(usize, ToolCall)> = self
+        let mut calls: VecDeque<_> = self
             .pending_tool_calls
             .iter()
             .cloned()
@@ -107,10 +110,36 @@ impl PartialStreamedTurn {
         for part in &self.content {
             match part {
                 AssistantContent::ToolCall(call) => {
-                    let Some(at) = calls.iter().position(|(_, kept)| kept.id == call.id) else {
+                    let same_id = |(_, peer): &(usize, ToolCall)| peer.id == call.id;
+                    let Some(at) = calls.iter().position(same_id) else {
                         continue;
                     };
-                    let (slot, mut kept) = calls.remove(at);
+                    // Reordered duplicate ids need the resolved function to keep
+                    // an invalid call from taking a validated peer's position.
+                    let first = calls
+                        .get(at)
+                        .is_some_and(|(_, c)| c.function == call.function);
+                    let at = if first
+                        || self
+                            .content
+                            .iter()
+                            .filter_map(AssistantContent::as_tool_call)
+                            .filter(|peer| peer.id == call.id)
+                            .nth(1)
+                            .is_none()
+                    {
+                        at
+                    } else if let Some(exact) = calls
+                        .iter()
+                        .position(|peer| same_id(peer) && peer.1.function == call.function)
+                    {
+                        exact
+                    } else {
+                        continue;
+                    };
+                    let Some((slot, mut kept)) = calls.remove(at) else {
+                        continue;
+                    };
                     kept.native.clone_from(&call.native);
                     push_call(&mut content, (slot, kept));
                 }
@@ -146,8 +175,8 @@ impl PartialStreamedTurn {
 pub struct StreamedTurn {
     /// The turn's origin, stop and provider message, without content.
     pub head: AssistantMessage,
-    /// The assistant content to record in history, in the order its parts
-    /// started, with ignored calls left out and repaired calls renamed.
+    /// The assistant content to record in history, in response order,
+    /// with ignored calls left out and repaired calls renamed.
     pub choice: Vec<AssistantContent>,
     /// The tool policy the turn was prepared with.
     pub policy: TurnPolicy,
@@ -221,7 +250,8 @@ enum OpenCall {
 /// A tool call that ended this turn and was settled without abandoning it.
 #[derive(Clone, Serialize, Deserialize)]
 struct EndedCall {
-    /// The call as validated, with a repaired name.
+    part: Part,
+    /// The call with any repair applied.
     call: ToolCall,
     /// Whether a [`StreamedResolution::Ignored`] dropped it.
     ignored: bool,
@@ -237,9 +267,7 @@ pub struct StreamedTurnAssembler {
     /// Tool calls still streaming, by the part's position.
     #[serde(default)]
     open_calls: BTreeMap<usize, OpenCall>,
-    /// The calls that ended, in the order they ended. The stream's
-    /// response still carries ignored calls and original names;
-    /// [`Self::resolved`] applies these to it.
+    /// Settled calls in end order, including ignored calls.
     ended_calls: Vec<EndedCall>,
     /// A complete tool call with a disallowed name, awaiting resolution.
     pending_invalid: Option<(Part, ToolCall)>,
@@ -415,6 +443,7 @@ impl StreamedTurnAssembler {
             content: AssistantContent::ToolCall(call.clone()),
         };
         self.ended_calls.push(EndedCall {
+            part,
             call,
             ignored: false,
         });
@@ -430,6 +459,8 @@ impl StreamedTurnAssembler {
     /// Snapshot of the turn so far, for diagnostics and rollback messages:
     /// `partial` is what the stream folded so far
     /// ([`Streamed::partial`](rig_core::streaming::Streamed::partial)).
+    /// For a replay with repeated ids, include exactly the calls ingested
+    /// through this end, in part order within each id.
     pub fn partial_turn(
         &self,
         partial: &rig_core::completion::CompletionResponse,
@@ -447,8 +478,9 @@ impl StreamedTurnAssembler {
     }
 
     /// Assemble the completed turn from the response the stream folded
-    /// into: its choice in start order, with the calls this turn ignored
-    /// left out and the ones it repaired renamed.
+    /// into: its choice in response order, with the calls this turn ignored
+    /// left out and the ones it repaired renamed. Calls sharing an id must
+    /// occur in part order within that id.
     pub fn finish(self, response: &rig_core::completion::CompletionResponse) -> StreamedTurn {
         let choice = self.resolved(&response.choice);
         // An ignored call shifts positions, so mark them in the resolved choice.
@@ -469,25 +501,38 @@ impl StreamedTurnAssembler {
         }
     }
 
-    /// `choice` with the calls this turn ignored left out and the ones it
-    /// repaired renamed. Each call part takes the first ended call still
-    /// unmatched with its id, so calls sharing an id pair in the order they
-    /// ended, which is the order a reply restated whole lists them in.
+    /// A wire can reorder the choice, but issues distinct ids. A replay
+    /// may repeat an id, in which case its occurrences follow part order.
     fn resolved(&self, choice: &[AssistantContent]) -> Vec<AssistantContent> {
-        let mut ended: Vec<&EndedCall> = self.ended_calls.iter().collect();
+        let pending = self
+            .pending_invalid
+            .as_ref()
+            .map(|(part, call)| (*part, call, false));
+        let mut ended: VecDeque<_> = self
+            .ended_calls
+            .iter()
+            .map(|ended| (ended.part, &ended.call, ended.ignored))
+            .chain(pending)
+            .collect();
+        ended
+            .make_contiguous()
+            .sort_unstable_by_key(|(part, ..)| *part);
         choice
             .iter()
             .filter_map(|content| {
                 let AssistantContent::ToolCall(call) = content else {
                     return Some(content.clone());
                 };
-                let Some(at) = ended.iter().position(|ended| ended.call.id == call.id) else {
+                let Some((_, ended, ignored)) = ended
+                    .iter()
+                    .position(|(_, c, _)| c.id == call.id)
+                    .and_then(|at| ended.remove(at))
+                else {
                     return Some(content.clone());
                 };
-                let ended = ended.remove(at);
-                (!ended.ignored).then(|| {
+                (!ignored).then(|| {
                     let mut call = call.clone();
-                    call.function.name.clone_from(&ended.call.function.name);
+                    call.function.name.clone_from(&ended.function.name);
                     AssistantContent::ToolCall(call)
                 })
             })
@@ -549,6 +594,7 @@ impl AgentRun {
         let (part, invalid) = assembler.take_invalid(self)?;
         assembler.open_calls.remove(&part.index());
         assembler.ended_calls.push(EndedCall {
+            part,
             call: invalid,
             ignored: true,
         });

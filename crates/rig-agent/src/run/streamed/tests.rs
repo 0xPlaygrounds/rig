@@ -314,7 +314,44 @@ fn ignoring_the_first_to_end_keeps_the_first_to_start_even_for_identical_calls()
         AssistantContent::ToolCall(typo),
         AssistantContent::text("between"),
     ];
-    assert_eq!(asm.partial_turn(&reply).content, expected);
+    let partial = asm.partial_turn(&reply);
+    assert_eq!(partial.content, expected);
+    let mut run = AgentRun::new("repair");
+    run.next_step().expect("call model");
+    assert!(matches!(
+        run.resolve_streamed_invalid_tool_call(
+            &mut asm,
+            &partial,
+            Some(InvalidToolCallAction::repair("add")),
+        ),
+        Ok(StreamedResolution::Repaired { .. })
+    ));
+    assert_eq!(
+        asm.finish(&reply).choice,
+        [
+            AssistantContent::ToolCall(tool_call("dup", "add")),
+            AssistantContent::text("between"),
+        ]
+    );
+}
+
+#[test]
+fn ignoring_a_reordered_wire_call_follows_its_id_not_its_part() {
+    let ignored = tool_call("ignored", "typo");
+    let kept = tool_call("kept", "add");
+    let stream = items([call(0, &ignored), call(1, &kept)]);
+    let mut asm = assembler();
+    surface_invalid(&mut asm, &stream[..3]);
+    ignore_pending(&mut asm);
+    ingest_all(&mut asm, &stream[3..]);
+    let reply = response(vec![
+        AssistantContent::ToolCall(kept.clone()),
+        AssistantContent::ToolCall(ignored),
+    ]);
+    assert_eq!(
+        asm.finish(&reply).choice,
+        [AssistantContent::ToolCall(kept)]
+    );
 }
 
 #[test]
@@ -372,7 +409,8 @@ fn a_checkpoint_keeps_held_arguments_until_their_name_is_repaired() {
         };
         assert!(released.next().is_none());
     }
-    let peer = tool_call("c", "sub");
+    let mut peer = tool_call("c", "sub");
+    peer.function.arguments.insert("x".into(), json!(2));
     for item in items([call(1, &peer)]) {
         let ControlFlow::Continue(mut released) = asm.ingest(item.clone()).unwrap() else {
             panic!("unexpected invalid call")
@@ -391,7 +429,20 @@ fn a_checkpoint_keeps_held_arguments_until_their_name_is_repaired() {
     assert!(restored.pending_invalid().is_some());
     let mut run = AgentRun::new("repair");
     run.next_step().expect("call model");
-    let partial = restored.partial_turn(&response(vec![AssistantContent::ToolCall(peer.clone())]));
+    let invalid = tool_call("c", "typo");
+    let reply = response(vec![
+        AssistantContent::ToolCall(invalid.clone()),
+        AssistantContent::ToolCall(peer.clone()),
+    ]);
+    let partial = restored.partial_turn(&reply);
+    assert_eq!(
+        partial.content_with(Some(invalid)),
+        (reply.choice.clone(), Some(0))
+    );
+    assert_eq!(
+        partial.content_with(None),
+        (vec![AssistantContent::ToolCall(peer.clone())], None)
+    );
     let StreamedResolution::Repaired {
         items: released, ..
     } = run
@@ -415,10 +466,7 @@ fn a_checkpoint_keeps_held_arguments_until_their_name_is_repaired() {
         run.ignore_streamed_invalid_tool_call(&mut restored)
             .is_err()
     );
-    let turn = restored.finish(&response(vec![
-        AssistantContent::ToolCall(tool_call("c", "typo")),
-        AssistantContent::ToolCall(peer.clone()),
-    ]));
+    let turn = restored.finish(&reply);
     assert_eq!(
         turn.choice,
         vec![
