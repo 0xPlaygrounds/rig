@@ -116,6 +116,8 @@ jobs:
           done
           if [[ '${{ matrix.revision }}' == head ]]; then
             out="$RUNNER_TEMP/out"
+            cargo test --locked -p rig-tui --lib incremental_layout_tracks_the_calls_source 2>&1 | tee "$out/adjacent.log" || fail=1
+            grep -Eq '^test result: ok\. 1 passed' "$out/adjacent.log" || fail=1
             grep -E '^test .*incomplete_unary_proposal_is_not_executable .*ok$' "$out/model-chat.log" || fail=1
             cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --lib -- run::streamed:: agent::streaming:: portable_embedding_tool_ 2>&1 | tee "$out/parts.log" || fail=1
             for probe in a_second_rejection_still an_invalid_end_in_read_ahead a_partial_literal_can_rename portable_embedding_tool_; do
