@@ -41,7 +41,9 @@ pub use rig_basics::external_session::{
     SessionLink, SessionPlan,
 };
 
-use crate::activity::{Activity, Call, Redactor, head, notes, opens_draft, pull_request};
+use crate::activity::{
+    Activity, Call, Redactor, head, notes, opens_ready_pull_request, pull_request,
+};
 use crate::api::{Credentials, Started};
 use crate::plan::Plan;
 use crate::send::{Config, Job, Listen, PlanUpdate, Target, Told};
@@ -322,9 +324,12 @@ struct Linear {
     done_state: Option<String>,
     /// Workflow state name on `done` once the run opened a pull request.
     pull_request_state: Option<String>,
-    /// Whether a `gh pr create` in the run printed a pull request it did not
-    /// open as a draft.
+    /// Whether a `gh pr create` in the run succeeded, printed a pull request
+    /// and did not open it as a draft.
     opened_pull_request: bool,
+    /// Whether `report_outcome` reported `done` since the records were last
+    /// read, so the issue moves once those records are in.
+    reported_done: bool,
     /// Pre-fetched, redacted, immutable `<issue>` section rendered at session start.
     issue_section: Option<String>,
     /// Frozen prior elicitation body shown in `<linear>` when resuming.
@@ -362,6 +367,7 @@ impl Linear {
             done_state: setup.done_state,
             pull_request_state: setup.pull_request_state,
             opened_pull_request: false,
+            reported_done: false,
             issue_section: None,
             last_elicitation: None,
         }
@@ -453,7 +459,8 @@ impl Linear {
                     && let Some(command) = call.arg("command")
                     && let Some(link) = pull_request(command, call.output())
                 {
-                    self.opened_pull_request |= !opens_draft(command);
+                    self.opened_pull_request |=
+                        call.succeeded() && opens_ready_pull_request(command);
                     commands.spawn(link);
                 }
                 if !show {
@@ -1125,7 +1132,8 @@ fn turn_started(
     }
 }
 
-/// Takes in the records written since the last frame.
+/// Takes in the records written since the last frame, then moves the issue
+/// for a `done` reported meanwhile.
 fn read_records(
     mut records: MessageReader<EffectRecorded>,
     agents: MainAgentQuery,
@@ -1139,6 +1147,15 @@ fn read_records(
     for EffectRecorded(record) in records.read() {
         let is_main = main.is_some() && record.scope.as_deref() == main;
         linear.record(record, is_main, &mut commands);
+    }
+    if std::mem::take(&mut linear.reported_done) {
+        let state = match linear.opened_pull_request {
+            true => linear.pull_request_state.clone(),
+            false => None,
+        };
+        if let Some(state) = state.or_else(|| linear.done_state.clone()) {
+            linear.queue(Job::TransitionState(state));
+        }
     }
 }
 
@@ -1181,18 +1198,10 @@ fn report_outcome(
             linear.queue(Job::TransitionState(state));
         }
         linear.end(activity);
-        let done_state = if linear.opened_pull_request {
-            linear
-                .pull_request_state
-                .clone()
-                .or_else(|| linear.done_state.clone())
-        } else {
-            linear.done_state.clone()
-        };
-        if matches!(called.args.status, OutcomeKind::Done)
-            && let Some(state) = done_state
-        {
-            linear.queue(Job::TransitionState(state));
+        // The state waits for `read_records`: a `gh pr create` that settled
+        // in this frame decides between `done_state` and `pull_request_state`.
+        if matches!(called.args.status, OutcomeKind::Done) {
+            linear.reported_done = true;
         }
         ToolResult::success(ToolOutput::text(
             "Posted to the Linear issue. End the run now, without a comment of your own.",

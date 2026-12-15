@@ -88,8 +88,8 @@ with environment overrides taking precedence over `[linear]`):
   `report_outcome` ends with `done`.
 - `pull_request_state` (`RIG_LINEAR_PULL_REQUEST_STATE`): workflow state name
   set instead of `done_state` when `report_outcome` ends with `done` and a
-  `gh pr create` in the run printed its pull request. A run that opened none,
-  or only drafts (`--draft`, `-d`), falls back to `done_state`.
+  `gh pr create` in the run succeeded and printed its pull request. A run that
+  opened none, or only drafts (`--draft`, `-d`), falls back to `done_state`.
 - `protected_states` (`RIG_LINEAR_PROTECTED_STATES`, comma-separated in env):
   workflow state names (in addition to `completed`, `canceled`, and `duplicate`
   state types) that automated claim, resume, and outcome transitions must not

@@ -2233,10 +2233,11 @@ fn done_moves_the_issue_to_the_pull_request_state_only_after_a_ready_pull_reques
         return;
     };
     let states = "done_state = \"Diagnostic Done\"\npull_request_state = \"In Review\"\n";
-    for (command, expected) in [
-        ("gh pr create --fill", "state-review"),
-        ("gh pr create --draft --fill", "state-diagnostic"),
-        ("gh pr list", "state-diagnostic"),
+    for (command, code, expected) in [
+        ("gh pr create --fill", 0, "state-review"),
+        ("gh pr create --draft --fill", 0, "state-diagnostic"),
+        ("gh pr create --fill", 1, "state-diagnostic"),
+        ("gh pr list", 0, "state-diagnostic"),
     ] {
         let linear = StandIn::start();
         let mut app = active_app(&linear.url, states, &runtime);
@@ -2251,8 +2252,8 @@ fn done_moves_the_issue_to_the_pull_request_state_only_after_a_ready_pull_reques
                 "main",
                 "shell",
                 json!({ "command": command }),
-                "https://github.com/acme/widgets/pull/7\n[exit code 0]",
-                Some(0),
+                "https://github.com/acme/widgets/pull/7",
+                Some(code),
             )],
         );
         call_outcome(
@@ -2266,6 +2267,45 @@ fn done_moves_the_issue_to_the_pull_request_state_only_after_a_ready_pull_reques
         );
         app.world_mut().write_message(AppExit::Success);
         app.update();
-        assert_eq!(state_updates(&linear), vec![json!(expected)], "{command}");
+        assert_eq!(
+            state_updates(&linear),
+            vec![json!(expected)],
+            "{command} ({code})"
+        );
     }
+}
+
+#[test]
+fn done_reported_in_the_frame_a_pull_request_was_opened_moves_the_issue_to_the_pull_request_state()
+{
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let states = "done_state = \"Diagnostic Done\"\npull_request_state = \"In Review\"\n";
+    let linear = StandIn::start();
+    let mut app = active_app(&linear.url, states, &runtime);
+    wait_until_started(&mut app);
+    let Some(main) = main_agent_of(&mut app) else {
+        return;
+    };
+    app.world_mut().write_message(EffectRecorded(call(
+        1,
+        "main",
+        "shell",
+        json!({ "command": "gh pr create --fill" }),
+        "https://github.com/acme/widgets/pull/7",
+        Some(0),
+    )));
+    call_outcome(
+        &mut app,
+        main,
+        OutcomeArgs {
+            status: OutcomeKind::Done,
+            summary: "Finished.".to_owned(),
+            options: vec![],
+        },
+    );
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+    assert_eq!(state_updates(&linear), vec![json!("state-review")]);
 }
