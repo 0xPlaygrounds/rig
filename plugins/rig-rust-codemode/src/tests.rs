@@ -89,6 +89,81 @@ fn ran(app: &mut App, wake: &Receiver<()>, agent: Entity, args: Value) -> (bool,
 }
 
 #[test]
+fn cargo_uses_the_selected_project_and_literal_arguments() {
+    let root = scratch_dir("rust-codemode-cargo");
+    let (mut app, wake, agent) = app(&root, &no_model());
+    // Keep `cargo new` from adding the probe to an enclosing workspace.
+    assert!(std::fs::write(root.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\n").is_ok());
+    app.insert_resource(ProjectRoot(root.clone()));
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(WorkDir(root.clone()));
+    app.finish();
+    app.update();
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"cargo": ["new", "--offline", "--vcs", "none", "--bin", "probe"]}),
+    );
+    assert!(ok, "{text}");
+    let project = root.join("probe");
+    assert!(
+        std::fs::write(
+            project.join("src/main.rs"),
+            r#"
+        mod helper;
+        fn main() {
+            println!("{}: {}", helper::label(), std::env::args().nth(1).unwrap());
+        }
+    "#
+        )
+        .is_ok()
+    );
+    assert!(
+        std::fs::write(
+            project.join("src/helper.rs"),
+            r#"pub fn label() -> &'static str { "project" }"#
+        )
+        .is_ok()
+    );
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"cwd":"probe", "cargo":["run", "--offline", "--", "a b '$HOME; *"]}),
+    );
+    assert!(ok && text.contains("project: a b '$HOME; *"), "{text}");
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"cwd":"probe", "cargo":["check", "--offline", "--bin", "missing"]}),
+    );
+    assert!(!ok && text.contains("missing"), "{text}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn ambiguous_or_empty_requests_are_rejected_before_execution() {
+    let root = scratch_dir("rust-codemode-invalid");
+    let (mut app, wake, agent) = app(&root, &no_model());
+    app.finish();
+    app.update();
+    for request in [
+        json!({}),
+        json!({"cargo": []}),
+        json!({"code":"fn main() {}", "cargo":["--version"]}),
+        json!({"cargo":["--version"], "args":["unused"]}),
+        json!({"cargo":["--version"], "dependencies":{"regex":"1"}}),
+    ] {
+        let (ok, text) = ran(&mut app, &wake, agent, request);
+        assert!(!ok && text.contains("`code`"), "{text}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
     let root = scratch_dir("rust-codemode-real");
     let (mut app, wake, agent) = app(&root, &no_model());
@@ -132,6 +207,22 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
     );
     assert!(text.contains("recursive code-mode"), "{text}");
     assert!(text.contains("[exit code 0]"), "{text}");
+
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({
+            "code": r#"fn main() -> std::io::Result<()> {
+                let mut input = String::new();
+                std::io::stdin().read_line(&mut input)?;
+                println!("{}: {input}", std::env::args().nth(1).unwrap());
+                Ok(())
+            }"#,
+            "args": ["$HOME ' *"], "stdin": "literal input",
+        }),
+    );
+    assert!(ok && text.contains("$HOME ' *: literal input"), "{text}");
 
     // A main that fails fails the call, with what it printed.
     let (ok, text) = ran(

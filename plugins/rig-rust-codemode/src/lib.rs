@@ -1,9 +1,7 @@
 //! Rust code mode for Rig agents. [`RustCodeModePlugin`] registers
-//! `run_rust`, which builds a Rust program with cargo, with any crates.io
-//! dependencies it names, and runs it natively in the agent's working
-//! directory, as `shell` runs a command: it can do anything Rust can, and
-//! nothing about it is sandboxed or limited. The program calls the agent's
-//! Rig tools with `rig_host::call_tool`, through the usual gates.
+//! `run_rust`, which runs native Rust programs or Cargo commands. Neither
+//! mode is sandboxed. Inline programs can call the agent's Rig tools through
+//! `rig_host::call_tool`, subject to the usual gates.
 //!
 //! Enable the plugin in `settings.toml`:
 //!
@@ -18,7 +16,7 @@ mod bridge;
 mod project;
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -31,8 +29,8 @@ use rig_ecs::caller::AgentCaller;
 use rig_ecs::tasks::{Running, Wake};
 use rig_ecs::tools::{AppToolsExt, ToolCalled, ToolOptions};
 use rig_harness::prelude::{Processes, ProjectRoot, RigHome, Scratch, ShellOutput, WorkDir};
+use rig_tools::Shell;
 use rig_tools::process::{Ended, Launcher, OutputLine, Spawn};
-use rig_tools::{Shell, ShellArgs};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -42,12 +40,11 @@ use crate::project::{Launched, Project, Slot, WriteError};
 
 const RUN_RUST: &str = "run_rust";
 
-const DESCRIPTION: &str = "Build and run a Rust program natively with cargo, in the working \
-     directory, as `shell` runs a command: it can do anything Rust can (files, network, \
-     processes, threads, `unsafe`, FFI). `code` is the complete source of `src/main.rs`, \
-     compiled unchanged. `dependencies` adds crates.io crates as Cargo.toml does: \
-     `{\"regex\": \"1\", \"tokio\": {\"version\": \"1\", \"features\": [\"full\"]}}`; builds \
-     are cached, so a crate builds once. Call a Rig tool with \
+const DESCRIPTION: &str = "Run native Rust or Cargo without a shell. Unsandboxed. Supply exactly one \
+     of `cargo` (literal argv after cargo, e.g. [\"test\",\"--workspace\"] or [\"run\",\"--\",\"arg\"]) \
+     or `code` (complete src/main.rs, compiled unchanged). Use `cwd` for project configuration. \
+     For inline code only, `args` passes literal program arguments and `dependencies` adds \
+     Cargo dependencies. Inline programs can call Rig tools with \
      `rig_host::call_tool(name, rig_host::json!({...}))`, which blocks and returns its text or a \
      `rig_host::ToolError`. With task access, `rig_host::delegate(description, prompt)` blocks \
      for a new subagent's final report. Use `rig_host::delegate_on(model, description, prompt)` \
@@ -87,13 +84,22 @@ impl Plugin for RustCodeModePlugin {
 #[serde(deny_unknown_fields)]
 struct RustArgs {
     /// Complete Rust source for `src/main.rs`, including the entry point.
-    code: String,
+    code: Option<String>,
+    /// Cargo arguments including the subcommand, instead of `code`. Pass program arguments after `--`.
+    cargo: Option<Vec<String>>,
+    /// Arguments for the compiled inline program only.
+    #[serde(default)]
+    args: Vec<String>,
+    /// Text to send to the inline executable or Cargo command on standard input.
+    stdin: Option<String>,
+    /// Working directory relative to the agent's directory. Defaults to that directory.
+    cwd: Option<String>,
     /// Crates.io dependencies, as in Cargo.toml's `[dependencies]`: a crate
     /// name to a version (`"1"`) or a table (`{"version": "1", "features":
     /// ["full"]}`).
     #[serde(default)]
     dependencies: BTreeMap<String, Value>,
-    /// Seconds before the program is stopped; none waits until it ends.
+    /// Timeout for the Cargo command or the inline executable (excluding its build).
     timeout_secs: Option<u64>,
 }
 
@@ -113,7 +119,13 @@ fn on_call(
 ) {
     let base = dirs.get(called.agent).map_or(&root.0, |dir| &dir.0);
     let shell = Shell {
-        launcher: processes.launcher().in_dir(base),
+        launcher: processes.launcher().in_dir(
+            called
+                .args
+                .cwd
+                .as_ref()
+                .map_or_else(|| base.clone(), |dir| base.join(dir)),
+        ),
         spill: scratch.and_then(|scratch| scratch.spill()),
         cut: output.cut(),
         ..Shell::default()
@@ -146,6 +158,24 @@ async fn run(
             "timeout_secs must be at least 1; leave it out to wait until the program ends",
         ));
     }
+    let timeout = args.timeout_secs.map(Duration::from_secs);
+    let stdin = args.stdin.map(String::into_bytes);
+    let code = match (args.code, args.cargo) {
+        (Some(code), None) => code,
+        (None, Some(argv)) if !argv.is_empty() => {
+            if !args.args.is_empty() || !args.dependencies.is_empty() {
+                return ToolResult::failed(ToolExecutionError::invalid_args(
+                    "`args` and `dependencies` only apply to `code`; use `cargo` with `--` for program arguments",
+                ));
+            }
+            return execute(shell, "cargo".into(), argv, stdin, timeout).await;
+        }
+        _ => {
+            return ToolResult::failed(ToolExecutionError::invalid_args(
+                "supply exactly one of `code` or a nonempty `cargo` argument list",
+            ));
+        }
+    };
     let slot = loop {
         match project.try_slot() {
             Ok(Some(slot)) => break slot,
@@ -153,7 +183,7 @@ async fn run(
             Err(error) => return failure(format!("Could not prepare the build: {error}")),
         }
     };
-    match slot.write(&args.code, &args.dependencies) {
+    match slot.write(&code, &args.dependencies) {
         Ok(()) => {}
         Err(WriteError::Invalid(why)) => {
             return ToolResult::failed(ToolExecutionError::invalid_args(why));
@@ -178,27 +208,30 @@ async fn run(
         Ok(Err(why)) => return failure(why),
         Err(error) => return failure(format!("Could not run cargo: {error}")),
     };
-    let program = launched.program();
-    let Some(binary) = program.to_str() else {
-        return failure(format!(
-            "The program's path is not UTF-8: {}",
-            program.display()
-        ));
-    };
     let bridge = match Bridge::serve(caller, agent) {
         Ok(bridge) => bridge,
         Err(error) => return failure(format!("Could not open the tool socket: {error}")),
     };
-    // `exec`, so a signal that ends the program is reported as its own.
-    let program = ShellArgs {
-        command: format!("exec {}", quote(binary)),
-        timeout_secs: args.timeout_secs,
-        cwd: None,
-    };
     shell.launcher = shell.launcher.with_env(SOCKET_ENV, bridge.socket());
-    let ran = shell.run(program).await;
-    drop(bridge);
-    drop(launched);
+    execute(
+        shell,
+        launched.program().into_os_string(),
+        args.args,
+        stdin,
+        timeout,
+    )
+    .await
+}
+
+async fn execute(
+    shell: Shell,
+    program: OsString,
+    args: Vec<String>,
+    stdin: Option<Vec<u8>>,
+    timeout: Option<Duration>,
+) -> ToolResult {
+    let args = args.into_iter().map(OsString::from).collect();
+    let ran = shell.run_program(program, args, stdin, timeout).await;
     match ran {
         Ok(ran) if ran.status == ExitStatus::Exited(0) => ToolResult::success(ran.output.into()),
         Ok(ran) => failure(ran.output),
@@ -279,11 +312,6 @@ fn cut(text: &str, most: usize) -> String {
         }
         _ => text.to_owned(),
     }
-}
-
-/// `text` quoted for `sh`.
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 fn failure(error: impl std::fmt::Display) -> ToolResult {

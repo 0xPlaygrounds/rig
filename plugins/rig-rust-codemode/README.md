@@ -1,29 +1,58 @@
 # Rig Rust code mode
 
-`run_rust` builds a Rust program with cargo and runs it natively, in the
-agent's working directory, the way `shell` runs a command. Nothing is
-sandboxed or limited: the program can read and write files, use the network,
-start processes and threads, use `unsafe` and FFI, and depend on any crate
-from crates.io. It runs on Linux and macOS with a Rust toolchain on `PATH`,
-and is off by default:
+`run_rust` runs a complete Rust source file or invokes Cargo directly.
+Both modes run native code without sandboxing. They can access files, the
+network and processes. Neither requires the shell plugin. On Linux or macOS
+with a Rust toolchain on `PATH`, enable it with:
 
 ```sh
 rig plugin enable rig_rust_codemode::RustCodeModePlugin
 ```
 
+Supply exactly one of `code` and `cargo`. Both accept `cwd` (relative to the
+agent's directory), `stdin` (text, closed after writing), and `timeout_secs`.
+The timeout covers the whole Cargo command or the inline executable after
+compilation. Arguments are literal strings, without shell expansion.
+
+## Cargo projects
+
+Pass the argument list after `cargo`. For example, these are separate calls:
+
+```json
+{"cargo":["new","--bin","probe"]}
+```
+
+```json
+{"cwd":"probe","cargo":["test","--all-targets"]}
+```
+
+```json
+{"cwd":"probe","cargo":["run","--","first argument","second"]}
+```
+
+Use ordinary project files for modules, workspaces, dependencies, profiles
+and build scripts. Cargo owns the manifest, lockfile and build cache. Set
+`cwd` to the project directory for Cargo's configuration discovery. Rig
+does not inject `rig_host` or a tool socket into Cargo commands. Cargo's
+output goes through the same output limits and spill handling as inline
+programs. A nonzero exit fails the call.
+
+## Inline programs
+
 Rig writes `code` unchanged to `src/main.rs`. Supply a complete program.
 For `?`, give `main` a compatible return type and return `Ok(())` on success.
-`dependencies` names crates as Cargo.toml's `[dependencies]` does, and
-`timeout_secs` stops a program that runs too long:
+`dependencies` names crates as Cargo.toml's `[dependencies]` does. `args`
+passes arguments to the executable without changing its source:
 
 ```json
 {
-  "code": "fn main() -> Result<(), regex::Error> { let re = regex::Regex::new(r\"\\d+\")?; println!(\"{}\", re.is_match(\"a1\")); Ok(()) }",
+  "code": "fn main() -> Result<(), regex::Error> { let re = regex::Regex::new(r\"\\d+\")?; println!(\"{}\", re.is_match(&std::env::args().nth(1).unwrap_or_default())); Ok(()) }",
+  "args": ["a1"],
   "dependencies": {"regex": "1"}
 }
 ```
 
-Every program can call the agent's Rig tools with the `rig_host` crate. A
+Inline programs can call the agent's Rig tools with the `rig_host` crate. A
 call goes through the same gates as the agent's own calls, and it ends when
 the `run_rust` call ends. Calls from several threads run at once. Recursive
 calls to `run_rust`, `run_steel` and `run_js` are refused.
@@ -44,8 +73,8 @@ The tool returns cargo's errors when the program does not build, else its
 stdout and stderr, interleaved, and its exit code. The output is cut and
 spilled the way `shell`'s is. An exit code other than 0 fails the call.
 
-Builds happen under `RIG_HOME/cache/rust-codemode`, in one target directory
-every build shares, so a dependency builds once; cargo runs from the working
+Inline builds happen under `RIG_HOME/cache/rust-codemode`, in one target directory
+shared across calls for dependency reuse; cargo runs from the working
 directory, so the project's cargo configuration applies. Up to four programs
 build at once, also across rig processes, taking turns on the shared target
 directory; each then runs from a copy of its own, so any number run at once. The first build fetches

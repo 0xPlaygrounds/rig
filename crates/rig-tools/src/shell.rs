@@ -128,6 +128,28 @@ impl Shell {
         self.execute(args).await.map(|(ran, _)| ran)
     }
 
+    /// Runs an executable directly in the launcher's working directory. Arguments
+    /// are literal. Uses the same output handling and cancellation as [`Self::run`].
+    /// A nonzero exit is reported in the status. Launch and I/O errors fail the call.
+    pub async fn run_program(
+        &self,
+        program: OsString,
+        args: Vec<OsString>,
+        stdin: Option<Vec<u8>>,
+        timeout: Option<Duration>,
+    ) -> Result<ShellRun, ToolExecutionError> {
+        let shell = self.clone();
+        blocking(move || {
+            let how = Spawn {
+                stdin,
+                ..Spawn::default()
+            };
+            let process = shell.start(None, &program, &args, how)?;
+            shell.finish(process, timeout).map(|(ran, _)| ran)
+        })
+        .await
+    }
+
     /// [`run`](Self::run), and how its output was cut.
     async fn execute(
         &self,
@@ -140,7 +162,17 @@ impl Shell {
         }
         let timeout = args.timeout_secs.map(Duration::from_secs);
         let shell = self.clone();
-        blocking(move || shell.finish(shell.start(&args)?, timeout)).await
+        blocking(move || {
+            let line = [OsString::from("-c"), OsString::from(args.command)];
+            let process = shell.start(
+                args.cwd.as_deref(),
+                OsStr::new("sh"),
+                &line,
+                Spawn::default(),
+            )?;
+            shell.finish(process, timeout)
+        })
+        .await
     }
 }
 
@@ -191,12 +223,15 @@ impl Tool for Shell {
 }
 
 impl Shell {
-    /// Starts the command `args` names in the workspace, as this shell's
-    /// launcher starts processes, its stdout and stderr in pipes of their
-    /// own.
-    fn start(&self, args: &ShellArgs) -> Result<Process, ToolExecutionError> {
+    fn start(
+        &self,
+        cwd: Option<&str>,
+        program: &OsStr,
+        args: &[OsString],
+        how: Spawn,
+    ) -> Result<Process, ToolExecutionError> {
         let base = self.launcher.cwd.as_deref();
-        let dir = match &args.cwd {
+        let dir = match cwd {
             Some(dir) => {
                 if self.confine {
                     self.workspace.place(base, true, dir)?;
@@ -208,11 +243,14 @@ impl Shell {
             }
             None => base.map(Path::to_path_buf),
         };
-        let how = Spawn::default();
-        let line = [OsString::from("-c"), OsString::from(&args.command)];
         self.workspace
-            .spawn(&self.launcher, dir.as_deref(), OsStr::new("sh"), &line, how)
-            .map_err(|error| ToolExecutionError::other(format!("could not run sh: {error}")))
+            .spawn(&self.launcher, dir.as_deref(), program, args, how)
+            .map_err(|error| {
+                ToolExecutionError::other(format!(
+                    "could not run {}: {error}",
+                    program.to_string_lossy()
+                ))
+            })
     }
 
     /// Waits for `process` to end, at most `timeout`, keeping its output as
