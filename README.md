@@ -137,7 +137,7 @@ model line becomes
 `Anthropic::from_env()?.completion(anthropic::CLAUDE_SONNET_5_5)`. The agent
 and the tool stay as they are.
 
-- Prepare documents with `EmbeddingBatch::new(documents)?`, then call `batch.embed(model).await?`. Extraction errors are local and send no requests.
+- Prepare documents with `EmbeddingBatch::new(documents)?`. Extraction errors are local and send no requests. Use `batch.in_memory_index(model).await?` for a searchable index with automatic IDs or `batch.in_memory_index_with_id(model, |doc| doc.id.clone()).await?` for custom IDs. Both reuse the model for queries. For separate document and query models or another store, get the vectors with `batch.embed(model).await?`.
 - A dozen vector stores behind one interface. Pass `rig::vector_store::VectorSearchRequest::new("guide", 5)` to `top_n_ids` for the five nearest matches.
 - `.tool(...)` queues typed tools, runtime callbacks or existing registrations. The builder registers them at `.build()` or `.prompt(...)`. [`DynamicTool::typed`](examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
 - Import `rig::ModelExt` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Use `model.instruct(system).prompt(input).await?` for one agent run or `model.instruct(system).build()` for reuse. Use `.prompt(input).stream()` for tool events and retry boundaries.

@@ -2,15 +2,9 @@
 //! Requires `COHERE_API_KEY` and the `derive` feature.
 //! Run it to see a semantic query retrieve the closest matching document.
 
-use rig::{
-    Embed,
-    embeddings::EmbeddingBatch,
-    providers::cohere::{self, Cohere},
-    vector_store::{
-        VectorSearchResult, VectorStoreIndex, in_memory_store::InMemoryVectorStore,
-        request::VectorSearchRequest,
-    },
-};
+use rig::prelude::*;
+use rig::providers::cohere::{self, Cohere};
+use rig::vector_store::VectorSearchResult;
 use serde::{Deserialize, Serialize};
 
 // Shape of data that needs to be RAG'ed.
@@ -74,14 +68,12 @@ async fn main() -> Result<(), anyhow::Error> {
     let embeddings = EmbeddingBatch::new(sample_documents())?
         .embed(document_model)
         .await?;
-
-    let vector_store =
-        InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| doc.id.clone());
+    let index = InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| doc.id.clone())
+        .index(search_model);
 
     let query = "Which instrument is found in the Nebulon Mountain Ranges?";
     let req = VectorSearchRequest::new(query, 1);
 
-    let index = vector_store.index(search_model);
     let results = index.top_n::<WordDefinition>(req).await?;
 
     print_matches(&results);
