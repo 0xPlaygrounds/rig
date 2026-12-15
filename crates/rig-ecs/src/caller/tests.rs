@@ -209,6 +209,49 @@ fn jobs_in_one_frame_see_earlier_spawns_and_receipts() {
     assert_eq!(app.world().resource::<Deliveries>().0, ["First"]);
 }
 
+/// Let the test settle the turn after the caller's jobs have run.
+fn pending_request(app: &mut App, caller: &AgentCaller, agent: &AgentId) -> (Entity, RequestId) {
+    app.configure_sets(Update, AgentLoop.run_if(|| false));
+    let entity = find(app.world_mut(), agent).unwrap_or(Entity::PLACEHOLDER);
+    let request = RequestId("pending".into());
+    let author = Author::agent(agent.clone(), Some(request.clone()));
+    let sent = answered(app, caller.send(agent.clone(), "First".into(), author));
+    assert_eq!(sent, Some(Ok(request.clone())));
+    (entity, request)
+}
+
+fn settle(app: &mut App, agent: Entity) {
+    let stopped = TurnOutcome::Stopped(crate::agent::Stop {
+        cause: crate::prelude::StopCause::User,
+        alone: false,
+    });
+    app.world_mut().spawn((ForAgent(agent), stopped, Settled));
+    app.world_mut().flush();
+}
+
+#[test]
+fn a_pending_reply_consumes_the_receipt() {
+    let started = app();
+    assert!(started.is_some());
+    let Some((mut app, caller, agent)) = started else {
+        return;
+    };
+    let (entity, request) = pending_request(&mut app, &caller, &agent);
+    let mut pending = pin!(caller.reply(request.clone()));
+    assert!(pending.as_mut().now_or_never().is_none());
+    app.update();
+    settle(&mut app, entity);
+    assert!(matches!(
+        pending.now_or_never(),
+        Some(Ok(TurnOutcome::Stopped(_)))
+    ));
+    let again = answered(&mut app, caller.reply(request.clone()));
+    assert!(
+        matches!(&again, Some(Err(CallerError::RequestNotFound(id))) if *id == request),
+        "{again:?}"
+    );
+}
+
 #[test]
 fn hosts_program_tools_cannot_be_called_directly_or_inherited_by_subagents() {
     let started = app();

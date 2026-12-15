@@ -80,6 +80,26 @@ fn a_fork_copies_the_log_up_to_a_turn_boundary_and_goes_on_by_itself() {
     assert_eq!(read.agents.len(), 5);
 }
 
+#[test]
+fn a_fork_of_a_retired_agent_stays_live_on_reopen() {
+    let (store, writer) = writer();
+    let mut main = Conversation::new();
+    say(
+        &writer,
+        "main",
+        &mut main,
+        &[Message::user("one?"), Message::assistant("one.")],
+    );
+    writer.retire("main");
+    let child = writer.fork_log("main", "child", None).expect("forked");
+    assert!(!child.retired);
+    assert_eq!(child.conversation.messages(), main.messages());
+
+    let (_, reopened) = Writer::open(store).expect("reopened");
+    assert!(reopened.agent("main").is_none());
+    assert_eq!(reopened.agent("child"), Some(&child));
+}
+
 /// A fork made after a compaction holds what it replaced: the copy has
 /// the records that made the summary, with their stamps.
 #[test]

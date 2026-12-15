@@ -3,6 +3,7 @@ use rig_core::{
     completion::{AssistantContent, CompletionRequest, CompletionResponse, Message, Usage},
     effect::{Answered, EffectId, EffectKind, EffectRecord, HandlerKey},
     error::{ErrorKind, ErrorReport},
+    streaming::Relayed,
 };
 
 use super::*;
@@ -106,12 +107,121 @@ fn stream_error_metadata_is_validated_and_released_with_its_records() {
     }
 }
 
+fn done() -> Relayed {
+    Relayed::Done(
+        CompletionResponse::new(
+            vec![AssistantContent::text("ok")],
+            Usage::default(),
+            rig_core::message::Origin::new("test.api", "test", ""),
+            serde_json::json!({}),
+        )
+        .into(),
+    )
+}
+
+fn unknown() -> Relayed {
+    Relayed::Item(rig_core::streaming::Item::Unknown(
+        serde_json::json!({"part": 1}).into(),
+    ))
+}
+
+async fn check_kept_stream(frames: Vec<Result<Relayed, ErrorReport>>) {
+    use futures::StreamExt;
+    use rig_core::{
+        completion::{ModelRef, ProviderCapabilities},
+        effect::{FamilyDescriptor, HandlerDescriptor},
+        serve::{Dispatch, DispatchContext, ErasedHandler, Recorder, Reply, Serve},
+    };
+    use std::sync::Arc;
+
+    struct Source(Vec<Result<Relayed, ErrorReport>>);
+
+    impl Serve for Source {
+        fn descriptor(&self) -> HandlerDescriptor {
+            HandlerDescriptor {
+                key: "model".into(),
+                family: FamilyDescriptor::Completion {
+                    model: ModelRef::new("test"),
+                    capabilities: ProviderCapabilities::new(),
+                },
+                layers: vec![],
+            }
+        }
+
+        async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
+            Reply::Stream(Box::pin(futures::stream::iter(self.0.clone())))
+        }
+    }
+
+    let id = EffectId::from_raw(1);
+    let kind = EffectKind::Completion {
+        request: request().into(),
+        stream: true,
+    };
+    let source = ErasedHandler::new(Source(frames.clone()));
+    let dispatch = || Dispatch::new(id, true);
+    let expected = source
+        .handle(kind.clone(), dispatch())
+        .await
+        .into_outcome()
+        .await;
+    assert!(matches!(expected, Ok(Answered::Completion(_))));
+
+    let recorder = Arc::new(EffectLogRecorder::keeping_stream_events());
+    recorder.begin(
+        id,
+        source.key().clone(),
+        kind.clone(),
+        DispatchContext::default(),
+    );
+    let live = source
+        .handle(kind.clone(), dispatch().recorded_by(recorder.clone()))
+        .await;
+    let drained = live.into_stream().collect::<Vec<_>>().await;
+    assert_eq!(drained, frames);
+    let log = recorder.take();
+    let log: EffectLog = serde_json::from_value(serde_json::to_value(log).unwrap()).unwrap();
+    let replay = || EffectLogReplayer::for_key(&log, source.key()).unwrap();
+    let folded = replay()
+        .serve(kind.clone(), dispatch())
+        .await
+        .into_outcome()
+        .await;
+    let replayed = replay()
+        .serve(kind, dispatch())
+        .await
+        .into_stream()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(
+        serde_json::to_value(folded).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+    assert_eq!(replayed, drained);
+}
+
+#[tokio::test]
+async fn kept_stream_replay_does_not_promote_a_late_error_to_the_outcome() {
+    check_kept_stream(vec![
+        Ok(done()),
+        Err(ErrorReport::new(ErrorKind::Response, "late")),
+        Ok(unknown()),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn kept_stream_replay_distinguishes_items_before_and_after_done() {
+    check_kept_stream(vec![Ok(unknown()), Ok(done())]).await;
+    check_kept_stream(vec![Ok(done()), Ok(unknown())]).await;
+}
+
 #[tokio::test]
 async fn replay_retains_exact_size_through_the_terminal_item() {
     use futures::{Stream, StreamExt};
     use rig_core::{
         serve::{Dispatch, Reply, Serve},
-        streaming::{Item, Relayed, StreamRecord},
+        streaming::{Item, StreamRecord},
     };
     let id = EffectId::from_raw(1);
     let kind = EffectKind::Completion {

@@ -294,6 +294,30 @@ fn an_ignored_call_leaves_a_peer_with_its_id_in_the_turn() {
 }
 
 #[test]
+fn ignoring_the_first_to_end_keeps_the_first_to_start_even_for_identical_calls() {
+    let typo = tool_call("dup", "typo");
+    let mut events = call(0, &typo);
+    let end = events.pop().expect("end");
+    events.extend(text(1, "between"));
+    events.extend(call(2, &typo));
+    events.push(end);
+    let stream = StreamRecord::parse(serde_json::Value::Array(events))
+        .expect("overlapping calls")
+        .into_items();
+    let (last, prefix) = stream.split_last().expect("first call ends last");
+    let mut asm = assembler();
+    surface_invalid(&mut asm, prefix);
+    ignore_pending(&mut asm);
+    assert!(asm.ingest(last.clone()).unwrap().is_break());
+    let reply = response(rig_core::streaming::delivered(&stream));
+    let expected = vec![
+        AssistantContent::ToolCall(typo),
+        AssistantContent::text("between"),
+    ];
+    assert_eq!(asm.partial_turn(&reply).content, expected);
+}
+
+#[test]
 fn a_cut_call_keeps_its_position_after_an_ignored_call_is_removed() {
     let ignored = tool_call("ignored", "multiply");
     let cut = tool_call("cut", "add");
@@ -367,7 +391,7 @@ fn a_checkpoint_keeps_held_arguments_until_their_name_is_repaired() {
     assert!(restored.pending_invalid().is_some());
     let mut run = AgentRun::new("repair");
     run.next_step().expect("call model");
-    let partial = restored.partial_turn(&response(vec![AssistantContent::ToolCall(peer)]));
+    let partial = restored.partial_turn(&response(vec![AssistantContent::ToolCall(peer.clone())]));
     let StreamedResolution::Repaired {
         items: released, ..
     } = run
@@ -390,6 +414,17 @@ fn a_checkpoint_keeps_held_arguments_until_their_name_is_repaired() {
     assert!(
         run.ignore_streamed_invalid_tool_call(&mut restored)
             .is_err()
+    );
+    let turn = restored.finish(&response(vec![
+        AssistantContent::ToolCall(tool_call("c", "typo")),
+        AssistantContent::ToolCall(peer.clone()),
+    ]));
+    assert_eq!(
+        turn.choice,
+        vec![
+            AssistantContent::ToolCall(tool_call("c", "add")),
+            AssistantContent::ToolCall(peer),
+        ]
     );
 }
 
