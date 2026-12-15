@@ -495,6 +495,30 @@ impl StreamedTurnAssembler {
         }
     }
 
+    /// The accepted turn and whether the original contained calls. Only
+    /// observers still need the resolved choice in the completion scope.
+    pub(crate) fn for_driver(
+        self,
+        response: &mut CompletionResponse,
+        observed: bool,
+    ) -> (StreamedTurn, bool) {
+        let calls = super::has_tool_calls(&response.choice);
+        let turn = if calls {
+            self.finish(response)
+        } else {
+            StreamedTurn {
+                head: response.head(),
+                choice: std::mem::take(&mut response.choice),
+                policy: self.policy,
+                cut_off: Vec::new(),
+            }
+        };
+        if observed {
+            response.choice.clone_from(&turn.choice);
+        }
+        (turn, calls)
+    }
+
     /// A wire can reorder the choice, but issues distinct ids. A replay
     /// may repeat an id, in which case its occurrences follow part order.
     fn resolved<'a, 'b>(

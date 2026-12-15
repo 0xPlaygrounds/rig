@@ -120,9 +120,8 @@ pub(super) fn drive_agent(
             }
             span
         };
-        // Keep the provider order for the stream even if history reorders it.
-        let mut last_final_choice = Vec::new();
-        let mut last_response_id = None;
+        // A checkpoint can settle without another live model turn.
+        let mut live_calls = None;
         // Hooks must see resumed entries from their first invocation.
         hook_ctx.seed_entries(run.entries());
         // Step-boundary flushing includes hook state in serialization; settlement
@@ -396,13 +395,10 @@ pub(super) fn drive_agent(
                                 };
                                 yield Ok(DriveItem::CompletionCall(call));
                                 let Some(assembler) = assembler else { break 'attempt None };
-                                let turn = assembler.finish(response);
-                                last_response_id = response.response_id().map(str::to_owned);
-                                last_final_choice = std::mem::take(&mut response.choice);
-                                // Only hooks and content telemetry read the scope's resolved choice.
-                                if has_hooks || runner.config.record_telemetry_content {
-                                    response.choice = turn.choice.clone();
-                                }
+                                let (turn, had_calls) = assembler.for_driver(
+                                    response, has_hooks || runner.config.record_telemetry_content,
+                                );
+                                live_calls = Some(had_calls);
                                 if let Err(err) = run.streamed_turn(turn) {
                                     break 'attempt Some(err);
                                 }
@@ -415,9 +411,7 @@ pub(super) fn drive_agent(
                         ).await;
                         match decision {
                             Err(err) => break 'attempt Some(err),
-                            Ok(ModelTurnDecision::Advance { replaced: Some(choice) }) if streams => {
-                                last_final_choice = choice;
-                            }
+                            Ok(ModelTurnDecision::Replaced) => live_calls = Some(false),
                             Ok(ModelTurnDecision::Retried) if streams => {
                                 yield Ok(DriveItem::ModelTurnRetried { turn });
                             }
@@ -522,7 +516,7 @@ pub(super) fn drive_agent(
                     }
                     settle_run(&runner, &hook_ctx, &run, SettledOutcome::Response(&response)).await;
                     yield Ok(if streams {
-                        finish_streaming(&runner, response, last_final_choice, last_response_id)
+                        finish_streaming(&runner, response, live_calls)
                     } else {
                         DriveItem::Done(response)
                     });
@@ -863,32 +857,35 @@ impl DeltaBuffers {
 fn finish_streaming(
     runner: &AgentBuilder<RunTools>,
     mut response: PromptResponse,
-    choice: Vec<AssistantContent>,
-    response_id: Option<String>,
+    live_calls: Option<bool>,
 ) -> DriveItem {
-    response.content = if crate::run::has_tool_calls(&choice) {
-        output_content(choice, response.output())
-    } else {
-        if choice.iter().all(AssistantContent::is_blank) {
+    match live_calls {
+        // The stream collapses accompanying prose even when every tool was
+        // ignored. A successful output submission is already in this form.
+        Some(true) if response.output_tool_calls() == 0 => {
+            let output = response.output();
+            response.content = output_content(response.content, output);
+        }
+        Some(false) if response.content.iter().all(AssistantContent::is_blank) => {
+            let response_id = response
+                .completion_calls
+                .last()
+                .and_then(|call| call.identity.response_id.as_deref());
             tracing::warn!(
                 agent_name = runner.agent_name_or_default(),
                 ?response_id,
                 "Streaming turn completed without assistant text; final response will be empty"
             );
         }
-        choice
-    };
+        _ => {}
+    }
     DriveItem::Done(response.with_output_tool_calls(0))
 }
 
 /// Resolved outcome of the shared, medium-neutral model-turn hook.
 enum ModelTurnDecision {
-    /// Accept the turn and advance normally. Carries the content a hook
-    /// replaced the turn with, when one did. The streaming surface's final item
-    /// follows it.
-    Advance {
-        replaced: Option<Vec<AssistantContent>>,
-    },
+    Advance,
+    Replaced,
     /// The turn was rejected and the run is ready to issue another model call.
     Retried,
 }
@@ -916,7 +913,7 @@ async fn settle_model_turn(
     };
     if recovered {
         record(run, scope);
-        return Ok(ModelTurnDecision::Advance { replaced: None });
+        return Ok(ModelTurnDecision::Advance);
     }
     let (action, response) = scope.close(runner, hook_ctx).await?;
     let hooks = &runner.config.hooks;
@@ -964,7 +961,11 @@ async fn settle_model_turn(
     if let HookAction::Stop(reason) = action {
         return Err(run.cancel_error(reason));
     }
-    Ok(ModelTurnDecision::Advance { replaced })
+    Ok(if replaced.is_some() {
+        ModelTurnDecision::Replaced
+    } else {
+        ModelTurnDecision::Advance
+    })
 }
 
 /// Dispatch any effect through the agent's handlers at the dispatch boundary:
