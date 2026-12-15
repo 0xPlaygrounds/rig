@@ -702,7 +702,7 @@ where
                 if first_error.is_some() && answer.ends_run() {
                     return None;
                 }
-                ran.extend(executed.map(|call| (answer.index, call)));
+                ran.extend(executed.map(|call| (answer.ticket.index, call)));
                 Some(answer)
             }
         }))?;

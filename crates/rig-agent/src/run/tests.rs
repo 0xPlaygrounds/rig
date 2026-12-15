@@ -1928,6 +1928,55 @@ fn call_ids(calls: &[PendingToolCall]) -> Vec<String> {
 }
 
 #[test]
+fn a_saved_ticket_for_a_different_name_rejects_the_whole_submission() {
+    let mut run = persist_and_resume(drive_to_two_pending_calls());
+    let first = exec_call(expect_call_tools(&mut run).remove(0));
+    let saved = |name: &str| {
+        serde_json::from_value::<ExecCall>(json!({
+            "turn": 1, "index": 1,
+            "tool_call": {
+                "id": {"provider": "call_2"},
+                "function": {"name": name, "arguments": {"x": 1}}
+            }
+        }))
+        .expect("saved executable ticket")
+    };
+    run.answer_all([
+        first.clone().answer(success("2")),
+        saved("subtract").answer(success("0")),
+    ])
+    .expect_err("same position, id and arguments but a different tool");
+    assert!(!run.effect_committed());
+    assert_eq!(call_ids(&expect_call_tools(&mut run)), ["call_1", "call_2"]);
+    run.answer_all([
+        first.answer(success("2")),
+        saved("add").answer(success("2")),
+    ])
+    .expect("the original tickets still close both calls");
+}
+
+#[test]
+fn a_malformed_answer_must_match_the_raw_text_not_just_the_salvaged_object() {
+    let mut run = AgentRun::new("add").max_turns(2);
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(malformed_call_turn("c1"))
+            .expect("proposal"),
+    );
+    let ticket = expect_call_tools(&mut run).remove(0);
+    let mut saved = serde_json::to_value(&ticket).expect("save malformed ticket");
+    saved["Malformed"]["tool_call"]["function"]["invalid_arguments"] =
+        json!(r#"{"private-marker":"#);
+    let wrong = serde_json::from_value(saved).expect("restore malformed ticket");
+    let answer = answer_open(wrong, "unused");
+    assert!(!format!("{answer:?}").contains("private-marker"));
+    let err = run.answer(answer).expect_err("different malformed text");
+    assert!(!format!("{err:?}").contains("private-marker"));
+    run.answer(answer_open(ticket, "unused"))
+        .expect("original text");
+}
+
+#[test]
 fn a_run_persisted_mid_batch_resumes_with_only_the_unanswered_calls() {
     let mut run = drive_to_two_pending_calls();
     let second = expect_call_tools(&mut run).remove(1);
@@ -2933,4 +2982,29 @@ fn retry_model_turn_feedback_preserves_correction_on_failed_output_tool_turn() {
         "failed assistant tool turn must not enter history with feedback: {history:?}"
     );
     expect_call_model(&mut run);
+}
+
+#[test]
+fn a_result_for_different_arguments_cannot_close_the_same_position() {
+    let mut run = AgentRun::new("add").max_turns(2);
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(tool_call_turn("same", "add"))
+            .expect("proposal"),
+    );
+    let correct = exec_call(expect_call_tools(&mut run).remove(0));
+    let mut changed = serde_json::to_value(&correct).expect("save ticket");
+    *changed
+        .pointer_mut("/tool_call/function/arguments/x")
+        .expect("argument") = json!(2);
+    let wrong: ExecCall = serde_json::from_value(changed).expect("restore changed ticket");
+    let mut restored = persist_and_resume(run);
+    assert_eq!(wrong.id(), correct.id());
+    assert_ne!(wrong.arguments(), correct.arguments());
+    assert!(restored.answer(wrong.answer(success("ok"))).is_err());
+    assert!(!restored.effect_committed());
+    assert_eq!(expect_call_tools(&mut restored).len(), 1);
+    restored
+        .answer(correct.answer(success("ok")))
+        .expect("correct call after rejection");
 }

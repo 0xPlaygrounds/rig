@@ -1329,7 +1329,8 @@ impl AgentRun {
     ///
     /// # Errors
     /// A protocol violation, storing nothing, for an answer whose call is not
-    /// open. A malformed call's `Stop`, `Fail` or `Repair` ends the run once
+    /// open with the same turn, position, kind, id, name and arguments.
+    /// A malformed call's `Stop`, `Fail` or `Repair` ends the run once
     /// every answer is checked; the run keeps the other answers, and the
     /// first such answer in call order wins.
     pub fn answer_all(
@@ -1344,13 +1345,10 @@ impl AgentRun {
         // but submission order decides which protocol violation to report.
         let mut staged = BTreeMap::new();
         let mut any_executed = false;
-        for ToolAnswer {
-            turn: issued,
-            index,
-            call,
-            kind,
-        } in answers
-        {
+        for ToolAnswer { ticket, kind } in answers {
+            let issued = ticket.turn;
+            let index = ticket.index;
+            let call = &ticket.tool_call.id;
             let content = match (batch.slots.get(index), kind) {
                 _ if issued != turn => {
                     return Err(self.protocol_violation(format_args!(
@@ -1366,13 +1364,13 @@ impl AgentRun {
                     )));
                 }
                 (Some(ToolSlot::Execute(tool_call)), AnswerKind::Executed(result))
-                    if tool_call.id == call =>
+                    if ticket.matches(tool_call) =>
                 {
                     any_executed |= !result.is_skipped();
                     Ok(UserContent::ToolResult(tool_call.answer(&result)))
                 }
                 (Some(ToolSlot::Malformed(tool_call)), AnswerKind::Malformed(action))
-                    if tool_call.id == call =>
+                    if ticket.matches(tool_call) =>
                 {
                     malformed_answer(tool_call, action)
                 }

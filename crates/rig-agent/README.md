@@ -124,7 +124,11 @@ This driver does not run agent hooks, retrieval or automatic memory. It uses
 the run's invalid-call policy, and rejects a batch with malformed arguments.
 Use the stepper for custom recovery. An interrupted attempt can be reissued;
 persisting a run does not make external effects idempotent. Keep tickets bound
-to their originating run and resume only trusted, single-use checkpoints.
+to their originating run and resume only trusted, single-use checkpoints. Answers
+must match the original turn, position, kind, ID, name and decoded arguments.
+Keep the issued ticket even if a dispatch hook changes the execution arguments.
+Use a lossless checkpoint codec for both sides. For JSON with floating-point
+arguments, enable `serde_json`'s `float_roundtrip` feature in the application.
 
 `rig_agent::run::AgentRun` is a steppable, serializable state machine: it owns
 every *decision* the agent loop makes — turn budget, tool-call validation and
