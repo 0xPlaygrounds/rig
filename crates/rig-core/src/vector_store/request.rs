@@ -104,6 +104,11 @@ impl<F> VectorSearchRequest<F> {
         self.filter.as_ref()
     }
 
+    /// Consume the request and move its filter into a backend query.
+    pub fn into_filter(self) -> Option<F> {
+        self.filter
+    }
+
     /// Transforms the filter type using the provided function.
     ///
     /// This is useful for converting between filter representations, such as

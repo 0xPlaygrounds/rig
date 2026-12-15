@@ -6,13 +6,14 @@
 //! ```
 
 use crate::catalog::ModelFacts;
-use crate::completion::{self, ProviderCapabilities};
+use crate::completion;
 use crate::error::EncodeError;
 use crate::json_utils::Lenient;
 use crate::operation::Completion;
-use crate::providers::openai::wire::OpenAIConfig;
 pub(crate) use crate::providers::openai::wire::ResponsesContract;
-use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
+use crate::providers::openai::wire::route::completion_descriptor;
+use crate::providers::openai::wire::{OpenAIConfig, Route};
+use crate::wire::{Descriptor, Encoded, Mode, Wire};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -138,15 +139,10 @@ impl Wire for Responses {
 
     /// The xAI contract does not compose native structured output with tools.
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(self.provider.dialect.name)
-            .model(self.model.as_str())
-            .facts(&self.facts)
-            .capabilities(Capabilities::completion(
-                ProviderCapabilities::default().with_native_output_tool_composition(
-                    self.provider.dialect.quirks.responses.contract != ResponsesContract::Xai,
-                ),
-            ))
-            .replay(self)
+        completion_descriptor(
+            self,
+            self.provider.dialect.quirks.responses.contract != ResponsesContract::Xai,
+        )
     }
 
     fn encode(
@@ -166,16 +162,8 @@ impl Wire for Responses {
             http::Request::post(self.provider.uri(quirks.path, None)),
         );
         let body = self.responses_request(&request, super::Delivery::Http(mode))?;
-        let request = builder
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(body.into_body())?;
-
-        let framing = match mode {
-            Mode::Streaming => Framing::Sse,
-            Mode::Unary => Framing::Whole,
-        };
-        let encoded = Encoded::new(request, framing)
-            .with_request_id_header(self.provider.dialect.request_id_header);
+        let builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+        let encoded = self.provider.completion_post(builder, body, mode)?;
         Ok(if codex {
             encoded.with_relaxed_content_type()
         } else {
@@ -279,28 +267,8 @@ impl crate::completion::ReplayTarget for Responses {
         }
     }
 
-    /// Responses carries user and tool-result images as data URLs, URLs or
-    /// file ids, documents as files or text, and no audio, video or
-    /// assistant image. File ids need a dialect that resolves them, and
-    /// xAI's `input_image` takes none.
     fn encodes(&self, _model: &str, media: crate::completion::Media<'_>) -> bool {
-        use crate::completion::{Media, Place};
-        use crate::message::{Attachment, DocumentSourceKind as Source};
-        let quirks = &self.provider.dialect.quirks;
-        match media {
-            Media::Image(_, Place::Assistant) | Media::Audio(_) | Media::Video(_) => false,
-            Media::Image(image, _) => match image.data {
-                Source::FileId(_) => {
-                    quirks.accepts_file_ids && quirks.responses.contract != ResponsesContract::Xai
-                }
-                _ => image.link().is_some(),
-            },
-            Media::Document(document) => match document.attachment(true) {
-                Some(Attachment::Id(_)) => quirks.accepts_file_ids,
-                Some(_) => true,
-                None => false,
-            },
-        }
+        Route::Responses.encodes(&self.provider.dialect, media)
     }
 
     /// A request naming `previous_response_id` or a `conversation`
@@ -325,11 +293,12 @@ impl crate::completion::ReplayTarget for Responses {
         _source: Option<&crate::message::Origin>,
     ) -> String {
         use crate::providers::internal::wire_ids::{legal_call_id, short_hash};
-        let legal = legal_call_id(id, 64);
-        match legal.trim_end_matches('_') {
-            // An id with nothing legal in it still names its call.
-            "" => short_hash(id),
-            trimmed => trimmed.to_owned(),
+        let mut legal = legal_call_id(id, 64);
+        legal.truncate(legal.trim_end_matches('_').len());
+        if legal.is_empty() {
+            short_hash(id)
+        } else {
+            legal
         }
     }
 }

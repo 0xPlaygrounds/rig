@@ -29,9 +29,8 @@ use crate::message::{
     UserContent,
 };
 use crate::operation::Completion;
-use crate::providers::internal::chat;
-use crate::providers::internal::object;
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{chat, object, set_fields};
 use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
 
 /// Where the native chat endpoint sits under the API root.
@@ -135,16 +134,13 @@ impl NativeChat {
             .collect();
         let response_format = request
             .output_schema
-            .clone()
-            .map(|schema| json!({"type": "json_object", "schema": schema.to_value()}));
-        Ok(crate::providers::internal::set_fields([
+            .as_ref()
+            .map(|schema| json!({"type": "json_object", "schema": schema.as_value()}));
+        Ok(set_fields([
             ("model", Some(Value::String(model))),
             ("messages", Some(Value::Array(messages))),
-            (
-                "documents",
-                (!documents.is_empty()).then_some(Value::Array(documents)),
-            ),
-            ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
+            ("documents", chat::nonempty(documents)),
+            ("tools", chat::nonempty(tools)),
             ("tool_choice", tool_choice.map(Value::from)),
             (
                 "strict_tools",
@@ -182,17 +178,15 @@ impl NativeChat {
                 Some(Value::Array(cited)) => cited,
                 _ => Vec::new(),
             };
-            let part = match block {
-                AssistantContent::Text(text) if !text.text.is_empty() => {
-                    json!({"type": "text", "text": text.text})
-                }
+            let (kind, text) = match block {
+                AssistantContent::Text(text) if !text.text.is_empty() => ("text", &text.text),
                 AssistantContent::Reasoning(reasoning) if plan_block => {
                     citations.extend(cited);
                     plan.push_str(&reasoning.text);
                     continue;
                 }
                 AssistantContent::Reasoning(reasoning) if !reasoning.text.is_empty() => {
-                    json!({"type": "thinking", "thinking": reasoning.text})
+                    ("thinking", &reasoning.text)
                 }
                 AssistantContent::Opaque(opaque)
                     if opaque.replay && opaque.item.get("type").is_some() =>
@@ -220,7 +214,7 @@ impl NativeChat {
                 citations.push(citation);
             }
             content.push(if item.is_empty() {
-                part
+                json!({"type": kind, (kind): text})
             } else {
                 Value::Object(item)
             });
@@ -228,24 +222,15 @@ impl NativeChat {
         if content.is_empty() && calls.is_empty() {
             return None;
         }
-        Some(Value::Object(crate::providers::internal::set_fields([
+        Some(Value::Object(set_fields([
             ("role", Some(Value::from("assistant"))),
-            (
-                "content",
-                (!content.is_empty()).then_some(Value::Array(content)),
-            ),
+            ("content", chat::nonempty(content)),
             (
                 "tool_plan",
                 (!plan.is_empty()).then_some(Value::String(plan)),
             ),
-            (
-                "tool_calls",
-                (!calls.is_empty()).then_some(Value::Array(calls)),
-            ),
-            (
-                "citations",
-                (!citations.is_empty()).then_some(Value::Array(citations)),
-            ),
+            ("tool_calls", chat::nonempty(calls)),
+            ("citations", chat::nonempty(citations)),
         ])))
     }
 }
@@ -285,13 +270,13 @@ fn document_value(position: usize, document: &Document) -> Value {
 /// text, or an image by URL. Replay leaves no other part.
 fn user_part(part: &UserContent) -> Result<Value, EncodeError> {
     Ok(match part {
-        UserContent::Text(text) => json!({"type": "text", "text": text.text}),
+        UserContent::Text(text) => chat::text(&text.text),
         UserContent::Image(image) => {
             let url = image.link().ok_or_else(|| unsendable("an image"))?.url();
             object! {"type": "image_url", "image_url": object! {"url": url}}
         }
         UserContent::Document(document) => match &document.data {
-            DocumentData::Text(text) => json!({"type": "text", "text": text}),
+            DocumentData::Text(text) => chat::text(text),
             DocumentData::File(_) => return Err(unsendable("a document")),
         },
         UserContent::Audio(_) => return Err(unsendable("audio")),
@@ -317,10 +302,8 @@ fn tool_message(result: &ToolResult, ids: &WireIds) -> Value {
         .content
         .iter()
         .filter_map(|part| match part {
-            ToolResultContent::Text(text) => Some(json!({"type": "text", "text": text.text})),
-            ToolResultContent::Json { value } => {
-                Some(json!({"type": "text", "text": value.to_string()}))
-            }
+            ToolResultContent::Text(text) => Some(chat::text(&text.text)),
+            ToolResultContent::Json { value } => Some(chat::text(value.to_string())),
             ToolResultContent::Image(_) => None,
         })
         .collect();

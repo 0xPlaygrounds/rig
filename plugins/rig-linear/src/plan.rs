@@ -109,24 +109,19 @@ impl Plan {
 
     /// Closes the plan as the run ended. Whether it changed.
     pub(crate) fn end(&mut self, outcome: OutcomeKind) -> bool {
-        let before = self.steps.clone();
-        match outcome {
-            OutcomeKind::Done => {
-                for (_, status) in &mut self.steps {
-                    *status = PlanStatus::Completed;
-                }
+        let (from, next) = match outcome {
+            OutcomeKind::Done => (0, PlanStatus::Completed),
+            OutcomeKind::GaveUp => (self.current.unwrap_or(0), PlanStatus::Canceled),
+            OutcomeKind::NeedsInput => return false,
+        };
+        let mut changed = false;
+        for (_, status) in self.steps.iter_mut().skip(from) {
+            if *status != PlanStatus::Completed && *status != next {
+                *status = next;
+                changed = true;
             }
-            OutcomeKind::GaveUp => {
-                let from = self.current.unwrap_or(0);
-                for (_, status) in self.steps.iter_mut().skip(from) {
-                    if *status != PlanStatus::Completed {
-                        *status = PlanStatus::Canceled;
-                    }
-                }
-            }
-            OutcomeKind::NeedsInput => {}
         }
-        self.steps != before
+        changed
     }
 }
 

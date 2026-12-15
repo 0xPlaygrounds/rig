@@ -207,9 +207,8 @@ impl ToolExecutionError {
     }
 
     /// Replace the model-visible output with literal text feedback.
-    pub fn with_model_feedback(mut self, feedback: impl Into<String>) -> Self {
-        self.model_output = ToolOutput::text(feedback);
-        self
+    pub fn with_model_feedback(self, feedback: impl Into<String>) -> Self {
+        self.with_model_output(ToolOutput::text(feedback))
     }
 
     /// Replace the model-visible output with canonical JSON or multimodal
@@ -226,9 +225,9 @@ impl ToolExecutionError {
     /// keep failures actionable. Call this when an explicitly constructed
     /// error's operator diagnostic may contain secrets; [`Self::from_error`]
     /// already uses this safe presentation for arbitrary source errors.
-    pub(crate) fn redact_model_feedback(mut self) -> Self {
-        self.model_output = ToolOutput::text(self.kind.default_model_feedback());
-        self
+    pub(crate) fn redact_model_feedback(self) -> Self {
+        let feedback = self.kind.default_model_feedback();
+        self.with_model_feedback(feedback)
     }
 
     /// Override the retryability hint.
@@ -381,9 +380,7 @@ enum ToolDisposition {
 /// the stable query methods on this type.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
-pub struct ToolResult {
-    disposition: ToolDisposition,
-}
+pub struct ToolResult(ToolDisposition);
 
 impl std::fmt::Debug for ToolResult {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -405,33 +402,28 @@ impl std::fmt::Debug for ToolResult {
 impl ToolResult {
     /// Creates a successful canonical tool result.
     pub fn success(output: ToolOutput) -> Self {
-        Self {
-            disposition: ToolDisposition::Success(output),
-        }
+        Self(ToolDisposition::Success(output))
     }
 
     /// Creates a failed or refused canonical tool result.
     pub fn failed(error: ToolExecutionError) -> Self {
-        let disposition = if error.is_refusal() {
+        Self(if error.is_refusal() {
             ToolDisposition::Refused(error)
         } else {
             ToolDisposition::Error(error)
-        };
-        Self { disposition }
+        })
     }
 
     /// Creates a result for a call skipped by runtime policy.
     pub fn skipped(reason: impl Into<String>) -> Self {
-        Self {
-            disposition: ToolDisposition::Skipped(ToolOutput::text(reason)),
-        }
+        Self(ToolDisposition::Skipped(ToolOutput::text(reason)))
     }
 
     /// The same result with its model-visible output replaced, keeping its
     /// disposition: a success or a skip carries the new output; a failure or
     /// refusal keeps its error and presents the new output to the model.
     pub fn with_output(mut self, output: ToolOutput) -> Self {
-        match &mut self.disposition {
+        match &mut self.0 {
             ToolDisposition::Success(current) | ToolDisposition::Skipped(current) => {
                 *current = output
             }
@@ -444,7 +436,7 @@ impl ToolResult {
 
     /// Current model-visible output, including replacements made by [`Self::with_output`].
     pub fn output(&self) -> &ToolOutput {
-        match &self.disposition {
+        match &self.0 {
             ToolDisposition::Success(output) | ToolDisposition::Skipped(output) => output,
             ToolDisposition::Error(error) | ToolDisposition::Refused(error) => error.model_output(),
         }
@@ -454,7 +446,7 @@ impl ToolResult {
     ///
     /// Intentional refusals are available through [`Self::refusal`] instead.
     pub fn error(&self) -> Option<&ToolExecutionError> {
-        match &self.disposition {
+        match &self.0 {
             ToolDisposition::Error(error) => Some(error),
             ToolDisposition::Success(_)
             | ToolDisposition::Refused(_)
@@ -466,7 +458,7 @@ impl ToolResult {
     ///
     /// This is mutually exclusive with [`Self::error`].
     pub fn refusal(&self) -> Option<&ToolExecutionError> {
-        match &self.disposition {
+        match &self.0 {
             ToolDisposition::Refused(error) => Some(error),
             ToolDisposition::Success(_)
             | ToolDisposition::Error(_)
@@ -476,7 +468,7 @@ impl ToolResult {
 
     /// Whether the tool completed successfully.
     pub fn is_success(&self) -> bool {
-        matches!(&self.disposition, ToolDisposition::Success(_))
+        matches!(&self.0, ToolDisposition::Success(_))
     }
 
     /// Whether execution failed.
@@ -490,7 +482,7 @@ impl ToolResult {
     /// Whether the framework skipped execution before the tool body ran. A
     /// policy denial (an `ErrorKind::Denied` report) is a refusal, not a skip.
     pub fn is_skipped(&self) -> bool {
-        matches!(&self.disposition, ToolDisposition::Skipped(_))
+        matches!(&self.0, ToolDisposition::Skipped(_))
     }
 
     /// Whether the tool, or a policy that denied the call, refused execution.
@@ -509,7 +501,7 @@ impl ToolResult {
     /// Converts success or skipped dispositions to `Ok(output)` and errors or
     /// refusals to `Err(error)`.
     pub fn into_result(self) -> Result<ToolOutput, ToolExecutionError> {
-        match self.disposition {
+        match self.0 {
             ToolDisposition::Success(output) | ToolDisposition::Skipped(output) => Ok(output),
             ToolDisposition::Error(error) | ToolDisposition::Refused(error) => Err(error),
         }
@@ -517,7 +509,7 @@ impl ToolResult {
 
     /// Stable telemetry disposition: `success`, `error`, `denied`, or `skipped`.
     pub fn status_name(&self) -> &'static str {
-        match &self.disposition {
+        match &self.0 {
             ToolDisposition::Success(_) => "success",
             ToolDisposition::Error(_) => "error",
             ToolDisposition::Refused(_) => "denied",

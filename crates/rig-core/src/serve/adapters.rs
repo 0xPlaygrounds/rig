@@ -371,7 +371,7 @@ where
 /// A [`Tool`] as a handler, keyed by its name.
 pub struct ToolAdapter<T> {
     tool: T,
-    embedding: Option<ToolEmbeddingDescriptor>,
+    pub(crate) embedding: Option<Arc<ToolEmbeddingDescriptor>>,
 }
 
 impl<T: Tool> ToolAdapter<T> {
@@ -395,7 +395,7 @@ impl<T: Tool> ToolAdapter<T> {
         };
         Ok(Self {
             tool,
-            embedding: Some(embedding),
+            embedding: Some(Arc::new(embedding)),
         })
     }
 
@@ -406,7 +406,7 @@ impl<T: Tool> ToolAdapter<T> {
 
     /// The retrieval descriptor of a [`Self::retrievable`] adapter.
     pub fn embedding(&self) -> Option<&ToolEmbeddingDescriptor> {
-        self.embedding.as_ref()
+        self.embedding.as_deref()
     }
 
     /// Runs the tool on JSON `args` with an empty [`ToolContext`], as
@@ -494,7 +494,7 @@ where
                 name: T::NAME.to_owned(),
                 description: self.tool.description(),
                 parameters: self.tool.parameters(),
-                embedding: self.embedding.clone(),
+                embedding: self.embedding().cloned(),
             },
             layers: Vec::new(),
         }

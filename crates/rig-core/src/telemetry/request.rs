@@ -8,6 +8,8 @@
 
 use std::time::Duration;
 
+use super::record_if_some;
+
 /// Structural request metadata supplied by an [`Operation`](crate::wire::Operation)
 /// before a physical attempt is sent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -89,12 +91,8 @@ impl ProviderRequestSpan {
             cache_write_tokens = tracing::field::Empty,
             outcome = tracing::field::Empty,
         );
-        if let Some(tier) = request.requested_tier {
-            span.record("requested_tier", tier);
-        }
-        if let Some(count) = request.question_count {
-            span.record("question_count", count);
-        }
+        record_if_some(&span, "requested_tier", request.requested_tier);
+        record_if_some(&span, "question_count", request.question_count);
         Self {
             span,
             first_byte_recorded: false,
@@ -109,9 +107,7 @@ impl ProviderRequestSpan {
 
     /// Record HTTP status and first-byte elapsed time on the first response.
     pub(crate) fn record_first_byte(&mut self, status: Option<u16>, elapsed: Duration) {
-        if let Some(status) = status {
-            self.span.record("status", u64::from(status));
-        }
+        record_if_some(&self.span, "status", status.map(u64::from));
         if !self.first_byte_recorded {
             self.first_byte_recorded = true;
             let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
@@ -131,22 +127,18 @@ impl ProviderRequestSpan {
             return;
         }
         self.settled = true;
-        if let Some(status) = status {
-            self.span.record("status", u64::from(status));
-        }
+        record_if_some(&self.span, "status", status.map(u64::from));
         let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         self.span.record("duration_ms", ms);
-        if let Some(tier) = response.served_tier.as_deref().and_then(served_tier) {
-            self.span.record("served_tier", tier);
-        }
-        super::record_counts(
+        let tier = response.served_tier.as_deref().and_then(served_tier);
+        record_if_some(&self.span, "served_tier", tier);
+        record_if_some(&self.span, "input_tokens", response.input_tokens);
+        record_if_some(&self.span, "output_tokens", response.output_tokens);
+        record_if_some(&self.span, "cache_read_tokens", response.cache_read_tokens);
+        record_if_some(
             &self.span,
-            &[
-                ("input_tokens", response.input_tokens),
-                ("output_tokens", response.output_tokens),
-                ("cache_read_tokens", response.cache_read_tokens),
-                ("cache_write_tokens", response.cache_write_tokens),
-            ],
+            "cache_write_tokens",
+            response.cache_write_tokens,
         );
         self.span.record("outcome", outcome);
     }

@@ -60,13 +60,13 @@ impl SummaryState {
     /// as pi stores it: a summary with no text still carries its lists. `None` when both are
     /// empty, as before the first compaction.
     pub fn previous_summary(&self) -> Option<String> {
-        Some(self.with_files()).filter(|text| !text.is_empty())
+        Some(pi::with_files(self)).filter(|text| !text.is_empty())
     }
 
     /// The text that stands for the summarized messages in requests, `None` before the first
     /// compaction.
     pub fn message(&self) -> Option<String> {
-        self.previous_summary().map(|_| self.wrapped())
+        self.previous_summary().map(wrapped)
     }
 
     /// The state a summary entry's `text` holds: the summary, and the file lists rig put after
@@ -87,17 +87,10 @@ impl SummaryState {
             modified_files,
         }
     }
+}
 
-    /// The summary, without file lists a model wrote at its end, followed by its file lists.
-    fn with_files(&self) -> String {
-        let files = pi::format_file_operations(&self.read_files, &self.modified_files);
-        format!("{}{files}", pi::without_file_lists(&self.summary))
-    }
-
-    /// [`with_files`](Self::with_files) in the frame requests send it in.
-    fn wrapped(&self) -> String {
-        format!("{OPENS}{}{CLOSES}", self.with_files())
-    }
+fn wrapped(body: String) -> String {
+    format!("{OPENS}{body}{CLOSES}")
 }
 
 /// The end of `text`, a conversation another plugin summarizes for a model `spec` in at most
@@ -210,7 +203,7 @@ pub fn apply_summary(
     if !same || !pi::may_keep_from(now, end) {
         return None;
     }
-    let summary = Entry::new(Message::user(state.wrapped())).by(summary_author());
+    let summary = Entry::new(Message::user(wrapped(pi::with_files(state)))).by(summary_author());
     Some(conversation.splice(..end, [summary], summary_author()))
 }
 

@@ -233,7 +233,11 @@ impl InputTrackState {
             },
             Pacing::WallTime { tick, .. } => {
                 self.arm(now, tick);
-                self.enqueue_bounded(&data);
+                self.config.format.enqueue_bounded(
+                    &mut self.queue,
+                    &data,
+                    self.config.capacity_bytes,
+                );
                 PushOutput {
                     send_now: None,
                     backlogs: self.collect_backlog_reports(),
@@ -291,25 +295,6 @@ impl InputTrackState {
         Some(self.frame(now, chunk?))
     }
 
-    fn enqueue_bounded(&mut self, data: &[u8]) {
-        let bps = self.config.format.bytes_per_sample();
-        let cap = self.config.capacity_bytes - (self.config.capacity_bytes % bps);
-        if cap == 0 {
-            return;
-        }
-        // Drop whole samples from the combined stream, even across the slice boundary.
-        let excess = self
-            .queue
-            .len()
-            .saturating_add(data.len())
-            .saturating_sub(cap);
-        let drop = excess.checked_next_multiple_of(bps).unwrap_or(usize::MAX);
-        let queued = drop.min(self.queue.len());
-        self.queue.drain(..queued);
-        self.queue
-            .extend(data.get(drop - queued..).unwrap_or_default());
-    }
-
     fn collect_backlog_reports(&mut self) -> Vec<Duration> {
         let queued = self.queued_duration();
         let mut reports = Vec::new();
@@ -319,5 +304,21 @@ impl InputTrackState {
             self.next_backlog_threshold = (doubled > threshold).then_some(doubled);
         }
         reports
+    }
+}
+
+impl AudioFormat {
+    /// Keep the newest bytes that fit, dropping only whole samples across the slice boundary.
+    pub(crate) fn enqueue_bounded(self, queue: &mut VecDeque<u8>, data: &[u8], capacity: usize) {
+        let bps = self.bytes_per_sample();
+        let cap = capacity - capacity % bps;
+        if cap == 0 || data.is_empty() {
+            return;
+        }
+        let excess = queue.len().saturating_add(data.len()).saturating_sub(cap);
+        let drop = excess.checked_next_multiple_of(bps).unwrap_or(usize::MAX);
+        let queued = drop.min(queue.len());
+        queue.drain(..queued);
+        queue.extend(data.get(drop - queued..).unwrap_or_default());
     }
 }

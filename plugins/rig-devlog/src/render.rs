@@ -87,7 +87,7 @@ pub fn render_prompt_section(state: &DevlogState, restore_status: &RestoreStatus
             last.run,
             last.outcome.label(),
             last.timestamp,
-            truncate_chars(&last.summary, MAX_SUMMARY_EXCERPT_BYTES)
+            truncate(&last.summary, MAX_SUMMARY_EXCERPT_BYTES)
         );
         if let Some(wip_commit) = &last.wip_commit {
             let _ = writeln!(
@@ -121,17 +121,17 @@ pub fn render_prompt_section(state: &DevlogState, restore_status: &RestoreStatus
                 join_capped(&last.files_modified, 15)
             );
         }
-        let failed: Vec<&str> = last
+        for (index, cmd) in last
             .commands
             .iter()
             .filter(|cmd| !cmd.succeeded)
-            .map(|cmd| cmd.command.as_str())
-            .collect();
-        if !failed.is_empty() {
-            let _ = writeln!(out, "Failed commands last run:");
-            for cmd in failed.into_iter().take(6) {
-                let _ = writeln!(out, "  - `{}`", truncate_chars(cmd, 140));
+            .take(6)
+            .enumerate()
+        {
+            if index == 0 {
+                let _ = writeln!(out, "Failed commands last run:");
             }
+            let _ = writeln!(out, "  - `{}`", truncate(&cmd.command, 140));
         }
     }
 
@@ -150,7 +150,7 @@ pub fn render_prompt_section(state: &DevlogState, restore_status: &RestoreStatus
         let start = state.decisions.len().saturating_sub(10);
         if let Some(recent) = state.decisions.get(start..) {
             for decision in recent {
-                let _ = writeln!(out, "- {}", truncate_chars(decision, 200));
+                let _ = writeln!(out, "- {}", truncate(decision, 200));
             }
         }
     }
@@ -161,7 +161,7 @@ pub fn render_prompt_section(state: &DevlogState, restore_status: &RestoreStatus
          `summarize`) to keep task status, decisions, and handoff notes current."
     );
 
-    truncate_chars(&out, MAX_PROMPT_BYTES)
+    truncate(&out, MAX_PROMPT_BYTES)
 }
 
 fn write_restore_status(out: &mut String, restore_status: &RestoreStatus) {
@@ -188,7 +188,7 @@ fn write_restore_status(out: &mut String, restore_status: &RestoreStatus) {
                 "WARNING: Automatic checkout recovery was skipped ({}). The saved workspace \
                  was preserved. Resume from a clean checkout of the saved issue branch or \
                  the repository default branch.",
-                truncate_chars(detail, 240)
+                truncate(detail, 240)
             );
             if let Some(wip_commit) = wip_commit {
                 let _ = writeln!(out, "Inspect the saved edits with `git show {wip_commit}`.");
@@ -202,7 +202,7 @@ fn write_restore_status(out: &mut String, restore_status: &RestoreStatus) {
                  git show {wip_commit}\n  \
                  git cherry-pick --no-commit {wip_commit}",
                 short_sha(wip_commit),
-                truncate_chars(detail, 240)
+                truncate(detail, 240)
             );
         }
     }
@@ -220,7 +220,7 @@ fn write_task_line(out: &mut String, task: &Task, verbose: bool) {
         if verbose {
             let _ = writeln!(out, "  - Note: {notes}");
         } else {
-            let _ = writeln!(out, "  - {}", truncate_chars(notes, 140));
+            let _ = writeln!(out, "  - {}", truncate(notes, 140));
         }
     }
 }
@@ -255,19 +255,13 @@ fn write_run_md(out: &mut String, run: &RunEntry) {
             let _ = writeln!(out, "- {opt}");
         }
     }
-    if !run.files_modified.is_empty() {
-        let _ = writeln!(
-            out,
-            "\n**Files modified:** {}",
-            join_backticked(&run.files_modified)
-        );
-    }
-    if !run.files_read.is_empty() {
-        let _ = writeln!(
-            out,
-            "\n**Files read:** {}",
-            join_backticked(&run.files_read)
-        );
+    for (label, paths) in [
+        ("Files modified", &run.files_modified),
+        ("Files read", &run.files_read),
+    ] {
+        if !paths.is_empty() {
+            let _ = writeln!(out, "\n**{label}:** {}", join_backticked(paths));
+        }
     }
     if !run.commands.is_empty() {
         let _ = writeln!(out, "\n**Commands:**");
@@ -285,27 +279,15 @@ fn write_run_md(out: &mut String, run: &RunEntry) {
 }
 
 fn join_backticked(items: &[String]) -> String {
-    items
-        .iter()
-        .map(|item| format!("`{item}`"))
-        .collect::<Vec<_>>()
-        .join(", ")
+    format!("`{}`", items.join("`, `"))
 }
 
 fn join_capped(items: &[String], max: usize) -> String {
-    let shown: Vec<String> = items
-        .iter()
-        .take(max)
-        .map(|item| format!("`{item}`"))
-        .collect();
+    let shown = join_backticked(items.get(..max).unwrap_or(items));
     if items.len() > max {
-        format!(
-            "{} (+{} more)",
-            shown.join(", "),
-            items.len().saturating_sub(max)
-        )
+        format!("{shown} (+{} more)", items.len() - max)
     } else {
-        shown.join(", ")
+        shown
     }
 }
 
@@ -313,14 +295,11 @@ fn short_sha(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-fn truncate_chars(text: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
-    let mut end = max_bytes.saturating_sub(3);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(max_bytes.saturating_sub(3));
     let prefix = text.get(..end).unwrap_or_default().trim_end();
     format!("{prefix}...")
 }

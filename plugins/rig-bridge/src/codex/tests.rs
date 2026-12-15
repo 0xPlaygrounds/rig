@@ -12,7 +12,7 @@ use super::{
     turn_failure,
 };
 use crate::harness::{
-    ContextSnapshot, Event, Harness, Listed, Outcome, Part, Prompt, Steer, failure,
+    ContextSnapshot, Controls, Event, Harness, Listed, Outcome, Part, Prompt, Steer, failure,
 };
 use crate::rpc::{RpcCodec, Wire};
 
@@ -207,7 +207,7 @@ async fn conversation(prompts: &[&str], signed_in: bool) -> (Vec<Event>, Vec<Val
         dynamic_tools: Vec::new(),
     };
     let (steers, stops) = (mpsc::unbounded_channel().1, mpsc::unbounded_channel().1);
-    let ended = converse(&mut wire, opening, prompted, steers, stops).await;
+    let ended = converse(&mut wire, opening, Controls::new(prompted, steers, stops)).await;
     drop(wire);
     let _ = scripted.await;
     let mut events = Vec::new();
@@ -413,7 +413,7 @@ async fn a_steer_goes_into_the_running_turn_by_its_id() {
     };
 
     let stops = mpsc::unbounded_channel().1;
-    let conversed = converse(&mut wire, opening, prompted, steered, stops);
+    let conversed = converse(&mut wire, opening, Controls::new(prompted, steered, stops));
     let (ended, ()) = tokio::join!(conversed, steer);
     drop(wire);
     let _ = scripted.await;
@@ -478,7 +478,7 @@ async fn a_saved_thread_is_resumed_and_a_stop_interrupts_the_turn_it_names() {
     };
 
     let steers = mpsc::unbounded_channel().1;
-    let conversed = converse(&mut wire, opening, prompted, steers, stopped);
+    let conversed = converse(&mut wire, opening, Controls::new(prompted, steers, stopped));
     let (ended, ()) = tokio::join!(conversed, stop);
     drop(wire);
     let _ = scripted.await;
@@ -539,7 +539,7 @@ async fn a_prompt_that_was_stopped_before_it_came_is_stopped_once_the_program_ha
     };
 
     let steers = mpsc::unbounded_channel().1;
-    let conversed = converse(&mut wire, opening, prompted, steers, stopped);
+    let conversed = converse(&mut wire, opening, Controls::new(prompted, steers, stopped));
     let (ended, ()) = tokio::join!(conversed, late);
     drop(wire);
     let _ = scripted.await;
@@ -787,7 +787,7 @@ async fn dynamic_tool_calls_run_in_parallel_and_reject_unknown_or_cancelled_call
 
     let (steers, stops) = (mpsc::unbounded_channel().1, mpsc::unbounded_channel().1);
     let (ended, ()) = tokio::join!(
-        converse(&mut wire, opening, prompted, steers, stops),
+        converse(&mut wire, opening, Controls::new(prompted, steers, stops)),
         answer_calls,
     );
     drop(wire);

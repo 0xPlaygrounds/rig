@@ -9,60 +9,53 @@ use crate::completion::{OptionKey, Schema};
 /// The keys only OpenAI's Responses route sends.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenAiResponses(());
+const KEYS: Schema<OpenAiResponses> = Schema::new(OpenAiResponses(()));
 
 /// `input` items the caller built and holds, such as the window
 /// `/responses/compact` returns, sent as given ahead of the items the
 /// request's messages encode. The request's first tool results may answer
 /// calls among them.
-pub const INPUT: OptionKey<Schema<OpenAiResponses>, Vec<Value>> =
-    OptionKey::new(OpenAiResponses(()), &["input"]);
+pub const INPUT: OptionKey<Schema<OpenAiResponses>, Vec<Value>> = KEYS.option(&["input"]);
 /// `reasoning.summary`, beside the `reasoning.effort` that
 /// `GenerationOptions::reasoning` sends.
 pub const REASONING_SUMMARY: OptionKey<Schema<OpenAiResponses>, ReasoningSummary> =
-    OptionKey::new(OpenAiResponses(()), &["reasoning", "summary"]);
+    KEYS.option(&["reasoning", "summary"]);
 /// `reasoning.mode`.
 pub const REASONING_MODE: OptionKey<Schema<OpenAiResponses>, ReasoningMode> =
-    OptionKey::new(OpenAiResponses(()), &["reasoning", "mode"]);
+    KEYS.option(&["reasoning", "mode"]);
 /// `reasoning.context`.
 pub const REASONING_CONTEXT: OptionKey<Schema<OpenAiResponses>, ReasoningContext> =
-    OptionKey::new(OpenAiResponses(()), &["reasoning", "context"]);
+    KEYS.option(&["reasoning", "context"]);
 /// `include`: extra output to return. The wire adds
 /// `reasoning.encrypted_content` itself when it replays reasoning.
-pub const INCLUDE: OptionKey<Schema<OpenAiResponses>, Vec<Include>> =
-    OptionKey::new(OpenAiResponses(()), &["include"]);
+pub const INCLUDE: OptionKey<Schema<OpenAiResponses>, Vec<Include>> = KEYS.option(&["include"]);
 /// `conversation`: the id of a stored conversation the request joins. The
 /// history before it is then the provider's to hold.
-pub const CONVERSATION: OptionKey<Schema<OpenAiResponses>, String> =
-    OptionKey::new(OpenAiResponses(()), &["conversation"]);
+pub const CONVERSATION: OptionKey<Schema<OpenAiResponses>, String> = KEYS.option(&["conversation"]);
 /// `truncation`: what the provider does when the input outgrows the
 /// context window.
-pub const TRUNCATION: OptionKey<Schema<OpenAiResponses>, Truncation> =
-    OptionKey::new(OpenAiResponses(()), &["truncation"]);
+pub const TRUNCATION: OptionKey<Schema<OpenAiResponses>, Truncation> = KEYS.option(&["truncation"]);
 /// `context_management`: server-side compaction of the context.
 pub const CONTEXT_MANAGEMENT: OptionKey<Schema<OpenAiResponses>, Vec<ContextManagement>> =
-    OptionKey::new(OpenAiResponses(()), &["context_management"]);
+    KEYS.option(&["context_management"]);
 /// `prompt_cache_options.comparison_response_id`: an earlier response whose
 /// cache use this one is compared with, beside the `ttl` and `mode` that
 /// `GenerationOptions::cache` sends.
-pub const PROMPT_CACHE_COMPARISON: OptionKey<Schema<OpenAiResponses>, String> = OptionKey::new(
-    OpenAiResponses(()),
-    &["prompt_cache_options", "comparison_response_id"],
-);
+pub const PROMPT_CACHE_COMPARISON: OptionKey<Schema<OpenAiResponses>, String> =
+    KEYS.option(&["prompt_cache_options", "comparison_response_id"]);
 /// `background`: run the response asynchronously. HTTP only: a WebSocket
 /// session refuses it through the request's
 /// [`OnUnsupported`](crate::completion::OnUnsupported) policy.
-pub const BACKGROUND: OptionKey<Schema<OpenAiResponses>, bool> =
-    OptionKey::new(OpenAiResponses(()), &["background"]);
+pub const BACKGROUND: OptionKey<Schema<OpenAiResponses>, bool> = KEYS.option(&["background"]);
 /// `max_tool_calls`: the most built-in tool calls the response makes.
 pub const MAX_TOOL_CALLS: OptionKey<Schema<OpenAiResponses>, u32> =
-    OptionKey::new(OpenAiResponses(()), &["max_tool_calls"]);
+    KEYS.option(&["max_tool_calls"]);
 /// `top_logprobs`: 0 to 20 most likely tokens per position. A model that
 /// samples only without reasoning refuses it while it reasons.
-pub const TOP_LOGPROBS: OptionKey<Schema<OpenAiResponses>, u8> =
-    OptionKey::new(OpenAiResponses(()), &["top_logprobs"]);
+pub const TOP_LOGPROBS: OptionKey<Schema<OpenAiResponses>, u8> = KEYS.option(&["top_logprobs"]);
 /// `access_programs`: the access programs the request runs under.
 pub const ACCESS_PROGRAMS: OptionKey<Schema<OpenAiResponses>, AccessPrograms> =
-    OptionKey::new(OpenAiResponses(()), &["access_programs"]);
+    KEYS.option(&["access_programs"]);
 
 /// How much of its reasoning the model summarizes.
 #[non_exhaustive]

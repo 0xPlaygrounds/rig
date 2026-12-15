@@ -153,14 +153,9 @@ fn run_typed(
 ) {
     let mut lines: Vec<_> = typed
         .iter_mut()
-        .filter_map(|(effect, message, agent, decision)| {
-            Some((
-                effect.id(),
-                message.command()?,
-                message.mode,
-                agent.0,
-                decision,
-            ))
+        .filter_map(|(effect, message, &ForAgent(agent), decision)| {
+            let line = message.command()?;
+            Some((effect.id(), line, message.mode, agent, decision))
         })
         .collect();
     lines.sort_unstable_by_key(|(id, ..)| *id);
@@ -204,15 +199,13 @@ impl AppCommandsExt for App {
             return self;
         }
         let system = self.register_system(system);
-        let help = help.to_owned();
-        let command = (
-            Name::new(name),
-            SlashCommand {
-                help,
-                args: A::ARGS,
-            },
-        );
-        self.world_mut().entity_mut(system.entity()).insert(command);
+        let command = SlashCommand {
+            help: help.to_owned(),
+            args: A::ARGS,
+        };
+        self.world_mut()
+            .entity_mut(system.entity())
+            .insert((Name::new(name), command));
         self
     }
 }
@@ -255,25 +248,24 @@ impl RunCommand {
 
 /// Runs the command a [`RunCommand`] names, with everything it triggers.
 fn on_run_command(run: On<RunCommand>, mut commands: Commands) {
-    let (agent, line, mode) = (run.entity, run.line.clone(), run.mode);
-    commands.queue(move |world: &mut World| run_command(world, agent, line, mode, true));
+    let run = run.event().clone();
+    commands.queue(move |world: &mut World| run_command(world, run, true));
 }
 
 /// Runs `line` (without its `/`) for `agent`, as a [`RunCommand`] does, for
 /// a line the user picked or bound to a key rather than typed: a refusal is
 /// an error notice, and nothing comes back in the input.
 pub fn run_chosen(agent: Entity, line: impl Into<String>) -> impl Command {
-    let line = line.into();
-    move |world: &mut World| run_command(world, agent, line, DeliveryMode::Steer, false)
+    let run = RunCommand::new(agent, line);
+    move |world: &mut World| run_command(world, run, false)
 }
 
-/// Runs `line` for `agent`, sent as `mode`, keeping the notices written
-/// meanwhile apart, and recalls it when refused if `recall`. A line another
-/// command runs is refused with an error notice instead, which refuses that
-/// command's line, so the line recalled is the one typed.
-fn run_command(world: &mut World, agent: Entity, line: String, mode: DeliveryMode, recall: bool) {
+/// Keeps notices apart and recalls a refused line if `recall`. A nested
+/// refusal becomes an error notice so only the outer line is recalled.
+fn run_command(world: &mut World, command: RunCommand, recall: bool) {
+    let agent = command.entity;
     let outer = world.contains_resource::<CommandRuns>();
-    let typed = line.trim();
+    let typed = command.line.trim();
     let (name, args) = typed.split_once(char::is_whitespace).unwrap_or((typed, ""));
     let args = args.trim();
     let name = format!("/{name}");
@@ -287,7 +279,7 @@ fn run_command(world: &mut World, agent: Entity, line: String, mode: DeliveryMod
             let args = CommandArgs {
                 agent,
                 args: args.to_owned(),
-                mode,
+                mode: command.mode,
             };
             // A command a command runs leaves the outer one's mark.
             world.insert_resource(CommandRuns);
@@ -316,13 +308,14 @@ fn run_command(world: &mut World, agent: Entity, line: String, mode: DeliveryMod
     if refusals.is_empty() {
         return;
     }
+    let why = refusals.join(" ");
     if outer || !recall {
-        world.write_message(Notice::error(agent, refusals.join(" ")));
+        world.write_message(Notice::error(agent, why));
     } else {
         world.write_message(Recalled {
             agent,
-            text: format!("/{line}"),
-            why: Some(refusals.join(" ")),
+            text: format!("/{}", command.line),
+            why: Some(why),
         });
     }
 }

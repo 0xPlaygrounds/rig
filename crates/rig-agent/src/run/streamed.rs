@@ -445,18 +445,14 @@ impl StreamedTurnAssembler {
     /// left out and the ones it repaired renamed.
     pub fn finish(self, response: &rig_core::completion::CompletionResponse) -> StreamedTurn {
         let choice = self.resolved(&response.choice);
-        // A response names its cut-off calls by id, and a folded reply's
-        // calls have distinct ids, so each id is one position.
+        // An ignored call shifts positions, so mark them in the resolved choice.
+        let cuts: Vec<_> = response.cut_off_calls().collect();
         let cut_off = choice
             .iter()
             .enumerate()
-            .filter_map(|(at, content)| match content {
-                AssistantContent::ToolCall(call)
-                    if response.cut_off_calls().any(|cut| cut.id == call.id) =>
-                {
-                    Some(at)
-                }
-                _ => None,
+            .filter_map(|(at, content)| {
+                let call = content.as_tool_call()?;
+                cuts.iter().any(|cut| cut.id == call.id).then_some(at)
             })
             .collect();
         StreamedTurn {

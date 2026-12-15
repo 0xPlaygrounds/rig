@@ -1081,7 +1081,7 @@ fn window(
         if aside.kind == TURN {
             continue;
         }
-        match TranscriptSlot::of_aside(aside, conversation) {
+        match TranscriptSlot::of_aside(aside, conversation, None) {
             TranscriptSlot::Top if start == 0 => {}
             TranscriptSlot::After(index) if index.saturating_add(1) == start => {
                 let top = Aside {

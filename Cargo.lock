@@ -268,7 +268,6 @@ name = "agent_stream_chat"
 version = "0.48.0-rc.2"
 dependencies = [
  "anyhow",
- "futures",
  "rig",
  "tokio",
 ]
@@ -366,7 +365,6 @@ name = "agent_with_memory"
 version = "0.48.0-rc.2"
 dependencies = [
  "anyhow",
- "futures",
  "rig",
  "tokio",
 ]
@@ -14535,7 +14533,6 @@ version = "0.48.0-rc.2"
 dependencies = [
  "anyhow",
  "fastembed",
- "futures",
  "rig-core",
  "serde",
  "tokio",

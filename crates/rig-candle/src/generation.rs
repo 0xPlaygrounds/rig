@@ -219,9 +219,7 @@ pub(crate) struct IncrementalTextDecoder<'a> {
         PostProcessorWrapper,
         DecoderWrapper,
     >,
-    token_ids: Vec<u32>,
     text: String,
-    flushed: bool,
 }
 
 impl<'a> IncrementalTextDecoder<'a> {
@@ -229,14 +227,11 @@ impl<'a> IncrementalTextDecoder<'a> {
         Self {
             tokenizer,
             stream: tokenizer.decode_stream(true),
-            token_ids: Vec::new(),
             text: String::new(),
-            flushed: false,
         }
     }
 
     pub(crate) fn push(&mut self, token: u32) -> Result<Option<String>, CandleError> {
-        self.token_ids.push(token);
         let fragment = self
             .stream
             .step(token)
@@ -247,32 +242,18 @@ impl<'a> IncrementalTextDecoder<'a> {
         Ok(fragment)
     }
 
-    pub(crate) fn finish(&mut self) -> Result<Option<String>, CandleError> {
-        if self.flushed {
-            return Ok(None);
-        }
-        self.flushed = true;
+    pub(crate) fn finish(self, generated: &[u32]) -> Result<(String, Option<String>), CandleError> {
         let fully_decoded = self
             .tokenizer
-            .decode(&self.token_ids, true)
+            .decode(generated, true)
             .map_err(|error| CandleError::TokenizerDecoding(error.to_string()))?;
         let suffix = fully_decoded.strip_prefix(&self.text).ok_or_else(|| {
             CandleError::TokenizerDecoding(
                 "incremental decoding did not match complete decoding".to_string(),
             )
         })?;
-        if suffix.is_empty() {
-            Ok(None)
-        } else {
-            let suffix = suffix.to_string();
-            self.text.push_str(&suffix);
-            Ok(Some(suffix))
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn text(&self) -> &str {
-        &self.text
+        let suffix = (!suffix.is_empty()).then(|| suffix.to_string());
+        Ok((fully_decoded, suffix))
     }
 }
 
@@ -535,44 +516,42 @@ fn sample_pairs(candidates: &[(f32, u32)], sum: f32, u: f32) -> u32 {
 }
 
 enum SessionWeights<'a> {
-    Safetensors {
-        model: &'a Llama,
-        cache: Cache,
-    },
-    QuantizedLlama {
-        model: Option<QuantizedLlama>,
-        pool: &'a Mutex<Vec<QuantizedLlama>>,
-    },
-    QuantizedQwen3 {
-        model: Option<QuantizedQwen3>,
-        pool: &'a Mutex<Vec<QuantizedQwen3>>,
-    },
+    Safetensors(&'a Llama, Cache),
+    QuantizedLlama(Lease<'a, QuantizedLlama>),
+    QuantizedQwen3(Lease<'a, QuantizedQwen3>),
 }
 
-fn return_weights<T>(pool: &Mutex<Vec<T>>, model: &mut Option<T>, clear: impl FnOnce(&mut T)) {
-    if let Some(mut weights) = model.take() {
-        clear(&mut weights);
-        let mut guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.len() < MAX_POOLED_WEIGHTS {
-            guard.push(weights);
+/// A checked-out clone owns its KV cache until the request exits, even on failure.
+struct Lease<'a, T> {
+    model: Option<T>,
+    pool: &'a Mutex<Vec<T>>,
+    clear: fn(&mut T),
+}
+
+impl<'a, T: Clone> Lease<'a, T> {
+    fn checkout(template: &T, pool: &'a Mutex<Vec<T>>, clear: fn(&mut T)) -> Self {
+        let cached = pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        Self {
+            model: Some(cached.unwrap_or_else(|| template.clone())),
+            pool,
+            clear,
         }
+    }
+
+    fn model(&mut self, family: &str) -> Result<&mut T, CandleError> {
+        self.model.as_mut().ok_or_else(|| {
+            CandleError::Inference(format!("quantized {family} weights unavailable"))
+        })
     }
 }
 
-fn checkout<T: Clone>(pool: &Mutex<Vec<T>>, template: &T) -> T {
-    let cached = pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
-    cached.unwrap_or_else(|| template.clone())
-}
-
-impl Drop for SessionWeights<'_> {
+impl<T> Drop for Lease<'_, T> {
     fn drop(&mut self) {
-        match self {
-            Self::Safetensors { .. } => {}
-            Self::QuantizedLlama { model, pool } => {
-                return_weights(pool, model, |m| m.clear_kv_cache())
-            }
-            Self::QuantizedQwen3 { model, pool } => {
-                return_weights(pool, model, |m| m.clear_kv_cache())
+        if let Some(mut weights) = self.model.take() {
+            (self.clear)(&mut weights);
+            let mut guard = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.len() < MAX_POOLED_WEIGHTS {
+                guard.push(weights);
             }
         }
     }
@@ -581,19 +560,9 @@ impl Drop for SessionWeights<'_> {
 impl SessionWeights<'_> {
     fn forward(&mut self, input: &Tensor, position: usize) -> Result<Tensor, CandleError> {
         match self {
-            Self::Safetensors { model, cache } => model.forward(input, position, cache),
-            Self::QuantizedLlama { model, .. } => model
-                .as_mut()
-                .ok_or_else(|| {
-                    CandleError::Inference("quantized Llama weights unavailable".to_string())
-                })?
-                .forward(input, position),
-            Self::QuantizedQwen3 { model, .. } => model
-                .as_mut()
-                .ok_or_else(|| {
-                    CandleError::Inference("quantized Qwen3 weights unavailable".to_string())
-                })?
-                .forward(input, position),
+            Self::Safetensors(model, cache) => model.forward(input, position, cache),
+            Self::QuantizedLlama(lease) => lease.model("Llama")?.forward(input, position),
+            Self::QuantizedQwen3(lease) => lease.model("Qwen3")?.forward(input, position),
         }
         .and_then(|tensor| tensor.squeeze(0))
         .map_err(|error| CandleError::Inference(error.to_string()))
@@ -671,18 +640,15 @@ fn generate(
         .and_then(|tensor| tensor.unsqueeze(0))
         .map_err(|error| CandleError::Inference(error.to_string()))?;
     let mut weights = match &loaded.model {
-        LoadedWeights::Safetensors { model, base_cache } => SessionWeights::Safetensors {
-            model,
-            cache: base_cache.clone(),
-        },
-        LoadedWeights::QuantizedLlama { template, pool } => SessionWeights::QuantizedLlama {
-            model: Some(checkout(pool, template)),
-            pool,
-        },
-        LoadedWeights::QuantizedQwen3 { template, pool } => SessionWeights::QuantizedQwen3 {
-            model: Some(checkout(pool, template)),
-            pool,
-        },
+        LoadedWeights::Safetensors { model, base_cache } => {
+            SessionWeights::Safetensors(model, base_cache.clone())
+        }
+        LoadedWeights::QuantizedLlama { template, pool } => SessionWeights::QuantizedLlama(
+            Lease::checkout(template, pool, QuantizedLlama::clear_kv_cache),
+        ),
+        LoadedWeights::QuantizedQwen3 { template, pool } => SessionWeights::QuantizedQwen3(
+            Lease::checkout(template, pool, QuantizedQwen3::clear_kv_cache),
+        ),
     };
     check_cancellation(cancellation)?;
     let mut logits = weights.forward(&input, 0)?;
@@ -732,17 +698,19 @@ fn generate(
         deliver(fragment)?;
     };
     check_cancellation(cancellation)?;
+    let generated = all_tokens.get(prompt_tokens..).unwrap_or_default();
     let text = match decoder {
-        Some(mut decoder) => {
-            if let Some(suffix) = decoder.finish()? {
+        Some(decoder) => {
+            let (text, suffix) = decoder.finish(generated)?;
+            if let Some(suffix) = suffix {
                 deliver(Some(suffix))?;
                 check_cancellation(cancellation)?;
             }
-            decoder.text
+            text
         }
         None => loaded
             .tokenizer
-            .decode(all_tokens.get(prompt_tokens..).unwrap_or_default(), true)
+            .decode(generated, true)
             .map_err(|error| CandleError::TokenizerDecoding(error.to_string()))?,
     };
     let generation_duration = started.elapsed().saturating_sub(delivery);

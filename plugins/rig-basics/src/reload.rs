@@ -42,13 +42,8 @@ impl Plugin for ReloadPlugin {
              turn runs; `/reload cancel` cancels",
             (|In(args): In<CommandArgs>| (args, Rebuild::Build)).pipe(queue),
         );
-        rebuilds(app);
+        app.ensure_plugin(RebuildPlugin);
     }
-}
-
-/// Adds the rebuild `/reload` and `/update` share, once.
-fn rebuilds(app: &mut App) {
-    app.ensure_plugin(RebuildPlugin);
 }
 
 /// [`ReloadStatus`], the rebuild's process and the restart.
@@ -136,18 +131,14 @@ impl ReloadStatus {
                 Rebuild::Build => "/reload needs the rig launcher: start the agent with `rig`.",
                 Rebuild::Update => "/update needs the rig launcher: start the agent with `rig`.",
             }),
-            ReloadStatus::Queued {
-                rebuild: Rebuild::Build,
-                ..
-            } => {
-                Err("A reload is already queued for when no turn runs; /reload cancel cancels it.")
-            }
-            ReloadStatus::Queued {
-                rebuild: Rebuild::Update,
-                ..
-            } => {
-                Err("An update is already queued for when no turn runs; /update cancel cancels it.")
-            }
+            ReloadStatus::Queued { rebuild, .. } => Err(match rebuild {
+                Rebuild::Build => {
+                    "A reload is already queued for when no turn runs; /reload cancel cancels it."
+                }
+                Rebuild::Update => {
+                    "An update is already queued for when no turn runs; /update cancel cancels it."
+                }
+            }),
             ReloadStatus::Building { .. } => Err("A rebuild is already running; Esc cancels it."),
             ReloadStatus::Ready => {
                 Err("The rebuild already succeeded; restarting once no turn runs.")
@@ -239,14 +230,10 @@ fn on_cancel_reload(
     mut notices: MessageWriter<Notice>,
 ) {
     let notice = match *status {
-        ReloadStatus::Queued {
-            rebuild: Rebuild::Build,
-            ..
-        } => "Queued reload cancelled.",
-        ReloadStatus::Queued {
-            rebuild: Rebuild::Update,
-            ..
-        } => "Queued update cancelled.",
+        ReloadStatus::Queued { rebuild, .. } => match rebuild {
+            Rebuild::Build => "Queued reload cancelled.",
+            Rebuild::Update => "Queued update cancelled.",
+        },
         ReloadStatus::Building { .. } => {
             *status = ReloadStatus::Idle;
             rebuild::cancel(&mut commands);

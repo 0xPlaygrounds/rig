@@ -180,8 +180,8 @@ pub(crate) fn spawn_stream<T: Send + 'static>(
         }
     });
     ReceiverStream {
+        _cancel: CancelOnDrop(cancellation),
         receiver,
-        cancellation,
     }
 }
 
@@ -189,8 +189,9 @@ pub(crate) fn spawn_stream<T: Send + 'static>(
 /// cancellation to the worker that feeds it.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct ReceiverStream<T> {
+    // Signal cancellation before closing the receiver wakes a blocked sender.
+    _cancel: CancelOnDrop,
     receiver: tokio::sync::mpsc::Receiver<T>,
-    cancellation: CancellationSignal,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -202,13 +203,6 @@ impl<T> futures::Stream for ReceiverStream<T> {
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<T>> {
         self.get_mut().receiver.poll_recv(context)
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl<T> Drop for ReceiverStream<T> {
-    fn drop(&mut self) {
-        self.cancellation.cancel();
     }
 }
 

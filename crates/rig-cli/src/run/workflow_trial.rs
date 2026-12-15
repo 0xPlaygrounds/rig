@@ -93,14 +93,12 @@ impl WorkflowTrial {
         let result = match fs::optional(fs::read(self.dir.join(trial::VOTE))) {
             Ok(None) => return false,
             Ok(Some(vote)) if vote == b"accept" => self.commit(home),
-            Ok(Some(_)) => Err("invalid workflow trial vote".into()),
+            Ok(Some(_)) => Err(InstallError("invalid workflow trial vote".into())),
             Err(error) => Err(error.into()),
         };
         let accepted = result.is_ok();
         self.decision = Some(accepted);
-        let reply = result
-            .err()
-            .map_or_else(String::new, |error| error.to_string());
+        let reply = result.err().map_or_else(String::new, |error| error.0);
         if let Err(error) = fs::replace(&self.dir.join(trial::RESULT), reply.as_bytes()) {
             if accepted {
                 eprintln!(
@@ -116,21 +114,17 @@ impl WorkflowTrial {
         accepted
     }
 
-    fn commit(&self, home: &Home) -> Result<(), Box<dyn Error>> {
-        config::try_edit(&home.settings(), |file| -> Result<_, InstallError> {
+    fn commit(&self, home: &Home) -> Result<(), InstallError> {
+        config::try_edit(&home.settings(), |file| {
             if settings_stamp(&file.document.to_string()) != self.settings {
-                return Err(InstallError::Settings("Settings changed during activation"));
+                return Err(InstallError("Settings changed during activation".into()));
             }
             self.input
                 .verify(&workflow::directory(home, &self.name, &self.revision)?)?;
             workflow::select(file, home, &self.name, &self.revision)
-                .map_err(|_| InstallError::Settings("Settings cannot select the workflow"))?;
+                .map_err(|_| InstallError("Settings cannot select the workflow".into()))?;
             if stop::heard().is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Workflow trial interrupted",
-                )
-                .into());
+                return Err(InstallError("Workflow trial interrupted".into()));
             }
             Ok((true, ()))
         })?;
@@ -144,34 +138,21 @@ impl Drop for WorkflowTrial {
     }
 }
 
+/// A rejection safe to send back to the trial. Never include TOML diagnostics.
 #[derive(Debug)]
-enum InstallError {
-    Io(io::Error),
-    Settings(&'static str),
-}
+struct InstallError(String);
 
 impl From<config::Error> for InstallError {
     fn from(error: config::Error) -> Self {
-        match error {
-            config::Error::Io(message) => Self::Io(io::Error::other(message)),
-            _ => Self::Settings("Cannot read settings for workflow activation"),
-        }
+        Self(match error {
+            config::Error::Io(message) => message,
+            _ => "Cannot read settings for workflow activation".into(),
+        })
     }
 }
-
-impl std::fmt::Display for InstallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(error) => error.fmt(f),
-            Self::Settings(message) => f.write_str(message),
-        }
-    }
-}
-
-impl Error for InstallError {}
 
 impl From<io::Error> for InstallError {
     fn from(error: io::Error) -> Self {
-        Self::Io(error)
+        Self(error.to_string())
     }
 }

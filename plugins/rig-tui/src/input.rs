@@ -28,7 +28,7 @@ use super::render::selectable;
 use super::selection::{ClickClock, ClickStreak, Gesture, SelectUnit, Selection};
 use super::status::{AppStatus, Side, StatusItem, Tone};
 use super::terminal::TerminalFocus;
-use super::view::{ItemRow, TranscriptItem, TranscriptView, TuiView};
+use super::view::{ItemRow, TranscriptView, TuiView};
 use rig_ecs::agent::{ActiveTurn, Notice, StopTurn};
 use rig_ecs::inbox::{Deliver, DeliveryMode, Incoming};
 use rig_ecs::prelude::Author;
@@ -985,22 +985,20 @@ fn close(
 /// up from none selects the newest, down past the newest selects none. The
 /// item selected is brought on screen.
 fn select(up: bool, transcript: &mut Mut<TranscriptView>, state: &mut Mut<PaneState>) {
-    let items = state
-        .transcript
-        .marks_in(&state.parts)
-        .map(|(item, _)| item);
-    let items: Vec<&TranscriptItem> = items.filter(|item| selectable(item)).collect();
-    let at = (transcript.selected.as_ref())
-        .and_then(|selected| items.iter().position(|item| *item == selected));
-    let next = match (at, up) {
-        (None, true) => items.len().checked_sub(1),
-        (None, false) => None,
-        (Some(at), true) => Some(at.saturating_sub(1)),
-        (Some(at), false) => Some(at + 1),
+    let selected = {
+        let items = state.transcript.marks_in().map(|(item, _)| item);
+        let mut items = items.filter(|item| selectable(item)).peekable();
+        let mut previous = None;
+        while let Some(item) = items.next_if(|item| Some(*item) != transcript.selected.as_ref()) {
+            previous = Some(item);
+        }
+        if up {
+            previous.or_else(|| items.next())
+        } else {
+            items.nth(1)
+        }
+        .cloned()
     };
-    let selected = next
-        .and_then(|next| items.get(next))
-        .map(|item| (*item).clone());
     if let Some(item) = &selected {
         state.scroll.to(item.clone(), ItemRow::Reveal);
     }

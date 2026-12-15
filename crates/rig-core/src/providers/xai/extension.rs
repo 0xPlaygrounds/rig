@@ -22,6 +22,7 @@ impl ProviderExtension for XaiExt {
 /// The keys xAI takes, on both routes.
 #[derive(Clone, Copy, Debug)]
 pub struct XaiShared(());
+const KEYS: Schema<XaiShared> = Schema::new(XaiShared(()));
 
 impl Supports<XaiShared> for XaiExt {
     const SECTION: &'static str = SHARED;
@@ -34,29 +35,29 @@ impl OptionSchema for XaiShared {
 /// `prompt_cache_key`: routes requests that share a prefix to the same
 /// cache.
 pub const PROMPT_CACHE_KEY: OptionKey<Schema<XaiShared>, String> =
-    OptionKey::new(XaiShared(()), &["prompt_cache_key"]);
+    KEYS.option(&["prompt_cache_key"]);
 
 /// xAI's reply keys, from `usage` on both routes.
 pub mod reply {
     use serde_json::Value;
 
-    use super::XaiShared;
+    use super::{KEYS, XaiShared};
     use crate::completion::{ExtraKey, Schema};
 
     /// `usage.cost_in_usd_ticks`: the request's cost in ticks of 10^-10 USD.
     pub const COST_IN_USD_TICKS: ExtraKey<Schema<XaiShared>, u64> =
-        ExtraKey::new(XaiShared(()), &["usage", "cost_in_usd_ticks"]);
+        KEYS.extra(&["usage", "cost_in_usd_ticks"]);
     /// `usage.num_sources_used`: search sources the request read.
     pub const NUM_SOURCES_USED: ExtraKey<Schema<XaiShared>, u64> =
-        ExtraKey::new(XaiShared(()), &["usage", "num_sources_used"]);
+        KEYS.extra(&["usage", "num_sources_used"]);
     /// `usage.num_server_side_tools_used`: server-side tool calls the
     /// request made.
     pub const NUM_SERVER_SIDE_TOOLS_USED: ExtraKey<Schema<XaiShared>, u64> =
-        ExtraKey::new(XaiShared(()), &["usage", "num_server_side_tools_used"]);
+        KEYS.extra(&["usage", "num_server_side_tools_used"]);
     /// `usage.server_side_tool_usage_details`: server-side tool calls per
     /// tool, such as `web_search_calls`.
     pub const SERVER_SIDE_TOOL_USAGE_DETAILS: ExtraKey<Schema<XaiShared>, Value> =
-        ExtraKey::new(XaiShared(()), &["usage", "server_side_tool_usage_details"]);
+        KEYS.extra(&["usage", "server_side_tool_usage_details"]);
 }
 
 #[cfg(test)]

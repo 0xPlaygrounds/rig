@@ -368,12 +368,12 @@ fn matching<T: PartialEq>(a: impl Iterator<Item = T>, b: impl Iterator<Item = T>
     a.zip(b).take_while(|(x, y)| x == y).count()
 }
 
-fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     let n = 8 * matching(a.chunks_exact(8), b.chunks_exact(8));
     n + matching(a.split_at(n).1.iter(), b.split_at(n).1.iter())
 }
 
-fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
     let n = 8 * matching(a.rchunks_exact(8), b.rchunks_exact(8));
     let a = a.split_at(a.len() - n).0;
     let b = b.split_at(b.len() - n).0;
@@ -461,23 +461,19 @@ fn hunk(
     // Context appears in both spans, but only once in the hunk.
     let context: usize = ops
         .iter()
-        .map(|op| match *op {
-            similar::DiffOp::Equal { len, .. } => len,
-            _ => 0,
-        })
+        .filter(|op| matches!(op, similar::DiffOp::Equal { .. }))
+        .map(|op| op.old_range().len())
         .sum();
     let added = new.count - context;
     let removed = old.count - context;
     let mut lines = Vec::with_capacity(old.count + added);
-    for op in ops {
-        for change in diff.iter_changes(op) {
-            let text = change.value().to_owned();
-            lines.push(match change.tag() {
-                similar::ChangeTag::Equal => HunkLine::Same(text),
-                similar::ChangeTag::Delete => HunkLine::Removed(text),
-                similar::ChangeTag::Insert => HunkLine::Added(text),
-            });
-        }
+    for change in ops.iter().flat_map(|op| diff.iter_changes(op)) {
+        let text = change.value().to_owned();
+        lines.push(match change.tag() {
+            similar::ChangeTag::Equal => HunkLine::Same(text),
+            similar::ChangeTag::Delete => HunkLine::Removed(text),
+            similar::ChangeTag::Insert => HunkLine::Added(text),
+        });
     }
     Some((Hunk { old, new, lines }, added, removed))
 }

@@ -160,9 +160,16 @@ enum Redaction<T> {
 }
 
 impl<T> Redaction<T> {
-    /// The data to keep in place of what was redacted: the redacted data,
-    /// or what `withheld` gives when it was unrepresentable; `None` when it
-    /// held no secret.
+    /// Keeps the original only when unchanged. A stream terminates on `None`.
+    fn for_stream<U: From<T>>(self, original: U) -> Option<U> {
+        match self {
+            Self::Unchanged => Some(original),
+            Self::Redacted(redacted) => Some(redacted.into()),
+            Self::Unrepresentable => None,
+        }
+    }
+
+    /// The replacement, or `None` when unchanged.
     fn or_withheld(self, withheld: impl FnOnce() -> T) -> Option<T> {
         match self {
             Self::Unchanged => None,
@@ -382,25 +389,17 @@ impl Secrets {
                     owned(self.text(content)).map(|content| message::Message::System { content })
                 }
                 message::Message::User { content } => {
-                    let texts: Vec<_> = content
-                        .iter()
-                        .map(|part| match part {
-                            UserContent::Text(text) => owned(self.text(&text.text)),
-                            _ => None,
-                        })
-                        .collect();
-                    texts.iter().any(Option::is_some).then(|| {
-                        let parts = content.iter().zip(texts).map(|(part, text)| {
-                            let mut part = part.clone();
-                            if let (UserContent::Text(was), Some(text)) = (&mut part, text) {
-                                was.text = text;
-                            }
-                            part
-                        });
-                        message::Message::User {
-                            content: parts.collect(),
+                    let mut parts = None;
+                    for (i, part) in content.iter().enumerate() {
+                        if let UserContent::Text(text) = part
+                            && let Cow::Owned(redacted) = self.text(&text.text)
+                            && let Some(UserContent::Text(copy)) =
+                                parts.get_or_insert_with(|| content.clone()).get_mut(i)
+                        {
+                            copy.text = redacted;
                         }
-                    })
+                    }
+                    parts.map(|content| message::Message::User { content })
                 }
                 _ => None,
             };
@@ -1150,10 +1149,10 @@ impl Held {
                 settled.push_str(&text.push(piece));
                 // Redacted first, so a whole secret the run knows goes as a
                 // placeholder, and only the end that may start one waits.
-                let mut redacted = secrets.text(&settled).into_owned();
-                let cut = redacted.len() - starts_known(&secrets.vault(), &redacted);
-                *start = redacted.split_off(cut);
-                redacted
+                secrets.redact(&mut settled);
+                let cut = settled.len() - starts_known(&secrets.vault(), &settled);
+                *start = settled.split_off(cut);
+                settled
             }
             Self::Arguments(json) => {
                 json.push_str(piece);
@@ -1173,7 +1172,8 @@ impl Held {
             Self::Text(text, start) | Self::Reasoning(text, start) => {
                 let mut rest = std::mem::take(start);
                 rest.push_str(&text.finish());
-                Some(secrets.text(&rest).into_owned())
+                secrets.redact(&mut rest);
+                Some(rest)
             }
             Self::Arguments(given) => {
                 let given = std::mem::take(given);
@@ -1227,71 +1227,65 @@ fn redact_stream(secrets: Secrets) -> impl FnMut(Relayed) -> Vec<Relayed> {
         if ended {
             return out;
         }
-        let whole = match item {
+        let mut grow = |part, new: Held, piece: &str| {
+            let (_, buffer) = match held.iter_mut().find(|(at, _)| *at == part) {
+                Some(buffer) => buffer,
+                None => held.push_mut((part, new)),
+            };
+            let shown = buffer.push(piece, &secrets);
+            buffer.event(part, shown).into_iter().collect()
+        };
+        let next = match item {
             Relayed::Item(Item::Event(StreamEvent::Text { part, text })) => {
-                let new = || Held::Text(Streamed::default(), String::new());
-                grow(&mut held, (part, new), &text, (&secrets, &mut out));
-                true
+                return grow(part, Held::Text(Streamed::default(), String::new()), &text);
             }
             Relayed::Item(Item::Event(StreamEvent::Reasoning { part, text })) => {
-                let new = || Held::Reasoning(Streamed::default(), String::new());
-                grow(&mut held, (part, new), &text, (&secrets, &mut out));
-                true
+                return grow(
+                    part,
+                    Held::Reasoning(Streamed::default(), String::new()),
+                    &text,
+                );
             }
             Relayed::Item(Item::Event(StreamEvent::Arguments { part, json })) => {
-                let new = || Held::Arguments(String::new());
-                grow(&mut held, (part, new), &json, (&secrets, &mut out));
-                true
+                return grow(part, Held::Arguments(String::new()), &json);
             }
             Relayed::Item(item) => {
-                let ending = match &item {
-                    Item::Event(StreamEvent::End { part, .. }) => Some(*part),
-                    _ => None,
-                };
-                let whole =
-                    ending.is_none_or(|part| let_go(&mut held, Some(part), (&secrets, &mut out)));
-                let redacted = match secrets.redacted(&item) {
-                    Redaction::Unchanged => Some(item),
-                    Redaction::Redacted(item) => Some(item),
-                    Redaction::Unrepresentable => None,
-                };
-                match redacted {
-                    Some(item) if whole => {
-                        out.push(Relayed::Item(item));
-                        true
+                let whole = match &item {
+                    Item::Event(StreamEvent::End { part, .. }) => {
+                        let_go(&mut held, Some(*part), (&secrets, &mut out))
                     }
-                    _ => false,
-                }
+                    _ => true,
+                };
+                secrets
+                    .redacted(&item)
+                    .for_stream(item)
+                    .filter(|_| whole)
+                    .map(Relayed::Item)
             }
             Relayed::Done(response) => {
                 usage = response.usage;
                 origin = Some(response.origin.clone());
                 let whole = let_go(&mut held, None, (&secrets, &mut out));
-                let redacted = match secrets.redacted(&*response) {
-                    Redaction::Unchanged => Some(response),
-                    Redaction::Redacted(redacted) => Some(Arc::new(redacted)),
-                    Redaction::Unrepresentable => None,
-                };
-                match redacted {
-                    Some(response) if whole => {
-                        out.push(Relayed::Done(response));
-                        true
-                    }
-                    _ => false,
-                }
+                // Even after a failed flush the response can teach secrets in the origin.
+                secrets
+                    .redacted(&*response)
+                    .for_stream(response)
+                    .filter(|_| whole)
+                    .map(Relayed::Done)
             }
             Relayed::Origin(given) => {
-                out.push(Relayed::Origin(redacted_origin(&given, &secrets)));
+                let redacted = redacted_origin(&given, &secrets);
                 origin = Some(given);
-                true
+                Some(Relayed::Origin(redacted))
             }
             Relayed::Usage(given) => {
                 usage = given;
-                out.push(Relayed::Usage(given));
-                true
+                Some(Relayed::Usage(given))
             }
         };
-        if !whole {
+        if let Some(next) = next {
+            out.push(next);
+        } else {
             let origin = origin
                 .as_ref()
                 .map_or_else(withheld_origin, |origin| redacted_origin(origin, &secrets));
@@ -1320,27 +1314,6 @@ fn withheld_origin() -> Origin {
     Origin::new(WITHHELD_NAME, WITHHELD_NAME, WITHHELD_NAME)
 }
 
-/// Takes the next `piece` of `part`, held as `new` makes it when it is the
-/// part's first, putting what can go out in `out`.
-fn grow(
-    held: &mut Vec<(Part, Held)>,
-    (part, new): (Part, fn() -> Held),
-    piece: &str,
-    (secrets, out): (&Secrets, &mut Vec<Relayed>),
-) {
-    let at = held
-        .iter()
-        .position(|(at, _)| *at == part)
-        .unwrap_or_else(|| {
-            held.push((part, new()));
-            held.len() - 1
-        });
-    if let Some((_, held)) = held.get_mut(at) {
-        let shown = held.push(piece, secrets);
-        out.extend(held.event(part, shown));
-    }
-}
-
 /// Puts in `out` what `part`, or every part, holds; whether all of it
 /// read back once redacted.
 fn let_go(
@@ -1348,12 +1321,8 @@ fn let_go(
     part: Option<Part>,
     (secrets, out): (&Secrets, &mut Vec<Relayed>),
 ) -> bool {
-    let (going, staying) = std::mem::take(held)
-        .into_iter()
-        .partition(|(at, _)| part.is_none_or(|part| part == *at));
-    *held = staying;
     let mut whole = true;
-    for (part, mut going) in going {
+    for (part, mut going) in held.extract_if(.., |(at, _)| part.is_none_or(|part| part == *at)) {
         match going.finish(secrets) {
             Some(text) => out.extend(going.event(part, text)),
             None => whole = false,

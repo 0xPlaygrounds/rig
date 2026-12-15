@@ -145,12 +145,8 @@ pub fn turn_failure(
     stop: Option<&StopReason>,
     finish: Option<&crate::completion::FinishReason>,
 ) -> Option<String> {
-    let failed = stop.filter(|stop| stop.is_failure());
-    let calls = choice
-        .iter()
-        .any(|block| matches!(block, AssistantContent::ToolCall(_)));
-    if let Some(StopReason::Error(reason) | StopReason::Aborted(reason)) = failed
-        && calls
+    if let Some(StopReason::Error(reason) | StopReason::Aborted(reason)) = stop
+        && choice.iter().any(|block| block.as_tool_call().is_some())
     {
         return Some(format!(
             "the turn failed, so none of its tool calls ran: {reason}"
@@ -160,7 +156,7 @@ pub fn turn_failure(
     if !answered && let Some(finish) = finish.filter(|finish| finish.truncated_output()) {
         return Some(finish.no_answer_message());
     }
-    match failed {
+    match stop {
         Some(StopReason::Error(reason)) if answered => {
             Some(format!("the provider failed the turn: {reason}"))
         }
@@ -284,11 +280,17 @@ impl AssistantContent {
     /// replay.
     pub fn is_blank(&self) -> bool {
         match self {
-            Self::Text(Text { text, .. }) => text.trim().is_empty() && self.native_item().is_none(),
-            Self::Reasoning(Reasoning { text, redacted, .. }) => {
-                (*redacted || text.trim().is_empty()) && self.native_item().is_none()
-            }
             Self::Opaque(opaque) => !opaque.replay,
+            _ => self.canonical_blank() && self.native_item().is_none(),
+        }
+    }
+
+    /// Whether the block has nothing to send outside its native wire.
+    pub(super) fn canonical_blank(&self) -> bool {
+        match self {
+            Self::Text(text) => text.text.trim().is_empty(),
+            Self::Reasoning(reasoning) => reasoning.redacted || reasoning.text.trim().is_empty(),
+            Self::Opaque(_) => true,
             Self::ToolCall(_) | Self::Image(_) => false,
         }
     }
@@ -350,16 +352,21 @@ impl AssistantContent {
         self
     }
 
-    /// The provider item the block holds, and whether it is still current
-    /// (the block is what it was decoded from).
-    pub(crate) fn native(&self) -> Option<(&serde_json::Value, bool)> {
-        let native = match self {
+    /// The provider item, including stale data that must not cross wires.
+    pub(super) fn provider_item(&self) -> Option<&Native> {
+        match self {
             Self::Text(text) => text.native.as_ref(),
             Self::ToolCall(call) => call.native.as_ref(),
             Self::Reasoning(reasoning) => reasoning.native.as_ref(),
             Self::Image(image) => image.native.as_ref(),
             Self::Opaque(_) => None,
-        }?;
+        }
+    }
+
+    /// The provider item the block holds, and whether it is still current
+    /// (the block is what it was decoded from).
+    pub(crate) fn native(&self) -> Option<(&serde_json::Value, bool)> {
+        let native = self.provider_item()?;
         let current = match self {
             Self::ToolCall(call) => call.native_is_current(native),
             _ => !native.edited && native.fingerprint == self.fingerprint(),

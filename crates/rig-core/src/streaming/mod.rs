@@ -25,16 +25,13 @@ use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::completion::CompletionResponse;
-use crate::driver::{Reply, record_request_id};
+use crate::driver::record_request_id;
 use crate::error::{ErrorReport, ProviderError};
 pub use crate::json_utils::parse_partial_arguments;
 use crate::operation::{Completion, ReplyFold};
-use crate::session::LinkSession;
 use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
-use crate::wire::document::Reassemble;
-use crate::wire::{Decoder, Operation, State};
+use crate::wire::{Operation, State};
 pub use event::{Item, Part, PartKind, SequenceError, StreamEvent, StreamRecord};
-use web_time::Instant;
 
 /// Unmodeled JSON payload with content-redacted `Debug` output.
 /// Serialization preserves the payload; [`Self::value`] explicitly exposes it.
@@ -97,8 +94,6 @@ pub enum Relayed {
 /// pause; drop the stream to cancel.
 pub struct Streamed<Op: Operation> {
     reading: Box<dyn Reading<Op>>,
-    /// Started at the first poll, when the request is sent; `None` before.
-    clock: Option<Instant>,
     /// Whether the reply's request id was recorded.
     opened: bool,
     progress: Progress,
@@ -128,57 +123,15 @@ impl Progress {
 /// The session of one reply's machine, whatever its wire: what a
 /// [`Streamed`] drives and reads.
 pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
-    /// [`LinkSession::poll_turn`] on the wall clock.
-    fn poll_turn(
-        &mut self,
-        cx: &mut Context<'_>,
-        clock: &Instant,
-    ) -> Poll<Result<ControlFlow<()>, ProviderError>>;
+    /// Advance the source, leaving any queued items ahead of the result.
+    fn poll_turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<ControlFlow<()>, ProviderError>>;
     /// Take one report or item without advancing the transport.
     fn take(&mut self, usage: bool) -> Option<Taken<Op::Event>>;
     fn state(&self) -> &State<Op>;
-    fn omitted_retry_delay(&self) -> Option<Duration> {
-        None
-    }
     /// Drop the link, the decoder and the items not taken, keeping the state.
     fn abort(&mut self);
-    fn into_state(self: Box<Self>) -> State<Op>;
-}
-
-impl<Op, F, D, R> Reading<Op> for LinkSession<Reply<Op, F, D, R>>
-where
-    Op: Operation,
-    F: WasmCompatSend + 'static,
-    D: Decoder<Op, F> + WasmCompatSend,
-    R: Reassemble<D::Event>,
-{
-    fn poll_turn(
-        &mut self,
-        cx: &mut Context<'_>,
-        clock: &Instant,
-    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
-        LinkSession::poll_turn(self, cx, clock)
-    }
-
-    fn take(&mut self, usage: bool) -> Option<Taken<Op::Event>> {
-        self.machine
-            .state
-            .take_next(usage, || self.tx.events.pop_front())
-    }
-
-    fn state(&self) -> &State<Op> {
-        &self.machine.state
-    }
-
-    fn abort(&mut self) {
-        LinkSession::abort(self);
-        self.tx.events.clear();
-        (self.machine.decoder, self.machine.reassembler) = (None, None);
-    }
-
-    fn into_state(self: Box<Self>) -> State<Op> {
-        self.into_machine().state
-    }
+    /// The selected reply and any omitted retry delay, after the drain.
+    fn into_state(self: Box<Self>) -> (State<Op>, Option<Duration>);
 }
 
 /// What [`Streamed`] takes next: an item, or the usage the provider
@@ -210,7 +163,6 @@ impl<Op: Operation> Streamed<Op> {
     ) -> Self {
         Self {
             reading,
-            clock: None,
             opened: false,
             progress: Progress::Running,
             span,
@@ -247,8 +199,7 @@ impl<Op: Operation> Streamed<Op> {
             if let Progress::Draining(tail) = &mut self.progress {
                 break tail.take().map(|error| self.reading.state().stamp(error));
             }
-            let clock = self.clock.get_or_insert_with(Instant::now);
-            self.progress = Progress::after_turn(ready!(self.reading.poll_turn(cx, clock)));
+            self.progress = Progress::after_turn(ready!(self.reading.poll_turn(cx)));
             if !self.opened
                 && let Some(id) = &self.reading.state().request_id
             {
@@ -256,16 +207,15 @@ impl<Op: Operation> Streamed<Op> {
                 record_request_id(&self.span, Some(id));
             }
         };
-        let last = error.map(|error| {
+        if let Some(error) = &error {
             let id = error.provider_request_id();
             if !self.opened || id != self.reading.state().request_id.as_deref() {
                 record_request_id(&self.span, id);
             }
             self.progress = Progress::Failed(error.clone());
-            Taken::Item(Err(error))
-        });
+        }
         self.reading.abort();
-        Poll::Ready(last)
+        Poll::Ready(error.map(|error| Taken::Item(Err(error))))
     }
 
     /// Read the rest of the reply, then fold it with the provider's end into
@@ -274,7 +224,7 @@ impl<Op: Operation> Streamed<Op> {
     /// result; a reply the provider did not end is
     /// [`ProviderError::Truncated`].
     pub async fn finish(self) -> Result<Op::Response, ProviderError> {
-        self.finish_routed().await.map_err(|(error, _)| error)
+        self.settle().await.map_err(|(error, ..)| error)
     }
 
     /// Like [`Self::finish`], but pairs the original error with `Some(delay)`
@@ -283,31 +233,36 @@ impl<Op: Operation> Streamed<Op> {
     /// `None` means no such delay was recorded, not necessarily that retries
     /// were exhausted. Relays do not carry this information.
     pub async fn finish_with_omitted_retry_delay(
-        mut self,
+        self,
     ) -> Result<Op::Response, (ProviderError, Option<Duration>)> {
-        while self.next().await.is_some() {}
-        let delay = self.reading.omitted_retry_delay();
-        self.finish_drained_routed()
-            .map_err(|(error, _)| (error, delay))
+        self.settle()
+            .await
+            .map_err(|(error, _, delay)| (error, delay))
     }
 
     /// [`Self::finish`], with a failure paired with the request path of the
     /// reply that failed.
-    pub(crate) async fn finish_routed(mut self) -> Result<Op::Response, (ProviderError, String)> {
-        while self.next().await.is_some() {}
-        self.finish_drained_routed()
+    pub(crate) async fn finish_routed(self) -> Result<Op::Response, (ProviderError, String)> {
+        self.settle()
+            .await
+            .map_err(|(error, path, _)| (error, path))
     }
 
-    fn finish_drained_routed(self) -> Result<Op::Response, (ProviderError, String)> {
-        let mut state = self.reading.into_state();
+    async fn settle(mut self) -> Result<Op::Response, (ProviderError, String, Option<Duration>)> {
+        while self.next().await.is_some() {}
+        self.finish_drained()
+    }
+
+    fn finish_drained(self) -> Result<Op::Response, (ProviderError, String, Option<Duration>)> {
+        let (mut state, delay) = self.reading.into_state();
         let path = std::mem::take(&mut state.route);
-        let ended = match self.progress {
+        let prior = match self.progress {
             Progress::Failed(error) => Err(error),
-            Progress::AwaitingOrigin | Progress::Running | Progress::Draining(_) => {
-                state.conclude(&self.provider)
-            }
+            _ => Ok(()),
         };
-        ended.map_err(|error| (error, path))
+        state
+            .conclude(&self.provider, prior)
+            .map_err(|error| (error, path, delay))
     }
 }
 
@@ -325,12 +280,7 @@ pub fn delivered(items: &[Item<StreamEvent>]) -> Vec<crate::message::AssistantCo
             break;
         }
     }
-    let reply = crate::wire::Reply {
-        provider: String::new(),
-        raw: serde_json::Value::Null,
-        provider_request_id: None,
-    };
-    turn.partial(None, &reply, None).choice
+    turn.partial_choice(None)
 }
 
 impl Streamed<Completion> {
@@ -369,9 +319,7 @@ impl Streamed<Completion> {
             if send_origin {
                 if matches!(stream.progress, Progress::AwaitingOrigin) {
                     // A headerless first item stays queued for the next poll.
-                    let clock = stream.clock.get_or_insert_with(Instant::now);
-                    stream.progress =
-                        Progress::after_turn(ready!(stream.reading.poll_turn(cx, clock)));
+                    stream.progress = Progress::after_turn(ready!(stream.reading.poll_turn(cx)));
                 }
                 send_origin = false;
                 let state = stream.reading.state();
@@ -390,11 +338,11 @@ impl Streamed<Completion> {
             let Some(done) = source.take() else {
                 return Poll::Ready(None);
             };
-            let result = done.finish_drained_routed();
+            let result = done.finish_drained();
             Poll::Ready(match result {
                 Ok(response) => Some(Ok(Relayed::Done(Arc::new(response)))),
-                Err((ProviderError::Truncated, _)) => None,
-                Err((error, _)) => Some(Err(ErrorReport::from(&error))),
+                Err((ProviderError::Truncated, ..)) => None,
+                Err((error, ..)) => Some(Err(ErrorReport::from(&error))),
             })
         }))
     }
@@ -410,7 +358,7 @@ impl Streamed<Completion> {
         }
         let mut partial = shared.fold.partial(
             shared.end.as_ref(),
-            &shared.reply(&self.provider),
+            shared.reply(&self.provider),
             match &self.progress {
                 Progress::Failed(error) => Some(error),
                 Progress::AwaitingOrigin | Progress::Running | Progress::Draining(_) => None,
@@ -426,7 +374,7 @@ impl Streamed<Completion> {
 }
 
 /// Direct [`Reading`] over a relayed completion stream, avoiding a nested
-/// [`LinkSession`] and decoder round-trip per streamed item.
+/// [`crate::session::LinkSession`] and decoder round-trip per streamed item.
 struct RelayedReading {
     events: Option<WasmBoxedStream<'static, Result<Relayed, ErrorReport>>>,
     state: State<Completion>,
@@ -434,11 +382,7 @@ struct RelayedReading {
 }
 
 impl Reading<Completion> for RelayedReading {
-    fn poll_turn(
-        &mut self,
-        cx: &mut Context<'_>,
-        _clock: &Instant,
-    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+    fn poll_turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         let Some(events) = self.events.as_mut() else {
             return Poll::Ready(Ok(ControlFlow::Break(())));
         };
@@ -479,8 +423,8 @@ impl Reading<Completion> for RelayedReading {
         self.item = None;
     }
 
-    fn into_state(self: Box<Self>) -> State<Completion> {
-        self.state
+    fn into_state(self: Box<Self>) -> (State<Completion>, Option<Duration>) {
+        (self.state, None)
     }
 }
 

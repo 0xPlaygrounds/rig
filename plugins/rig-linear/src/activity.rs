@@ -7,6 +7,7 @@ use rig_core::completion::CompletionResponse;
 use rig_core::effect::Answered;
 use rig_core::error::ErrorReport;
 use rig_core::message::AssistantContent;
+use rig_core::redact::REDACTED;
 use rig_core::tool::{ExitStatus, ToolResultContext};
 use serde_json::{Value, json};
 
@@ -19,9 +20,6 @@ const NOTE_MOST: usize = 2000;
 /// The most characters of an action's parameter, and of the output a
 /// failed action keeps.
 const ACTION_MOST: usize = 300;
-
-/// What stands for a secret in what is sent.
-const REDACTED: &str = "[REDACTED]";
 
 /// One agent activity sent to Linear. Only heartbeats (`Activity::Passing`) are
 /// ephemeral.
@@ -142,18 +140,25 @@ impl Redactor {
     /// `text` scrubbed of known literal credentials and secret patterns.
     pub(crate) fn text(&self, text: &str) -> String {
         let mut text = text.to_owned();
+        self.scrub(&mut text);
+        text
+    }
+
+    pub(crate) fn scrub(&self, text: &mut String) {
         for secret in &self.secrets {
             if text.contains(secret.as_str()) {
-                text = text.replace(secret.as_str(), REDACTED);
+                *text = text.replace(secret.as_str(), REDACTED);
             }
         }
-        rig_core::redact::text(&text).into_owned()
+        if let std::borrow::Cow::Owned(clean) = rig_core::redact::text(text) {
+            *text = clean;
+        }
     }
 
     /// Every string in `value` redacted.
     pub(crate) fn json(&self, value: &mut Value) {
         match value {
-            Value::String(text) => *text = self.text(text),
+            Value::String(text) => self.scrub(text),
             Value::Array(items) => items.iter_mut().for_each(|item| self.json(item)),
             Value::Object(fields) => fields.values_mut().for_each(|field| self.json(field)),
             _ => {}
@@ -161,26 +166,29 @@ impl Redactor {
     }
 
     /// Every string of `activity` redacted.
-    pub(crate) fn activity(&self, activity: Activity) -> Activity {
-        match activity {
-            Activity::Note(body) => Activity::Note(self.text(&body)),
-            Activity::Passing(body) => Activity::Passing(self.text(&body)),
-            Activity::Elicitation { body, options } => Activity::Elicitation {
-                body: self.text(&body),
-                options: options.iter().map(|option| self.text(option)).collect(),
-            },
-            Activity::Response(body) => Activity::Response(self.text(&body)),
-            Activity::Error(body) => Activity::Error(self.text(&body)),
+    pub(crate) fn activity(&self, mut activity: Activity) -> Activity {
+        match &mut activity {
+            Activity::Note(body)
+            | Activity::Passing(body)
+            | Activity::Response(body)
+            | Activity::Error(body) => self.scrub(body),
+            Activity::Elicitation { body, options } => {
+                self.scrub(body);
+                options.iter_mut().for_each(|s| self.scrub(s));
+            }
             Activity::Action {
                 action,
                 parameter,
                 result,
-            } => Activity::Action {
-                action: self.text(&action),
-                parameter: self.text(&parameter),
-                result: result.map(|result| self.text(&result)),
-            },
+            } => {
+                self.scrub(action);
+                self.scrub(parameter);
+                if let Some(result) = result {
+                    self.scrub(result);
+                }
+            }
         }
+        activity
     }
 }
 
@@ -326,7 +334,7 @@ impl<'a> Call<'a> {
     /// before it is cut short), and how it failed, if it did.
     pub(crate) fn activity(&self, redactor: &Redactor) -> Activity {
         let arg = |field| self.arg(field).unwrap_or_default().to_owned();
-        let (action, parameter) = match self.name {
+        let (mut action, mut parameter) = match self.name {
             "shell" => ("Ran".to_owned(), arg("command")),
             "read" => ("Read".to_owned(), arg("path")),
             "write" | "edit" => ("Edited".to_owned(), arg("path")),
@@ -344,8 +352,8 @@ impl<'a> Call<'a> {
                 None => (name.to_owned(), self.compact()),
             },
         };
-        let action = redactor.text(&action);
-        let parameter = redactor.text(&parameter);
+        redactor.scrub(&mut action);
+        redactor.scrub(&mut parameter);
         Activity::Action {
             action,
             parameter: head(&parameter, ACTION_MOST),

@@ -1,8 +1,7 @@
 # rig-agent
 
-`rig-agent` contains Rig's classic agent runtime: builders, the serializable
-sans-I/O run state, blocking and streaming drivers, typed hooks, contextual
-tools, extraction, and runtime integrations.
+`rig-agent` provides direct conversations with completion models and a
+configurable agent runtime with hooks, tools, memory, and serializable run state.
 
 Most applications should use the root `rig` facade, where this runtime is
 enabled by default. Low-level provider and backend contracts live in
@@ -15,13 +14,17 @@ use rig_agent::prelude::*;
 use rig_core::{Model, providers::openai::{self, OpenAI}};
 
 let model = OpenAI::from_env()?.completion(openai::GPT_5_2);
-let agent = AgentBuilder::new(model).build();
-let answer = agent.prompt("Explain ownership briefly.").await?;
+let answer = model.ask("Explain ownership briefly.").await?;
+println!("{}", answer.output);
 ```
+
+`ModelExt` works on concrete and erased completion models. `model.ask(input)` and `model.extract::<T>(input)` send one logical request without an agent. Both require a normal stop and nonblank text. Extraction requests a native schema and checks it locally before deserialization, with no automatic correction. Use `model.call(input)` to inspect other finish reasons or non-text content.
+
+For hooks, tools and policy use an agent. `agent.prompt(input).stream_text(display).await?` borrows each provisional fragment, including text that a later tool call or retry may supersede. For retry boundaries or tool events, consume `.stream()` instead.
 
 `AgentBuilder::tool` accepts a typed `Tool`, a `DynamicTool` or a `RegisteredTool`. Use `tools` for an iterator. The live server and `ToolSet` accept the same inputs through `add_tool`. A retrievable tool still needs `add_retrieved_tool` to capture its embedding.
 
-`builder.extractor::<T>()` requires the `submit` tool and places the builder's preamble after the extraction instructions. Use `builder.without_preamble().extractor::<T>()` to start with just the extraction instructions.
+`builder.extractor::<T>()` requests the `submit` tool and places the builder's preamble after the extraction instructions. Use `builder.without_preamble().extractor::<T>()` to start with just the extraction instructions. Without a `submit` call, the entire response text must decode as `T`.
 
 ## Reusable settings
 
@@ -36,6 +39,20 @@ fn brief<S>(settings: AgentBuilder<S>) -> AgentBuilder<S> {
 ```
 
 `brief(AgentBuilder::new(model)).build()` sets defaults. `brief(agent.prompt(input)).await?` applies the policy once. Whole option sets still replace defaults on the builder and overlay them on the run.
+
+## Local chat
+
+Use `model.chat()` for a direct conversation or `builder.build_chat()` to use a configured agent. `chat.prompt`, `chat.prompt_typed` and `chat.stream_text` append the canonical exchange only on success. A failed or dropped turn can still have displayed text or caused external effects. Explicit history bypasses automatic memory, even when empty.
+
+```rust,ignore
+let mut chat = model.with_tool(lookup).max_turns(2).build_chat();
+chat.prompt("Find the order").await?;
+let decision: Decision = chat.prompt_typed("Classify the issue").await?.output;
+let mut chat = chat.on(specialist);
+let answer = chat.stream_text("Explain the next step", |s| eprint!("{s}")).await?;
+```
+
+`chat.on(model)` switches to direct requests. `chat.delegate(agent)` uses that agent's tools, hooks and budgets. Both move the transcript, **including prior tool calls and results**, without transferring registrations. Only switch to a destination authorized to see that history. Use `agent.prompt` for per-run overrides and full final content.
 
 ## Conversation memory
 

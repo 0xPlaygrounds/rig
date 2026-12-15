@@ -50,7 +50,6 @@ pub(crate) fn validate_resource_segment(
 ) -> Result<(), VertexAiClientError> {
     let valid = !value.is_empty()
         && value != "."
-        && value != ".."
         && !value.contains("..")
         && value.bytes().all(|b| {
             (b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'@'))
@@ -102,14 +101,13 @@ pub(crate) fn validate_https_or_loopback_origin(raw: &str) -> Result<String, Ver
     Ok(trimmed.to_owned())
 }
 
-/// The Vertex AI API host serving `location`.
-pub(crate) fn host_for_location(location: &str) -> Result<String, VertexAiClientError> {
-    validate_location(location)?;
-    Ok(match location {
-        "global" => "aiplatform.googleapis.com".to_owned(),
-        "us" | "eu" => format!("aiplatform.{location}.rep.googleapis.com"),
-        region => format!("{region}-aiplatform.googleapis.com"),
-    })
+/// The Vertex AI origin for an already validated location.
+pub(crate) fn regional_origin(location: &str) -> String {
+    match location {
+        "global" => "https://aiplatform.googleapis.com".to_owned(),
+        "us" | "eu" => format!("https://aiplatform.{location}.rep.googleapis.com"),
+        region => format!("https://{region}-aiplatform.googleapis.com"),
+    }
 }
 
 #[derive(Clone, Debug, Error)]
@@ -172,6 +170,12 @@ pub enum VertexAiClientError {
     /// `http://`) origin without query parameters.
     #[error("invalid Vertex AI base URL: expected https:// or loopback http:// without query")]
     InvalidBaseUrl,
+}
+
+impl VertexAiClientError {
+    pub(crate) fn encode(self) -> EncodeError {
+        EncodeError::request(self.to_string())
+    }
 }
 
 pub(crate) fn post_json(
@@ -446,15 +450,12 @@ impl VertexAi {
     /// `claude-haiku-4-5@20251001`), served through the `anthropic`
     /// publisher. See [`crate::anthropic`].
     pub fn anthropic(&self, model: impl Into<String>) -> Model<RawPredict, Self> {
-        let mut wire = RawPredict::new(&self.project, &self.location, model);
-        if let Some(ref origin) = self.base_url {
-            wire.messages.provider.base_url = format!(
-                "{}/v1/projects/{}/locations/{}/publishers/anthropic/models",
-                origin.trim_end_matches('/'),
-                self.project,
-                self.location
-            );
-        }
+        let wire = RawPredict::at(
+            &self.project,
+            &self.location,
+            model.into(),
+            Some(self.rest_origin()),
+        );
         Model::new(wire, self.clone())
     }
 
@@ -462,10 +463,9 @@ impl VertexAi {
     /// location, and optional base URL override.
     #[must_use]
     pub fn predict_embedding(&self, model: impl Into<String>) -> PredictEmbedding {
-        let wire = PredictEmbedding::new(&self.project, &self.location, model);
-        match &self.base_url {
-            Some(origin) => wire.with_base_url(origin.clone()),
-            None => wire,
+        PredictEmbedding {
+            base_url: self.base_url.clone(),
+            ..PredictEmbedding::new(&self.project, &self.location, model)
         }
     }
 
@@ -503,14 +503,9 @@ impl VertexAi {
     /// [`VertexAiBuilder::with_base_url`]).
     #[must_use]
     pub fn rest_origin(&self) -> String {
-        match &self.base_url {
-            Some(origin) => origin.trim_end_matches('/').to_owned(),
-            None => format!(
-                "https://{}",
-                host_for_location(&self.location)
-                    .unwrap_or_else(|_| "aiplatform.googleapis.com".to_owned())
-            ),
-        }
+        self.base_url
+            .clone()
+            .unwrap_or_else(|| regional_origin(&self.location))
     }
 
     /// The Google credentials this client resolved; `None` for a client

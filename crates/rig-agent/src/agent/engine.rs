@@ -65,8 +65,13 @@ pub(crate) enum DriveItem {
     Done(PromptResponse),
 }
 
-pub(crate) enum Medium {
-    Unary,
+/// Keep the driver independent of the Rust type the caller wants back.
+pub(super) trait Accept: WasmCompatSend {
+    fn accept(&mut self, response: &PromptResponse) -> bool;
+}
+
+pub(super) enum Medium<'a> {
+    Unary(Option<&'a mut dyn Accept>),
     Streaming,
 }
 
@@ -74,9 +79,9 @@ pub(crate) enum Medium {
 /// `ambient`. Yields stream items and a terminal response, or settles and
 /// yields an error with the usage consumed before failure. Only an agent span
 /// the run created receives run-level telemetry.
-pub(crate) fn drive_agent(
+pub(super) fn drive_agent(
     runner: AgentBuilder<Running>,
-    medium: Medium,
+    medium: Medium<'_>,
     ambient: tracing::Span,
 ) -> impl Stream<Item = Result<DriveItem, (PromptError, Usage)>> {
     let streams = matches!(medium, Medium::Streaming);
@@ -523,6 +528,12 @@ pub(crate) fn drive_agent(
                 }
                 AgentRunStep::Done(response) => {
                     flush_entries!();
+                    if let Medium::Unary(Some(reader)) = medium && !reader.accept(&response) {
+                        // A custom deserializer can include model content in its error.
+                        fail!(PromptError::Provider(ProviderError::Response(
+                            "structured output rejected".to_owned(),
+                        )), break 'outer);
+                    }
                     if let Some((store, log, conversation)) = &mut memory {
                         conversation.extend(run.messages().iter().cloned());
                         if let Err(error) = store.save(log, conversation).await {
@@ -542,14 +553,10 @@ pub(crate) fn drive_agent(
                         agent_span.record_token_usage(&response.usage);
                     }
                     settle_run(&runner, &hook_ctx, &run, SettledOutcome::Response(&response)).await;
-                    yield Ok(match medium {
-                        Medium::Unary => DriveItem::Done(response),
-                        Medium::Streaming => finish_streaming(
-                            &runner,
-                            response,
-                            last_final_choice,
-                            last_response_id,
-                        ),
+                    yield Ok(if streams {
+                        finish_streaming(&runner, response, last_final_choice, last_response_id)
+                    } else {
+                        DriveItem::Done(response)
                     });
                     break 'outer;
                 }

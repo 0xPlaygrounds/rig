@@ -240,27 +240,15 @@ pub(crate) enum HeaderInspection {
 pub(crate) struct PreparedExchange {
     pub(crate) request_body: Option<PreparedBody>,
     pub(crate) response_body: Option<PreparedBody>,
-    pub(crate) header_inspection: HeaderInspection,
 }
 
 impl PreparedExchange {
     pub(crate) fn request_withheld(&self) -> Option<&OpaqueBody> {
-        self.request_body
-            .as_ref()
-            .and_then(|body| match self.header_inspection {
-                HeaderInspection::UnknownCredential => Some(body.summary()),
-                HeaderInspection::Readable => body.opaque(),
-            })
+        self.request_body.as_ref()?.opaque()
     }
 
     pub(crate) fn response_withheld(&self) -> Option<&OpaqueBody> {
-        self.response_body.as_ref().and_then(|body| {
-            if self.request_withheld().is_some() {
-                Some(body.summary())
-            } else {
-                body.opaque()
-            }
-        })
+        self.response_body.as_ref()?.opaque()
     }
 
     pub(crate) fn scrub_response_header(
@@ -377,18 +365,17 @@ impl PreparedBody {
     }
 
     #[cfg(feature = "http")]
-    pub(crate) fn fixture(raw: &[u8], headers: &[(&str, &str)]) -> Self {
+    pub(crate) fn fixture(raw: Bytes, headers: &[(&str, &str)]) -> Self {
         let content_type = header_value(headers, "content-type");
-        if content_type.is_some_and(is_multipart) {
-            return Self::new(raw, headers, false);
-        }
-        let format = if content_type.is_some_and(|value| compressed_media(media_type(value))) {
+        let format = if content_type.is_some_and(is_multipart) {
+            capture_format(&raw, headers, false)
+        } else if content_type.is_some_and(|value| compressed_media(media_type(value))) {
             BodyFormat::Opaque
-        } else if std::str::from_utf8(raw).is_ok() {
+        } else if std::str::from_utf8(&raw).is_ok() {
             BodyFormat::Legacy
         } else {
             #[cfg(feature = "bedrock")]
-            if event_stream_messages(raw).is_some() {
+            if event_stream_messages(&raw).is_some() {
                 BodyFormat::EventStream
             } else {
                 BodyFormat::Binary
@@ -396,10 +383,14 @@ impl PreparedBody {
             #[cfg(not(feature = "bedrock"))]
             BodyFormat::Binary
         };
+        let metadata = OpaqueBody::new(raw.len(), content_type);
+        if matches!(format, BodyFormat::Opaque) {
+            return Self::withheld(metadata);
+        }
         Self {
-            bytes: Bytes::copy_from_slice(raw),
             format,
-            metadata: OpaqueBody::new(raw.len(), content_type),
+            metadata,
+            bytes: raw,
         }
     }
 
@@ -854,40 +845,52 @@ impl Scrubber {
         };
         let response_body =
             response_body.map(|bytes| PreparedBody::new(bytes, &response_headers, false));
-        for body in request_body.iter().chain(&response_body) {
-            self.learn_body_parts(body);
-        }
-        let mut prepared = PreparedExchange {
-            request_body,
-            response_body,
-            header_inspection,
-        };
-        self.finish_preparing(&mut prepared);
+        let mut prepared = self.learn_bodies(request_body, response_body);
+        self.finish_preparing(&mut prepared, header_inspection);
         prepared
     }
 
-    pub(crate) fn finish_preparing(&mut self, prepared: &mut PreparedExchange) {
-        for body in prepared
-            .request_body
-            .iter_mut()
-            .chain(&mut prepared.response_body)
-        {
-            if self.body_requires_withholding(body) {
+    /// Fixtures learn every exchange before rendering the first.
+    pub(crate) fn learn_bodies(
+        &mut self,
+        request_body: Option<PreparedBody>,
+        response_body: Option<PreparedBody>,
+    ) -> PreparedExchange {
+        for body in request_body.iter().chain(&response_body) {
+            self.learn_body_parts(body);
+        }
+        PreparedExchange {
+            request_body,
+            response_body,
+        }
+    }
+
+    /// Resolve withholding on the bodies themselves. An unreadable request can
+    /// make even a readable response unsafe, but both teach us before this step.
+    pub(crate) fn finish_preparing(
+        &mut self,
+        prepared: &mut PreparedExchange,
+        headers: HeaderInspection,
+    ) {
+        let mut finish = |body: &mut PreparedBody, force: bool| {
+            if force || self.body_requires_withholding(body) {
                 body.format = BodyFormat::Opaque;
                 body.bytes = Bytes::new();
             }
-            body.metadata.content_type = body
-                .metadata
-                .content_type
-                .as_deref()
-                .map(|text| self.scrub_text(text));
+            if let Some(value) = &mut body.metadata.content_type {
+                *value = self.scrub_text(value);
+            }
+        };
+        if let Some(body) = &mut prepared.request_body {
+            finish(body, matches!(headers, HeaderInspection::UnknownCredential));
         }
-        if prepared.request_withheld().is_some()
-            && let Some(body) = &mut prepared.response_body
-        {
-            body.metadata.content_type = body.metadata.content_type.as_deref().map(|value| {
-                protocol_header("content-type", value).unwrap_or_else(|| REDACTED.to_owned())
-            });
+        let withheld = prepared.request_withheld().is_some();
+        if let Some(body) = &mut prepared.response_body {
+            finish(body, withheld);
+            if withheld && let Some(value) = &mut body.metadata.content_type {
+                *value =
+                    protocol_header("content-type", value).unwrap_or_else(|| REDACTED.to_owned());
+            }
         }
     }
 
@@ -921,7 +924,7 @@ impl Scrubber {
         })
     }
 
-    pub(crate) fn learn_body_parts(&mut self, body: &PreparedBody) {
+    fn learn_body_parts(&mut self, body: &PreparedBody) {
         match (&body.format, std::str::from_utf8(&body.bytes).ok()) {
             (BodyFormat::TypedMultipart(parts), _) => {
                 for part in parts {

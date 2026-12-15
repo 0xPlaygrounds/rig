@@ -78,23 +78,29 @@ impl From<WhisperLanguage> for String {
     }
 }
 
+/// Canonical filename extension, MIME type, and MIME aliases.
+pub(crate) const AUDIO_CONTAINERS: [(&str, &str, &[&str]); 7] = [
+    ("wav", "audio/wav", &["audio/wave", "audio/x-wav"]),
+    ("webm", "audio/webm", &[]),
+    ("mp3", "audio/mpeg", &["audio/mp3"]),
+    ("ogg", "audio/ogg", &["audio/opus"]),
+    ("flac", "audio/flac", &["audio/x-flac"]),
+    ("m4a", "audio/mp4", &["audio/m4a", "audio/x-m4a"]),
+    ("aac", "audio/aac", &[]),
+];
+
 /// Infer an audio container MIME type from a filename's extension, if known.
 #[must_use]
 pub fn infer_audio_mime(filename: &str) -> Option<&'static str> {
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("wav") => Some("audio/wav"),
-        Some("webm") => Some("audio/webm"),
-        Some("mp3") => Some("audio/mpeg"),
-        Some("ogg" | "oga" | "opus") => Some("audio/ogg"),
-        Some("flac") => Some("audio/flac"),
-        Some("m4a" | "mp4") => Some("audio/mp4"),
-        Some("aac") => Some("audio/aac"),
-        _ => None,
-    }
+    let ext = Path::new(filename).extension()?.to_str()?;
+    let ext = match ext {
+        s if s.eq_ignore_ascii_case("oga") || s.eq_ignore_ascii_case("opus") => "ogg",
+        s if s.eq_ignore_ascii_case("mp4") => "m4a",
+        other => other,
+    };
+    AUDIO_CONTAINERS
+        .into_iter()
+        .find_map(|(format, mime, _)| ext.eq_ignore_ascii_case(format).then_some(mime))
 }
 
 /// Transcript and normalized provider metadata, with provider-specific data

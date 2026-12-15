@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use async_channel::{Receiver, Sender};
+use async_channel::Sender;
 use bevy_ecs::system::SystemParam;
 use bevy_tasks::futures_lite::future;
 use bevy_tasks::{IoTaskPool, TaskPool};
@@ -336,12 +336,17 @@ impl Read {
 
     /// Takes out the servers of the names a client gave, which do not
     /// start: each name and the file it is in.
-    fn give_way(&mut self, clients: &HashSet<String>) -> Vec<(String, Scope)> {
-        let gone = self
-            .servers
-            .extract_if(.., |name, _| clients.contains(name));
-        gone.map(|(name, configured)| (name, configured.scope))
-            .collect()
+    fn give_way<'a>(
+        &mut self,
+        servers: impl Iterator<Item = &'a McpServer>,
+    ) -> impl Iterator<Item = (String, Scope)> {
+        let clients: HashSet<_> = servers
+            .filter(|server| server.scope == Scope::Client)
+            .map(|server| server.name.as_str())
+            .collect();
+        self.servers
+            .extract_if(.., move |name, _| clients.contains(name.as_str()))
+            .map(|(name, configured)| (name, configured.scope))
     }
 }
 
@@ -450,7 +455,10 @@ impl Connect<'_> {
                 (McpState::Invalid, Some(why))
             }
         };
-        let failure = last_error.clone().filter(|_| server.scope == Scope::Client);
+        let failure = last_error
+            .as_ref()
+            .filter(|_| server.scope == Scope::Client)
+            .cloned();
         commands.spawn((
             label,
             server,
@@ -541,10 +549,10 @@ fn connect_configured(
     mut notices: MessageWriter<Notice>,
 ) {
     let mut read = connect.configured();
-    for why in &read.problems {
-        notices.write(Notice::error(None, why.clone()));
+    for why in read.problems.drain(..) {
+        notices.write(Notice::error(None, why));
     }
-    for (name, scope) in read.give_way(&clients(servers.iter())) {
+    for (name, scope) in read.give_way(servers.iter()) {
         notices.write(Notice::warn(None, gives_way(&name, scope)));
     }
     for (name, configured) in read.servers {
@@ -552,12 +560,6 @@ fn connect_configured(
             notices.write(Notice::error(None, why));
         }
     }
-}
-
-/// The names of the servers a client gave.
-fn clients<'a>(servers: impl Iterator<Item = &'a McpServer>) -> HashSet<String> {
-    let clients = servers.filter(|server| server.scope == Scope::Client);
-    clients.map(|server| server.name.clone()).collect()
 }
 
 /// Connects the server a client gave for this run ([`AddMcpServer`]),
@@ -583,7 +585,9 @@ fn add_server(
     let configured = Configured {
         scope: Scope::Client,
         written: Value::Null,
-        spec: config::check_name(name).and(spec.clone()).map(Some),
+        spec: config::check_name(name)
+            .and_then(|()| spec.clone())
+            .map(Some),
     };
     if let Err(why) = connect.spawn(&mut commands, name.clone(), configured) {
         let text = format!("MCP server `{name}` could not connect: {why}.");
@@ -690,6 +694,19 @@ impl Start {
         refused: &Arc<Mutex<Option<TooLarge>>>,
     ) -> Result<(), String> {
         let (changed, changes) = async_channel::bounded(1);
+        let list = async |connection: &McpConnection| {
+            // Fold only changes already pending. A change during the request
+            // must trigger another list, even if this one times out.
+            changes.try_recv().ok();
+            connection
+                .list_tools(self.limit)
+                .await
+                .map_err(|error| match error {
+                    McpClientError::Timeout(_) => no_answer(self.limit),
+                    McpClientError::Request(error) => error.to_string(),
+                    other => other.to_string(),
+                })
+        };
         let opened = async {
             let (connection, child) = self.open(outbox, Listener(changed), refused).await?;
             // rmcp hands each notification to a task of its own, so a change
@@ -699,7 +716,7 @@ impl Start {
             // the lists that follow.
             let mut tools = Vec::new();
             for _ in 0..GRACE_LISTS {
-                tools = list(&connection, &changes, self.limit).await?;
+                tools = list(&connection).await?;
                 tokio::time::sleep(CHANGE_GRACE).await;
                 if changes.is_empty() {
                     break;
@@ -724,7 +741,7 @@ impl Start {
             }
             // Each list is bounded too, so one left unanswered never holds
             // back the next change.
-            match list(&connection, &changes, self.limit).await {
+            match list(&connection).await {
                 Ok(tools) => outbox.send(ServerEvent::Listed(None, tools)).await,
                 Err(error) => outbox.send(ServerEvent::Unlisted(error)).await,
             }
@@ -799,25 +816,6 @@ impl Start {
         };
         Ok((McpConnection::new(service), child))
     }
-}
-
-/// The server's tools, within `limit`; a change said while they are listed
-/// waits in `changes`.
-async fn list(
-    connection: &McpConnection,
-    changes: &Receiver<()>,
-    limit: Duration,
-) -> Result<Vec<McpDefinition>, String> {
-    changes.try_recv().ok();
-    connection
-        .list_tools(limit)
-        .await
-        .map_err(|error| match error {
-            McpClientError::Timeout(_) => no_answer(limit),
-            // rmcp's own words, without rig-rmcp's "MCP request failed" prefix.
-            McpClientError::Request(error) => error.to_string(),
-            other => other.to_string(),
-        })
 }
 
 /// Why a server's answer was given up on after `limit`.
@@ -960,7 +958,7 @@ fn apply_event(
             }
             *status = McpStatus {
                 state: McpState::Retrying,
-                last_error: Some(why.clone()),
+                last_error: Some(std::mem::take(why)),
                 ..McpStatus::default()
             };
             commands
@@ -1129,16 +1127,15 @@ struct Servers<'w, 's> {
 }
 
 impl Servers<'_, '_> {
-    /// The names of the servers a client gave.
-    fn clients(&self) -> HashSet<String> {
-        clients(self.servers.iter().map(|(_, server, ..)| server))
-    }
-
     /// Spawns `name` again as the files name it now, if they do; a server
     /// that is as it was keeps running. Whether it was spawned again.
     fn settle(&mut self, name: &str) -> Result<bool, String> {
         // The client's server of that name runs, whatever the files say.
-        if self.clients().contains(name) {
+        if self
+            .servers
+            .iter()
+            .any(|(_, server, ..)| server.scope == Scope::Client && server.name == name)
+        {
             return Ok(false);
         }
         let configured = self.connect.configured().desired(name)?;
@@ -1189,8 +1186,9 @@ impl Servers<'_, '_> {
             })
             .collect();
         if self.files.is_some() {
-            let given = self.connect.configured().give_way(&self.clients());
-            lines.extend(given.iter().map(|(name, scope)| {
+            let mut read = self.connect.configured();
+            let servers = self.servers.iter().map(|(_, server, ..)| server);
+            lines.extend(read.give_way(servers).map(|(name, scope)| {
                 format!("{name} ({scope}): does not run; the client's of that name does")
             }));
         } else if lines.is_empty() {

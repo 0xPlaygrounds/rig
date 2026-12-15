@@ -60,7 +60,7 @@ pub fn cut<W: Wire<Op = Completion>>(
     let ended = shared.end.is_some();
     let response = shared.fold.partial(
         shared.end.as_ref(),
-        &reply_of(describe.name),
+        reply_of(describe.name),
         failure.as_ref(),
     );
     (response, ended, items)

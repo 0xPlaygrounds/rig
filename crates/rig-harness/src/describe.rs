@@ -82,10 +82,10 @@ pub fn run(mut app: App) -> AppExit {
 /// cannot be run: two plugins adding one command, a command the launcher
 /// cannot take, such as `build`, or settings a start would refuse.
 pub fn report(world: &mut World) -> Result<AgentDescription, String> {
-    let fronts: Vec<_> = declared::<Front>(world).collect();
+    let fronts = declared::<Front>(world);
     let mut described = AgentDescription::default();
     let mut owners = std::collections::HashMap::new();
-    for (entity, front) in &fronts {
+    for (_, entity, front) in &fronts {
         let Some(command) = &front.command else {
             continue;
         };
@@ -109,7 +109,6 @@ pub fn report(world: &mut World) -> Result<AgentDescription, String> {
         });
     }
     described.flags = flags(world, fronts)
-        .into_iter()
         .map(|flag| DescribedFlag {
             name: flag.name.to_owned(),
             value: flag.value.map(str::to_owned),
@@ -117,7 +116,8 @@ pub fn report(world: &mut World) -> Result<AgentDescription, String> {
         })
         .collect();
     described.secrets = declared::<Secret>(world)
-        .map(|(_, secret)| DescribedSecret {
+        .into_iter()
+        .map(|(_, _, secret)| DescribedSecret {
             name: secret.name.to_owned(),
             help: secret.help.to_owned(),
         })

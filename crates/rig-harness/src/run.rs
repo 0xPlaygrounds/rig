@@ -49,7 +49,7 @@ use rig_ecs::stage::{AgentLoop, Effect, Outcome, Settled, Started};
 use rig_ecs::tasks::{PollTasks, Running, Wake};
 use rig_ecs::tools::{ToolDef, UnavailableCalls};
 
-use crate::host::cli::{self, AppCliExt, Cli, Flag};
+use crate::host::cli::{self, AppCliExt, Flag};
 use crate::host::exit::{ExitReason, ExitRequest};
 use crate::host::launcher::{self, Invoked, Refused};
 use crate::settings::AppSettingsExt;
@@ -225,12 +225,11 @@ impl Plugin for RunPlugin {
     }
 
     fn finish(&self, app: &mut App) {
-        cli::choose(app.world_mut());
-        let world = app.world();
-        if world.resource::<Cli>().sessionless() {
+        if cli::choose(app.world_mut()).is_some_and(|front| front.sessionless) {
             return;
         }
-        let Some(list) = world
+        let Some(list) = app
+            .world()
             .get_resource::<Invoked>()
             .and_then(|invoked| invoked.option(TOOLS))
         else {

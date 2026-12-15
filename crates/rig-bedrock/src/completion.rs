@@ -486,8 +486,7 @@ impl Transport<Converse> for BedrockRuntime {
                 }
                 let document: Value = serde_json::from_slice(&bytes)
                     .map_err(|error| ProviderError::Json(error.into()))?;
-                let frames = futures::stream::iter([Ok(ConverseFrame::Whole(document.clone()))]);
-                return Ok(Opened::new(frames)
+                return Ok(Opened::once(Ok(ConverseFrame::Whole(document.clone())))
                     .with_request_id(request_id)
                     .with_document(document));
             }

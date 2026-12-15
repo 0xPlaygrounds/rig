@@ -296,8 +296,16 @@ impl<P: Protocol, E> Tx<P, E> {
     /// Record a pure machine-local decision note for an installed observer.
     /// Does nothing when no observer is installed.
     pub fn note(&mut self, kind: &'static str, detail: serde_json::Value) {
+        self.note_with(kind, || detail);
+    }
+
+    pub(crate) fn note_with(
+        &mut self,
+        kind: &'static str,
+        detail: impl FnOnce() -> serde_json::Value,
+    ) {
         if let Some(state) = self.tap_state.as_deref_mut() {
-            state.notes.push((kind, detail));
+            state.notes.push((kind, detail()));
         }
     }
 
@@ -623,6 +631,7 @@ enum Ping {
 #[derive(Default)]
 struct HeartbeatState {
     interval: Duration,
+    last_now: Duration,
     next_at: Option<Duration>,
     timer: Option<WasmBoxedFuture<'static, ()>>,
     ping_seq: u64,
@@ -658,7 +667,6 @@ struct HealthTracker {
     max_write_wait: Option<Duration>,
     last_recv: Option<Duration>,
     max_output_gap: Option<Duration>,
-    last_now: Duration,
     heartbeat: Option<Box<HeartbeatState>>,
 }
 
@@ -667,12 +675,7 @@ impl HealthTracker {
         duration.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     }
 
-    fn bump_max(slot: &mut Option<Duration>, value: Duration) {
-        *slot = Some(slot.map_or(value, |cur| cur.max(value)));
-    }
-
     fn on_opened(&mut self, now: Duration) {
-        self.last_now = now;
         self.last_recv = Some(now);
         if let Some(hb) = self.heartbeat.as_deref_mut() {
             hb.next_at = Some(now.saturating_add(hb.interval));
@@ -687,37 +690,33 @@ impl HealthTracker {
             }
         } else {
             let h = tracker.get_or_insert_with(Box::default);
-            h.last_now = now;
             h.write_started.get_or_insert(now);
         }
     }
 
     fn on_write_flushed(&mut self, now: Duration) {
-        self.last_now = now;
         if let Some(started) = self.write_started.take() {
-            let wait = now.saturating_sub(started);
-            self.last_write_wait = Some(wait);
-            Self::bump_max(&mut self.max_write_wait, wait);
+            let wait = Some(now.saturating_sub(started));
+            self.last_write_wait = wait;
+            self.max_write_wait = self.max_write_wait.max(wait);
             if let Some(hb) = self.heartbeat.as_deref_mut() {
-                Self::bump_max(&mut hb.window_write_wait, wait);
+                hb.window_write_wait = hb.window_write_wait.max(wait);
             }
         }
     }
 
     fn on_frame_received(&mut self, now: Duration) {
-        self.last_now = now;
-        if let Some(prev) = self.last_recv {
-            let gap = now.saturating_sub(prev);
-            Self::bump_max(&mut self.max_output_gap, gap);
-            if let Some(hb) = self.heartbeat.as_deref_mut() {
-                Self::bump_max(&mut hb.window_output_gap, gap);
-            }
+        let gap = self
+            .last_recv
+            .replace(now)
+            .map(|prev| now.saturating_sub(prev));
+        self.max_output_gap = self.max_output_gap.max(gap);
+        if let Some(hb) = self.heartbeat.as_deref_mut() {
+            hb.window_output_gap = hb.window_output_gap.max(gap);
         }
-        self.last_recv = Some(now);
     }
 
     fn on_pong(&mut self, now: Duration, payload: &[u8]) {
-        self.last_now = now;
         if let Some(hb) = self.heartbeat.as_deref_mut()
             && let Some(elapsed) = hb.outstanding(now)
             && payload == hb.ping_seq.to_be_bytes()
@@ -758,10 +757,10 @@ impl HealthTracker {
         tap: Option<&mut TapCell<P, E>>,
     ) -> Result<bool, ProviderError> {
         let now = clock.now();
-        self.last_now = now;
         let Some(hb) = self.heartbeat.as_deref_mut() else {
             return Ok(false);
         };
+        hb.last_now = now;
         let due = *hb
             .next_at
             .get_or_insert_with(|| now.saturating_add(hb.interval));
@@ -1110,8 +1109,11 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
         } = self;
         let closed = loop {
             let now = At::of(clock.now());
-            if let Some(h) = health.as_deref_mut() {
-                h.last_now = now.get();
+            if let Some(hb) = health
+                .as_deref_mut()
+                .and_then(|h| h.heartbeat.as_deref_mut())
+            {
+                hb.last_now = now.get();
             }
             let core = Core {
                 machine,
@@ -1352,6 +1354,7 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
         let lanes = &self.tx.lanes;
         let counts = lanes.stats;
         let health = self.health.as_deref();
+        let heartbeat = health.and_then(|h| h.heartbeat.as_deref());
         LinkStats {
             taken: counts.taken,
             taken_expirable: counts.taken_expirable,
@@ -1367,8 +1370,8 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
             lanes: lanes.count(),
             last_write_wait: health.and_then(|h| h.last_write_wait),
             max_write_wait: health.and_then(|h| h.max_write_wait),
-            ping_rtt: health.and_then(|h| h.heartbeat.as_ref()?.ping_rtt),
-            ping_outstanding: health.and_then(|h| h.heartbeat.as_ref()?.outstanding(h.last_now)),
+            ping_rtt: heartbeat.and_then(|hb| hb.ping_rtt),
+            ping_outstanding: heartbeat.and_then(|hb| hb.outstanding(hb.last_now)),
             max_output_gap: health.and_then(|h| h.max_output_gap),
         }
     }

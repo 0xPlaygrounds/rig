@@ -137,19 +137,17 @@ impl Keys {
             Err(why) if why.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             entries => entries?,
         };
-        let paths = entries
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let mut vendors: Vec<String> = paths
-            .iter()
-            .filter_map(|path| {
-                let vendor = path.file_stem()?.to_str()?;
-                let json = path
-                    .extension()
-                    .is_some_and(|extension| extension == "json");
-                json.then(|| vendor.to_owned())
-            })
-            .collect();
+        let mut vendors = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && let Some(vendor) = path.file_stem().and_then(|stem| stem.to_str())
+            {
+                vendors.push(vendor.to_owned());
+            }
+        }
         vendors.sort();
         Ok(vendors)
     }
@@ -313,15 +311,8 @@ fn save_typed_key(
     entries: Query<&KeyEntry>,
     keys: Res<Keys>,
     mut models: ResMut<Models>,
-    agents: Query<
-        (
-            Entity,
-            Option<&Connection>,
-            Option<&ModelChoice>,
-            Has<ActiveTurn>,
-        ),
-        With<Agent>,
-    >,
+    agents: Query<(Has<Connection>, Option<&ModelChoice>), With<Agent>>,
+    idle: Query<(Entity, &Connection), (With<Agent>, Without<ActiveTurn>)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -349,7 +340,7 @@ fn save_typed_key(
         return;
     }
     provide(&mut models.0, vendor, &keys);
-    reconnect(vendor, &agents, &mut commands);
+    reconnect(vendor, &idle, &mut commands);
     notices.write(Notice::info(
         agent,
         format!(
@@ -358,7 +349,7 @@ fn save_typed_key(
             key_envs(vendor)
         ),
     ));
-    let Ok((_, connected, choice, _)) = agents.get(agent) else {
+    let Ok((connected, choice)) = agents.get(agent) else {
         return;
     };
     let catalog = models.0.catalog();
@@ -366,7 +357,7 @@ fn save_typed_key(
         let found = catalog.resolve(&choice.0);
         found.is_ok_and(|found| found.spec.provider.vendor() == vendor)
     });
-    if connected.is_none() && !chose_vendor {
+    if !connected && !chose_vendor {
         commands.queue(run_chosen(agent, "model"));
     }
 }
@@ -386,15 +377,7 @@ fn remove_key(
     remove: On<RemoveKey>,
     keys: Res<Keys>,
     mut models: ResMut<Models>,
-    agents: Query<
-        (
-            Entity,
-            Option<&Connection>,
-            Option<&ModelChoice>,
-            Has<ActiveTurn>,
-        ),
-        With<Agent>,
-    >,
+    idle: Query<(Entity, &Connection), (With<Agent>, Without<ActiveTurn>)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -402,7 +385,7 @@ fn remove_key(
     notices.write(match keys.remove(vendor) {
         Ok(true) => {
             models.set_changed();
-            reconnect(vendor, &agents, &mut commands);
+            reconnect(vendor, &idle, &mut commands);
             Notice::info(
                 agent,
                 format!("Removed the API key for {vendor}. Environment variables are unchanged."),
@@ -427,20 +410,11 @@ fn remove_key(
 /// saved or none.
 fn reconnect(
     vendor: &str,
-    agents: &Query<
-        (
-            Entity,
-            Option<&Connection>,
-            Option<&ModelChoice>,
-            Has<ActiveTurn>,
-        ),
-        With<Agent>,
-    >,
+    idle: &Query<(Entity, &Connection), (With<Agent>, Without<ActiveTurn>)>,
     commands: &mut Commands,
 ) {
-    for (agent, connection, _, busy) in agents {
-        if !busy && connection.is_some_and(|connection| connection.spec.provider.vendor() == vendor)
-        {
+    for (agent, connection) in idle {
+        if connection.spec.provider.vendor() == vendor {
             commands.entity(agent).remove::<Connection>();
         }
     }

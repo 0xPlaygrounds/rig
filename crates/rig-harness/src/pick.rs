@@ -366,8 +366,8 @@ fn refuse_unshown(
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
-    let front = cli.and_then(|cli| cli.pickers()).unwrap_or(true);
-    let shown = front || !shows.is_empty() || command.is_none();
+    let front = cli.as_deref().and_then(Cli::chosen);
+    let shown = front.is_none_or(|front| front.pickers) || !shows.is_empty() || command.is_none();
     if let (false, Ok(picker)) = (shown, pickers.get(added.entity)) {
         notices.write(Notice::error(picker.agent, unshown(picker)));
         commands.trigger(Pick::person(added.entity, None));

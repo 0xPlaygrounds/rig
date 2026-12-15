@@ -256,25 +256,20 @@ impl Invocation {
             .timeout
             .map(|limit| (tokio::time::Instant::now() + limit, limit));
         let response = send_mcp_request(self.endpoint.peer(), request, deadline).await;
-        let result = match response {
-            Ok(ServerResult::CallToolResult(result)) => result,
-            other => {
-                let error = other
-                    .err()
-                    .unwrap_or(rmcp::ServiceError::UnexpectedResponse);
-                let failure = match &error {
-                    rmcp::ServiceError::Timeout { timeout } => {
-                        ToolExecutionError::timeout(format!(
-                            "MCP tool '{name}' timed out after {:?}",
-                            self.timeout.unwrap_or(*timeout)
-                        ))
-                    }
-                    _ => ToolExecutionError::provider(format!(
-                        "MCP tool '{name}' request failed: {error}"
-                    )),
-                };
-                return Err(failure.with_source(error));
-            }
+        let Ok(ServerResult::CallToolResult(result)) = response else {
+            let error = response
+                .err()
+                .unwrap_or(rmcp::ServiceError::UnexpectedResponse);
+            let failure = match &error {
+                rmcp::ServiceError::Timeout { timeout } => ToolExecutionError::timeout(format!(
+                    "MCP tool '{name}' timed out after {:?}",
+                    self.timeout.unwrap_or(*timeout)
+                )),
+                _ => ToolExecutionError::provider(format!(
+                    "MCP tool '{name}' request failed: {error}"
+                )),
+            };
+            return Err(failure.with_source(error));
         };
         let failed = result.is_error == Some(true);
         let output = match &result.structured_content {
@@ -331,22 +326,20 @@ fn tool_content(block: &ContentBlock) -> Result<ToolResultContent, ToolExecution
 pub fn mcp_result_output(result: &CallToolResult) -> Result<ToolOutput, ToolExecutionError> {
     // Replace only the first canonical compatibility text. If the server
     // didn't include it, put the structured value before the real blocks.
-    let mut structured = result
-        .structured_content
-        .as_ref()
-        .map(|value| (value.to_string(), value));
+    let mut structured = result.structured_content.as_ref();
+    let fallback = std::cell::OnceCell::new();
     let mut output = Vec::with_capacity(result.content.len());
     for block in &result.content {
-        if let (ContentBlock::Text(text), Some((fallback, value))) = (block, &structured)
-            && text.text == *fallback
+        if let (ContentBlock::Text(text), Some(value)) = (block, structured)
+            && text.text == *fallback.get_or_init(|| value.to_string())
         {
-            output.push(ToolResultContent::json((*value).clone()));
+            output.push(ToolResultContent::json(value.clone()));
             structured = None;
         } else {
             output.push(tool_content(block)?);
         }
     }
-    if let Some((_, value)) = structured {
+    if let Some(value) = structured {
         output.insert(0, ToolResultContent::json(value.clone()));
     }
     if output.is_empty() {
@@ -396,15 +389,15 @@ impl TryFrom<McpTool> for DynamicTool {
             None => ToolName::new(definition.name.to_string())?,
         };
         let liveness_peer = tool.endpoint.peer().clone();
+        let parameters = definition.schema_as_json_value();
+        let annotations = annotations(&definition);
         let invocation = Arc::new(Invocation {
-            name: definition.name.to_string(),
+            name: definition.name.into(),
             structured: definition.output_schema.is_some(),
             endpoint: tool.endpoint,
             timeout: tool.timeout,
             call_meta: tool.call_meta,
         });
-        let parameters = definition.schema_as_json_value();
-        let annotations = annotations(&definition);
         Ok(DynamicTool::new_with_context(
             name,
             definition.description.unwrap_or_default(),

@@ -176,9 +176,6 @@ impl Path<'_> {
     }
 
     fn to_pointer(&self) -> String {
-        if matches!(self, Self::Root) {
-            return String::new();
-        }
         let mut out = String::new();
         self.write_into(&mut out);
         out
@@ -243,13 +240,7 @@ impl<'s> Validator<'s> {
         }
         if let Some(types) = schema.get("type") {
             if !fits_type(types, value) {
-                return sink.push(path, || {
-                    format!(
-                        "expected {}, got {}",
-                        expected(types),
-                        got(names_integer(types), value)
-                    )
-                });
+                return sink.push(path, || mismatch(&[types], value));
             }
             if schema.len() == 1 {
                 return Continue(());
@@ -332,7 +323,7 @@ impl<'s> Validator<'s> {
                         alternatives,
                         results,
                         value,
-                        &path.to_pointer(),
+                        path.to_pointer(),
                         keyword,
                     ));
                 }
@@ -466,7 +457,7 @@ fn closest(
     alternatives: &[Value],
     results: impl Iterator<Item = Vec<Problem>>,
     value: Target<'_>,
-    at: &str,
+    at: String,
     keyword: &str,
 ) -> Vec<Problem> {
     let types: Option<Vec<&Value>> = alternatives
@@ -478,25 +469,19 @@ fn closest(
         })
         .collect();
     if let Some(types) = types.filter(|types| !types.is_empty()) {
-        let integer = types.iter().any(|types| names_integer(types));
-        let names: Vec<String> = types.into_iter().map(expected).collect();
-        return vec![problem(
+        return vec![Problem {
             at,
-            format!(
-                "expected {}, got {}",
-                names.join(" or "),
-                got(integer, value)
-            ),
-        )];
+            what: mismatch(&types, value),
+        }];
     }
     results
         .filter(|problems| problems.iter().all(|it| it.at.len() > at.len()))
         .min_by_key(Vec::len)
         .unwrap_or_else(|| {
-            vec![problem(
+            vec![Problem {
                 at,
-                format!("fits none of its `{keyword}` alternatives"),
-            )]
+                what: format!("fits none of its `{keyword}` alternatives"),
+            }]
         })
 }
 
@@ -567,20 +552,14 @@ fn check_bounds(
 /// Whether `value` is of the type `types` names, or one of those it lists.
 /// An unknown type name accepts.
 fn fits_type(types: &Value, value: Target<'_>) -> bool {
-    let is = |name: &str| match (name, value) {
-        ("string", Target::Value(v)) => v.is_string(),
-        ("integer", Target::Value(v)) => {
-            v.as_number().is_some_and(|number| whole(number).is_some())
-        }
-        ("number", Target::Value(v)) => v.is_number(),
-        ("boolean", Target::Value(v)) => v.is_boolean(),
-        ("array", Target::Value(v)) => v.is_array(),
-        ("object", Target::Object(_)) => true,
-        ("object", Target::Value(v)) => v.is_object(),
-        ("null", Target::Value(v)) => v.is_null(),
-        ("string" | "integer" | "number" | "boolean" | "array" | "null", Target::Object(_)) => {
-            false
-        }
+    let is = |name: &str| match name {
+        "string" => matches!(value, Target::Value(Value::String(_))),
+        "integer" => matches!(value, Target::Value(Value::Number(n)) if whole(n).is_some()),
+        "number" => matches!(value, Target::Value(Value::Number(_))),
+        "boolean" => matches!(value, Target::Value(Value::Bool(_))),
+        "array" => matches!(value, Target::Value(Value::Array(_))),
+        "object" => matches!(value, Target::Object(_) | Target::Value(Value::Object(_))),
+        "null" => matches!(value, Target::Value(Value::Null)),
         _ => true,
     };
     match types {
@@ -590,62 +569,54 @@ fn fits_type(types: &Value, value: Target<'_>) -> bool {
     }
 }
 
-/// The type `types` names, or those it lists, as words: `a string or null`.
-fn expected(types: &Value) -> String {
-    let word = |name: &str| match name {
-        "string" | "number" | "boolean" => format!("a {name}"),
-        "integer" | "array" | "object" => format!("an {name}"),
-        _ => name.to_owned(),
-    };
-    match types {
-        Value::String(name) => word(name),
-        Value::Array(names) => {
-            let words: Vec<String> = names.iter().filter_map(Value::as_str).map(word).collect();
-            words.join(" or ")
+/// Describe one rejected `type` or a set of alternatives, each a name or list.
+fn mismatch(types: &[&Value], value: Target<'_>) -> String {
+    let mut message = String::from("expected ");
+    let mut integer = false;
+    for (i, &group) in types.iter().enumerate() {
+        let names = match group {
+            Value::Array(names) => names.as_slice(),
+            name => std::slice::from_ref(name),
+        };
+        if i > 0 {
+            message.push_str(" or ");
         }
-        other => other.to_string(),
-    }
-}
-
-/// Whether `types` (a name or a list of them) names `integer`.
-fn names_integer(types: &Value) -> bool {
-    match types {
-        Value::String(name) => name == "integer",
-        Value::Array(names) => names.iter().any(|name| name == "integer"),
-        _ => false,
-    }
-}
-
-/// [`kind`] for a value where an `integer` was or was not expected: a
-/// whole number out of its range says so only where one was.
-fn got(integer: bool, value: Target<'_>) -> &'static str {
-    match value {
-        Target::Value(Value::Number(number))
-            if integer
-                && whole(number).is_none()
-                && number.as_f64().is_some_and(|n| n.fract() == 0.0) =>
-        {
-            "a number out of an integer's range"
+        for (j, name) in names.iter().filter_map(Value::as_str).enumerate() {
+            if j > 0 {
+                message.push_str(" or ");
+            }
+            integer |= name == "integer";
+            message.push_str(match name {
+                "string" | "number" | "boolean" => "a ",
+                "integer" | "array" | "object" => "an ",
+                _ => "",
+            });
+            message.push_str(name);
         }
-        value => kind(value),
     }
+    message.push_str(", got ");
+    message.push_str(kind(value, integer));
+    message
 }
 
-/// `value`'s type as words, for a problem's "got".
-fn kind(value: Target<'_>) -> &'static str {
+/// A whole number outside the integer range says so only when an integer was expected.
+fn kind(value: Target<'_>, integer: bool) -> &'static str {
     match value {
-        Target::Object(_) => "an object",
+        Target::Object(_) | Target::Value(Value::Object(_)) => "an object",
         Target::Value(Value::Null) => "null",
         Target::Value(Value::Bool(_)) => "a boolean",
         Target::Value(Value::Number(number))
             if number.as_f64().is_some_and(|n| n.fract() == 0.0) =>
         {
-            "a number"
+            if integer && whole(number).is_none() {
+                "a number out of an integer's range"
+            } else {
+                "a number"
+            }
         }
         Target::Value(Value::Number(_)) => "a number with a fraction",
         Target::Value(Value::String(_)) => "a string",
         Target::Value(Value::Array(_)) => "an array",
-        Target::Value(Value::Object(_)) => "an object",
     }
 }
 
@@ -653,9 +624,11 @@ fn kind(value: Target<'_>) -> &'static str {
 fn shown(value: Target<'_>) -> String {
     match value {
         Target::Object(_) | Target::Value(Value::Array(_) | Value::Object(_)) => {
-            kind(value).to_owned()
+            kind(value, false).to_owned()
         }
-        Target::Value(Value::String(text)) if text.chars().count() > 40 => kind(value).to_owned(),
+        Target::Value(Value::String(text)) if text.chars().count() > 40 => {
+            kind(value, false).to_owned()
+        }
         Target::Value(scalar) => scalar.to_string(),
     }
 }
@@ -678,13 +651,6 @@ fn same(a: &Value, b: Target<'_>) -> bool {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, Target::Value(b)))
         }
         (a, Target::Value(b)) => a == b,
-    }
-}
-
-fn problem(at: &str, what: impl Into<String>) -> Problem {
-    Problem {
-        at: at.to_owned(),
-        what: what.into(),
     }
 }
 

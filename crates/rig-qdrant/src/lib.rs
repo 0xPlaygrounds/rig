@@ -61,28 +61,20 @@ impl InsertDocuments for QdrantVectorStore {
         &self,
         documents: Vec<(Doc, Vec<Embedding>)>,
     ) -> Result<(), VectorStoreError> {
-        let collection_name = self.query_params.collection_name.clone();
-
         for (document, embeddings) in documents {
-            let json_document = serde_json::to_value(&document)?;
-            let doc_as_payload =
-                Payload::try_from(json_document).map_err(VectorStoreError::datastore)?;
-
-            let embeddings_as_point_structs = embeddings
+            let payload = Payload::try_from(serde_json::to_value(&document)?)
+                .map_err(VectorStoreError::datastore)?;
+            let payloads = std::iter::repeat_n(payload, embeddings.len());
+            let points = embeddings
                 .into_iter()
-                .map(|embedding| {
-                    let embedding_as_f32: Vec<f32> =
-                        embedding.vec.into_iter().map(|x| x as f32).collect();
-                    PointStruct::new(
-                        Uuid::new_v4().to_string(),
-                        embedding_as_f32,
-                        doc_as_payload.clone(),
-                    )
+                .zip(payloads)
+                .map(|(embedding, payload)| {
+                    let vector: Vec<f32> = embedding.vec.into_iter().map(|x| x as f32).collect();
+                    PointStruct::new(Uuid::new_v4().to_string(), vector, payload)
                 })
-                .collect::<Vec<PointStruct>>();
-
+                .collect::<Vec<_>>();
             let request =
-                UpsertPointsBuilder::new(&collection_name, embeddings_as_point_structs).wait(true);
+                UpsertPointsBuilder::new(&self.query_params.collection_name, points).wait(true);
             self.client
                 .upsert_points(request)
                 .await
@@ -124,8 +116,8 @@ impl ProjectedIndex for QdrantVectorStore {
         params.limit = Some(req.samples());
         params.score_threshold = req.threshold().map(|x| x as f32);
         params.filter = req
-            .filter()
-            .map(QdrantFilter::compile)
+            .into_filter()
+            .map(QdrantFilter::interpret)
             .transpose()?
             .flatten();
 

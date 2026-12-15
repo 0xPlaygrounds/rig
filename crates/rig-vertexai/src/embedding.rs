@@ -35,8 +35,8 @@ use serde_json::Value;
 
 use crate::VertexAi;
 use crate::client::{
-    host_for_location, post_json, validate_https_or_loopback_origin, validate_location,
-    validate_resource_segment,
+    VertexAiClientError, post_json, regional_origin, validate_https_or_loopback_origin,
+    validate_location, validate_resource_segment,
 };
 use crate::types::completion_response::PROVIDER_NAME;
 
@@ -133,7 +133,7 @@ pub struct PredictEmbedding {
     pub location: String,
     /// Publisher model identifier (for example [`GEMINI_EMBEDDING_001`]).
     pub model: String,
-    /// Optional base URL override (defaults to `https://{host_for_location(location)}`).
+    /// Optional base URL override (defaults to the regional Vertex AI origin).
     pub base_url: Option<String>,
     /// Requested `parameters.outputDimensionality` (`1..=3072`).
     pub dimensions: Option<usize>,
@@ -177,21 +177,7 @@ impl PredictEmbedding {
     /// overridden via [`Self::with_max_documents`]).
     #[must_use]
     pub fn max_documents(&self) -> usize {
-        self.max_documents.unwrap_or_else(|| {
-            if self.model.starts_with("gemini-embedding-") {
-                GEMINI_EMBEDDING_MAX_DOCUMENTS
-            } else {
-                MAX_DOCUMENTS_PER_CALL
-            }
-        })
-    }
-
-    fn default_dimensions(&self) -> usize {
-        if self.model.starts_with("gemini-embedding-") {
-            MAX_EMBEDDING_DIMENSIONS
-        } else {
-            768
-        }
+        self.describe().capabilities.max_documents
     }
 
     /// Override the API origin (for example a local test server URL).
@@ -225,19 +211,14 @@ impl PredictEmbedding {
     /// Resolved regional `:predict` endpoint URL, validating `project`,
     /// `location`, `model`, and any custom `base_url`.
     pub fn endpoint_url(&self) -> Result<String, EncodeError> {
-        validate_resource_segment("project", &self.project)
-            .map_err(|err| EncodeError::request(err.to_string()))?;
-        validate_location(&self.location).map_err(|err| EncodeError::request(err.to_string()))?;
-        validate_resource_segment("model", &self.model)
-            .map_err(|err| EncodeError::request(err.to_string()))?;
+        validate_resource_segment("project", &self.project).map_err(VertexAiClientError::encode)?;
+        validate_location(&self.location).map_err(VertexAiClientError::encode)?;
+        validate_resource_segment("model", &self.model).map_err(VertexAiClientError::encode)?;
         let origin = match self.base_url.as_deref() {
-            Some(raw) => validate_https_or_loopback_origin(raw)
-                .map_err(|err| EncodeError::request(err.to_string()))?,
-            None => format!(
-                "https://{}",
-                host_for_location(&self.location)
-                    .map_err(|err| EncodeError::request(err.to_string()))?
-            ),
+            Some(raw) => {
+                validate_https_or_loopback_origin(raw).map_err(VertexAiClientError::encode)?
+            }
+            None => regional_origin(&self.location),
         };
         Ok(format!(
             "{origin}/v1/projects/{}/locations/{}/publishers/google/models/{}:predict",
@@ -289,9 +270,14 @@ impl Wire for PredictEmbedding {
     type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
+        let (limit, width) = if self.model.starts_with("gemini-embedding-") {
+            (GEMINI_EMBEDDING_MAX_DOCUMENTS, MAX_EMBEDDING_DIMENSIONS)
+        } else {
+            (MAX_DOCUMENTS_PER_CALL, 768)
+        };
         let caps = Capabilities::embedding(
-            self.max_documents(),
-            self.dimensions.unwrap_or_else(|| self.default_dimensions()),
+            self.max_documents.unwrap_or(limit),
+            self.dimensions.unwrap_or(width),
         )
         .declaring(self.dimensions);
         Descriptor::new(PROVIDER_NAME)
@@ -381,13 +367,12 @@ impl Wire for PredictEmbedding {
                     vec: entry.embeddings.values,
                 });
             }
-            let mut response = EmbeddingResponse::new(vectors);
-            if let Some(tokens) = total_tokens {
-                response.usage = Usage::new()
-                    .input_tokens(Some(tokens))
-                    .total_tokens(Some(tokens));
-            }
-            Ok(response)
+            Ok(EmbeddingResponse {
+                usage: Usage::new()
+                    .input_tokens(total_tokens)
+                    .total_tokens(total_tokens),
+                ..EmbeddingResponse::new(vectors)
+            })
         })
     }
 }

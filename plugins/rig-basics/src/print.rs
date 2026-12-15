@@ -354,29 +354,27 @@ fn answer(
         if decision.is_decided() {
             continue;
         }
-        let offered = |id: &&String| ask.choices.iter().any(|choice| &choice.id == *id);
-        let taken = ask.choices.iter().map(|choice| &choice.id);
-        let taken: Vec<String> = taken.filter(|id| answers.0.contains(id)).cloned().collect();
-        let answer = match ask.multiple {
-            true => Some(taken)
-                .filter(|taken| !taken.is_empty())
-                .map(Answer::choices),
-            false => answers.0.iter().find(offered).cloned().map(Answer::choice),
+        // Multiple answers follow the question's order. A single choice follows --answer order.
+        let offered = ask.choices.iter().map(|choice| &choice.id);
+        let answer = if ask.multiple {
+            Answer::choices(offered.filter(|id| answers.0.contains(id)))
+        } else {
+            let matches = |id: &&String| offered.clone().any(|choice| choice == *id);
+            Answer::choices(answers.0.iter().find(matches))
         };
-        let outcome = match answer {
-            Some(answer) => answer.outcome(),
-            None => {
-                let why = match answers.0.is_empty() {
-                    true => format!(
-                        "nobody answers questions in a -p run, such as “{}”: --answer=ID \
-                         answers them",
-                        ask.title
-                    ),
-                    false => format!("--answer offers none of the choices of “{}”", ask.title),
-                };
-                notices.write(Notice::warn(None, why.clone()));
-                Outcome::refused(why)
-            }
+        let outcome = if answer.choices.is_empty() {
+            let why = match answers.0.is_empty() {
+                true => format!(
+                    "nobody answers questions in a -p run, such as “{}”: --answer=ID \
+                     answers them",
+                    ask.title
+                ),
+                false => format!("--answer offers none of the choices of “{}”", ask.title),
+            };
+            notices.write(Notice::warn(None, why.clone()));
+            Outcome::refused(why)
+        } else {
+            answer.outcome()
         };
         decision.decide(Decider::plugin(ORIGIN), outcome);
     }
@@ -1068,6 +1066,9 @@ fn output<'a>(
         Some(terminal) => terminal.markdown(answer),
         None => answer.to_owned(),
     });
+    if sections.is_empty() {
+        return answer;
+    }
     let sections = sections.iter().map(|section| {
         let text = section.text.trim_end();
         match terminal {
@@ -1076,7 +1077,7 @@ fn output<'a>(
         }
     });
     let parts: Vec<String> = answer.into_iter().chain(sections).collect();
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
+    Some(parts.join("\n\n"))
 }
 
 /// Writes each new line of a running call's [`ToolProgress`] to stderr,
@@ -1144,6 +1145,19 @@ fn excerpt(text: &str) -> String {
     }
 }
 
+/// Only text streamed by turn calls belongs to either front's transcript.
+fn turn_text<'a>(
+    deltas: impl Iterator<Item = &'a StreamDelta>,
+    calls: &Query<(), With<TurnCall>>,
+) -> impl Iterator<Item = (Option<Entity>, Entity, &'a str)> {
+    deltas.filter_map(move |delta| match &delta.event {
+        StreamEvent::Text { text, .. } if calls.contains(delta.effect) => {
+            Some((delta.agent, delta.effect, text.as_str()))
+        }
+        _ => None,
+    })
+}
+
 /// The text the main agent's model calls streamed since its last tool
 /// call or turn end, how far it has read them, and the model call the
 /// last piece came from.
@@ -1170,17 +1184,15 @@ impl Narration<'_, '_> {
     fn read(&mut self) {
         let main = main_agent(&self.primary);
         let Narrated { read, text, call } = &mut *self.narrated;
-        for delta in read.read(&self.deltas) {
-            if let StreamEvent::Text { text: streamed, .. } = &delta.event
-                && delta.agent.is_some_and(|agent| Some(agent) == main)
-                && self.turn_calls.contains(delta.effect)
-            {
-                if *call != Some(delta.effect) && !text.is_empty() {
-                    text.push('\n');
-                }
-                *call = Some(delta.effect);
-                text.push_str(streamed);
+        for (agent, effect, streamed) in turn_text(read.read(&self.deltas), &self.turn_calls) {
+            if agent.is_none() || agent != main {
+                continue;
             }
+            if *call != Some(effect) && !text.is_empty() {
+                text.push('\n');
+            }
+            *call = Some(effect);
+            text.push_str(streamed);
         }
     }
 
@@ -1315,22 +1327,11 @@ impl Out<'_, '_> {
             self.out
                 .write(&self.ids, Some(recalled.agent), "recalled", fields);
         }
-        let mut deltas = self
-            .read
-            .text
-            .read(&self.deltas)
-            .filter_map(|delta| {
-                let StreamEvent::Text { text, .. } = &delta.event else {
-                    return None;
-                };
-                self.turn_calls
-                    .contains(delta.effect)
-                    .then_some((delta.agent, text))
-            })
-            .peekable();
-        while let Some((agent, first)) = deltas.next() {
-            let mut text = first.clone();
-            while let Some((_, next)) = deltas.next_if(|(who, _)| *who == agent) {
+        let read = self.read.text.read(&self.deltas);
+        let mut deltas = turn_text(read, &self.turn_calls).peekable();
+        while let Some((agent, _, first)) = deltas.next() {
+            let mut text = first.to_owned();
+            while let Some((_, _, next)) = deltas.next_if(|(who, ..)| *who == agent) {
                 text.push_str(next);
             }
             self.out

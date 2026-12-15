@@ -209,7 +209,8 @@ impl Completion {
         };
         match self.kind {
             CompletionKind::Path => {
-                !self.open && Reference::format(&item.text) == format!("@{}", self.query)
+                !self.open
+                    && Reference::format(&item.text).strip_prefix('@') == Some(self.query.as_str())
             }
             _ => item.text == self.query,
         }
@@ -285,13 +286,9 @@ impl CompletionState {
         true
     }
 
-    pub(crate) fn take_open(&mut self) -> Option<Completion> {
-        match std::mem::take(self) {
-            Self::Open(c) => Some(c),
-            other => {
-                *self = other;
-                None
-            }
+    pub(crate) fn close(&mut self) {
+        if self.open().is_some() {
+            *self = Self::Idle;
         }
     }
 }
@@ -412,12 +409,16 @@ fn walk(workspace: &dyn Workspace, root: &Path) -> std::io::Result<Vec<String>> 
         let Ok(relative) = file.strip_prefix(root) else {
             continue;
         };
-        let mut above: Vec<&Path> = relative.ancestors().skip(1).collect();
-        above.retain(|directory| !directory.as_os_str().is_empty());
-        for directory in above.into_iter().rev() {
-            if directories.insert(directory) {
-                paths.push(format!("{}/", text(directory)));
+        // A known directory already brought all its ancestors into the index.
+        let start = paths.len();
+        for directory in relative.ancestors().skip(1) {
+            if directory.as_os_str().is_empty() || !directories.insert(directory) {
+                break;
             }
+            paths.push(format!("{}/", text(directory)));
+        }
+        if let Some(added) = paths.get_mut(start..) {
+            added.reverse();
         }
         paths.push(text(relative));
     }
@@ -647,10 +648,14 @@ fn path_items(paths: &[String], query: &str) -> Vec<Candidate> {
             Some(((in_directory, at, trimmed.matches('/').count()), path))
         })
         .collect();
-    ranked.sort();
+    // Equal keys include the entire path, so ties produce identical candidates.
+    if ranked.len() > SHOWN {
+        ranked.select_nth_unstable(SHOWN);
+        ranked.truncate(SHOWN);
+    }
+    ranked.sort_unstable();
     ranked
         .into_iter()
-        .take(SHOWN)
         .map(|(_, path)| Candidate {
             text: path.clone(),
             detail: String::new(),

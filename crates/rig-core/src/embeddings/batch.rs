@@ -18,7 +18,7 @@ use std::cmp::max;
 use futures::{StreamExt, stream};
 
 use crate::driver::DynModel;
-use crate::embeddings::{Embed, EmbedError, Embedding, EmbeddingResponse, embed::TextEmbedder};
+use crate::embeddings::{Embed, EmbedError, Embedding, EmbeddingResponse, to_texts};
 use crate::error::ProviderError;
 use crate::operation::Embedding as EmbeddingOp;
 
@@ -44,17 +44,16 @@ impl<T: Embed> EmbeddingBatch<T> {
 
     /// Append one document. A failed extraction leaves the batch unchanged.
     pub fn push(&mut self, document: T) -> Result<(), EmbedError> {
-        let mut out = TextEmbedder::default();
-        document.embed(&mut out)?;
-        self.documents.push((document, out.texts.len()));
-        self.texts.extend(out.texts);
+        let texts = to_texts(&document)?;
+        self.documents.push((document, texts.len()));
+        self.texts.extend(texts);
         Ok(())
     }
 
     /// Generate embeddings for all documents in this batch.
     ///
     /// Returns `(document, embeddings)` pairs. A document may produce one or many
-    /// embeddings depending on how its [`Embed`] implementation uses [`TextEmbedder`].
+    /// embeddings, one per fragment returned by [`to_texts`].
     ///
     /// Preserves document insertion order and each document's text order,
     /// regardless of batch completion order. Providers must return embeddings

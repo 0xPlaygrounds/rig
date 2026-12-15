@@ -42,10 +42,9 @@ use super::cli::{self, Cli};
 use super::exit::ExitReason;
 use super::launcher::{LauncherRun, refuse};
 use crate::describe::Describing;
-use crate::plugin_data::PluginData;
-use crate::services::{Project, ProjectRoot, RigHome};
+use crate::plugin_data::insert_plugin_data;
+use crate::services::RigHome;
 use crate::timings::{self, SystemTimings, TimeSystems};
-use crate::workspace::ProjectWorkspace;
 
 /// The session's directory. Its files are kept through the session's
 /// store ([`StoreOpener`]): a plugin keeps its own files of the session
@@ -215,7 +214,7 @@ impl Scratch {
 
     /// The text log.
     pub fn log(&self) -> Option<PathBuf> {
-        self.0.as_ref().map(|dir| dir.join("agent.log"))
+        self.0.as_ref().map(|dir| dir.join(LOG))
     }
 }
 
@@ -273,7 +272,7 @@ struct KeepsSession;
 /// them already, the default [`StoreOpener`] and [`Scratch`], the
 /// [`SystemTimings`] (which stay empty without the log), opens the
 /// [`SessionStore`] once every plugin is built and then inserts the
-/// [`PluginData`], routes panics to the log unless the build describes
+/// [`PluginData`](crate::plugin_data::PluginData), routes panics to the log unless the build describes
 /// itself,
 /// says why the app started ([`AppStart`]), and deletes sessions,
 /// finishing at startup the deletes a crash cut short.
@@ -288,18 +287,16 @@ impl Plugin for SessionPlugin {
             }));
         }
         let paths = session_paths(app.world_mut());
-        if !app.world().contains_resource::<Scratch>() {
-            app.insert_resource(Scratch(Some(paths.path().to_owned())));
-        }
+        app.world_mut()
+            .get_resource_or_insert_with(|| Scratch(Some(paths.path().to_owned())));
         let first = !paths.started().exists();
-        if !app.world().contains_resource::<AppStart>() {
-            let reason = match StartReason::from_env() {
+        app.world_mut().get_resource_or_insert_with(|| {
+            AppStart(match StartReason::from_env() {
                 _ if first => StartReason::New,
                 None | Some(StartReason::New) => StartReason::Resumed,
                 Some(reason) => reason,
-            };
-            app.insert_resource(AppStart(reason));
-        }
+            })
+        });
         if first {
             app.insert_resource(Unmarked)
                 .add_systems(Last, mark_started.run_if(resource_exists::<Unmarked>));
@@ -364,34 +361,6 @@ fn list_keys(keys: Option<Res<SavedKeys>>, stores: Option<ResMut<StoreOpener>>) 
     }
 }
 
-/// Inserts the [`PluginData`] of this run, unless the app has one: in the
-/// session's store when it opened, for the [`Project`], or the
-/// [`ProjectRoot`] of a [`ProjectWorkspace`] on another host.
-fn insert_plugin_data(world: &mut World) {
-    if world.contains_resource::<PluginData>() {
-        return;
-    }
-    let home = RigHome::of(world);
-    let session = world
-        .get_resource::<SessionStore>()
-        .map(|store| -> Arc<dyn Files> { store.0.clone() });
-    let workspace = world.get_resource::<ProjectWorkspace>();
-    let host = workspace.and_then(|workspace| workspace.0.host().map(str::to_owned));
-    // This machine's directories say nothing of a project on another host.
-    let root = match host {
-        None => world.get_resource_or_init::<Project>().root.clone(),
-        Some(_) => {
-            world
-                .get_resource::<ProjectRoot>()
-                .cloned()
-                .unwrap_or_default()
-                .0
-        }
-    };
-    let data = PluginData::new(&home, session, &root, host.as_deref());
-    world.insert_resource(data);
-}
-
 /// Opens the session's store, the one in the world or else the one the
 /// run's front or [`StoreOpener`] opens for [`SessionPaths`], and reads
 /// the session it holds ([`open_session`]), before anything is written to
@@ -403,7 +372,7 @@ fn open_store(world: &mut World) -> Result<(), SessionError> {
         Some(SessionStore(store)) => (store, false),
         None => {
             cli::choose(world);
-            let front = world.get_resource::<Cli>().and_then(Cli::chosen);
+            let front = world.resource::<Cli>().chosen();
             let keeps = !front.is_some_and(|front| front.sessionless);
             let stores = front
                 .and_then(|front| front.session_store.as_ref())
@@ -675,7 +644,7 @@ fn delete_session(
     mut deleted: MessageWriter<SessionDeleted>,
     mut notices: MessageWriter<Notice>,
 ) {
-    let home = home.map_or_else(Home::from_env, |home| home.0.clone());
+    let home = RigHome::resolve(home.as_deref());
     let session = home.session(&delete.0);
     let done = hold_stopped(&paths, &session).and_then(|lock| {
         session
@@ -751,10 +720,14 @@ fn finish_deletes(
     mut deleted: MessageWriter<SessionDeleted>,
     mut notices: MessageWriter<Notice>,
 ) {
-    if (cli.as_ref().and_then(|cli| cli.chosen())).is_some_and(|front| front.read_only) {
+    if cli
+        .as_deref()
+        .and_then(Cli::chosen)
+        .is_some_and(|front| front.read_only)
+    {
         return;
     }
-    let home = home.map_or_else(Home::from_env, |home| home.0.clone());
+    let home = RigHome::resolve(home.as_deref());
     let Ok(entries) = fs::read_dir(home.sessions()) else {
         return;
     };

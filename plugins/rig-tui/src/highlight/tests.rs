@@ -250,7 +250,8 @@ fn a_transcript_colors_only_the_code_on_screen_and_draws_it_colored() {
     }
     let all: Vec<LookLine> = lines(&top).chain(lines(&bottom)).collect();
     let width = 40;
-    let parts = [Part::rows(&all, &[], width)];
+    let mut transcript = Transcript::default();
+    transcript.commit(vec![Part::rows(all, vec![], width)]);
     let lit = [Highlight {
         text: "'a string".to_owned(),
         style: Style::new().reversed(),
@@ -259,8 +260,7 @@ fn a_transcript_colors_only_the_code_on_screen_and_draws_it_colored() {
     }];
     for highlights in [&[][..], &lit] {
         // An odd height, so the screen starts on a line's second row.
-        let visible =
-            Transcript::default().visible(&parts, (40, 11), &mut Scroll::default(), highlights);
+        let visible = transcript.visible((40, 11), &mut Scroll::default(), highlights);
         assert_eq!(colored(&top), 0);
         assert_eq!(colored(&bottom), 50);
         let rows: Vec<Line<'static>> = lines(&bottom)

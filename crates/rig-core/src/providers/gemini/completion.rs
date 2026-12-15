@@ -46,7 +46,7 @@ use crate::message::{
 };
 use crate::operation::Completion;
 use crate::providers::internal::wire_ids::WireIds;
-use crate::providers::internal::{object, set_fields};
+use crate::providers::internal::{chat, object, set_fields};
 use crate::telemetry::GenAiOperation;
 use crate::wire::{Descriptor, Encoded, Framing, Mode, Wire};
 
@@ -358,37 +358,37 @@ impl<W: GenerateContentWire> ReplayTarget for W {
     }
 }
 
+fn after_prefix<'a>(model: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, rest) = model.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
 /// The major version of a Gemini model id, read past a `models/` prefix:
 /// `gemini-<major>…` or `gemini-live-<major>…`, or `None` for an id that is
 /// not Gemini's. A Gemini id that names no version, such as the alias
 /// `gemini-flash-latest`, is the current generation (`u32::MAX`), so every
 /// rule reads an alias as the newest model.
 pub(super) fn gemini_major(model: &str) -> Option<u32> {
-    let model = model.to_ascii_lowercase();
-    let model = model.strip_prefix("models/").unwrap_or(&model);
-    let rest = model.strip_prefix("gemini-")?;
-    let rest = rest.strip_prefix("live-").unwrap_or(rest);
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    Some(
-        rest.get(..end)
-            .and_then(|major| major.parse().ok())
-            .unwrap_or(u32::MAX),
-    )
+    let model = after_prefix(model, "models/").unwrap_or(model);
+    let rest = after_prefix(model, "gemini-")?;
+    let rest = after_prefix(rest, "live-").unwrap_or(rest);
+    let major = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some(major.parse().unwrap_or(u32::MAX))
 }
 
-/// Whether `model` is Gemini 3 or later, which validates the thought
-/// signatures of function calls. A Gemini alias counts as current.
-pub(super) fn gemini_3_or_later(model: &str) -> bool {
-    gemini_major(model).is_some_and(|major| major >= 3)
+/// Whether calls carry ids, and whether rebuilt calls need a signature.
+fn call_requirements(model: &str) -> (bool, bool) {
+    let signed = gemini_major(model).is_some_and(|major| major >= 3);
+    let ids = signed
+        || after_prefix(model, "claude-").is_some()
+        || after_prefix(model, "gpt-oss-").is_some();
+    (ids, signed)
 }
 
 /// Whether `model` takes function-call ids on its calls and their
 /// responses: Claude, gpt-oss, and Gemini 3 or later (pi's rule).
 pub fn requires_tool_call_id(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    model.starts_with("claude-") || model.starts_with("gpt-oss-") || gemini_3_or_later(&model)
+    call_requirements(model).0
 }
 
 /// What `model` reads on every Gemini wire (REST, Vertex AI, gRPC and
@@ -549,11 +549,11 @@ fn base(
     let choice = request.tool_choice.as_ref().map(calling_config);
     Ok(set_fields([
         ("contents", Some(contents)),
-        ("generationConfig", Some(config.unwrap_or(Value::Null))),
+        ("generationConfig", Some(Value::from(config))),
         ("safetySettings", Some(Value::Null)),
-        ("toolConfig", Some(choice.unwrap_or(Value::Null))),
-        ("systemInstruction", Some(system.unwrap_or(Value::Null))),
-        ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
+        ("toolConfig", Some(Value::from(choice))),
+        ("systemInstruction", Some(Value::from(system))),
+        ("tools", chat::nonempty(tools)),
     ]))
 }
 
@@ -576,8 +576,10 @@ pub(super) const CACHED_CONTENT: [&str; 2] = ["cachedContent", "cached_content"]
 
 /// The first of `spellings` set to a value other than `null` in `body`.
 pub(super) fn present<'a>(body: &Map<String, Value>, spellings: &[&'a str]) -> Option<&'a str> {
-    let set = |spelling: &&&str| body.get(**spelling).is_some_and(|value| !value.is_null());
-    spellings.iter().find(set).copied()
+    spellings
+        .iter()
+        .copied()
+        .find(|key| body.get(*key).is_some_and(|value| !value.is_null()))
 }
 
 /// The `functionCallingConfig` of `choice`.
@@ -628,7 +630,7 @@ fn contents(
     model: &str,
 ) -> Result<Vec<Value>, EncodeError> {
     let ids = WireIds::for_target(history, target, model);
-    let (with_ids, gemini3) = (requires_tool_call_id(model), gemini_3_or_later(model));
+    let (with_ids, gemini3) = call_requirements(model);
     let mut contents = Vec::with_capacity(history.len());
     for message in history {
         match message.borrow() {
@@ -742,7 +744,7 @@ fn user_part(part: &UserContent, ids: &WireIds, with_ids: bool) -> Result<Value,
                     "response",
                     value.map(|value| Value::Object(Map::from_iter([(key.into(), value)]))),
                 ),
-                ("parts", (!parts.is_empty()).then_some(Value::Array(parts))),
+                ("parts", chat::nonempty(parts)),
             ]);
             object! { "functionResponse": response, "thought": false }
         }
@@ -924,20 +926,24 @@ pub fn usage_of(usage: &Value) -> crate::completion::Usage {
     if !usage.is_object() {
         return crate::completion::Usage::default();
     }
-    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-    let operand = |key: &str| match usage.get(key) {
-        None => Some(0),
-        Some(value) => value.as_u64(),
+    // The outer option records presence, the inner one a well-formed count.
+    let count = |key: &str| usage.get(key).map(Value::as_u64);
+    let side = |base: &str, extra: &str| {
+        let extra = count(extra);
+        let total = count(base)
+            .unwrap_or(Some(0))
+            .zip(extra.unwrap_or(Some(0)))
+            .map(|(a, b)| a.saturating_add(b));
+        (total, extra.flatten())
     };
-    let sum = |a: &str, b: &str| Some(operand(a)?.saturating_add(operand(b)?));
-    let input = sum("promptTokenCount", "toolUsePromptTokenCount");
-    let output = sum("candidatesTokenCount", "thoughtsTokenCount");
+    let (input, tools) = side("promptTokenCount", "toolUsePromptTokenCount");
+    let (output, thoughts) = side("candidatesTokenCount", "thoughtsTokenCount");
     crate::completion::Usage {
         input_tokens: input,
         output_tokens: output,
-        cached_input_tokens: count("cachedContentTokenCount"),
-        reasoning_tokens: count("thoughtsTokenCount"),
-        tool_use_prompt_tokens: count("toolUsePromptTokenCount"),
+        cached_input_tokens: count("cachedContentTokenCount").flatten(),
+        reasoning_tokens: thoughts,
+        tool_use_prompt_tokens: tools,
         total_tokens: input
             .zip(output)
             .map(|(input, output)| input.saturating_add(output)),

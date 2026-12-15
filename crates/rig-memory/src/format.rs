@@ -376,80 +376,67 @@ pub(crate) fn write(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LogLines {
     bytes: Vec<u8>,
-    /// Where each complete line, newline included, ends.
-    ends: Vec<usize>,
-    checked_tail: bool,
+    end: usize,
+}
+
+/// Nonblank records with physical line numbers and offsets past their newlines.
+pub(crate) fn records(bytes: &[u8]) -> impl Iterator<Item = (usize, u64, &[u8])> {
+    let mut start = 0;
+    memchr::memchr_iter(b'\n', bytes)
+        .enumerate()
+        .filter_map(move |(line, at)| {
+            let record = bytes.get(start..at)?;
+            start = at + 1;
+            (!record.is_empty()).then_some((line + 1, start as u64, record))
+        })
 }
 
 impl LogLines {
     pub fn parse(bytes: Vec<u8>) -> Self {
         let mut lines = Self::split(bytes);
-        lines.drop_torn_last(lines.ends.len());
+        lines.check_tail();
         lines
     }
 
-    /// Splits `bytes` on `\n` without yet validating whether the final
-    /// terminated line is valid JSON. Callers that parse every line themselves
-    /// can call [`Self::drop_torn_last`] only if parsing the last line fails.
     pub fn split(bytes: Vec<u8>) -> Self {
-        let ends: Vec<usize> = memchr::memchr_iter(b'\n', &bytes)
-            .map(|at| at + 1)
-            .collect();
-        Self {
-            bytes,
-            ends,
-            checked_tail: false,
-        }
+        let end = memchr::memrchr(b'\n', &bytes).map_or(0, |at| at + 1);
+        Self { bytes, end }
     }
 
-    /// Only the original last physical line can be a tear, even when two lines fail.
-    pub fn drop_torn_last(&mut self, line: usize) -> bool {
-        if self.checked_tail || line != self.ends.len() {
+    /// Only the original last physical line can be a tear. Readers that
+    /// skip records check it up front, full readers only on decode failure.
+    pub fn check_tail(&mut self) -> bool {
+        if memchr::memchr(b'\n', self.tail()).is_some() {
             return false;
         }
-        self.checked_tail = true;
-        if let Some((_, bytes)) = self.line(line)
-            && serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err()
-        {
-            self.ends.pop();
-            return true;
+        let Some(prefix) = self.prefix(u64::MAX).strip_suffix(b"\n") else {
+            return false;
+        };
+        let start = memchr::memrchr(b'\n', prefix).map_or(0, |at| at + 1);
+        let last = prefix.get(start..).unwrap_or_default();
+        if last.is_empty() || serde_json::from_slice::<serde::de::IgnoredAny>(last).is_ok() {
+            return false;
         }
-        false
-    }
-
-    pub fn line_count(&self) -> usize {
-        self.ends.len()
-    }
-
-    /// Nonblank line numbered from one, with the byte offset past its newline.
-    pub fn line(&self, line: usize) -> Option<(u64, &[u8])> {
-        let at = line.checked_sub(1)?;
-        let end = *self.ends.get(at)?;
-        let start = at
-            .checked_sub(1)
-            .and_then(|i| self.ends.get(i))
-            .copied()
-            .unwrap_or(0);
-        let bytes = self.bytes.get(start..end.saturating_sub(1))?;
-        (!bytes.is_empty()).then_some((end as u64, bytes))
+        self.end = start;
+        true
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (usize, u64, &[u8])> {
-        (1..=self.line_count()).filter_map(|line| {
-            let (end, bytes) = self.line(line)?;
-            Some((line, end, bytes))
-        })
+        records(self.prefix(u64::MAX))
     }
 
-    /// The bytes the complete lines cover.
+    pub fn into_prefix(mut self) -> Vec<u8> {
+        self.bytes.truncate(self.end);
+        self.bytes
+    }
+
     pub fn len(&self) -> u64 {
-        self.ends.last().map_or(0, |end| *end as u64)
+        self.end as u64
     }
 
     /// The bytes after the complete lines: a torn tail.
     pub fn tail(&self) -> &[u8] {
-        let len = usize::try_from(self.len()).unwrap_or(usize::MAX);
-        self.bytes.get(len..).unwrap_or_default()
+        self.bytes.get(self.end..).unwrap_or_default()
     }
 
     /// The log's first `len` bytes, no further than its complete lines.

@@ -200,21 +200,21 @@ fn json_value_to_document(value: Value) -> Document {
 }
 
 /// Converts an SDK document into JSON, rendering non-finite floats as strings.
-fn document_to_json_value(value: &Document) -> Value {
+fn document_to_json_value(value: Document) -> Value {
     match value {
         Document::Null => Value::Null,
-        Document::Bool(b) => Value::Bool(*b),
+        Document::Bool(b) => Value::Bool(b),
         Document::Number(n) => match n {
-            Number::Float(f) => serde_json::Number::from_f64(*f)
+            Number::Float(f) => serde_json::Number::from_f64(f)
                 .map_or_else(|| Value::String(f.to_string()), Value::Number),
-            Number::NegInt(i) => Value::from(*i),
-            Number::PosInt(u) => Value::from(*u),
+            Number::NegInt(i) => Value::from(i),
+            Number::PosInt(u) => Value::from(u),
         },
-        Document::String(s) => Value::String(s.clone()),
-        Document::Array(arr) => Value::Array(arr.iter().map(document_to_json_value).collect()),
+        Document::String(s) => Value::String(s),
+        Document::Array(arr) => Value::Array(arr.into_iter().map(document_to_json_value).collect()),
         Document::Object(obj) => Value::Object(
-            obj.iter()
-                .map(|(k, v)| (k.clone(), document_to_json_value(v)))
+            obj.into_iter()
+                .map(|(k, v)| (k, document_to_json_value(v)))
                 .collect(),
         ),
     }
@@ -230,19 +230,18 @@ impl ProjectedIndex for S3VectorsVectorStore {
         &self,
         req: VectorSearchRequest<Self::Filter>,
     ) -> Result<Vec<P>, VectorStoreError> {
-        if req.samples() > i32::MAX as u64 {
-            return Err(VectorStoreError::SamplesOutOfRange {
+        let limit =
+            i32::try_from(req.samples()).map_err(|_| VectorStoreError::SamplesOutOfRange {
                 requested: req.samples(),
                 max: i32::MAX as u64,
-            });
-        }
-
+            })?;
+        let threshold = req.threshold();
         let embedding = req.embed_f32(&self.embedding_model).await?;
         let mut query_builder = self
             .client
             .query_vectors()
             .query_vector(VectorData::Float32(embedding))
-            .top_k(req.samples() as i32)
+            .top_k(limit)
             .return_distance(true)
             .vector_bucket_name(self.bucket_name())
             .index_name(self.index_name());
@@ -251,8 +250,8 @@ impl ProjectedIndex for S3VectorsVectorStore {
             query_builder = query_builder.return_metadata(true);
         }
 
-        if let Some(filter) = req.filter() {
-            query_builder = query_builder.filter(filter.inner().clone());
+        if let Some(filter) = req.into_filter() {
+            query_builder = query_builder.filter(filter.into_inner());
         }
 
         let query = query_builder
@@ -266,10 +265,7 @@ impl ProjectedIndex for S3VectorsVectorStore {
             let distance = vector.distance.ok_or_else(|| {
                 VectorStoreError::DatastoreError("S3Vectors response missing distance".into())
             })? as f64;
-            if req
-                .threshold()
-                .is_some_and(|threshold| distance < threshold)
-            {
+            if threshold.is_some_and(|threshold| distance < threshold) {
                 continue;
             }
             hits.push((distance, vector));
@@ -283,7 +279,7 @@ impl ProjectedIndex for S3VectorsVectorStore {
                         )
                     })?;
                     Ok(rig_core::json_utils::from_value(&document_to_json_value(
-                        &metadata,
+                        metadata,
                     ))?)
                 })
             })

@@ -40,7 +40,7 @@ fn searched(
     let project = doc! { "$project": { "features": 0 } };
     let search = ("idx", "features");
     let bounds = search_bounds(&params, request.samples())?;
-    let stages = search_pipeline(search, bounds, vec![0.5], &request, project);
+    let stages = search_pipeline(search, bounds, vec![0.5], request, project);
     let search = stages.first().context("no stages")?;
     Ok((search.get_document("$vectorSearch")?.clone(), stages))
 }

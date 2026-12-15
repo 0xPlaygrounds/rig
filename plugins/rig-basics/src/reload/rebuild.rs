@@ -96,19 +96,15 @@ impl ReloadBuild {
         })
     }
 
-    /// Whether this is `rig update` and it replaced the launcher's file
-    /// since it started, so a failure is its agent build's.
-    fn installed(&self) -> bool {
-        self.rebuild == Rebuild::Update && self.installed.replaced()
+    fn process(&mut self) -> &mut Process {
+        self.process
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Stops the build; what its cancel says.
     fn cancel(&mut self) -> &'static str {
-        let process = self.process.get_mut();
-        process
-            .unwrap_or_else(PoisonError::into_inner)
-            .stop(STOP_GRACE)
-            .ok();
+        self.process().stop(STOP_GRACE).ok();
         match self.rebuild {
             Rebuild::Update if self.installed.replaced() => {
                 "Update cancelled during the agent build: the new rig is installed, and the \
@@ -119,35 +115,35 @@ impl ReloadBuild {
         }
     }
 
-    /// Why `rig build` says the build failed, when it knows the cause: its
-    /// last line, before anything `rig update` said after it. An earlier
-    /// line like it is some other program's, as is any line of an update
-    /// that installed nothing, which ran no `rig build`.
-    fn explained(&self) -> Option<&str> {
-        if self.rebuild == Rebuild::Update && !self.installed() {
-            return None;
-        }
-        let mut lines = self.output.iter().rev();
-        explanation(lines.find(|line| !line.starts_with(UPDATE_SAYS))?)
-    }
-
-    /// At most `count` lines: what `rig build` explained, then the output
-    /// from the first error on, or its end when there is neither.
-    fn errors(&self, count: usize) -> String {
-        let explained = self.explained();
+    /// The first error for the notice and a bounded excerpt for the agent.
+    /// Only a build's final line before `rig update` resumes can explain it.
+    fn errors(&self, ran_build: bool) -> (String, String) {
+        let explained = if ran_build {
+            self.output
+                .iter()
+                .rev()
+                .find(|line| !line.starts_with(UPDATE_SAYS))
+                .and_then(|line| explanation(line))
+        } else {
+            None
+        };
         let lines = (self.output.iter().map(String::as_str))
             .filter(|line| explained.is_none() || explanation(line) != explained);
         let mut shown: Vec<&str> = explained.into_iter().collect();
         shown.extend(first_errors(
             lines.clone(),
-            count.saturating_sub(shown.len()),
+            MESSAGE_LINES.saturating_sub(shown.len()),
         ));
+        let first = shown
+            .first()
+            .map(|line| format!(": {}", line.trim()))
+            .unwrap_or_default();
         if shown.is_empty() {
             shown = lines
-                .skip(self.output.len().saturating_sub(count))
+                .skip(self.output.len().saturating_sub(MESSAGE_LINES))
                 .collect();
         }
-        shown.join("\n")
+        (first, shown.join("\n"))
     }
 }
 
@@ -156,11 +152,7 @@ impl Drop for ReloadBuild {
     /// in a process group of its own, which the launcher kills only when
     /// asked.
     fn drop(&mut self) {
-        let process = self
-            .process
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        process.stop(STOP_GRACE).ok();
+        self.process().stop(STOP_GRACE).ok();
     }
 }
 
@@ -252,11 +244,7 @@ fn drain_reload(
     if !ended {
         return;
     }
-    let process = build
-        .process
-        .get_mut()
-        .unwrap_or_else(PoisonError::into_inner);
-    let exit = match process.try_wait() {
+    let exit = match build.process().try_wait() {
         Ok(Some(exit)) => exit,
         Ok(None) => return,
         Err(failure) => {
@@ -300,15 +288,18 @@ fn drain_reload(
         return;
     }
     *status = ReloadStatus::Failed;
-    let first = build
-        .explained()
-        .or_else(|| {
-            let lines = build.output.iter().map(String::as_str);
-            first_errors(lines, 1).first().copied()
-        })
-        .map(|line| format!(": {}", line.trim()))
-        .unwrap_or_default();
-    if build.rebuild == Rebuild::Update && !build.installed() {
+    let ran_build = build.rebuild == Rebuild::Build || build.installed.replaced();
+    let (first, errors) = build.errors(ran_build);
+    let command = build.rebuild.command();
+    let prefix = if ran_build {
+        ""
+    } else {
+        "Updating rig (/update) failed before it was installed; this rig keeps running.\n\n"
+    };
+    let output = format!(
+        "{prefix}`rig {command}` exited with {exit}. Its output from the first error:\n{errors}"
+    );
+    if !ran_build {
         // Before any build: cargo's error, not the build log, says why;
         // without one, `rig update`'s own line said it already.
         if !first.is_empty() {
@@ -317,17 +308,12 @@ fn drain_reload(
                 format!("The update failed{first}; this rig keeps running."),
             ));
         }
-        let text = format!(
-            "Updating rig (/update) failed before it was installed; this rig keeps \
-             running.\n\n`rig update` exited with {exit}. Its output from the first error:\n{}",
-            build.errors(MESSAGE_LINES)
-        );
-        launcher::inform_build_failure(&mut commands, build.agent, text);
+        launcher::inform_build_failure(&mut commands, build.agent, output);
         return;
     }
-    let (what, command) = match build.rebuild {
-        Rebuild::Build => ("/reload", "rig build"),
-        Rebuild::Update => ("/update", "rig update"),
+    let what = match build.rebuild {
+        Rebuild::Build => "/reload",
+        Rebuild::Update => "/update",
     };
     // The notice is the one log line: the whole output is in the build log
     // it names.
@@ -339,14 +325,7 @@ fn drain_reload(
             home.build_log().display()
         ),
     ));
-    let text = launcher::build_failure_message(
-        &home,
-        what,
-        &format!(
-            "`{command}` exited with {exit}. Its output from the first error:\n{}",
-            build.errors(MESSAGE_LINES)
-        ),
-    );
+    let text = launcher::build_failure_message(&home, what, &output);
     launcher::inform_build_failure(&mut commands, build.agent, text);
 }
 

@@ -10,10 +10,10 @@ use rig_core::message::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    BEGIN_OF_TEXT, CandleError, ConversationProtocol, END_HEADER, END_OF_TURN, IM_END, IM_START,
-    SMOLLM2_DEFAULT_SYSTEM_PROMPT, START_HEADER,
+use crate::profile::{
+    BEGIN_OF_TEXT, END_OF_TURN, IM_END, IM_START, SMOLLM2_DEFAULT_SYSTEM_PROMPT, START_HEADER,
 };
+use crate::{CandleError, ConversationProtocol};
 
 const TOOL_CALL_START: &str = "<tool_call>";
 const TOOL_CALL_END: &str = "</tool_call>";
@@ -46,7 +46,12 @@ pub(crate) fn render_prompt(
     request: &CompletionRequest,
     protocol: ConversationProtocol,
 ) -> Result<String, CandleError> {
-    validate_common_request(request)?;
+    if request.output_schema.is_some() {
+        return Err(CandleError::UnsupportedFeature(
+            "direct output_schema requires constrained decoding; use Rig's tool output mode"
+                .to_string(),
+        ));
+    }
     validate_protocol_inputs(request, protocol)?;
     if !protocol.accepts_tools() {
         if !request.tools.is_empty() {
@@ -101,8 +106,9 @@ pub(crate) fn render_prompt(
 
 fn reserved_markers(protocol: ConversationProtocol) -> &'static [&'static str] {
     match protocol {
-        ConversationProtocol::Llama3 => &[BEGIN_OF_TEXT, START_HEADER, END_HEADER, END_OF_TURN],
-        ConversationProtocol::SmolLm2 => &[IM_START, IM_END],
+        ConversationProtocol::Llama3 | ConversationProtocol::SmolLm2 => {
+            protocol.definition().tokenizer_tokens
+        }
         ConversationProtocol::Qwen3 => &[
             IM_START,
             IM_END,
@@ -118,27 +124,20 @@ fn reserved_markers(protocol: ConversationProtocol) -> &'static [&'static str] {
     }
 }
 
-fn validate_protocol_text(
-    value: &str,
-    field: &'static str,
-    protocol: ConversationProtocol,
-) -> Result<(), CandleError> {
-    if let Some(marker) = reserved_markers(protocol)
-        .iter()
-        .find(|marker| value.contains(**marker))
-    {
-        return Err(CandleError::ReservedProtocolMarker { field, marker });
-    }
-    Ok(())
-}
-
 fn validate_protocol_inputs(
     request: &CompletionRequest,
     protocol: ConversationProtocol,
 ) -> Result<(), CandleError> {
+    let markers = reserved_markers(protocol);
+    let check = |value: &str, field: &'static str| {
+        if let Some(&marker) = markers.iter().find(|marker| value.contains(**marker)) {
+            return Err(CandleError::ReservedProtocolMarker { field, marker });
+        }
+        Ok(())
+    };
     for tool in &request.tools {
-        validate_protocol_text(&tool.description, "tool description", protocol)?;
-        validate_protocol_text(
+        check(&tool.description, "tool description")?;
+        check(
             &serde_json::to_string(&tool.parameters).map_err(|error| {
                 CandleError::InvalidToolDefinition {
                     tool: tool.name.to_string(),
@@ -146,32 +145,25 @@ fn validate_protocol_inputs(
                 }
             })?,
             "tool schema",
-            protocol,
         )?;
     }
     for message in request.chat_history.iter() {
         match &**message {
             Message::System { content } => {
-                validate_protocol_text(content, "system message", protocol)?;
+                check(content, "system message")?;
             }
             Message::Assistant(turn) => {
                 for item in turn.content.iter() {
                     match item {
                         AssistantContent::Text(text) => {
-                            validate_protocol_text(&text.text, "assistant text", protocol)?;
+                            check(&text.text, "assistant text")?;
                         }
-                        AssistantContent::Reasoning(reasoning) => validate_protocol_text(
-                            &reasoning.text,
-                            "assistant reasoning",
-                            protocol,
-                        )?,
+                        AssistantContent::Reasoning(reasoning) => {
+                            check(&reasoning.text, "assistant reasoning")?
+                        }
                         AssistantContent::ToolCall(call) => {
-                            validate_protocol_text(
-                                &call.function.name,
-                                "historical tool name",
-                                protocol,
-                            )?;
-                            validate_protocol_text(
+                            check(&call.function.name, "historical tool name")?;
+                            check(
                                 &serde_json::to_string(&call.function.arguments).map_err(
                                     |error| {
                                         CandleError::MalformedToolCall(format!(
@@ -180,7 +172,6 @@ fn validate_protocol_inputs(
                                     },
                                 )?,
                                 "historical tool arguments",
-                                protocol,
                             )?;
                         }
                         _ => {}
@@ -191,26 +182,21 @@ fn validate_protocol_inputs(
                 for item in content.iter() {
                     match item {
                         UserContent::Text(text) => {
-                            validate_protocol_text(&text.text, "user text", protocol)?;
+                            check(&text.text, "user text")?;
                         }
                         UserContent::ToolResult(result) => {
                             for item in result.content.iter() {
                                 match item {
                                     ToolResultContent::Text(text) => {
-                                        validate_protocol_text(
-                                            &text.text,
-                                            "tool result",
-                                            protocol,
-                                        )?;
+                                        check(&text.text, "tool result")?;
                                     }
-                                    ToolResultContent::Json { value } => validate_protocol_text(
+                                    ToolResultContent::Json { value } => check(
                                         &serde_json::to_string(value).map_err(|_| {
                                             CandleError::UnsupportedPromptContent(
                                                 "unserializable JSON tool result",
                                             )
                                         })?,
                                         "JSON tool result",
-                                        protocol,
                                     )?,
                                     ToolResultContent::Image(_) => {}
                                 }
@@ -243,34 +229,22 @@ pub(crate) fn parse_assistant(
     }
 }
 
-fn validate_common_request(request: &CompletionRequest) -> Result<(), CandleError> {
-    if request.output_schema.is_some() {
-        return Err(CandleError::UnsupportedFeature(
-            "direct output_schema requires constrained decoding; use Rig's tool output mode"
-                .to_string(),
-        ));
-    }
-    Ok(())
-}
-
 fn selected_tools(
     request: &CompletionRequest,
-) -> Result<(Vec<&ToolDefinition>, bool), CandleError> {
+) -> Result<(impl Iterator<Item = &ToolDefinition>, bool), CandleError> {
     for tool in &request.tools {
         validate_tool_definition(tool)?;
     }
-
     let choice = request.tool_choice.as_ref().unwrap_or(&ToolChoice::Auto);
-    match choice {
-        ToolChoice::Auto => Ok((request.tools.iter().map(Arc::as_ref).collect(), false)),
-        ToolChoice::None => Ok((Vec::new(), false)),
+    let (required, selected) = match choice {
+        ToolChoice::None | ToolChoice::Auto => (false, None),
         ToolChoice::Required => {
             if request.tools.is_empty() {
                 return Err(CandleError::ToolChoiceViolation(
                     "required tool choice was requested without any tools".to_string(),
                 ));
             }
-            Ok((request.tools.iter().map(Arc::as_ref).collect(), true))
+            (true, None)
         }
         ToolChoice::Specific { function_names } => {
             if function_names.is_empty() {
@@ -291,17 +265,20 @@ fn selected_tools(
                     )));
                 }
             }
-            Ok((
-                request
-                    .tools
-                    .iter()
-                    .filter(|tool| requested.contains(tool.name.as_str()))
-                    .map(Arc::as_ref)
-                    .collect(),
-                true,
-            ))
+            (true, Some(requested))
         }
-    }
+    };
+    let tools: &[Arc<ToolDefinition>] = if matches!(choice, ToolChoice::None) {
+        &[]
+    } else {
+        &request.tools
+    };
+    let tools = tools.iter().map(Arc::as_ref).filter(move |tool| {
+        selected
+            .as_ref()
+            .is_none_or(|names| names.contains(tool.name.as_str()))
+    });
+    Ok((tools, required))
 }
 
 fn validate_tool_definition(tool: &ToolDefinition) -> Result<(), CandleError> {
@@ -423,11 +400,12 @@ struct QwenToolCallWire<'a> {
 
 fn render_qwen3(request: &CompletionRequest) -> Result<String, CandleError> {
     let (tools, require_call) = selected_tools(request)?;
+    let mut tools = tools.peekable();
     let messages = &request.chat_history;
     let mut rendered = String::new();
     let mut first_message = 0;
 
-    if !tools.is_empty() {
+    if tools.peek().is_some() {
         rendered.push_str(IM_START);
         rendered.push_str("system\n");
         if let Some(Message::System { content }) = messages.first().map(|m| &**m) {
@@ -436,7 +414,7 @@ fn render_qwen3(request: &CompletionRequest) -> Result<String, CandleError> {
             first_message = 1;
         }
         rendered.push_str(QWEN_TOOLS_PREAMBLE);
-        for tool in &tools {
+        for tool in tools {
             rendered.push('\n');
             let definition = QwenToolWrapper {
                 kind: "function",
@@ -654,8 +632,7 @@ fn parse_qwen3_assistant(
                 "encountered `</tool_call>` before `<tool_call>`".to_string(),
             ));
         }
-        validate_qwen_visible_segment(&remaining[..start])?;
-        push_text(&mut items, &remaining[..start]);
+        push_text(&mut items, &remaining[..start])?;
         let body_start = start + TOOL_CALL_START.len();
         let after_start = &remaining[body_start..];
         let end = after_start.find(TOOL_CALL_END).ok_or_else(|| {
@@ -702,42 +679,31 @@ fn parse_qwen3_assistant(
             "encountered `</tool_call>` without `<tool_call>`".to_string(),
         ));
     }
-    validate_qwen_visible_segment(remaining)?;
-    push_text(&mut items, remaining);
+    push_text(&mut items, remaining)?;
 
     if require_call && tool_calls == 0 {
         return Err(CandleError::ToolChoiceViolation(
             "the model returned no tool call for a required/specific choice".to_string(),
         ));
     }
-    // Preserve empty turns without inventing model output.
-    let visible_text = canonicalize_visible_text(&mut items);
+    // Duplicate visible text only after validation. Each separator belongs to
+    // the emitted block as well as the final response.
+    let mut visible_text = String::new();
+    for item in &mut items {
+        if let AssistantContent::Text(text) = item {
+            if !visible_text.is_empty() {
+                text.text.insert(0, ' ');
+            }
+            visible_text.push_str(&text.text);
+        }
+    }
     Ok(ParsedAssistant {
         items,
         visible_text,
     })
 }
 
-/// Normalizes text split by control envelopes once, then stores that exact
-/// representation in both the parsed items and final response. Streaming can
-/// therefore emit the items verbatim without reconstructing separators.
-fn canonicalize_visible_text(items: &mut [AssistantContent]) -> String {
-    let mut visible_text = String::new();
-    let mut has_visible_text = false;
-    for item in items {
-        let AssistantContent::Text(text) = item else {
-            continue;
-        };
-        if has_visible_text {
-            text.text.insert(0, ' ');
-        }
-        visible_text.push_str(&text.text);
-        has_visible_text = true;
-    }
-    visible_text
-}
-
-fn validate_qwen_visible_segment(text: &str) -> Result<(), CandleError> {
+fn push_text(items: &mut Vec<AssistantContent>, text: &str) -> Result<(), CandleError> {
     for marker in [
         IM_START,
         IM_END,
@@ -752,14 +718,11 @@ fn validate_qwen_visible_segment(text: &str) -> Result<(), CandleError> {
             )));
         }
     }
-    Ok(())
-}
-
-fn push_text(items: &mut Vec<AssistantContent>, text: &str) {
     let text = text.trim();
     if !text.is_empty() {
         items.push(AssistantContent::text(text));
     }
+    Ok(())
 }
 
 #[cfg(test)]

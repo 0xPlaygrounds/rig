@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::sync::Arc;
 
 #[doc(hidden)]
@@ -33,6 +33,7 @@ use crate::message::{
     self, AssistantContent, Attachment, DocumentSourceKind, ImageMediaType, MediaLink, Message,
     ToolResultContent, UserContent,
 };
+use crate::providers::internal::chat::{nonempty, text};
 use crate::providers::internal::wire_ids::WireIds;
 use crate::providers::internal::{object, set_fields};
 use crate::wire::Mode;
@@ -163,17 +164,15 @@ pub(super) fn drops_unbound_thinking(
 /// `body`'s `thinking` with `drop_block` set: the caller's adaptive
 /// settings, or the model's default adaptive thinking when it names none.
 pub(crate) fn drop_unbound_thinking(body: &mut Map<String, Value>) {
-    let binding = json!({ "prefix_mismatch_behavior": "drop_block" });
+    let binding = || json!({ "prefix_mismatch_behavior": "drop_block" });
     match body.get_mut("thinking") {
         Some(Value::Object(thinking)) => {
-            thinking.entry("block_binding").or_insert(binding);
+            thinking.entry("block_binding").or_insert_with(binding);
         }
         Some(_) => {}
         None => {
-            body.insert(
-                "thinking".into(),
-                json!({ "type": "adaptive", "block_binding": binding }),
-            );
+            let thinking = object! { "type": "adaptive", "block_binding": binding() };
+            body.insert("thinking".into(), thinking);
         }
     }
 }
@@ -318,7 +317,6 @@ fn base(
         &mut messages,
         &mut tools,
     )?;
-    let has_tools = !tools.is_empty();
     let output_format = wire.provider.dialect.quirks.supports_output_format;
     if request.output_schema.is_some() && !output_format {
         tracing::warn!(
@@ -334,7 +332,7 @@ fn base(
             if output.sanitize {
                 sanitize_schema(&mut schema);
             }
-            json!({ "format": { "type": "json_schema", "schema": schema } })
+            object! { "format": object! { "type": "json_schema", "schema": schema } }
         });
     let container = input
         .param("container")
@@ -345,27 +343,16 @@ fn base(
         ("model", Some(json!(model))),
         ("messages", Some(Value::Array(messages))),
         ("max_tokens", Some(json!(max_tokens))),
-        (
-            "system",
-            (!system.is_empty()).then_some(Value::Array(system)),
-        ),
-        (
-            "temperature",
-            request.temperature.map(|temperature| json!(temperature)),
-        ),
+        ("system", nonempty(system)),
+        ("temperature", request.temperature.map(Value::from)),
         (
             "tool_choice",
-            request.tool_choice.clone().map(tool_choice).transpose()?,
+            request.tool_choice.as_ref().map(tool_choice).transpose()?,
         ),
-        ("tools", has_tools.then_some(Value::Array(tools))),
+        ("tools", nonempty(tools)),
         ("output_config", output_config),
         ("container", container.map(Value::String)),
     ]))
-}
-
-/// A text content block.
-fn text(text: &str) -> Value {
-    json!({ "type": "text", "text": text })
 }
 
 /// `message` on the wire, its tool ids spelled by `ids`. `None` when no
@@ -396,12 +383,7 @@ fn message_json(
                 .collect(),
         ),
     };
-    Ok((!content.is_empty()).then(|| {
-        Value::Object(set_fields([
-            ("role", Some(Value::from(role))),
-            ("content", Some(Value::Array(content))),
-        ]))
-    }))
+    Ok((!content.is_empty()).then(|| object! {"role": role, "content": content}))
 }
 
 /// Blank text has no position on the wire.
@@ -422,7 +404,7 @@ fn user_part(
                 content.push(match part {
                     ToolResultContent::Text(part) if part.text.trim().is_empty() => continue,
                     ToolResultContent::Text(part) => text(&part.text),
-                    ToolResultContent::Json { value } => text(&value.to_string()),
+                    ToolResultContent::Json { value } => text(value.to_string()),
                     ToolResultContent::Image(image) if result.is_error => {
                         images.push(image_part(image)?);
                         continue;
@@ -430,15 +412,13 @@ fn user_part(
                     ToolResultContent::Image(part) => image_part(part)?,
                 });
             }
-            let content = if content.is_empty() {
+            let content = nonempty(content).unwrap_or_else(|| {
                 Value::from(if result.is_error {
                     "Tool failed with no output."
                 } else {
                     ""
                 })
-            } else {
-                Value::Array(content)
-            };
+            });
             Value::Object(set_fields([
                 ("type", Some(json!("tool_result"))),
                 ("tool_use_id", Some(Value::from(ids.spell(&result.call)))),
@@ -500,13 +480,13 @@ fn assistant_part(block: &AssistantContent, target: &Messages, ids: &WireIds) ->
         AssistantContent::Text(part) => text(&part.text),
         AssistantContent::Reasoning(reasoning) => text(&reasoning.text),
         AssistantContent::ToolCall(call) => {
-            let mut part = set_fields([
-                ("type", Some(json!("tool_use"))),
-                ("id", Some(Value::from(ids.spell(&call.id)))),
-                ("name", Some(json!(call.function.name.as_str()))),
+            let mut part = Map::from_iter([
+                ("type".to_owned(), Value::from("tool_use")),
+                ("id".to_owned(), Value::String(ids.spell(&call.id))),
+                ("name".to_owned(), Value::from(call.function.name.as_str())),
                 (
-                    "input",
-                    Some(Value::Object(call.function.arguments.clone())),
+                    "input".to_owned(),
+                    Value::Object(call.function.arguments.clone()),
                 ),
             ]);
             part.extend(identity);
@@ -559,8 +539,8 @@ fn source(attachment: Option<Attachment<'_>>) -> Result<Value, EncodeError> {
 }
 
 /// A `tool_choice` on the wire.
-fn tool_choice(choice: message::ToolChoice) -> Result<Value, EncodeError> {
-    Ok(match choice {
+fn tool_choice(choice: impl Borrow<message::ToolChoice>) -> Result<Value, EncodeError> {
+    Ok(match choice.borrow() {
         message::ToolChoice::Auto => json!({ "type": "auto" }),
         message::ToolChoice::None => json!({ "type": "none" }),
         message::ToolChoice::Required => json!({ "type": "any" }),
@@ -587,15 +567,12 @@ fn tools(
     eager: bool,
 ) -> Vec<Value> {
     let rig = tools.iter().map(|tool| {
-        let strict_wire = if supports_strict {
-            match tool.strict {
-                Some(completion::Strictness::ProviderDefault) => None,
-                Some(completion::Strictness::Off) => Some(false),
-                Some(completion::Strictness::On) => Some(true),
-                None => default_strict.then_some(true),
-            }
-        } else {
-            None
+        use completion::Strictness;
+        let strict_wire = match (supports_strict, tool.strict) {
+            (false, _) | (_, Some(Strictness::ProviderDefault)) => None,
+            (_, Some(Strictness::Off)) => Some(false),
+            (_, Some(Strictness::On)) => Some(true),
+            (_, None) => default_strict.then_some(true),
         };
         let mut schema = tool.parameters.clone();
         if strict_wire == Some(true) {
@@ -672,7 +649,7 @@ fn nest_root_combinators(schema: &mut Value) {
         })
         .collect();
     root.entry("type").or_insert_with(|| json!("object"));
-    root.insert("not".to_owned(), json!({ "not": nested }));
+    root.insert("not".to_owned(), object! { "not": nested });
 }
 
 /// The keywords whose value is a subschema or an array of them.
@@ -714,32 +691,32 @@ fn repoint_moved_references(schema: &mut Map<String, Value>, moved: &[String]) {
     for keyword in ["$ref", "$dynamicRef"] {
         if let Some(Value::String(reference)) = schema.get_mut(keyword)
             && let Some(pointer) = reference.strip_prefix("#/")
-            && moved.iter().any(|key| {
-                let token = key.replace('~', "~0").replace('/', "~1");
-                pointer.split('/').next() == Some(token.as_str())
+            && let Some(token) = pointer.split('/').next()
+            && moved.iter().any(|key| match key.contains(['~', '/']) {
+                true => key.replace('~', "~0").replace('/', "~1") == token,
+                false => key == token,
             })
         {
             *reference = format!("#/not/not/{pointer}");
         }
     }
-    let mut pending: Vec<&mut Value> = Vec::new();
-    for (key, value) in schema.iter_mut() {
-        if SUBSCHEMA_KEYWORDS.contains(&key.as_str()) {
-            match value {
-                Value::Array(items) => pending.extend(items.iter_mut()),
-                value => pending.push(value),
-            }
-        } else if SUBSCHEMA_MAP_KEYWORDS.contains(&key.as_str())
-            && let Value::Object(subschemas) = value
-        {
-            pending.extend(subschemas.values_mut());
-        }
-    }
-    for value in pending {
+    let visit = |value: &mut Value| {
         if let Value::Object(subschema) = value
             && !subschema.contains_key("$id")
         {
             repoint_moved_references(subschema, moved);
+        }
+    };
+    for (key, value) in schema {
+        if SUBSCHEMA_KEYWORDS.contains(&key.as_str()) {
+            match value {
+                Value::Array(items) => items.iter_mut().for_each(visit),
+                value => visit(value),
+            }
+        } else if SUBSCHEMA_MAP_KEYWORDS.contains(&key.as_str())
+            && let Value::Object(subschemas) = value
+        {
+            subschemas.values_mut().for_each(visit);
         }
     }
 }
@@ -882,12 +859,10 @@ fn validate_cache_control(body: &FinalBody) -> Result<(), EncodeError> {
         .filter_map(|block| block.get("cache_control"))
         .chain(body.get("cache_control"))
         .filter(|marker| !marker.is_null());
-    let mut count = 0;
     let mut short_seen = false;
-    for marker in markers {
+    for (index, marker) in markers.enumerate() {
         let ttl = marker_ttl(marker)?;
-        count += 1;
-        if count > MAX_CACHE_CONTROL_MARKERS {
+        if index >= MAX_CACHE_CONTROL_MARKERS {
             return Err(EncodeError::request(
                 "Too many Anthropic `cache_control` markers: the final request exceeds the budget of four",
             ));
@@ -980,16 +955,17 @@ fn apply_cache_control(
     messages: &mut [Value],
     tools: &mut [Value],
 ) -> Result<(), EncodeError> {
+    let mut marked = 0;
     for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
-        if tool.get("cache_control").is_some_and(Value::is_null) {
-            remove_preserving_order(tool, "cache_control");
+        match tool.get("cache_control") {
+            Some(Value::Null) => {
+                remove_preserving_order(tool, "cache_control");
+            }
+            Some(_) => marked += 1,
+            None => {}
         }
     }
     let budget = MAX_CACHE_CONTROL_MARKERS - usize::from(top.is_some());
-    let marked = tools
-        .iter()
-        .filter(|tool| tool.get("cache_control").is_some())
-        .count();
     let Some(mut remaining) = budget.checked_sub(marked) else {
         return Err(EncodeError::request(format!(
             "Too many Anthropic tool `cache_control` markers: {marked} exceeds the available \
@@ -1009,7 +985,7 @@ fn apply_cache_control(
     }
     let manual = wire.prompt_caching || placed;
     if manual || wire.static_prefix_cache_ttl.is_some() {
-        let marker = ephemeral(wire.static_prefix_cache_ttl.as_ref().or(top_ttl));
+        let ttl = wire.static_prefix_cache_ttl.as_ref().or(top_ttl);
         let last_tool = tools
             .iter_mut()
             .filter_map(Value::as_object_mut)
@@ -1024,14 +1000,14 @@ fn apply_cache_control(
                      cache point budget",
                 ));
             }
-            tool.insert("cache_control".into(), marker.clone());
+            tool.insert("cache_control".into(), ephemeral(ttl));
             remaining -= 1;
         }
         if remaining > 0
             && let Some(Value::Object(block)) = system.last_mut()
             && !block.contains_key("cache_control")
         {
-            block.insert("cache_control".into(), marker);
+            block.insert("cache_control".into(), ephemeral(ttl));
             remaining -= 1;
         }
     }
@@ -1245,7 +1221,7 @@ fn merge_properties(schema: &mut Map<String, Value>, sibling: Value) {
         let merged = match remove_preserving_order(properties, &name) {
             None => sibling,
             Some(existing) if existing == sibling => existing,
-            Some(existing) => json!({ "allOf": [existing, sibling] }),
+            Some(existing) => object! { "allOf": vec![existing, sibling] },
         };
         properties.insert(name, merged);
     }

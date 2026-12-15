@@ -210,8 +210,8 @@ impl Operation for Completion {
     }
 
     fn response_telemetry(state: &State<Self>) -> crate::telemetry::ResponseTelemetry {
-        let doc = state.document.as_ref().or(state.raw.as_ref());
-        let served_tier = doc
+        let served_tier = state
+            .raw()
             .and_then(|value| {
                 value
                     .get("service_tier")
@@ -1039,19 +1039,8 @@ impl ReplyFold {
         &self.origin
     }
 
-    /// What arrived so far as a response: every part that ended, the text
-    /// the consumer already took of a text or reasoning part still open,
-    /// and the provider's end when it arrived. A reply the provider did not
-    /// end is a failed turn: `failure` is the error that ended it, and
-    /// without one the caller stopped reading. Unless the provider ended the
-    /// reply and the consumer took every part, no block keeps its provider
-    /// item.
-    pub(crate) fn partial(
-        &self,
-        end: Option<&Finish>,
-        reply: &Reply,
-        failure: Option<&ProviderError>,
-    ) -> CompletionResponse {
+    /// The partial reply's ordered parts, including open prose but not unfinished calls.
+    pub(crate) fn partial_choice(&self, end: Option<&Finish>) -> Vec<AssistantContent> {
         // An unfinished turn can lack a partner required by an earlier native item.
         let unfinished =
             end.is_none() || !self.open.is_empty() || self.choice.iter().any(Option::is_none);
@@ -1070,8 +1059,24 @@ impl ReplyFold {
                 AssistantContent::reasoning(text.clone())
             })
         });
-        let choice = self.ordered(parts, unfinished);
-        let mut response = self.response(end.cloned().unwrap_or_default(), reply.clone(), choice);
+        self.ordered(parts, unfinished)
+    }
+
+    /// What arrived so far as a response: every part that ended, the text
+    /// the consumer already took of a text or reasoning part still open,
+    /// and the provider's end when it arrived. A reply the provider did not
+    /// end is a failed turn: `failure` is the error that ended it, and
+    /// without one the caller stopped reading. Unless the provider ended the
+    /// reply and the consumer took every part, no block keeps its provider
+    /// item.
+    pub(crate) fn partial(
+        &self,
+        end: Option<&Finish>,
+        reply: Reply,
+        failure: Option<&ProviderError>,
+    ) -> CompletionResponse {
+        let choice = self.partial_choice(end);
+        let mut response = self.response(end.cloned().unwrap_or_default(), reply, choice);
         if end.is_none() {
             // No end arrived to state an error, so the one the fold gives a
             // wire's end with no finish reason does not stand.

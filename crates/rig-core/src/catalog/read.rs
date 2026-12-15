@@ -296,19 +296,17 @@ impl Catalog {
                 continue;
             };
             for (id, text) in models {
-                let path = format!("{key}.models.{id}");
-                let row = match serde_json::from_str::<Row>(text.get()) {
-                    Ok(row) => row,
-                    Err(error) => {
-                        skip(path, SkipReason::Invalid(error.to_string()));
-                        continue;
-                    }
+                let reason = match serde_json::from_str::<Row>(text.get()) {
+                    Err(error) => error.to_string(),
+                    Ok(row) => match unserved(provider, &row) {
+                        Some((field, why)) => format!("`{field}`: {why}"),
+                        None => {
+                            catalog.put(provider, &id, row, Row::overlay);
+                            continue;
+                        }
+                    },
                 };
-                if let Some((key, why)) = unserved(provider, &row) {
-                    skip(path, SkipReason::Invalid(format!("`{key}`: {why}")));
-                    continue;
-                }
-                catalog.put(provider, &id, row, Row::overlay);
+                skip(format!("{key}.models.{id}"), SkipReason::Invalid(reason));
             }
         }
         Ok((catalog, skipped))

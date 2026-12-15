@@ -97,6 +97,16 @@ impl BuiltIn {
     }
 }
 
+fn check_target(builtin: Option<&BuiltIn>) -> Result<(), Error> {
+    if let Some(it) = builtin.filter(|it| !it.available()) {
+        return Err(Error::Unavailable {
+            plugin: it.plugin.to_owned(),
+            targets: it.targets,
+        });
+    }
+    Ok(())
+}
+
 /// Calls the macro `$then` with every one of rig's own plugins, in the
 /// order the agent adds them: whether it is on by default, its type, its
 /// crate, its short name, the `target_os` values it builds
@@ -552,11 +562,7 @@ impl Plugins {
 
     /// The crate of the plugin `plugin`, rig's or an extra.
     pub fn krate(&self, plugin: &str) -> Option<&str> {
-        built_in(plugin).map(|built_in| built_in.krate).or_else(|| {
-            (self.extra.iter())
-                .find(|extra| extra.plugin == plugin)
-                .map(|extra| extra.krate.as_str())
-        })
+        catalog(&self.extra).find_map(|(krate, name, _)| (name == plugin).then_some(krate))
     }
 
     /// The first branch of [`Plugins::off`] that holds `plugin`, which keeps
@@ -635,12 +641,7 @@ pub fn plugins(home: &SettingsFile) -> Result<Plugins, Error> {
         if chosen.off.iter().any(|branch| holds(branch, krate, name)) {
             continue;
         }
-        if let Some(missing) = builtin.filter(|it| !it.available()) {
-            return Err(Error::Unavailable {
-                plugin: name.to_owned(),
-                targets: missing.targets,
-            });
-        }
+        check_target(builtin)?;
         chosen.on.push(name.to_owned());
     }
     Ok(chosen)
@@ -877,38 +878,21 @@ pub fn turn(file: &mut SettingsFile, changes: &[(&str, bool)]) -> Result<bool, E
     let before = plugins(file)?;
     let mut changed = false;
     for &(plugin, on) in changes {
-        let by_default = match built_in(plugin) {
-            Some(built_in) if on && !built_in.available() => {
-                return Err(Error::Unavailable {
-                    plugin: plugin.to_owned(),
-                    targets: built_in.targets,
-                });
+        if let Some((_, _, builtin)) = catalog(&before.extra).find(|(_, name, _)| *name == plugin) {
+            if on {
+                check_target(builtin)?;
             }
-            Some(built_in) => built_in.on,
-            None if before.extra.iter().any(|extra| extra.plugin == plugin) => true,
-            None if is_branch(plugin, &before.extra) => {
-                changed |= set_branch(&mut file.document, plugin, on);
-                continue;
-            }
-            None => return Err(Error::Unknown(plugin.to_owned())),
-        };
-        changed |= set_on(&mut file.document, plugin, on, by_default);
+            let default = builtin.is_none_or(|it| it.on);
+            changed |= set_on(&mut file.document, plugin, on, default);
+        } else if !is_branch(plugin, &before.extra) {
+            return Err(Error::Unknown(plugin.to_owned()));
+        } else if let Some(table) = table(&mut file.document, "plugins") {
+            let update = if on { drop_name } else { add_name };
+            changed |= update(table, "off", plugin);
+        }
     }
     plugins(file)?;
     Ok(changed)
-}
-
-/// Turns the branch `branch` on, out of `[plugins] off` of `document`, or
-/// off, into it. Returns whether the document changed.
-fn set_branch(document: &mut DocumentMut, branch: &str, on: bool) -> bool {
-    let Some(table) = table(document, "plugins") else {
-        return false;
-    };
-    if on {
-        drop_name(table, "off", branch)
-    } else {
-        add_name(table, "off", branch)
-    }
 }
 
 /// Puts `name` at the end of the list `key` of `table`, made when missing,

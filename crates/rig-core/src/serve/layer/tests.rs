@@ -458,10 +458,10 @@ impl Serve for Independent {
 fn a_footprint_passes_through_every_wrapper() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let wrapped = |inner: ErasedHandler| {
-        ErasedHandler::new(Layer::new(
-            ErasedHandler::new(inner),
-            Policy::observing("p", &seen),
-        ))
+        ErasedHandler::new(Layer {
+            inner: ErasedHandler::new(inner),
+            policy: Arc::new(Policy::observing("p", &seen)),
+        })
     };
     let kind = custom(json!(1));
     let independent = wrapped(ErasedHandler::new(Arc::new(Independent)));

@@ -74,9 +74,10 @@ impl Asking<'_, '_> {
             let (request, &ForAgent(agent), in_reply) = self.calls.get(effect).ok()?;
             let call_id = session.calls.get(&effect).cloned().or_else(|| {
                 let AgentId(of) = self.agents.get(agent).ok()?;
-                Some(translate::call_id_at(of, in_reply?.at()))
+                let id = translate::call_id_at(of, in_reply?.at());
+                session.calls.insert(effect, id.clone());
+                Some(id)
             })?;
-            session.calls.insert(effect, call_id.clone());
             Some((request, agent, call_id))
         });
         let (id, cx) = (session.id.clone(), session.cx.clone());
@@ -87,25 +88,18 @@ impl Asking<'_, '_> {
             let reasons = approval.into_iter().flat_map(|needs| &needs.reasons);
             let reasons: Vec<_> = reasons.map(|reason| reason.text.as_str()).collect();
             let why = reasons.join("\n");
-            let tool =
-                translate::tool_asked(&request.call, call_id, &cwd, &*self.workspace.0, &why);
+            let tool = translate::tool_asked(&request.call, call_id, cwd, &*self.workspace.0, &why);
             let options = vec![
                 acp::PermissionOption::new(ALLOW, "Allow", acp::PermissionOptionKind::AllowOnce),
                 acp::PermissionOption::new(DENY, "Deny", acp::PermissionOptionKind::RejectOnce),
             ];
             let asked = acp::RequestPermissionRequest::new(id, tool, options);
             session.runtime.spawn(async move {
-                let chosen = match cx.send_request(asked).block_task().await {
-                    Ok(answer) => match answer.outcome {
-                        acp::RequestPermissionOutcome::Selected(selected)
-                            if selected.option_id.to_string() == ALLOW =>
-                        {
-                            ALLOW
-                        }
-                        _ => DENY,
-                    },
-                    Err(_) => DENY,
-                };
+                let reply = cx.send_request(asked).block_task().await;
+                let allow = matches!(reply.map(|reply| reply.outcome),
+                    Ok(acp::RequestPermissionOutcome::Selected(selected))
+                        if selected.option_id.to_string() == ALLOW);
+                let chosen = if allow { ALLOW } else { DENY };
                 let answer = Answer {
                     choices: vec![chosen.to_owned()],
                     text: None,

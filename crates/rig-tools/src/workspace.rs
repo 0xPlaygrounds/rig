@@ -186,7 +186,7 @@ pub trait Workspace: Send + Sync + fmt::Debug + 'static {
     /// size and change time (its hash when [`stat`](Self::stat) cannot tell
     /// the time). [`Local`] hears of changes from the system instead.
     fn watch(self: Arc<Self>, root: &Path, recursive: bool, listing: Listing) -> io::Result<Watch> {
-        crate::watch::poll(self, root, recursive, listing)
+        crate::watch::poll_every(self, root, recursive, listing, crate::watch::EVERY)
     }
 }
 
@@ -621,6 +621,15 @@ impl From<Arc<dyn Workspace>> for Root {
 }
 
 impl Root {
+    /// Pair the checked path with the workspace that admitted it for blocking I/O.
+    pub(crate) fn plan(
+        &self,
+        path: &str,
+    ) -> Result<(Arc<dyn Workspace>, PathBuf), ToolExecutionError> {
+        let resolved = self.place(path)?;
+        Ok((self.workspace.clone(), resolved))
+    }
+
     /// `path` resolved against the base, as `<dyn Workspace>::resolve` does.
     pub fn resolve(&self, path: &str) -> PathBuf {
         self.workspace.resolve(self.base.as_deref(), path)
@@ -805,7 +814,7 @@ impl Workspace for Local {
     /// [`files`](Workspace::files) lists with `listing`. A `root` that
     /// does not exist yet is looked at every second, as the default does.
     fn watch(self: Arc<Self>, root: &Path, recursive: bool, listing: Listing) -> io::Result<Watch> {
-        crate::watch::notified(root, recursive, listing)
+        crate::watch::notified_every(root, recursive, listing, crate::watch::EVERY)
     }
 }
 

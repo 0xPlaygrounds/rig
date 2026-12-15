@@ -397,11 +397,46 @@ impl<R: AsyncRead + Unpin> LossyLines<R> {
     }
 }
 
+/// The control streams share the prompt numbering used by [`Running::stops`].
+pub(crate) struct Controls {
+    pub prompts: mpsc::UnboundedReceiver<Prompt>,
+    pub steers: mpsc::UnboundedReceiver<Steer>,
+    pub stops: mpsc::UnboundedReceiver<u64>,
+    turn: u64,
+    stopped: u64,
+}
+
+impl Controls {
+    pub(crate) fn new(
+        prompts: mpsc::UnboundedReceiver<Prompt>,
+        steers: mpsc::UnboundedReceiver<Steer>,
+        stops: mpsc::UnboundedReceiver<u64>,
+    ) -> Self {
+        Self {
+            prompts,
+            steers,
+            stops,
+            turn: 0,
+            stopped: 0,
+        }
+    }
+
+    /// A stop can arrive before its prompt. Send the prompt before cancelling it.
+    pub(crate) fn advance(&mut self) -> bool {
+        self.turn += 1;
+        self.turn <= self.stopped
+    }
+
+    /// Remember a stop, but only interrupt the turn it names.
+    pub(crate) fn stop(&mut self, number: u64) -> bool {
+        self.stopped = self.stopped.max(number);
+        number == self.turn
+    }
+}
+
 /// The harness task's ends of the channels wired into [`Running`].
 pub(crate) struct Ends {
-    pub prompted: mpsc::UnboundedReceiver<Prompt>,
-    pub steered: mpsc::UnboundedReceiver<Steer>,
-    pub stopped: mpsc::UnboundedReceiver<u64>,
+    pub controls: Controls,
     pub events: mpsc::UnboundedSender<Event>,
     pub stdin: tokio::process::ChildStdin,
     pub stdout: tokio::process::ChildStdout,
@@ -688,9 +723,7 @@ where
     let task = run(Ends {
         stdin,
         stdout,
-        prompted,
-        steered,
-        stopped,
+        controls: Controls::new(prompted, steered, stopped),
         events: events.clone(),
     });
     tokio::spawn(async move {

@@ -115,15 +115,6 @@ pub(super) trait Around: WasmCompatSend + WasmCompatSync + 'static {
     ) -> impl Future<Output = Reply> + WasmCompatSend;
 }
 
-impl<I: Intercept> Layer<Arc<I>> {
-    pub(super) fn new(inner: ErasedHandler, intercept: I) -> Self {
-        Self {
-            inner,
-            policy: Arc::new(intercept),
-        }
-    }
-}
-
 /// The report of a layer that broke its contract.
 fn internal(intercept: &impl Intercept, message: String) -> ErrorReport {
     let message = format!("layer `{}`: {message}", intercept.name());
@@ -215,12 +206,7 @@ impl<I: Intercept> Around for Arc<I> {
             (stream, intercept, kind, false),
             move |(mut stream, intercept, kind, mut decided)| async move {
                 let item = stream.next().await;
-                // The first terminal item, or the end of a stream without one.
-                let outcome = match &item {
-                    _ if decided => None,
-                    Some(item) => terminal_outcome(item),
-                    None => Some(Err(stream_truncated())),
-                };
+                let outcome = terminal_outcome(item.as_ref(), decided);
                 let item = if let Some(outcome) = outcome {
                     decided = true;
                     match intercept.after(id, &kind, &outcome).await {

@@ -21,8 +21,8 @@ use rig_core::message::{AssistantMessage, ToolFunction, ToolName, ToolResult, Us
 
 use super::render::{Lights, light};
 use super::renderers::{
-    CallState, ChildCall, ContentRender, EntryRender, LookLine, Pass, RenderContent, RenderInput,
-    RenderKey, Renderers, ToolRender, plugin_name, reasoning_lines, reply_lines, result_style,
+    CallState, ChildCall, ContentRender, EntryRender, LookLine, RenderContent, RenderInput,
+    RenderKey, RenderRequest, Renderers, ToolRender, plugin_name, reasoning_lines, result_style,
     result_text, text_rows, user_lines,
 };
 use super::theme::Theme;
@@ -466,6 +466,8 @@ pub(crate) struct Look<'a> {
     pub(crate) facts: &'a CallFacts,
     /// The transcript's colors.
     pub(crate) theme: &'a Theme,
+    /// The usable width, at least one column.
+    pub(crate) width: usize,
     /// The calls under each tool call that started any.
     pub(crate) children: &'a ChildCalls,
     /// The labels drawn inside replies' text.
@@ -574,11 +576,18 @@ impl<'a> Look<'a> {
         }
     }
 
-    /// The marks in `text`, each with the span it draws.
-    pub(crate) fn marks_in(&self, text: MarkIn) -> Vec<(usize, ratatui::text::Span<'static>)> {
-        let marks = self.marks.iter().filter(|mark| mark.r#in == text);
+    /// Draw a recorded or streaming reply with its inline marks.
+    pub(crate) fn reply(&self, text: &str, source: Option<MarkIn>, lines: &mut Vec<LookLine>) {
+        let marks = self.marks.iter().filter(|mark| Some(mark.r#in) == source);
         let span = |mark: &TextMark| ratatui::text::Span::styled(mark.label.clone(), mark.style);
-        marks.map(|mark| (mark.at, span(mark))).collect()
+        let marks: Vec<_> = marks.map(|mark| (mark.at, span(mark))).collect();
+        lines.push(LookLine::default());
+        lines.extend(crate::markdown::render_marked(
+            text,
+            &marks,
+            self.theme,
+            Some(self.width),
+        ));
     }
 
     /// The notices and notes inside message `index`.
@@ -655,12 +664,12 @@ impl<'a> Look<'a> {
         hasher.finish()
     }
 
-    /// A hash of all of it but the render systems and the theme, whose
+    /// A hash excluding the render systems, width and theme, whose
     /// changes [`Transcript::clear`] handles.
     fn digest(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         let mut indices: Vec<&usize> = self.inside.keys().collect();
-        indices.sort();
+        indices.sort_unstable();
         for index in indices {
             index.hash(&mut hasher);
             self.hash_inside(*index, &mut hasher);
@@ -724,7 +733,7 @@ pub(crate) struct ShownEntry<'a> {
 /// after the ones it stands for in turn.
 #[derive(Default)]
 pub(crate) struct ShownEntries<'a> {
-    entries: Vec<ShownEntry<'a>>,
+    pub(crate) ordered: Vec<ShownEntry<'a>>,
     /// Where each entry of the conversation is among them.
     live: Vec<usize>,
     /// Where each entry with an id is among them.
@@ -742,9 +751,9 @@ impl<'a> ShownEntries<'a> {
         let mut expanded = HashSet::new();
         for (message, entry) in conversation.messages().iter().zip(conversation.entries()) {
             let stands_for = shown.archive(replaced, entry.id, &mut expanded);
-            shown.live.push(shown.entries.len());
-            shown.ids.insert(entry.id, shown.entries.len());
-            shown.entries.push(ShownEntry {
+            shown.live.push(shown.ordered.len());
+            shown.ids.insert(entry.id, shown.ordered.len());
+            shown.ordered.push(ShownEntry {
                 message,
                 id: Some(entry.id),
                 author: entry.author,
@@ -778,9 +787,9 @@ impl<'a> ShownEntries<'a> {
             count += below.max(1);
             let stop = entry.is_stop_marker();
             if let Some(id) = entry.id {
-                self.ids.insert(id, self.entries.len());
+                self.ids.insert(id, self.ordered.len());
             }
-            self.entries.push(ShownEntry {
+            self.ordered.push(ShownEntry {
                 message: &entry.message,
                 id: entry.id,
                 author: entry.author.as_ref(),
@@ -791,16 +800,6 @@ impl<'a> ShownEntries<'a> {
             });
         }
         count
-    }
-
-    /// How many entries it draws.
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Entry `at` of them.
-    pub(crate) fn get(&self, at: usize) -> Option<&ShownEntry<'a>> {
-        self.entries.get(at)
     }
 
     /// Where entry `index` of the conversation is among them.
@@ -816,7 +815,7 @@ impl<'a> ShownEntries<'a> {
     /// Where the archived entry `id` is among them.
     pub(crate) fn of_archived(&self, id: MessageId) -> Option<usize> {
         let at = self.of_id(id)?;
-        self.entries.get(at)?.archived.then_some(at)
+        self.ordered.get(at)?.archived.then_some(at)
     }
 }
 
@@ -934,6 +933,10 @@ pub(crate) struct Transcript {
     /// The [`Look::digest`] the rows were made with.
     look: u64,
     messages: Vec<Cached>,
+    /// The last layout, including transient parts interleaved with cached messages.
+    parts: Vec<Part>,
+    /// Render requests for items outside messages.
+    pub(crate) rendered: HashMap<RenderKey, RenderRequest>,
 }
 
 /// A part of the transcript, in order: a message's cached rows, or rows
@@ -948,8 +951,8 @@ impl Part {
     /// `lines`, with the items `marks` says are in them, wrapped to
     /// `width`.
     pub(crate) fn rows(
-        lines: &[LookLine],
-        marks: &[(TranscriptItem, Range<usize>)],
+        lines: Vec<LookLine>,
+        marks: Vec<(TranscriptItem, Range<usize>)>,
         width: usize,
     ) -> Self {
         Self::Rows(wrap_marked(lines, marks, width))
@@ -971,33 +974,27 @@ pub(crate) struct Visible {
 
 impl Transcript {
     /// Brings the rows up to date with `entries`, those its agent's
-    /// transcript draws, and `look` at `width`.
+    /// transcript draws, and `look`.
     /// `changed` says whether the entries may have changed since the last
     /// call; when neither they nor the look did, it costs nothing.
-    pub(crate) fn update(
-        &mut self,
-        entries: &ShownEntries<'_>,
-        changed: bool,
-        look: &Look<'_>,
-        width: u16,
-    ) {
-        let usable = usize::from(width.max(1));
+    pub(crate) fn update(&mut self, entries: &ShownEntries<'_>, changed: bool, look: &Look<'_>) {
+        let entries = &entries.ordered;
         let draw = |index: usize, entry: &ShownEntry<'_>, hash| {
             let previous = index
                 .checked_sub(1)
                 .and_then(|at| entries.get(at))
                 .map(|entry| &**entry.message);
             let neighbors = (previous, entries.get(index + 1));
-            let (lines, marks) = message_lines((entry, index), neighbors, (look, usable));
+            let (lines, marks) = message_lines((entry, index), neighbors, look);
             Cached {
                 message: entry.message.clone(),
                 facts: entry.facts.clone(),
                 look: hash,
-                wrapped: wrap_marked(&lines, &marks, usable),
+                wrapped: wrap_marked(lines, marks, look.width),
             }
         };
-        if look.renderers.pass == Pass::Finish {
-            for &index in &look.renderers.messages {
+        if let Some(messages) = &look.renderers.finish {
+            for &index in messages {
                 if let Some((slot, entry)) = self.messages.get_mut(index).zip(entries.get(index)) {
                     *slot = draw(index, entry, slot.look);
                 }
@@ -1021,7 +1018,7 @@ impl Transcript {
             })
             .collect();
         self.messages.truncate(entries.len());
-        for (index, entry) in entries.entries.iter().enumerate() {
+        for (index, entry) in entries.iter().enumerate() {
             let look_hash = look.hash_message(index, entry);
             if self
                 .messages
@@ -1043,6 +1040,12 @@ impl Transcript {
     /// renderers changed.
     pub(crate) fn clear(&mut self) {
         self.messages.clear();
+        self.rendered.clear();
+    }
+
+    /// Replace the layout consulted by scrolling, export and selection.
+    pub(crate) fn commit(&mut self, parts: Vec<Part>) {
+        self.parts = parts;
     }
 
     /// A part's wrapped rows; `None` for a message not cached.
@@ -1054,12 +1057,9 @@ impl Transcript {
     }
 
     /// Cached and transient parts in transcript coordinates.
-    fn positioned<'a>(
-        &'a self,
-        parts: &'a [Part],
-    ) -> impl Iterator<Item = (Range<usize>, &'a Wrapped)> + 'a {
+    fn positioned(&self) -> impl Iterator<Item = (Range<usize>, &Wrapped)> {
         let mut start = 0;
-        parts
+        self.parts
             .iter()
             .filter_map(|part| self.wrapped(part))
             .map(move |part| {
@@ -1069,13 +1069,10 @@ impl Transcript {
             })
     }
 
-    /// Every item's rows in the whole transcript `parts` make, top to
+    /// Every item's rows in the whole transcript, top to
     /// bottom; a call's are within its message's.
-    pub(crate) fn marks_in<'a>(
-        &'a self,
-        parts: &'a [Part],
-    ) -> impl Iterator<Item = (&'a TranscriptItem, Range<usize>)> + 'a {
-        self.positioned(parts).flat_map(|(range, part)| {
+    pub(crate) fn marks_in(&self) -> impl Iterator<Item = (&TranscriptItem, Range<usize>)> {
+        self.positioned().flat_map(|(range, part)| {
             let at = range.start;
             part.marks
                 .iter()
@@ -1083,32 +1080,32 @@ impl Transcript {
         })
     }
 
-    /// The rows of `item` in the transcript `parts` make.
-    pub(crate) fn rows_of(&self, parts: &[Part], item: &TranscriptItem) -> Option<Range<usize>> {
-        self.marks_in(parts)
+    /// The rows of `item` in the transcript.
+    pub(crate) fn rows_of(&self, item: &TranscriptItem) -> Option<Range<usize>> {
+        self.marks_in()
             .find(|(marked, _)| *marked == item)
             .map(|(_, rows)| rows)
     }
 
-    /// The rows of `parts` that fit `height` rows at `width`, where
+    /// The rows that fit `height` rows at `width`, where
     /// `scroll` places them, what is below them, and where the items are.
     /// A view scrolled up shows [`Below::text_rows`] rows.
     /// A jump to an item's match counts the matches of `highlights`.
     pub(crate) fn visible(
         &self,
-        parts: &[Part],
         (width, height): (u16, usize),
         scroll: &mut Scroll,
         highlights: &[Highlight],
     ) -> Visible {
-        let counts: Vec<usize> = parts
+        let counts: Vec<usize> = self
+            .parts
             .iter()
             .map(|part| self.wrapped(part).map_or(0, |w| w.rows.len()))
             .collect();
-        let lights = self.lights(parts, highlights);
+        let lights = self.lights(highlights);
         let jump = scroll.jump.take();
         let top_at = match &jump {
-            Some((item, ItemRow::Top(line))) => self.rows_of(parts, item).map(|rows| {
+            Some((item, ItemRow::Top(line))) => self.rows_of(item).map(|rows| {
                 let last = rows.end.saturating_sub(1).max(rows.start);
                 (rows.start + line).min(last)
             }),
@@ -1120,7 +1117,7 @@ impl Transcript {
         // where it is.
         let held_at = scroll.held.as_ref().and_then(|held| {
             let (item, row, of) = held.item.as_ref()?;
-            let rows = self.rows_of(parts, item).filter(|rows| !rows.is_empty())?;
+            let rows = self.rows_of(item).filter(|rows| !rows.is_empty())?;
             let row = match held.width == width {
                 true => *row,
                 false => row.saturating_mul(rows.len()) / (*of).max(1),
@@ -1133,8 +1130,8 @@ impl Transcript {
         });
         let (mut top, mut below) = scroll.place(&counts, height, width, (top_at, held_at));
         if let Some((item, to @ (ItemRow::Reveal | ItemRow::Lit(_)))) = jump {
-            let row = self.rows_of(parts, &item).map(|rows| match to {
-                ItemRow::Lit(n) => self.lit_row(parts, &rows, &lights, n).unwrap_or(rows.start),
+            let row = self.rows_of(&item).map(|rows| match to {
+                ItemRow::Lit(n) => self.lit_row(&rows, &lights, n).unwrap_or(rows.start),
                 ItemRow::Reveal | ItemRow::Top(_) => rows.start,
             });
             let shown = top..top + below.text_rows(height);
@@ -1144,7 +1141,7 @@ impl Transcript {
         }
         let rows = below.text_rows(height);
         let mut shown = Vec::with_capacity(rows);
-        for (range, part) in self.positioned(parts) {
+        for (range, part) in self.positioned() {
             if range.start >= top + rows {
                 break;
             }
@@ -1156,7 +1153,7 @@ impl Transcript {
         }
         let at_top = scroll.held.as_mut().and_then(|held| {
             // The innermost item there: the one that starts last.
-            let holding = self.marks_in(parts).filter(|(_, rows)| rows.contains(&top));
+            let holding = self.marks_in().filter(|(_, rows)| rows.contains(&top));
             let (item, rows) = holding.max_by_key(|(_, rows)| rows.start)?;
             let row = top - rows.start;
             held.item = Some((item.clone(), row, rows.len()));
@@ -1170,27 +1167,26 @@ impl Transcript {
         }
     }
 
-    /// The transcript of `agent` as `parts` lay it out, with the matches of
+    /// The transcript of `agent` as laid out, with the matches of
     /// `highlights` in each row, counted only when one is set, and
     /// `on_screen` on screen.
     pub(crate) fn laid_out(
         &self,
         agent: Option<Entity>,
-        parts: &[Part],
         highlights: &[Highlight],
         on_screen: Range<usize>,
     ) -> DrawnTranscript {
         let items = self
-            .marks_in(parts)
+            .marks_in()
             .map(|(item, rows)| (item.clone(), rows))
             .collect();
-        let lights = self.lights(parts, highlights);
-        let rows = lights.rows(self.joined(parts), 0, None);
+        let lights = self.lights(highlights);
+        let rows = lights.rows(self.joined(), 0, None);
         DrawnTranscript::new(agent, rows, items, on_screen)
     }
 
-    /// `highlights`, with where in `parts` their spans are.
-    fn lights<'a>(&self, parts: &[Part], highlights: &'a [Highlight]) -> Lights<'a> {
+    /// `highlights`, with the placement of their spans.
+    fn lights<'a>(&self, highlights: &'a [Highlight]) -> Lights<'a> {
         let mut lights = Lights {
             highlights,
             placed: HashMap::new(),
@@ -1202,12 +1198,12 @@ impl Transcript {
             return lights;
         }
         let starts: Vec<usize> = self
-            .joined(parts)
+            .joined()
             .enumerate()
             .filter(|(_, (_, joint))| joint.is_none())
             .map(|(row, _)| row)
             .collect();
-        let items: HashMap<&TranscriptItem, Range<usize>> = self.marks_in(parts).collect();
+        let items: HashMap<&TranscriptItem, Range<usize>> = self.marks_in().collect();
         for (index, highlight) in highlights.iter().enumerate() {
             for span in &highlight.spans {
                 let rows = match &span.item {
@@ -1228,16 +1224,10 @@ impl Transcript {
         lights
     }
 
-    /// The row among `rows` of `parts` with match `n` of `lights`.
-    fn lit_row(
-        &self,
-        parts: &[Part],
-        rows: &Range<usize>,
-        lights: &Lights<'_>,
-        n: usize,
-    ) -> Option<usize> {
+    /// The row among `rows` with match `n` of `lights`.
+    fn lit_row(&self, rows: &Range<usize>, lights: &Lights<'_>, n: usize) -> Option<usize> {
         // An item's rows are whole lines, so its matches are all in them.
-        let drawn = lights.rows(self.rows_in(parts, rows.clone()), rows.start, None);
+        let drawn = lights.rows(self.rows_in(rows.clone()), rows.start, None);
         let mut before = 0;
         drawn
             .iter()
@@ -1249,22 +1239,20 @@ impl Transcript {
     }
 
     /// The wrapped part containing a row, its offset, and the local row.
-    fn part_at<'a>(&'a self, parts: &'a [Part], row: usize) -> Option<(&'a Wrapped, usize, usize)> {
-        let (range, part) = self
-            .positioned(parts)
-            .find(|(range, _)| range.contains(&row))?;
+    fn part_at(&self, row: usize) -> Option<(&Wrapped, usize, usize)> {
+        let (range, part) = self.positioned().find(|(range, _)| range.contains(&row))?;
         Some((part, range.start, row - range.start))
     }
 
-    pub(crate) fn logical_rows(&self, parts: &[Part], row: usize) -> Option<Range<usize>> {
-        let (part, start, local) = self.part_at(parts, row)?;
+    pub(crate) fn logical_rows(&self, row: usize) -> Option<Range<usize>> {
+        let (part, start, local) = self.part_at(row)?;
         let line = part.logical_rows(local);
         Some(start + line.start..start + line.end)
     }
 
     /// The nonblank block at `row`, without crossing the innermost item.
-    pub(crate) fn block_rows(&self, parts: &[Part], row: usize) -> Option<Range<usize>> {
-        let (part, start, local) = self.part_at(parts, row)?;
+    pub(crate) fn block_rows(&self, row: usize) -> Option<Range<usize>> {
+        let (part, start, local) = self.part_at(row)?;
         let line = part.logical_rows(local);
         if part.blank(&line) {
             return None;
@@ -1297,20 +1285,16 @@ impl Transcript {
     }
 
     /// Borrows the requested range of wrapped rows.
-    pub(crate) fn rows_in<'a>(
-        &'a self,
-        parts: &'a [Part],
+    pub(crate) fn rows_in(
+        &self,
         range: Range<usize>,
-    ) -> impl Iterator<Item = (&'a Line<'static>, Option<&'a RowWrap>)> + 'a {
-        self.joined(parts).skip(range.start).take(range.len())
+    ) -> impl Iterator<Item = (&Line<'static>, Option<&RowWrap>)> {
+        self.joined().skip(range.start).take(range.len())
     }
 
-    /// Every row of `parts`, with how it continues the row before it.
-    fn joined<'a>(
-        &'a self,
-        parts: &'a [Part],
-    ) -> impl Iterator<Item = (&'a Line<'static>, Option<&'a RowWrap>)> + 'a {
-        parts
+    /// Every row, with how it continues the row before it.
+    fn joined(&self) -> impl Iterator<Item = (&Line<'static>, Option<&RowWrap>)> {
+        self.parts
             .iter()
             .filter_map(|part| self.wrapped(part))
             .flat_map(|w| w.rows.iter().zip(&w.continues))
@@ -1321,8 +1305,8 @@ impl Transcript {
 /// `lines` wrapped to `width`, and `marks` of lines moved to the rows
 /// they wrap to.
 fn wrap_marked(
-    lines: &[LookLine],
-    marks: &[(TranscriptItem, Range<usize>)],
+    lines: Vec<LookLine>,
+    mut marks: Vec<(TranscriptItem, Range<usize>)>,
     width: usize,
 ) -> Wrapped {
     let mut rows = Vec::with_capacity(lines.len());
@@ -1338,15 +1322,14 @@ fn wrap_marked(
             continues.push(joint);
         }
         if line.code.is_some() {
-            code.push((start..rows.len(), line.clone()));
+            code.push((start..rows.len(), line));
         }
     }
     starts.push(rows.len());
     let row = |line: usize| starts.get(line).copied().unwrap_or(rows.len());
-    let marks = marks
-        .iter()
-        .map(|(item, lines)| (item.clone(), row(lines.start)..row(lines.end)))
-        .collect();
+    for (_, lines) in &mut marks {
+        *lines = row(lines.start)..row(lines.end);
+    }
     Wrapped {
         rows,
         continues,
@@ -1519,7 +1502,7 @@ fn answers<'a>(
 fn message_lines(
     (entry, at): (&ShownEntry<'_>, usize),
     (previous, next): (Option<&Message>, Option<&ShownEntry<'_>>),
-    (look, width): (&Look<'_>, usize),
+    look: &Look<'_>,
 ) -> (Vec<LookLine>, Vec<(TranscriptItem, Range<usize>)>) {
     let mut lines = Vec::new();
     let mut marks = Vec::new();
@@ -1535,21 +1518,41 @@ fn message_lines(
             marks.extend(inside.draw(look, Some(at), lines));
         }
     };
+    let media = |index,
+                 content: &dyn Fn() -> RenderContent,
+                 lines: &mut Vec<LookLine>,
+                 marks: &mut Vec<(TranscriptItem, Range<usize>)>| {
+        let key = RenderKey::Content(at, index);
+        let (drawn, _) = look.renderers.block(key, || {
+            RenderInput::Content(ContentRender {
+                message: id,
+                index,
+                content: content(),
+                assistant: matches!(message, Message::Assistant(_)),
+            })
+        });
+        let start = lines.len();
+        lines.extend(drawn);
+        if let Some(id) = id {
+            marks.push((TranscriptItem::Content(id, index), start..lines.len()));
+        }
+    };
     match message {
         Message::System { .. } => {}
         Message::User { content } => {
-            let drawn = match previous {
+            let mut drawn = match previous {
                 Some(Message::Assistant(reply)) => answers(reply, Some(message)),
                 _ => Vec::new(),
             };
-            let drawn: Vec<&ToolResult> = drawn.into_iter().flatten().collect();
+            // Skip unanswered calls once, not on every result lookup.
+            drawn.retain(Option::is_some);
             // Text beside tool results is no one's typing, such as a compaction note.
             let results = message.results().next().is_some();
             let delivered =
                 author.filter(|author| author.kind != AuthorKind::User || author.title.is_some());
             for (item_at, item) in content.iter().enumerate() {
                 inside_before(item_at, &mut lines, &mut marks);
-                match item {
+                let block: &dyn Fn() -> RenderContent = match item {
                     UserContent::Text(text) => {
                         if let Some((label, body)) = attached_file(&text.text) {
                             let count = body.lines().count();
@@ -1577,22 +1580,30 @@ fn message_lines(
                             )),
                             None => lines.extend(on_band(user_lines(&text.text), look.theme.user)),
                         }
+                        continue;
                     }
-                    // Drawn under its call already.
-                    UserContent::ToolResult(result)
-                        if drawn.iter().any(|drawn| std::ptr::eq(*drawn, result)) => {}
                     UserContent::ToolResult(result) => {
+                        // Results paired by occurrence were drawn under their calls.
+                        if drawn
+                            .iter()
+                            .flatten()
+                            .any(|prior| std::ptr::eq(*prior, result))
+                        {
+                            continue;
+                        }
                         let style = result_style(result.is_error);
                         let rows = text_rows(&result_text(result), style);
                         lines.extend(on_band(rows, look.theme.tool));
+                        continue;
                     }
-                    other => {
-                        if let Some(block) = RenderContent::of_user(other) {
-                            let view = (id, item_at, block, false);
-                            content_lines(at, view, look, (&mut lines, &mut marks));
-                        }
+                    UserContent::Image(image) => &move || RenderContent::Image(image.clone()),
+                    UserContent::Audio(audio) => &move || RenderContent::Audio(audio.clone()),
+                    UserContent::Video(video) => &move || RenderContent::Video(video.clone()),
+                    UserContent::Document(document) => {
+                        &move || RenderContent::Document(document.clone())
                     }
-                }
+                };
+                media(item_at, block, &mut lines, &mut marks);
             }
             if look.stops.under(id) {
                 let band = if results {
@@ -1619,14 +1630,11 @@ fn message_lines(
                 inside_before(item_at, &mut lines, &mut marks);
                 match item {
                     AssistantContent::Text(text) => {
-                        lines.push(LookLine::default());
-                        let marks =
-                            id.map(|id| look.marks_in(MarkIn::Message { id, block: item_at }));
-                        let marks = marks.unwrap_or_default();
-                        lines.extend(reply_lines(&text.text, &marks, width, look.theme));
+                        let source = id.map(|id| MarkIn::Message { id, block: item_at });
+                        look.reply(&text.text, source, &mut lines);
                     }
                     AssistantContent::Reasoning(reasoning) => {
-                        lines.extend(reasoning_lines(&reasoning.text, width, look.theme));
+                        lines.extend(reasoning_lines(&reasoning.text, look.width, look.theme));
                     }
                     AssistantContent::ToolCall(call) => {
                         let ((index, result), facts) = calls.next().unwrap_or_default();
@@ -1648,13 +1656,16 @@ fn message_lines(
                         };
                         look.call_lines(key, item, call, (&mut lines, &mut marks));
                     }
-                    // A provider item with no meaning here shows nothing.
-                    other => {
-                        if let Some(block) = RenderContent::of_assistant(other) {
-                            let view = (id, item_at, block, true);
-                            content_lines(at, view, look, (&mut lines, &mut marks));
-                        }
+                    AssistantContent::Image(image) => {
+                        media(
+                            item_at,
+                            &|| RenderContent::Image(image.clone()),
+                            &mut lines,
+                            &mut marks,
+                        );
                     }
+                    // A provider item with no meaning here shows nothing.
+                    _ => {}
                 }
             }
             if look.stops.under(id) {
@@ -1668,30 +1679,6 @@ fn message_lines(
         marks.insert(0, (TranscriptItem::Message(id), 0..lines.len()));
     }
     (lines, marks)
-}
-
-/// Draws the content block `block`, the `index`-th of the message `id`
-/// (by `assistant` or not), by its kind's look, and marks its rows when
-/// the message has an id.
-fn content_lines(
-    message: usize,
-    (id, index, block, assistant): (Option<MessageId>, usize, RenderContent, bool),
-    look: &Look<'_>,
-    (lines, marks): (&mut Vec<LookLine>, &mut Vec<(TranscriptItem, Range<usize>)>),
-) {
-    let start = lines.len();
-    let key = RenderKey::Content(message, index);
-    let content = ContentRender {
-        message: id,
-        index,
-        content: block,
-        assistant,
-    };
-    let (drawn, _) = look.renderers.block(key, || RenderInput::Content(content));
-    lines.extend(drawn);
-    if let Some(id) = id {
-        marks.push((TranscriptItem::Content(id, index), start..lines.len()));
-    }
 }
 
 /// Text an agent or a plugin sent, without the header the model reads:

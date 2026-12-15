@@ -54,10 +54,8 @@ pub mod reply {
 
     /// The first choice's `message.annotations`, such as web-search
     /// citations.
-    pub const ANNOTATIONS: ExtraKey<Schema<XiaomiMimoChat>, Vec<Value>> = ExtraKey::new(
-        XiaomiMimoChat(()),
-        &["choices", "0", "message", "annotations"],
-    );
+    pub const ANNOTATIONS: ExtraKey<Schema<XiaomiMimoChat>, Vec<Value>> =
+        Schema::new(XiaomiMimoChat(())).extra(&["choices", "0", "message", "annotations"]);
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Xiaomi MiMo.
     pub const STOP_REASON: ExtraKey<On<XiaomiMimoExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Xiaomi

@@ -115,8 +115,8 @@ pub(crate) fn tool_asked(
 
 /// The directory an agent's relative paths start from: its [`WorkDir`],
 /// else the project's.
-pub(crate) fn cwd_of(work: Option<&WorkDir>, root: &ProjectRoot) -> std::path::PathBuf {
-    work.map_or_else(|| root.0.clone(), |WorkDir(dir)| dir.clone())
+pub(crate) fn cwd_of<'a>(work: Option<&'a WorkDir>, root: &'a ProjectRoot) -> &'a Path {
+    work.map_or(&root.0, |WorkDir(dir)| dir)
 }
 
 /// The call `id`'s update to `status`.
@@ -130,7 +130,7 @@ const NEVER_RAN: &str = "Never ran.";
 
 /// A call's last update: done, or failed when `failed`, with what it
 /// answered.
-pub(crate) fn tool_done(id: &str, failed: bool, output: String) -> acp::ToolCallUpdate {
+pub(crate) fn tool_done(id: String, failed: bool, output: String) -> acp::ToolCallUpdate {
     let status = match failed {
         true => acp::ToolCallStatus::Failed,
         false => acp::ToolCallStatus::Completed,
@@ -141,7 +141,7 @@ pub(crate) fn tool_done(id: &str, failed: bool, output: String) -> acp::ToolCall
         .status(status)
         .content(vec![content])
         .raw_output(Value::String(output));
-    acp::ToolCallUpdate::new(id.to_owned(), fields)
+    acp::ToolCallUpdate::new(id, fields)
 }
 
 /// What a tool result's `content` says, as text: the same for a call live
@@ -200,8 +200,7 @@ pub(crate) fn replay(
                             waiting.get_mut(&result.call).and_then(VecDeque::pop_front)
                             && let Some(slot) = updates.get_mut(at)
                         {
-                            let done =
-                                tool_done(&id, result.is_error, tool_output(&result.content));
+                            let done = tool_done(id, result.is_error, tool_output(&result.content));
                             *slot = Some(acp::SessionUpdate::ToolCallUpdate(done));
                         }
                         None
@@ -237,7 +236,7 @@ pub(crate) fn replay(
                         let announced = tool_call(call, id.clone(), cwd, workspace);
                         updates.push(Some(acp::SessionUpdate::ToolCall(announced)));
                         if reply.stop.as_ref().is_some_and(StopReason::is_failure) {
-                            let done = tool_done(&id, true, NEVER_RAN.to_owned());
+                            let done = tool_done(id, true, NEVER_RAN.to_owned());
                             acp::SessionUpdate::ToolCallUpdate(done)
                         } else {
                             // Reserve the result beside this call, in FIFO order
@@ -344,13 +343,13 @@ pub(crate) fn prompt(blocks: &[acp::ContentBlock]) -> Result<Vec<MessagePart>, R
                     MessagePart::Text(fenced(&text.uri, &text.text))
                 }
                 acp::EmbeddedResourceResource::BlobResourceContents(blob) => {
-                    let mime = blob.mime_type.clone().unwrap_or_default();
-                    match text_blob(&blob.blob, &mime) {
+                    let mime = blob.mime_type.as_deref().unwrap_or_default();
+                    match text_blob(&blob.blob, mime) {
                         Some(text) => MessagePart::Text(fenced(&blob.uri, &text)),
                         None if mime.starts_with("image/") => {
-                            attachment(&blob.blob, &mime, &blob.uri)?
+                            attachment(&blob.blob, mime, &blob.uri)?
                         }
-                        None => return Err(Refused::Binary(blob.uri.clone(), mime)),
+                        None => return Err(Refused::Binary(blob.uri.clone(), mime.to_owned())),
                     }
                 }
                 _ => return Err(Refused::Kind("resource of this kind")),

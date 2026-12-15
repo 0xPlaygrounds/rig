@@ -30,6 +30,56 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[tokio::test]
+async fn text_observation_is_lazy_and_a_visible_prefix_is_not_success() {
+    let model = Model::from_stream_turns([
+        vec![
+            MockStreamEvent::text("part"),
+            MockStreamEvent::error("offline"),
+        ],
+        vec![
+            MockStreamEvent::text("ok"),
+            MockStreamEvent::final_response_with_total_tokens(9),
+        ],
+    ]);
+    let agent = AgentBuilder::new(model.clone()).build();
+    let store = rig_memory::MemoryStore::default();
+    let ask = |prompt: &'static str| {
+        agent
+            .prompt(prompt)
+            .memory(store.clone())
+            .conversation("desk")
+    };
+    let mut seen = String::new();
+    let failed = ask("first").stream_text(|s| seen.push_str(s));
+    assert_eq!(model.request_count(), 0);
+    assert!(failed.await.is_err());
+    assert_eq!(seen, "part");
+    let reply = ask("second")
+        .stream_text(|s| seen.push_str(s))
+        .await
+        .expect("reply");
+    assert_eq!(seen, "partok");
+    assert_eq!(reply.output(), "ok");
+    assert_eq!(reply.usage.total_tokens, Some(9));
+    let requests = model.requests();
+    let request = requests.last().expect("second call");
+    assert!(
+        request
+            .chat_history
+            .iter()
+            .map(AsRef::as_ref)
+            .eq([&Message::user("second")])
+    );
+    assert_eq!(
+        rig_memory::load(&store, "desk")
+            .expect("saved")
+            .messages()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn stream_to_stdout_returns_the_final_response() {
     let model = Model::from_stream_turns([[
         MockStreamEvent::text("done"),

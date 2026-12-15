@@ -126,7 +126,6 @@ impl EffectLogReplayer {
         // `key`'s records in the recorder's observed serve order. An ID may
         // be reserved by a dispatch future long before that future is polled.
         let mut records = log.iter().filter(|record| &record.key == key).peekable();
-        let first = records.peek().copied();
         // A replayer supplies recorded data beneath the application's layers.
         // Preserve the recorded family (including model identity/capabilities),
         // but let the caller reapply executable middleware.
@@ -138,7 +137,7 @@ impl EffectLogReplayer {
         {
             installed.family.clone()
         } else {
-            describe(key, first.map(|record| &record.kind), log)?
+            describe(key, records.peek().map(|record| &record.kind), log)?
         };
         let mut stream_errors = BTreeMap::new();
         let records = records.inspect(|record| {
@@ -195,11 +194,12 @@ impl EffectLogReplayer {
         self
     }
 
-    fn refuse(&self, report: ErrorReport) -> ErrorReport {
+    fn diverged(&self, what: String) -> Reply {
+        let report = ErrorReport::new(ErrorKind::Divergence, what);
         if let Some(refusals) = &self.refusals {
             refusals.report(&report);
         }
-        report
+        Reply::Outcome(Err(report))
     }
 
     /// Build replayers in record first-appearance order, followed by missing keys
@@ -579,21 +579,17 @@ impl Serve for EffectLogReplayer {
                 format!("as {}, and the log has no record of that id", dispatch.id())
             }),
         };
-        let diverged = |what: String| {
-            let report = ErrorReport::new(ErrorKind::Divergence, what);
-            Reply::Outcome(Err(self.refuse(report)))
-        };
         let record = match next {
             Ok(record) => record,
             Err(missing) => {
                 let (key, kind) = (self.key(), kind.name());
-                return diverged(format!(
+                return self.diverged(format!(
                     "replay divergence: `{key}` received a `{kind}` dispatch {missing}"
                 ));
             }
         };
         if let Some(what) = Incoming::new(self.check, &kind).divergence(&record.kind) {
-            return diverged(format!(
+            return self.diverged(format!(
                 "replay divergence: `{}` recorded {} ({}) but received {}: {what}",
                 self.key(),
                 record.kind.name(),
@@ -603,7 +599,7 @@ impl Serve for EffectLogReplayer {
         }
         if let Some(output) = record.published {
             let Some(published) = dispatch.scope::<rig_core::tool::PublishedContext>() else {
-                return diverged("replay requires a tool-result publication slot".to_owned());
+                return self.diverged("replay requires a tool-result publication slot".to_owned());
             };
             let context = dispatch
                 .scope::<rig_core::tool::ToolContext>()

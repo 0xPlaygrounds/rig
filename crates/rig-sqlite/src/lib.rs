@@ -17,7 +17,8 @@ use rig_core::vector_store::request::{
     FilterError, SearchFilter, SqlCondition, VectorSearchRequest,
 };
 use rig_core::vector_store::{
-    InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError, VectorStoreIndex,
+    Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
+    VectorSearchResult, VectorStoreError,
 };
 use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use rusqlite::OptionalExtension;
@@ -1887,50 +1888,34 @@ impl DecodedColumn {
             affinity,
         }
     }
-}
 
-#[cfg(test)]
-fn sqlite_column_value_to_json(
-    index: usize,
-    column: &Column,
-    value: ValueRef<'_>,
-) -> rusqlite::Result<serde_json::Value> {
-    let is_json = sqlite_column_declares_json(column.col_type);
-    let affinity = if is_json {
-        SqliteColumnAffinity::Text
-    } else {
-        SqliteColumnAffinity::from_column_type(column.col_type)
-    };
-    sqlite_column_value_to_json_precomputed(index, column, is_json, affinity, value)
-}
-
-fn sqlite_column_value_to_json_precomputed(
-    index: usize,
-    column: &Column,
-    is_json: bool,
-    column_affinity: SqliteColumnAffinity,
-    value: ValueRef<'_>,
-) -> rusqlite::Result<serde_json::Value> {
-    let invalid = |message| sqlite_column_value_error(index, value.data_type(), column, message);
-    match value {
-        ValueRef::Null => Ok(serde_json::Value::Null),
-        ValueRef::Integer(n @ (0 | 1)) if column_affinity == SqliteColumnAffinity::Boolean => {
-            Ok(serde_json::Value::Bool(n == 1))
+    fn decode(&self, index: usize, value: ValueRef<'_>) -> rusqlite::Result<serde_json::Value> {
+        let invalid =
+            |message| sqlite_column_value_error(index, value.data_type(), &self.column, message);
+        match value {
+            ValueRef::Null => Ok(serde_json::Value::Null),
+            ValueRef::Integer(n @ (0 | 1)) if self.affinity == SqliteColumnAffinity::Boolean => {
+                Ok(serde_json::Value::Bool(n == 1))
+            }
+            _ if self.affinity == SqliteColumnAffinity::Boolean => Err(invalid(
+                "stored SQLite boolean value must be 0 or 1".to_string(),
+            )),
+            ValueRef::Integer(n) => Ok(serde_json::Value::Number(n.into())),
+            ValueRef::Real(n) => serde_json::Number::from_f64(n)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| invalid("non-finite float value".to_string())),
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) if self.is_json => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| invalid(format!("invalid UTF-8 JSON text: {e}")))?;
+                serde_json::from_str(text).map_err(|e| invalid(format!("invalid JSON text: {e}")))
+            }
+            ValueRef::Text(bytes) => {
+                sqlite_text(index, &self.column, bytes).map(serde_json::Value::String)
+            }
+            ValueRef::Blob(bytes) => {
+                serde_json::to_value(bytes).map_err(|e| invalid(e.to_string()))
+            }
         }
-        _ if column_affinity == SqliteColumnAffinity::Boolean => Err(invalid(
-            "stored SQLite boolean value must be 0 or 1".to_string(),
-        )),
-        ValueRef::Integer(n) => Ok(serde_json::Value::Number(n.into())),
-        ValueRef::Real(n) => serde_json::Number::from_f64(n)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| invalid("non-finite float value".to_string())),
-        ValueRef::Text(bytes) | ValueRef::Blob(bytes) if is_json => {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|e| invalid(format!("invalid UTF-8 JSON text: {e}")))?;
-            serde_json::from_str(text).map_err(|e| invalid(format!("invalid JSON text: {e}")))
-        }
-        ValueRef::Text(bytes) => sqlite_text(index, column, bytes).map(serde_json::Value::String),
-        ValueRef::Blob(bytes) => serde_json::to_value(bytes).map_err(|e| invalid(e.to_string())),
     }
 }
 
@@ -1961,20 +1946,32 @@ fn sqlite_id_value_to_string(index: usize, value: ValueRef<'_>) -> rusqlite::Res
     }
 }
 
-impl<T: SqliteVectorStoreTable> VectorStoreIndex for SqliteVectorIndex<T> {
+impl<T: SqliteVectorStoreTable> ProjectedIndex for SqliteVectorIndex<T> {
     type Filter = SqliteSearchFilter;
 
-    async fn top_n<D>(
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<SqliteSearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<D>>, VectorStoreError>
-    where
-        D: serde::de::DeserializeOwned,
-    {
-        tracing::debug!("Finding top {} matches for query", req.samples() as usize);
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        tracing::debug!("Finding top {} matches for query", req.samples());
         if req.samples() == 0 {
             return Ok(Vec::new());
         }
+        let documents = match P::COLUMNS {
+            Columns::Ids(ids) => {
+                let rows = self
+                    .search_rows(&req, "d.id".to_string(), |row| {
+                        Ok(VectorSearchIdResult::new(
+                            row.get(1)?,
+                            sqlite_id_value_to_string(0, row.get_ref(0)?)?,
+                        ))
+                    })
+                    .await?;
+                debug!("Found {} matching document IDs", rows.len());
+                return Ok(ids(rows));
+            }
+            Columns::Documents(documents) => documents,
+        };
 
         let columns: Vec<DecodedColumn> = T::schema()
             .into_iter()
@@ -1999,13 +1996,7 @@ impl<T: SqliteVectorStoreTable> VectorStoreIndex for SqliteVectorIndex<T> {
             .search_rows(&req, outer_select_cols, move |row| {
                 let mut map = serde_json::Map::with_capacity(columns.len());
                 for (i, decoded) in columns.iter().enumerate() {
-                    let value = sqlite_column_value_to_json_precomputed(
-                        i,
-                        &decoded.column,
-                        decoded.is_json,
-                        decoded.affinity,
-                        row.get_ref(i)?,
-                    )?;
+                    let value = decoded.decode(i, row.get_ref(i)?)?;
                     map.insert(decoded.column.name.to_string(), value);
                 }
                 let score: f64 = row.get(columns.len())?;
@@ -2018,14 +2009,8 @@ impl<T: SqliteVectorStoreTable> VectorStoreIndex for SqliteVectorIndex<T> {
         debug!("Found {} potential matches", rows.len());
         let mut top_n = Vec::with_capacity(rows.len());
         for (id, doc_value, score) in rows {
-            match rig_core::json_utils::from_value::<D>(&doc_value) {
-                Ok(doc) => {
-                    top_n.push(VectorSearchResult {
-                        score,
-                        id,
-                        document: doc,
-                    });
-                }
+            match rig_core::json_utils::from_value(&doc_value) {
+                Ok(doc) => top_n.push(VectorSearchResult::new(score, id, doc)),
                 Err(e) => {
                     debug!("Failed to deserialize document {}: {}", id, e);
                     continue;
@@ -2034,32 +2019,7 @@ impl<T: SqliteVectorStoreTable> VectorStoreIndex for SqliteVectorIndex<T> {
         }
 
         debug!("Returning {} matches", top_n.len());
-        Ok(top_n)
-    }
-
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<SqliteSearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        tracing::debug!(
-            "Finding top {} document IDs for query",
-            req.samples() as usize
-        );
-        if req.samples() == 0 {
-            return Ok(Vec::new());
-        }
-
-        let results = self
-            .search_rows(&req, "d.id".to_string(), |row| {
-                Ok(VectorSearchIdResult {
-                    score: row.get::<_, f64>(1)?,
-                    id: sqlite_id_value_to_string(0, row.get_ref(0)?)?,
-                })
-            })
-            .await?;
-
-        debug!("Found {} matching document IDs", results.len());
-        Ok(results)
+        Ok(documents(top_n))
     }
 }
 

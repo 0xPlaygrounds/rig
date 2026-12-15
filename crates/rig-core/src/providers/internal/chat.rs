@@ -1,12 +1,25 @@
-//! Native chat requests with separate tool messages and nested function calls.
+//! Shared native chat conversions for history, tool calls and usage.
 
 use serde_json::{Map, Value, json};
 
 use super::wire_ids::WireIds;
-use crate::completion::{CompletionRequest, ReplayTarget, ToolDefinition};
-use crate::error::EncodeError;
-use crate::message::{AssistantMessage, Message, ToolCall, ToolResult, UserContent};
+use crate::completion::{CompletionRequest, ReplayTarget, ToolDefinition, Usage, token_sum};
+use crate::error::{EncodeError, ProviderError};
+use crate::json_utils::Lenient;
+use crate::message::{AssistantMessage, Message, ToolCall, ToolName, ToolResult, UserContent};
+use crate::operation::{Block, CallFragment, Completion};
+use crate::wire::Out;
 use crate::wire::document::slot;
+
+/// Optional lists are omitted rather than sent empty.
+pub(crate) fn nonempty(items: Vec<Value>) -> Option<Value> {
+    (!items.is_empty()).then_some(Value::Array(items))
+}
+
+/// A tagged text part. Move serialized tool output directly into the block.
+pub(crate) fn text(text: impl Into<String>) -> Value {
+    super::object! {"type": "text", "text": Value::String(text.into())}
+}
 
 /// Spell calls and results together. Each result splits its user turn at
 /// that position, never emitting an empty user message on either side.
@@ -71,4 +84,45 @@ pub(crate) fn call_item(
         function.insert("arguments".to_owned(), arguments);
     }
     Value::Object(item)
+}
+
+/// Move a reply's blocks into the decoder without cloning their replay items.
+pub(crate) fn take_array(message: &mut Value, key: &str) -> std::vec::IntoIter<Value> {
+    match message.get_mut(key) {
+        Some(Value::Array(items)) => std::mem::take(items).into_iter(),
+        _ => Default::default(),
+    }
+}
+
+/// A named call keeps its complete item. Leave a nameless fragment for
+/// the writer to drop with a warning, without allocating a call id.
+pub(crate) fn open_call(
+    out: &mut Out<'_, Completion>,
+    index: usize,
+    item: Value,
+    name: impl FnOnce(&Value) -> Option<&str>,
+) -> Result<(), ProviderError> {
+    let id = item.str("id").unwrap_or_default();
+    match ToolName::new(name(&item).unwrap_or_default()) {
+        Ok(name) => {
+            let id = out.call_id(id);
+            out.open(index, Block::Call { id, name }, item)
+        }
+        Err(_) => out.fragment(
+            Some(index),
+            CallFragment {
+                id: Some(id),
+                ..CallFragment::default()
+            },
+        ),
+    }
+}
+
+/// A derived total exists only when both inclusive counts are known.
+pub(crate) fn with_total(mut usage: Usage) -> Result<Usage, ProviderError> {
+    usage.total_tokens = match (usage.input_tokens, usage.output_tokens) {
+        (Some(input), Some(output)) => Some(token_sum([input, output])?),
+        _ => None,
+    };
+    Ok(usage)
 }

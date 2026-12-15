@@ -10,8 +10,8 @@
         clippy::unreachable
     )
 )]
-//! Rig's classic agent runtime: builders, serializable run state, hooks, tools,
-//! and typed extraction.
+//! Direct model conversations and Rig's classic agent runtime. Import [`ModelExt`]
+//! for one-shot answers, caller-owned chat and explicit tool grants.
 //!
 //! Portable contracts live in `rig_core`; recording accepts
 //! [`rig_core::serve::Recorder`], with concrete replay adapters in `rig-cassette`.
@@ -46,7 +46,8 @@ pub mod tool;
 
 pub use agent::TypedPromptResponse;
 pub use agent::{
-    Agent, AgentBuilder, AgentHook, AgentRun, HookAction, HookContext, ModelRef, ModelSelection,
+    Agent, AgentBuilder, AgentHook, AgentRun, Chat, ChatReply, HookAction, HookContext, ModelExt,
+    ModelRef, ModelSelection,
 };
 
 #[cfg(feature = "derive")]

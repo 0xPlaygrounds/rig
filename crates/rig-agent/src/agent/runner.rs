@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use futures::TryFutureExt;
 use tracing_futures::Instrument;
 
 use super::{AgentBuilder, completion::Agent, hook::HookContext, telemetry::acquire_agent_span};
@@ -83,20 +84,6 @@ impl AgentBuilder<Running> {
                 output: (),
             },
         }
-    }
-
-    /// Configure the synthetic tool used by an internal Tool-output flow.
-    pub(crate) fn output_tool(
-        mut self,
-        name: impl Into<String>,
-        description: impl Into<String>,
-        augment_preamble: bool,
-    ) -> Self {
-        let spec = self.config.spec_mut();
-        spec.output_tool_name = Some(name.into());
-        spec.output_tool_description = Some(description.into());
-        spec.augment_output_preamble = augment_preamble;
-        self
     }
 
     /// Set the policy for invalid tool calls that no hook resolves. A resumed
@@ -353,8 +340,9 @@ impl AgentBuilder<Running> {
         // Like `stream()`: the run belongs to the span it was started in,
         // not to whichever task first polls the future.
         let ambient = tracing::Span::current();
-        let run_under = ambient.clone();
-        async move { self.run_under(run_under).await.map_err(|(err, _)| err) }.instrument(ambient)
+        self.run_under(ambient.clone(), None)
+            .map_err(|(err, _)| err)
+            .instrument(ambient)
     }
 }
 

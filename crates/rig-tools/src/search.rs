@@ -205,9 +205,7 @@ impl Tool for Search {
     }
 
     fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations::default()
-            .with_read_only(true)
-            .with_open_world(false)
+        crate::reading()
     }
 
     fn footprint(&self, args: &SearchArgs) -> Touches {
@@ -250,8 +248,7 @@ impl Tool for Search {
             context.insert_result(FilesRead(found.files.clone()))?;
         }
         let text = render(&found);
-        context.insert_result(SearchHits(found))?;
-        Ok(text)
+        crate::publish(context, text, SearchHits(found), None)
     }
 }
 

@@ -1,6 +1,7 @@
 //! The Responses reassembler: a streamed reply's `raw` is the `Response`
 //! object a unary reply's body is.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
@@ -69,12 +70,9 @@ impl Response {
                 keep(&mut self.beside, key, value);
             }
         }
-        let mut response = frame
-            .get("response")
-            .filter(|response| response.is_object())
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        self.terminal = super::normalize(kind, &mut response);
+        let (response, terminal) =
+            super::normalized(kind, frame.get("response").map(Cow::Borrowed));
+        self.terminal = terminal;
         self.response = Some(response);
     }
 }
@@ -105,21 +103,15 @@ impl Reassemble<ResponsesEvent> for Response {
         }) else {
             return Value::Null;
         };
-        if let Some(fields) = response.as_object_mut() {
-            for (key, value) in self.beside {
-                fields.entry(key).or_insert(value);
-            }
+        let Some(fields) = response.as_object_mut() else {
+            return response;
+        };
+        for (key, value) in self.beside {
+            fields.entry(key).or_insert(value);
         }
-        if let Some(fields) = response.as_object_mut()
-            && fields
-                .get("output")
-                .is_none_or(|output| output.as_array().is_none_or(Vec::is_empty))
-            && !self.items.is_empty()
-        {
-            fields.insert(
-                "output".to_owned(),
-                Value::Array(self.items.into_values().collect()),
-            );
+        if !self.items.is_empty() && response.arr("output").is_empty() {
+            let output = Value::Array(self.items.into_values().collect());
+            super::super::set(&mut response, "output", output);
         }
         response
     }

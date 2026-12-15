@@ -159,19 +159,22 @@ impl Open {
         };
         Some(match self {
             Self::Text { text, citations } if citations.is_empty() => {
-                return raw.then(|| json!({ "text": text }));
+                return raw.then(|| field("text", text));
             }
             Self::Text { text, citations } => whole.cloned().unwrap_or_else(|| {
-                json!({ "citationsContent": {
-                    "content": [{ "text": text }], "citations": citations,
-                } })
+                let content = vec![field("text", text)];
+                let fields = crate::request::object([
+                    ("content", Value::Array(content)),
+                    ("citations", Value::Array(citations)),
+                ]);
+                field("citationsContent", fields)
             }),
             Self::Reasoning {
                 redacted: Some(chunks),
                 ..
             } if !raw || !chunks.is_empty() => whole.cloned().unwrap_or_else(|| {
                 let redacted = joined(&chunks, projection);
-                json!({ "reasoningContent": { "redactedContent": redacted } })
+                field("reasoningContent", field("redactedContent", redacted))
             }),
             Self::Reasoning {
                 text, signature, ..
@@ -182,12 +185,11 @@ impl Open {
                 if let Some(block) = whole {
                     return Some(block.clone());
                 }
-                let mut reasoning = Map::new();
-                reasoning.insert("text".to_owned(), Value::String(text));
-                if let Some(signature) = signature {
-                    reasoning.insert("signature".to_owned(), Value::String(signature));
-                }
-                json!({ "reasoningContent": { "reasoningText": reasoning } })
+                let reasoning = crate::request::object([
+                    ("text", text.into()),
+                    ("signature", signature.into()),
+                ]);
+                field("reasoningContent", field("reasoningText", reasoning))
             }
             Self::Call {
                 hosted,
@@ -204,25 +206,25 @@ impl Open {
                     return None;
                 };
                 fields.insert("input".to_owned(), input);
-                json!({ "toolUse": fields })
+                field("toolUse", fields)
             }
             Self::RawResult {
                 mut fields,
                 content,
             } => {
                 fields.insert("content".to_owned(), Value::Array(content));
-                json!({ "toolResult": fields })
+                field("toolResult", fields)
             }
             Self::RawImage { mut fields, chunks } => {
                 if !chunks.is_empty() {
                     fields.insert(
                         "source".to_owned(),
-                        json!({ "bytes": joined(&chunks, projection) }),
+                        field("bytes", joined(&chunks, projection)),
                     );
                 }
-                json!({ "image": fields })
+                field("image", fields)
             }
-            Self::Other { kind, fields } => json!({ kind: fields }),
+            Self::Other { kind, fields } => field(kind, fields),
             Self::Image | Self::Opaque => return None,
         })
     }
@@ -233,6 +235,11 @@ impl Open {
 pub struct StreamState {
     open: BTreeMap<usize, Open>,
     reason: Option<String>,
+}
+
+/// Wrap an assembled field without serializing its subtree again.
+fn field(key: impl Into<String>, value: impl Into<Value>) -> Value {
+    Value::Object(Map::from_iter([(key.into(), value.into())]))
 }
 
 /// The one key of a Converse union and its value.
@@ -246,38 +253,6 @@ fn image_bytes(body: &Value) -> Option<&str> {
 }
 
 impl StreamState {
-    /// Write one event in delivery order; the reply's end at `metadata`.
-    fn event(
-        &mut self,
-        event: &Value,
-        out: &mut Out<'_, Completion>,
-    ) -> Result<Option<Finish>, ProviderError> {
-        let Some((kind, payload)) = member(event) else {
-            return Ok(None);
-        };
-        let index = payload
-            .u64("contentBlockIndex")
-            .and_then(|index| usize::try_from(index).ok())
-            .unwrap_or(0);
-        let part = |key| payload.get(key).unwrap_or(&Value::Null);
-        match kind {
-            "contentBlockStart" => self.start(out, index, part("start"))?,
-            "contentBlockDelta" => {
-                if let Some((kind, body)) = member(part("delta")) {
-                    self.delta(out, index, kind, body)?;
-                }
-            }
-            "contentBlockStop" => self.stop(out, index, None)?,
-            "messageStop" => self.reason = payload.str("stopReason").map(str::to_owned),
-            // The writer closes every block still open as incomplete.
-            "metadata" => return Ok(Some(finish(payload.get("usage"), self.reason.as_deref()))),
-            "messageStart" => {}
-            kind if kind.ends_with("Exception") => return Err(errors::exception(kind, payload)),
-            kind => skip(kind),
-        }
-        Ok(None)
-    }
-
     /// Converse starts tool-use, tool-result and image blocks, and any
     /// block it adds later.
     fn start(
@@ -397,9 +372,7 @@ impl StreamState {
             ("toolResult", Open::Opaque) => {
                 return out.edit(index, |item| {
                     if let Some(at) = item.get_mut("toolResult") {
-                        let mut merged = Map::with_capacity(1);
-                        merged.insert("content".to_owned(), body.clone());
-                        merge(at, &merged);
+                        merge(at, &Map::from_iter([("content".to_owned(), body.clone())]));
                     }
                 });
             }
@@ -466,13 +439,9 @@ impl StreamState {
                     let input = start
                         .as_object_mut()
                         .and_then(|fields| remove_preserving_order(fields, "input"));
-                    self.start(&mut out, index, &json!({"toolUse": start}))?;
-                    self.delta(
-                        &mut out,
-                        index,
-                        kind,
-                        &json!({"input": input.as_ref().map(Value::to_string)}),
-                    )?;
+                    self.start(&mut out, index, &field("toolUse", start))?;
+                    let input = input.as_ref().map(Value::to_string);
+                    self.delta(&mut out, index, kind, &field("input", input))?;
                 }
                 _ => {
                     // Opaque blocks already have their complete item.
@@ -548,13 +517,10 @@ fn citation_of(citation: &Value) -> Option<WireCitation> {
 
 /// The image type a Converse image `format` names.
 fn media_type(format: Option<&str>) -> Option<ImageMediaType> {
-    match format? {
-        "gif" => Some(ImageMediaType::GIF),
-        "jpeg" => Some(ImageMediaType::JPEG),
-        "png" => Some(ImageMediaType::PNG),
-        "webp" => Some(ImageMediaType::WEBP),
-        _ => None,
-    }
+    let format = format?;
+    crate::request::IMAGE_FORMATS
+        .into_iter()
+        .find_map(|(key, media)| (key == format).then_some(media))
 }
 
 /// Warns from inside the reply's step: rig-core gives a decoder outside it
@@ -612,10 +578,33 @@ impl rig_core::wire::Decoder<Completion, ConverseFrame> for StreamState {
             ConverseFrame::Whole(document) => return self.whole(&document, out),
             ConverseFrame::Event(event) => event,
         };
-        let Some(end) = self.event(&event, &mut out)? else {
+        let Some((kind, payload)) = member(&event) else {
             return Ok(Flow::More);
         };
-        Ok(out.end(end))
+        let index = payload
+            .u64("contentBlockIndex")
+            .and_then(|index| usize::try_from(index).ok())
+            .unwrap_or(0);
+        match kind {
+            "contentBlockStart" => {
+                if let Some(start) = payload.get("start") {
+                    self.start(&mut out, index, start)?;
+                }
+            }
+            "contentBlockDelta" => {
+                if let Some((kind, body)) = payload.get("delta").and_then(member) {
+                    self.delta(&mut out, index, kind, body)?;
+                }
+            }
+            "contentBlockStop" => self.stop(&mut out, index, None)?,
+            "messageStop" => self.reason = payload.str("stopReason").map(str::to_owned),
+            // The writer closes every block still open as incomplete.
+            "metadata" => return Ok(out.end(finish(payload.get("usage"), self.reason.as_deref()))),
+            "messageStart" => {}
+            kind if kind.ends_with("Exception") => return Err(errors::exception(kind, payload)),
+            kind => skip(kind),
+        }
+        Ok(Flow::More)
     }
 }
 

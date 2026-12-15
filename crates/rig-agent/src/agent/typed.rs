@@ -1,5 +1,5 @@
 //! Typed run outputs with optional retries for execution or deserialization failures.
-//! Native prompting parses final text; extractors require an output-tool call.
+//! Only attempts that decode successfully can be saved to conversation memory.
 //!
 //! ```no_run
 //! # async fn example(agent: rig_agent::Agent) -> Result<(), rig_agent::completion::StructuredOutputError> {
@@ -19,11 +19,11 @@ use rig_core::structured_output;
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use tracing_futures::Instrument;
 
-use super::{Agent, AgentBuilder, Running};
+use super::{Agent, AgentBuilder, Running, engine::Accept};
 use crate::{
     completion::{Message, StructuredOutputError, Usage},
+    run::OutputMode,
     run::response::{CompletionCall, PromptResponse},
-    run::{OutputMode, spec::UnhandledInvalidToolCall},
 };
 
 /// A typed run's response: the deserialized value plus the accepted attempt's
@@ -50,6 +50,17 @@ pub struct TypedPromptResponse<T> {
     pub messages: Vec<Message>,
 }
 
+impl PromptResponse {
+    pub(super) fn with_output<T>(self, output: T) -> TypedPromptResponse<T> {
+        TypedPromptResponse {
+            output,
+            usage: self.usage,
+            completion_calls: self.completion_calls,
+            messages: self.messages,
+        }
+    }
+}
+
 impl<T> TypedPromptResponse<T> {
     /// Returns successfully completed completion requests made by this agent run.
     ///
@@ -65,14 +76,27 @@ impl<T> TypedPromptResponse<T> {
     }
 }
 
-/// How a typed run recovers `T` from the accepted [`PromptResponse`].
+/// How a typed run recovers `T` from the final [`PromptResponse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputSource {
     /// Parse the model's final text; tolerate prose or fences around the JSON.
     Native,
-    /// The value is the arguments of the run's output tool call; the model not
-    /// calling it is an empty response.
+    /// Prefer output-tool arguments, accepting whole JSON text as a fallback.
     OutputTool,
+}
+
+/// Keep the decoded value or its diagnostic with the caller while the engine settles.
+struct Reader<T> {
+    source: OutputSource,
+    output: Option<Result<T, StructuredOutputError>>,
+}
+
+impl<T: DeserializeOwned + WasmCompatSend> Accept for Reader<T> {
+    fn accept(&mut self, response: &PromptResponse) -> bool {
+        self.output
+            .insert(recover_output(response, self.source))
+            .is_ok()
+    }
 }
 
 /// The typed-output state of an `AgentBuilder<Running>`: how `T` is recovered from the
@@ -105,14 +129,8 @@ where
         Self::from_runner(runner, OutputSource::Native)
     }
 
-    /// An output-tool typed run over an already configured runner: the value
-    /// is the arguments of the run's output tool call. Unhandled invalid tool
-    /// calls are ignored rather than failing the run.
     pub(crate) fn output_tool(runner: AgentBuilder<Running>) -> Self {
-        Self::from_runner(
-            runner.unhandled_invalid_tool_call(UnhandledInvalidToolCall::Ignore),
-            OutputSource::OutputTool,
-        )
+        Self::from_runner(runner, OutputSource::OutputTool)
     }
 
     fn from_runner(runner: AgentBuilder<Running>, source: OutputSource) -> Self {
@@ -126,7 +144,9 @@ where
 
     /// Retry a failed attempt up to `retries` more times. An attempt fails when
     /// the run errors, produces no output, or produces output that does not
-    /// parse as `T`. Usage accumulates across attempts.
+    /// parse as `T`. Usage accumulates across attempts. A decoding failure
+    /// settles as an error without saving to memory. Retrying does not undo
+    /// earlier tool effects.
     pub fn retries(mut self, retries: usize) -> Self {
         self.stage.output.retries = retries;
         self
@@ -136,24 +156,24 @@ where
         self,
         ambient: tracing::Span,
     ) -> Result<TypedPromptResponse<T>, StructuredOutputError> {
-        let (
-            mut runner,
-            TypedOutput {
-                source, retries, ..
-            },
-        ) = self.replace_output(());
+        let (mut runner, output) = self.replace_output(());
+        let retries = output.retries;
         let mut usage = Usage::default();
         let mut attempt = 0;
 
         loop {
             if retries > 0 {
                 tracing::debug!(
-                    "Attempting to extract structured output. Retries left: {}",
-                    retries - attempt
+                    remaining = retries - attempt,
+                    "Extracting structured output"
                 );
             }
             let next = (attempt < retries).then(|| runner.clone());
-            let result = runner.run_under(ambient.clone()).await;
+            let mut reader = Reader {
+                source: output.source,
+                output: None,
+            };
+            let result = runner.run_under(ambient.clone(), Some(&mut reader)).await;
             let attempt_usage = match &result {
                 Ok(response) => response.usage,
                 Err((_, usage)) => *usage,
@@ -162,75 +182,55 @@ where
             if attempt_usage != Usage::default() {
                 usage += attempt_usage;
             }
-            let outcome = match result {
-                Ok(response) => {
-                    recover_output(&response, source).map(|output| TypedPromptResponse {
-                        output,
-                        usage,
-                        completion_calls: response.completion_calls,
-                        messages: response.messages,
-                    })
+            let error = match (reader.output, result) {
+                (Some(Err(error)), _) => error,
+                (_, Err((err, _))) => err.into(),
+                (None, Ok(_)) => StructuredOutputError::EmptyResponse,
+                (Some(Ok(output)), Ok(mut response)) => {
+                    response.usage = usage;
+                    return Ok(response.with_output(output));
                 }
-                Err((err, _)) => Err(StructuredOutputError::Prompt(err)),
             };
-            match (outcome, next) {
-                (Err(err), Some(next)) => {
-                    tracing::warn!(
-                        "Attempt {attempt} to extract structured output failed: {err:?}. Retrying..."
-                    );
-                    runner = next;
-                    attempt += 1;
-                }
-                (outcome, _) => return outcome,
-            }
+            let Some(next) = next else { return Err(error) };
+            tracing::warn!(attempt, "Retrying failed structured output attempt");
+            runner = next;
+            attempt += 1;
         }
     }
 }
 
-/// Recover `T` from an accepted response according to the run's output mode.
+/// Recover `T` before accepting a response.
 fn recover_output<T: DeserializeOwned>(
     response: &PromptResponse,
     source: OutputSource,
 ) -> Result<T, StructuredOutputError> {
     let output = response.output();
-    match source {
-        OutputSource::Native => {
-            if output.is_empty() {
-                return Err(StructuredOutputError::EmptyResponse);
-            }
-            structured_output::json_in_text(&output)
-                .map_err(|error| deserialization_error(&output, error))
-        }
-        OutputSource::OutputTool => {
-            // A whole JSON answer is the run's output too: the protocol accepts
-            // schema-valid text, and a model that rejects forced tool choice
-            // answers in native structured output instead of calling the tool.
-            match response.output_tool_calls() {
-                0 => serde_json::from_str(output.trim()).map_err(|_| {
-                    tracing::warn!(
-                        "The submit tool was not called. If this happens more than once, please ensure the model you are using is powerful enough to reliably call tools."
-                    );
-                    StructuredOutputError::EmptyResponse
-                }),
-                submissions => {
-                    if submissions > 1 {
-                        tracing::warn!(
-                            "Multiple submit calls detected, using the first one. Providers / agents should only ensure one submit call."
-                        );
-                    }
-                    serde_json::from_str(&output)
-                        .map_err(|error| deserialization_error(&output, error))
-                }
-            }
-        }
+    match (source, response.output_tool_calls()) {
+        (OutputSource::Native, _) => return decode_native(output),
+        // A provider that rejects forced tool choice may answer with whole JSON instead.
+        (OutputSource::OutputTool, 0) => return serde_json::from_str(output.trim()).map_err(|_| {
+            tracing::warn!(
+                "The submit tool was not called. If this happens more than once, please ensure the model you are using is powerful enough to reliably call tools."
+            );
+            StructuredOutputError::EmptyResponse
+        }),
+        (OutputSource::OutputTool, 1) => {}
+        (OutputSource::OutputTool, _) => tracing::warn!(
+            "Multiple submit calls detected, using the first one. Providers / agents should only ensure one submit call."
+        ),
     }
+    serde_json::from_str(&output)
+        .map_err(|error| StructuredOutputError::Deserialization { output, error })
 }
 
-fn deserialization_error(output: &str, error: serde_json::Error) -> StructuredOutputError {
-    StructuredOutputError::Deserialization {
-        output: output.to_string(),
-        error,
+pub(super) fn decode_native<T: DeserializeOwned>(
+    output: String,
+) -> Result<T, StructuredOutputError> {
+    if output.is_empty() {
+        return Err(StructuredOutputError::EmptyResponse);
     }
+    structured_output::json_in_text(&output)
+        .map_err(|error| StructuredOutputError::Deserialization { output, error })
 }
 
 impl<T> IntoFuture for AgentBuilder<Running<TypedOutput<T>>>
@@ -245,7 +245,6 @@ where
         // typed run belongs to the span it was started in, not to the task
         // that first polls it.
         let ambient = tracing::Span::current();
-        let run_under = ambient.clone();
-        Box::pin(self.send(run_under).instrument(ambient))
+        Box::pin(self.send(ambient.clone()).instrument(ambient))
     }
 }

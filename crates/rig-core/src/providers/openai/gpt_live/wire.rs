@@ -25,7 +25,8 @@ use crate::providers::openai::decisions::{
 };
 use crate::providers::openai::encode_audio_format;
 use crate::providers::openai::realtime::{ResponseItem, parse_provider_error};
-use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choice};
+use crate::providers::openai::responses_api::ResponsesToolDefinition;
+use crate::providers::openai::wire::Route;
 
 /// Internal GPT Live–specific session configuration attached to [`super::GptLive`].
 #[derive(Clone, Debug, Default)]
@@ -322,7 +323,8 @@ fn missing_tool<'a>(names: &'a [ToolName], tools: &[ToolDefinition]) -> Option<&
 }
 
 fn encode_backend_choice(choice: &ToolChoice) -> Result<Value, SetupError> {
-    tool_choice(choice.clone())
+    Route::Responses
+        .tool_choice(choice)
         .map_err(|err| SetupError::new("delegation.tool_choice", "invalid", err.to_string()))
 }
 
@@ -830,7 +832,8 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
                 }
             }
         }
-        tool_choice(choice.clone())
+        Route::Responses
+            .tool_choice(choice)
             .map_err(|err| SetupError::new(field, format!("{choice:?}"), err.to_string()).into())
     })?;
     apply_patch(

@@ -122,12 +122,10 @@ impl EffectLog {
     /// Return records from `at` onward with cloned metadata restricted to those
     /// records. An out-of-range position yields an empty tail.
     pub fn tail(&self, at: usize) -> Self {
-        let mut tail = Self {
-            header: self.header.clone(),
-            records: self.records.get(at..).unwrap_or_default().to_vec(),
-        };
-        tail.retain_recorded_errors();
-        tail
+        Self::snapshot(
+            self.header.clone(),
+            self.records.get(at..).unwrap_or_default().to_vec(),
+        )
     }
 
     /// A checkpoint holding `state`, position `at`, the highest id before
@@ -182,12 +180,14 @@ impl EffectLog {
         Err(ErrorReport::new(ErrorKind::Divergence, refusal))
     }
 
-    /// Drop stream errors of effects outside this log's records. Used for
-    /// snapshots and tails of a shared recorder.
-    pub(crate) fn retain_recorded_errors(&mut self) {
-        let ids: std::collections::BTreeSet<_> =
-            self.records.iter().map(|record| record.id).collect();
-        self.header.stream_errors.retain(|id, _| ids.contains(id));
+    /// Keep errors only for records present in this snapshot or tail.
+    pub(super) fn snapshot(mut header: LogHeader, records: Vec<EffectRecord>) -> Self {
+        if !header.stream_errors.is_empty() {
+            let ids: std::collections::BTreeSet<_> =
+                records.iter().map(|record| record.id).collect();
+            header.stream_errors.retain(|id, _| ids.contains(id));
+        }
+        Self { header, records }
     }
 }
 

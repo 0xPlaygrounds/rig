@@ -124,14 +124,14 @@ impl<T> Caching<T>
 where
     T: Transport<GenerateContent>,
 {
-    /// Send one `cachedContents` request through the inner transport. Returns
-    /// the reply's body.
+    /// Drain one `cachedContents` reply. Only a create reads the body.
     async fn resource(
         &self,
         method: http::Method,
         path: &str,
         body: Vec<u8>,
     ) -> Result<String, ProviderError> {
+        let create = method == http::Method::POST;
         let request = self
             .config
             .request(method, path)
@@ -143,7 +143,13 @@ where
         let mut frames = self.inner.send(request, exchange).await?.frames;
         let mut body = String::new();
         while let Some(frame) = frames.next_frame().await {
-            body.push_str(&frame?.as_str());
+            let frame = frame?;
+            if create {
+                match frame {
+                    WireFrame::Text(text) if body.is_empty() => body = text,
+                    frame => body.push_str(&frame.as_str()),
+                }
+            }
         }
         Ok(body)
     }
@@ -280,11 +286,12 @@ fn final_cached(frame: &WireFrame) -> Option<u64> {
         candidates: Vec<Candidate>,
     }
     let reply: Reply = decode_known(frame.as_str().as_bytes()).ok()?;
-    let finished = reply
+    let usage = reply.usage_metadata?;
+    reply
         .candidates
         .iter()
-        .any(|candidate| candidate.finish_reason.is_some());
-    finished.then_some(reply.usage_metadata?.cached_content_token_count)
+        .any(|candidate| candidate.finish_reason.is_some())
+        .then_some(usage.cached_content_token_count)
 }
 
 impl<T> Transport<GenerateContent> for Caching<T>

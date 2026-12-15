@@ -781,13 +781,16 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
                 state.request_id = meta.request_id;
                 state.status = meta.status.map(|status| status.as_u16());
                 state.route = meta.route.unwrap_or_default();
-                state.document = meta.document;
+                let whole = meta.document.is_some();
+                if let Some(document) = meta.document {
+                    state.set_whole(document);
+                }
                 self.http = self.http.take().map(|_| (meta.status, meta.headers));
                 if let Some(make) = self.make.take() {
-                    (self.reassembler, self.decoder) = make(state.document.is_some());
+                    (self.reassembler, self.decoder) = make(whole);
                 }
                 // A reply that came whole is its own document.
-                self.reassembler.take_if(|_| state.document.is_some());
+                self.reassembler.take_if(|_| whole);
                 return Ok(ControlFlow::Continue(()));
             }
             Input::Frame(Sole, frame) => {
@@ -840,7 +843,7 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
         // The reassembler's document is the reply's `raw`. Only a failure drops the decoder here.
         let rebuilt = self.reassembler.take().map(|document| document.finish());
         if let Some(document) = rebuilt.filter(|document| !document.is_null()) {
-            state.raw = Some(document);
+            state.record_raw(document);
         }
         (self.make, self.decoder) = (None, self.decoder.take().filter(|_| flow.is_ok()));
         // A unary reply's failure carries what the transport reported.
@@ -891,18 +894,19 @@ pub(crate) fn settle<Op: Operation>(
     provider: &str,
     raw: serde_json::Value,
 ) -> Decoded<Op> {
-    emitted.extend(fed.err().map(Err));
-    state.document = Some(raw).filter(|raw| !raw.is_null());
+    if !raw.is_null() {
+        state.set_whole(raw);
+    }
     #[cfg(any(test, feature = "test-utils"))]
     let mut items = Vec::new();
-    let outcome = state
-        .drain(&mut emitted, |item| {
-            #[cfg(any(test, feature = "test-utils"))]
-            items.push(Ok(item));
-            #[cfg(not(any(test, feature = "test-utils")))]
-            drop(item);
-        })
-        .and_then(|()| state.conclude(provider));
+    let drained = state.drain(&mut emitted, |item| {
+        #[cfg(any(test, feature = "test-utils"))]
+        items.push(Ok(item));
+        #[cfg(not(any(test, feature = "test-utils")))]
+        drop(item);
+    });
+    let drained = drained.and_then(|()| fed.map_err(|error| state.stamp(error)));
+    let outcome = state.conclude(provider, drained);
     #[cfg(any(test, feature = "test-utils"))]
     if let Err(error) = &outcome {
         items.push(Err(error.clone()));

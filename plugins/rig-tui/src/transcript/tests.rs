@@ -29,8 +29,7 @@ use rig_harness::rig_core::conversation::Note;
 use serde_json::json;
 
 use super::{
-    Below, CallFacts, ChildCalls, Look, Part, Pass, Renderers, Scroll, ShownEntries, Stops,
-    Transcript,
+    Below, CallFacts, ChildCalls, Look, Part, Renderers, Scroll, ShownEntries, Stops, Transcript,
 };
 use crate::render::CallStates;
 use crate::tests::{drawn_rows, line_of, on_screen, press, say, view_app};
@@ -70,10 +69,10 @@ fn a_view_scrolled_up_leaves_its_last_row_to_the_marker() {
     let lines: Vec<LookLine> = (1..=30)
         .map(|n| Line::from(format!("row-{n}")).into())
         .collect();
-    let parts = [Part::rows(&lines, &[], usize::from(WIDTH))];
-    let transcript = Transcript::default();
+    let mut transcript = Transcript::default();
+    transcript.commit(vec![Part::rows(lines, vec![], usize::from(WIDTH))]);
     let shown = |scroll: &mut Scroll, height| {
-        let visible = transcript.visible(&parts, (WIDTH, height), scroll, &[]);
+        let visible = transcript.visible((WIDTH, height), scroll, &[]);
         let rows: Vec<String> = visible.rows.iter().map(ToString::to_string).collect();
         (rows, visible.below)
     };
@@ -146,12 +145,12 @@ fn a_view_held_in_an_item_stays_on_it_while_rows_come_above_it() {
             .map(|row| Line::from(format!("{name}-{row}")).into())
             .collect();
         let marks = [(TranscriptItem::Notice(notice), 0..rows)];
-        Part::rows(&lines, &marks, usize::from(WIDTH))
+        Part::rows(lines, marks.into(), usize::from(WIDTH))
     };
-    let transcript = Transcript::default();
-    let shown = |scroll: &mut Scroll, earlier: usize, later: usize| {
-        let parts = [part("earlier", earlier, 0), part("later", later, 1)];
-        let visible = transcript.visible(&parts, (WIDTH, 10), scroll, &[]);
+    let mut transcript = Transcript::default();
+    let mut shown = |scroll: &mut Scroll, earlier: usize, later: usize| {
+        transcript.commit(vec![part("earlier", earlier, 0), part("later", later, 1)]);
+        let visible = transcript.visible((WIDTH, 10), scroll, &[]);
         let top = visible.rows.first().map(ToString::to_string);
         (top.unwrap_or_default(), visible.below)
     };
@@ -174,12 +173,12 @@ fn a_view_held_in_an_item_left_with_no_rows_stays_where_it_is() {
             .map(|row| Line::from(format!("{notice}-{row}")).into())
             .collect();
         let marks = [(TranscriptItem::Notice(notice), 0..marked)];
-        Part::rows(&lines, &marks, usize::from(WIDTH))
+        Part::rows(lines, marks.into(), usize::from(WIDTH))
     };
-    let transcript = Transcript::default();
-    let top = |scroll: &mut Scroll, earlier: usize, marked: usize| {
-        let parts = [part(0, earlier, earlier), part(1, 30, marked)];
-        let visible = transcript.visible(&parts, (WIDTH, 10), scroll, &[]);
+    let mut transcript = Transcript::default();
+    let mut top = |scroll: &mut Scroll, earlier: usize, marked: usize| {
+        transcript.commit(vec![part(0, earlier, earlier), part(1, 30, marked)]);
+        let visible = transcript.visible((WIDTH, 10), scroll, &[]);
         visible.first
     };
     let mut scroll = Scroll::default();
@@ -197,21 +196,20 @@ fn a_resize_keeps_the_item_held_on_top_while_a_part_comes_above_it() {
             .map(|row| Line::from(format!("{name}-{row}")).into())
             .collect();
         let marks = [(TranscriptItem::Notice(notice), 0..rows)];
-        Part::rows(&lines, &marks, usize::from(WIDTH))
+        Part::rows(lines, marks.into(), usize::from(WIDTH))
     };
-    let transcript = Transcript::default();
-    let top = |scroll: &mut Scroll, parts: &[Part], width: u16| {
-        let visible = transcript.visible(parts, (width, 10), scroll, &[]);
+    let mut transcript = Transcript::default();
+    let top = |transcript: &Transcript, scroll: &mut Scroll, width| {
+        let visible = transcript.visible((width, 10), scroll, &[]);
         visible.rows.first().map(ToString::to_string)
     };
-    let before = [part("earlier", 20, 0), part("later", 30, 1)];
+    transcript.commit(vec![part("earlier", 20, 0), part("later", 30, 1)]);
     let mut scroll = Scroll::default();
     scroll.up(15);
     let held = Some("later-5".to_owned());
-    assert_eq!(top(&mut scroll, &before, WIDTH), held);
-    let [earlier, later] = before;
-    let parts = [part("new", 7, 2), earlier, later];
-    assert_eq!(top(&mut scroll, &parts, WIDTH - 1), held);
+    assert_eq!(top(&transcript, &mut scroll, WIDTH), held);
+    transcript.parts.insert(0, part("new", 7, 2));
+    assert_eq!(top(&transcript, &mut scroll, WIDTH - 1), held);
 }
 
 #[test]
@@ -261,13 +259,14 @@ fn drawn_at(
         inside: HashMap::new(),
         facts: &facts,
         theme: &theme,
+        width: usize::from(width.max(1)),
         children: &ChildCalls::default(),
         marks: &[],
         stops: &Stops::of(conversation, &entries),
     };
-    transcript.update(&entries, false, &look, width);
-    let parts = [Part::Message(0)];
-    let visible = transcript.visible(&parts, (width, 10), &mut Scroll::default(), &[]);
+    transcript.update(&entries, false, &look);
+    transcript.commit(vec![Part::Message(0)]);
+    let visible = transcript.visible((width, 10), &mut Scroll::default(), &[]);
     let rows: Vec<String> = visible.rows.iter().map(ToString::to_string).collect();
     rows.join("\n")
 }
@@ -398,7 +397,7 @@ fn a_running_calls_renderer_gets_all_its_output_so_far() {
     for line in ["cc a.c", "cc b.c", "ld app"] {
         let text = outputs.entry(at).or_insert_with(String::new);
         text.push_str(&format!("{line}\n"));
-        renderers.pass = Pass::Collect;
+        renderers.finish = None;
         drawn(
             &mut transcript,
             &conversation,

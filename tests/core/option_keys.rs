@@ -17,7 +17,8 @@
 //! write, so they may overlap; each needs a literal path of non-empty
 //! segments and a schema some provider supports, and every provider reads
 //! some. Every schema is a witness only its own crate can make: a `Copy`
-//! tuple struct of one `()` field that is not `pub`.
+//! tuple struct of one `()` field that is not `pub`. Its `Schema` factory
+//! stays private too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -67,6 +68,12 @@ impl<'ast> Visit<'ast> for Declared {
         }) = item.expr.as_ref()
         {
             self.strings.push((name.clone(), value.value()));
+        }
+        if type_name(&item.ty).as_deref() == Some("Schema") {
+            assert!(
+                !matches!(item.vis, syn::Visibility::Public(_)),
+                "`{name}` exposes a schema factory"
+            );
         }
         if let Some((kind, schema)) = key_schema(&item.ty) {
             let path = key_path(&item.expr)
@@ -183,15 +190,19 @@ fn key_schema(ty: &syn::Type) -> Option<(String, String)> {
     Some((kind, first_type_arg(&target.arguments)?))
 }
 
-/// The path array a key's constructor takes after its schema, as in
-/// `OptionKey::new(Witness(()), &["a", "b"])`, `OptionKey::with_codec(Witness(()),
-/// &["a"], encode)`, `MapOptionKey::new(Witness(()), &["a"])` or
-/// `ExtraKey::with_codec(Witness(()), &["a"], decode)`.
+/// The literal path a schema takes as its first argument, as in
+/// `KEYS.option(&["a", "b"])` or `REPLY.extra_with(&["a"], decode)`.
 fn key_path(expr: &syn::Expr) -> Option<Vec<String>> {
-    let syn::Expr::Call(call) = expr else {
+    let syn::Expr::MethodCall(call) = expr else {
         return None;
     };
-    let syn::Expr::Reference(reference) = call.args.iter().nth(1)? else {
+    if !matches!(
+        call.method.to_string().as_str(),
+        "option" | "map" | "extra" | "option_with" | "extra_with"
+    ) {
+        return None;
+    }
+    let syn::Expr::Reference(reference) = call.args.first()? else {
         return None;
     };
     let syn::Expr::Array(array) = reference.expr.as_ref() else {

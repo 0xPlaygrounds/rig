@@ -148,20 +148,17 @@ impl Agent for Grok {
         // discarding `systemPromptOverride` and prepending Grok's default prompt.
         // Skip it when `session/new` already opened on the requested model
         // (effort was already applied via `--reasoning-effort`).
-        let current = opened
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str);
-        if current == Some(opening.model.as_str()) {
+        if opening.current(opened) {
             return Vec::new();
         }
-        let mut chosen = json!({ "sessionId": session, "modelId": opening.model });
+        let (method, mut chosen) = opening.select(session);
         if let (Some(effort), Some(chosen)) = (opening.effort, chosen.as_object_mut()) {
             chosen.insert(
                 "_meta".to_owned(),
                 json!({ "reasoningEffort": effort_wire(effort, false) }),
             );
         }
-        vec![("session/set_model", chosen)]
+        vec![(method, chosen)]
     }
 
     /// As an editor extension Grok asks the client for each permission; as

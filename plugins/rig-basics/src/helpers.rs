@@ -29,7 +29,7 @@
 //! as after its call was stopped, spent nothing. With a
 //! [`budget`](crate::budget), a child is started with what is left of it.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -210,19 +210,15 @@ fn drain(reported: &Reported, commands: &mut Commands) -> u64 {
             Heard::Spent(spent) => commands.trigger(spent),
             Heard::Ended { known } => {
                 unknowns += u64::from(!known);
-                settle(&reported.unsettled);
+                let fewer = |count: u64| count.checked_sub(1);
+                reported
+                    .unsettled
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, fewer)
+                    .ok();
             }
         }
     }
     unknowns
-}
-
-/// One child fewer that has not settled what it spent.
-fn settle(unsettled: &AtomicU64) {
-    let fewer = |count: u64| count.checked_sub(1);
-    unsettled
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, fewer)
-        .ok();
 }
 
 /// The tools a child has: those registered as the app started.
@@ -281,14 +277,14 @@ struct Lent {
 }
 
 impl Lent {
-    /// The arguments and directory of `job`'s child, or why it cannot run.
+    /// The flags and directory of `job`'s child. The runner supplies the task text.
     fn child(&self, job: &Job) -> Result<(Vec<OsString>, PathBuf), String> {
         let lendable = self.lendable.iter().map(String::as_str);
-        let tools: Vec<String> = match &job.tools {
+        let tools = match &job.tools {
             None => lendable
                 .filter(|tool| *tool != HELPER && self.access.allows(tool))
-                .map(str::to_owned)
-                .collect(),
+                .collect::<Vec<_>>()
+                .join(","),
             Some(asked) => {
                 let granted = self.access.grant(asked, lendable);
                 let granted = granted.map_err(|refused| refused.to_string())?;
@@ -298,7 +294,7 @@ impl Lent {
                         "`{tool}` is not one of this run's tools (`--tools`)"
                     ));
                 }
-                granted.names().unwrap_or_default().to_vec()
+                granted.names().unwrap_or_default().join(",")
             }
         };
         let dir = Local.join(&self.base, Path::new(job.dir.as_deref().unwrap_or(".")));
@@ -314,13 +310,11 @@ impl Lent {
             return Err(format!("{} is outside your directory", dir.display()));
         }
         let mut args: Vec<OsString> = vec!["-p".into(), "--json".into()];
-        args.extend(
-            self.model
-                .as_ref()
-                .map(|model| format!("--model={model}").into()),
-        );
-        args.push(format!("--tools={}", tools.join(",")).into());
-        args.extend(["--".into(), job.task.clone().into()]);
+        if let Some(model) = &self.model {
+            args.push(format!("--model={model}").into());
+        }
+        args.push(format!("--tools={tools}").into());
+        args.push("--".into());
         Ok((args, dir))
     }
 }
@@ -374,8 +368,8 @@ fn start(
         timeout.as_ref().map_err(Clone::clone)?;
         jobs.into_iter()
             .map(|job| {
-                let child = lent.child(&job)?;
-                Ok((job.task, child))
+                let (args, dir) = lent.child(&job)?;
+                Ok((job.task, args, dir))
             })
             .collect()
     });
@@ -490,15 +484,13 @@ impl Runner {
     fn run(
         &self,
         chain: bool,
-        jobs: Vec<(String, (Vec<OsString>, PathBuf))>,
+        jobs: Vec<(String, Vec<OsString>, PathBuf)>,
     ) -> Result<String, String> {
         if chain {
             let (mut previous, mut notes) = (String::new(), String::new());
-            for (step, (task, (mut args, dir))) in jobs.into_iter().enumerate() {
-                if let Some(last) = args.last_mut() {
-                    *last = task.replace("{previous}", &previous).into();
-                }
-                let (answer, note) = self.child(&args, &dir);
+            for (step, (task, args, dir)) in jobs.into_iter().enumerate() {
+                let task = task.replace("{previous}", &previous);
+                let (answer, note) = self.child(&task, &args, &dir);
                 notes.push_str(&note);
                 previous =
                     answer.map_err(|why| format!("step {} failed: {why}{notes}", step + 1))?;
@@ -515,8 +507,8 @@ impl Runner {
             let next = || queue.lock().ok()?.next();
             std::thread::scope(|scope| {
                 let worker = || {
-                    while let Some(((_, (args, dir)), slot)) = next() {
-                        *slot = Some(call.enter(|| self.child(args, dir)));
+                    while let Some(((task, args, dir), slot)) = next() {
+                        *slot = Some(call.enter(|| self.child(task, args, dir)));
                     }
                 };
                 let workers: Vec<_> = (0..self.at_once.get().min(jobs.len()))
@@ -539,7 +531,7 @@ impl Runner {
         let reports = done.iter().flatten();
         let answered = reports.filter(|(answer, _)| answer.is_ok()).count();
         let mut text = format!("{answered} of {} helpers answered.", jobs.len());
-        for (index, ((task, _), slot)) in jobs.iter().zip(done).enumerate() {
+        for (index, ((task, ..), slot)) in jobs.iter().zip(done).enumerate() {
             let (answer, note) = slot.unwrap_or_else(crashed);
             let task: String = task
                 .lines()
@@ -561,8 +553,9 @@ impl Runner {
     }
 
     /// Runs one child to its end.
-    fn child(&self, args: &[OsString], dir: &Path) -> (Result<String, String>, String) {
+    fn child(&self, task: &str, args: &[OsString], dir: &Path) -> (Result<String, String>, String) {
         let args = self.command.args.iter().chain(args);
+        let args = args.map(OsString::as_os_str).chain([OsStr::new(task)]);
         let launcher = self.launcher.clone().in_dir(dir);
         let how = Spawn {
             grace: Some(STOP_WINDOW),

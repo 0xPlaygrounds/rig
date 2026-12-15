@@ -622,6 +622,48 @@ fn fed_replies_keep_unknown_items_and_only_the_first_failure() {
     }
 }
 
+#[test]
+fn a_whole_document_even_json_null_outranks_repeated_decoder_writes() {
+    use crate::operation::ModelListing;
+    use crate::wire::State;
+
+    for whole in [None, Some(json!(null)), Some(json!({"transport": 1}))] {
+        let mut state = State::<ModelListing>::new(Default::default());
+        if let Some(document) = whole.clone() {
+            state.set_whole(document);
+        }
+        let mut items = Default::default();
+        let mut out = Out::new(&mut state, &mut items);
+        out.raw(json!("first"));
+        out.raw(json!("last"));
+        let expected = whole.unwrap_or_else(|| json!("last"));
+        assert_eq!(state.raw(), Some(&expected));
+        assert_eq!(state.reply("listing").raw, expected);
+    }
+}
+
+#[test]
+fn a_fed_error_keeps_the_request_id_and_outranks_the_end() {
+    use crate::operation::ReplyFold;
+    use crate::wire::State;
+
+    let mut state = State::<Completion>::new(ReplyFold::relayed("echo"));
+    state.request_id = Some("opening".into());
+    state.end = Some(Finish::default());
+    let decoded = super::settle(
+        state,
+        Default::default(),
+        Err(ProviderError::from_provider_body("tail")),
+        "echo",
+        serde_json::Value::Null,
+    );
+    let failure = decoded.outcome.expect_err("a failed turn cannot finish");
+    assert_eq!(failure.provider_request_id(), Some("opening"));
+    assert!(
+        matches!(decoded.items.as_slice(), [Err(error)] if error.provider_request_id() == Some("opening"))
+    );
+}
+
 #[tokio::test]
 async fn an_item_and_error_in_one_turn_commit_only_a_stream() {
     use super::{Backoff, Exchange, Opened, Opening, RetryPolicy};

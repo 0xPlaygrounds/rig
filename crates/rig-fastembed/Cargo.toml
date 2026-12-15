@@ -14,7 +14,6 @@ workspace = true
 [dependencies]
 rig-core = { path = "../rig-core", version = "0.48.0-rc.2", default-features = false }
 fastembed = { workspace = true }
-futures = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }

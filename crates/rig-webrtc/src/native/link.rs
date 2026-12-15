@@ -47,7 +47,7 @@ impl Channel {
     /// is a lane type whose main lane goes both ways, and any other fails
     /// the opening as `Unsupported`. The link's request id is the id the
     /// answer came with, when that is not empty.
-    pub fn opening<L: Lane>(self) -> Opening<String, String, L> {
+    pub fn opening<L: Lane>(mut self) -> Opening<String, String, L> {
         Opening::new(async move {
             if L::MAIN.dir() != Dir::Both {
                 return refuse(L::MAIN, "a data channel on a lane that goes one way");
@@ -63,7 +63,7 @@ impl Channel {
                 })
             };
             poll_fn(opened).await?;
-            let id = self.id.clone();
+            let id = self.id.take();
             let link = ChannelLink(self, PhantomData::<fn(L)>);
             Ok(Opened::link(link).with_request_id(id))
         })
@@ -236,7 +236,7 @@ impl Link<Infallible, Audio, Sent> for Publish {
     ) -> Poll<Result<(), ProviderError>> {
         self.shared.sound()?;
         plain(close)?;
-        self.shared.poll(cx, |_| Poll::Ready(Ok(())))
+        self.poll_flush(cx)
     }
 }
 
@@ -250,11 +250,10 @@ pub struct Subscribe {
 
 impl Subscribe {
     pub(crate) fn new(shared: Shared) -> Self {
-        let (lane, announced) = (Heard::MAIN, true);
         Self {
             shared,
-            lane,
-            announced,
+            lane: Heard::MAIN,
+            announced: true,
         }
     }
 
@@ -336,7 +335,7 @@ impl Link<Audio, Infallible, Heard> for Subscribe {
     ) -> Poll<Result<(), ProviderError>> {
         self.shared.sound()?;
         plain(close)?;
-        self.shared.poll(cx, |_| Poll::Ready(Ok(())))
+        self.poll_flush(cx)
     }
 }
 

@@ -23,20 +23,12 @@ pub(crate) fn stdio(
     impl futures::Stream<Item = std::io::Result<String>> + Send + 'static,
 > {
     let incoming = incoming(read, writer.clone(), limit, who);
-    agent_client_protocol::Lines::new(outgoing(writer), incoming.boxed())
-}
-
-/// The lines [`stdio`] writes.
-fn outgoing(
-    writer: Writer,
-) -> std::pin::Pin<Box<impl futures::Sink<String, Error = std::io::Error> + Send + 'static>> {
-    Box::pin(futures::sink::unfold(
-        writer,
-        async |writer, line: String| {
-            writer.write(Stream::Out, format!("{line}\n").into_bytes());
-            Ok::<_, std::io::Error>(writer)
-        },
-    ))
+    let outgoing = futures::sink::unfold(writer, async |writer, mut line: String| {
+        line.push('\n');
+        writer.write(Stream::Out, line.into_bytes());
+        Ok::<_, std::io::Error>(writer)
+    });
+    agent_client_protocol::Lines::new(Box::pin(outgoing), incoming.boxed())
 }
 
 /// The lines [`stdio`] reads.

@@ -198,8 +198,9 @@ pub struct Summarizing {
     /// and when the reply cannot be used. A reviewer in [`ReviewSystems::Act`] may replace it, or
     /// set it to `None` to cancel the compaction.
     pub summary: Option<String>,
-    /// The history after `messages` the next calls summarize, each updating this one's summary.
-    rest: Arc<[Arc<completion::Message>]>,
+    /// The source of this chunk and the first message not yet sent. Keep it
+    /// separate from the public fields a reviewer can edit.
+    rest: Option<(Arc<[Arc<completion::Message>]>, usize)>,
     /// How often this compaction was refused as too long.
     shrink: u8,
     /// After a refusal as too long, the most tokens of messages a request carries: half what the
@@ -264,7 +265,7 @@ impl Summarizing {
             turn_prefix,
             history,
             summary: None,
-            rest: Arc::new([]),
+            rest: None,
             shrink: 0,
             ceiling: None,
         }
@@ -281,7 +282,7 @@ impl Summarizing {
             turn_prefix: None,
             history: None,
             summary: None,
-            rest: Arc::new([]),
+            rest: None,
             shrink: 0,
             ceiling: None,
         }
@@ -292,13 +293,13 @@ impl Summarizing {
         if self.history.is_some() {
             return Name::new("compacting turn prefix");
         }
-        if self.rest.is_empty() {
+        let Some((source, at)) = &self.rest else {
             return Name::new("compacting history");
-        }
+        };
         Name::new(format!(
             "compacting history ({} messages, {} more)",
             self.messages.len(),
-            self.rest.len()
+            source.len() - *at
         ))
     }
 
@@ -323,7 +324,8 @@ impl Summarizing {
         reasoning: Option<Reasoning>,
     ) -> Result<CompletionRequest, UnsupportedOption> {
         let focus = self.reason.focus();
-        let budget = self.budget(spec);
+        // Both request builders already clamp to the model's own budget.
+        let budget = self.ceiling;
         match self.history {
             Some(_) => turn_prefix_request(&self.messages, focus, spec, reasoning, budget),
             None => {
@@ -342,20 +344,21 @@ impl Summarizing {
             Some(_) => turn_prefix_budget(focus, spec),
             None => summary_budget((self.previous.as_ref(), focus), spec),
         };
-        match (most, self.ceiling) {
-            (Some(most), Some(ceiling)) => Some(most.min(ceiling)),
-            (most, ceiling) => most.or(ceiling),
-        }
+        most.into_iter().chain(self.ceiling).min()
     }
 
     /// This call cut to the history that fits one request to `spec`, the rest of it left for the
     /// next calls. An oversized split turn updates the history in chunks too.
     fn fit(mut self, spec: &ModelSpec) -> Self {
-        let Some(budget) = self.budget(spec) else {
-            return self;
-        };
-        let mut take = fit_prefix(&self.messages, budget);
-        if take < self.messages.len()
+        let (source, at) = self
+            .rest
+            .take()
+            .unwrap_or_else(|| (self.messages.clone(), 0));
+        let pending = source.get(at..).unwrap_or_default();
+        let fit =
+            |budget: Option<u64>| budget.map_or(pending.len(), |limit| fit_prefix(pending, limit));
+        let mut take = fit(self.budget(spec));
+        if take < pending.len()
             && let Some(summary) = self.history.take()
         {
             // The update prompt includes the previous checkpoint, so fit it anew.
@@ -363,44 +366,31 @@ impl Summarizing {
                 summary,
                 ..Default::default()
             });
-            take = self.budget(spec).map_or(self.messages.len(), |limit| {
-                fit_prefix(&self.messages, limit)
-            });
+            take = fit(self.budget(spec));
         }
-        if let Some((chunk, after)) = self.messages.split_at_checked(take)
-            && !after.is_empty()
-        {
-            self.rest = after.iter().chain(self.rest.iter()).cloned().collect();
-            self.messages = chunk.into();
+        if at != 0 || take < pending.len() {
+            self.messages = pending.get(..take).unwrap_or(pending).into();
+        }
+        if take < pending.len() {
+            self.rest = Some((source, at + take));
         }
         self
     }
 
-    /// The call after this one, whose `summary` it takes: the next chunk of the history, updating
-    /// that summary, else the earlier part of the split turn that summary is the history of, else
-    /// `None`.
-    fn next(&self, summary: String) -> Option<Self> {
-        if !self.rest.is_empty() {
-            let previous = self.previous.clone().unwrap_or_default();
-            return Some(Self {
-                messages: self.rest.clone(),
-                rest: Arc::new([]),
-                previous: Some(SummaryState {
-                    summary,
-                    ..previous
-                }),
-                summary: None,
-                ..self.clone()
-            });
+    /// The next call to fit, updating this checkpoint or summarizing the split turn.
+    fn next(&self, summary: &str) -> Option<Self> {
+        if self.rest.is_none() && self.turn_prefix.is_none() {
+            return None;
         }
-        let messages = self.turn_prefix.clone()?;
-        Some(Self {
-            messages,
-            turn_prefix: None,
-            history: Some(summary),
-            summary: None,
-            ..self.clone()
-        })
+        let mut next = self.clone();
+        next.summary = None;
+        if next.rest.is_some() {
+            summary.clone_into(&mut next.previous.get_or_insert_default().summary);
+        } else {
+            next.messages = next.turn_prefix.take()?;
+            next.history = Some(summary.into());
+        }
+        Some(next)
     }
 
     /// The tokens of the messages this call's request to `spec` carries.
@@ -417,23 +407,26 @@ impl Summarizing {
     /// tokens of messages it carried, which [`serialize_bounded`] always holds it to; `None` after
     /// [`MAX_SHRINK`] times, or when half is nothing.
     fn overflowed(&self, spec: &ModelSpec) -> Option<Self> {
-        let ceiling = self.sent(spec) / 2;
-        if self.shrink >= MAX_SHRINK || ceiling == 0 {
+        if self.shrink >= MAX_SHRINK {
             return None;
         }
-        Some(Self {
-            messages: self
+        let ceiling = self.sent(spec) / 2;
+        if ceiling == 0 {
+            return None;
+        }
+        let mut retry = self.clone();
+        if let Some((source, at)) = retry.rest.take() {
+            retry.messages = self
                 .messages
                 .iter()
-                .chain(self.rest.iter())
+                .chain(source.get(at..)?)
                 .cloned()
-                .collect(),
-            rest: Arc::new([]),
-            shrink: self.shrink.saturating_add(1),
-            ceiling: Some(ceiling),
-            summary: None,
-            ..self.clone()
-        })
+                .collect();
+        }
+        retry.shrink += 1;
+        retry.ceiling = Some(ceiling);
+        retry.summary = None;
+        Some(retry)
     }
 }
 
@@ -1028,7 +1021,7 @@ fn take_summary(
         false => taken((outcome, verdict), summarizing),
     };
     let changed = || NotTaken::Failed("the messages it summarized changed meanwhile".to_owned());
-    let unchanged = still_reads(&conversation, &summarizing.replaces);
+    let unchanged = || still_reads(&conversation, &summarizing.replaces);
     let hold = hold.map(|&HoldOf(call)| call);
     let route = model.connection.as_ref();
     let spec = route.or(own).map(|it| &*it.spec);
@@ -1041,7 +1034,7 @@ fn take_summary(
     };
     let refused = verdict.is_some_and(|RetryVerdict(it)| *it == Verdict::Overflow)
         || matches!(&outcome.0, Err(report) if report.is_context_overflow());
-    if refused && !ended && !unchanged {
+    if refused && !ended && !unchanged() {
         text = Err(changed());
     } else if refused
         && !ended
@@ -1053,19 +1046,19 @@ fn take_summary(
             return;
         }
     }
-    let text = match text.map(|text| (summarizing.next(text.clone()), text)) {
-        Ok((Some(_), _)) if !unchanged => Err(changed()),
-        Ok((Some(next), _)) => {
-            if continue_with(next, &mut notices) {
-                return;
-            }
-            Err(NotTaken::Failed(
+    if let Ok(summary) = &text
+        && let Some(next) = summarizing.next(summary.as_str())
+    {
+        if !unchanged() {
+            text = Err(changed());
+        } else if continue_with(next, &mut notices) {
+            return;
+        } else {
+            text = Err(NotTaken::Failed(
                 "the rest of the conversation could not be summarized".to_owned(),
-            ))
+            ));
         }
-        Ok((None, text)) => Ok(text),
-        Err(why) => Err(why),
-    };
+    }
     let revision = conversation.revision();
     let summary = text.and_then(|text| {
         let end = summarizing.replaces.len();

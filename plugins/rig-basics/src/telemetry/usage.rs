@@ -119,7 +119,11 @@ impl AgentUsage {
         self.total.record(usage);
         for (key, split) in [(model, &mut self.models), (purpose, &mut self.purposes)] {
             if let Some(key) = key {
-                split.entry(key.to_owned()).or_default().record(usage);
+                let total = match split.get_mut(key) {
+                    Some(total) => total,
+                    None => split.entry(key.to_owned()).or_default(),
+                };
+                total.record(usage);
             }
         }
     }
@@ -361,19 +365,17 @@ fn account(
     lineage: Query<&SpawnedBy>,
     mut session: ResMut<SessionUsage>,
 ) {
-    let Spent {
-        agent,
-        turn,
-        model,
-        purpose,
-        usage,
-    } = spent.event();
-    if let Some(mut turn_spent) = turn.and_then(|turn| turns.get_mut(turn).ok()) {
-        turn_spent.0.record(usage);
+    let spent = spent.event();
+    let usage = &spent.usage;
+    let record = |total: &mut AgentUsage| {
+        total.record(spent.model.as_deref(), spent.purpose.as_deref(), usage);
+    };
+    if let Some(mut turn) = spent.turn.and_then(|turn| turns.get_mut(turn).ok()) {
+        turn.0.record(usage);
     }
-    if let Some(agent) = *agent {
+    if let Some(agent) = spent.agent {
         if let Ok(mut own) = agents.get_mut(agent) {
-            own.record(model.as_deref(), purpose.as_deref(), usage);
+            record(&mut own);
         }
         for above in lineage.iter_ancestors(agent) {
             if let Ok(mut above) = agents.get_mut(above) {
@@ -381,9 +383,7 @@ fn account(
             }
         }
     }
-    session
-        .0
-        .record(model.as_deref(), purpose.as_deref(), usage);
+    record(&mut session.0);
 }
 
 /// On an agent: its `/agents` column, what it and the agents below it

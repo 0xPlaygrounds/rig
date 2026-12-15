@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::CHAT;
 use crate::completion::{MapOptionKey, OptionKey, Schema};
 
 /// The keys only Chat Completions takes
@@ -11,36 +12,29 @@ use crate::completion::{MapOptionKey, OptionKey, Schema};
 pub struct OpenAiChat(pub(super) ());
 
 /// `logit_bias`: bias per token id, from -100 to 100.
-pub const LOGIT_BIAS: MapOptionKey<Schema<OpenAiChat>, u32, i32> =
-    MapOptionKey::new(OpenAiChat(()), &["logit_bias"]);
+pub const LOGIT_BIAS: MapOptionKey<Schema<OpenAiChat>, u32, i32> = CHAT.map(&["logit_bias"]);
 /// `prediction`: predicted output, which speeds up a regeneration that
 /// mostly repeats it.
-pub const PREDICTION: OptionKey<Schema<OpenAiChat>, Prediction> =
-    OptionKey::new(OpenAiChat(()), &["prediction"]);
+pub const PREDICTION: OptionKey<Schema<OpenAiChat>, Prediction> = CHAT.option(&["prediction"]);
 /// `logprobs`: whether the reply carries each output token's log
 /// probability.
-pub const LOGPROBS: OptionKey<Schema<OpenAiChat>, bool> =
-    OptionKey::new(OpenAiChat(()), &["logprobs"]);
+pub const LOGPROBS: OptionKey<Schema<OpenAiChat>, bool> = CHAT.option(&["logprobs"]);
 /// `top_logprobs`: how many of the most likely tokens to report per
 /// position, 0 to 20.
-pub const TOP_LOGPROBS: OptionKey<Schema<OpenAiChat>, u8> =
-    OptionKey::new(OpenAiChat(()), &["top_logprobs"]);
+pub const TOP_LOGPROBS: OptionKey<Schema<OpenAiChat>, u8> = CHAT.option(&["top_logprobs"]);
 /// `frequency_penalty`: penalizes tokens by how often they already appear,
 /// -2.0 to 2.0.
 pub const FREQUENCY_PENALTY: OptionKey<Schema<OpenAiChat>, f64> =
-    OptionKey::new(OpenAiChat(()), &["frequency_penalty"]);
+    CHAT.option(&["frequency_penalty"]);
 /// `presence_penalty`: penalizes tokens that already appear, -2.0 to 2.0.
-pub const PRESENCE_PENALTY: OptionKey<Schema<OpenAiChat>, f64> =
-    OptionKey::new(OpenAiChat(()), &["presence_penalty"]);
+pub const PRESENCE_PENALTY: OptionKey<Schema<OpenAiChat>, f64> = CHAT.option(&["presence_penalty"]);
 /// `modalities`: the output modalities, for models that also speak.
-pub const MODALITIES: OptionKey<Schema<OpenAiChat>, Vec<Modality>> =
-    OptionKey::new(OpenAiChat(()), &["modalities"]);
+pub const MODALITIES: OptionKey<Schema<OpenAiChat>, Vec<Modality>> = CHAT.option(&["modalities"]);
 /// `audio`: the spoken output, when `modalities` holds audio.
-pub const AUDIO: OptionKey<Schema<OpenAiChat>, AudioOutput> =
-    OptionKey::new(OpenAiChat(()), &["audio"]);
+pub const AUDIO: OptionKey<Schema<OpenAiChat>, AudioOutput> = CHAT.option(&["audio"]);
 /// `web_search_options`: web search, for the search models.
 pub const WEB_SEARCH_OPTIONS: OptionKey<Schema<OpenAiChat>, WebSearchOptions> =
-    OptionKey::new(OpenAiChat(()), &["web_search_options"]);
+    CHAT.option(&["web_search_options"]);
 
 /// Predicted output.
 #[non_exhaustive]

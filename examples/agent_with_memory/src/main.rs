@@ -8,24 +8,9 @@
 //!
 //! Requires `OPENAI_API_KEY`.
 
-use anyhow::{Result, anyhow};
-use futures::StreamExt;
-use rig::agent::{MultiTurnStreamItem, PromptResponse};
+use anyhow::Result;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
-use rig::wasm_compat::WasmBoxedStream;
-
-async fn collect_final(
-    mut stream: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
-) -> Result<PromptResponse> {
-    let mut final_response = None;
-    while let Some(item) = stream.next().await {
-        if let MultiTurnStreamItem::FinalResponse(response) = item? {
-            final_response = Some(response);
-        }
-    }
-    final_response.ok_or_else(|| anyhow!("stream finished without a final response"))
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -44,7 +29,7 @@ async fn main() -> Result<()> {
             .prompt(prompt)
             .history(conversation.messages().to_vec());
         let reply = if streamed {
-            collect_final(request.stream()).await?
+            request.stream_text(|_| {}).await?
         } else {
             request.await?
         };

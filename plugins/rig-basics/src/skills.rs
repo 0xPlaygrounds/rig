@@ -19,6 +19,7 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use bevy_app::prelude::*;
@@ -31,7 +32,7 @@ use rig_ecs::inbox::Incoming;
 use rig_ecs::prompt::PromptSection;
 use rig_ecs::stage::ForAgent;
 use rig_harness::rig_core::conversation::Author;
-use rig_harness::services::{Project, ProjectRoot, RigHome};
+use rig_harness::services::{Project, ProjectRoot};
 use rig_tools::shorten;
 use serde::Deserialize;
 
@@ -56,10 +57,7 @@ impl Plugin for SkillsPlugin {
 
     fn finish(&self, app: &mut App) {
         let world = app.world_mut();
-        let home = RigHome::of(world);
-        let dir = world.resource::<ProjectRoot>().0.clone();
-        let project = world.get_resource_or_init::<Project>().clone();
-        let (skills, problems) = discover(&roots(&project, &dir, home.root()));
+        let (skills, problems) = discover(&crate::agents_md::project_paths(world, roots));
         for problem in &problems {
             warn!("{problem}");
         }
@@ -323,28 +321,27 @@ fn valid_name(name: &str) -> bool {
 /// The prompt section's text: how to use skills and the ones the model may
 /// pick. Empty, which leaves the section out, when there is none.
 fn listing(skills: &[Skill]) -> String {
-    let entries: Vec<String> = skills
-        .iter()
-        .filter(|skill| !skill.manual)
-        .map(|skill| {
-            format!(
-                "  <skill><name>{}</name><description>{}</description>\
-                 <location>{}</location></skill>",
-                escape(&skill.name),
-                escape(&skill.description),
-                escape(&skill.file.display().to_string()),
-            )
-        })
-        .collect();
-    if entries.is_empty() {
+    let mut visible = skills.iter().filter(|skill| !skill.manual).peekable();
+    if visible.peek().is_none() {
         return String::new();
     }
-    format!(
+    let mut text =
         "When a task matches a skill's description, read it with your file-reading tool alongside \
          your other initial reads. Follow its procedure within applicable project instructions. \
-         Resolve relative paths in a skill from its directory.\n\n<available_skills>\n{}\n</available_skills>",
-        entries.join("\n")
-    )
+         Resolve relative paths in a skill from its directory.\n\n<available_skills>\n"
+            .to_owned();
+    for skill in visible {
+        let _ = writeln!(
+            text,
+            "  <skill><name>{}</name><description>{}</description>\
+             <location>{}</location></skill>",
+            escape(&skill.name),
+            escape(&skill.description),
+            escape(&skill.file.to_string_lossy()),
+        );
+    }
+    text.push_str("</available_skills>");
+    text
 }
 
 /// `text` with XML's special characters escaped.
@@ -372,7 +369,7 @@ pub fn message(skill: &Skill, text: &str) -> Result<String, String> {
          follows.\n\n\
          <skill name=\"{}\" location=\"{}\">\nResolve relative paths from {}.\n\n{}\n</skill>",
         escape(&skill.name),
-        escape(&skill.file.display().to_string()),
+        escape(&skill.file.to_string_lossy()),
         dir.display(),
         body.trim()
     );

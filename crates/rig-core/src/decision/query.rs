@@ -532,10 +532,8 @@ impl<L: Ord + Clone + WasmCompatSend + WasmCompatSync> Query for Score<L> {
         &self,
         answers: &'a [Answer],
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
-        let (score, _, rest) = self
-            .rubric
-            .project(answers, |i| self.labels.get(i).cloned())?;
-        Ok((score, rest))
+        self.rubric
+            .project(answers, |i| self.labels.get(i).cloned(), |score, _| score)
     }
 }
 
@@ -589,18 +587,12 @@ impl DynamicScore {
         }))
     }
 
-    fn project<'a, L: Ord>(
+    fn project<'a, L: Ord, A>(
         &self,
         answers: &'a [Answer],
         label_for: impl Fn(usize) -> Option<L>,
-    ) -> Result<
-        (
-            ScoreAnswer<L>,
-            Option<&'a BTreeMap<usize, Value>>,
-            &'a [Answer],
-        ),
-        ProviderError,
-    > {
+        finish: impl FnOnce(ScoreAnswer<L>, Option<&BTreeMap<usize, Value>>) -> A,
+    ) -> Result<(A, &'a [Answer]), ProviderError> {
         let (answer, rest) = self.0.take_one(answers)?;
         let Answer::Score {
             score,
@@ -625,7 +617,7 @@ impl DynamicScore {
             probabilities,
             confidence: *confidence,
         };
-        Ok((output, legend.as_ref(), rest))
+        Ok((finish(output, legend.as_ref()), rest))
     }
 }
 
@@ -641,14 +633,12 @@ impl Query for DynamicScore {
         &self,
         answers: &'a [Answer],
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
-        let (score, legend, rest) = self.project(answers, Some)?;
-        let output = DynamicScoreAnswer {
+        self.project(answers, Some, |score, legend| DynamicScoreAnswer {
             score: score.score,
             probabilities: score.probabilities,
             legend: legend.cloned().unwrap_or_default(),
             confidence: score.confidence,
-        };
-        Ok((output, rest))
+        })
     }
 }
 

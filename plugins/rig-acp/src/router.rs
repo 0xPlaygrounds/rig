@@ -70,7 +70,7 @@ struct Router {
     sessions: Mutex<HashMap<String, SessionSlot>>,
     /// The saved sessions a load or resume is opening, each done once that
     /// request was answered.
-    opening: Mutex<HashMap<String, Shared<BoxFuture<'static, ()>>>>,
+    opening: Mutex<HashMap<String, Pending>>,
     /// The client's requests that open or close a session, while their
     /// task runs.
     tasks: Pending,
@@ -239,9 +239,8 @@ impl Drop for Unshown<'_> {
     fn drop(&mut self) {
         if !self.list.is_empty() {
             let mut held = locked(self.from);
-            let later = std::mem::take(&mut *held);
+            self.list.append(&mut held);
             *held = std::mem::take(&mut self.list);
-            held.extend(later);
         }
     }
 }
@@ -454,20 +453,20 @@ impl Router {
             .iter()
             .filter_map(|(_, dir)| SessionEntry::read(dir, &self.stores))
             .filter(|entry| {
-                let directory = entry.directory.as_ref();
-                let directory = directory.map(|it| canonical(it));
-                cwd.is_none() || directory == cwd
+                cwd.as_ref().is_none_or(|cwd| {
+                    entry
+                        .directory
+                        .as_ref()
+                        .is_some_and(|dir| canonical(dir) == *cwd)
+                })
             })
             .collect();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated));
         entries
             .into_iter()
             .filter_map(|entry| {
-                let directory = entry.directory.clone()?;
-                let title = entry
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| entry.meta.title.clone());
+                let directory = entry.directory?;
+                let title = entry.name.unwrap_or(entry.meta.title);
                 let updated = chrono::DateTime::<chrono::Utc>::from(entry.updated);
                 let updated = updated.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                 let info = acp::SessionInfo::new(entry.id.as_str().to_owned(), directory)
@@ -718,7 +717,9 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
                     let key = request.session_id.0.as_ref();
                     let opening = locked(&router.opening).get(key).cloned();
                     if let Some(opening) = opening {
-                        tokio::time::timeout(router.grace, opening).await.ok();
+                        tokio::time::timeout(router.grace, opening.none())
+                            .await
+                            .ok();
                     }
                     if let Ok(child) = router.child(&request.session_id) {
                         let asked = child.cx.send_request(request).block_task();
@@ -804,18 +805,19 @@ where
         return responder.respond_with_error(internal("rig acp is stopping: it opens no session"));
     }
     let held = router.tasks.hold();
-    let (done, answered) = oneshot::channel::<()>();
-    if let Some(key) = &saved {
+    let opening = if let Some(key) = &saved {
         let mut opening = locked(&router.opening);
-        if opening.contains_key(key.0.as_ref()) {
+        let std::collections::hash_map::Entry::Vacant(slot) = opening.entry(key.to_string()) else {
             return responder
                 .respond_with_error(invalid(format!("session {key} is already being opened")));
-        }
-        opening.insert(key.to_string(), answered.map(drop).boxed().shared());
-    }
+        };
+        Some(slot.insert(Pending::new()).hold())
+    } else {
+        None
+    };
     let router = router.clone();
     cx.clone().spawn(async move {
-        let _done = (done, held);
+        let _done = (opening, held);
         let reply = Arc::new(Reply::new(responder));
         let opened = async {
             let cwd = Router::cwd(&at)?;
@@ -929,15 +931,13 @@ pub(crate) fn install(app: &mut App) {
             return;
         }
     };
-    let mut command = match world.get_resource::<SessionCommand>() {
-        Some(command) => command.clone(),
-        None => match own_command(&base) {
-            Ok(command) => command,
-            Err(why) => {
-                app.refuse_run(format!("rig acp could not find its own program: {why}"));
-                return;
-            }
-        },
+    let command = world.get_resource::<SessionCommand>().cloned();
+    let mut command = match command.map_or_else(|| own_command(&base), Ok) {
+        Ok(command) => command,
+        Err(why) => {
+            app.refuse_run(format!("rig acp could not find its own program: {why}"));
+            return;
+        }
     };
     // Each session checks the tools `rig --tools … acp` gives against its own,
     // the client's MCP servers' among them.

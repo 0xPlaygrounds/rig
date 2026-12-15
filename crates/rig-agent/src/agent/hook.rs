@@ -419,7 +419,9 @@ pub struct RunSettled<'a> {
     pub outcome: SettledOutcome<'a>,
     /// Messages actually committed by this run, including its prompt and
     /// excluding input history. Available on error as well as success;
-    /// rejected or truncated answerless turns are not committed.
+    /// rejected or truncated answerless turns are not committed. Hooks can
+    /// see sensitive replies that pass the protocol but fail typed decoding
+    /// and are not saved to conversation memory.
     /// `None` means the run failed before its state was constructed.
     pub messages: Option<&'a [Arc<Message>]>,
 }

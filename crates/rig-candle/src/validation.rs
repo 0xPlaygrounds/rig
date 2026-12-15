@@ -1,7 +1,5 @@
 //! Configuration, tokenizer, safetensors, and GGUF validation.
 
-use std::collections::HashSet;
-
 use candle_core::quantized::{GgmlDType, gguf_file};
 use candle_transformers::models::llama::{Config, Llama3RopeType, LlamaEosToks};
 use safetensors::{Dtype as SafeDtype, SafeTensors};
@@ -10,8 +8,7 @@ use tokenizers::Tokenizer;
 
 use crate::CandleError;
 use crate::profile::{
-    ArtifactFormat, ConfigValues, ConversationProtocol, ProfileDefinition,
-    validate_config_requirements, validate_dimensions, validate_token_id,
+    ArtifactFormat, ConversationProtocol, ProfileDefinition, ValidatedProfile, validate_token_id,
     validate_tokenizer_requirements,
 };
 
@@ -138,35 +135,88 @@ pub(crate) struct ModelIdentity {
     pub(crate) rope_interleaved: Option<bool>,
 }
 
-pub(crate) fn validate_family_config(
+fn validate_dimensions(
+    definition: &ProfileDefinition,
+    dimensions: &[(&str, usize, usize)],
+) -> Result<(), CandleError> {
+    for &(field, value, expected) in dimensions {
+        if value != expected {
+            return Err(CandleError::ArtifactMismatch {
+                artifact: "config.json",
+                reason: format!(
+                    "{} requires {field}={expected}, found {value}",
+                    definition.name
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn config_mismatch(definition: &ProfileDefinition) -> CandleError {
+    CandleError::ArtifactMismatch {
+        artifact: "config.json",
+        reason: format!(
+            "{} configuration invariants do not match its validated profile",
+            definition.name
+        ),
+    }
+}
+
+pub(crate) fn validate_llama_profile(
     identity: &ModelIdentity,
     config: &Config,
     definition: &ProfileDefinition,
 ) -> Result<(), CandleError> {
-    let actual = [
-        ("hidden_size", config.hidden_size),
-        ("intermediate_size", config.intermediate_size),
-        ("vocab_size", config.vocab_size),
-        ("num_hidden_layers", config.num_hidden_layers),
-        ("num_attention_heads", config.num_attention_heads),
-        ("num_key_value_heads", config.num_key_value_heads),
-        ("max_position_embeddings", config.max_position_embeddings),
-    ];
-    validate_dimensions(definition, &actual)?;
-    validate_config_requirements(
+    let expected = &definition.config_identity;
+    let model_matches = identity
+        .model_type
+        .as_deref()
+        .map_or(!expected.required, |kind| kind == expected.model_type);
+    let architecture_matches = if identity.architectures.is_empty() {
+        !expected.required
+    } else {
+        identity
+            .architectures
+            .iter()
+            .any(|name| name == expected.architecture)
+    };
+    if !model_matches || !architecture_matches {
+        return Err(CandleError::UnsupportedModelFamily(format!(
+            "{} requires model_type `{}` and architecture `{}`",
+            definition.name, expected.model_type, expected.architecture
+        )));
+    }
+    let Some(expected) = &definition.gguf else {
+        return Ok(());
+    };
+    validate_dimensions(
         definition,
-        &ConfigValues {
-            hidden_act: identity.hidden_act.as_deref(),
-            attention_bias: identity.attention_bias,
-            mlp_bias: identity.mlp_bias,
-            rope_interleaved: identity.rope_interleaved,
-            tie_word_embeddings: config.tie_word_embeddings,
-            rms_norm_eps: config.rms_norm_eps,
-            rope_theta: config.rope_theta as f64,
-            bos_token_id: config.bos_token_id,
-            eos_token_id: None,
-        },
-    )
+        &[
+            ("hidden_size", config.hidden_size, 960),
+            ("intermediate_size", config.intermediate_size, 2560),
+            ("vocab_size", config.vocab_size, 49_152),
+            ("num_hidden_layers", config.num_hidden_layers, 32),
+            ("num_attention_heads", config.num_attention_heads, 15),
+            ("num_key_value_heads", config.num_key_value_heads, 5),
+            (
+                "max_position_embeddings",
+                config.max_position_embeddings,
+                8192,
+            ),
+        ],
+    )?;
+    if identity.hidden_act.as_deref() != Some("silu")
+        || identity.attention_bias != Some(false)
+        || identity.mlp_bias != Some(false)
+        || identity.rope_interleaved != Some(false)
+        || !config.tie_word_embeddings
+        || (config.rms_norm_eps - expected.rms_norm_eps).abs() > f64::EPSILON
+        || (f64::from(config.rope_theta) - expected.rope_theta).abs() > f64::EPSILON
+    {
+        return Err(config_mismatch(definition));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_qwen3_config(
@@ -183,17 +233,23 @@ pub(crate) fn validate_qwen3_config(
             "configuration must declare Qwen3ForCausalLM with model_type `qwen3`".to_string(),
         ));
     }
-    let actual = [
-        ("hidden_size", config.hidden_size),
-        ("intermediate_size", config.intermediate_size),
-        ("num_hidden_layers", config.num_hidden_layers),
-        ("num_attention_heads", config.num_attention_heads),
-        ("num_key_value_heads", config.num_key_value_heads),
-        ("head_dim", config.head_dim),
-        ("max_position_embeddings", config.max_position_embeddings),
-        ("vocab_size", config.vocab_size),
-    ];
-    validate_dimensions(definition, &actual)?;
+    validate_dimensions(
+        definition,
+        &[
+            ("hidden_size", config.hidden_size, 2560),
+            ("intermediate_size", config.intermediate_size, 9728),
+            ("num_hidden_layers", config.num_hidden_layers, 36),
+            ("num_attention_heads", config.num_attention_heads, 32),
+            ("num_key_value_heads", config.num_key_value_heads, 8),
+            ("head_dim", config.head_dim, 128),
+            (
+                "max_position_embeddings",
+                config.max_position_embeddings,
+                40_960,
+            ),
+            ("vocab_size", config.vocab_size, 151_936),
+        ],
+    )?;
     if !config
         .num_attention_heads
         .is_multiple_of(config.num_key_value_heads)
@@ -205,20 +261,16 @@ pub(crate) fn validate_qwen3_config(
                 .to_string(),
         });
     }
-    validate_config_requirements(
-        definition,
-        &ConfigValues {
-            hidden_act: Some(config.hidden_act.as_str()),
-            attention_bias: Some(config.attention_bias),
-            mlp_bias: None,
-            rope_interleaved: None,
-            tie_word_embeddings: config.tie_word_embeddings,
-            rms_norm_eps: config.rms_norm_eps,
-            rope_theta: config.rope_theta,
-            bos_token_id: Some(config.bos_token_id),
-            eos_token_id: Some(config.eos_token_id),
-        },
-    )?;
+    let expected = gguf_requirements(definition)?;
+    if config.hidden_act != "silu"
+        || config.attention_bias
+        || !config.tie_word_embeddings
+        || (config.rms_norm_eps - expected.rms_norm_eps).abs() > f64::EPSILON
+        || (config.rope_theta - expected.rope_theta).abs() > f64::EPSILON
+        || Some((config.bos_token_id, config.eos_token_id)) != expected.special_ids
+    {
+        return Err(config_mismatch(definition));
+    }
     validate_token_id("bos_token_id", config.bos_token_id, config.vocab_size)?;
     validate_token_id("eos_token_id", config.eos_token_id, config.vocab_size)?;
     Ok(())
@@ -265,8 +317,8 @@ pub(crate) fn detect_model_family(
 pub(crate) fn validate_tokenizer(
     config: &Config,
     tokenizer: &Tokenizer,
-    definition: &ProfileDefinition,
-) -> Result<HashSet<u32>, CandleError> {
+    definition: &'static ProfileDefinition,
+) -> Result<ValidatedProfile, CandleError> {
     if let Some(token) = config.bos_token_id {
         validate_token_id("bos_token_id", token, config.vocab_size)?;
     }
@@ -288,6 +340,7 @@ pub(crate) fn validate_tokenizer(
         definition,
         tokenizer,
         config.vocab_size,
+        config.max_position_embeddings,
         config.bos_token_id,
         configured_eos,
     )
@@ -673,21 +726,21 @@ pub(crate) fn validate_qwen3_gguf_tensors(
         content,
         "token_embd.weight",
         &[config.vocab_size, config.hidden_size],
-        requirements.token_embedding_dtypes,
+        &[GgmlDType::Q6K],
     )?;
     validate_gguf_tensor_dtype(
         content,
         "output_norm.weight",
         &[config.hidden_size],
-        requirements.norm_dtypes,
+        &[GgmlDType::F32],
     )?;
     let (hidden, intermediate) = (config.hidden_size, config.intermediate_size);
     let query_size = config.num_attention_heads * config.head_dim;
     let kv_size = config.num_key_value_heads * config.head_dim;
     let (matrix, mixed, norm) = (
-        requirements.matrix_dtypes,
-        requirements.mixed_matrix_dtypes,
-        requirements.norm_dtypes,
+        &[GgmlDType::Q4K],
+        &[GgmlDType::Q4K, GgmlDType::Q6K],
+        &[GgmlDType::F32],
     );
     let layers: [(&str, &[usize], &[GgmlDType]); 11] = [
         ("attn_q.weight", &[query_size, hidden], matrix),

@@ -37,7 +37,6 @@ use super::pick::{
 };
 use super::renderers::{
     CallState, LookLine, RenderKey, Renderers, ToolRender, UNNAMED_HOLD, reasoning_lines,
-    reply_lines,
 };
 use super::selection::{Selection, SurfaceId, Surfaces};
 use super::status::{AppStatus, StatusItems, StatusLine};
@@ -49,7 +48,7 @@ use super::transcript::{
 };
 use super::view::{
     CallItem, DrawnRow, DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, TranscriptItem,
-    TranscriptSlot, TranscriptView, TuiView, message_items, unwrapped_row,
+    TranscriptSlot, TranscriptView, TuiView, unwrapped_row,
 };
 use super::wrap::wrap_all;
 use rig_core::conversation;
@@ -378,14 +377,9 @@ impl TranscriptLayout {
         world.get::<AgentId>(agent)?;
         world.get::<Conversation>(agent)?;
         let mut transcript = Transcript::default();
-        let mut renderers = Renderers::new((None, Some(agent), width), HashMap::new());
         let showing = Showing::Agent(agent, true);
-        let parts = lay_out_rendered(
-            world,
-            (&mut transcript, &mut renderers),
-            (view, &showing, width),
-        )?;
-        Some(transcript.laid_out(Some(agent), &parts, &view.highlights, 0..0))
+        lay_out_rendered(world, &mut transcript, None, view, &showing, width)
+            .then(|| transcript.laid_out(Some(agent), &view.highlights, 0..0))
     }
 }
 
@@ -405,23 +399,29 @@ pub(crate) enum Showing<'v> {
 struct SourcesState(bevy_ecs::system::SystemState<LayoutSources<'static, 'static>>);
 
 /// Brings `transcript` up to date with `showing` through
-/// [`crate::TranscriptRender`] and returns its parts: one pass draws the
+/// [`crate::TranscriptRender`] and commits its parts. One pass draws the
 /// default lines and collects the requests of what is not cached, the
 /// render systems run, and a second pass lays out only what they changed.
-/// `None` when the sources cannot be read.
+/// Returns false when the sources cannot be read.
 pub(crate) fn lay_out_rendered(
     world: &mut World,
-    (transcript, renderers): (&mut Transcript, &mut Renderers),
-    (view, showing, width): (&TranscriptView, &Showing<'_>, u16),
-) -> Option<Vec<Part>> {
+    transcript: &mut Transcript,
+    pane: Option<Entity>,
+    view: &TranscriptView,
+    showing: &Showing<'_>,
+    width: u16,
+) -> bool {
+    let agent = match *showing {
+        Showing::Agent(agent, _) => Some(agent),
+        _ => None,
+    };
+    let cached = std::mem::take(&mut transcript.rendered);
+    let mut renderers = Renderers::new((pane, agent, width), cached);
     let mut state = match world.remove_resource::<SourcesState>() {
         Some(state) => state,
         None => SourcesState(bevy_ecs::system::SystemState::new(world)),
     };
-    let pass = |world: &World,
-                state: &mut SourcesState,
-                transcript: &mut Transcript,
-                renderers: &Renderers| {
+    let mut pass = |world: &World, renderers: &Renderers| {
         let from = state.0.get(world).ok()?;
         Some(lay_out_transcript(
             transcript,
@@ -431,12 +431,15 @@ pub(crate) fn lay_out_rendered(
             width,
         ))
     };
-    let mut parts = pass(world, &mut state, transcript, renderers);
+    let mut parts = pass(world, &renderers);
     if parts.is_some() && renderers.run(world) {
-        parts = pass(world, &mut state, transcript, renderers);
+        parts = pass(world, &renderers);
     }
     world.insert_resource(state);
-    parts
+    let complete = parts.is_some();
+    transcript.rendered = renderers.cached;
+    transcript.commit(parts.unwrap_or_default());
+    complete
 }
 
 #[derive(SystemParam)]
@@ -553,10 +556,10 @@ fn lay_out_transcript(
         transcript.clear();
         let (mut extra, mut marks) = (Vec::new(), Vec::new());
         let notices = notices.numbered();
-        for notice in notices.filter(|(_, notice)| notice.is_for_every_agent()) {
+        for notice in notices.filter(|(_, notice)| notice.agent.is_none()) {
             marks.push(notice_lines(notice, &mut extra));
         }
-        parts.push(Part::rows(&extra, &marks, wrap_width));
+        parts.push(Part::rows(extra, marks, wrap_width));
         return parts;
     };
     let turn = agent.and_then(|(entity, _)| from.active.get(entity).ok());
@@ -579,7 +582,7 @@ fn lay_out_transcript(
         .map(|(_, id)| facts.children(&from.live_calls(), &id.0, forked_from))
         .unwrap_or_default();
     let entries = ShownEntries::new(conversation, replaced);
-    let count = entries.len();
+    let count = entries.ordered.len();
     // Notes and notices before the first message, after each message,
     // and notices inside one, by where it is among the entries drawn.
     let mut gaps = vec![Vec::new(); count + 1];
@@ -593,6 +596,7 @@ fn lay_out_transcript(
         inside: HashMap::new(),
         facts,
         theme,
+        width: wrap_width,
         children: &children,
         marks: &view.marks,
         stops: &stops,
@@ -613,43 +617,18 @@ fn lay_out_transcript(
             gap.push(annotation);
         }
     };
-    let live = |slot| {
-        Some(match slot {
-            TranscriptSlot::Top => TranscriptSlot::Top,
-            TranscriptSlot::After(index) => TranscriptSlot::After(entries.of_live(index)?),
-            TranscriptSlot::Inside(index, item) => {
-                TranscriptSlot::Inside(entries.of_live(index)?, item)
-            }
-        })
-    };
     if let Some((_, id)) = agent {
         for (at, notice) in notices.numbered() {
-            let Some(slot) = notice.slot(id, conversation) else {
-                continue;
-            };
-            let archived = notice.message_in(id).and_then(|(message, items)| {
-                let index = entries.of_archived(message)?;
-                Some(if message_items(entries.get(index)?.message) > items {
-                    TranscriptSlot::Inside(index, items)
-                } else {
-                    TranscriptSlot::After(index)
-                })
-            });
-            if let Some(slot) = archived.or_else(|| live(slot)) {
+            if let Some(slot) = notice.slot(id, conversation, &entries) {
                 place(slot, Annotation::Notice(at, notice));
             }
         }
     }
     for (id, aside) in conversation.asides() {
-        let archived = aside.after.and_then(|after| entries.of_archived(after));
-        let slot = archived
-            .map(TranscriptSlot::After)
-            .or_else(|| live(TranscriptSlot::of_aside(aside, conversation)));
-        if let Some(slot) = slot {
-            place(slot, Annotation::Aside(id, aside));
-        }
+        let slot = TranscriptSlot::of_aside(aside, conversation, Some(&entries));
+        place(slot, Annotation::Aside(id, aside));
     }
-    transcript.update(&entries, changed, &look, width);
+    transcript.update(&entries, changed, &look);
     for (index, gap) in gaps.into_iter().enumerate() {
         let (mut extra, mut marks) = (Vec::new(), Vec::new());
         // Asides have their own parts above the notices that share the next part.
@@ -658,7 +637,7 @@ fn lay_out_transcript(
                 Annotation::Aside(..) => {
                     let mut lines = Vec::new();
                     if let Some(mark) = annotation.draw(&look, None, &mut lines) {
-                        parts.push(Part::rows(&lines, &[mark], wrap_width));
+                        parts.push(Part::rows(lines, vec![mark], wrap_width));
                     }
                 }
                 Annotation::Notice(..) => marks.extend(annotation.draw(&look, None, &mut extra)),
@@ -674,9 +653,7 @@ fn lay_out_transcript(
             if let Some((call, partial)) = partial {
                 extra.extend(reasoning_lines(&partial.reasoning, wrap_width, theme));
                 if !partial.text.is_empty() {
-                    extra.push(LookLine::default());
-                    let marks = look.marks_in(MarkIn::Streaming(call));
-                    extra.extend(reply_lines(&partial.text, &marks, wrap_width, theme));
+                    look.reply(&partial.text, Some(MarkIn::Streaming(call)), &mut extra);
                 }
                 for (at, call) in partial.calls.iter().enumerate() {
                     let item = Some(CallItem::Streaming(at));
@@ -696,10 +673,13 @@ fn lay_out_transcript(
             if let Some((entity, _)) = agent {
                 inbox_lines(from, entity, theme, &mut extra);
             }
-            parts.push(Part::rows(&extra, &marks, wrap_width));
+            parts.push(Part::rows(extra, marks, wrap_width));
             break;
         }
-        let stands_for = entries.get(index).map_or(0, |entry| entry.stands_for);
+        let stands_for = entries
+            .ordered
+            .get(index)
+            .map_or(0, |entry| entry.stands_for);
         if stands_for > 0 {
             let text = match stands_for {
                 1 => "── 1 message above was compacted ──".to_owned(),
@@ -711,7 +691,7 @@ fn lay_out_transcript(
             ]);
         }
         if !extra.is_empty() {
-            parts.push(Part::rows(&extra, &marks, wrap_width));
+            parts.push(Part::rows(extra, marks, wrap_width));
         }
         parts.push(Part::Message(index));
     }
@@ -938,9 +918,8 @@ pub(crate) fn render(
     let mut panels: Vec<_> = panels.iter().collect();
     let order = |entity| panel::spawn_order(ticks.this_run(), &spawns, entity);
     panels.sort_by_key(|(entity, panel, _)| (layer(panel), order(*entity)));
-    let (under, over_picker): (Vec<_>, Vec<_>) = panels
-        .into_iter()
-        .partition(|(_, panel, _)| layer(panel) < 3);
+    let split = panels.partition_point(|(_, panel, _)| layer(panel) < 3);
+    let (under, over_picker) = panels.split_at(split);
     // The question the editor with the keys holds the answer to.
     let edit = state.answering().and_then(|ask| choices.shown(ask));
     let cursor = carets
@@ -969,7 +948,7 @@ pub(crate) fn render(
                 overlays.push(canvas.area());
             }
         };
-        for panel in &under {
+        for panel in under {
             copy(frame, panel, &mut surfaces);
         }
         let body = edit.as_ref().zip(keyed);
@@ -992,7 +971,7 @@ pub(crate) fn render(
                 over.push(area);
                 surfaces.0.push((SurfaceId::Overlay(1), area));
                 if side_by_side(&shown, preview) {
-                    for panel in &over_picker {
+                    for panel in over_picker {
                         copy(frame, panel, &mut surfaces);
                     }
                 }

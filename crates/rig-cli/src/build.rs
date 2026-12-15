@@ -25,7 +25,7 @@ use rig_harness_protocol::fs;
 use rig_harness_protocol::launch::{Launch, Purpose};
 use rig_harness_protocol::{AgentDescription, BUILD_SAYS, Home, RunDir, config, first_errors};
 
-use super::project::{self, Manifest, PACKAGE, RigSource, path_crates};
+use super::project::{self, Manifest, PACKAGE, RigSource};
 use super::{BEVY_VERSION, COMMIT, LONG_VERSION, locks};
 
 /// Whether a build that is already known gets staged again.
@@ -1303,29 +1303,30 @@ fn bevy_pins<'a>(
     bevy: &BTreeSet<String>,
 ) -> Vec<String> {
     const KINDS: [&str; 2] = ["dependencies", "build-dependencies"];
-    let mut directories: Vec<PathBuf> = Vec::new();
-    for plugin in crates {
-        let mut new = |_: &str, directory: &Path| {
-            let new = !directories.iter().any(|read| read == directory);
-            if new {
-                directories.push(directory.to_path_buf());
-            }
-            new
-        };
-        if new("", plugin) {
-            path_crates(plugin, &KINDS, &mut new);
-        }
-    }
+    let mut directories = Vec::new();
     let mut pins = Vec::new();
-    for directory in &directories {
-        let Ok(manifest) = Manifest::read(directory) else {
-            continue;
-        };
+    let mut visit = |manifest: &Manifest| {
         manifest.visit_dependencies(&KINDS, |origin, table, key, item| {
             let pin = origin.refused(table, key, item, bevy);
             // Crates of one workspace inherit the same line.
             pins.extend(pin.filter(|pin| !pins.contains(pin)));
         });
+    };
+    for plugin in crates {
+        if !directories.iter().any(|seen| seen == plugin)
+            && let Ok(root) = Manifest::read(plugin)
+        {
+            directories.push(plugin.to_owned());
+            visit(&root);
+            root.walk(&KINDS, &mut |_, dir, child| {
+                if directories.contains(&dir) {
+                    return false;
+                }
+                directories.push(dir);
+                visit(child);
+                true
+            });
+        }
     }
     pins
 }

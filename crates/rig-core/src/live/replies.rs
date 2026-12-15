@@ -8,6 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::{AudioChunk, AudioFormat, LiveError, LiveEvent, LiveWire, ReplyStatus, SilenceLevel};
+use crate::link::Close;
 use crate::session::Tx;
 
 /// The one local outcome of an announced tool call.
@@ -717,6 +718,20 @@ impl Replies {
             self.close_calls(CallClosed::MachineFailed, out)?;
         }
         turn
+    }
+
+    /// Settle outstanding calls before reporting the link's own end.
+    pub(crate) fn link_end<W: LiveWire, E>(
+        &mut self,
+        end: Result<Option<Close>, ProviderError>,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
+        let why = match &end {
+            Ok(close) => LiveError::from_close(close.as_ref()),
+            Err(_) => LiveError::abnormal("link failed"),
+        };
+        self.close_calls(CallClosed::Session(why), out)?;
+        super::closed(end?, out)
     }
 
     pub(crate) fn local_close<W: LiveWire, E>(

@@ -314,6 +314,12 @@ impl AgentConfig {
 }
 
 impl Agent {
+    /// Create an agent over `model` with a one-call budget and no tools.
+    /// Use [`AgentBuilder`] to register tools or routes before building.
+    pub fn new(model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>) -> Self {
+        AgentBuilder::new(model).build()
+    }
+
     /// Return serializable request settings and run policy, excluding live models,
     /// tools, and hooks.
     pub fn run_spec(&self) -> RunSpec {

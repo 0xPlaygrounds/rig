@@ -12,7 +12,7 @@ use rig_tui::ratatui::text::{Line, Span};
 use rig_tui::{LookLine, OUTPUT_INDENT, ToolRender, text_rows};
 
 pub(super) fn read(view: &ToolRender) -> Vec<LookLine> {
-    let path = view.argument("path").unwrap_or_default().to_owned();
+    let path = view.argument("path").unwrap_or_default();
     let number = |key: &str| usize::try_from(view.call.function.arguments.get(key)?.as_u64()?).ok();
     let range = match (number("offset"), number("limit")) {
         (Some(offset), Some(limit)) => format!("lines {offset}..{}", offset.saturating_add(limit)),
@@ -28,7 +28,7 @@ pub(super) fn read(view: &ToolRender) -> Vec<LookLine> {
     let detail = shown.map_or(range, span);
     let mut rows = vec![view.header(format!("read {path}"), detail).into()];
     match view.result_text() {
-        Some(text) if !view.failed() => rows.extend(read_rows(&text, &path, shown)),
+        Some(text) if !view.failed() => rows.extend(read_rows(&text, path, shown)),
         _ => rows.extend(view.result_lines()),
     }
     rows
@@ -73,7 +73,7 @@ fn span(shown: LinesShown) -> String {
 /// file; just the reply when it published no hunks, such as for a change
 /// too large for the session to keep or one with a secret across lines.
 pub(super) fn edit(view: &ToolRender) -> Vec<LookLine> {
-    let path = view.argument("path").unwrap_or_default().to_owned();
+    let path = view.argument("path").unwrap_or_default();
     let mut lines = vec![view.header(format!("edit {path}"), "").into()];
     let changed = view
         .facts
@@ -99,14 +99,14 @@ pub(super) fn edit(view: &ToolRender) -> Vec<LookLine> {
 }
 
 pub(super) fn write(view: &ToolRender) -> Vec<LookLine> {
-    let path = view.argument("path").unwrap_or_default().to_owned();
+    let path = view.argument("path").unwrap_or_default();
     let content = view.argument("content").unwrap_or_default();
     let header = view.header(format!("write {path}"), lines(content.lines().count()));
     let mut rows = vec![header.into()];
     if view.failed() {
         rows.extend(view.result_lines());
     } else {
-        rows.extend(code_rows(content, Language::File(&path)));
+        rows.extend(code_rows(content, Language::File(path)));
     }
     rows
 }

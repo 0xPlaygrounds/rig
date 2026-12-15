@@ -166,11 +166,7 @@ impl Error {
 /// what its transport called it ([`Error::Transient`] or
 /// [`Error::Permanent`]), not by what it lacks.
 pub const fn retryable_status(status: Option<u16>) -> bool {
-    match status {
-        None => false,
-        Some(408 | 425 | 429) => true,
-        Some(s) => s >= 500 && s <= 599,
-    }
+    matches!(status, Some(408 | 425 | 429 | 500..=599))
 }
 
 /// What a request carries: bytes, or a multipart form.
@@ -335,6 +331,7 @@ impl ResponseBody {
                         "response body sent too many empty chunks",
                     ));
                 }
+                continue;
             }
             let room = keep.saturating_sub(bytes.len());
             bytes.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
@@ -356,20 +353,33 @@ impl ResponseBody {
         // Allow for a leading BOM and one byte to distinguish exact fit from truncation.
         let keep = limit.min(DEFAULT_ERROR_BODY_LIMIT + BOM.len() + 1);
         let read = self.read_prefix(limit, keep).await;
-        (!matches!(read.end, BodyEnd::Truncated)).then(|| error_text(&read))
+        (!matches!(read.end, BodyEnd::Truncated)).then(|| error_text(read))
     }
 }
 
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
-fn error_text(read: &BoundedBody) -> String {
-    let bytes = read.bytes.strip_prefix(BOM).unwrap_or(&read.bytes);
-    let prefix = bytes.get(..DEFAULT_ERROR_BODY_LIMIT).unwrap_or(bytes);
-    let mut text = String::from_utf8_lossy(prefix).into_owned();
-    if matches!(read.end, BodyEnd::Truncated) || prefix.len() < bytes.len() {
+fn error_text(read: BoundedBody) -> String {
+    let bytes = Vec::from(read.bytes);
+    let body = bytes.strip_prefix(BOM).unwrap_or(&bytes);
+    let prefix = body.get(..DEFAULT_ERROR_BODY_LIMIT).unwrap_or(body);
+    let truncated = matches!(read.end, BodyEnd::Truncated) || prefix.len() < body.len();
+    // Reuse a full buffer without retaining spare capacity on the error.
+    let mut text = if prefix.len() == bytes.capacity() {
+        lossy_text(bytes)
+    } else {
+        String::from_utf8_lossy(prefix).into_owned()
+    };
+    if truncated {
         text.push_str("\n[Response body truncated after 64 KiB]");
     }
     text
+}
+
+/// Transfer the transport's buffer to the text when it is valid UTF-8.
+pub(crate) fn lossy_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 /// The error a non-success reply becomes: its status and headers, and at
@@ -387,7 +397,7 @@ pub async fn into_status_error(
     let text = if read.bytes.is_empty() {
         read.diagnostic()
     } else {
-        error_text(&read)
+        error_text(read)
     };
     Error::non_success_with_details(status, headers, text)
 }

@@ -336,7 +336,7 @@ pub(crate) fn install(app: &mut App) {
         .filter_map(mcp_server)
         .map(|(asked, server)| {
             let name = &server.name;
-            if asked != *name {
+            if asked != name {
                 renamed.push(format!(
                     "MCP server \"{asked}\" is `{name}` in rig: its tools are `{name}__<tool>`."
                 ));
@@ -436,18 +436,25 @@ fn running(servers: &[acp::McpServer]) -> BTreeMap<String, Result<ServerSpec, St
 
 /// One of the client's MCP servers as rig-mcp-client takes it, with the
 /// name the client gave it; `None` for one of a kind ACP may add later.
-fn mcp_server(server: &acp::McpServer) -> Option<(String, AddMcpServer)> {
+fn mcp_server(server: &acp::McpServer) -> Option<(&str, AddMcpServer)> {
     let (name, spec) = match server {
         acp::McpServer::Stdio(stdio) => {
             // An environment's names are alike in any case on Windows.
-            let env = stdio.env.iter().map(|var| (&var.name, &var.value));
+            let mut env = BTreeMap::new();
+            for var in &stdio.env {
+                // Keep the spelling of the last occurrence, too.
+                if cfg!(windows) {
+                    env.retain(|name: &String, _| !name.eq_ignore_ascii_case(&var.name));
+                }
+                env.insert(var.name.clone(), var.value.clone());
+            }
             let spec = ServerSpec::Stdio {
                 command: stdio.command.to_string_lossy().into_owned(),
                 args: stdio.args.clone(),
-                env: last_of(env, cfg!(windows)),
+                env,
                 cwd: None,
             };
-            (stdio.name.clone(), Ok(spec))
+            (stdio.name.as_str(), Ok(spec))
         }
         acp::McpServer::Http(http) => {
             // Header names are alike in any case, and go out lowercase: a
@@ -460,16 +467,16 @@ fn mcp_server(server: &acp::McpServer) -> Option<(String, AddMcpServer)> {
                 url: http.url.clone(),
                 headers: headers.collect(),
             };
-            (http.name.clone(), Ok(spec))
+            (http.name.as_str(), Ok(spec))
         }
         acp::McpServer::Sse(sse) => {
             let why = "rig speaks MCP over stdio and streamable HTTP, not SSE".to_owned();
-            (sse.name.clone(), Err(why))
+            (sse.name.as_str(), Err(why))
         }
         _ => return None,
     };
     let server = AddMcpServer {
-        name: server_name(&name),
+        name: server_name(name),
         spec,
     };
     Some((name, server))
@@ -495,20 +502,6 @@ fn server_name(given: &str) -> String {
     }
 }
 
-/// `pairs` as a map, a later pair of a name replacing an earlier one, names
-/// alike in any case when `any_case`.
-fn last_of<'a>(
-    pairs: impl Iterator<Item = (&'a String, &'a String)>,
-    any_case: bool,
-) -> BTreeMap<String, String> {
-    let mut kept: Vec<(String, String)> = Vec::new();
-    for (name, value) in pairs {
-        kept.retain(|(had, _)| had != name && !(any_case && had.eq_ignore_ascii_case(name)));
-        kept.push((name.clone(), value.clone()));
-    }
-    kept.into_iter().collect()
-}
-
 /// Serves ACP on stdio, handing each request to the app, until the app
 /// answered every request and dropped `done`: the end of stdin is a request
 /// too ([`Request::Ended`]), so the answers the exit owes still go out.
@@ -519,9 +512,8 @@ async fn serve(
     limit: usize,
     done: tokio::sync::oneshot::Receiver<()>,
 ) {
-    let post = async |request| Session::post(&sender, &wake, request).await;
-    let open = async |servers, opening| {
-        post(Request::Open(servers, opening)).await;
+    let post = async |request| {
+        Session::post(&sender, &wake, request).await;
         Ok(())
     };
     let result = Agent
@@ -530,7 +522,7 @@ async fn serve(
         .on_receive_request(
             async |request: acp::InitializeRequest, responder, cx: ConnectionTo<Client>| {
                 let client = Box::new(request.client_capabilities);
-                post(Request::Init(client, cx)).await;
+                post(Request::Init(client, cx)).await?;
                 responder.respond(crate::initialized())
             },
             agent_client_protocol::on_receive_request!(),
@@ -538,42 +530,41 @@ async fn serve(
         .on_receive_request(
             async |request: acp::NewSessionRequest, responder, _| {
                 let reply = Reply::new(responder);
-                open(request.mcp_servers, Opening::New(reply)).await
+                post(Request::Open(request.mcp_servers, Opening::New(reply))).await
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async |request: acp::LoadSessionRequest, responder, _| {
                 let reply = Reply::new(responder);
-                open(request.mcp_servers, Opening::Load(reply, None)).await
+                post(Request::Open(
+                    request.mcp_servers,
+                    Opening::Load(reply, None),
+                ))
+                .await
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async |request: acp::ResumeSessionRequest, responder, _| {
                 let reply = Reply::new(responder);
-                open(request.mcp_servers, Opening::Resume(reply)).await
+                post(Request::Open(request.mcp_servers, Opening::Resume(reply))).await
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async |request: acp::PromptRequest, responder, _| {
-                post(Request::Prompt(request, Reply::new(responder))).await;
-                Ok(())
+                post(Request::Prompt(request, Reply::new(responder))).await
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_notification(
-            async |_: acp::CancelNotification, _| {
-                post(Request::Cancel).await;
-                Ok(())
-            },
+            async |_: acp::CancelNotification, _| post(Request::Cancel).await,
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
             async |request: acp::SetSessionConfigOptionRequest, responder, _| {
-                post(Request::Config(request, Reply::new(responder))).await;
-                Ok(())
+                post(Request::Config(request, Reply::new(responder))).await
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -581,8 +572,7 @@ async fn serve(
             async |_: acp::CloseSessionRequest, responder, _| {
                 // Closed however the session ends.
                 let closed = Ok(acp::CloseSessionResponse::new());
-                post(Request::Close(Reply::owed(responder, closed, None))).await;
-                Ok(())
+                post(Request::Close(Reply::owed(responder, closed, None))).await
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -590,18 +580,15 @@ async fn serve(
             crate::stdio::stdio(std::io::stdin(), writer.clone(), limit, "rig acp-session"),
             async |cx: ConnectionTo<Client>| {
                 // The router left: it closed stdin, or stopped reading.
-                let read = async {
-                    futures::future::select(
-                        std::pin::pin!(cx.incoming_closed()),
-                        std::pin::pin!(writer.gone()),
-                    )
-                    .await;
-                    post(Request::Ended).await;
-                    std::future::pending::<()>().await;
-                };
+                let mut done = done;
                 tokio::select! {
-                    () = read => {}
-                    _ = done => {}
+                    () = cx.incoming_closed() => {}
+                    () = writer.gone() => {}
+                    _ = &mut done => return Ok(()),
+                }
+                tokio::select! {
+                    _ = post(Request::Ended) => { done.await.ok(); }
+                    _ = &mut done => {}
                 }
                 Ok(())
             },
@@ -610,7 +597,7 @@ async fn serve(
     if let Err(error) = result {
         let said = format!("rig acp-session: {error}\n");
         writer.write(rig_harness::host::pipes::Stream::Err, said.into_bytes());
-        post(Request::Ended).await;
+        post(Request::Ended).await.ok();
     }
 }
 
@@ -826,7 +813,7 @@ fn open(mut opened: Opened) {
             &id.0,
             conversation,
             &replaced,
-            &cwd,
+            cwd,
             &*opened.workspace.0,
         ));
     }

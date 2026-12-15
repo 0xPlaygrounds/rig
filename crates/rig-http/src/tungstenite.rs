@@ -103,13 +103,11 @@ async fn handshake(
         Ok((socket, response))
     };
 
-    let Some(timeout) = timeout else {
-        return connect.await;
-    };
-
-    match crate::wasm_compat::timeout(timeout, connect).await {
-        Ok(result) => result,
-        Err(_) => Err(Error::transient(ConnectTimeout(timeout))),
+    match timeout {
+        Some(timeout) => crate::wasm_compat::timeout(timeout, connect)
+            .await
+            .map_err(|_| Error::transient(ConnectTimeout(timeout)))?,
+        None => connect.await,
     }
 }
 

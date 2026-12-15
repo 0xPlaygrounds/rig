@@ -144,19 +144,21 @@ impl Chat {
 
         // Defer the schema until a tool result exists: a constrained reply
         // cannot call a tool.
-        let answered = messages
-            .iter()
-            .any(|message| message.get("role").and_then(Value::as_str) == Some("tool"));
         let format = request
             .output_schema
-            .clone()
-            .filter(|_| tools.is_empty() || answered)
+            .as_ref()
+            .filter(|_| {
+                tools.is_empty()
+                    || messages
+                        .iter()
+                        .any(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
+            })
             .map(|schema| schema.to_value());
 
         Ok(set_fields([
             ("model", Some(Value::String(model))),
             ("messages", Some(Value::Array(messages))),
-            ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
+            ("tools", chat::nonempty(tools)),
             ("format", format),
             (
                 "options",
@@ -203,10 +205,7 @@ impl Chat {
                 "thinking",
                 (!thinking.is_empty()).then(|| Value::String(thinking.join("\n"))),
             ),
-            (
-                "tool_calls",
-                (!calls.is_empty()).then_some(Value::Array(calls)),
-            ),
+            ("tool_calls", chat::nonempty(calls)),
         ])))
     }
 }
@@ -234,10 +233,7 @@ fn user_message(parts: &[UserContent]) -> Result<Value, EncodeError> {
     Ok(Value::Object(set_fields([
         ("role", Some(Value::from("user"))),
         ("content", Some(Value::String(texts.join("\n")))),
-        (
-            "images",
-            (!images.is_empty()).then_some(Value::Array(images)),
-        ),
+        ("images", chat::nonempty(images)),
     ])))
 }
 
