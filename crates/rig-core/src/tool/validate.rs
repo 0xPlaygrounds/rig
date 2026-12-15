@@ -52,7 +52,7 @@
 
 use std::{
     cmp::Ordering,
-    fmt,
+    fmt::{self, Write as _},
     ops::ControlFlow::{self, Break, Continue},
 };
 
@@ -82,6 +82,14 @@ impl fmt::Display for Problem {
             write!(f, "{}: {}", self.at, self.what)
         }
     }
+}
+
+pub(super) fn quoted<'a>(mut names: impl Iterator<Item = &'a String>) -> Option<String> {
+    let mut list = format!("`{}`", names.next()?);
+    for name in names {
+        let _ = write!(list, ", `{name}`");
+    }
+    Some(list)
 }
 
 /// Checks `value` against `schema`: `Ok` when it fits; otherwise every
@@ -149,14 +157,13 @@ enum Path<'a> {
 }
 
 impl Path<'_> {
-    fn write_into(&self, out: &mut String) {
-        use fmt::Write as _;
+    fn to_pointer(&self) -> String {
         match self {
-            Self::Root => {}
+            Self::Root => String::new(),
             Self::Key(parent, key) => {
-                parent.write_into(out);
+                let mut out = parent.to_pointer();
                 out.push('/');
-                if key.bytes().any(|b| b == b'~' || b == b'/') {
+                if key.contains(['~', '/']) {
                     for ch in key.chars() {
                         match ch {
                             '~' => out.push_str("~0"),
@@ -167,18 +174,14 @@ impl Path<'_> {
                 } else {
                     out.push_str(key);
                 }
+                out
             }
             Self::Index(parent, index) => {
-                parent.write_into(out);
+                let mut out = parent.to_pointer();
                 let _ = write!(out, "/{index}");
+                out
             }
         }
-    }
-
-    fn to_pointer(&self) -> String {
-        let mut out = String::new();
-        self.write_into(&mut out);
-        out
     }
 }
 
@@ -350,45 +353,35 @@ impl<'s> Validator<'s> {
         let additional = schema
             .get("additionalProperties")
             .filter(|_| !schema.contains_key("patternProperties"));
-        let required = schema.get("required").and_then(Value::as_array);
+        let required = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
         for (key, field) in fields {
             let child_path = Path::Key(path, key.as_str());
-            match (
-                properties.and_then(|declared| declared.get(key)),
-                additional,
-            ) {
-                (Some(_), _) if field.is_null() && !is_required(required, key) => {}
+            let property = properties.and_then(|declared| declared.get(key));
+            match (property, additional) {
+                (Some(_), _) if field.is_null() && !required.clone().any(|name| name == key) => {}
                 (None, Some(Value::Bool(false))) => {
                     sink.push(&child_path, || {
-                        let allowed: Vec<String> = properties
-                            .into_iter()
-                            .flat_map(Map::keys)
-                            .map(|name| format!("`{name}`"))
-                            .collect();
-                        if allowed.is_empty() {
-                            "not allowed: no keys are".to_owned()
-                        } else {
-                            format!("not allowed; the keys are {}", allowed.join(", "))
+                        match quoted(properties.into_iter().flat_map(Map::keys)) {
+                            Some(keys) => format!("not allowed; the keys are {keys}"),
+                            None => "not allowed: no keys are".to_owned(),
                         }
                     })?;
                 }
                 (Some(property), _) | (None, Some(property)) => {
-                    self.check(
-                        property,
-                        Target::Value(field),
-                        &child_path,
-                        &Refs::Empty,
-                        sink,
-                    )?;
+                    let target = Target::Value(field);
+                    self.check(property, target, &child_path, &Refs::Empty, sink)?;
                 }
                 (None, None) => {}
             }
         }
-        if let Some(required) = required {
-            for name in required.iter().filter_map(Value::as_str) {
-                if !fields.contains_key(name) {
-                    sink.push(&Path::Key(path, name), || "missing".to_owned())?;
-                }
+        for name in required {
+            if !fields.contains_key(name) {
+                sink.push(&Path::Key(path, name), || "missing".to_owned())?;
             }
         }
         Continue(())
@@ -421,13 +414,8 @@ impl<'s> Validator<'s> {
             let Some(subschema) = prefix.get(index).or(rest) else {
                 break;
             };
-            self.check(
-                subschema,
-                Target::Value(item),
-                &Path::Index(path, index),
-                &Refs::Empty,
-                sink,
-            )?;
+            let child = Path::Index(path, index);
+            self.check(subschema, Target::Value(item), &child, &Refs::Empty, sink)?;
         }
         Continue(())
     }
@@ -444,10 +432,6 @@ impl<'s> Validator<'s> {
             }
         })
     }
-}
-
-fn is_required(required: Option<&Vec<Value>>, key: &str) -> bool {
-    required.is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(key)))
 }
 
 /// When no alternative of `anyOf`/`oneOf` fits: the types they expect, if
@@ -626,7 +610,7 @@ fn shown(value: Target<'_>) -> String {
         Target::Object(_) | Target::Value(Value::Array(_) | Value::Object(_)) => {
             kind(value, false).to_owned()
         }
-        Target::Value(Value::String(text)) if text.chars().count() > 40 => {
+        Target::Value(Value::String(text)) if text.chars().nth(40).is_some() => {
             kind(value, false).to_owned()
         }
         Target::Value(scalar) => scalar.to_string(),

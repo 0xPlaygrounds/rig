@@ -21,12 +21,12 @@ use super::RegisteredTool;
 /// the registry replaced or removed it.
 #[derive(Clone)]
 pub struct ToolCatalog {
-    tools: IndexMap<String, RegisteredTool>,
+    tools: IndexMap<Arc<str>, RegisteredTool>,
 }
 
 impl ToolCatalog {
     /// A catalog over `tools`, advertised under their own definitions.
-    pub(crate) fn from_registered(tools: IndexMap<String, RegisteredTool>) -> Self {
+    pub(crate) fn from_registered(tools: IndexMap<Arc<str>, RegisteredTool>) -> Self {
         Self { tools }
     }
 
@@ -42,7 +42,7 @@ impl ToolCatalog {
 
     /// The advertised names.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.tools.keys().map(String::as_str)
+        self.tools.keys().map(AsRef::as_ref)
     }
 
     /// Number of tools.
@@ -67,12 +67,12 @@ impl ToolCatalog {
 
     /// Every registration, in advertisement order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &RegisteredTool)> {
-        self.tools.iter().map(|(name, tool)| (name.as_str(), tool))
+        self.tools.iter().map(|(name, tool)| (name.as_ref(), tool))
     }
 
     /// Keep only `names`.
     pub(crate) fn retain_names(&mut self, names: &BTreeSet<String>) {
-        self.tools.retain(|name, _| names.contains(name));
+        self.tools.retain(|name, _| names.contains(name.as_ref()));
     }
 }
 

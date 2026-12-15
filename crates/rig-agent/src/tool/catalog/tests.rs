@@ -111,3 +111,61 @@ async fn an_owned_execution_matches_the_borrowed_one_and_is_static() {
         "owned dispatch publishes the same context metadata"
     );
 }
+
+#[test]
+fn a_registry_fork_keeps_the_registration_but_not_its_refresh_authority() {
+    use super::super::server::{ManagedToolSink, ToolServer};
+
+    let registry = ToolServer::new().run();
+    let first = registry.add_managed_tools(vec![dynamic("a"), dynamic("b")]);
+    let pinned = registry.snapshot();
+    registry.add_tools(registry.toolset());
+    // A stale refresh may neither replace a name it sees nor retire one it lost.
+    let stale = registry.reconcile_managed_tools(first, vec![dynamic("a")]);
+    assert!(stale.is_empty());
+    let current = registry.snapshot();
+    assert_eq!(current.names().collect::<Vec<_>>(), ["a", "b"]);
+    for (name, tool) in pinned.iter() {
+        assert!(
+            current
+                .get(name)
+                .is_some_and(|live| live.handler().ptr_eq(tool.handler()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn refresh_reorders_only_owned_names_and_a_duplicate_cannot_replace_the_first() {
+    use super::super::server::{ManagedToolSink, ToolServer};
+
+    let registry = ToolServer::new().run();
+    let first = registry.add_managed_tools(vec![dynamic("a"), dynamic("b"), dynamic("c")]);
+    registry.add_tool(dynamic("b"));
+    let duplicate = DynamicTool::new(
+        rig_core::message::ToolName::new("c").expect("tool name"),
+        "duplicate",
+        serde_json::json!({"type": "object"}),
+        |_| Box::pin(async { Ok(ToolOutput::text("last")) }),
+    );
+    let next = registry.reconcile_managed_tools(
+        first,
+        vec![dynamic("c"), dynamic("b"), dynamic("a"), duplicate],
+    );
+    let snapshot = registry.snapshot();
+    let registered = snapshot.get("c").expect("refreshed");
+    let result = registered
+        .execute("{}".into(), &mut ToolContext::new())
+        .await;
+    assert_eq!(result.output().as_text(), Some("c!"));
+    assert_eq!(
+        registry.snapshot().names().collect::<Vec<_>>(),
+        ["b", "c", "a"]
+    );
+    assert_eq!(next.len(), 2);
+    assert!(
+        registry
+            .reconcile_managed_tools(next, Vec::new())
+            .is_empty()
+    );
+    assert_eq!(registry.snapshot().names().collect::<Vec<_>>(), ["b"]);
+}

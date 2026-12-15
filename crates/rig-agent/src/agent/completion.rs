@@ -63,7 +63,7 @@ pub(crate) async fn build_prepared_completion_request(
             .map_err(|report| {
                 ProviderError::request(format!("Failed to get tool definitions: {report}"))
             })?;
-        dynamic_tool_ids.extend(ids);
+        dynamic_tool_ids.extend(ids.into_iter().map(|(_, id)| id));
     }
     let mut tool_snapshot = tool_server_handle.snapshot_with_dynamic(&dynamic_tool_ids);
 
@@ -404,19 +404,10 @@ impl Agent {
     pub fn required_row(&self) -> rig_core::effect::EffectRow {
         use rig_core::effect::EffectFamily;
         let mut row = rig_core::effect::EffectRow::new();
-        row.insert(
-            self.config.model_key.raw().clone(),
-            EffectFamily::Completion,
-        );
-        for route in &self.config.route_keys {
-            row.insert(route.raw().clone(), EffectFamily::Completion);
+        for model in std::iter::once(&self.config.model_key).chain(&self.config.route_keys) {
+            row.insert(model.raw().clone(), EffectFamily::Completion);
         }
-        for (_, tool) in self.tool_server_handle.toolset().iter() {
-            row.insert(tool.key().raw().clone(), EffectFamily::Tool);
-        }
-        for key in self.tool_server_handle.retrieval_keys() {
-            row.insert(key, EffectFamily::Retrieve);
-        }
+        self.tool_server_handle.add_required_keys(&mut row);
         for context in &self.config.context_keys {
             row.insert(context.raw().clone(), EffectFamily::Retrieve);
         }
