@@ -7,7 +7,7 @@ use rig_core::tool::ToolOutput;
 use rig_harness::prelude::{ToolExecutionError, ToolResult};
 use serde_json::{Value, json};
 
-use super::{AcceptedReport, JoinError, Limits, Request, lock};
+use super::{AcceptedReport, Evidence, JoinError, Limits, Request, lock};
 
 #[derive(Clone, Default)]
 pub(crate) struct Record(Arc<Mutex<Ledger>>);
@@ -24,7 +24,7 @@ struct Ledger {
 
 enum Entry {
     Pending,
-    Accepted { request: String, text: String },
+    Accepted(Arc<Evidence>),
     Missing { kind: &'static str, detail: String },
 }
 
@@ -79,10 +79,7 @@ impl Record {
         ledger.active -= 1;
         if let Some((_, entry)) = ledger.entries.get_mut(slot) {
             *entry = match result {
-                Ok(report) => Entry::Accepted {
-                    request: report.request().into(),
-                    text: report.text().into(),
-                },
+                Ok(report) => Entry::Accepted(report.evidence.clone()),
                 Err(error) => Entry::missing(error),
             };
         }
@@ -97,8 +94,8 @@ impl Record {
         let mut blockers = Vec::new();
         for (role, entry) in &lock(&self.0).entries {
             match entry {
-                Entry::Accepted { request, text } => {
-                    reports.push(json!({"role":role, "request":request, "text":text}));
+                Entry::Accepted(report) => {
+                    reports.push(json!({"role":role, "request":report.request, "text":report.text}));
                 }
                 Entry::Missing { kind, detail } => {
                     blockers.push(json!({"role":role, "kind":kind, "detail":detail}));

@@ -2,6 +2,7 @@
 //! belongs to the parent agent, even if the calling program exits.
 
 use crate::agent_picker::{Evidence, TeamFact};
+use rig_core::effect::Answered;
 use rig_harness::prelude::*;
 
 use super::lifecycle::{StoppedEarly, final_answer};
@@ -26,8 +27,9 @@ fn publish(
     calls: Query<(&Inputs, &Join, &Awaits, &Outcome), ToolCalls>,
     mut commands: Commands,
 ) {
-    if let Ok((inputs, join, worker, result)) = calls.get(settled.entity)
-        && result.tool_result().is_success()
+    if let Ok((inputs, join, worker, outcome)) = calls.get(settled.entity)
+        && let Ok(Answered::ToolResult { result }) = &outcome.0
+        && result.is_success()
     {
         commands.entity(worker.0).try_insert(Published {
             run: inputs.run,
