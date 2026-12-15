@@ -31,15 +31,22 @@ use crate::{
 
 use super::UNKNOWN_AGENT_NAME;
 
-/// The execution stage of an [`AgentBuilder`], created by [`Agent::prompt`]
-/// or [`Agent::resume`]. `O` selects the raw [`PromptResponse`] or a
+/// The execution stage of an [`AgentBuilder`], created by [`AgentBuilder::prompt`],
+/// [`Agent::prompt`] or [`Agent::resume`]. `O` selects the raw [`PromptResponse`] or a
 /// [`TypedOutput`](super::TypedOutput). Only raw runs expose streaming.
 #[derive(Clone)]
 pub struct Running<O = ()> {
     /// Where the run starts: a prompt ([`Agent::prompt`]) or a persisted
     /// run to continue ([`Agent::resume`]).
-    pub(crate) origin: RunOrigin,
-    pub(crate) chat_history: Option<Vec<Arc<Message>>>,
+    pub(super) origin: RunOrigin,
+    chat_history: Option<Vec<Arc<Message>>>,
+    tools: RunTools,
+    pub(crate) output: O,
+}
+
+/// What remains with the driver after the input moves into the run.
+#[derive(Clone)]
+pub(crate) struct RunTools {
     pub(crate) tool_server_handle: ToolServerHandle,
     /// Typed context cloned freshly for every tool dispatch.
     pub(crate) tool_context: ToolContext,
@@ -47,45 +54,45 @@ pub struct Running<O = ()> {
     /// Whether a tool call waits for the earlier calls of its reply it
     /// conflicts with ([`ordered_by_footprint`](AgentBuilder::ordered_by_footprint)).
     pub(crate) ordered: bool,
-    pub(crate) output: O,
 }
 
 /// Where a run starts. A prompt builds a fresh [`AgentRun`]; a persisted run
 /// is continued as it is, so neither a prompt nor a history applies to it.
 #[derive(Clone)]
-pub(crate) enum RunOrigin {
+pub(super) enum RunOrigin {
     Prompt(Message),
     Resume(AgentRun),
 }
 
-impl AgentBuilder<Running> {
-    /// Build a runner from an agent, seeding it with the agent's default hook
-    /// stack. The one construction site behind [`Agent::prompt`] and the
-    /// typed and extractor runs.
-    pub(crate) fn from_agent(agent: &Agent, prompt: impl Into<Message>) -> Self {
-        Self::start_run(agent, RunOrigin::Prompt(prompt.into()))
+impl AgentBuilder {
+    /// Build for one run, moving the settings and tool handle into the runner.
+    /// Registration happens here, even if the run is never polled. Use
+    /// [`Self::build`] and [`Agent::prompt`] to reuse the same registrations.
+    pub fn prompt(self, prompt: impl Into<Message>) -> AgentBuilder<Running> {
+        self.build().start_run(RunOrigin::Prompt(prompt.into()))
     }
+}
 
-    /// Build a runner that continues `run` ([`Agent::resume`]).
-    pub(crate) fn resuming(agent: &Agent, run: AgentRun) -> Self {
-        Self::start_run(agent, RunOrigin::Resume(run))
-    }
-
-    fn start_run(agent: &Agent, origin: RunOrigin) -> Self {
-        Self {
-            config: agent.config.clone(),
+impl Agent {
+    pub(super) fn start_run(self, origin: RunOrigin) -> AgentBuilder<Running> {
+        AgentBuilder {
+            config: self.config,
             stage: Running {
                 origin,
                 chat_history: None,
-                tool_server_handle: agent.tool_server_handle.clone(),
-                tool_context: ToolContext::new(),
-                concurrency: 1,
-                ordered: false,
+                tools: RunTools {
+                    tool_server_handle: self.tool_server_handle,
+                    tool_context: ToolContext::new(),
+                    concurrency: 1,
+                    ordered: false,
+                },
                 output: (),
             },
         }
     }
+}
 
+impl AgentBuilder<Running> {
     /// Set the policy for invalid tool calls that no hook resolves. A resumed
     /// run keeps the policy it persisted.
     pub fn unhandled_invalid_tool_call(mut self, policy: UnhandledInvalidToolCall) -> Self {
@@ -96,7 +103,7 @@ impl AgentBuilder<Running> {
 
 impl<O> AgentBuilder<Running<O>> {
     /// The store and log this run keeps its conversation in: none without a
-    /// store, or with an explicit [`history`](AgentBuilder::history).
+    /// store, or with explicit [`history`](Self::history) or [`shared_history`](Self::shared_history).
     pub(crate) fn memory_log(&self) -> Option<(Arc<dyn super::memory::Persist>, String)> {
         let memory = self
             .config
@@ -135,19 +142,26 @@ impl<O> AgentBuilder<Running<O>> {
 
     /// Set the typed context cloned for every tool dispatch in this run.
     pub fn tool_context(mut self, context: ToolContext) -> Self {
-        self.stage.tool_context = context;
+        self.stage.tools.tool_context = context;
         self
     }
 
     /// Set the chat history preceding the prompt. The run then neither
     /// loads nor saves a memory store's conversation.
-    pub fn history<I, T>(mut self, history: I) -> Self
+    pub fn history<I, T>(self, history: I) -> Self
     where
         I: IntoIterator<Item = T>,
         T: Into<Message>,
     {
         let history = history.into_iter().map(|message| Arc::new(message.into()));
-        self.stage.chat_history = Some(history.collect());
+        self.shared_history(history.collect::<Vec<_>>())
+    }
+
+    /// Set history from shared messages, such as `conversation.messages()`.
+    /// A slice copies only the handles. As with [`Self::history`], even an
+    /// empty history bypasses the memory store.
+    pub fn shared_history(mut self, history: impl Into<Vec<Arc<Message>>>) -> Self {
+        self.stage.chat_history = Some(history.into());
         self
     }
 
@@ -225,7 +239,7 @@ impl<O> AgentBuilder<Running<O>> {
     /// and results appear in call order only after the whole batch succeeds;
     /// execution confirmations exclude calls whose bodies did not run.
     pub fn tool_concurrency(mut self, concurrency: usize) -> Self {
-        self.stage.concurrency = concurrency.max(1);
+        self.stage.tools.concurrency = concurrency.max(1);
         self
     }
 
@@ -244,7 +258,7 @@ impl<O> AgentBuilder<Running<O>> {
     /// [`Touches::must_wait`]: rig_core::tool::Touches::must_wait
     /// [`Touches::default`]: rig_core::tool::Touches::default
     pub fn ordered_by_footprint(mut self, ordered: bool) -> Self {
-        self.stage.ordered = ordered;
+        self.stage.tools.ordered = ordered;
         self
     }
 
@@ -270,10 +284,7 @@ impl<O> AgentBuilder<Running<O>> {
         let stage = Running {
             origin: self.stage.origin,
             chat_history: self.stage.chat_history,
-            tool_server_handle: self.stage.tool_server_handle,
-            tool_context: self.stage.tool_context,
-            concurrency: self.stage.concurrency,
-            ordered: self.stage.ordered,
+            tools: self.stage.tools,
             output,
         };
         (
@@ -284,24 +295,33 @@ impl<O> AgentBuilder<Running<O>> {
             self.stage.output,
         )
     }
+}
 
+impl<S> AgentBuilder<S> {
     pub(crate) fn agent_name_or_default(&self) -> &str {
         self.config.name.as_deref().unwrap_or(UNKNOWN_AGENT_NAME)
-    }
-
-    /// The [`AgentRun`] this runner drives: the persisted run it continues,
-    /// or a fresh one from its prompt and configuration. The one construction
-    /// site, so the blocking and streaming drivers configure runs identically.
-    pub(crate) fn build_run(&self) -> AgentRun {
-        let prompt = match &self.stage.origin {
-            RunOrigin::Resume(run) => return run.clone(),
-            RunOrigin::Prompt(prompt) => prompt.clone(),
-        };
-        AgentRun::from_spec(&self.config.spec, prompt, self.stage.chat_history.clone())
     }
 }
 
 impl AgentBuilder<Running> {
+    /// Move the durable state into the run, keeping only configuration and
+    /// live tool bindings on the driver.
+    pub(crate) fn into_driver(self) -> (AgentBuilder<RunTools>, AgentRun) {
+        let run = match self.stage.origin {
+            RunOrigin::Resume(run) => run,
+            RunOrigin::Prompt(prompt) => {
+                AgentRun::from_spec(&self.config.spec, prompt, self.stage.chat_history)
+            }
+        };
+        (
+            AgentBuilder {
+                config: self.config,
+                stage: self.stage.tools,
+            },
+            run,
+        )
+    }
+
     /// Open the per-run agent span, recording the prompt when content
     /// telemetry is enabled. Shared by the blocking and streaming surfaces.
     pub(crate) fn open_agent_span(&self, ambient: tracing::Span) -> (tracing::Span, bool) {

@@ -19,8 +19,10 @@ use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use super::{Building, completion::AgentConfig, hook::AgentHook};
 
 /// Configure an agent before registration or a single prompt after registration.
-/// The default stage, [`Building`], owns the pending handlers. A prompt has
-/// stage [`Running`](super::Running) and edits a copy of the agent's settings.
+/// The default stage, [`Building`], owns the pending handlers. The
+/// [`Running`](super::Running) stage owns its settings. [`Self::prompt`]
+/// moves them into one run. [`Agent::prompt`](super::Agent::prompt) copies
+/// them from a reusable agent.
 ///
 /// Apply shortcuts after `options` when building: it replaces all fields.
 /// On a prompt, `options` overlays only the fields it sets.

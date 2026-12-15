@@ -21,9 +21,11 @@ use crate::completion::{FinishReason, Usage};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
 use crate::message::{Source, SourceLocation};
+use crate::operation::completion::AUTO_INDEX;
 use crate::operation::{Block, CallFragment, Completion, Finish};
+use crate::providers::internal::chat::take_array;
 use crate::providers::internal::wire;
-use crate::providers::openai::wire::chat::reported;
+use crate::providers::openai::{stated, wire::chat::reported};
 use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 
 /// Whether `kind` is a Responses event type this decoder reads. A frame of
@@ -215,6 +217,7 @@ struct Slot {
     /// The writer index its block opened at.
     at: usize,
     kind: Kind,
+    position: Position,
     /// The item id it states.
     id: Option<String>,
     open: bool,
@@ -272,50 +275,31 @@ const CLIENT_EXECUTED: &[&str] = &[
     "mcp_approval_request",
 ];
 
-/// Empty identifiers, names and ciphertext do not constitute a statement.
-fn stated<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
-    item.str(key).filter(|s| !s.is_empty())
-}
-
 /// The text a done item states: a message's parts joined, refusals
 /// included; reasoning's summary, or its raw content when it has none.
-fn text_of(item: &Value, kind: Kind) -> String {
-    let texts = |key: &str| -> Vec<&str> {
-        match item.get(key) {
-            Some(Value::String(text)) => vec![text.as_str()],
-            _ => item
-                .arr(key)
-                .iter()
-                .filter_map(|part| {
-                    part.as_str()
-                        .or_else(|| part.str("text"))
-                        .or_else(|| part.str("refusal"))
-                })
-                .collect(),
+fn text_of(item: &Value, kind: Kind) -> Cow<'_, str> {
+    let texts = |key: &str, separator: &str| {
+        if let Some(text) = item.str(key) {
+            return Some(Cow::Borrowed(text));
+        }
+        let mut parts = item.arr(key).iter().filter_map(|part| {
+            part.as_str()
+                .or_else(|| part.str("text"))
+                .or_else(|| part.str("refusal"))
+        });
+        let first = parts.next()?;
+        if let Some(second) = parts.next() {
+            let texts: Vec<_> = [first, second].into_iter().chain(parts).collect();
+            Some(Cow::Owned(texts.join(separator)))
+        } else {
+            Some(Cow::Borrowed(first))
         }
     };
     match kind {
-        Kind::Message => texts("content").concat(),
-        Kind::Reasoning => Some(texts("summary"))
-            .filter(|summary| !summary.is_empty())
-            .unwrap_or_else(|| texts("content"))
-            .join("\n\n"),
-        Kind::Call | Kind::Opaque => String::new(),
+        Kind::Reasoning => texts("summary", "\n\n").or_else(|| texts("content", "\n\n")),
+        _ => texts("content", ""),
     }
-}
-
-/// `item`, a done item that states no text, stating `text`, so the item
-/// replays as the block it is.
-fn stating(mut item: Value, kind: Kind, text: &str) -> Value {
-    let (key, part) = match kind {
-        Kind::Message => (
-            "content",
-            json!({"type": "output_text", "text": text, "annotations": []}),
-        ),
-        _ => ("summary", json!({"type": "summary_text", "text": text})),
-    };
-    super::set(&mut item, key, Value::Array(vec![part]));
-    item
+    .unwrap_or_default()
 }
 
 /// The provider's own words for a failed or cancelled response.
@@ -337,9 +321,8 @@ fn provider_message(response: &Value, fallback: &str) -> String {
 /// a failed turn.
 pub(crate) fn finish_reason_of(response: &Value) -> (FinishReason, Option<String>) {
     let reason = response
-        .at("/incomplete_details/reason")
-        .and_then(Value::as_str)
-        .filter(|reason| !reason.is_empty());
+        .get("incomplete_details")
+        .and_then(|detail| stated(detail, "reason"));
     let other = |reason: &str, error: String| (FinishReason::Other(reason.to_owned()), Some(error));
     match response.str("status") {
         None | Some("completed") => (FinishReason::Stop, None),
@@ -475,78 +458,75 @@ impl ResponsesDecoder {
         .then_some(current)
     }
 
-    /// Open the block of `item` as a new slot at output `index`, closing what
-    /// is still open there.
+    /// Only an actual added event owns its item. A done item is lent here
+    /// to open the block and moves into the native when the block closes.
     fn added(
         &mut self,
         index: Option<usize>,
         kind: Kind,
-        item: &Value,
+        item: Cow<'_, Value>,
         out: &mut Out<'_, Completion>,
     ) -> Result<usize, ProviderError> {
-        if let Some(previous) = index.and_then(|index| self.indexed.get(&index).copied()) {
-            self.vacate(previous, out)?;
+        let previous = index.and_then(|index| self.indexed.get(&index).copied());
+        if let Some(previous) = previous {
+            self.close(previous, None, out)?;
         }
-        let at = match index {
-            Some(index) if !self.slots.iter().any(|slot| slot.at == index) => index,
-            _ => out.fresh_index(),
+        // An index below the automatic range was used iff the map has it.
+        // An out-of-contract high index can also collide with an automatic one.
+        let at = index
+            .filter(|&i| {
+                previous.is_none()
+                    && (i < AUTO_INDEX || !self.slots.iter().any(|slot| slot.at == i))
+            })
+            .unwrap_or_else(|| out.fresh_index());
+        let mut draft = Slot {
+            at,
+            kind,
+            position: Position::Unindexed,
+            id: stated(&item, "id").map(str::to_owned),
+            open: true,
+            streamed: String::new(),
+            reasoning: None,
+            custom: item.str("type") == Some("custom_tool_call"),
+            named: stated(&item, "call_id").is_some(),
+            titled: stated(&item, "name").is_some(),
         };
-        let custom = item.str("type") == Some("custom_tool_call");
         match kind {
             Kind::Message => out.open(at, Block::Text, Value::Null)?,
             Kind::Reasoning => out.open(at, Block::Reasoning { redacted: false }, Value::Null)?,
-            Kind::Call => out.fragment(
-                Some(at),
-                CallFragment {
-                    id: item.str("call_id"),
-                    name: item.str("name"),
-                    arguments: None,
-                },
-            )?,
-            // An item that names no type is kept and never sent back.
+            Kind::Call => {
+                out.fragment(
+                    Some(at),
+                    CallFragment {
+                        id: item.str("call_id"),
+                        name: item.str("name"),
+                        arguments: None,
+                    },
+                )?;
+                // A whole function streams once at close. Custom input streams
+                // its opening fragment separately from the closing quote.
+                if draft.custom || matches!(item, Cow::Owned(_)) {
+                    let key = if draft.custom { "input" } else { "arguments" };
+                    send(&mut draft, item.str(key).unwrap_or_default(), out)?;
+                }
+            }
             Kind::Opaque => {
                 let replay = item
                     .str("type")
                     .is_some_and(|kind| !CLIENT_EXECUTED.contains(&kind));
-                out.open(at, Block::Opaque { replay }, item.clone())?;
+                let native = match item {
+                    Cow::Owned(item) => item,
+                    Cow::Borrowed(_) => Value::Null,
+                };
+                out.open(at, Block::Opaque { replay }, native)?;
             }
         }
         let slot = self.slots.len();
-        let draft = self.slots.push_mut(Slot {
-            at,
-            kind,
-            id: stated(item, "id").map(str::to_owned),
-            open: true,
-            streamed: String::new(),
-            reasoning: None,
-            custom,
-            named: stated(item, "call_id").is_some(),
-            titled: stated(item, "name").is_some(),
-        });
+        self.slots.push(draft);
         if let Some(index) = index {
             self.indexed.insert(index, slot);
         }
-        if kind == Kind::Call {
-            let arguments = item.str(if custom { "input" } else { "arguments" });
-            send(draft, arguments.unwrap_or_default(), out)?;
-        }
         Ok(slot)
-    }
-
-    /// Close the slot's block before another item takes its place: the
-    /// provider never stated it complete. A call keeps what streamed.
-    fn vacate(&mut self, slot: usize, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-        let Some(open) = self.slots.get_mut(slot).filter(|slot| slot.open) else {
-            return Ok(());
-        };
-        open.open = false;
-        let at = open.at;
-        if open.kind == Kind::Call {
-            finish_call(open, &Value::Null, out)?;
-        }
-        open.streamed = String::new();
-        out.close(at)?;
-        self.release(false, out)
     }
 
     /// End the reasoning held for the item after it: complete when that
@@ -592,7 +572,7 @@ impl ResponsesDecoder {
         let slot = match known {
             Some(at) => at,
             None if kind == Kind::Call => return Ok(()),
-            None => self.added(index, kind, &Value::Null, out)?,
+            None => self.added(index, kind, Cow::Borrowed(&Value::Null), out)?,
         };
         let Some(draft) = self.slots.get_mut(slot).filter(|slot| slot.open) else {
             return Ok(());
@@ -621,73 +601,68 @@ impl ResponsesDecoder {
         out.push(draft.at, delta)
     }
 
-    /// The item at `slot` is done: it merges into what streamed and becomes
-    /// the block's native. A call the item states `incomplete`, as one the
-    /// output limit cut, closes as never stated complete.
-    fn done(
+    /// Merge the done item into the block. Replacement without a done item
+    /// and a call cut by the output limit both close as incomplete.
+    fn close(
         &mut self,
         slot: usize,
-        mut item: Value,
+        item: Option<Value>,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        let Some(done) = self.slots.get_mut(slot) else {
+        let Some(done) = self.slots.get_mut(slot).filter(|slot| slot.open) else {
             return Ok(());
         };
         done.open = false;
-        if done.id.is_none() {
-            done.id = stated(&item, "id").map(str::to_owned);
-        }
         let at = done.at;
+        let mut complete = item.is_some();
         let mut nameless = false;
-        let incomplete = done.kind == Kind::Call && item.str("status") == Some("incomplete");
-        match done.kind {
-            Kind::Call => {
-                nameless = !done.titled && stated(&item, "name").is_none();
-                finish_call(done, &item, out)?;
+        if done.kind == Kind::Call {
+            let stated_call = item.as_ref().unwrap_or(&Value::Null);
+            complete &= stated_call.str("status") != Some("incomplete");
+            nameless = !done.titled && stated(stated_call, "name").is_none();
+            finish_call(done, stated_call, out)?;
+        }
+        if let Some(mut item) = item {
+            if done.id.is_none() {
+                done.id = stated(&item, "id").map(str::to_owned);
             }
-            Kind::Message | Kind::Reasoning => {
+            if matches!(done.kind, Kind::Message | Kind::Reasoning) {
                 let text = text_of(&item, done.kind);
-                if text.is_empty() {
-                    // Raw reasoning text the done item leaves out stays out:
-                    // written in as a summary, it would replay one the
-                    // provider never produced.
-                    if !done.streamed.is_empty()
-                        && !matches!(done.reasoning, Some((ReasoningField::Raw, _)))
-                    {
-                        item = stating(item, done.kind, &done.streamed);
-                    }
-                } else {
+                if !text.is_empty() {
                     let rest = done.suffix(&text, out)?;
                     out.push(at, rest)?;
+                } else if !done.streamed.is_empty()
+                    && !matches!(done.reasoning, Some((ReasoningField::Raw, _)))
+                {
+                    // A raw reasoning channel is never replayed as a summary.
+                    let text = std::mem::take(&mut done.streamed);
+                    let (key, part) = match done.kind {
+                        Kind::Message => ("content", super::output_text(text)),
+                        _ => ("summary", super::summary_text(text)),
+                    };
+                    super::set(&mut item, key, Value::Array(vec![part]));
                 }
                 if done.kind == Kind::Message {
                     let citations = citations_of(&item);
                     if !citations.is_empty() {
-                        // The item restates every annotation, so its list
-                        // replaces any an earlier snapshot gave.
                         out.set_citations(at, citations);
                     }
                 }
             }
-            Kind::Opaque => {}
+            out.edit(at, |native| *native = item)?;
         }
         done.streamed = String::new();
-        let reasoning = done.kind == Kind::Reasoning;
-        out.edit(at, |native| *native = item)?;
-        if reasoning {
-            // Reasoning is sent only with the item it precedes, so it is
-            // complete only once that item is.
+        if !complete {
+            out.close(at)?;
+        } else if done.kind == Kind::Reasoning {
+            // Reasoning is complete only with the item it precedes.
             self.held.push(at);
             return Ok(());
-        }
-        if incomplete {
-            out.close(at)?;
         } else {
             out.finish(at)?;
         }
-        // The writer drops a call with no name, so the reasoning it held
-        // has no item to go with.
-        self.release(!nameless && !incomplete, out)
+        // A call the writer drops leaves no item after the reasoning.
+        self.release(complete && !nameless, out)
     }
 
     /// Write one output-item event into the reply.
@@ -703,7 +678,8 @@ impl ResponsesDecoder {
         let index = output_index(&frame)?;
         let kind = Kind::of(item);
         if added {
-            return self.added(index, kind, item, out).map(|_| ());
+            let item = frame.get_mut("item").map(Value::take).unwrap_or_default();
+            return self.added(index, kind, Cow::Owned(item), out).map(|_| ());
         }
         let id = stated(item, "id");
         // A named index takes precedence over a conflicting item id.
@@ -718,40 +694,47 @@ impl ResponsesDecoder {
             Some((slot, true, _)) => slot,
             // The item this one restates is already done.
             Some((_, false, true)) => return Ok(()),
-            _ => self.added(index, kind, item, out)?,
+            _ => self.added(index, kind, Cow::Borrowed(item), out)?,
         };
         let item = frame.get_mut("item").map(Value::take).unwrap_or_default();
-        self.done(slot, item, out)
+        self.close(slot, Some(item), out)
     }
 
     /// Prefer an exact id, then the stated index even with a different id.
     /// Anonymous matches take unindexed slots before shifted ones.
     fn restated(
-        &self,
+        &mut self,
         index: usize,
         id: Option<&str>,
         kind: Kind,
-        positions: &mut [Position],
+        streamed: usize,
     ) -> Option<usize> {
-        let free = |&at: &usize| {
-            positions.get(at).is_some_and(|p| *p != Position::Taken)
-                && self.slots.get(at).is_some_and(|slot| slot.kind == kind)
+        let slots = self.slots.get_mut(..streamed)?;
+        let free = |slot: &Slot| slot.kind == kind && slot.position != Position::Taken;
+        let by_index = || {
+            self.indexed
+                .get(&index)
+                .copied()
+                .filter(|&at| slots.get(at).is_some_and(free))
         };
-        let find = |fits: &dyn Fn(&Slot, Position) -> bool| {
-            self.slots
+        let anonymous = |position| {
+            slots.iter().position(|slot| {
+                slot.kind == kind
+                    && slot.position == position
+                    && (id.is_none() || slot.id.is_none())
+            })
+        };
+        let exact = |id| {
+            slots
                 .iter()
-                .zip(positions.iter())
-                .enumerate()
-                .find(|(at, (slot, p))| free(at) && fits(slot, **p))
-                .map(|(at, _)| at)
+                .position(|slot| free(slot) && slot.id.as_deref() == Some(id))
         };
-        let fallback = |target| find(&|slot, p| p == target && (id.is_none() || slot.id.is_none()));
         let at = id
-            .and_then(|id| find(&|slot, _| slot.id.as_deref() == Some(id)))
-            .or_else(|| self.indexed.get(&index).copied().filter(free))
-            .or_else(|| fallback(Position::Unindexed))
-            .or_else(|| fallback(Position::Shifted))?;
-        *positions.get_mut(at)? = Position::Taken;
+            .and_then(exact)
+            .or_else(by_index)
+            .or_else(|| anonymous(Position::Unindexed))
+            .or_else(|| anonymous(Position::Shifted))?;
+        slots.get_mut(at)?.position = Position::Taken;
         Some(at)
     }
 
@@ -765,13 +748,14 @@ impl ResponsesDecoder {
         mut response: Value,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        let output = match response.get_mut("output") {
-            Some(Value::Array(output)) => std::mem::take(output),
-            _ => Vec::new(),
-        };
-        if self.slots.is_empty()
-            && !output.iter().any(|item| Kind::of(item) == Kind::Reasoning)
+        let output = take_array(&mut response, "output");
+        let streamed = self.slots.len();
+        if streamed == 0
             && let Some(reasoning) = stated(&response, "reasoning")
+            && !output
+                .as_slice()
+                .iter()
+                .any(|item| Kind::of(item) == Kind::Reasoning)
         {
             // Index 0 orders it before the output; it closes at once, so the
             // output's first item may open there after it.
@@ -784,27 +768,22 @@ impl ResponsesDecoder {
         }
         // Only pre-terminal slots can be restated. Classify each index
         // once, before consuming the output that tells us which shifted.
-        let mut positions = vec![Position::Unindexed; self.slots.len()];
         for (&index, &at) in &self.indexed {
-            if let (Some(position), Some(slot)) = (positions.get_mut(at), self.slots.get(at)) {
-                *position = match output.get(index) {
+            if let Some(slot) = self.slots.get_mut(at) {
+                slot.position = match output.as_slice().get(index) {
                     Some(item) if Kind::of(item) == slot.kind => Position::Aligned,
                     _ => Position::Shifted,
                 };
             }
         }
-        for (index, mut item) in output
-            .into_iter()
-            .enumerate()
-            .filter(|(_, item)| item.is_object())
-        {
+        for (index, mut item) in output.enumerate().filter(|(_, item)| item.is_object()) {
             let kind = Kind::of(&item);
-            let slot = match self.restated(index, stated(&item, "id"), kind, &mut positions) {
+            let slot = match self.restated(index, stated(&item, "id"), kind, streamed) {
                 Some(slot) => slot,
                 None => self.added(
                     Some(index).filter(|index| !self.indexed.contains_key(index)),
                     kind,
-                    &item,
+                    Cow::Borrowed(&item),
                     &mut out,
                 )?,
             };
@@ -812,7 +791,7 @@ impl ResponsesDecoder {
                 continue;
             };
             if held.open {
-                self.done(slot, item, &mut out)?;
+                self.close(slot, Some(item), &mut out)?;
             } else if held.kind == Kind::Reasoning
                 && let Some(Value::String(cipher)) = item.get_mut("encrypted_content")
                 && !cipher.is_empty()

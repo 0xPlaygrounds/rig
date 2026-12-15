@@ -22,14 +22,14 @@ pub(super) struct Status<'w> {
 impl Status<'_> {
     /// Each part, shown or not; none without the status line.
     pub(super) fn parts(&self) -> Vec<Part> {
-        let (Some(parts), Some(settings)) = (&self.parts, &self.settings) else {
+        let (Some(parts), Some(_)) = (&self.parts, &self.settings) else {
             return Vec::new();
         };
         (parts.iter())
             .map(|part| Part {
                 name: part.name,
                 label: part.label,
-                shown: !settings.hide.iter().any(|name| name == part.name),
+                shown: !self.hides(part.name),
             })
             .collect()
     }
@@ -39,16 +39,18 @@ impl Status<'_> {
         (self.settings.as_ref()).is_some_and(|settings| settings.hide.iter().any(|it| it == name))
     }
 
-    /// `on` with the parts of `tree` ticked as the running setting shows
-    /// them, under their branch ticked.
-    pub(super) fn as_running(&self, tree: &Tree, on: &[bool]) -> Vec<bool> {
-        (tree.nodes.iter().zip(on))
-            .map(|((node, _), now)| match node {
+    /// Resets part ticks to the running setting. Returns whether any changed.
+    pub(super) fn reset(&self, tree: &Tree, on: &mut [bool]) -> bool {
+        let mut changed = false;
+        for ((node, _), tick) in tree.nodes.iter().zip(on) {
+            let shown = match node {
                 Node::Parts => true,
                 Node::Part(part) => !self.hides(part.name),
-                _ => *now,
-            })
-            .collect()
+                _ => continue,
+            };
+            changed |= std::mem::replace(tick, shown) != shown;
+        }
+        changed
     }
 
     /// The names the running setting or the settings file at `path` hides,
@@ -101,25 +103,16 @@ impl Status<'_> {
     ) -> Result<(), config::Error> {
         write_hide(path, changes)?;
         if let Some(settings) = &mut self.settings {
-            let mut hide = settings.hide.clone();
-            switch(&mut hide, changes);
-            if hide != settings.hide {
-                settings.hide = hide;
+            // Each part occurs once, so only actual changes need a mutable borrow.
+            for &(name, shown) in changes {
+                let hidden = settings.hide.iter().any(|it| it == name);
+                match (shown, hidden) {
+                    (true, true) => settings.hide.retain(|it| it != name),
+                    (false, false) => settings.hide.push(name.to_owned()),
+                    _ => {}
+                }
             }
         }
         Ok(())
-    }
-}
-
-/// `names` with each name of `changes` shown (`true`) out of it and each
-/// hidden (`false`) at its end.
-fn switch(names: &mut Vec<String>, changes: &[(&str, bool)]) {
-    for (name, shown) in changes {
-        let has = names.iter().any(|it| it == name);
-        match (shown, has) {
-            (true, true) => names.retain(|it| it != name),
-            (false, false) => names.push((*name).to_owned()),
-            _ => {}
-        }
     }
 }

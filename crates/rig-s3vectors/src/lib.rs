@@ -272,15 +272,12 @@ impl ProjectedIndex for S3VectorsVectorStore {
         }
         hits.into_iter()
             .map(|(distance, vector)| {
-                P::project(distance, vector.key, || {
-                    let metadata = vector.metadata.ok_or_else(|| {
+                P::project_json(distance, vector.key, || {
+                    vector.metadata.map(document_to_json_value).ok_or_else(|| {
                         VectorStoreError::DatastoreError(
                             "S3Vectors response missing metadata".into(),
                         )
-                    })?;
-                    Ok(rig_core::json_utils::from_value(&document_to_json_value(
-                        metadata,
-                    ))?)
+                    })
                 })
             })
             .collect()

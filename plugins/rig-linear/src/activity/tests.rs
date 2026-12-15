@@ -38,15 +38,16 @@ fn redacted_reasoning_is_omitted_and_truncation_respects_char_boundaries() {
         Value::Null,
     );
     assert_eq!(
-        Reply::of(&response),
-        Reply {
-            text: "answer".into(),
-            reasoning: "first\n\nsecond".into(),
-            calls_tools: false,
-        }
+        notes(&response, &response.text(), &Redactor::default()).collect::<Vec<_>>(),
+        [
+            Activity::Note("first\n\nsecond".into()),
+            Activity::Note("answer".into())
+        ]
     );
     assert_eq!(head("日本語のテキスト", 3), "日本語…");
     assert_eq!(tail("日本語のテキスト", 3), "…キスト");
+    assert_eq!(tail("あb", 2), "あb");
+    assert_eq!(tail("あb", 0), "");
 }
 
 #[test]
@@ -107,12 +108,16 @@ fn secrets_straddling_truncation_cutoffs_are_scrubbed_before_cutting() {
     );
 
     // Reply text and reasoning crossing 2,000 chars.
-    let reply = Reply {
-        text: format!("{}{secret}", "c".repeat(1990)),
-        reasoning: format!("{}{secret}", "d".repeat(1990)),
-        calls_tools: false,
-    };
-    let activities = reply.activities(&redactor);
+    let response = CompletionResponse::new(
+        vec![
+            AssistantContent::Reasoning(Reasoning::new(format!("{}{secret}", "d".repeat(1990)))),
+            AssistantContent::text(format!("{}{secret}", "c".repeat(1990))),
+        ],
+        Usage::default(),
+        rig_core::message::Origin::new("messages", "anthropic", "claude"),
+        Value::Null,
+    );
+    let activities = notes(&response, &response.text(), &redactor).collect::<Vec<_>>();
     assert_eq!(activities.len(), 2);
     assert!(!act.ephemeral());
     for activity in activities {

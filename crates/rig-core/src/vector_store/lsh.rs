@@ -213,7 +213,11 @@ impl LSHIndex {
 
     /// Visits every deduplicated interned slot sharing a bucket with
     /// `embedding`, using a dense bitset instead of a string hash set.
-    fn visit_unique<'a>(&'a self, embedding: &[f64], mut visit: impl FnMut(&'a str, u32)) {
+    pub(super) fn try_visit<'a, E>(
+        &'a self,
+        embedding: &[f64],
+        mut visit: impl FnMut(&'a str, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
         const INLINE_WORDS: usize = 128;
         let words = self.interned.len().div_ceil(64);
         let mut inline_seen = [0u64; INLINE_WORDS];
@@ -237,27 +241,26 @@ impl LSHIndex {
                         {
                             *mask |= bit;
                             if let Some((id, &external)) = self.interned.get_index(idx) {
-                                visit(id, external);
+                                visit(id, external as usize)?;
                             }
                         }
                     }
                 }
             }
-        });
+            Ok(())
+        })
     }
 
     /// Each ID sharing a bucket with `embedding` in any table, once, in
     /// unspecified order.
     pub fn query(&self, embedding: &[f64]) -> Vec<&str> {
         let mut candidates = Vec::new();
-        self.visit_unique(embedding, |id, _| candidates.push(id));
+        self.try_visit(embedding, |id, _| {
+            candidates.push(id);
+            Ok(())
+        })
+        .unwrap_or_else(|never: std::convert::Infallible| match never {});
         candidates
-    }
-
-    /// Visits the caller-owned external slot of each unique candidate sharing
-    /// a bucket with `embedding`.
-    pub(crate) fn visit_external_slots(&self, embedding: &[f64], mut visit: impl FnMut(usize)) {
-        self.visit_unique(embedding, |_, slot| visit(slot as usize));
     }
 
     /// Removes every ID.

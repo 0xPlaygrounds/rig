@@ -57,20 +57,6 @@ struct Held<L, U> {
     moved: At,
 }
 
-/// The frames of one class queued on `lanes`, reliable or expirable, and
-/// their bytes. The queues are the only record of what is queued.
-fn queued<'a, L: 'a, U: 'a>(
-    lanes: impl IntoIterator<Item = &'a Held<L, U>>,
-    reliable: bool,
-) -> (Count, Bytes) {
-    let queued = lanes.into_iter().flat_map(|out| &out.queue);
-    let class = queued.filter(|queued| queued.until.is_none() == reliable);
-    class.fold(
-        (Count::ZERO, Bytes::default()),
-        |(frames, bytes), queued| (frames.plus(Count::ONE), bytes.plus(queued.size)),
-    )
-}
-
 /// Why the session let go of a frame it held.
 #[derive(Clone, Copy)]
 enum Dropped {
@@ -310,7 +296,7 @@ impl<P: Protocol> Lanes<P> {
         let opens = held.is_none();
         let full = opens && !self.room();
         if until.is_none() || full {
-            let (frames, bytes) = queued(self.all(), true);
+            let (frames, bytes) = self.reliable();
             if full
                 || frames.get() >= limits.reliable_frames
                 || !bytes.fits(size, limits.reliable_bytes)
@@ -499,13 +485,23 @@ impl<P: Protocol> Lanes<P> {
         self.all().any(waits) || !self.ends.is_empty()
     }
 
-    /// The queue time of the oldest reliable frame.
-    pub(super) fn oldest(&self) -> Option<At> {
-        let first = |out: &Held<_, P::Up>| {
-            let first = out.queue.iter().find(|queued| queued.until.is_none())?;
-            Some(first.at)
-        };
-        self.all().filter_map(first).min()
+    /// Count both classes and measure the oldest reliable head in one pass.
+    pub(super) fn backlog(&self) -> (usize, usize, Option<Duration>) {
+        let (mut reliable, mut expirable) = (Count::ZERO, Count::ZERO);
+        let mut oldest = None;
+        for out in self.all() {
+            let mut first = None;
+            for frame in &out.queue {
+                if frame.until.is_some() {
+                    expirable = expirable.plus(Count::ONE);
+                } else {
+                    reliable = reliable.plus(Count::ONE);
+                    first.get_or_insert(frame.at);
+                }
+            }
+            oldest = oldest.max(first.map(|at| self.now.since(at)));
+        }
+        (reliable.get(), expirable.get(), oldest)
     }
 
     /// Drop the expirable frames whose time has come, or all of them when the
@@ -574,9 +570,18 @@ impl<P: Protocol> Lanes<P> {
             .checked_add(1)
     }
 
-    /// The frames of one class queued now, on every lane.
-    pub(super) fn pending(&self, reliable: bool) -> usize {
-        queued(self.all(), reliable).0.get()
+    /// What counts against the shared reliable frame and byte limits.
+    fn reliable(&self) -> (Count, Bytes) {
+        let queued = self.all().flat_map(|lane| &lane.queue);
+        queued
+            .filter(|item| item.until.is_none())
+            .fold((Count::ZERO, Bytes::default()), |(frames, bytes), item| {
+                (frames.plus(Count::ONE), bytes.plus(item.size))
+            })
+    }
+
+    pub(super) fn holds_reliable(&self) -> bool {
+        self.all().any(Held::holds)
     }
 }
 

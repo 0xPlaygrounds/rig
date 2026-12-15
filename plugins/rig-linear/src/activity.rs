@@ -204,59 +204,37 @@ pub(crate) fn head(text: &str, most: usize) -> String {
 /// The last `most` characters of `text`, starting with `…` when cut.
 pub(crate) fn tail(text: &str, most: usize) -> String {
     let text = text.trim();
-    let count = text.chars().count();
-    if count <= most {
-        return text.to_owned();
-    }
-    let skip = count - most;
-    match text.char_indices().nth(skip) {
-        Some((at, _)) => format!("…{}", text.get(at..).unwrap_or_default().trim_start()),
-        None => String::new(),
-    }
-}
-
-/// What a turn's model reply says: its text, and its reasoning when the
-/// provider returned any.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Reply {
-    /// The reply's text, trimmed; empty when it has none.
-    pub(crate) text: String,
-    /// The reasoning shown, trimmed; empty when none.
-    pub(crate) reasoning: String,
-    /// Whether it asked for tool calls, so the turn goes on.
-    pub(crate) calls_tools: bool,
-}
-
-impl Reply {
-    /// What `response` says.
-    pub(crate) fn of(response: &CompletionResponse) -> Self {
-        let mut reply = Self::default();
-        let mut reasoning = Vec::new();
-        let mut text = Vec::new();
-        for content in &response.choice {
-            match content {
-                AssistantContent::Text(part) => text.push(part.text.as_str()),
-                AssistantContent::Reasoning(part) if !part.redacted => {
-                    reasoning.push(part.text.as_str());
-                }
-                AssistantContent::ToolCall(_) => reply.calls_tools = true,
-                _ => {}
-            }
+    match text.char_indices().nth_back(most) {
+        None => text.to_owned(),
+        Some(_) if most == 0 => String::new(),
+        Some((at, ch)) => {
+            let end = text.get(at + ch.len_utf8()..).unwrap_or_default();
+            format!("…{}", end.trim_start())
         }
-        reply.text = text.concat().trim().to_owned();
-        reply.reasoning = reasoning.join("\n\n").trim().to_owned();
-        reply
     }
+}
 
-    /// The activities it becomes: the reasoning and the text, each as a
-    /// lasting note scrubbed before it is cut short.
-    pub(crate) fn activities(&self, redactor: &Redactor) -> Vec<Activity> {
-        [&self.reasoning, &self.text]
-            .into_iter()
-            .filter(|text| !text.is_empty())
-            .map(|text| Activity::Note(head(&redactor.text(text), NOTE_MOST)))
-            .collect()
-    }
+/// The reasoning shown and the reply text, each as a lasting note scrubbed
+/// before it is cut short. The caller also keeps the text for the fallback.
+pub(crate) fn notes(
+    response: &CompletionResponse,
+    text: &str,
+    redactor: &Redactor,
+) -> impl Iterator<Item = Activity> {
+    let reasoning = response
+        .choice
+        .iter()
+        .filter_map(|part| match part {
+            AssistantContent::Reasoning(part) if !part.redacted => Some(part.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let note = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty()).then(|| Activity::Note(head(&redactor.text(text), NOTE_MOST)))
+    };
+    [note(&reasoning), note(text)].into_iter().flatten()
 }
 
 /// A settled call. Link detection, plan advancement and activity rendering

@@ -181,7 +181,7 @@ impl RequestSnapshots {
                                 entry.index
                             ))
                         })?;
-                    *slot = apply(slot, &entry.changes).map_err(|reason| {
+                    *slot = apply(slot.take(), &entry.changes).map_err(|reason| {
                         invalid(format!(
                             "interaction {} does not apply to the recording: {reason}",
                             entry.index
@@ -199,26 +199,23 @@ impl RequestSnapshots {
         }))
     }
 
-    /// Note that replay served interaction `index` for a request whose body
-    /// reads as `sent`.
+    /// Note the one request `sent` served by interaction `index`.
     pub(super) fn observe(
         &mut self,
         index: usize,
-        sent: Value,
+        sent: &Value,
         normalize: impl Fn(&Value) -> Value,
     ) {
         match &mut self.state {
             SnapshotState::Check(differences) => {
-                if let Some(difference) = difference(&self.expected, index, &sent, normalize) {
+                if let Some(difference) = difference(&self.expected, index, sent, normalize) {
                     differences.push(difference);
                 }
             }
             SnapshotState::Write(patches) => {
                 if let Some(recorded) = self.expected.get(index) {
-                    let changes = diff(recorded, &sent);
-                    if changes.is_empty() {
-                        patches.remove(&index);
-                    } else {
+                    let changes = diff(recorded, sent);
+                    if !changes.is_empty() {
                         patches.insert(index, InteractionChanges { index, changes });
                     }
                 }
@@ -339,34 +336,47 @@ fn opaque(bytes: &[u8]) -> Value {
 /// keys sorted, array items compared after their common prefix and suffix,
 /// and arrays whose middles differ in length spliced whole.
 pub(super) fn diff(recorded: &Value, sent: &Value) -> Vec<Change> {
-    let mut changes = Vec::new();
-    diff_into(String::new(), Some(recorded), Some(sent), &mut changes);
-    changes
+    compare(recorded, sent, usize::MAX).1
 }
 
+/// Ranking needs no patches. Diagnostics retain only the listed prefix.
+pub(super) fn compare(a: &Value, b: &Value, limit: usize) -> (usize, Vec<Change>) {
+    let mut changes = Vec::new();
+    let count = diff_into(String::new(), Some(a), Some(b), &mut changes, limit);
+    (count, changes)
+}
+
+/// Count all changes, writing up to `limit` in traversal order.
 fn diff_into(
     path: String,
     recorded: Option<&Value>,
     sent: Option<&Value>,
     changes: &mut Vec<Change>,
-) {
+    limit: usize,
+) -> usize {
     if recorded == sent {
-        return;
+        return 0;
     }
     match (recorded, sent) {
         (Some(Value::Object(a)), Some(Value::Object(b))) => {
+            let mut count = 0;
             for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
                 let at = format!("{path}/{}", escape_token(key));
-                diff_into(at, a.get(key), b.get(key), changes);
+                count += diff_into(at, a.get(key), b.get(key), changes, limit);
             }
+            return count;
         }
         (Some(Value::Array(a)), Some(Value::Array(b))) if a.len() == b.len() => {
+            let mut count = 0;
             for (index, (left, right)) in a.iter().zip(b).enumerate() {
                 if left != right {
-                    diff_into(format!("{path}/{index}"), Some(left), Some(right), changes);
+                    let at = format!("{path}/{index}");
+                    count += diff_into(at, Some(left), Some(right), changes, limit);
                 }
             }
+            return count;
         }
+        _ if changes.len() >= limit => return 1,
         (Some(Value::Array(a)), Some(Value::Array(b))) => {
             let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
             let a = a.get(prefix..).unwrap_or_default();
@@ -394,13 +404,13 @@ fn diff_into(
             sent: sent.cloned(),
         }),
     }
+    1
 }
 
 /// `recorded` with `changes` applied in order. Each change must find what it
 /// says was recorded, so a snapshot taken against an older recording fails
 /// with the pointer that no longer fits.
-pub(super) fn apply(recorded: &Value, changes: &[Change]) -> Result<Value, String> {
-    let mut value = recorded.clone();
+pub(super) fn apply(mut value: Value, changes: &[Change]) -> Result<Value, String> {
     for change in changes {
         apply_change(&mut value, change)
             .map_err(|reason| format!("{}: {reason}", display_path(&change.path)))?;
@@ -465,10 +475,9 @@ fn apply_change(value: &mut Value, change: &Change) -> Result<(), &'static str> 
 /// How `sent` differs from `expected`, one readable line per change, the
 /// list cut after [`LISTED_DIFFERENCES`] lines.
 pub(super) fn describe(expected: &Value, sent: &Value) -> Vec<String> {
-    let changes = diff(expected, sent);
+    let (total, changes) = compare(expected, sent, LISTED_DIFFERENCES);
     let mut lines: Vec<String> = changes
         .iter()
-        .take(LISTED_DIFFERENCES)
         .map(|change| {
             let path = display_path(&change.path);
             let splice = change
@@ -491,10 +500,10 @@ pub(super) fn describe(expected: &Value, sent: &Value) -> Vec<String> {
             }
         })
         .collect();
-    if changes.len() > LISTED_DIFFERENCES {
+    if total > LISTED_DIFFERENCES {
         lines.push(format!(
             "  ... and {} more difference(s)",
-            changes.len() - LISTED_DIFFERENCES
+            total - LISTED_DIFFERENCES
         ));
     }
     lines

@@ -966,14 +966,8 @@ async fn a_sans_io_run_from_the_agent_spec_accepts_unknown_finish_reasons() {
                 .expect("prepared");
                 assert!(request.accept_unknown_finish_reasons);
                 let response = model.call(request).await.expect("the reply folds");
-                run.model_response(ModelTurn::new(
-                    response.head(),
-                    response.choice,
-                    response.usage,
-                    policy,
-                    response.raw,
-                ))
-                .expect("the accepted turn is no failure");
+                run.model_response(ModelTurn::from_response(response, policy))
+                    .expect("the accepted turn is no failure");
             }
             AgentRunStep::CallTools { .. } => panic!("no tools were called"),
             AgentRunStep::Done(response) => break response.output().to_owned(),

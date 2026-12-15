@@ -30,6 +30,7 @@ use crate::workflow::{self, Limits, Workflow};
 /// The maximum joined calls and concurrent workers of a writer-generated policy.
 pub const LIMITS: Limits = Limits::new(6, 2);
 const RUN: &str = "run_workflow";
+const REQUIRED_TOOLS: [&str; 3] = [RUN, crate::subagents::TASK, "read"];
 
 /// Adds the main agent's workflow tools. Requires explicit trust for native builds.
 #[derive(Default)]

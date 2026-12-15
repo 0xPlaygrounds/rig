@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
-use super::{Delivery, JoinError, Limits, Port, Request, Workflow};
+use super::{Evidence, JoinError, Limits, Port, Report, Request, Workflow};
 use crate::subagents::{Awaits, Lifecycle, SubagentsPlugin, TASK};
 
 const READ_TOOLS: [&str; 1] = ["read"];
@@ -47,10 +47,10 @@ pub fn register_read_only<A, F>(
                 return;
             }
             let workflow = Workflow::new(
-                Port::Live(Live {
+                Port::Live {
                     caller: caller.within(call),
                     agent: called.agent_id.clone(),
-                }),
+                },
                 limits,
             );
             commands.entity(call).insert((
@@ -121,19 +121,17 @@ fn stop_unfinished(
     }
 }
 
-pub(super) struct Live {
-    caller: AgentCaller,
-    agent: AgentId,
-}
-
-impl Live {
-    pub(super) async fn deliver(&self, request: Request) -> Result<Delivery, JoinError> {
+impl Port {
+    pub(super) async fn deliver(&self, request: Request) -> Result<Evidence, JoinError> {
+        let (caller, agent) = match self {
+            Self::Script(script) => return script.deliver(request).await,
+            Self::Live { caller, agent } => (caller, agent),
+        };
         let prompt = request.prompt();
         let inputs: Vec<_> = request.evidence.iter().map(|r| &r.request).collect();
-        let result = self
-            .caller
+        let result = caller
             .call_tool(
-                self.agent.clone(),
+                agent.clone(),
                 TASK,
                 json!({
                     "description": request.role,
@@ -153,7 +151,7 @@ impl Live {
             });
         }
         let envelope = result.output().as_text().ok_or(JoinError::InvalidReport)?;
-        decode(envelope)
+        decode(request.role, envelope)
     }
 }
 
@@ -163,13 +161,18 @@ struct Receipt {
     text: String,
 }
 
-pub(super) fn decode(envelope: &str) -> Result<Delivery, JoinError> {
+pub(super) fn decode(role: String, envelope: &str) -> Result<Evidence, JoinError> {
     let receipt: Receipt = serde_json::from_str(envelope).map_err(|_| JoinError::InvalidReport)?;
     if receipt.handle.trim().is_empty() {
         return Err(JoinError::InvalidReport);
     }
-    Ok(Delivery {
-        request: receipt.handle,
-        report: serde_json::from_str(&receipt.text).map_err(|_| JoinError::InvalidReport)?,
-    })
+    match serde_json::from_str(&receipt.text).map_err(|_| JoinError::InvalidReport)? {
+        Report::Complete { text } if !text.trim().is_empty() => Ok(Evidence {
+            role,
+            request: receipt.handle,
+            text,
+        }),
+        Report::Blocked { text } if !text.trim().is_empty() => Err(JoinError::Blocked(text)),
+        _ => Err(JoinError::InvalidReport),
+    }
 }

@@ -212,6 +212,20 @@ fn an_any_of_member_is_written_out_through_all_of_and_references() {
     }
 }
 
+#[test]
+fn a_lone_reference_under_items_survives_combinator_rewrites() {
+    let mut schema = json!({
+        "type": "array",
+        "items": {"oneOf": [{"allOf": [{"$ref": "#/definitions/Size"}]}]},
+        "definitions": {"Size": {"type": "integer", "minimum": 1}}
+    });
+    super::strict_schema(&mut schema).expect("the nested reference resolves");
+    assert_eq!(
+        schema.pointer("/items/anyOf/0"),
+        schema.pointer("/definitions/Size")
+    );
+}
+
 /// A one-member `allOf` that restates a bound differently, and a tuple,
 /// cannot be strict without loosening the schema: the tool goes without it.
 #[test]

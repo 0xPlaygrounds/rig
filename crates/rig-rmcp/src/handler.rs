@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use rmcp::ServiceExt;
 use rmcp::model::RequestMetaObject;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 
 use rig_core::tool::{DynamicTool, ManagedToolSink, ManagedToolToken};
 
@@ -60,7 +60,7 @@ pub struct McpClientHandler<S> {
     /// Tracks the exact registry generation installed for each tool. Refreshes
     /// only mutate a name while this generation remains current, so a newer
     /// local or peer-handler registration cannot be deleted or overwritten.
-    pub(crate) managed_tools: Arc<RwLock<ManagedToolsState>>,
+    pub(crate) managed_tools: Arc<Mutex<ManagedToolsState>>,
     /// Bounds notification-driven list fetches and coalesces excess signals.
     pub(crate) refresh_activity: Mutex<RefreshActivity>,
     /// Monotonic identity assigned when each tool-list fetch begins.
@@ -83,7 +83,7 @@ where
             timeout: Some(DEFAULT_MCP_TOOL_TIMEOUT),
             call_meta: None,
             refresh_timeout: DEFAULT_MCP_REFRESH_TIMEOUT,
-            managed_tools: Arc::new(RwLock::new(ManagedToolsState::default())),
+            managed_tools: Arc::default(),
             refresh_activity: Mutex::default(),
             next_refresh: AtomicU64::new(0),
         }
@@ -142,7 +142,7 @@ where
                 }
             }
         }
-        let mut managed = self.managed_tools.write().await;
+        let mut managed = self.managed_tools.lock().await;
         if refresh <= managed.committed_refresh {
             tracing::debug!(refresh, "discarding stale MCP tool-list response");
             return Ok(());

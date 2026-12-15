@@ -545,6 +545,35 @@ fn param_reads_the_provider_layer_under_the_raw_one() {
 }
 
 #[test]
+fn presence_tracks_the_last_write_to_each_key_after_route_refusals() {
+    use crate::completion::options::any_param;
+
+    let mut request = request(ProviderOptions::new().set(STORE, false)).top_p(0.5);
+    let keys = ["store", "input", "sampling"];
+    for (raw, chat, responses) in [
+        (json!({}), true, true),
+        (json!({"sampling": null}), false, true),
+        (json!({"sampling": null, "store": null}), false, false),
+        (
+            json!({"sampling": null, "store": null, "input": []}),
+            true,
+            true,
+        ),
+        (json!({"sampling": {"top_p": null}}), true, true),
+    ] {
+        request.additional_params = Some(raw);
+        for (wire, expected) in [(&CHAT, chat), (&RESPONSES, responses)] {
+            assert_eq!(any_param(wire, &request, keys), expected);
+            assert_eq!(
+                keys.into_iter()
+                    .any(|key| param(wire, &request, key).is_some_and(|v| !v.is_null())),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn the_base_builder_sees_the_provider_layer() {
     let request = request(top_k(4));
     let body = request_params(

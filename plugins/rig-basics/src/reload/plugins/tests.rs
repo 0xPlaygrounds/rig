@@ -226,7 +226,7 @@ fn picked_rows(app: &mut App) -> Vec<Row> {
     let rows = pickers
         .iter(world)
         .next()
-        .map(|picker| picker.tree.rows().cloned().collect());
+        .map(|picker| picker.tree.rows(None).cloned().collect());
     rows.unwrap_or_default()
 }
 
@@ -772,6 +772,20 @@ fn extras_are_in_the_trees_order_by_crate_then_area() {
             "b::B"
         ]
     );
+    // The subtree must stop at its next sibling, including a singleton
+    // whose area heading was omitted. Compare to the settings predicate.
+    let world = app.world_mut();
+    let mut lists = world.query::<&PluginsPicker>();
+    for list in lists.iter(world) {
+        for (at, (node, _)) in list.tree.nodes.iter().enumerate() {
+            if let Node::Branch(name) = node {
+                let expected = rows
+                    .iter()
+                    .filter(|row| config::holds(name, &row.krate, &row.plugin));
+                assert!(list.tree.rows(Some(at)).eq(expected), "{name}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1221,6 +1235,17 @@ fn the_way_back_to_an_essential_names_every_command_it_needs() {
     let Some((_, asked)) = found else {
         return;
     };
+    // A changed own tick is not counted again as a branch-only change.
+    let branched = asked
+        .body
+        .lines()
+        .find_map(|line| line.strip_prefix("With their branch, off: "))
+        .unwrap_or_default();
+    assert!(
+        branched.split(", ").any(|name| name == "Reload"),
+        "{branched}"
+    );
+    assert!(!branched.contains("Plugins picker"), "{branched}");
     // Each essential's own warning, with its commands one per line.
     let warning = |name: &str| {
         (asked

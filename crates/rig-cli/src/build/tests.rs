@@ -27,11 +27,10 @@ fn built(name: &str, body: &str) -> Home {
     home
 }
 
-/// Stages `home`'s last build to `staged` as `rig build` does ([`stage`]).
-fn stage_on(home: &Home, staged: &Path, staging: Staging) -> Result<(), Box<dyn Error>> {
+/// Stages `home`'s last build as `rig build` does ([`stage`]).
+fn stage_on(home: &Home, staging: Staging<'_>) -> Result<(), Box<dyn Error>> {
     stage(
         &crate::test_launch(home, Path::new("/opt/rig/bin/rig"))?,
-        staged,
         staging,
     )
 }
@@ -46,7 +45,7 @@ fn a_build_is_staged_with_its_report_and_one_that_cannot_describe_itself_is_reje
     let report = "printf 'rig-describe 1\\ncommand\\tstats\\t-\\theadless\\tsession\\tCount\\n' \
                   > \"$RIG_DESCRIBE\"";
     let home = built("staged", report);
-    let staged = stage_on(&home, &home.staged(), Staging::Always);
+    let staged = stage_on(&home, Staging::Always(&home.staged()));
     let kept = good_report(&home, &home.staged()).ok().flatten();
     fs::remove_dir_all(home.root()).ok();
     assert!(staged.is_ok(), "{staged:?}");
@@ -54,7 +53,7 @@ fn a_build_is_staged_with_its_report_and_one_that_cannot_describe_itself_is_reje
     // Two plugins with one command: the describe exits 2, saying why.
     let clash = "echo 'rig: plugins `a` and `b` both add the command `stats`' >&2; exit 2";
     let home = built("clash", clash);
-    let refused = stage_on(&home, &home.staged(), Staging::Always).map_err(|why| why.to_string());
+    let refused = stage_on(&home, Staging::Always(&home.staged())).map_err(|why| why.to_string());
     let rejected = fs::read_to_string(home.rejected()).ok();
     let (good, staged) = (home.good().exists(), home.staged().exists());
     let artifact = home.target().join("debug").join(PACKAGE);
@@ -77,7 +76,7 @@ fn a_build_that_panics_while_describing_itself_says_where_and_why_in_one_line() 
                  deliberate plugin failure\\nnote: run with \\`RUST_BACKTRACE=1\\` environment \
                  variable to display a backtrace\\n\" >&2; exit 101";
     let home = built("panic", panic);
-    let refused = stage_on(&home, &home.staged(), Staging::Always).map_err(|why| why.to_string());
+    let refused = stage_on(&home, Staging::Always(&home.staged())).map_err(|why| why.to_string());
     fs::remove_dir_all(home.root()).ok();
     let refused = refused.err().unwrap_or_default();
     let first = refused.lines().next().unwrap_or_default();
@@ -97,7 +96,7 @@ fn a_build_that_cannot_be_staged_names_the_step_and_the_file() {
     let home = built("unstaged", report);
     let in_the_way = home.bin().join("staged.tmp");
     fs::create_dir_all(&in_the_way).ok();
-    let staged = stage_on(&home, &home.staged(), Staging::Always).map_err(|why| why.to_string());
+    let staged = stage_on(&home, Staging::Always(&home.staged())).map_err(|why| why.to_string());
     fs::remove_dir_all(home.root()).ok();
     let refused = staged.err().unwrap_or_default();
     let to = format!(" to {}: ", in_the_way.display());
@@ -120,10 +119,10 @@ fn a_known_build_whose_stamp_cannot_be_read_is_named() {
     let rejected = home.rejected();
     let made = fs::create_dir_all(&rejected);
     let passed = passed_over(&home, &staged).map_err(|why| why.to_string());
-    let restaged = stage_on(&home, &staged, Staging::OnlyNew).map_err(|why| why.to_string());
+    let restaged = stage_on(&home, Staging::OnlyNew(&staged)).map_err(|why| why.to_string());
     let restaged = restaged.map(|()| staged.exists());
     let looped = std::os::unix::fs::symlink(home.staged(), home.staged());
-    let looping = stage_on(&home, &staged, Staging::OnlyNew).map_err(|why| why.to_string());
+    let looping = stage_on(&home, Staging::OnlyNew(&staged)).map_err(|why| why.to_string());
     fs::remove_dir_all(home.root()).ok();
     assert!(made.is_ok() && looped.is_ok());
     let read = format!("read {}: ", rejected.display());
@@ -149,9 +148,9 @@ fn a_rebuilt_rejected_build_is_passed_over_out_loud() {
     let staged = home.bin().join("staged-for-session");
     let before = passed_over(&home, &staged).ok();
     let recorded = stamp(&artifact(&home)).map(|stamp| fs::write(home.rejected(), stamp));
-    let restaged = stage_on(&home, &staged, Staging::OnlyNew).map_err(|why| why.to_string());
+    let restaged = stage_on(&home, Staging::OnlyNew(&staged)).map_err(|why| why.to_string());
     let after = passed_over(&home, &staged).ok();
-    let retried = stage_on(&home, &staged, Staging::Always).is_ok()
+    let retried = stage_on(&home, Staging::Always(&staged)).is_ok()
         && passed_over(&home, &staged).is_ok_and(|passed| !passed);
     // The retried build started, so it is the good build that runs.
     let promoted = fs::rename(&staged, home.good()).is_ok()
@@ -1177,8 +1176,7 @@ fn an_older_stopped_safe_build_leaves_the_projects_lock_files_for_the_next_build
         let launch = crate::test_launch(&home, Path::new("/opt/rig/bin/rig"))?;
         let built = compile(
             &launch,
-            &home.staged(),
-            Staging::Always,
+            Staging::Always(&home.staged()),
             BuildOutput::LogOnly,
             None,
         );
@@ -1259,8 +1257,7 @@ fn recover_kept_locks_handles_missing_project_empty_backup_and_failure() {
         let launch = crate::test_launch(&h5, Path::new("/opt/rig/bin/rig"))?;
         let Err(failure) = compile(
             &launch,
-            &h5.staged(),
-            Staging::Always,
+            Staging::Always(&h5.staged()),
             BuildOutput::LogOnly,
             None,
         ) else {
@@ -1315,8 +1312,7 @@ fn recover_kept_locks_handles_missing_project_empty_backup_and_failure() {
             let launch8 = crate::test_launch(&h8, Path::new("/opt/rig/bin/rig"))?;
             let Err(err8) = compile(
                 &launch8,
-                &h8.staged(),
-                Staging::Always,
+                Staging::Always(&h8.staged()),
                 BuildOutput::LogOnly,
                 None,
             ) else {

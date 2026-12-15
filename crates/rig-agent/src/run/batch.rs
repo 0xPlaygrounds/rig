@@ -1,19 +1,21 @@
 //! The tool calls of one assistant turn and the answers fed for them.
 
+use std::sync::Arc;
+
 use rig_core::message::{Message, ToolCall, UserContent};
 use rig_core::tool::feedback::{output_limit_feedback, tool_result_message};
 use serde::{Deserialize, Serialize};
 
 use super::TurnState;
-use super::calls::{ExecCall, MalformedCall, PendingToolCall};
+use super::calls::{ExecCall, MalformedCall, PendingToolCall, Ticket};
 
 /// What one tool call of the current batch requires, decided at batch creation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum ToolSlot {
     /// The driver executes the call.
-    Execute(ToolCall),
+    Execute(Arc<ToolCall>),
     /// The call's arguments are not a JSON object; it is answered, never run.
-    Malformed(ToolCall),
+    Malformed(Arc<ToolCall>),
     /// The call's result content is settled.
     Answered(UserContent),
 }
@@ -43,9 +45,9 @@ impl ToolBatch {
                         ToolSlot::Answered(tool_result_message(call.id.clone(), name.clone(), why))
                     }
                     None if function.invalid_arguments.is_some() => {
-                        ToolSlot::Malformed(call.clone())
+                        ToolSlot::Malformed(Arc::new(call.clone()))
                     }
-                    None => ToolSlot::Execute(call.clone()),
+                    None => ToolSlot::Execute(Arc::new(call.clone())),
                 })
             })
             .collect();
@@ -57,18 +59,19 @@ impl ToolBatch {
         self.slots
             .iter()
             .enumerate()
-            .filter_map(|(index, slot)| match slot {
-                ToolSlot::Execute(tool_call) => Some(PendingToolCall::Execute(ExecCall {
+            .filter_map(|(index, slot)| {
+                let ticket = |call| Ticket {
                     turn,
                     index,
-                    tool_call: tool_call.clone(),
-                })),
-                ToolSlot::Malformed(tool_call) => Some(PendingToolCall::Malformed(MalformedCall {
-                    turn,
-                    index,
-                    tool_call: tool_call.clone(),
-                })),
-                ToolSlot::Answered(_) => None,
+                    tool_call: Arc::clone(call),
+                };
+                Some(match slot {
+                    ToolSlot::Execute(call) => PendingToolCall::Execute(ExecCall(ticket(call))),
+                    ToolSlot::Malformed(call) => {
+                        PendingToolCall::Malformed(MalformedCall(ticket(call)))
+                    }
+                    ToolSlot::Answered(_) => return None,
+                })
             })
             .collect()
     }

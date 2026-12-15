@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::CandleError;
 #[cfg(not(target_family = "wasm"))]
 use rig_core::error::ProviderError;
-#[cfg(not(target_family = "wasm"))]
-use tokio::sync::mpsc::Sender;
 
 /// CPU execution state owned by a loaded model.
 ///
@@ -157,20 +155,31 @@ pub(crate) fn check_cancellation(signal: &CancellationSignal) -> Result<(), Cand
 pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 8;
 
 /// Run `produce` on a blocking worker that holds `permit` until it exits,
-/// delivering its items through a bounded channel. A worker that fails to
-/// join delivers [`CandleError::BlockingTaskJoin`] as its last item.
+/// delivering its emissions then its terminal item through a bounded
+/// channel. A worker that fails to join delivers [`CandleError::BlockingTaskJoin`]
+/// as its last item.
 /// Dropping the returned stream signals cancellation to the worker.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn spawn_stream<T: Send + 'static>(
     permit: tokio::sync::OwnedSemaphorePermit,
-    produce: impl FnOnce(&CancellationSignal, &Sender<Result<T, ProviderError>>) + Send + 'static,
-) -> ReceiverStream<Result<T, ProviderError>> {
+    produce: impl FnOnce(
+        &CancellationSignal,
+        &(dyn Fn(T) -> Result<(), CandleError> + Sync),
+    ) -> Result<T, CandleError>
+    + Send
+    + 'static,
+) -> impl futures::Stream<Item = Result<T, ProviderError>> {
     let cancellation = CancellationSignal::default();
     let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
     let producer = sender.clone();
     let signal = cancellation.clone();
     let task = tokio::task::spawn_blocking(move || {
-        produce(&signal, &producer);
+        let result = produce(&signal, &|item| {
+            producer
+                .blocking_send(Ok(item))
+                .map_err(|_| CandleError::StreamingChannelClosed)
+        });
+        let _ = producer.blocking_send(result.map_err(ProviderError::from));
         drop(permit);
     });
     tokio::spawn(async move {
@@ -179,31 +188,12 @@ pub(crate) fn spawn_stream<T: Send + 'static>(
             let _ = sender.send(Err(error.into())).await;
         }
     });
-    ReceiverStream {
-        _cancel: CancelOnDrop(cancellation),
-        receiver,
-    }
-}
-
-/// A bounded channel's receiver as a stream. Dropping it signals
-/// cancellation to the worker that feeds it.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) struct ReceiverStream<T> {
-    // Signal cancellation before closing the receiver wakes a blocked sender.
-    _cancel: CancelOnDrop,
-    receiver: tokio::sync::mpsc::Receiver<T>,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl<T> futures::Stream for ReceiverStream<T> {
-    type Item = T;
-
-    fn poll_next(
-        self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<T>> {
-        self.get_mut().receiver.poll_recv(context)
-    }
+    // Drop the signal before closing the receiver wakes a blocked sender.
+    let mut delivery = (CancelOnDrop(cancellation), receiver);
+    futures::stream::poll_fn(move |cx| {
+        let (_, receiver) = &mut delivery;
+        receiver.poll_recv(cx)
+    })
 }
 
 /// Validated admission gate shared by completion and pose models.

@@ -109,7 +109,9 @@ pub fn apply_optional_arguments(schema: &mut Value, optional: OptionalArguments)
 }
 
 fn normalize_object(schema: &mut serde_json::Map<String, Value>) {
-    if let Some(Value::String(text)) = schema.get_mut("description") {
+    if let Some(Value::String(text)) = schema.get_mut("description")
+        && text.contains('\n')
+    {
         let paragraphs: Vec<String> = text.split("\n\n").map(|p| p.replace('\n', " ")).collect();
         *text = paragraphs.join("\n\n");
     }
@@ -158,18 +160,14 @@ fn transform_optional_properties(
 
 /// Ensure `schema` accepts JSON `null` in addition to its existing domain.
 fn add_null(schema: &mut Value) {
-    if let Value::Bool(allow) = schema {
-        if !*allow {
+    let object = match schema {
+        Value::Bool(false) => {
             *schema = serde_json::json!({"type": "null"});
+            return;
         }
-        return;
-    }
-    let Some(object) = schema.as_object_mut() else {
-        return;
+        Value::Object(object) if !object.is_empty() => object,
+        _ => return,
     };
-    if object.is_empty() {
-        return;
-    }
     const NULL_REJECTING_SIBLINGS: [&str; 10] = [
         "const",
         "$ref",
@@ -182,36 +180,15 @@ fn add_null(schema: &mut Value) {
         "dependentSchemas",
         "dependentRequired",
     ];
-    let has_restricting_siblings = NULL_REJECTING_SIBLINGS
+    if NULL_REJECTING_SIBLINGS
         .iter()
-        .any(|key| object.contains_key(*key));
-
-    if !has_restricting_siblings {
-        let has_enum = object.contains_key("enum");
-        if !object.contains_key("anyOf") {
-            let enum_only = matches!(object.get("enum"), Some(Value::Array(_)));
-            match object.get_mut("type") {
-                Some(Value::String(kind)) if kind == "null" => return,
-                Some(kind @ Value::String(_)) => {
-                    *kind = Value::Array(vec![kind.take(), Value::from("null")]);
-                }
-                Some(Value::Array(types)) => {
-                    if !types.iter().any(|kind| kind == "null") {
-                        types.push(Value::from("null"));
-                    }
-                }
-                None if enum_only => {}
-                _ => return wrap_nullable(object),
-            }
-            if let Some(Value::Array(values)) = object.get_mut("enum")
-                && !values.iter().any(Value::is_null)
-            {
-                values.push(Value::Null);
-            }
-            return;
-        }
+        .any(|key| object.contains_key(*key))
+    {
+        return wrap_nullable(object);
+    }
+    if object.contains_key("anyOf") {
         if !object.contains_key("type")
-            && !has_enum
+            && !object.contains_key("enum")
             && let Some(Value::Array(alternatives)) = object.get_mut("anyOf")
         {
             let null = serde_json::json!({"type": "null"});
@@ -220,8 +197,27 @@ fn add_null(schema: &mut Value) {
             }
             return;
         }
+        return wrap_nullable(object);
     }
-    wrap_nullable(object);
+    let enum_only = matches!(object.get("enum"), Some(Value::Array(_)));
+    match object.get_mut("type") {
+        Some(Value::String(kind)) if kind == "null" => return,
+        Some(kind @ Value::String(_)) => {
+            *kind = Value::Array(vec![kind.take(), Value::from("null")]);
+        }
+        Some(Value::Array(types)) => {
+            if !types.iter().any(|kind| kind == "null") {
+                types.push(Value::from("null"));
+            }
+        }
+        None if enum_only => {}
+        _ => return wrap_nullable(object),
+    }
+    if let Some(Value::Array(values)) = object.get_mut("enum")
+        && !values.iter().any(Value::is_null)
+    {
+        values.push(Value::Null);
+    }
 }
 
 fn wrap_nullable(object: &mut serde_json::Map<String, Value>) {
@@ -264,8 +260,8 @@ fn omit_null(schema: &mut Value) {
         && types.iter().any(|kind| kind == "null")
     {
         types.retain(|kind| kind != "null");
-        if let [kind] = types.as_slice() {
-            let kind = kind.clone();
+        if let [kind] = types.as_mut_slice() {
+            let kind = kind.take();
             schema.insert("type".to_owned(), kind);
         }
         if let Some(Value::Array(values)) = schema.get_mut("enum") {

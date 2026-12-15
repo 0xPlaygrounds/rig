@@ -433,7 +433,7 @@ fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
     for frag in scenarios {
         let out = filter_fragment(TranscriptFilter::None, frag);
         assert_eq!(out.text, frag);
-        assert!(out.removed_sounds.is_empty());
+        assert!(out.removed_sounds == 0);
         assert_eq!(out.other_tags, 0);
     }
 
@@ -444,43 +444,43 @@ fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
     };
     let s1 = filter_fragment(f31, "I said [lip smack] yes");
     assert_eq!(s1.text, "I said yes");
-    assert_eq!(s1.removed_sounds, vec!["lip smack"]);
+    assert_eq!(s1.removed_sounds, 1);
     assert_eq!(s1.other_tags, 0);
-    assert!(s1.has_spoken_words);
+    assert!(s1.has_spoken_words());
 
     // Split tag across two fragments is never buffered and passes through verbatim.
     let s2a = filter_fragment(f31, "[ch");
     let s2b = filter_fragment(f31, "uckle] ok");
     assert_eq!(s2a.text, "[ch");
     assert_eq!(s2b.text, "uckle] ok");
-    assert!(s2a.removed_sounds.is_empty() && s2b.removed_sounds.is_empty());
+    assert!(s2a.removed_sounds == 0 && s2b.removed_sounds == 0);
 
     // Numeric punctuation (`2[gasp].5`) stays `2.5` (no spurious space before `.`).
     let s3 = filter_fragment(f31, "2[gasp].5");
     assert_eq!(s3.text, "2.5");
-    assert_eq!(s3.removed_sounds, vec!["gasp"]);
+    assert_eq!(s3.removed_sounds, 1);
 
     // Digit inside brackets (`[unit 4B]`) is NOT a sound tag -> preserved verbatim and counted.
     let s4 = filter_fragment(f31, "[unit 4B] is mine");
     assert_eq!(s4.text, "[unit 4B] is mine");
-    assert!(s4.removed_sounds.is_empty());
+    assert!(s4.removed_sounds == 0);
     assert_eq!(s4.other_tags, 1);
 
     // Fragment with only a sound tag emits empty text (no text event, no spoken words).
     let s5 = filter_fragment(f31, "[gasp]");
     assert_eq!(s5.text, "");
-    assert_eq!(s5.removed_sounds, vec!["gasp"]);
-    assert!(!s5.has_spoken_words);
+    assert_eq!(s5.removed_sounds, 1);
+    assert!(!s5.has_spoken_words());
 
     // Words on either side of a removed tag never join (`Thr[gasp]oat` -> two words).
     let s6 = filter_fragment(f31, "Thr[gasp]oat");
     assert_eq!(s6.text, "Thr oat");
-    assert_eq!(s6.removed_sounds, vec!["gasp"]);
+    assert_eq!(s6.removed_sounds, 1);
 
     // Over `max_len` (40 letters > 31) passes through verbatim and counts as other_tags.
     let s7 = filter_fragment(f31, &forty);
     assert_eq!(s7.text, forty);
-    assert!(s7.removed_sounds.is_empty());
+    assert!(s7.removed_sounds == 0);
     assert_eq!(s7.other_tags, 1);
 
     // Tighter `max_len: 10`: `[lip smack]` (9 chars) is still stripped; `[loud chuckle]` (12 chars) stays.
@@ -497,7 +497,9 @@ fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
     assert_eq!(over10.other_tags, 1);
 
     // Adjacent sound tags never merge surrounding words and collapse spaces.
-    assert_eq!(filter_fragment(f31, "Thr[gasp][cough]oat").text, "Thr oat");
+    let adjacent = filter_fragment(f31, "Thr[gasp][cough]oat");
+    assert_eq!(adjacent.text, "Thr oat");
+    assert_eq!(adjacent.removed_sounds, 2);
     assert_eq!(
         filter_fragment(f31, "I said [gasp][cough] yes").text,
         "I said yes"
@@ -512,6 +514,27 @@ fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
         filter_fragment(f31, "[prefix [gasp] suffix]").text,
         "[prefix suffix]"
     );
+}
+
+#[test]
+fn paced_backlog_reports_every_crossing_and_skips_missed_ticks_in_phase() {
+    let ms = Duration::from_millis;
+    let track = InputTrack::wall_time(AudioFormat::PCM_16K, ms(10), ms(40), true)
+        .with_backlog_report(Some(ms(10)));
+    let mut state = InputTrackState::new(track);
+    let mut out = Tx::<LiveSocket, LiveEvent>::default();
+    for start in [ms(0), ms(37)] {
+        let audio = track.format.silence_bytes(ms(40));
+        assert!(matches!(state.push(start, audio, &mut out), Ok(None)));
+        for at in [10, 20, 40] {
+            assert!(
+                matches!(out.take(), Some(LiveEvent::InputBacklog { queued }) if queued == ms(at))
+            );
+        }
+        assert!(out.take().is_none());
+        assert!(state.on_tick(start + ms(37)).is_some());
+    }
+    assert_eq!(state.deadline(), Some(ms(80)));
 }
 
 #[test]
@@ -537,7 +560,8 @@ fn alaw_event_silence_floor_and_pcm16_track_alignment_invariants() {
     state.on_ready(Duration::ZERO);
 
     // Push 1 stray byte -> must NOT emit 1 byte and must NOT inject silence over it.
-    let _ = state.push(Duration::ZERO, Bytes::from_static(&[0x11]));
+    let mut out = Tx::<LiveSocket, LiveEvent>::default();
+    let _ = state.push(Duration::ZERO, Bytes::from_static(&[0x11]), &mut out);
     assert_eq!(state.on_tick(Duration::from_millis(20)), None);
 
     // Push 4 more bytes (total stream: [0x11, 0x22] [0x33, 0x44] [0x55]):
@@ -545,6 +569,7 @@ fn alaw_event_silence_floor_and_pcm16_track_alignment_invariants() {
     let _ = state.push(
         Duration::from_millis(20),
         Bytes::from_static(&[0x22, 0x33, 0x44, 0x55]),
+        &mut out,
     );
     let sent = state
         .on_tick(Duration::from_millis(40))

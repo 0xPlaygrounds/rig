@@ -73,13 +73,6 @@ impl Plugin for EffectLogPlugin {
 #[derive(Component)]
 struct PastRead(Option<io::Result<rig_tui::PastEffects>>);
 
-#[cfg(feature = "tui")]
-impl From<io::Result<rig_tui::PastEffects>> for PastRead {
-    fn from(read: io::Result<rig_tui::PastEffects>) -> Self {
-        Self(Some(read))
-    }
-}
-
 /// Reads the log of the session just restored off the main thread, once,
 /// for the terminal view's call tree ([`rig_tui::PastEffects`]): a resumed
 /// session's calls show what they started and published, as this run's do.
@@ -89,7 +82,7 @@ impl From<io::Result<rig_tui::PastEffects>> for PastRead {
 fn read_past(log: Res<EffectLog>, wake: Res<Wake>, mut commands: Commands) {
     let log = log.clone();
     let pool = IoTaskPool::get_or_init(TaskPool::default);
-    let read = async move { log.read_outcomes().map(rig_tui::PastEffects::new) };
+    let read = async move { PastRead(Some(log.read_outcomes().map(rig_tui::PastEffects::new))) };
     commands.spawn((
         Name::new("effect log: past effects"),
         Running::spawn_into::<PastRead, _>(pool, &wake, read),
@@ -106,16 +99,15 @@ fn send_past(
     mut past: MessageWriter<rig_tui::PastEffects>,
     mut commands: Commands,
 ) {
-    match reads
-        .get_mut(read.entity)
-        .ok()
-        .and_then(|mut read| read.0.take())
+    if let Ok(mut read) = reads.get_mut(read.entity)
+        && let Some(result) = read.0.take()
     {
-        Some(Ok(effects)) => {
-            past.write(effects);
+        match result {
+            Ok(effects) => {
+                past.write(effects);
+            }
+            Err(failure) => error!("reading the effect log failed: {failure}"),
         }
-        Some(Err(failure)) => error!("reading the effect log failed: {failure}"),
-        None => {}
     }
     commands.entity(read.entity).despawn();
 }

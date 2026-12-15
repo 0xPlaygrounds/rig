@@ -30,13 +30,13 @@ use super::{BEVY_VERSION, COMMIT, LONG_VERSION, locks};
 
 /// Whether a build that is already known gets staged again.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Staging {
+pub enum Staging<'a> {
     /// Stage every build, so a build rolled back for crashing is retried.
-    Always,
+    Always(&'a Path),
     /// Stage only a build that is not already the good one, staged for any
     /// launcher, or rejected for crashing at startup. At startup that keeps
     /// a rolled-back build from being retried until something changes.
-    OnlyNew,
+    OnlyNew(&'a Path),
     /// Stage nothing: `rig plugin check --build` only checks that the
     /// agent builds.
     Never,
@@ -156,14 +156,13 @@ impl fmt::Display for Explained {
 impl std::error::Error for Explained {}
 
 /// Writes the agent project with the plugins `settings.toml` turns on,
-/// checks its Bevy version, builds it, and copies the binary to `staged` as
+/// checks its Bevy version, builds it, and stages the binary as
 /// `staging` says, after putting back lock files an older launcher's
 /// stopped safe build kept ([`recover_kept_locks`]). The build's output
 /// goes to [`Home::build_log`], and to stderr as `output` says.
 pub fn compile(
     launch: &Launch,
-    staged: &Path,
-    staging: Staging,
+    staging: Staging<'_>,
     output: BuildOutput,
     header: Option<&str>,
 ) -> std::result::Result<(), BuildFailure> {
@@ -202,7 +201,7 @@ pub fn compile(
         PACKAGE,
         &mut log,
     )
-    .and_then(|()| stage(launch, staged, staging));
+    .and_then(|()| stage(launch, staging));
     recorded(log, built)
 }
 
@@ -480,7 +479,7 @@ pub fn build(launch: &Launch) -> Result<(), Box<dyn Error>> {
         Some(session) => home.staged_for(session),
         None => home.staged(),
     };
-    compile(launch, &staged, Staging::Always, BuildOutput::Live, None).map_err(|failure| {
+    compile(launch, Staging::Always(&staged), BuildOutput::Live, None).map_err(|failure| {
         match failure.explanation() {
             Some(line) => {
                 eprintln!("whole output: {}", failure.log.display());
@@ -498,14 +497,8 @@ pub fn build(launch: &Launch) -> Result<(), Box<dyn Error>> {
 pub fn check(launch: &Launch) -> Result<AgentDescription, Box<dyn Error>> {
     let home = &launch.home();
     let _lock = locks::hold_build_lock(home, BuildOutput::Live)?;
-    compile(
-        launch,
-        &home.staged(),
-        Staging::Never,
-        BuildOutput::Live,
-        None,
-    )
-    .map_err(|failure| failure.told(BuildOutput::Live))?;
+    compile(launch, Staging::Never, BuildOutput::Live, None)
+        .map_err(|failure| failure.told(BuildOutput::Live))?;
     let binary = artifact(home);
     let report = described(launch, &binary)?;
     describe(launch, &binary, Some(&home.settings()))?;
@@ -826,13 +819,13 @@ impl BuildLog {
     }
 }
 
-/// Copies the built binary to `staged`, keeping its modification time so
+/// Copies the built binary as `staging` says, keeping its modification time so
 /// the copy carries its [`stamp`], once it described itself: a build that
 /// does not is rejected, and the build fails. A build `rig build` staged
 /// for any launcher that differs from this one is older, so it goes. A
 /// good or staged build whose stamp cannot be read fails the build; a
 /// rejected stamp that cannot be read is warned of and counts as none.
-pub fn stage(launch: &Launch, staged: &Path, staging: Staging) -> Result<(), Box<dyn Error>> {
+pub fn stage(launch: &Launch, staging: Staging<'_>) -> Result<(), Box<dyn Error>> {
     let home = &launch.home();
     let artifact = artifact(home);
     let built = stamp(&artifact)?;
@@ -842,16 +835,17 @@ pub fn stage(launch: &Launch, staged: &Path, staging: Staging) -> Result<(), Box
         }
         return Err(format!("the new build does not start: {why}").into());
     }
-    if staging == Staging::Never {
-        return Ok(());
-    }
+    let staged = match staging {
+        Staging::Always(path) | Staging::OnlyNew(path) => path,
+        Staging::Never => return Ok(()),
+    };
     let shared = home.staged();
     let shared_stamp = stamp_if_any(&shared)?;
     if shared_stamp.as_ref().is_some_and(|stamp| *stamp != built) {
         fs::remove_file(&shared)?;
     }
     let built = Some(built);
-    if staging == Staging::OnlyNew
+    if matches!(staging, Staging::OnlyNew(_))
         && (stamp_if_any(&home.good())? == built
             || shared_stamp == built
             || rejected(home).unwrap_or_else(|why| {

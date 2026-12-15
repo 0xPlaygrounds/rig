@@ -342,7 +342,7 @@ async fn concurrent_refreshes_cannot_roll_back_a_newer_tool_list() {
     .expect("first refresh fetch started");
 
     assert!(
-        managed_tools.try_write().is_ok(),
+        managed_tools.try_lock().is_ok(),
         "a hung network fetch must not hold the managed-registry lock"
     );
 

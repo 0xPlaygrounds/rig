@@ -74,6 +74,32 @@ fn only_the_words_a_line_changed_are_marked() {
 }
 
 #[test]
+fn changed_words_pair_in_order_and_never_across_context() {
+    let theme = Theme::on((0, 0, 0), true);
+    let diff = "@@ -1,4 +1,4 @@\n-first α end\n-second β end\n+first γ end\n+second δ end\n-third ε end\n kept\n+third ζ end\n";
+    let rows = drawn_unified(diff, &theme).unwrap_or_default();
+    let marked: Vec<String> = rows
+        .iter()
+        .skip(1)
+        .map(|row| {
+            row.spans
+                .iter()
+                .filter(|span| {
+                    span.style.bg == Some(theme.removed_word)
+                        || span.style.bg == Some(theme.added_word)
+                })
+                .map(|span| &*span.content)
+                .collect()
+        })
+        .collect();
+    assert_eq!(marked, ["α", "β", "γ", "δ", "", "", ""]);
+    assert!(
+        rows.last()
+            .is_some_and(|row| row.to_string().ends_with("third ζ end"))
+    );
+}
+
+#[test]
 fn a_removed_line_like_a_file_header_stays_a_removed_line() {
     let diff = "@@ -1,2 +1,1 @@\n--- not a file\n kept\n";
     let lines = drawn_unified(diff, &Theme::default()).unwrap_or_default();

@@ -54,6 +54,7 @@ impl fmt::Display for CancelReason {
     }
 }
 
+#[derive(Default)]
 struct Inner {
     state: Mutex<State>,
     guards: AtomicUsize,
@@ -71,26 +72,21 @@ struct State {
 
 /// The owner's side of one effect's cancellation: only its holders, which
 /// clones share it with, can cancel. Hand the work a [`CancelToken`] instead.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct CancelScope(Arc<Inner>);
 
 impl CancelScope {
     /// A scope not cancelled yet.
     pub fn new() -> Self {
-        Self::with(None)
+        Self::default()
     }
 
     /// A scope that calls `released` whenever its last [`CleanupGuard`] is
     /// dropped, such as to wake a loop that waits for the cleanup.
     pub fn notifying(released: impl Fn() + Send + Sync + 'static) -> Self {
-        Self::with(Some(Box::new(released)))
-    }
-
-    fn with(released: Option<Box<dyn Fn() + Send + Sync>>) -> Self {
         Self(Arc::new(Inner {
-            state: Mutex::new(State::default()),
-            guards: AtomicUsize::new(0),
-            released,
+            released: Some(Box::new(released)),
+            ..Inner::default()
         }))
     }
 
@@ -127,12 +123,6 @@ impl CancelScope {
     /// Why it was cancelled; `None` while it is not.
     pub fn reason(&self) -> Option<CancelReason> {
         crate::lock(&self.0.state).reason.clone()
-    }
-}
-
-impl Default for CancelScope {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

@@ -54,6 +54,34 @@ struct Stored<D> {
     magnitudes: Vec<f64>,
 }
 
+impl<D> Stored<D> {
+    fn index(&self, lsh: &mut LSHIndex, key: &str, slot: usize) {
+        let slot = u32::try_from(slot).unwrap_or(u32::MAX);
+        for embedding in &self.embeddings {
+            lsh.insert_with_slot(key, slot, &embedding.vec);
+        }
+    }
+}
+
+impl IndexStrategy {
+    fn prepare<'a>(
+        self,
+        lsh: &'a mut Option<LSHIndex>,
+        embeddings: &[Embedding],
+    ) -> Option<&'a mut LSHIndex> {
+        if lsh.is_none()
+            && let Self::LSH {
+                num_tables,
+                num_hyperplanes,
+            } = self
+            && let Some(width) = embeddings.iter().map(|e| e.vec.len()).find(|&w| w > 0)
+        {
+            *lsh = Some(LSHIndex::new(width, num_tables, num_hyperplanes));
+        }
+        lsh.as_mut()
+    }
+}
+
 impl<D: Serialize> Default for InMemoryVectorStore<D> {
     fn default() -> Self {
         Self {
@@ -101,15 +129,7 @@ impl<D: Serialize> InMemoryVectorStore<D> {
 
     /// Inserts or replaces the document `id`, and its embeddings' buckets.
     fn insert(&mut self, id: String, doc: D, embeddings: Vec<Embedding>) {
-        if self.lsh.is_none()
-            && let IndexStrategy::LSH {
-                num_tables,
-                num_hyperplanes,
-            } = self.index_strategy
-            && let Some(width) = embeddings.iter().map(|e| e.vec.len()).find(|&w| w > 0)
-        {
-            self.lsh = Some(LSHIndex::new(width, num_tables, num_hyperplanes));
-        }
+        let lsh = self.index_strategy.prepare(&mut self.lsh, &embeddings);
         let magnitudes = embeddings.iter().map(|e| magnitude(&e.vec)).collect();
         let stored = Stored {
             doc,
@@ -117,7 +137,7 @@ impl<D: Serialize> InMemoryVectorStore<D> {
             magnitudes,
         };
         let (slot, replaced) = self.embeddings.insert_full(id, stored);
-        if let Some(lsh) = &mut self.lsh
+        if let Some(lsh) = lsh
             && let Some((key, entry)) = self.embeddings.get_index(slot)
         {
             if let Some(replaced) = replaced {
@@ -125,32 +145,7 @@ impl<D: Serialize> InMemoryVectorStore<D> {
                     lsh.remove(key, &embedding.vec);
                 }
             }
-            let slot_u32 = u32::try_from(slot).unwrap_or(u32::MAX);
-            for embedding in &entry.embeddings {
-                lsh.insert_with_slot(key, slot_u32, &embedding.vec);
-            }
-        }
-    }
-
-    fn visit_candidates<'a, E>(
-        &'a self,
-        prompt: &[f64],
-        mut visit: impl FnMut(&'a String, &'a Stored<D>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        if let Some(lsh) = &self.lsh {
-            let mut result = Ok(());
-            lsh.visit_external_slots(prompt, |slot| {
-                if result.is_ok()
-                    && let Some((id, stored)) = self.embeddings.get_index(slot)
-                {
-                    result = visit(id, stored);
-                }
-            });
-            result
-        } else {
-            self.embeddings
-                .iter()
-                .try_for_each(|(id, stored)| visit(id, stored))
+            entry.index(lsh, key, slot);
         }
     }
 
@@ -160,20 +155,20 @@ impl<D: Serialize> InMemoryVectorStore<D> {
     /// The metadata `filter` and similarity `threshold` are applied *during* the
     /// scan, before the top-`n` selection, so results match backends that filter
     /// server-side rather than returning the unfiltered top-`n`.
-    fn vector_search(
-        &self,
+    fn vector_search<'a>(
+        &'a self,
         prompt_embedding: &Embedding,
         n: usize,
         filter: Option<&Filter<serde_json::Value>>,
         threshold: Option<f64>,
-    ) -> Result<BinaryHeap<Reverse<RankingItem<'_, D>>>, VectorStoreError> {
+    ) -> Result<BinaryHeap<Reverse<RankingItem<'a, D>>>, VectorStoreError> {
         if n == 0 && filter.is_none() {
             return Ok(BinaryHeap::new());
         }
         let limit = n.min(self.embeddings.len());
         let prompt = prompt_embedding.vec.as_slice();
         let mut scorer = BatchScorer::new(prompt, limit, threshold);
-        self.visit_candidates(prompt, |id, stored| {
+        let mut visit = |(id, stored): (&'a String, &'a Stored<D>)| {
             if let Some(filter) = filter
                 && !filter.satisfies(&serde_json::to_value(&stored.doc)?)
             {
@@ -181,8 +176,14 @@ impl<D: Serialize> InMemoryVectorStore<D> {
             }
             scorer.push(id, stored);
             Ok(())
-        })?;
-
+        };
+        if let Some(lsh) = &self.lsh {
+            lsh.try_visit(prompt, |_, slot| {
+                self.embeddings.get_index(slot).map_or(Ok(()), &mut visit)
+            })?;
+        } else {
+            self.embeddings.iter().try_for_each(visit)?;
+        }
         let docs = scorer.finish();
 
         // Log selected documents with their distances (the joined string is only
@@ -274,8 +275,12 @@ impl<D: Serialize> InMemoryVectorStoreBuilder<D> {
         let store = &mut self.store;
         store.index_strategy = index_strategy;
         store.lsh = None;
-        for (id, stored) in std::mem::take(&mut store.embeddings) {
-            store.insert(id, stored.doc, stored.embeddings);
+        if matches!(index_strategy, IndexStrategy::LSH { .. }) {
+            for (slot, (key, stored)) in store.embeddings.iter().enumerate() {
+                if let Some(lsh) = index_strategy.prepare(&mut store.lsh, &stored.embeddings) {
+                    stored.index(lsh, key, slot);
+                }
+            }
         }
         self
     }
@@ -507,9 +512,7 @@ where
         docs.into_sorted_vec()
             .into_iter()
             .map(|Reverse(RankingItem(distance, id, doc))| {
-                P::project(distance.0, id.clone(), || {
-                    Ok(crate::json_utils::from_value(&serde_json::to_value(doc)?)?)
-                })
+                P::project_json(distance.0, id.clone(), || Ok(serde_json::to_value(doc)?))
             })
             .collect()
     }

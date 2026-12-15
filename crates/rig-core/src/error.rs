@@ -1039,7 +1039,10 @@ impl ErrorReport {
 
 impl From<ProviderError> for ErrorReport {
     fn from(error: ProviderError) -> Self {
-        Self::from(&error)
+        match error {
+            ProviderError::Relayed(report) => *report,
+            error => Self::from(&error),
+        }
     }
 }
 

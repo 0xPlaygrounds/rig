@@ -45,9 +45,9 @@ impl Log {
             depth,
             next_seq: folded.next_seq,
             started: true,
-            state: folded.state.clone(),
-            lineage: folded.header.lineage,
-            changes: folded.conversation.revision(),
+            state: folded.agent.saved.clone(),
+            lineage: folded.agent.conversation.lineage(),
+            changes: folded.agent.conversation.revision(),
             len: folded.len,
             ..Self::default()
         }
@@ -86,17 +86,17 @@ impl Book {
     pub fn after(folded: &[Folded]) -> Self {
         let parents: HashMap<&str, Option<&str>> = folded
             .iter()
-            .map(|log| (log.name.as_str(), log.header.parent.as_deref()))
+            .map(|log| (log.agent.id.as_str(), log.agent.parent.as_deref()))
             .collect();
         let mut book = Self::default();
         for log in folded {
             // Parents come from the logs' headers; the bound stops a corrupt store's loop.
-            let ancestors = std::iter::successors(log.header.parent.as_deref(), |parent| {
+            let ancestors = std::iter::successors(log.agent.parent.as_deref(), |parent| {
                 parents.get(parent).copied().flatten()
             });
             let known = ancestors.take_while(|parent| parents.contains_key(parent));
             let kept = Log::continuing(log, known.take(folded.len()).count());
-            book.logs.insert(log.name.clone(), kept);
+            book.logs.insert(log.agent.id.clone(), kept);
             book.next_n = book.next_n.max(log.next_n);
         }
         book
@@ -325,7 +325,8 @@ impl Book {
         };
         let selected = crate::fork::prefix(from, &lines, point)?;
         let mut bytes = Vec::new();
-        let header = Header::new(to, None);
+        let mut header = Header::new(to, None);
+        header.copied_through = selected.has_retirement.then_some(selected.seq);
         let lineage = header.lineage;
         write(
             &mut bytes,
@@ -344,7 +345,7 @@ impl Book {
             lineage,
             selected.lineage,
             selected.seq,
-            &folded.conversation,
+            &folded.agent.conversation,
         )?;
         let mut bytes = copy.into_prefix();
         let mut next_n = self.next_n.max(folded.next_n);
@@ -555,7 +556,8 @@ impl Writer {
     /// [`summarized_in_log`](crate::summarized_in_log) read it as they read `from`,
     /// and has its own header and lineage. Returns the agent of the copy:
     /// its conversation continues the new log, and its saved values are
-    /// those `from` had at the cut. A whole fork of an empty source also
+    /// those `from` had at the cut. A retirement in the copied history does
+    /// not retire the copy. A whole fork of an empty source also
     /// writes the source's header if not yet stored.
     ///
     /// # Errors
@@ -595,13 +597,7 @@ impl Writer {
         };
         book.flush(&**store)?;
         let folded = book.fork(&**store, (from, to), point, state)?;
-        Ok(SavedAgent {
-            id: folded.name,
-            started_ms: folded.started_ms,
-            conversation: folded.conversation,
-            saved: folded.state,
-            ..SavedAgent::default()
-        })
+        Ok(folded.agent)
     }
 
     /// Queues that the agent of the log `log` is gone for good.

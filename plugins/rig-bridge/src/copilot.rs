@@ -15,8 +15,8 @@ use rig_harness::rig_core::catalog::ReasoningSupport;
 use rig_harness::rig_core::completion::Effort;
 use serde_json::{Value, json};
 
-use crate::acp::{Agent, Opening, SERVER, config_option, set_effort_request};
-use crate::harness::{Listed, effort_wire, listed_reasoning, parse_effort, parse_reasoning_levels};
+use crate::acp::{Agent, Opening, SERVER, effort_option, set_effort_request};
+use crate::harness::{Listed, effort_wire, listed_reasoning, parse_reasoning_levels};
 use crate::rpc;
 use crate::session::Dir;
 
@@ -111,7 +111,7 @@ impl Agent for Copilot {
         // `session/new` reports the model's unmodified default effort and models
         // without `reasoning_effort` skip it cleanly.
         if let Some(effort) = opening.effort
-            && has_reasoning_option(opened)
+            && effort_option(opened).is_some()
         {
             requests.push(set_effort_request(session, effort_wire(effort, true)));
         }
@@ -155,28 +155,10 @@ fn is_rig_title(title: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('-') || rest.starts_with("__"))
 }
 
-fn has_reasoning_option(opened: &Value) -> bool {
-    opened
-        .get("configOptions")
-        .and_then(Value::as_array)
-        .is_none()
-        || config_option(opened, "reasoning_effort").is_some()
-}
-
 /// Extracts reasoning effort levels advertised in `session/new` `configOptions`.
 fn session_reasoning(result: &Value) -> ReasoningSupport {
-    let Some(option) = config_option(result, "reasoning_effort") else {
-        return ReasoningSupport::Unknown { default: None };
-    };
-    let default = option
-        .get("currentValue")
-        .and_then(Value::as_str)
-        .and_then(parse_effort);
-    parse_reasoning_levels(
-        option.get("options").and_then(Value::as_array),
-        "value",
-        default,
-    )
+    let option = effort_option(result).unwrap_or_default();
+    parse_reasoning_levels(option.levels, "value", option.current)
 }
 
 /// Extracts deduplicated models from a Copilot `session/new` response.
@@ -193,7 +175,7 @@ pub(crate) fn models_from_session(result: &Value) -> Vec<Listed> {
         .iter()
         .filter_map(|entry| {
             let id = entry.get("modelId")?.as_str()?;
-            if id.is_empty() || !seen.insert(id.to_owned()) {
+            if id.is_empty() || !seen.insert(id) {
                 return None;
             }
             let name = entry

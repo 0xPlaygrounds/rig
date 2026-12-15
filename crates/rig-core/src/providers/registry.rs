@@ -256,6 +256,12 @@ impl ProviderId {
         Self::vendor_selections(vendor).find(|id| id.format() == Some(format))
     }
 
+    /// The declared primary of a dual-family vendor. For any other vendor
+    /// an existing catalog id is already primary.
+    pub(crate) fn declared_primary(vendor: &str) -> Option<Self> {
+        Self::new(vendor, primary(vendor)?)
+    }
+
     /// The id the model catalog files `vendor`'s models under: its
     /// primary selection, or a catalog-only id for a provider the registry
     /// cannot configure (`aws_bedrock`, `vertexai`, `gemini-grpc`, `candle`,
@@ -268,8 +274,7 @@ impl ProviderId {
     /// is reached by its catalog row's, which is the primary unless the row
     /// says otherwise.
     pub fn catalog(vendor: &str) -> Option<Self> {
-        let primary = primary(vendor).and_then(|format| Self::new(vendor, format));
-        primary
+        Self::declared_primary(vendor)
             .or_else(|| Self::vendor_selections(vendor).next())
             .or_else(|| {
                 CATALOG_ONLY

@@ -1443,6 +1443,23 @@ fn fingerprinted(context: &str) -> Option<Origin> {
     rig_core::json_utils::from_value(&origin).ok()
 }
 
+/// A probe that rejects a variant must not make the next probe reject
+/// ordinary data that happens to have exactly the same spelling.
+#[test]
+fn a_secret_spelling_a_variant_is_still_redacted_in_data() {
+    #[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+    enum Marker {
+        ExampleMarker,
+    }
+    let secrets = Secrets::default();
+    let _ = secrets.text("DB_PASSWORD=ExampleMarker");
+    let pair = (Marker::ExampleMarker, "ExampleMarker".to_owned());
+    assert_eq!(
+        secrets.redacted(&pair),
+        Redaction::Redacted((Marker::ExampleMarker, placeholder(1)))
+    );
+}
+
 /// A known secret in a field that is no tag, whose redacted form does not
 /// read back, is never kept as given: the data is unrepresentable.
 #[test]

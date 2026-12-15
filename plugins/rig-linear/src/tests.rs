@@ -350,8 +350,8 @@ fn wait_until_started(app: &mut App) {
         app.update();
         if app
             .world()
-            .get_resource::<Linear>()
-            .is_some_and(|linear| linear.session_url.is_some())
+            .get_resource::<ExternalSession>()
+            .is_some_and(|session| session.url.is_some())
         {
             return;
         }

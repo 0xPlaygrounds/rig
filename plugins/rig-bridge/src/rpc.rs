@@ -101,6 +101,11 @@ pub(crate) trait RpcCodec {
     /// program's, or `None` when the codec deferred the reply over `Wire`.
     fn decide(&mut self, id: &Value, method: &str, params: &Value) -> Option<Value>;
 
+    /// Replies deferred by `decide`, if the codec has any such requests.
+    fn replies(&mut self) -> Option<&mut mpsc::UnboundedReceiver<(Value, Value)>> {
+        None
+    }
+
     /// The events a notification stands for.
     fn step(&mut self, method: &str, params: &Value) -> Self::Events;
 }
@@ -138,22 +143,14 @@ pub(crate) struct Wire<R, W, C> {
     next_id: u64,
     pub events: mpsc::UnboundedSender<Event>,
     pub codec: C,
-    replies: Option<mpsc::UnboundedReceiver<(Value, Value)>>,
-}
-
-impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, C: RpcCodec + Default> Wire<R, W, C> {
-    pub(crate) fn new(reader: R, writer: W, events: mpsc::UnboundedSender<Event>) -> Self {
-        Self::with_codec(reader, writer, events, C::default(), None)
-    }
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, C: RpcCodec> Wire<R, W, C> {
-    pub(crate) fn with_codec(
+    pub(crate) fn new(
         reader: R,
         writer: W,
         events: mpsc::UnboundedSender<Event>,
         codec: C,
-        replies: Option<mpsc::UnboundedReceiver<(Value, Value)>>,
     ) -> Self {
         Self {
             lines: LossyLines::new(reader),
@@ -161,7 +158,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, C: RpcCodec> Wire<R, W, C> {
             next_id: 0,
             events,
             codec,
-            replies,
         }
     }
 
@@ -207,7 +203,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, C: RpcCodec> Wire<R, W, C> {
     /// Waits for the next incoming message or deferred reply without performing
     /// any write. Cancel-safe for use in `tokio::select!`.
     async fn next(&mut self) -> Result<WireEvent, RpcError> {
-        let Some(replies) = &mut self.replies else {
+        let Some(replies) = self.codec.replies() else {
             return self.lines.next_object().await.map(WireEvent::Message);
         };
         tokio::select! {

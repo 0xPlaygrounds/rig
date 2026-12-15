@@ -399,15 +399,12 @@ impl Gem {
             }
         }
         let embedding = self.transport.embedding(model, Some(dims));
-        let embedded = EmbeddingBatch::new(notes)?
-            .embed(embedding.clone())
+        let index = EmbeddingBatch::new(notes)?
+            .in_memory_index(embedding)
             .await
             .map_err(|error| GemError::from_report(&error.report(), String::new()))?;
-        let count = embedded.len();
-        let store = InMemoryVectorStore::from_documents(embedded);
         Ok(Notes {
-            index: Arc::new(store.index(embedding)),
-            count,
+            index: Arc::new(index),
         })
     }
 }
@@ -576,18 +573,17 @@ impl rig_core::Embed for Note {
 #[derive(Clone)]
 pub struct Notes {
     index: Arc<InMemoryVectorIndex<Note>>,
-    count: usize,
 }
 
 impl Notes {
     /// How many notes it holds.
     pub fn len(&self) -> usize {
-        self.count
+        self.index.len()
     }
 
     /// Whether it holds none.
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.index.is_empty()
     }
 }
 

@@ -117,6 +117,26 @@ async fn non_equality_documents_support_search_and_filters() -> anyhow::Result<(
     Ok(())
 }
 
+#[tokio::test]
+async fn projected_documents_can_be_local_to_the_task() -> anyhow::Result<()> {
+    use crate::test_utils::MockEmbeddings;
+    use crate::vector_store::{ProjectedIndex, VectorSearchRequest, VectorSearchResult};
+
+    #[derive(serde::Deserialize)]
+    struct LocalProduct {
+        price: f64,
+        #[serde(skip)]
+        _local: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    let index = InMemoryVectorStore::from_documents([product(1.5)]).index(MockEmbeddings::model());
+    let rows = index
+        .search::<VectorSearchResult<LocalProduct>>(VectorSearchRequest::new("product", 1))
+        .await?;
+    anyhow::ensure!(rows.first().is_some_and(|row| row.document.price == 1.5));
+    Ok(())
+}
+
 #[test]
 fn test_auto_ids() {
     let mut vector_store = InMemoryVectorStore::from_documents(vec![

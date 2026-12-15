@@ -201,16 +201,15 @@ impl Remote {
     /// Start the transport here, but run the script under `sh` there.
     fn transport(
         &self,
-        mut launcher: Launcher,
+        launcher: &Launcher,
         script: &str,
         how: Spawn,
         hold: bool,
     ) -> io::Result<Process> {
-        launcher.cwd = None;
         let script = OsString::from(format!("sh -c {}", quote(script)));
         let args = self.args.iter().chain([&script]);
         launcher
-            .spawn_holding(&self.program, args, how, hold)
+            .spawn_in(None, &self.program, args, how, hold)
             .map_err(|error| self.unstarted(error))
     }
 
@@ -221,7 +220,7 @@ impl Remote {
             stdin: stdin.map(<[u8]>::to_vec),
             ..Spawn::default()
         };
-        self.transport((self.launcher)(), script, how, false)?
+        self.transport(&(self.launcher)(), script, how, false)?
             .output(None)
     }
 
@@ -751,10 +750,14 @@ impl Workspace for Remote {
         let dir = dir.unwrap_or(Path::new("~"));
         let mut run = String::from("env");
         let quiet = NON_INTERACTIVE
-            .iter()
+            .into_iter()
             .filter(|(name, _)| launcher.env.iter().all(|(set, _)| set != name))
-            .map(|&(name, value)| (OsString::from(name), OsString::from(value)));
-        for (name, value) in quiet.chain(launcher.env.iter().cloned()) {
+            .map(|(name, value)| (OsStr::new(name), OsStr::new(value)));
+        let vars = launcher
+            .env
+            .iter()
+            .map(|(name, value)| (name.as_os_str(), value.as_os_str()));
+        for (name, value) in quiet.chain(vars) {
             let set = format!("{}={}", name.to_string_lossy(), value.to_string_lossy());
             run.push_str(&format!(" {}", quote(&set)));
         }
@@ -768,7 +771,7 @@ impl Workspace for Remote {
             true => format!("{cd}; {}", guarded(&run)),
             false => format!("{cd}; exec {run}"),
         };
-        self.transport(launcher.clone(), &script, how, hold)
+        self.transport(launcher, &script, how, hold)
             .map(|process| process.through(&self.name))
     }
 }
@@ -864,24 +867,21 @@ impl Workspace for Hosts {
     /// All in one go on their host when every path is on one, else one by
     /// one.
     fn read_files(&self, paths: &[PathBuf], limit: u64) -> Vec<Observation<Vec<u8>>> {
-        let first = paths.first().and_then(|path| self.route(path));
-        let there = first.and_then(|(remote, _)| {
-            let there: Option<Vec<PathBuf>> = paths
-                .iter()
-                .map(|path| {
-                    let (other, there) = self.route(path)?;
-                    (other.name == remote.name).then_some(there)
-                })
-                .collect();
-            Some((remote, there?))
-        });
-        match there {
-            Some((remote, there)) => remote.read_files(&there, limit),
-            None => paths
-                .iter()
-                .map(|path| read_file(self, path, limit))
-                .collect(),
+        let mut host = None;
+        let there: Option<Vec<_>> = paths
+            .iter()
+            .map(|path| {
+                let (remote, there) = self.route(path)?;
+                (host.get_or_insert(remote).name == remote.name).then_some(there)
+            })
+            .collect();
+        if let (Some(remote), Some(there)) = (host, there) {
+            return remote.read_files(&there, limit);
         }
+        paths
+            .iter()
+            .map(|path| read_file(self, path, limit))
+            .collect()
     }
 
     fn excerpt(&self, path: &Path, first: usize, count: usize) -> io::Result<Excerpt> {
@@ -928,19 +928,15 @@ impl Workspace for Hosts {
     }
 
     fn files(&self, root: &Path, glob: Option<&str>, listing: Listing) -> io::Result<Listed> {
-        match self.route(root) {
-            Some((remote, root)) => {
-                let listed = remote.files(&root, glob, listing)?;
-                let named = |path: &Path| Self::named(remote, path);
-                Ok(Listed {
-                    files: listed.files.iter().map(|path| named(path)).collect(),
-                    failed: (listed.failed.into_iter())
-                        .map(|(path, error)| (named(&path), error))
-                        .collect(),
-                })
-            }
-            None => self.inner.files(root, glob, listing),
+        let Some((remote, root)) = self.route(root) else {
+            return self.inner.files(root, glob, listing);
+        };
+        let mut listed = remote.files(&root, glob, listing)?;
+        let failed = listed.failed.iter_mut().map(|(path, _)| path);
+        for path in listed.files.iter_mut().chain(failed) {
+            *path = Self::named(remote, path);
         }
+        Ok(listed)
     }
 
     /// On the host `dir` names, else in the inner workspace.
@@ -995,7 +991,7 @@ fn sized(mut out: &[u8]) -> io::Result<Contents> {
 
 /// Takes a newline-terminated header, leaving the payload untouched.
 fn take_line<'a>(bytes: &mut &'a [u8]) -> Option<Cow<'a, str>> {
-    let newline = bytes.iter().position(|&byte| byte == b'\n')?;
+    let newline = memchr::memchr(b'\n', bytes)?;
     let (line, rest) = bytes.split_at(newline);
     *bytes = rest.get(1..)?;
     Some(String::from_utf8_lossy(line))

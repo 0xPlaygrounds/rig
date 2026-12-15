@@ -919,25 +919,23 @@ impl Conversation {
         by: Author,
         mut edit: impl FnMut(EntryRef<'_>) -> Option<Message>,
     ) -> Vec<MessageId> {
-        let rewritten: Vec<_> = self
-            .entries()
-            .filter_map(|entry| edit(entry).map(|message| (entry.index, entry.id, message)))
-            .collect();
-        let (Some(&(first, ..)), Some(&(last, ..))) = (rewritten.first(), rewritten.last()) else {
-            return Vec::new();
-        };
-        let ids = rewritten.iter().map(|(_, id, _)| *id).collect();
-        let mut rewritten = rewritten.into_iter().peekable();
-        let entries: Vec<Entry> = (first..=last)
-            .filter_map(|at| {
-                let mut entry = self.entry(at)?;
-                if let Some((_, _, message)) = rewritten.next_if(|(next, ..)| *next == at) {
-                    entry.message = Arc::new(message);
-                }
-                Some(entry)
-            })
-            .collect();
-        self.splice(first..=last, entries, by);
+        let mut ids = Vec::new();
+        let mut entries = Vec::new();
+        let mut end = 0;
+        for entry in self.entries() {
+            let Some(message) = edit(entry) else { continue };
+            // Copy a gap only when a later edit includes it in the splice.
+            if !ids.is_empty() {
+                entries.extend((end..entry.index).filter_map(|at| self.entry(at)));
+            }
+            ids.push(entry.id);
+            if let Some(mut rewritten) = self.entry(entry.index) {
+                rewritten.message = Arc::new(message);
+                entries.push(rewritten);
+            }
+            end = entry.index + 1;
+        }
+        self.splice(end - entries.len()..end, entries, by);
         ids
     }
 
@@ -967,16 +965,15 @@ impl Conversation {
                 None => Some(meta.id),
             };
         }
-        let moves: Vec<_> = self
-            .asides()
-            .filter_map(|(id, aside)| {
-                let after = anchors.get(&aside.after?)?;
-                Some((id, aside.clone().after(*after)))
-            })
-            .collect();
         self.set_entries(normalized.entries.clone(), by.clone());
-        for (id, aside) in moves {
-            self.put_aside(id, aside, Some(&by));
+        for at in 0..self.asides.len() {
+            if let Some(&after) = self
+                .asides
+                .get(at)
+                .and_then(|(_, aside)| anchors.get(&aside.after?))
+            {
+                self.edit_aside(at, Some(&by), |aside| aside.after = after);
+            }
         }
         normalized
     }
@@ -995,7 +992,13 @@ impl Conversation {
     /// unsaved aside is not recorded.
     pub fn add_aside(&mut self, aside: Aside) -> AsideId {
         let id = AsideId(self.next_aside);
-        self.put_aside(id, aside, None);
+        if aside.saved {
+            let author = aside.author.clone();
+            let aside = Some(aside);
+            self.record(Change::Aside { id, aside }, Some(author));
+        } else {
+            self.place_aside(id, aside);
+        }
         id
     }
 
@@ -1003,15 +1006,26 @@ impl Conversation {
     /// one. Replacing a saved aside with an unsaved one records its
     /// removal.
     pub fn replace_aside(&mut self, id: AsideId, aside: Aside) -> bool {
-        let Some(was_saved) = self.aside(id).map(|old| old.saved) else {
+        let Some(at) = self.asides.iter().position(|(known, _)| *known == id) else {
             return false;
         };
-        let removed = was_saved && !aside.saved;
-        self.put_aside(id, aside, None);
-        if removed {
-            self.log_at(Change::Aside { id, aside: None }, None, self.now());
-        }
+        self.edit_aside(at, None, |slot| *slot = aside);
         true
+    }
+
+    /// The index already names the live slot. Only a saved change needs a copy.
+    fn edit_aside(&mut self, at: usize, by: Option<&Author>, edit: impl FnOnce(&mut Aside)) {
+        let Some((id, aside)) = self.asides.get_mut(at) else {
+            return;
+        };
+        let id = *id;
+        let saved = aside.saved;
+        edit(aside);
+        if saved || aside.saved {
+            let by = aside.saved.then(|| by.unwrap_or(&aside.author).clone());
+            let aside = aside.saved.then(|| aside.clone());
+            self.log_at(Change::Aside { id, aside }, by, self.now());
+        }
     }
 
     /// Removes aside `id` and returns it, or `None` if there was none.
@@ -1022,17 +1036,6 @@ impl Conversation {
             self.log_at(Change::Aside { id, aside: None }, None, self.now());
         }
         Some(aside)
-    }
-
-    /// Record saved asides on behalf of their author unless another author moved them.
-    fn put_aside(&mut self, id: AsideId, aside: Aside, by: Option<&Author>) {
-        if aside.saved {
-            let author = by.unwrap_or(&aside.author).clone();
-            let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, Some(author));
-        } else {
-            self.place_aside(id, aside);
-        }
     }
 
     /// Puts `aside` as `id` without recording it: in place of the aside

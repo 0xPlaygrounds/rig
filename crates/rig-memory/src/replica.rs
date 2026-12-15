@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::store::now;
 use crate::writer::refused;
 use crate::{AsyncStore, Files, LogWriteError, MemoryStore, SessionError, Store};
 
@@ -83,23 +84,17 @@ enum PendingOp {
 }
 
 impl PendingOp {
-    fn apply_local(&self, local: &MemoryStore) -> Result<(), LogWriteError> {
-        match self {
-            Self::AppendLog(name, len, bytes) => local.append_log(name, *len, bytes),
-            Self::ReplaceLog(name, len, bytes) => local.replace_log(name, *len, bytes),
-            Self::WriteFile(name, bytes) => Ok(local.write_file(name, bytes)?),
-            Self::AppendFile(name, bytes) => Ok(local.append_file(name, bytes)?),
-            Self::RemoveFile(name) => Ok(local.remove_file(name)?),
-        }
-    }
-
-    async fn apply(&self, remote: &(impl AsyncStore + ?Sized)) -> Result<(), SessionError> {
+    async fn apply<E: From<io::Error>>(
+        &self,
+        remote: &(impl AsyncStore + ?Sized),
+        checked: impl FnOnce(&str, Result<(), LogWriteError>) -> Result<(), E>,
+    ) -> Result<(), E> {
         match self {
             Self::AppendLog(name, len, bytes) => {
-                refused(name, remote.append_log_async(name, *len, bytes).await)
+                checked(name, remote.append_log_async(name, *len, bytes).await)
             }
             Self::ReplaceLog(name, len, bytes) => {
-                refused(name, remote.replace_log_async(name, *len, bytes).await)
+                checked(name, remote.replace_log_async(name, *len, bytes).await)
             }
             Self::WriteFile(name, bytes) => Ok(remote.write_file_async(name, bytes).await?),
             Self::AppendFile(name, bytes) => Ok(remote.append_file_async(name, bytes).await?),
@@ -110,24 +105,10 @@ impl PendingOp {
 
 struct Drain<'a>(Option<&'a Replica>);
 
-impl Drain<'_> {
-    fn disarm(mut self) {
-        self.0 = None;
-    }
-
-    fn finish(mut self, outcome: DrainState) {
-        if let Some(replica) = self.0.take() {
-            replica.state().drain = outcome;
-        }
-    }
-}
-
 impl Drop for Drain<'_> {
     fn drop(&mut self) {
-        let Some(replica) = self.0 else { return };
-        let mut state = replica.state();
-        if matches!(state.drain, DrainState::InFlight) {
-            state.drain = DrainState::Blocked(ReplicaFailure::Cancelled);
+        if let Some(replica) = self.0 {
+            replica.state().drain = DrainState::Blocked(ReplicaFailure::Cancelled);
         }
     }
 }
@@ -144,16 +125,10 @@ impl Replica {
     ///
     /// When listing or reading fails, or a name is invalid.
     pub async fn hydrate<S: AsyncStore + ?Sized>(remote: &S) -> io::Result<Self> {
-        let replica = Self::default();
-        for name in remote.logs_async().await? {
-            let bytes = remote.read_log_async(&name).await?;
-            replica.local.append_log(&name, 0, &bytes)?;
-        }
-        for name in remote.files_async().await? {
-            let bytes = remote.read_file_async(&name).await?;
-            replica.local.write_file(&name, &bytes)?;
-        }
-        Ok(replica)
+        Ok(Self {
+            local: MemoryStore::hydrate(remote, |_| true).await?,
+            state: Mutex::default(),
+        })
     }
 
     /// Sends writes in FIFO order to the same remote session used to hydrate,
@@ -168,7 +143,7 @@ impl Replica {
     /// retrying an unknown outcome. The unacknowledged head and its successors
     /// remain pending for inspection.
     pub async fn drain<S: AsyncStore + ?Sized>(&self, remote: &S) -> Result<usize, SessionError> {
-        let guard = {
+        let mut guard = {
             let mut state = self.state();
             match &state.drain {
                 DrainState::Idle => state.drain = DrainState::InFlight,
@@ -187,15 +162,15 @@ impl Replica {
                     Some(op) => op,
                     None => {
                         state.drain = DrainState::Idle;
-                        guard.disarm();
+                        guard.0 = None;
                         return Ok(count);
                     }
                 }
             };
-            if let Err(error) = next.apply(remote).await {
-                guard.finish(DrainState::Blocked(ReplicaFailure::from_session_error(
-                    &error,
-                )));
+            if let Err(error) = next.apply(remote, refused).await {
+                self.state().drain =
+                    DrainState::Blocked(ReplicaFailure::from_session_error(&error));
+                guard.0 = None;
                 return Err(error);
             }
             self.state().queue.pop_front();
@@ -221,7 +196,7 @@ impl Replica {
         if let DrainState::Blocked(failure) = &state.drain {
             return Err(LogWriteError::Io(io::Error::other(failure.clone())));
         }
-        op.apply_local(&self.local)?;
+        now(op.apply(&self.local, |_, result| result))?;
         state.queue.push_back(Arc::new(op));
         Ok(())
     }

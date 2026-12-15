@@ -158,6 +158,22 @@ fn reconnect() -> Vec<Value> {
 }
 
 #[test]
+fn a_whole_message_after_reconnect_skips_only_the_replayed_prefix() {
+    let first = json!({"type":"text", "text":"before"});
+    let last = json!({"type":"text", "text":"after"});
+    let whole = json!({"type":"message", "content":[first, last], "stop_reason":"end_turn"});
+    let mut frames = reconnect();
+    frames.extend(block(0, first, &[]));
+    frames.extend(reconnect());
+    frames.push(whole.clone());
+    let result = response(&frames);
+    assert_eq!(result.raw, whole);
+    assert!(matches!(result.choice.as_slice(),
+        [AssistantContent::Text(a), AssistantContent::Text(b)]
+            if a.text == "before" && b.text == "after"));
+}
+
+#[test]
 fn reconnect_replays_all_completed_blocks_at_a_reused_index() {
     let first = block(
         0,

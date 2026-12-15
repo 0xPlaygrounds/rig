@@ -455,25 +455,24 @@ impl Piece {
     /// in the style of the run it cuts.
     fn shrink(&mut self, over: usize) {
         let target = self.width().saturating_sub(over).max(self.min);
-        let mut spans: Vec<Span<'static>> = Vec::new();
         let mut width = 0;
-        let mut cut = Style::new();
-        'runs: for span in &self.line.spans {
-            let mut text = String::new();
-            cut = span.style;
-            for grapheme in span.content.graphemes(true) {
-                let next = width + grapheme.width();
-                if next + 1 > target {
-                    spans.push(Span::styled(text, span.style));
-                    break 'runs;
-                }
-                text.push_str(grapheme);
-                width = next;
+        for (index, span) in self.line.spans.iter_mut().enumerate() {
+            let cut = span.content.grapheme_indices(true).find(|(_, grapheme)| {
+                width += grapheme.width();
+                width >= target
+            });
+            if let Some((at, _)) = cut {
+                span.content = span.content.get(..at).unwrap_or_default().to_owned().into();
+                self.line.spans.truncate(index + 1);
+                break;
             }
-            spans.push(Span::styled(text, span.style));
         }
-        spans.push(Span::styled("…", cut));
-        self.line.spans = spans;
+        let style = self
+            .line
+            .spans
+            .last()
+            .map_or(Style::new(), |span| span.style);
+        self.line.spans.push(Span::styled("…", style));
     }
 }
 
@@ -549,8 +548,8 @@ pub fn line<'a>(
 /// name.
 fn pieces<'a>(items: impl IntoIterator<Item = &'a StatusItem>) -> (Vec<Piece>, Vec<Piece>) {
     let mut items: Vec<&StatusItem> = items.into_iter().collect();
-    items.sort_by_key(|item| (item.order, item.name));
-    let piece = |item: &StatusItem| {
+    items.sort_by_key(|item| (item.side == Side::Right, item.order, item.name));
+    let piece = |item: &&StatusItem| {
         let style = match item.tone {
             Tone::Plain => Style::new(),
             Tone::Bold => Style::new().bold(),
@@ -571,11 +570,10 @@ fn pieces<'a>(items: impl IntoIterator<Item = &'a StatusItem>) -> (Vec<Piece>, V
             line,
         }
     };
-    let (left, right): (Vec<_>, Vec<_>) =
-        items.into_iter().partition(|item| item.side == Side::Left);
+    let (left, right) = items.split_at(items.partition_point(|item| item.side == Side::Left));
     (
-        left.into_iter().map(piece).collect(),
-        right.into_iter().map(piece).collect(),
+        left.iter().map(piece).collect(),
+        right.iter().map(piece).collect(),
     )
 }
 

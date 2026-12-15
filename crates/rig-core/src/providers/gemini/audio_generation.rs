@@ -326,7 +326,9 @@ fn create_request_body(model: &str, request: AudioGenerationRequest) -> Value {
         ),
         ("generation_config", config),
     ]));
-    super::apply_params(&mut body, params);
+    if let Some(params) = params {
+        crate::json_utils::merge_value(&mut body, params);
+    }
     body
 }
 
@@ -370,7 +372,7 @@ impl Wire for Speech {
 }
 
 /// The speech an interaction carried.
-fn speech_of(event: Value) -> Result<AudioGenerationResponse, ProviderError> {
+fn speech_of(mut event: Value) -> Result<AudioGenerationResponse, ProviderError> {
     let data = last_audio(&event)
         .and_then(|audio| audio.str("data"))
         .ok_or_else(|| {
@@ -383,8 +385,8 @@ fn speech_of(event: Value) -> Result<AudioGenerationResponse, ProviderError> {
         ProviderError::Response(format!("Gemini audio data was not valid base64: {err}"))
     })?;
     Ok(AudioGenerationResponse {
-        model: event.str("model").map(str::to_owned),
-        response_id: event.str("id").map(str::to_owned),
+        model: super::take_string(&mut event, "model"),
+        response_id: super::take_string(&mut event, "id"),
         usage: event
             .get("usage")
             .map(usage_of)

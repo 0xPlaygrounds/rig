@@ -348,13 +348,8 @@ fn events(
     body: PreparedBody,
     inspected: bool,
 ) -> Value {
-    // Both the framer and the scrubber emit events in byte order.
-    let ends = chunks.iter().scan(0, |end, (at, chunk)| {
-        *end += chunk.len();
-        Some((*end, *at))
-    });
     let events = if inspected {
-        scrubber.scrub_stream(body, ends.clone().map(|(end, _)| end))
+        scrubber.scrub_stream(body)
     } else {
         vec![ScrubbedEvent {
             end: body.summary().bytes,
@@ -363,7 +358,13 @@ fn events(
             data: body.summary().value(),
         }]
     };
-    let mut ends = ends.peekable();
+    let mut ends = chunks
+        .iter()
+        .scan(0, |end, (at, chunk)| {
+            *end += chunk.len();
+            Some((*end, *at))
+        })
+        .peekable();
     events
         .into_iter()
         .map(|event| {

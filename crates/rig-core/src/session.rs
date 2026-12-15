@@ -235,7 +235,6 @@ pub struct LinkHealth {
 /// I/O boundary.
 pub(crate) trait SessionTap<P: Protocol, E>: WasmCompatSend {
     fn on_opened(&mut self);
-    fn on_dial_failed(&mut self, error: &ProviderError);
     fn prepare_send(&mut self, lane: P::Lane, frame: &P::Up);
     fn commit_send(&mut self, ok: bool);
     fn on_received(&mut self, frame: &P::Down);
@@ -620,6 +619,23 @@ const MAX_HEALTH_EVENTS: usize = 256;
 /// before yielding so commands, timers, and close handling cannot starve.
 const MAX_PONGS_PER_POLL: usize = 64;
 
+/// Skip missed periods without moving the phase to the current time.
+/// Both the heartbeat and the microphone only arm nonzero intervals.
+pub(crate) fn next_period(due: Duration, now: Duration, interval: Duration) -> Duration {
+    let late = now.saturating_sub(due);
+    if late < interval {
+        return due.saturating_add(interval);
+    }
+    let period = interval.as_nanos();
+    let remaining = period.saturating_sub(late.as_nanos().checked_rem(period).unwrap_or(0));
+    // The remainder fits in one interval, even across more than u64 nanoseconds.
+    let until = Duration::new(
+        remaining.checked_div(1_000_000_000).unwrap_or(0) as u64,
+        remaining.checked_rem(1_000_000_000).unwrap_or(0) as u32,
+    );
+    now.saturating_add(until)
+}
+
 #[derive(Default)]
 enum Ping {
     #[default]
@@ -769,15 +785,15 @@ impl HealthTracker {
             let live_gap = self.last_recv.map(|prev| now.saturating_sub(prev));
             let output_gap = hb.window_output_gap.take().max(live_gap);
             self.max_output_gap = self.max_output_gap.max(output_gap);
-            let oldest_wait = tx.lanes.oldest().map(|at| tx.lanes.now.since(at));
+            let (pending_reliable, pending_expirable, oldest_wait) = tx.lanes.backlog();
 
             let snapshot = LinkHealth {
                 write_wait: hb.window_write_wait.take(),
                 ping_rtt: hb.ping_rtt,
                 ping_outstanding: hb.outstanding(now),
                 output_gap,
-                pending_reliable: tx.lanes.pending(true),
-                pending_expirable: tx.lanes.pending(false),
+                pending_reliable,
+                pending_expirable,
                 backlog_ms: Self::duration_ms(oldest_wait).unwrap_or(0),
             };
 
@@ -805,24 +821,7 @@ impl HealthTracker {
             hb.queue_ping();
             Self::try_send_ping(hb, link, cx, now)?;
 
-            // Advance past any missed intervals in O(1) without looping.
-            let interval_ns = hb.interval.as_nanos();
-            let elapsed_ns = now.saturating_sub(due).as_nanos();
-            let steps = elapsed_ns
-                .checked_div(interval_ns)
-                .unwrap_or(0)
-                .saturating_add(1);
-            let advance_ns = steps.saturating_mul(interval_ns);
-            let secs = advance_ns
-                .checked_div(1_000_000_000)
-                .and_then(|s| u64::try_from(s).ok())
-                .unwrap_or(u64::MAX);
-            let nanos = advance_ns
-                .checked_rem(1_000_000_000)
-                .and_then(|n| u32::try_from(n).ok())
-                .unwrap_or(0);
-            let next = due.saturating_add(Duration::new(secs, nanos));
-            hb.next_at = Some(next);
+            hb.next_at = Some(next_period(due, now, hb.interval));
             hb.timer = None;
             return Ok(true);
         }
@@ -1157,7 +1156,7 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
                         Poll::Pending => Dialed::Pending(dial),
                         Poll::Ready(Err(error)) => {
                             if let Some(cell) = tap.as_deref_mut() {
-                                cell.0.on_dial_failed(&error);
+                                cell.0.on_session_ended(Some(&error));
                             }
                             Dialed::Failed(error)
                         }
@@ -1353,6 +1352,7 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     pub fn stats(&self) -> LinkStats {
         let lanes = &self.tx.lanes;
         let counts = lanes.stats;
+        let (pending_reliable, pending_expirable, oldest_wait) = lanes.backlog();
         let health = self.health.as_deref();
         let heartbeat = health.and_then(|h| h.heartbeat.as_deref());
         LinkStats {
@@ -1364,9 +1364,9 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
             cleared: counts.cleared,
             refused: counts.refused,
             dropped_bytes: counts.dropped_bytes,
-            pending_reliable: lanes.pending(true),
-            pending_expirable: lanes.pending(false),
-            oldest_wait: lanes.oldest().map(|at| lanes.now.since(at)),
+            pending_reliable,
+            pending_expirable,
+            oldest_wait,
             lanes: lanes.count(),
             last_write_wait: health.and_then(|h| h.last_write_wait),
             max_write_wait: health.and_then(|h| h.max_write_wait),

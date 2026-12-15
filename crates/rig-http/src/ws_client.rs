@@ -135,7 +135,7 @@ pub fn websocket_url(base_url: &str, path: &str) -> Result<String, Error> {
         path.trim_matches('/')
     );
     url.set_path(&path);
-    Ok(url.to_string())
+    Ok(url.into())
 }
 
 #[cfg(test)]

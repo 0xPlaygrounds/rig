@@ -261,9 +261,23 @@ async fn portable_embedding_tool_uses_classic_retrieval_without_schema_drift() {
         .retrieved_tools(
             1,
             crate::test_utils::MockToolIndex::new([portable_schema.name.as_str()]),
-            toolset,
+            toolset.clone(),
         )
         .run();
+    check_retrieved_tool(&handle, &portable_schema).await;
+
+    let index = rig_core::embeddings::EmbeddingBatch::new(schemas)
+        .unwrap_or_else(|e| panic!("tool schema extraction: {e}"))
+        .in_memory_tool_index(rig_core::test_utils::MockEmbeddings::model())
+        .await
+        .unwrap_or_else(|e| panic!("tool indexing: {e}"));
+    let indexed = server::ToolServer::new()
+        .retrieved_tools(1, index, toolset)
+        .run();
+    check_retrieved_tool(&indexed, &portable_schema).await;
+}
+
+async fn check_retrieved_tool(handle: &server::ToolServerHandle, portable_schema: &ToolSchema) {
     let definitions = handle
         .tool_defs(Some("find the shared portable tool".to_string()))
         .await

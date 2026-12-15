@@ -271,37 +271,33 @@ impl Bridge {
         let system = saved::digest(&setup.system);
         let tools = setup.tools_digest();
         let keys = std::cell::OnceCell::new();
-        let asked = |stands: &Stand| {
-            let keys = keys.get_or_init(|| saved::prefixes(history.iter().map(|m| digested(m))));
-            if keys.get(stands.seen) != Some(&stands.key) {
-                return None;
-            }
-            let after = history.get(stands.seen..)?;
-            let (Next::Prompt(parts), previous) =
-                continuation(after, 0, &stands.said, |key, reply| *key == reply.digest())?
-            else {
-                return None;
-            };
-            Some((parts, previous))
+        let (dir, name, (seen, parts, last_reply)) =
+            saved::find(&self.kept_root, |record, stands| {
+                if (record.vendor.as_str(), &record.model, &record.system)
+                    != (vendor.as_str(), &setup.model, &system)
+                    || (!retools && record.tools != tools)
+                {
+                    return None;
+                }
+                let keys =
+                    keys.get_or_init(|| saved::prefixes(history.iter().map(|m| digested(m))));
+                if keys.get(stands.seen) != Some(&stands.key) {
+                    return None;
+                }
+                let (seen, after) = history.split_at_checked(stands.seen)?;
+                let (Next::Prompt(parts), previous) =
+                    continuation(after, 0, &stands.said, |key, reply| *key == reply.digest())?
+                else {
+                    return None;
+                };
+                Some((seen, parts, previous))
+            })?;
+        let resumed = Resumed {
+            name,
+            seen: seen.to_vec(),
+            last_reply,
         };
-        let (dir, record) = saved::find(&self.kept_root, |record, stands| {
-            (record.vendor.as_str(), &record.model, &record.system)
-                == (vendor.as_str(), &setup.model, &system)
-                && (retools || record.tools == tools)
-                && asked(stands).is_some()
-        })?;
-        let stands = record.stands.as_ref()?;
-        let (parts, last_reply) = asked(stands)?;
-        let seen = history.get(..stands.seen)?.to_vec();
-        Some((
-            dir,
-            Resumed {
-                name: record.session,
-                seen,
-                last_reply,
-            },
-            parts,
-        ))
+        Some((dir, resumed, parts))
     }
 
     /// Stops every warm idle harness process. What each saved stays.
@@ -610,14 +606,13 @@ impl Model {
         let (mut session, mut retry) = self.open(setup, &history).await?;
         // Collect what this reply says separately so a refused prompt leaves
         // `session.last_reply` untouched.
-        let mut said = Said::default();
-        let mut emitted = false;
+        let mut said = None;
         let finish = loop {
             // A reply that is dropped is stopped, whatever of it is ready.
             let streamed = tokio::select! {
                 biased;
                 () = out.closed() => None,
-                streamed = session.answer(&mut said, out, &self.bridge, &mut emitted) => Some(streamed),
+                streamed = session.answer(&mut said, out, &self.bridge) => Some(streamed),
             };
             match streamed {
                 None => {
@@ -629,7 +624,7 @@ impl Model {
                     self.bridge.record_note(self.vendor, note.to_owned());
                     if stopped {
                         session.seen = history;
-                        session.last_reply = Replied::Cut(said.text);
+                        session.last_reply = Replied::Cut(said.unwrap_or_default().text);
                         self.bridge.keep(session);
                     }
                     return Ok(None);
@@ -647,7 +642,8 @@ impl Model {
                     return Err(why);
                 }
                 Some(Err(Failed::Ended(why))) => {
-                    let Some(setup) = retry.take().filter(|_| !emitted && reopens(&why)) else {
+                    let Some(setup) = retry.take().filter(|_| said.is_none() && reopens(&why))
+                    else {
                         return Err(why);
                     };
                     self.bridge.record_note(
@@ -682,7 +678,7 @@ impl Model {
             });
         }
         session.seen = history;
-        session.last_reply = Replied::Whole(said);
+        session.last_reply = Replied::Whole(said.unwrap_or_default());
         self.bridge.keep(session);
         Ok(Some(finish))
     }
@@ -1204,22 +1200,19 @@ impl Session {
 
     /// Streams the harness into `out` until its turn ends or it calls
     /// tools, which stay open. A turn that ends with a message of the
-    /// user's waiting goes on into the turn that answers it. Sets `emitted`
-    /// once any output or tool call is forwarded to `out`. A prompt the
+    /// user's waiting goes on into the turn that answers it. `said` starts
+    /// on the first output, even reasoning or empty text. A prompt the
     /// harness refuses is [`Failed::Refused`] when it is the request's own
     /// and nothing was forwarded.
     async fn answer(
         &mut self,
-        said: &mut Said,
+        said: &mut Option<Said>,
         out: &mpsc::UnboundedSender<Wrote>,
         bridge: &Bridge,
-        emitted: &mut bool,
     ) -> Result<Finish, Failed> {
         let mut usage = TurnUsage::default();
         let mut settle = SettleState::default();
-        // Whether a turn of this reply ended and the harness was prompted
-        // again, with a message that waited.
-        let mut went_on = false;
+        let initial_prompt = self.sent;
         // Whether the next text starts the answer to a waiting message,
         // after text of the turn before it.
         let mut apart = false;
@@ -1230,12 +1223,11 @@ impl Session {
                         if std::mem::take(&mut apart) {
                             text.insert_str(0, "\n\n");
                         }
-                        *emitted = true;
-                        said.text.push_str(&text);
+                        said.get_or_insert_default().text.push_str(&text);
                         let _ = out.send(Wrote::Text(text));
                     }
                     Some(Event::Reasoning(text)) => {
-                        *emitted = true;
+                        said.get_or_insert_default();
                         drop(out.send(Wrote::Reasoning(text)));
                     }
                     Some(Event::Began) => settle = settle.began(Instant::now()),
@@ -1264,8 +1256,7 @@ impl Session {
                     }
                     Some(Event::Done(Ok(_))) if !self.queued.is_empty() => {
                         self.send(Next::Prompt(Vec::new())).await.map_err(|why| Failed::ended(&why))?;
-                        apart = !said.text.is_empty();
-                        went_on = true;
+                        apart = said.as_ref().is_some_and(|said| !said.text.is_empty());
                         // An inference of the turn that ended is not one
                         // of the next.
                         settle = SettleState::default();
@@ -1273,7 +1264,7 @@ impl Session {
                     Some(Event::Done(Ok(reason))) => {
                         return Ok(finish(usage.total(), reason));
                     }
-                    Some(Event::Refused(why)) if !*emitted && !went_on => {
+                    Some(Event::Refused(why)) if said.is_none() && self.sent == initial_prompt => {
                         return Err(Failed::Refused(why));
                     }
                     Some(Event::Done(Err(why)) | Event::Refused(why)) => return Err(Failed::Ended(why)),
@@ -1287,8 +1278,7 @@ impl Session {
                         // Rig's side of the session went away: not the session's state.
                         return Err(Failed::Ended(ErrorReport::new(ErrorKind::Cancelled, "the tool server closed")));
                     };
-                    *emitted = true;
-                    said.calls.push((name.clone(), arguments.clone()));
+                    said.get_or_insert_default().calls.push((name.clone(), arguments.clone()));
                     let _ = out.send(Wrote::Call { name, arguments: Value::Object(arguments) });
                     self.open.push(answer);
                     settle = settle.called(Instant::now());
@@ -1479,13 +1469,13 @@ fn outcome(result: &ToolResult) -> Outcome {
 fn tool_parts(result: &ToolResult, inline: bool) -> impl Iterator<Item = Part> {
     result.content.iter().map(move |part| match part {
         ToolResultContent::Image(image) if inline => picture(image),
-        other => Part::Text(other.to_text("[an image]")),
+        other => Part::text(other.to_text("[an image]")),
     })
 }
 
 /// An image as a part, or a note in its place when its bytes are elsewhere.
 fn picture(image: &Image) -> Part {
-    let missing = || Part::Text("[an image that could not be sent]".to_owned());
+    let missing = || Part::text("[an image that could not be sent]");
     let Some(media_type) = &image.media_type else {
         return missing();
     };
@@ -1503,12 +1493,12 @@ fn picture(image: &Image) -> Part {
 /// Tool results are delivered separately, never as a user's prompt.
 fn user_part(content: &UserContent) -> Option<Part> {
     Some(match content {
-        UserContent::Text(text) => Part::Text(text.text.clone()),
+        UserContent::Text(text) => Part::text(&text.text),
         UserContent::Image(image) => picture(image),
         UserContent::ToolResult(_) => return None,
-        UserContent::Audio(_) => Part::Text("[audio that could not be sent]".to_owned()),
-        UserContent::Video(_) => Part::Text("[a video that could not be sent]".to_owned()),
-        UserContent::Document(_) => Part::Text("[a document that could not be sent]".to_owned()),
+        UserContent::Audio(_) => Part::text("[audio that could not be sent]"),
+        UserContent::Video(_) => Part::text("[a video that could not be sent]"),
+        UserContent::Document(_) => Part::text("[a document that could not be sent]"),
     })
 }
 
@@ -1523,10 +1513,10 @@ fn render_message(
         Message::User { content } => {
             let mut append = |out: &mut String, part| {
                 match (part, images.as_deref_mut()) {
-                    (Part::Text(text), _) => out.push_str(&text),
+                    (Part::Text { text }, _) => out.push_str(&text),
                     (image, Some(prompt)) => {
                         if !out.trim().is_empty() {
-                            prompt.push(Part::Text(std::mem::take(out)));
+                            prompt.push(Part::text(std::mem::take(out)));
                         }
                         prompt.push(image);
                     }
@@ -1608,7 +1598,7 @@ pub(crate) fn opening(history: &[Arc<Message>]) -> Vec<Part> {
             true => "</conversation>\n\nGo on from where the conversation stops.",
             false => "</conversation>\n",
         });
-        prompt.push(Part::Text(text));
+        prompt.push(Part::Text { text });
     }
     for message in latest {
         if let Message::User { content } = message.as_ref() {
@@ -1628,7 +1618,7 @@ fn opening_tokens((system, tools): (&str, &[Arc<ToolDefinition>]), prompt: &[Par
     prompt
         .iter()
         .map(|part| match part {
-            Part::Text(prompt) => text(prompt),
+            Part::Text { text: prompt } => text(prompt),
             Part::Image { .. } => IMAGE_TOKENS,
         })
         .fold(
@@ -1651,7 +1641,7 @@ fn opening_bytes(prompt: &[Part]) -> usize {
     prompt
         .iter()
         .map(|part| match part {
-            Part::Text(text) => text.len(),
+            Part::Text { text } => text.len(),
             Part::Image { .. } => 0,
         })
         .fold(0usize, usize::saturating_add)

@@ -7,6 +7,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::reflect::AppTypeRegistry;
 use rig_core::completion::Message;
 use rig_core::conversation::Conversation;
+use rig_core::message::{ImageMediaType, UserContent};
 use rig_ecs::prelude::SavedKeys;
 use rig_harness::harness_protocol::{Home, Invocation, SessionId};
 use rig_harness::prelude::{
@@ -161,6 +162,52 @@ fn a_replay_changes_nothing_and_its_json_is_the_same_each_time() {
 
     assert_eq!(snapshot(home.root()), before, "nothing was written");
     fs::remove_dir_all(home.root()).ok();
+}
+
+#[test]
+fn replay_reports_a_missing_image_only_from_its_record_onward() {
+    let home = scratch_home("rig-replay-image");
+    let store = MemoryStore::default();
+    let mut conversation = Conversation::from_messages([Message::user("before")]);
+    assert!(rig_memory::save(&store, "main", &mut conversation).is_ok());
+    let prior = replayed(&store, None).and_then(|r| r.max_stamp);
+    assert!(prior.is_some());
+    let Some(prior) = prior else { return };
+    conversation.push(Message::User {
+        content: vec![UserContent::image_base64(
+            "AAECA/7/BAU=",
+            Some(ImageMediaType::PNG),
+            None,
+        )],
+    });
+    assert!(rig_memory::save(&store, "main", &mut conversation).is_ok());
+    let at = replayed(&store, None)
+        .and_then(|r| r.max_stamp)
+        .unwrap_or_default();
+    assert!(at > prior);
+    let copy = store.clone();
+    let stores = StoreOpener::new(move |_| Ok(Arc::new(copy.clone())));
+    let through = |n: u64| replay_in(&home, &stores, &["42-7", "--at", &n.to_string()]);
+    let including_image = || [through(at), replay_in(&home, &stores, &["42-7"])];
+    for replay in including_image() {
+        assert_eq!(replay.status, 0, "{}", replay.stderr);
+        assert!(replay.stdout.contains("2 message(s)"));
+        assert!(replay.stdout.contains("repairs: none"));
+    }
+
+    let files = store.files().unwrap_or_default();
+    let blob = files
+        .iter()
+        .find(|name| name.starts_with(rig_memory::BLOBS));
+    assert!(blob.is_some_and(|name| store.remove_file(name).is_ok()));
+    let before = through(prior);
+    assert_eq!(before.status, 0, "{}", before.stderr);
+    assert!(before.stdout.contains("1 message(s)"));
+    assert!(before.stdout.contains("repairs: none"));
+    for replay in including_image() {
+        assert_eq!(replay.status, 0, "{}", replay.stderr);
+        assert!(replay.stdout.contains("an image of the log `main` is lost"));
+    }
 }
 
 #[test]

@@ -10,7 +10,7 @@ use rig_core::{
     vector_store::{
         InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
         request::{
-            DynamicSearchFilter, Filter, FilterError, SearchFilter, SqlCondition,
+            DynamicSearchFilter, Filter, FilterError, InfixFilter, SearchFilter, SqlCondition,
             VectorSearchRequest,
         },
     },
@@ -106,27 +106,15 @@ impl Hash for ScyllaSearchFilter {
     }
 }
 
-impl SearchFilter for ScyllaSearchFilter {
-    type Value = CqlValue;
+impl InfixFilter for ScyllaSearchFilter {
+    type Operand = CqlValue;
 
-    fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(SqlCondition::binary(key, "=", PLACEHOLDER, value))
+    fn compare(key: impl AsRef<str>, op: &'static str, value: Self::Operand) -> Self {
+        Self(SqlCondition::binary(key, op, PLACEHOLDER, value))
     }
 
-    fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(SqlCondition::binary(key, ">", PLACEHOLDER, value))
-    }
-
-    fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(SqlCondition::binary(key, "<", PLACEHOLDER, value))
-    }
-
-    fn and(self, rhs: Self) -> Self {
-        Self(self.0.and(rhs.0))
-    }
-
-    fn or(self, rhs: Self) -> Self {
-        Self(self.0.or(rhs.0))
+    fn join(self, op: &'static str, rhs: Self) -> Self {
+        Self(self.0.combine(op, rhs.0))
     }
 }
 
@@ -144,18 +132,15 @@ impl ScyllaSearchFilter {
     }
 
     pub fn gte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(SqlCondition::binary(key, ">=", PLACEHOLDER, value))
+        Self::compare(key.into(), ">=", value)
     }
 
     pub fn lte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(SqlCondition::binary(key, "<=", PLACEHOLDER, value))
+        Self::compare(key.into(), "<=", value)
     }
 
     pub fn ne(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(SqlCondition::binary(key, "!=", PLACEHOLDER, value))
+        Self::compare(key.into(), "!=", value)
     }
 
     pub fn member(key: impl Into<String>, values: Vec<<Self as SearchFilter>::Value>) -> Self {

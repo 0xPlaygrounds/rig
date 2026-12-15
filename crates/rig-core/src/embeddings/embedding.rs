@@ -133,8 +133,11 @@ pub fn image_document(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     let media_type = image_media_type(bytes).unwrap_or("application/octet-stream");
     let digest = sha2::Sha256::digest(bytes);
-    format!(
-        "{media_type};sha256={}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
-    )
+    const TAG: &str = ";sha256=";
+    let encoded_len = base64::encoded_len(digest.len(), false).unwrap_or_default();
+    let mut id = String::with_capacity(media_type.len() + TAG.len() + encoded_len);
+    id.push_str(media_type);
+    id.push_str(TAG);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode_string(digest, &mut id);
+    id
 }

@@ -141,13 +141,12 @@ fn choose_skips_set_model_when_session_already_runs_requested_model() {
 
 #[test]
 fn a_message_for_the_running_prompt_is_an_interjection_of_text_alone() {
-    let text = |text: &str| Part::Text(text.to_owned());
     let image = Part::Image {
         media_type: "image/png".to_owned(),
         data: "AAAA".to_owned(),
     };
 
-    let steer = match Grok.steer(&json!({}), "s1", &[text("and b"), text("too")]) {
+    let steer = match Grok.steer(&json!({}), "s1", &[Part::text("and b"), Part::text("too")]) {
         Some(Steering::Request(method, params)) => Some((method, params)),
         _ => None,
     };
@@ -160,7 +159,7 @@ fn a_message_for_the_running_prompt_is_an_interjection_of_text_alone() {
     );
     // An interjection carries no image: the message is the next prompt.
     assert!(
-        Grok.steer(&json!({}), "s1", &[text("look"), image])
+        Grok.steer(&json!({}), "s1", &[Part::text("look"), image])
             .is_none()
     );
 

@@ -106,28 +106,23 @@ impl HandlerKey {
     }
 
     fn split(&self) -> (Option<&str>, Option<&str>, &str, Option<u64>) {
-        let key: &str = &self.0;
-        let (owner, rest) = match key.split_once('/') {
-            Some((owner, rest)) if !owner.is_empty() && !rest.is_empty() => (Some(owner), rest),
-            _ => (None, key),
-        };
-        let (rest, generation) = match rest.rsplit_once('#') {
-            Some((head, digits))
-                if !digits.is_empty()
-                    && (digits.len() == 1 || !digits.starts_with('0'))
-                    && digits.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                match digits.parse::<u64>() {
-                    Ok(generation) => (head, Some(generation)),
-                    Err(_) => (rest, None),
-                }
+        fn prefix(text: &str, separator: char) -> (Option<&str>, &str) {
+            match text.split_once(separator) {
+                Some((name, rest)) if !name.is_empty() && !rest.is_empty() => (Some(name), rest),
+                _ => (None, text),
             }
-            _ => (rest, None),
+        }
+        let (owner, rest) = prefix(&self.0, '/');
+        let (rest, generation) = if let Some((head, digits)) = rest.rsplit_once('#')
+            && !digits.starts_with('+')
+            && (digits == "0" || !digits.starts_with('0'))
+            && let Ok(number) = digits.parse::<u64>()
+        {
+            (head, Some(number))
+        } else {
+            (rest, None)
         };
-        let (kind, label) = match rest.split_once(':') {
-            Some((kind, label)) if !kind.is_empty() && !label.is_empty() => (Some(kind), label),
-            _ => (None, rest),
-        };
+        let (kind, label) = prefix(rest, ':');
         (owner, kind, label, generation)
     }
 }
@@ -325,16 +320,15 @@ pub fn retrieve_key(label: &str) -> HandlerKey {
 }
 
 macro_rules! built_in_family {
-    ($($request:ty => $family:ident, $answer:ty, $wrap:expr, $pat:pat => $ok:expr;)+) => {$(
+    ($($request:ty => $family:ident, $answer:ty, |$input:ident| $wrap:expr, $pat:pat => $ok:expr;)+) => {$(
         impl sealed::Sealed for $request {}
 
         impl Family for $request {
             const FAMILY: EffectFamily = EffectFamily::$family;
             type Answer = $answer;
 
-            fn wrap(request: Self) -> Result<EffectKind, ErrorReport> {
-                let wrap: fn(Self) -> EffectKind = $wrap;
-                Ok(wrap(request))
+            fn wrap($input: Self) -> Result<EffectKind, ErrorReport> {
+                Ok($wrap)
             }
 
             fn unwrap(outcome: Answered) -> Result<Self::Answer, ErrorReport> {
@@ -748,6 +742,10 @@ pub struct EffectRecord {
     /// boundaries. They read back through [`StreamRecord::parse_prefix`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<StreamRecord>,
+    /// Number of kept items after the successful completion, excluding errors.
+    /// Only present for a streamed completion with a nonempty trailing sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_after_done: Option<std::num::NonZeroUsize>,
     /// Who a streamed dispatch's reply was from, as its relay stated it
     /// before the first item, when the items are kept. A replayer sends it
     /// first, so a replayed stream cut short knows its origin.
@@ -864,6 +862,7 @@ impl EffectRecord {
             kind,
             outcome,
             events: None,
+            items_after_done: None,
             stream_origin: None,
             parent: None,
             scope: None,
@@ -998,28 +997,34 @@ impl EffectRow {
     /// the first [`RowDiff::Missing`] or [`RowDiff::Family`] in key order.
     /// Uses the first descriptor matching each key.
     pub fn is_subset_of(&self, handlers: &[HandlerDescriptor]) -> Result<(), RowDiff> {
-        (self.0.iter()).try_for_each(|(key, &this)| {
-            let served = handlers.iter().find(|descriptor| &descriptor.key == key);
-            let key = key.clone();
-            match served.map(|descriptor| descriptor.family.family()) {
-                Some(other) if other == this => Ok(()),
-                Some(other) => Err(RowDiff::Family { key, this, other }),
-                None => Err(RowDiff::Missing { key, family: this }),
+        let lookup = |key: &HandlerKey| {
+            let handler = handlers.iter().find(|entry| &entry.key == key)?;
+            Some(handler.family.family())
+        };
+        self.gaps(lookup).next().map_or(Ok(()), Err)
+    }
+
+    fn gaps(
+        &self,
+        lookup: impl Fn(&HandlerKey) -> Option<EffectFamily>,
+    ) -> impl Iterator<Item = RowDiff> {
+        self.0.iter().filter_map(move |(key, &this)| {
+            let other = lookup(key);
+            if other == Some(this) {
+                return None;
             }
+            let key = key.clone();
+            Some(match other {
+                Some(other) => RowDiff::Family { key, this, other },
+                None => RowDiff::Missing { key, family: this },
+            })
         })
     }
 
     /// Returns missing and mismatched entries in this row's key order, followed
     /// by extra entries in the other row's key order.
     pub fn diff(&self, other: &EffectRow) -> Vec<RowDiff> {
-        let ours = self.0.iter().filter_map(|(key, &this)| {
-            let key = key.clone();
-            match other.0.get(&key) {
-                None => Some(RowDiff::Missing { key, family: this }),
-                Some(&other) if other != this => Some(RowDiff::Family { key, this, other }),
-                Some(_) => None,
-            }
-        });
+        let ours = self.gaps(|key| other.get(key).copied());
         let extra = (other.0.iter())
             .filter(|(key, _)| !self.0.contains_key(*key))
             .map(|(key, &family)| RowDiff::Extra {

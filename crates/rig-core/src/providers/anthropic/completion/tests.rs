@@ -572,6 +572,23 @@ fn pointer_references_into_moved_keywords_follow_them() {
     );
 }
 
+#[test]
+fn references_follow_escaped_keys_from_both_sides_of_the_split() {
+    let pointer = "#/a~1b~0c";
+    let schema = sent_input_schema(json!({
+        "$defs": {"kept": {"$ref": pointer}},
+        "a/b~c": {"type": "integer"},
+        "anyOf": [{"$ref": pointer}],
+        "unevaluatedProperties": false,
+    }));
+    for path in ["/$defs/kept/$ref", "/not/not/anyOf/0/$ref"] {
+        assert_eq!(
+            schema.pointer(path).and_then(Value::as_str),
+            Some("#/not/not/a~1b~0c")
+        );
+    }
+}
+
 /// A tool schema with no root combinator is sent as written, combinators
 /// below the root included.
 #[test]

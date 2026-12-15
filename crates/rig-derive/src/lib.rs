@@ -8,6 +8,17 @@ mod embed;
 mod resolve;
 mod tool;
 
+/// Keep the literal's span and suffix for the caller's diagnostics.
+fn string_literal(expr: &syn::Expr) -> Option<&syn::LitStr> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => Some(text),
+        _ => None,
+    }
+}
+
 /// Derives `rig_core::embeddings::Embed` using fields marked with `#[embed]`.
 ///
 /// ```

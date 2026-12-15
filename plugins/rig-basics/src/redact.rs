@@ -315,7 +315,7 @@ impl Secrets {
     /// program's text, not data. Any other string whose change keeps it
     /// from reading back makes it unrepresentable.
     fn redacted<T: Serialize + DeserializeOwned>(&self, data: &T) -> Redaction<T> {
-        let Ok(given) = serde_json::to_value(data) else {
+        let Ok(mut given) = serde_json::to_value(data) else {
             return Redaction::Unrepresentable;
         };
         let Some(mut redacted) = twice(self, &given) else {
@@ -327,22 +327,23 @@ impl Secrets {
         let mut strings = Vec::new();
         changed(&given, &redacted, String::new(), &mut strings);
         for at in strings {
-            let Some(Value::String(new)) = redacted.pointer(&at) else {
-                continue;
+            let (Some(Value::String(new)), Some(slot)) =
+                (redacted.pointer_mut(&at), given.pointer_mut(&at))
+            else {
+                return Redaction::Unrepresentable;
             };
-            let mut alone = given.clone();
-            if let Some(string) = alone.pointer_mut(&at) {
-                *string = Value::from(new.as_str());
-            }
-            // Serde's own words for a name no variant has, whole from
-            // their start: `de::Error::unknown_variant`.
+            // Probe one replacement at a time. Restore the original before
+            // the next probe, including when this one was a variant tag.
+            let old = std::mem::replace(slot, Value::String(new.clone()));
             let unknown = format!("unknown variant `{new}`, expected ");
-            let variant = rig_core::json_utils::from_value::<T>(&alone)
+            let variant = rig_core::json_utils::from_value::<T>(&given)
                 .is_err_and(|error| error.to_string().starts_with(&unknown));
-            if variant
-                && let (Some(string), Some(old)) = (redacted.pointer_mut(&at), given.pointer(&at))
-            {
-                string.clone_from(old);
+            let Some(slot) = given.pointer_mut(&at) else {
+                return Redaction::Unrepresentable;
+            };
+            *slot = old;
+            if variant && let Value::String(original) = slot {
+                new.clone_from(original);
             }
         }
         match rig_core::json_utils::from_value(&redacted) {
@@ -478,11 +479,12 @@ fn known_as(vault: &Vault, text: &str, with: impl Fn(usize) -> String) -> Option
         // Between the placeholders already there, `SECRET_1` is not found in
         // `‹SECRET_1›`.
         let mut replaced = String::with_capacity(out.len());
+        let replacement = with(number);
         let mut from = 0;
         let spans = placeholders(&out).map(|(at, _)| at);
         for span in spans.chain(std::iter::once(out.len()..out.len())) {
             let gap = out.get(from..span.start).unwrap_or_default();
-            replaced.push_str(&gap.replace(secret, &with(number)));
+            replaced.push_str(&gap.replace(secret, &replacement));
             replaced.push_str(out.get(span.clone()).unwrap_or_default());
             from = span.end;
         }
@@ -771,63 +773,50 @@ fn redacted_files(value: &Value, secrets: &Secrets) -> Redaction<Value> {
         return secrets.redacted(value);
     }
     let mut entries = entries.clone();
-    let mut changed = false;
-    for (mut change, entry) in files.0.into_iter().zip(&mut entries) {
-        let Value::Object(fields) = entry else {
-            continue;
-        };
-        // A path can hold a secret, as one a call wrote a file named after.
-        if secrets.redact(&mut change.path) {
-            fields.insert("path".to_owned(), Value::String(change.path));
-            changed = true;
-        }
-        if redact_hunks(&mut change.hunks, secrets) {
-            // Each hunk's lines in place, so the hunk's other fields stay.
-            let given = fields
-                .get_mut("hunks")
-                .and_then(Value::as_array_mut)
-                .filter(|given| given.len() == change.hunks.len());
-            let Some(given) = given else {
-                return Redaction::Unrepresentable;
-            };
-            let patched = change
-                .hunks
-                .iter()
-                .zip(given)
-                .try_for_each(|(hunk, given)| {
-                    match given {
-                        Value::Object(given) => {
-                            given.insert("lines".to_owned(), serde_json::to_value(&hunk.lines)?);
-                        }
-                        given => *given = serde_json::to_value(hunk)?,
-                    }
-                    Ok::<_, serde_json::Error>(())
-                });
-            if patched.is_err() {
-                return Redaction::Unrepresentable;
-            }
-            changed = true;
-        }
-        let Some(rest) = redact_fields(fields, &["path", "hunks", "before_text"], secrets) else {
-            return Redaction::Unrepresentable;
-        };
-        changed |= rest;
-        let hunks = fields.get_mut("hunks").and_then(Value::as_array_mut);
-        for hunk in hunks.into_iter().flatten().filter_map(Value::as_object_mut) {
-            let Some(rest) = redact_fields(hunk, &["lines"], secrets) else {
-                return Redaction::Unrepresentable;
-            };
-            changed |= rest;
-        }
-    }
-    if !changed {
-        return Redaction::Unchanged;
+    match redact_entries(files, &mut entries, secrets) {
+        None => return Redaction::Unrepresentable,
+        Some(false) => return Redaction::Unchanged,
+        Some(true) => {}
     }
     let entries = Value::Array(entries);
     match rig_core::json_utils::from_value::<FilesChanged>(&entries) {
         Ok(_) => Redaction::Redacted(entries),
         Err(_) => Redaction::Unrepresentable,
     }
+}
+
+/// Patches the original objects so extension fields survive. Any failed
+/// patch withholds the whole fact, including patches already applied.
+fn redact_entries(files: FilesChanged, entries: &mut [Value], secrets: &Secrets) -> Option<bool> {
+    let mut changed = false;
+    for (mut change, entry) in files.0.into_iter().zip(entries) {
+        let fields = entry.as_object_mut()?;
+        if secrets.redact(&mut change.path) {
+            fields.insert("path".to_owned(), Value::String(change.path));
+            changed = true;
+        }
+        if redact_hunks(&mut change.hunks, secrets) {
+            let given = fields.get_mut("hunks")?.as_array_mut()?;
+            if given.len() != change.hunks.len() {
+                return None;
+            }
+            for (hunk, given) in change.hunks.iter().zip(given) {
+                match given {
+                    Value::Object(fields) => {
+                        fields.insert("lines".to_owned(), serde_json::to_value(&hunk.lines).ok()?);
+                    }
+                    given => *given = serde_json::to_value(hunk).ok()?,
+                }
+            }
+            changed = true;
+        }
+        changed |= redact_fields(fields, &["path", "hunks", "before_text"], secrets)?;
+        let hunks = fields.get_mut("hunks").and_then(Value::as_array_mut);
+        for hunk in hunks.into_iter().flatten().filter_map(Value::as_object_mut) {
+            changed |= redact_fields(hunk, &["lines"], secrets)?;
+        }
+    }
+    Some(changed)
 }
 
 /// Redacts `fields` but those `skipped` names together, keys and all, as
@@ -1090,30 +1079,32 @@ fn refuse_unknown(
     for (request, mut decision) in &mut calls {
         let args = Value::Object(request.call.function.arguments.clone()).to_string();
         let vault = secrets.vault();
-        let unknown = placeholders(&args).find(|(_, number)| vault.secret(*number).is_none());
         let shell = request.call.function.name.as_str() == rig_tools::Shell::NAME;
-        let special = placeholders(&args).filter(|_| shell).find(|(_, number)| {
-            vault
-                .secret(*number)
-                .is_some_and(|secret| secret.contains(SHELL_SPECIAL))
-        });
-        if let Some((at, _)) = special {
-            let why = format!(
+        let why = if shell
+            && let Some((at, _)) = placeholders(&args).find(|(_, number)| {
+                vault
+                    .secret(*number)
+                    .is_some_and(|secret| secret.contains(SHELL_SPECIAL))
+            }) {
+            format!(
                 "{} holds characters a shell reads as code, such as a quote, a space or `$`, \
                  so it is not put in a command. Nothing ran; ask the user to run the command \
                  with the value themselves.",
                 args.get(at).unwrap_or_default()
-            );
-            decision.decide(Decider::plugin(NAME), Outcome::refused(why));
-        } else if let Some((at, _)) = unknown {
-            let why = format!(
+            )
+        } else if let Some((at, _)) =
+            placeholders(&args).find(|(_, number)| vault.secret(*number).is_none())
+        {
+            format!(
                 "{} is not a secret this run knows: secrets are kept in memory only, so one \
                  from before a restart, a /reload or a /resume is gone. Nothing ran; ask the \
                  user for the value again.",
                 args.get(at).unwrap_or_default()
-            );
-            decision.decide(Decider::plugin(NAME), Outcome::refused(why));
-        }
+            )
+        } else {
+            continue;
+        };
+        decision.decide(Decider::plugin(NAME), Outcome::refused(why));
     }
 }
 
@@ -1426,6 +1417,7 @@ fn withhold_record(record: &mut EffectRecord, secrets: &Secrets) {
         kind,
         outcome,
         events,
+        items_after_done,
         stream_origin,
         parent: _,
         scope,
@@ -1448,6 +1440,12 @@ fn withhold_record(record: &mut EffectRecord, secrets: &Secrets) {
     secrets.redact_as(reviewed, || Some(Err(withheld())));
     secrets.redact_as(published, || None);
     secrets.redact_as(events, || None);
+    if events.is_none()
+        || !matches!(kind, EffectKind::Completion { .. })
+        || !matches!(outcome, Ok(Answered::Completion(_)))
+    {
+        *items_after_done = None;
+    }
     secrets.redact_as(stream_origin, || None);
     secrets.redact_as(call, || None);
     secrets.redact_as(scope, || None);

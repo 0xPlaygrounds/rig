@@ -246,6 +246,12 @@ fn a_middleware_error_keeps_the_class_of_what_it_passed_on() {
         ),
         (anyhow::Error::new(sent(StatusCode::BAD_REQUEST)), false),
         (
+            anyhow::Error::new(reqwest_middleware::Error::Middleware(
+                anyhow::Error::new(sent(StatusCode::BAD_REQUEST)).context("nested client"),
+            )),
+            false,
+        ),
+        (
             anyhow::Error::new(GaveUp(sent(StatusCode::BAD_REQUEST))),
             true,
         ),

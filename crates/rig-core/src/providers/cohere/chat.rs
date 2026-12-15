@@ -9,15 +9,13 @@
 //! assert_eq!(wire.model, COMMAND_A_03_2025);
 //! ```
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::CohereConfig;
 use super::streaming::ChatDecoder;
 use crate::catalog::ModelFacts;
-use crate::completion::options::{BaseInput, FinalBody, RawAt, request_params};
+use crate::completion::options::{BaseInput, RawAt, request_params};
 use crate::completion::{CompletionRequest, Document, ProviderCapabilities, Replay};
 use crate::error::EncodeError;
 use crate::json_utils::Lenient;
@@ -79,22 +77,11 @@ impl NativeChat {
         self
     }
 
-    /// The request body: the wire's encoding of `request`, then the mapped
-    /// options, then `additional_params`, merged key by key.
-    fn body(&self, request: &CompletionRequest, mode: Mode) -> Result<FinalBody, EncodeError> {
-        request_params(
-            self,
-            request,
-            |input| self.base(request, mode, input),
-            RawAt::Top,
-            &[],
-        )
-    }
-
     /// The wire's own encoding of `request`.
     fn base(
         &self,
         request: &CompletionRequest,
+        documents: Vec<Document>,
         mode: Mode,
         input: &mut BaseInput<'_>,
     ) -> Result<Map<String, Value>, EncodeError> {
@@ -126,9 +113,8 @@ impl NativeChat {
             Some(ToolChoice::Required | ToolChoice::Specific { .. }) => Some("REQUIRED"),
         }
         .filter(|_| !tools.is_empty());
-        let documents: Vec<Value> = request
-            .documents
-            .iter()
+        let documents = documents
+            .into_iter()
             .enumerate()
             .map(|(position, document)| document_value(position, document))
             .collect();
@@ -251,19 +237,19 @@ fn is_plan(replay: &Replay<'_>) -> bool {
 /// `document` as a Cohere document: its metadata and `text` under `data`,
 /// keys sorted so the same document always sends the same bytes, under its
 /// id, or `doc_<position>` when it has none.
-fn document_value(position: usize, document: &Document) -> Value {
-    let mut data: BTreeMap<&str, &str> = document
-        .additional_props
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
-    data.insert("text", &document.text);
+fn document_value(position: usize, document: Document) -> Value {
+    let mut data = Map::with_capacity(document.additional_props.len() + 1);
+    for (key, value) in document.additional_props {
+        data.insert(key, Value::String(value));
+    }
+    data.insert("text".to_owned(), Value::String(document.text));
+    data.sort_keys();
     let id = if document.id.is_empty() {
         format!("doc_{position}")
     } else {
-        document.id.clone()
+        document.id
     };
-    json!({"id": id, "data": data})
+    object! {"id": id, "data": Value::Object(data)}
 }
 
 /// One user content part as Cohere carries it: text, a text document's
@@ -327,8 +313,19 @@ impl Wire for NativeChat {
             .replay(self)
     }
 
-    fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
-        let body = self.body(&request, mode)?;
+    /// The wire's encoding of `request`, then the mapped options, then
+    /// `additional_params`, merged key by key.
+    fn encode(&self, mut request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
+        // Only the native body reads these, not the option or history layers.
+        let documents = std::mem::take(&mut request.documents);
+        let body = request_params(
+            self,
+            &request,
+            |input| self.base(&request, documents, mode, input),
+            RawAt::Top,
+            &[],
+        )?;
+        drop(request);
         let request = self.provider.post(CHAT_PATH).body(body.into_body())?;
         let framing = match mode {
             Mode::Streaming => Framing::Sse,
@@ -387,13 +384,12 @@ impl crate::completion::ReplayTarget for NativeChat {
                 }
             }),
             cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-            service_tier: Mapping::of(fields.service_tier, |_| {
-                Mapping::unsupported("Cohere's `priority` is a queue position, not a tier")
-            }),
-            verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(NO_FIELD)),
-            parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-                Mapping::unsupported(NO_FIELD)
-            }),
+            service_tier: Mapping::refuse(
+                fields.service_tier,
+                "Cohere's `priority` is a queue position, not a tier",
+            ),
+            verbosity: Mapping::refuse(fields.verbosity, NO_FIELD),
+            parallel_tool_calls: Mapping::refuse(fields.parallel_tool_calls, NO_FIELD),
             top_p: Mapping::of(fields.top_p, |top_p| {
                 if (0.01..=0.99).contains(&top_p) {
                     Mapping::Send(json!({ "p": top_p }))

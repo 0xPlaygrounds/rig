@@ -124,7 +124,7 @@ impl Transport<Embeddings> for GeminiGrpc {
 #[derive(Default)]
 pub struct EmbeddingsDecoder {
     embeddings: Vec<embeddings::Embedding>,
-    failure: Option<ProviderError>,
+    missing: bool,
 }
 
 impl Decoder<Embedding, proto::EmbedContentResponse> for EmbeddingsDecoder {
@@ -148,11 +148,7 @@ impl Decoder<Embedding, proto::EmbedContentResponse> for EmbeddingsDecoder {
                 document: String::new(),
                 vec: embedding.values.into_iter().map(f64::from).collect(),
             }),
-            None => {
-                self.failure.get_or_insert(ProviderError::Response(
-                    "No embedding in response".to_string(),
-                ));
-            }
+            None => self.missing = true,
         }
         Ok(Flow::More)
     }
@@ -160,8 +156,10 @@ impl Decoder<Embedding, proto::EmbedContentResponse> for EmbeddingsDecoder {
     /// The transport sends every text before its frames end, so the batch
     /// ends there.
     fn eof(&mut self, out: Out<'_, Embedding>) -> Result<Flow, ProviderError> {
-        if let Some(error) = self.failure.take() {
-            return Err(error);
+        if std::mem::take(&mut self.missing) {
+            return Err(ProviderError::Response(
+                "No embedding in response".to_owned(),
+            ));
         }
         // gRPC: the native answers are prost messages, not JSON, and
         // `EmbedContent` reports no usage or response id; `raw` stays `Null`.

@@ -112,7 +112,9 @@ fn an_unlisted_openai_reasoning_id_reasons_by_its_name() {
     ];
     for model in unlisted {
         assert!(
-            openai_spec(crate::catalog::ModelFacts::builtin(), model).is_none(),
+            OpenAiModel::new(crate::catalog::ModelFacts::builtin(), model)
+                .spec
+                .is_none(),
             "{model} is listed now"
         );
         assert_eq!(
@@ -163,6 +165,8 @@ fn a_vendor_prefixed_id_keeps_max_tokens() {
 /// the encoder sends every xAI effort level.
 #[test]
 fn xai_chat_reasoning_agrees_with_validate() {
+    use crate::catalog::ReasoningSupport;
+
     let reasonings = [
         Reasoning::Off,
         Reasoning::Effort(Effort::Minimal),
@@ -1353,7 +1357,11 @@ fn gpt_6_2_and_6_3_refuse_effort_none_sampling_and_chat_tools() {
         assert_eq!(body["tools"][0]["name"], "lookup", "{model}");
     }
     let variant = "gpt-6.2-sol-codex";
-    assert!(openai_spec(crate::catalog::ModelFacts::builtin(), variant).is_none());
+    assert!(
+        OpenAiModel::new(crate::catalog::ModelFacts::builtin(), variant)
+            .spec
+            .is_none()
+    );
     let off = on_prepared_responses(variant, gpt_6_request(None).reasoning(Reasoning::Off));
     assert_eq!(refusal(off).0, "reasoning");
 }
@@ -1441,6 +1449,32 @@ fn gpt_6_sampling_under_ignore_warns_and_sends() {
     let both = gpt_6_request(Some(json!({"temperature": 0.7}))).temperature(0.2);
     let (body, _) = sent_with_warnings(&chat(&OPENAI, GPT_6_SOL), lenient(both));
     assert_eq!(body["temperature"], json!(0.7), "{body}");
+}
+
+#[test]
+fn final_refusals_follow_wire_order_and_only_remove_typed_sampling() {
+    use crate::completion::options::collect_refusals;
+
+    let raw = json!({"logprobs": false, "top_logprobs": 0, "top_p": 0.8});
+    let request = strict(with_tool(gpt_6_request(Some(raw.clone()))).temperature(0.2));
+    let (result, refusals) = collect_refusals(|| on_chat(GPT_6_ASTRA, request));
+    let body = result.unwrap_or_else(|error| panic!("{error}"));
+    let fields: Vec<_> = refusals
+        .into_iter()
+        .map(|r| r.option.into_owned())
+        .collect();
+    assert_eq!(
+        fields,
+        ["temperature", "top_p", "top_logprobs", "logprobs", "tools"]
+    );
+    assert!(body.get("temperature").is_none());
+    for key in ["top_p", "top_logprobs", "logprobs"] {
+        assert_eq!(body.get(key), raw.get(key));
+    }
+    assert_eq!(
+        body.pointer("/tools/0/function/name"),
+        Some(&json!("lookup"))
+    );
 }
 
 #[test]
@@ -1657,7 +1691,11 @@ fn unlisted_disable_rules_agree_across_chat_and_responses() {
     let request = |options| CompletionRequest::new("hi").max_tokens(16).options(options);
 
     for always_on in ["gpt-6.2-sol-codex", "gpt-5.0"] {
-        assert!(openai_spec(crate::catalog::ModelFacts::builtin(), always_on).is_none());
+        assert!(
+            OpenAiModel::new(crate::catalog::ModelFacts::builtin(), always_on)
+                .spec
+                .is_none()
+        );
         assert_eq!(
             refused(sent(&chat(&OPENAI, always_on), off.clone())),
             Some("reasoning"),
@@ -1673,7 +1711,11 @@ fn unlisted_disable_rules_agree_across_chat_and_responses() {
     // An unlisted custom deployment name ending in `-pro` is not a reasoning
     // model and must not be refused `Off` on Responses.
     let custom = "my-deployment-pro";
-    assert!(openai_spec(crate::catalog::ModelFacts::builtin(), custom).is_none());
+    assert!(
+        OpenAiModel::new(crate::catalog::ModelFacts::builtin(), custom)
+            .spec
+            .is_none()
+    );
     let chat_body = sent(&chat(&OPENAI, custom), off.clone());
     assert!(chat_body.is_ok(), "Chat: {chat_body:?}");
     let resp_body = on_prepared_responses(custom, request(off));

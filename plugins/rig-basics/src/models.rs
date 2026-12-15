@@ -387,9 +387,17 @@ fn model(
     mut commands: Commands,
 ) {
     if args.args.is_empty() {
-        let current = chosen.get(args.agent).ok();
-        let listed = (&*models, &items, current);
-        pick::pick_model(args.agent, listed, &mut notices, &mut commands);
+        let agent = args.agent;
+        if let Some((items, selected)) =
+            pick::model_items(&models, &items, Some(agent), &chosen, &mut notices)
+        {
+            let picker = Picker {
+                items,
+                selected,
+                ..Picker::new("Model").for_agent(agent)
+            };
+            commands.spawn((picker, pick::ModelList));
+        }
         return;
     }
     if let Some(item) = items.iter().find(|item| item.name == args.args.trim()) {

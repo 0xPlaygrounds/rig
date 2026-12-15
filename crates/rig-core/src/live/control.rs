@@ -127,7 +127,8 @@ impl<M> Default for Receipts<M> {
 
 impl<M> Receipts<M> {
     /// Reserve admission without evicting anything until the caller commits.
-    /// Dropping the reservation leaves every pending receipt intact.
+    /// Dropping the reservation leaves every pending receipt intact. Use the
+    /// same allocator for the lifetime of the table, even across prefix changes.
     pub(crate) fn prepare<'a>(
         &'a mut self,
         ids: &'a mut CommandIds,
@@ -135,21 +136,27 @@ impl<M> Receipts<M> {
         now: Duration,
         deadline: Option<Duration>,
     ) -> Result<(String, impl FnOnce(M) + 'a), LiveError> {
-        let invalid =
-            |why| LiveError::Invalid(SetupError::new("client_event_id", command.to_string(), why));
-        if self.0.iter().any(|entry| entry.command == command) {
-            return Err(invalid("duplicate pending command id"));
-        }
         if Some(command) <= ids.last_receipted {
-            return Err(invalid("receipted command ids must increase"));
+            let why = if self.0.iter().any(|entry| entry.command == command) {
+                "duplicate pending command id"
+            } else {
+                "receipted command ids must increase"
+            };
+            return Err(SetupError::new("client_event_id", command.to_string(), why).into());
         }
         let evict = if self.0.len() == MAX_PENDING_RECEIPTS {
-            let oldest = self.0.iter().position(|entry| entry.due.is_none());
-            Some(oldest.filter(|_| deadline.is_none()).ok_or(
-                LiveError::TooManyPendingCommands {
-                    limit: MAX_PENDING_RECEIPTS,
-                },
-            )?)
+            let full = LiveError::TooManyPendingCommands {
+                limit: MAX_PENDING_RECEIPTS,
+            };
+            if deadline.is_some() {
+                return Err(full);
+            }
+            Some(
+                self.0
+                    .iter()
+                    .position(|entry| entry.due.is_none())
+                    .ok_or(full)?,
+            )
         } else {
             None
         };
@@ -167,8 +174,8 @@ impl<M> Receipts<M> {
         Ok((wire, register))
     }
 
-    /// Outstanding commands and their admission metadata, without settling them.
-    pub(crate) fn pending(&self) -> impl Iterator<Item = (CommandId, &M)> {
+    /// Outstanding commands in increasing id order, without settling them.
+    pub(crate) fn pending(&self) -> impl DoubleEndedIterator<Item = (CommandId, &M)> {
         self.0.iter().map(|entry| (entry.command, &entry.meta))
     }
 

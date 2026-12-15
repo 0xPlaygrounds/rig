@@ -14,7 +14,7 @@ use super::*;
 fn random_nano_checkpoint() -> Vec<u8> {
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
-    YoloV8Pose::load(vb, Multiples::N, 17).expect("the nano layout builds");
+    YoloV8Pose::load(vb, Multiples::N).expect("the nano layout builds");
     let tensors: Vec<(String, Tensor)> = varmap
         .data()
         .lock()
@@ -360,4 +360,25 @@ fn fused_rgb_to_chw_matches_candle_bilinear_upsample() {
             );
         }
     }
+}
+
+#[test]
+fn anchors_follow_each_rectangular_feature_map_in_row_order() {
+    let shapes = [(2, 3), (1, 2), (1, 1)];
+    let features = shapes
+        .map(|(h, w)| Tensor::zeros((1, 1, h, w), DType::F32, &Device::Cpu).expect("feature"));
+    let (anchors, strides) = network::anchor_grid(&features).expect("grid");
+    let points = anchors.to_vec3::<f32>().expect("coordinates");
+    let scales = strides.to_vec3::<f32>().expect("strides");
+    let mut anchor = 0;
+    for ((height, width), stride) in shapes.into_iter().zip([8., 16., 32.]) {
+        for cell in 0..height * width {
+            assert_eq!(points[0][0][anchor], (cell % width) as f32 + 0.5);
+            assert_eq!(points[0][1][anchor], (cell / width) as f32 + 0.5);
+            assert_eq!(scales[0][0][anchor], stride);
+            anchor += 1;
+        }
+    }
+    assert_eq!(anchors.dims(), &[1, 2, anchor]);
+    assert_eq!(strides.dims(), &[1, 1, anchor]);
 }

@@ -37,7 +37,7 @@ use serde_json::Value;
 use super::CassetteResponse;
 use super::{
     CassetteError, CassetteInteraction, DirectRecorder, IncomingRequest, LinkFault, ReplayState,
-    recorded_request, recorded_response, request_line_matches, unplayed_matching_index,
+    candidates, recorded_request, recorded_response,
 };
 use crate::lock;
 use crate::scrub::{
@@ -481,11 +481,9 @@ fn capture(
 /// limit. A document is then decoded, and one that repeats a key or that the
 /// decode cannot hold is refused, by the name of which.
 fn document(text: &str) -> std::result::Result<Option<Value>, &'static str> {
-    let mut syntax = serde_json::Deserializer::from_str(text);
-    let whole = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(&mut syntax);
     match decode_json(text) {
-        _ if whole.is_err() || syntax.end().is_err() => Ok(None),
         Ok(json) => Ok(Some(json)),
+        Err(_) if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() => Ok(None),
         Err(crate::scrub::JsonFailure::DuplicateKey) => Err("duplicate key"),
         Err(crate::scrub::JsonFailure::Invalid) => Err("json limit"),
     }
@@ -698,7 +696,7 @@ pub(crate) struct Deck {
     /// microseconds and then the order they were registered in.
     timers: std::collections::BTreeMap<(u64, u64), Option<Waker>>,
     registered: u64,
-    faults: Vec<LinkFault>,
+    first_fault: Option<LinkFault>,
 }
 
 impl Deck {
@@ -742,7 +740,7 @@ impl Deck {
     /// Keep `fault` for `finish` and the drop guard, and fail the call with its text.
     fn fault(&mut self, fault: LinkFault) -> Error {
         let failed = Error::permanent(std::io::Error::other(fault.to_string()));
-        self.faults.push(fault);
+        self.first_fault.get_or_insert(fault);
         failed
     }
 
@@ -751,17 +749,17 @@ impl Deck {
         &mut self,
         path: &std::path::Path,
     ) -> std::result::Result<(), CassetteError> {
-        let unplayed = self
-            .players
-            .iter()
-            .flat_map(|(player, _)| player.unplayed());
-        let fault = match self.faults.is_empty() {
-            false => self.faults.remove(0),
-            true => match unplayed.collect::<Vec<_>>() {
-                unplayed if unplayed.is_empty() => return Ok(()),
-                unplayed => LinkFault::Unplayed(unplayed),
-            },
-        };
+        let fault = self.first_fault.take().unwrap_or_else(|| {
+            LinkFault::Unplayed(
+                self.players
+                    .iter()
+                    .flat_map(|(player, _)| player.unplayed())
+                    .collect(),
+            )
+        });
+        if matches!(&fault, LinkFault::Unplayed(entries) if entries.is_empty()) {
+            return Ok(());
+        }
         let path = path.to_path_buf();
         Err(CassetteError::Link { path, fault })
     }
@@ -806,7 +804,7 @@ impl Future for Timer {
         if !deck.driving {
             // A timer cannot fail: the fault is kept, and it completes at once.
             let fault = LinkFault::Undriven("a timer of the link clock");
-            deck.faults.push(fault);
+            deck.first_fault.get_or_insert(fault);
             return Poll::Ready(());
         }
         // Ready once the driver fired it: one happening at a time.
@@ -855,37 +853,31 @@ async fn replay(
 ) -> Result<WebSocket, Error> {
     use rig_core::session::Clock;
     let (parts, _) = request.into_parts();
-    let scrubber = Scrubber::for_request(&parts.uri.to_string(), &parts.headers);
     let dial = IncomingRequest {
         method: parts.method,
         uri: parts.uri,
         headers: parts.headers,
         body: Default::default(),
         context: Default::default(),
+        normalized: Default::default(),
     };
     let (index, link, reply) = {
         let mut state = state.lock().await;
-        let policy = state.policy;
-        let dialled = |_: usize, interaction: &super::ReplayInteraction| {
-            interaction.link.is_some() && request_line_matches(policy, &dial, &interaction.when)
-        };
-        let found = unplayed_matching_index(policy, &state.interactions, dialled, |_| 0);
-        let found = found.and_then(|index| {
-            let interaction = state.interactions.get_mut(index)?;
-            let withheld = interaction.withheld().is_some();
-            Some((
-                index,
-                interaction.link.take()?,
-                interaction.reply.take()?,
-                withheld,
-            ))
+        let index = candidates(state.policy, &state.interactions, &dial, |reply| {
+            reply.dial.is_some()
+        })
+        .next()
+        .map(|(index, _)| index);
+        let found = index.and_then(|index| {
+            let mut reply = state.interactions.get_mut(index)?.reply.take()?;
+            Some((index, reply.dial.take()?, reply))
         });
-        let Some((index, link, reply, withheld)) = found else {
+        let Some((index, link, reply)) = found else {
             // The dial's request line is not named: no fixture vouches for it.
             let unnamed = "a dial matches no unplayed interaction that holds a link";
             return Err(missed(&mut state, unnamed.to_owned()));
         };
-        if withheld {
+        if reply.withheld.is_some() {
             // Refused as an HTTP exchange recorded without a body is.
             let bodiless = format!("interaction {index}, a dial, was recorded without a body");
             return Err(missed(&mut state, bodiless));
@@ -893,22 +885,20 @@ async fn replay(
         // An `end` is a tape's only where the wire's rules keep one.
         let ended =
             |tape: &[Entry]| matches!(tape.last().map(|it| &it.what), Some(What::End { .. }));
-        let ends = matches!(&link.dial, Dial::Accepted { tape } if ended(tape));
+        let ends = matches!(&link, Dial::Accepted { tape } if ended(tape));
         if ends && (links.0.rules.classify)(Dir::Down, &Message::End).is_none() {
             let ended = "the tape ends with an `end`, which this wire's rules do not keep";
             return Err(missed(&mut state, ended.to_owned()));
         }
         (index, link, reply)
     };
-    let super::ReplayReply {
-        status,
-        headers,
-        body,
-        ..
-    } = reply;
+    let scrubber = dial
+        .context
+        .into_inner()
+        .unwrap_or_else(|| Scrubber::for_request(&dial.uri.to_string(), &dial.headers));
     // The reply comes when it came: a refusal at its time, and the socket
     // when its tape's `open` is due. Either is before a timeout at its instant.
-    let opening = match link.dial {
+    let opening = match link {
         Dial::Rejected { rejected_us } => Err(links.wait_until(Duration::from_micros(rejected_us))),
         Dial::Accepted { tape } => Ok(tape),
     };
@@ -917,8 +907,12 @@ async fn replay(
             Ok(tape) => tape,
             Err(refused) => {
                 refused.await;
-                let body = String::from_utf8_lossy(&body).into_owned();
-                return Err(Error::non_success_with_details(status, headers, body));
+                let body = String::from_utf8_lossy(&reply.body).into_owned();
+                return Err(Error::non_success_with_details(
+                    reply.status,
+                    reply.headers,
+                    body,
+                ));
             }
         };
         let slot = {
@@ -937,8 +931,8 @@ async fn replay(
         }
         taped.opening = false;
         Ok(WebSocket {
-            status,
-            headers,
+            status: reply.status,
+            headers: reply.headers,
             sink: Box::pin(taped.clone()),
             stream: Box::pin(futures::stream::poll_fn(move |cx| taped.read(cx))),
         })

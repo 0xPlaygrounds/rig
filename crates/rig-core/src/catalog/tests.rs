@@ -83,6 +83,31 @@ fn the_checked_in_catalog_loads_whole() {
 }
 
 #[test]
+fn a_mode_override_keeps_unmentioned_rates_and_provider_fields() {
+    let base = models_dev(SAMPLE).expect("parses");
+    let changes = Catalog::from_overrides(
+        r#"{
+        "anthropic": {"models": {"claude-x": {"experimental": {"modes": {
+            "fast": {"cost": {"input": 8}, "provider": {"body": {"extra": null}}},
+            "new": {"cost": {"input": 4}}
+        }}}}}
+    }"#,
+        &base,
+    )
+    .expect("valid override");
+    let updated = base.with_overrides(&changes);
+    let modes = &spec(&updated, "anthropic", "claude-x").details.modes;
+    let fast = modes.get("fast").expect("existing mode");
+    let rates = fast.cost.expect("listed");
+    assert_eq!((rates.input, rates.output), (Some(8.0), Some(30.0)));
+    assert_eq!(
+        fast.provider.as_ref().and_then(|p| p.body.as_ref()),
+        Some(&serde_json::json!({"service_tier": "priority", "extra": null}))
+    );
+    assert!(modes.contains_key("new"));
+}
+
+#[test]
 fn a_models_dev_row_becomes_a_spec() {
     let catalog = models_dev(SAMPLE).expect("parses");
     let claude = spec(&catalog, "anthropic", "claude-x");
@@ -433,6 +458,7 @@ fn edit_distance_counts_single_character_edits() {
     // A swap of two adjacent characters is one edit.
     assert_eq!(lookup::edit_distance("inptu", "input"), 1);
     assert_eq!(lookup::edit_distance("ab", "ba"), 1);
+    assert_eq!(lookup::edit_distance("猫犬αβ", "犬猫βα"), 2);
     assert_eq!(lookup::edit_distance("ca", "abc"), 3);
     assert_eq!(lookup::edit_distance("output", "input"), 3);
 }
@@ -1644,11 +1670,12 @@ fn every_row_key_pins_and_nothing_else_does() {
     let fields = |path: &[&str]| row::known_fields(path).unwrap_or_default();
     let parts = |outer: &'static str| {
         fields(&[outer])
-            .into_iter()
+            .iter()
             .map(move |part| format!("{outer}.{part}"))
     };
     let keys: Vec<String> = fields(&[])
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|key| !matches!(*key, "limit" | "cost" | "rig"))
         .map(str::to_owned)
         .chain(parts("limit"))

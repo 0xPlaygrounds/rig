@@ -460,6 +460,11 @@ impl ToolAccess {
         }
     }
 
+    /// Apply only the saved limit. The parent's run limit may still be from a previous pass.
+    pub(crate) fn inherit(&mut self, parent: &Self) {
+        self.kept = self.kept.within(&parent.kept);
+    }
+
     /// This access within the run's tools `run`, the kernel's to set.
     pub(crate) fn for_run(&self, run: Option<&RunTools>) -> Self {
         Self {

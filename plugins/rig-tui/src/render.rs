@@ -91,6 +91,7 @@ pub(crate) fn needs_redraw(
         (),
         Or<(
             Changed<Conversation>,
+            Changed<ForkedFrom>,
             Changed<Replaced>,
             Changed<ActiveTurn>,
             Changed<Calls>,
@@ -168,6 +169,7 @@ pub(crate) fn redraw_on_remove(
     _: On<
         Remove<(
             TuiPanel,
+            ForkedFrom,
             StatusItems,
             Holds,
             ToolProgress,
@@ -593,7 +595,7 @@ fn lay_out_transcript(
         forked_from,
         calls: &calls,
         outputs: &outputs,
-        inside: HashMap::new(),
+        inside: BTreeMap::new(),
         facts,
         theme,
         width: wrap_width,
@@ -653,7 +655,11 @@ fn lay_out_transcript(
             if let Some((call, partial)) = partial {
                 extra.extend(reasoning_lines(&partial.reasoning, wrap_width, theme));
                 if !partial.text.is_empty() {
-                    look.reply(&partial.text, Some(MarkIn::Streaming(call)), &mut extra);
+                    let marks = view
+                        .marks
+                        .iter()
+                        .filter(|mark| mark.r#in == MarkIn::Streaming(call));
+                    look.reply(&partial.text, marks, &mut extra);
                 }
                 for (at, call) in partial.calls.iter().enumerate() {
                     let item = Some(CallItem::Streaming(at));

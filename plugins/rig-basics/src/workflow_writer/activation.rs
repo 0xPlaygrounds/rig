@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use rig_core::effect::Answered;
 use rig_harness::harness_protocol::{RunDir, SessionId, StartReason, fs, workflow};
 use rig_harness::prelude::*;
 use workflow::{Sources, trial};
 
-use super::build::{Checked, Staged, Work};
-use super::{Installed, RUN, unique};
+use super::build::{Built, Checked, Staged};
+use super::{Installed, REQUIRED_TOOLS, unique};
 use crate::reload::{CancelReload, ReloadStatus};
 
 #[derive(Resource)]
@@ -58,25 +59,27 @@ fn settled(
     jobs: Query<(
         &ForAgent,
         &Outcome,
-        &Work,
-        &Done<Result<Checked, ToolExecutionError>>,
+        &Done<Result<Built, ToolExecutionError>>,
     )>,
     agents: Query<&AgentId>,
     mut status: Option<ResMut<ReloadStatus>>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    let Ok((&ForAgent(agent), outcome, work, done)) = jobs.get(event.entity) else {
+    let Ok((&ForAgent(agent), outcome, done)) = jobs.get(event.entity) else {
         return;
     };
-    let Ok(checked) = &done.0 else { return };
-    if !outcome.tool_result().is_success() {
+    if !matches!(&outcome.0, Ok(Answered::ToolResult { result }) if result.is_success()) {
         return;
     }
-    if matches!(work, Work::Check(..)) {
-        commands.entity(agent).try_insert(checked.clone());
-        return;
-    }
+    let staged = match &done.0 {
+        Err(_) => return,
+        Ok(Built::Probe(checked, _)) => {
+            commands.entity(agent).try_insert(checked.clone());
+            return;
+        }
+        Ok(Built::Trial(_, _, staged)) => staged,
+    };
     let mut prepare = || -> io::Result<()> {
         let state = status
             .as_deref_mut()
@@ -85,15 +88,11 @@ fn settled(
             return Err(io::Error::other("A reload is already pending"));
         }
         let owner = agents.get(agent).map_err(io::Error::other)?;
-        let staged = checked
-            .staged
-            .clone()
-            .ok_or_else(|| io::Error::other("Missing private workflow build"))?;
         commands.entity(agent).try_remove::<Checked>();
         commands.insert_resource(Outgoing {
             agent,
             owner: owner.0.clone(),
-            staged,
+            staged: staged.clone(),
             armed: false,
         });
         *state = ReloadStatus::Ready;
@@ -221,13 +220,22 @@ fn resume(
     if !start.is_over() || (timed && !due) {
         return;
     }
-    if incoming.voted.is_none() && !RunDir::from_env().is_some_and(|run| run.heard_ready()) {
-        commands
-            .entity(entity)
-            .try_insert(WakeAt::after(Duration::from_millis(100)));
-        return;
-    }
-    let check = || -> io::Result<_> {
+    let mut advance = || -> io::Result<_> {
+        if let Some((since, agent, name, revision)) = &incoming.voted {
+            return match fs::optional(fs::read_to_string(incoming.dir.join(trial::RESULT)))? {
+                Some(result) if result.is_empty() => {
+                    Ok(Some((*agent, name.clone(), revision.clone())))
+                }
+                Some(error) => Err(io::Error::other(error)),
+                None if since.elapsed() < Duration::from_secs(15) => Ok(None),
+                None => Err(io::Error::other(
+                    "Install was not confirmed. No continuation was queued; inspect settings before retrying.",
+                )),
+            };
+        }
+        if !RunDir::from_env().is_some_and(|run| run.heard_ready()) {
+            return Ok(None);
+        }
         if incoming.stopped {
             return Err(io::Error::other(
                 "Workflow trial stopped before installation",
@@ -261,7 +269,7 @@ fn resume(
             .as_ref()
             .filter(|args| args.flag(rig_harness::run::TOOLS))
             .map(|args| args.flag_value(rig_harness::run::TOOLS).unwrap_or_default());
-        for name in [RUN, "task", "read"] {
+        for name in REQUIRED_TOOLS {
             if !access.allows(name)
                 || !tools.iter().any(|t| t.0.name.as_str() == name)
                 || only.is_some_and(|list| !list.split(',').any(|tool| tool.trim() == name))
@@ -270,30 +278,10 @@ fn resume(
             }
         }
         fs::replace(&incoming.dir.join(trial::VOTE), b"accept")?;
-        Ok((Instant::now(), agent, name, revision))
+        incoming.voted = Some((Instant::now(), agent, name, revision));
+        Ok(None)
     };
-    let result = if let Some((since, agent, name, revision)) = &incoming.voted {
-        match fs::optional(fs::read_to_string(incoming.dir.join(trial::RESULT))) {
-            Ok(Some(result)) if result.is_empty() => {
-                Ok(Some((*agent, name.clone(), revision.clone())))
-            }
-            Ok(Some(error)) => Err(io::Error::other(error)),
-            Ok(None) if since.elapsed() < Duration::from_secs(15) => Ok(None),
-            Ok(None) => Err(io::Error::other(
-                "Install was not confirmed. No continuation was queued; inspect settings before retrying.",
-            )),
-            Err(error) => Err(error),
-        }
-    } else {
-        match check() {
-            Ok(voted) => {
-                incoming.voted = Some(voted);
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    };
-    match result {
+    match advance() {
         Ok(None) => {
             commands
                 .entity(entity)

@@ -67,10 +67,10 @@ impl MessagesEvent {
     }
 
     /// The block or delta under `key`, which must name its `type`.
-    fn item(&self, key: &str) -> Result<(usize, &Map<String, Value>), ProviderError> {
+    fn item(&self, key: &str) -> Result<(usize, &str, &Map<String, Value>), ProviderError> {
         match self.fields.get(key) {
-            Some(Value::Object(item)) if item.get("type").is_some_and(Value::is_string) => {
-                Ok((self.index()?, item))
+            Some(Value::Object(item)) if let Some(Value::String(kind)) = item.get("type") => {
+                Ok((self.index()?, kind, item))
             }
             _ => Err(ProviderError::Response(format!(
                 "Anthropic `{}` carries no `{key}` with a string `type`",
@@ -107,8 +107,7 @@ fn merge_delta(item: &mut Value, kind: &str, delta: &Map<String, Value>) {
 /// Anthropic's usage counters, read leniently.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Counts {
-    uncached: Option<u64>,
-    /// The counters the provider reports directly, without the two sums.
+    /// As reported: input excludes cache reads and writes until `usage`.
     reported: Usage,
     /// Five-minute and one-hour writes, when the latest split is valid.
     split: Option<(u64, u64)>,
@@ -119,7 +118,7 @@ impl Counts {
     /// zero as a gateway's placeholder for the start value.
     fn update(&mut self, usage: &Value, initial: bool) {
         if let Some(input) = usage.u64("input_tokens").filter(|n| initial || *n != 0) {
-            self.uncached = Some(input);
+            self.reported.input_tokens = Some(input);
         }
         let reported = &mut self.reported;
         reported.output_tokens = usage.u64("output_tokens").or(reported.output_tokens);
@@ -145,7 +144,7 @@ impl Counts {
     /// both input and output are known. Overflow fails the reply.
     fn usage(&self) -> Result<Usage, ProviderError> {
         let mut usage = self.reported;
-        if let Some(uncached) = self.uncached {
+        if let Some(uncached) = usage.input_tokens {
             usage.input_tokens = Some(token_sum([
                 uncached,
                 usage.cached_input_tokens.unwrap_or(0),
@@ -287,10 +286,9 @@ fn settle_input(item: &mut Value, json: &str, call: bool) -> bool {
             _ => return false,
         }
     };
+    // A nameless client call has no item and the writer drops it.
     if let Value::Object(block) = item {
         block.insert("input".to_owned(), input);
-    } else {
-        *item = object! { "input": input };
     }
     true
 }
@@ -303,7 +301,7 @@ fn settle_input(item: &mut Value, json: &str, call: bool) -> bool {
 struct Replays {
     /// Every accepted start at each wire index. Complete starts are compared
     /// because a gateway may reuse both wire indexes and tool ids.
-    started: BTreeMap<usize, Vec<Value>>,
+    started: BTreeMap<usize, Vec<Map<String, Value>>>,
     reconnecting: bool,
     /// Closed blocks a reconnecting gateway is replaying.
     replayed: BTreeSet<usize>,
@@ -318,21 +316,17 @@ impl Replays {
         !std::mem::replace(&mut self.message_started, true)
     }
 
-    /// Record a new start, returning its stored fields. Only a closed
-    /// index can be replayed after a reconnect.
-    fn start(&mut self, index: usize, block: &Map<String, Value>, closed: bool) -> Option<&Value> {
+    /// Only a closed index can be replayed after a reconnect.
+    fn start(&mut self, index: usize, block: &Map<String, Value>, closed: bool) -> bool {
         let starts = self.started.entry(index).or_default();
-        if closed
-            && self.reconnecting
-            && starts.iter().any(|start| start.as_object() == Some(block))
-        {
+        if closed && self.reconnecting && starts.contains(block) {
             self.replayed.insert(index);
-            return None;
+            return false;
         }
         self.replayed.remove(&index);
         self.reconnecting = false;
-        starts.push(Value::Object(block.clone()));
-        starts.last()
+        starts.push(block.clone());
+        true
     }
 }
 
@@ -380,16 +374,21 @@ impl MessagesDecoder {
         &mut self,
         index: usize,
         fields: Map<String, Value>,
+        whole: bool,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
+        // No later envelope can replay a whole message. A reconnect already
+        // under way can still replay a block that preceded the message.
         if self.open.contains_key(&index) {
             return Ok(());
         }
-        let Some(block) = self.replays.start(index, &fields, true) else {
+        if whole && !self.replays.reconnecting {
+            self.replays.replayed.remove(&index);
+        } else if !self.replays.start(index, &fields, true) {
             return Ok(());
-        };
+        }
         let item = Value::Object(fields);
-        let kind = block.str("type").unwrap_or_default();
+        let kind = item.str("type").unwrap_or_default();
         // A leading `fallback` names the model that took over; one after
         // output began is a fallback rig cannot represent (pi's rule).
         if kind == "fallback" && self.opened {
@@ -405,10 +404,11 @@ impl MessagesDecoder {
             },
             "tool_use" => {
                 self.open.insert(index, Open::Call(String::new()));
+                let input = item.get("input").cloned().unwrap_or_default();
                 chat::open_call(out, index, item, |item| item.str("name"))?;
                 // A whole reply states the input on the block; a stream
                 // streams it, and the fragments win.
-                return out.announce(index, block.get("input").cloned().unwrap_or_default());
+                return out.announce(index, input);
             }
             _ => {
                 self.open.insert(index, Open::Opaque(String::new()));
@@ -417,18 +417,18 @@ impl MessagesDecoder {
             }
         };
         self.open.insert(index, Open::Content);
-        out.open(index, opened, item)?;
+        out.open(index, opened, Value::Null)?;
         if kind == "text" {
-            for citation in block.arr("citations").iter().filter_map(citation_of) {
+            for citation in item.arr("citations").iter().filter_map(citation_of) {
                 out.cite(index, citation);
             }
         }
         if kind != "redacted_thinking"
-            && let Some(text) = block.str(kind)
+            && let Some(text) = item.str(kind)
         {
             out.push(index, text)?;
         }
-        Ok(())
+        out.edit(index, |slot| *slot = item)
     }
 
     /// Apply a delta to the open block at `index`: text and reasoning grow
@@ -438,16 +438,13 @@ impl MessagesDecoder {
     fn delta(
         &mut self,
         index: usize,
+        kind: &str,
         delta: &Map<String, Value>,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
         if self.replays.replayed.contains(&index) {
             return Ok(());
         }
-        let kind = delta
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         // The fragment a block is built from must be text.
         let fragment = |key: &str| {
             delta.get(key).and_then(Value::as_str).ok_or_else(|| {
@@ -457,7 +454,7 @@ impl MessagesDecoder {
         if !self.replays.started.contains_key(&index)
             && let Some(block) = implicit_block(kind)
         {
-            self.start(index, block, out)?;
+            self.start(index, block, false, out)?;
         }
         match kind {
             "text_delta" => out.push(index, fragment("text")?)?,
@@ -545,8 +542,12 @@ impl MessagesDecoder {
         if let Some(usage) = message.get("usage") {
             self.counts.update(usage, true);
         }
-        self.message_id = message.str("id").map(str::to_owned);
-        self.response_model = message.str("model").map(str::to_owned);
+        let mut string = |key: &str| match message.get_mut(key)? {
+            Value::String(text) => Some(std::mem::take(text)),
+            _ => None,
+        };
+        self.message_id = string("id");
+        self.response_model = string("model");
         self.note_container(message);
     }
 
@@ -622,7 +623,7 @@ impl MessagesDecoder {
                     )));
                 }
             };
-            self.start(index, block, &mut out)?;
+            self.start(index, block, true, &mut out)?;
             self.stop(index, &mut out)?;
         }
         self.end(message.str("stop_reason"), message.get("stop_details"), out)
@@ -675,14 +676,14 @@ impl Decoder<Completion> for MessagesDecoder {
                 }
             }
             "content_block_start" => {
-                let (index, _) = event.item("content_block")?;
+                let (index, ..) = event.item("content_block")?;
                 if let Some(Value::Object(block)) = event.fields.get_mut("content_block") {
-                    self.start(index, std::mem::take(block), &mut out)?;
+                    self.start(index, std::mem::take(block), false, &mut out)?;
                 }
             }
             "content_block_delta" => {
-                let (index, delta) = event.item("delta")?;
-                self.delta(index, delta, &mut out)?;
+                let (index, kind, delta) = event.item("delta")?;
+                self.delta(index, kind, delta, &mut out)?;
             }
             "content_block_stop" => self.stop(event.index()?, &mut out)?,
             "message_delta" => {

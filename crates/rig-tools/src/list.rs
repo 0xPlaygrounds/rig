@@ -153,14 +153,14 @@ fn list(
         .iter()
         .filter_map(|file| {
             let below = file.strip_prefix(root).ok()?;
-            let parts: Vec<_> = below.iter().collect();
-            Some(match parts.get(..depth) {
-                Some(kept) if kept.len() < parts.len() => {
-                    format!("{}/", shown(&kept.iter().collect::<PathBuf>()).display())
-                }
-                _ if below.as_os_str().is_empty() => file.to_string_lossy().into_owned(),
-                _ => shown(below).to_string_lossy().into_owned(),
-            })
+            if below.as_os_str().is_empty() {
+                return Some(file.to_string_lossy().into_owned());
+            }
+            if depth != usize::MAX && below.iter().nth(depth).is_some() {
+                let dir = below.iter().take(depth).collect::<PathBuf>();
+                return Some(format!("{}/", shown(&dir).display()));
+            }
+            Some(shown(below).to_string_lossy().into_owned())
         })
         .collect();
     let total = entries.len();

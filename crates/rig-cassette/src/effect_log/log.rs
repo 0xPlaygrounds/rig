@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use rig_core::effect::{EffectId, EffectRecord, EffectRow, HandlerDescriptor};
+use rig_core::effect::{EffectId, EffectKind, EffectRecord, EffectRow, HandlerDescriptor};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::json_utils::to_canonical_string;
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,8 @@ pub const CHECKPOINT_FORMAT: u32 = 7;
 #[serde(deny_unknown_fields)]
 pub struct LogHeader {
     /// Error items omitted from `EffectRecord::events`, at their original
-    /// positions among all stream items. Empty for streams without errors.
+    /// positions among all stream items. Each nonempty list must name exactly
+    /// one kept completion stream across all keys.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stream_errors: BTreeMap<EffectId, Vec<RecordedStreamError>>,
     /// A hash of the run spec the run was recorded under, when an agent
@@ -110,6 +111,14 @@ pub struct EffectLog {
     pub records: Vec<EffectRecord>,
 }
 
+// Layers may patch the request's stream flag without changing delivery.
+pub(super) fn kept_len(record: &EffectRecord) -> Option<usize> {
+    match record.kind {
+        EffectKind::Completion { .. } => record.events.as_ref().map(|events| events.len()),
+        _ => None,
+    }
+}
+
 impl EffectLog {
     /// A log over `records` with a default header (no spec, no handlers,
     /// the signature read off the records).
@@ -121,6 +130,8 @@ impl EffectLog {
 
     /// Return records from `at` onward with cloned metadata restricted to those
     /// records. An out-of-range position yields an empty tail.
+    /// Validate combined logs with [`super::EffectLogReplayer::check_header`]
+    /// before slicing. Removing records can hide ambiguous stream error ids.
     pub fn tail(&self, at: usize) -> Self {
         Self::snapshot(
             self.header.clone(),
@@ -130,7 +141,8 @@ impl EffectLog {
 
     /// A checkpoint holding `state`, position `at`, the highest id before
     /// it and the id of the record after it, together with the rest of the
-    /// log. A position at or past the end gives an empty tail.
+    /// log. A position at or past the end gives an empty tail. As for
+    /// [`Self::tail`], validate combined logs before checkpointing.
     pub fn checkpoint<S>(&self, at: usize, state: S) -> (Checkpoint<S>, Self) {
         let checkpoint = Checkpoint {
             format: CHECKPOINT_FORMAT,
@@ -180,12 +192,17 @@ impl EffectLog {
         Err(ErrorReport::new(ErrorKind::Divergence, refusal))
     }
 
-    /// Keep errors only for records present in this snapshot or tail.
+    /// Keep errors only for streams present in this snapshot or tail.
     pub(super) fn snapshot(mut header: LogHeader, records: Vec<EffectRecord>) -> Self {
         if !header.stream_errors.is_empty() {
-            let ids: std::collections::BTreeSet<_> =
-                records.iter().map(|record| record.id).collect();
-            header.stream_errors.retain(|id, _| ids.contains(id));
+            let mut errors = std::mem::take(&mut header.stream_errors);
+            for record in &records {
+                if kept_len(record).is_some()
+                    && let Some(items) = errors.remove(&record.id)
+                {
+                    header.stream_errors.insert(record.id, items);
+                }
+            }
         }
         Self { header, records }
     }

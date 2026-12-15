@@ -124,6 +124,7 @@ pub struct DevlogSaveSystems;
 #[derive(Resource, Default)]
 pub(crate) struct DevlogRuntime {
     persistence: Persistence,
+    /// The cold-start section is a snapshot, never regenerated after removal.
     prompt_attached: bool,
     saved_on_exit: bool,
     pub(crate) restore_status: RestoreStatus,
@@ -134,10 +135,6 @@ pub(crate) struct DevlogRuntime {
     pub(crate) commands: Vec<CommandRecord>,
     pub(crate) last_assistant_reply: Option<String>,
 }
-
-/// Marker component identifying the spawned `<devlog>` [`PromptSection`] entity.
-#[derive(Component)]
-struct DevlogPromptSection;
 
 /// Effects can arrive while waiting for an issue. Only a loaded store accepts edits.
 #[derive(Default)]
@@ -194,7 +191,7 @@ impl Plugin for DevlogPlugin {
             Update,
             (
                 startup_load,
-                ensure_prompt_section,
+                attach_prompt,
                 release_devlog_starting,
                 ApplyDeferred,
             )
@@ -346,8 +343,7 @@ fn startup_load(
             return;
         }
     };
-    let state = loaded.as_ref().map(|loaded| &loaded.state);
-    let resume_state = state.filter(|state| {
+    let resume_state = loaded.as_ref().filter(|state| {
         store.observed.wip.is_some()
             || state
                 .runs
@@ -373,10 +369,10 @@ fn startup_load(
     if let Some(loaded) = loaded {
         info!(
             "devlog: loaded {} prior run(s) from {}",
-            loaded.state.runs.len(),
+            loaded.runs.len(),
             store.ref_name
         );
-        runtime.state = loaded.state;
+        runtime.state = loaded;
     }
     runtime.persistence = Persistence::Ready(store);
     if runtime.state.issue.is_none() {
@@ -386,18 +382,7 @@ fn startup_load(
         if !runtime.state.tasks.is_empty() {
             sync_session_plan(&mut commands, &runtime.state);
         }
-        attach_prompt(&agents, &mut runtime, &mut commands);
-    }
-}
-
-fn ensure_prompt_section(
-    agents: MainAgentQuery,
-    mut runtime: ResMut<DevlogRuntime>,
-    existing: Query<(), With<DevlogPromptSection>>,
-    mut commands: Commands,
-) {
-    if existing.is_empty() {
-        attach_prompt(&agents, &mut runtime, &mut commands);
+        attach_prompt(agents, runtime, commands);
     }
 }
 
@@ -426,9 +411,9 @@ fn release_devlog_starting(
 }
 
 fn attach_prompt(
-    agents: &MainAgentQuery,
-    runtime: &mut ResMut<DevlogRuntime>,
-    commands: &mut Commands,
+    agents: MainAgentQuery,
+    mut runtime: ResMut<DevlogRuntime>,
+    mut commands: Commands,
 ) {
     if runtime.prompt_attached
         || !runtime.persistence.active()
@@ -437,13 +422,12 @@ fn attach_prompt(
     {
         return;
     }
-    let Some(agent) = main_agent(agents) else {
+    let Some(agent) = main_agent(&agents) else {
         return;
     };
     let text = render_prompt_section(&runtime.state, &runtime.restore_status);
     commands.spawn((
         Name::new("prompt:devlog"),
-        DevlogPromptSection,
         PromptSection::new(PromptSection::ORDER_PROJECT, PROMPT_TAG, text),
         SectionOf(agent),
     ));
@@ -485,10 +469,7 @@ fn ingest_effect(
             let text = response
                 .choice
                 .iter()
-                .filter_map(|item| match item {
-                    AssistantContent::Text(t) => Some(t.text.as_str()),
-                    _ => None,
-                })
+                .filter_map(AssistantContent::as_text)
                 .collect::<Vec<_>>()
                 .join("\n");
             let trimmed = text.trim();
@@ -554,19 +535,15 @@ fn ingest_effect(
                     .published
                     .as_ref()
                     .and_then(|published| published.get::<ExitStatus>().ok().flatten());
-                let (exit_code, cmd_succeeded) = match exit_status {
-                    Some(ExitStatus::Exited(code)) => (Some(code), code == 0 && tool_succeeded),
-                    Some(_) => (None, false),
-                    None => (None, tool_succeeded),
-                };
                 let command = scrub_text(&command, secrets)
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
                 commands.push(CommandRecord {
                     command: render::truncate(&command, MAX_COMMAND_LEN),
-                    exit_code,
-                    succeeded: cmd_succeeded,
+                    exit_code: exit_status.as_ref().and_then(ExitStatus::code),
+                    succeeded: tool_succeeded
+                        && exit_status.as_ref().is_none_or(ExitStatus::success),
                 });
                 return;
             }
@@ -614,7 +591,6 @@ fn save_on_exit(
 
     let (outcome, summary, options) =
         resolve_run_outcome(reported.as_deref(), &exit_reason, runtime);
-    let snapshot = inspect_worktree(&launcher, &store.repo, store.remote.as_deref());
 
     let preserve_checkout = matches!(
         runtime.restore_status,
@@ -622,6 +598,8 @@ fn save_on_exit(
             | RestoreStatus::SkippedCheckout { .. }
             | RestoreStatus::WipConflict { .. }
     );
+    let snapshot = (!preserve_checkout)
+        .then(|| inspect_worktree(&launcher, &store.repo, store.remote.as_deref()));
     let (wip, wip_skipped_files) = if preserve_checkout {
         if outcome.should_capture_wip() && store.checkout_is_dirty(&launcher).unwrap_or(true) {
             handoff_failure(
@@ -653,7 +631,7 @@ fn save_on_exit(
     if runtime.state.issue.is_none() {
         runtime.state.issue = external.as_ref().and_then(|ext| ext.issue.clone());
     }
-    if !preserve_checkout {
+    if let Some(snapshot) = snapshot {
         runtime.state.branch = snapshot.branch;
         runtime.state.head = snapshot.head;
     }

@@ -42,7 +42,8 @@ pub use interactions_api::{DEEP_RESEARCH_MAX_PREVIEW_04_2026, DEEP_RESEARCH_PREV
 pub use model_listing::*;
 
 use crate::client::env::{self, EnvError};
-use crate::wire::Secret;
+use crate::wire::{Body, Secret};
+use serde_json::Value;
 
 /// Stable descriptor name for both Gemini surfaces, as records and
 /// telemetry spell it.
@@ -101,13 +102,17 @@ impl GeminiConfig {
         )
     }
 
+    fn get(&self, path: &str) -> Result<http::Request<Body>, http::Error> {
+        self.request(http::Method::GET, path).body(Body::empty())
+    }
+
     /// A JSON `POST` of `body` to `path` under the API root, as
     /// [`request`](Self::request) builds it.
     pub(crate) fn post_json(
         &self,
         path: &str,
-        body: crate::wire::Body,
-    ) -> Result<http::Request<crate::wire::Body>, crate::error::EncodeError> {
+        body: Body,
+    ) -> Result<http::Request<Body>, crate::error::EncodeError> {
         Ok(self
             .request(http::Method::POST, path)
             .header(http::header::CONTENT_TYPE, "application/json")
@@ -118,15 +123,23 @@ impl GeminiConfig {
     pub(crate) const API_KEY_HEADER: &'static str = "x-goog-api-key";
 }
 
-/// Merges a request's `additional_params` over `body`: objects deep merge,
-/// and any other value replaces the body.
-fn apply_params(body: &mut serde_json::Value, params: Option<serde_json::Value>) {
-    match (body, params) {
-        (serde_json::Value::Object(body), Some(serde_json::Value::Object(params))) => {
-            crate::json_utils::deep_merge(body, params);
+/// Take a string from a consumed reply, treating ill-typed fields as absent.
+fn take_string(value: &mut Value, key: &str) -> Option<String> {
+    match value.get_mut(key)? {
+        Value::String(text) => Some(std::mem::take(text)),
+        _ => None,
+    }
+}
+
+/// Percent-encode the cursor as a single query value on either listing endpoint.
+fn page_path(path: &str, size: usize, token: Option<&str>) -> String {
+    let size = size.to_string();
+    let page = ("pageSize", size.as_str());
+    match token {
+        Some(token) => {
+            crate::providers::internal::with_query_pairs(path, &[page, ("pageToken", token)])
         }
-        (body, Some(params)) => *body = params,
-        (_, None) => {}
+        None => crate::providers::internal::with_query_pairs(path, &[page]),
     }
 }
 

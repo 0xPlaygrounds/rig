@@ -48,10 +48,14 @@ pub(crate) enum Family {
 
 /// `model`'s family, matched in any case; `minimax-m3.1` wins over `minimax-m3`.
 pub(crate) fn family(model: &str) -> Family {
-    let model = model.to_ascii_lowercase();
-    match model.as_str() {
-        id if id.starts_with("minimax-m3.1") => Family::M31Flash,
-        id if id.starts_with("minimax-m3") => Family::M3,
+    match model.split_at_checked(MINIMAX_M3.len()) {
+        Some((id, suffix)) if id.eq_ignore_ascii_case(MINIMAX_M3) => {
+            if suffix.starts_with(".1") {
+                Family::M31Flash
+            } else {
+                Family::M3
+            }
+        }
         _ => Family::Other,
     }
 }

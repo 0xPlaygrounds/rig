@@ -103,18 +103,26 @@ pub(crate) struct ContextSnapshot {
     pub window: Option<u32>,
 }
 
-/// One piece of a prompt.
-#[derive(Debug, Clone, PartialEq)]
+/// One piece of a prompt. Serialized as a content block for ACP and MCP.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub(crate) enum Part {
     /// Text.
-    Text(String),
+    Text { text: String },
     /// An image, base-64 encoded.
     Image {
         /// Its MIME type.
+        #[serde(rename = "mimeType")]
         media_type: String,
         /// Its bytes in base 64.
         data: String,
     },
+}
+
+impl Part {
+    pub(crate) fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
 }
 
 /// Inline prompt formats share text blocks but differ in their image envelopes.
@@ -122,18 +130,10 @@ pub(crate) fn blocks(parts: &[Part], image: impl Fn(&str, &str) -> Value) -> Vec
     parts
         .iter()
         .map(|part| match part {
-            Part::Text(text) => json!({"type":"text", "text":text}),
+            Part::Text { .. } => json!(part),
             Part::Image { media_type, data } => image(media_type, data),
         })
         .collect()
-}
-
-/// Both ACP prompts and MCP tool results carry MCP content blocks.
-pub(crate) fn mcp_blocks(parts: &[Part]) -> Vec<Value> {
-    blocks(
-        parts,
-        |mime, data| json!({"type":"image", "mimeType":mime, "data":data}),
-    )
 }
 
 /// One prompt sent to a running harness, with its requested reasoning effort.
@@ -166,7 +166,7 @@ impl Outcome {
     /// A failed call that says `why`.
     pub(crate) fn error(why: impl Into<String>) -> Self {
         Self {
-            content: vec![Part::Text(why.into())],
+            content: vec![Part::text(why)],
             is_error: true,
         }
     }
@@ -300,15 +300,10 @@ pub(crate) fn parse_reasoning_levels(
 
 /// Parses a lower-case reasoning effort wire word into [`Effort`].
 pub(crate) fn parse_effort(word: &str) -> Option<Effort> {
-    match word {
-        "minimal" => Some(Effort::Minimal),
-        "low" => Some(Effort::Low),
-        "medium" => Some(Effort::Medium),
-        "high" => Some(Effort::High),
-        "xhigh" => Some(Effort::XHigh),
-        "max" => Some(Effort::Max),
-        _ => None,
-    }
+    use Effort::{High, Low, Max, Medium, Minimal, XHigh};
+    [Minimal, Low, Medium, High, XHigh, Max]
+        .into_iter()
+        .find(|effort| effort.as_str() == word)
 }
 
 /// Maps `effort` to a harness wire string, clamping `Minimal` to `"low"` and,
@@ -334,24 +329,28 @@ pub(crate) fn sum_io(input: Option<u64>, output: Option<u64>) -> Option<u64> {
 /// With `cache_apart` its input counter leaves out the tokens read from and
 /// written to the cache, which Rig's holds. `None` when it reports none.
 pub(crate) fn parse_usage(counted: &Value, cache_apart: bool) -> Option<Usage> {
-    let count = |names: &[&str]| {
-        let named = |name| counted.get(name).and_then(Value::as_u64);
-        names.iter().find_map(named)
-    };
+    let count = |names: &[&str]| names.iter().find_map(|name| counted.get(*name)?.as_u64());
     let mut usage = Usage::new();
     usage.input_tokens = count(&["inputTokens", "input_tokens"]);
     usage.output_tokens = count(&["outputTokens", "output_tokens"]);
-    let read = ["cachedReadTokens", "cacheReadTokens", "cachedInputTokens"];
-    usage.cached_input_tokens = count(&read).or_else(|| count(&["cache_read_input_tokens"]));
-    let written = [
+    usage.cached_input_tokens = count(&[
+        "cachedReadTokens",
+        "cacheReadTokens",
+        "cachedInputTokens",
+        "cache_read_input_tokens",
+    ]);
+    usage.cache_creation_input_tokens = count(&[
         "cachedWriteTokens",
         "cacheCreationTokens",
         "cacheWriteInputTokens",
-    ];
-    usage.cache_creation_input_tokens =
-        count(&written).or_else(|| count(&["cache_creation_input_tokens"]));
-    let thought = ["thoughtTokens", "reasoningTokens", "reasoningOutputTokens"];
-    usage.reasoning_tokens = count(&thought).or_else(|| count(&["reasoning_tokens"]));
+        "cache_creation_input_tokens",
+    ]);
+    usage.reasoning_tokens = count(&[
+        "thoughtTokens",
+        "reasoningTokens",
+        "reasoningOutputTokens",
+        "reasoning_tokens",
+    ]);
     usage.total_tokens = count(&["totalTokens", "total_tokens"]);
     let usage = normalized(usage, cache_apart);
     usage.is_reported().then_some(usage)
@@ -636,6 +635,16 @@ pub(crate) fn signed_out(why: impl Into<String>) -> ErrorReport {
     failure(why).with_code("authentication_error")
 }
 
+/// Prompt stop reasons shared by Claude Code and ACP after cancellation
+/// has been handled by the protocol.
+pub(crate) fn stop_reason(reason: Option<&str>) -> Result<FinishReason, ErrorReport> {
+    match reason {
+        Some("max_tokens") => Ok(FinishReason::Length),
+        Some("refusal") => Err(refusal()),
+        _ => Ok(FinishReason::Stop),
+    }
+}
+
 /// The model's refusal to answer the prompt.
 pub(crate) fn refusal() -> ErrorReport {
     failure("the model refused to answer").refused()
@@ -759,7 +768,7 @@ const STDERR_DRAIN: Duration = Duration::from_millis(100);
 /// The end of what a program wrote to stderr so far.
 struct Stderr {
     tail: Arc<Mutex<String>>,
-    done: watch::Receiver<bool>,
+    done: tokio::task::JoinHandle<()>,
 }
 
 impl Stderr {
@@ -767,9 +776,8 @@ impl Stderr {
     /// lines, so the program never blocks on a full pipe.
     fn follow(stderr: tokio::process::ChildStderr) -> Self {
         let tail = Arc::new(Mutex::new(String::new()));
-        let (done_tx, done) = watch::channel(false);
         let shared = tail.clone();
-        tokio::spawn(async move {
+        let done = tokio::spawn(async move {
             let mut lines = LossyLines::new(stderr);
             while let Some(line) = lines.next_line().await {
                 let mut tail = lock(&shared);
@@ -778,16 +786,14 @@ impl Stderr {
                 let cut = tail.ceil_char_boundary(tail.len().saturating_sub(KEPT));
                 tail.drain(..cut);
             }
-            let _ = done_tx.send(true);
         });
         Self { tail, done }
     }
 
     /// `what`, followed by what the program last said, if anything. Waits
     /// briefly for the stderr pipe to drain when the child just exited.
-    async fn explain(&self, what: &str) -> String {
-        let mut done = self.done.clone();
-        let _ = tokio::time::timeout(STDERR_DRAIN, done.wait_for(|finished| *finished)).await;
+    async fn explain(self, what: &str) -> String {
+        let _ = tokio::time::timeout(STDERR_DRAIN, self.done).await;
         let tail = lock(&self.tail);
         match tail.trim() {
             "" => what.to_owned(),

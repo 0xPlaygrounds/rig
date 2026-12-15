@@ -212,16 +212,14 @@ impl Transport<GenerateContent> for VertexAi {
                     .send()
                     .await
                 {
-                    Ok(stream) => Ok(Opened::new(futures::stream::unfold(
-                        Some(stream),
-                        |chunks| async move {
-                            let mut chunks = chunks?;
-                            let chunk = match chunks.next().await? {
-                                Ok(response) => rest_chunk(&response),
-                                Err(error) => Err(rpc_error(&error)),
+                    Ok(stream) => Ok(Opened::new(futures::stream::try_unfold(
+                        stream,
+                        |mut chunks| async move {
+                            let Some(response) = chunks.next().await else {
+                                return Ok(None);
                             };
-                            let rest = chunk.is_ok().then_some(chunks);
-                            Some((chunk, rest))
+                            let response = response.map_err(|error| rpc_error(&error))?;
+                            Ok(Some((rest_chunk(&response)?, chunks)))
                         },
                     ))),
                     Err(error) => Ok(Opened::failed(rpc_error(&error))),

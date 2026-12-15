@@ -133,10 +133,8 @@ impl ProjectedIndex for QdrantVectorStore {
             .into_iter()
             .map(|point| {
                 let id = stringify_id(point.id.ok_or_else(missing_point_id)?)?;
-                P::project(point.score as f64, id, || {
-                    Ok(rig_core::json_utils::from_value(&serde_json::to_value(
-                        point.payload,
-                    )?)?)
+                P::project_json(point.score as f64, id, || {
+                    Ok(serde_json::to_value(point.payload)?)
                 })
             })
             .collect()

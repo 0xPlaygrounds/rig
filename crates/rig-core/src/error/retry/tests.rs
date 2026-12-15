@@ -156,6 +156,30 @@ fn scrubbing_keeps_hint_precedence_and_only_persists_the_verdict() -> anyhow::Re
 }
 
 #[test]
+fn driver_and_report_choose_the_same_delay() {
+    use crate::{ProviderError, driver::RetryPolicy};
+
+    let mut relay = report("try again in 2s");
+    let message = ProviderError::Relayed(Box::new(relay.clone()));
+    relay.provider_response = Some(ProviderResponseError::without_status("no wait"));
+    let policy = RetryPolicy::new(2);
+    let now = UNIX_EPOCH + Duration::from_secs(784_111_770);
+    for error in [
+        message,
+        ProviderError::Relayed(Box::new(relay)),
+        ProviderError::Response("try again in 6m0s".into()),
+        ProviderError::from_http_response(http::StatusCode::TOO_MANY_REQUESTS, "try again in 3s"),
+    ] {
+        let report = error.report();
+        assert_eq!(error.retry_after(now), report.retry_after(now));
+        assert_eq!(
+            policy.delay_for(&error, 1, now),
+            policy.delay_for_report(&report, 1, now)
+        );
+    }
+}
+
+#[test]
 fn a_retry_after_date_names_the_wait() {
     let mut headers = http::HeaderMap::new();
     headers.insert(

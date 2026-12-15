@@ -89,6 +89,29 @@ fn documents_are_sent_as_cohere_documents() {
     );
 }
 
+#[test]
+fn document_text_wins_its_sorted_slot_over_metadata() {
+    let document = Document {
+        id: String::new(),
+        text: "body".to_owned(),
+        additional_props: HashMap::from([
+            ("z".to_owned(), "last".to_owned()),
+            ("text".to_owned(), "shadow".to_owned()),
+            ("a".to_owned(), "first".to_owned()),
+        ]),
+    };
+    let request = CompletionRequest::new("read this").documents([document]);
+    let (_, body) = sent(&native(), request, Mode::Unary);
+    let data = body.pointer("/documents/0/data").expect("document data");
+    let keys = data
+        .as_object()
+        .expect("metadata")
+        .keys()
+        .map(String::as_str);
+    assert!(keys.eq(["a", "text", "z"]));
+    assert_eq!(data.str("text"), Some("body"));
+}
+
 /// The native wire sends a request's documents as Cohere `documents`, and
 /// the Compatibility wire sends them as text in the history.
 #[test]

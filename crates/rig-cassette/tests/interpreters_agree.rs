@@ -222,14 +222,8 @@ async fn hand_interpreter(case: &Case) -> (String, Vec<(Value, Value)>) {
                     .await
                     .expect("never hangs")
                     .expect("the model");
-                run.model_response(ModelTurn::new(
-                    response.head(),
-                    response.choice,
-                    response.usage,
-                    policy,
-                    response.raw,
-                ))
-                .expect("a model turn");
+                run.model_response(ModelTurn::from_response(response, policy))
+                    .expect("a model turn");
             }
             AgentRunStep::CallTools { calls } => {
                 for call in calls {

@@ -305,7 +305,7 @@ fn a_streams_cut_last_event_still_reaches_the_ledger() {
     .expect("a creating request");
     ledger.push(b"data: {\"type\":\"response.in_progress\"}\n\n");
     ledger.push(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut\"}}");
-    ledger.finish(&[]);
+    ledger.finish(|| panic!("a framed reply should not join the whole body"));
 
     let outstanding = outstanding(&dir.path().join(LEDGER_FILE));
     assert_eq!(outstanding.len(), 1);
@@ -341,7 +341,7 @@ fn a_json_lines_record_reaches_the_ledger_as_it_arrives() {
     let outstanding = outstanding(&dir.path().join(LEDGER_FILE));
     assert_eq!(outstanding.len(), 1);
     assert_eq!(outstanding[0].id, "resp_line");
-    ledger.finish(&[]);
+    ledger.finish(|| panic!("a framed reply should not join the whole body"));
 }
 
 #[test]

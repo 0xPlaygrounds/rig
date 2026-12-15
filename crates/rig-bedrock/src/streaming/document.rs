@@ -29,7 +29,7 @@ impl Open {
     /// The block a `contentBlockStart` opens.
     fn started(kind: &str, body: &Value) -> Self {
         if kind == "toolUse" {
-            return Self::call(body);
+            return Self::call(body, String::new());
         }
         let fields = body.as_object().cloned().unwrap_or_default();
         match kind {

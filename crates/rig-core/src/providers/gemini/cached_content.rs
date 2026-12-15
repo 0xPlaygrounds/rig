@@ -24,16 +24,13 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 
-use super::completion::{content, text_part};
+use super::completion::{CACHE_PREFIX, content, text_part};
 
 use crate::error::EncodeError;
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
 use crate::operation::Whole;
-use crate::providers::internal::{
-    wire::{classify_or, classify_untyped_line},
-    with_query_pairs,
-};
+use crate::providers::internal::wire::{classify_or, classify_untyped_line};
 use crate::wire::{
     Body, Call, Decoder, Descriptor, Encoded, Flow, Framing, Free, Mode, Operation, Out, Wire,
     WireEvent, WireFrame,
@@ -357,20 +354,6 @@ impl CachedContents {
         self.page_size = page_size;
         self
     }
-
-    /// Build a listing request, optionally continuing after `page_token`.
-    /// Percent-encoding preserves the cursor and prevents query injection.
-    fn list_request(&self, page_token: Option<&str>) -> Result<http::Request<Body>, http::Error> {
-        let page_size = self.page_size.to_string();
-        let mut pairs = vec![("pageSize", page_size.as_str())];
-        if let Some(token) = page_token {
-            pairs.push(("pageToken", token));
-        }
-        let path = with_query_pairs(CACHED_CONTENTS_PATH, &pairs);
-        self.provider
-            .request(http::Method::GET, &path)
-            .body(Body::empty())
-    }
 }
 
 /// Set `name`, a `cachedContents/<id>` handle, as the prefix `body` reads.
@@ -399,17 +382,15 @@ pub fn with_cached_content(
              one way or the other"
         ));
     }
-    let conflicts: Vec<&str> = [
-        (
-            &super::completion::SYSTEM_INSTRUCTION[..],
-            "a system instruction (preamble)",
-        ),
-        (&["tools"][..], "tools"),
-        (&super::completion::TOOL_CONFIG[..], "a tool choice"),
-    ]
-    .into_iter()
-    .filter_map(|(spellings, what)| super::completion::present(body, spellings).map(|_| what))
-    .collect();
+    let conflicts: Vec<_> = CACHE_PREFIX
+        .into_iter()
+        .filter_map(|(spellings, what)| {
+            spellings
+                .iter()
+                .any(|key| body.get(*key).is_some_and(|value| !value.is_null()))
+                .then_some(what)
+        })
+        .collect();
     if conflicts.is_empty() {
         body.insert("cachedContent".to_owned(), Value::String(name.to_owned()));
         return Ok(());
@@ -452,21 +433,17 @@ impl Wire for CachedContents {
     /// A handle is validated by `resource_path` before anything is built,
     /// and an empty cache is refused before it bills.
     fn encode(&self, request: CachedContentRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
-        let empty = |method, name: &str| -> Result<_, EncodeError> {
-            Ok(self
-                .provider
-                .request(method, &resource_path(name)?)
-                .body(Body::empty())?)
-        };
         let request = match request {
             CachedContentRequest::Create(new) => {
                 new.validate()?;
                 self.provider
                     .post_json(CACHED_CONTENTS_PATH, Body::Bytes(serde_json::to_vec(&new)?))?
             }
-            CachedContentRequest::Get(name) => empty(http::Method::GET, &name)?,
+            CachedContentRequest::Get(name) => self.provider.get(&resource_path(&name)?)?,
             CachedContentRequest::List { page_token } => {
-                self.list_request(page_token.as_deref())?
+                let path =
+                    super::page_path(CACHED_CONTENTS_PATH, self.page_size, page_token.as_deref());
+                self.provider.get(&path)?
             }
             CachedContentRequest::UpdateExpiry { name, expiry } => {
                 let (patch, mask) = expiry_patch(expiry)?;
@@ -477,7 +454,10 @@ impl Wire for CachedContents {
                     .header(http::header::CONTENT_TYPE, "application/json")
                     .body(Body::Bytes(patch))?
             }
-            CachedContentRequest::Delete(name) => empty(http::Method::DELETE, &name)?,
+            CachedContentRequest::Delete(name) => self
+                .provider
+                .request(http::Method::DELETE, &resource_path(&name)?)
+                .body(Body::empty())?,
         };
         Ok(Encoded::new(request, Framing::Whole))
     }

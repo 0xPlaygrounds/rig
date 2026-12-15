@@ -362,6 +362,21 @@ fn a_loose_ambiguous_match_is_not_sent_to_replace_all() {
     );
 }
 
+#[test]
+fn ambiguity_lists_a_prefix_but_counts_every_place() {
+    for (text, old, lines) in [
+        ("λλ\n".repeat(6), "λ", "1, 1, 2, 2, 3, 3, 4, 4"),
+        ("λ \n".repeat(12), "λ\n", "1, 2, 3, 4, 5, 6, 7, 8"),
+    ] {
+        let result = apply("a.txt", &text, &[Replacement::new(old, "y")]);
+        let message = format!("matches 12 places, starting at lines {lines} and 4 more;");
+        assert!(result.is_err_and(|error| error.to_string().contains(&message)));
+    }
+    let all = Replacement::new("λλ", "a").all();
+    let edited = apply("a.txt", "λλλλλ", &[all]);
+    assert!(edited.is_ok_and(|change| change.replaced == 2 && change.text == "aaλ"));
+}
+
 /// The closest text to an `old_text` not found marks a line it cut, so it
 /// is not copied as if whole.
 #[test]

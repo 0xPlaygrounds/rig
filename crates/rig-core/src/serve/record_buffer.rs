@@ -54,6 +54,7 @@ struct Slot {
     kind: EffectKind,
     origin: DispatchContext,
     outcome: Option<Result<Answered, ErrorReport>>,
+    events_at_resolution: usize,
     events: Option<Vec<Item<StreamEvent>>>,
     stream_origin: Option<crate::message::Origin>,
     tool_output: Option<ToolResultContext>,
@@ -71,11 +72,19 @@ impl Slot {
     /// The record, once the dispatch resolved.
     fn into_record(self) -> Option<EffectRecord> {
         let outcome = self.outcome?;
+        let events = self
+            .events
+            .and_then(|items| StreamRecord::from_items(items).ok());
+        let items_after_done = match (&events, &outcome) {
+            (Some(items), Ok(Answered::Completion(_))) => {
+                std::num::NonZeroUsize::new(items.len() - self.events_at_resolution)
+            }
+            _ => None,
+        };
         Some(EffectRecord {
             published: self.tool_output,
-            events: self
-                .events
-                .and_then(|items| StreamRecord::from_items(items).ok()),
+            events,
+            items_after_done,
             stream_origin: self.stream_origin,
             parent: self.origin.parent,
             scope: self.origin.scope,
@@ -219,6 +228,7 @@ impl Recorder for RecordBuffer {
             kind,
             origin,
             outcome: None,
+            events_at_resolution: 0,
             events,
             stream_origin: None,
             tool_output: None,
@@ -269,6 +279,7 @@ impl Recorder for RecordBuffer {
     fn resolve(&self, id: EffectId, outcome: Result<Answered, ErrorReport>) {
         let finished_ms = self.now();
         if let Some(slot) = Slot::latest(&mut self.slots(), id, |_| true) {
+            slot.events_at_resolution = slot.events.as_ref().map_or(0, Vec::len);
             slot.outcome = Some(outcome);
             slot.finished_ms = finished_ms;
         }

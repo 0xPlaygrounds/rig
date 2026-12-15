@@ -27,14 +27,10 @@ impl CacheBook {
     {
         let mut survived = 0;
         for lease in self.leases() {
-            let alive = match caches.get(&lease.name).await {
-                Ok(resource) => resource
-                    .display_name
-                    .as_deref()
-                    .is_some_and(|name| name.ends_with(short_digest(&lease.digest))),
-                Err(_) => false,
-            };
-            if alive {
+            if let Ok(resource) = caches.get(&lease.name).await
+                && let Some(name) = resource.display_name
+                && name.ends_with(short_digest(&lease.digest))
+            {
                 survived += 1;
             } else {
                 self.lost(&lease);
@@ -109,7 +105,6 @@ impl<T> Model<GenerateContent, T> {
 fn model_of(path: &str) -> Option<&str> {
     let rest = path.split("/models/").nth(1)?;
     let (model, verb) = rest.split_once(':')?;
-    let verb = verb.split('?').next()?;
     matches!(verb, "generateContent" | "streamGenerateContent").then_some(model)
 }
 
@@ -301,14 +296,13 @@ where
     fn send(&self, payload: Encoded, exchange: Exchange) -> Opening<WireFrame> {
         let this = self.clone();
         Opening::new(async move {
-            let Some(model) = model_of(payload.request.uri().path()) else {
-                return this.inner.send(payload, exchange).await;
-            };
-            let parsed = match payload.request.body() {
-                Body::Bytes(bytes) => parse(bytes),
-                Body::Multipart(_) => None,
-            };
-            let Some(parsed) = parsed.filter(|p| !p.has_cached_content) else {
+            let (model, parsed) = if let Some(model) = model_of(payload.request.uri().path())
+                && let Body::Bytes(bytes) = payload.request.body()
+                && let Some(parsed) = parse(bytes)
+                && !parsed.has_cached_content
+            {
+                (model, parsed)
+            } else {
                 return this.inner.send(payload, exchange).await;
             };
 

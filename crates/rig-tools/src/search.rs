@@ -220,19 +220,14 @@ impl Tool for Search {
         mut args: SearchArgs,
     ) -> Result<String, ToolExecutionError> {
         let path = args.path.as_deref().unwrap_or(".");
-        self.root.place(path)?;
-        let joined = self.root.workspace.join(
-            self.root.base.as_deref().unwrap_or(Path::new("")),
-            Path::new(path),
-        );
+        let (workspace, _) = self.root.plan(path)?;
         let given = Path::new(path);
-        let base = (given.is_relative() && !given.starts_with("~"))
-            .then(|| self.root.base.clone())
-            .flatten();
+        let base = self.root.base.as_deref();
+        let joined = workspace.join(base.unwrap_or(Path::new("")), given);
+        let base = base.filter(|_| given.is_relative() && !given.starts_with("~"));
         args.path = Some(joined.to_string_lossy().into_owned());
-        let workspace = self.root.workspace.clone();
         let mut found = blocking(move || find(&*workspace, &args)).await?;
-        if let Some(base) = &base {
+        if let Some(base) = base {
             let paths = found.hits.iter_mut().map(|hit| &mut hit.path);
             let unread = found.unread.iter_mut().map(|unread| &mut unread.path);
             for path in paths.chain(&mut found.names).chain(unread) {
@@ -240,7 +235,7 @@ impl Tool for Search {
                 if let Ok(below) = path.strip_prefix(base)
                     && !below.as_os_str().is_empty()
                 {
-                    *path = shown(below);
+                    *path = shown(below).into_owned();
                 }
             }
         }
@@ -257,19 +252,14 @@ impl Tool for Search {
 /// [`MAX_MATCHES`] or [`MAX_FILES`], a line counting the files it
 /// skipped, and a last line naming the paths it could not read.
 pub fn render(found: &Found) -> String {
-    let (mut lines, stop): (Vec<String>, _) = match found.names.is_empty() {
-        true => (
-            found.hits.iter().map(Hit::to_string).collect(),
-            format!("[stopped at {MAX_MATCHES} matches]"),
-        ),
-        false => (
-            found
-                .names
-                .iter()
-                .map(|name| name.display().to_string())
-                .collect(),
-            format!("[stopped at {MAX_FILES} files; narrow the search with path or glob]"),
-        ),
+    let mut lines: Vec<String> = if found.names.is_empty() {
+        found.hits.iter().map(Hit::to_string).collect()
+    } else {
+        found
+            .names
+            .iter()
+            .map(|name| name.display().to_string())
+            .collect()
     };
     if lines.is_empty() && found.unread.is_empty() && found.skipped == 0 {
         return "No matches.".to_owned();
@@ -278,17 +268,17 @@ pub fn render(found: &Found) -> String {
         lines.push("No matches in the files read.".to_owned());
     }
     if found.stopped {
-        lines.push(stop);
+        lines.push(if found.names.is_empty() {
+            format!("[stopped at {MAX_MATCHES} matches]")
+        } else {
+            format!("[stopped at {MAX_FILES} files; narrow the search with path or glob]")
+        });
     }
     if found.skipped > 0 {
         let (files, mb) = (found.skipped, MAX_FILE_BYTES / 1024 / 1024);
-        let files = if files == 1 {
-            "1 file".to_owned()
-        } else {
-            format!("{files} files")
-        };
+        let noun = if files == 1 { "file" } else { "files" };
         lines.push(format!(
-            "[skipped {files}: larger than {mb} MB, not a regular file, or not text; `shell` with \
+            "[skipped {files} {noun}: larger than {mb} MB, not a regular file, or not text; `shell` with \
              `grep -a` searches them]"
         ));
     }

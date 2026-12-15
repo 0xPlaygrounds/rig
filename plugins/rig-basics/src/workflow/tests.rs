@@ -329,6 +329,18 @@ fn reports_are_not_transferable_even_when_scripts_use_identical_roles() {
 }
 
 #[test]
+fn a_valid_report_still_needs_a_nonblank_public_handle() {
+    for handle in ["", "  "] {
+        let text = json!({"review_desk": "complete", "text": "found"}).to_string();
+        let receipt = json!({"handle": handle, "text": text}).to_string();
+        assert!(matches!(
+            live::decode("witness".into(), &receipt),
+            Err(JoinError::InvalidReport)
+        ));
+    }
+}
+
+#[test]
 fn arbitrary_status_json_is_not_a_live_or_probe_report() {
     for text in [
         r#"{"status":"complete","text":"assertion"}"#,
@@ -337,7 +349,7 @@ fn arbitrary_status_json_is_not_a_live_or_probe_report() {
     ] {
         let receipt = json!({"handle": "request", "text": text}).to_string();
         assert!(matches!(
-            live::decode(&receipt),
+            live::decode("witness".into(), &receipt),
             Err(JoinError::InvalidReport)
         ));
         let case = Example {

@@ -155,9 +155,9 @@ fn drained(
     mut body: ResponseBody,
     framed: bool,
 ) -> impl futures::Stream<Item = Result<Bytes, Error>> {
-    let (sender, receiver) = mpsc::channel(16);
+    let (sender, mut receiver) = mpsc::channel(16);
     tokio::spawn(async move {
-        let mut held: Option<Bytes> = None;
+        let mut held = None;
         let mut client_gone = false;
         loop {
             let item = if framed {
@@ -168,36 +168,25 @@ fn drained(
             } else {
                 body.next().await
             };
+            // A read, including EOF or an error, releases the previous chunk.
+            if let Some(previous) = held.take()
+                && !client_gone
+            {
+                client_gone = sender.send(Ok(previous)).await.is_err();
+            }
             match item {
-                None => break,
-                Some(Ok(chunk)) if framed => {
-                    if sender.send(Ok(chunk)).await.is_err() {
+                Some(Ok(chunk)) if !framed => held = Some(chunk),
+                Some(item) => {
+                    let failed = item.is_err();
+                    if sender.send(item).await.is_err() || failed {
                         return;
                     }
                 }
-                Some(Ok(chunk)) => {
-                    if let Some(previous) = held.replace(chunk)
-                        && !client_gone
-                    {
-                        client_gone = sender.send(Ok(previous)).await.is_err();
-                    }
-                }
-                Some(Err(error)) => {
-                    if let Some(previous) = held.take() {
-                        let _ = sender.send(Ok(previous)).await;
-                    }
-                    let _ = sender.send(Err(error)).await;
-                    return;
-                }
+                None => return,
             }
         }
-        if let Some(last) = held {
-            let _ = sender.send(Ok(last)).await;
-        }
     });
-    stream::unfold(receiver, |mut receiver| async move {
-        receiver.recv().await.map(|item| (item, receiver))
-    })
+    stream::poll_fn(move |cx| receiver.poll_recv(cx))
 }
 
 fn failure(message: String) -> Response {
@@ -246,19 +235,15 @@ impl HttpClientExt for ReadWhole {
                 return Ok(response);
             }
             let (parts, mut body) = response.into_parts();
-            let (mut read, mut failure) = (Vec::new(), None);
-            while let Some(chunk) = body.next().await {
-                match chunk {
-                    Ok(chunk) => read.extend_from_slice(&chunk),
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
+            let mut read = Vec::new();
+            let body = loop {
+                match body.next().await {
+                    Some(Ok(chunk)) => read.extend_from_slice(&chunk),
+                    Some(Err(error)) => {
+                        break ResponseBody::stream(stream::iter([Ok(read.into()), Err(error)]));
                     }
+                    None => break ResponseBody::Complete(read.into()),
                 }
-            }
-            let body = match failure {
-                Some(error) => ResponseBody::stream(stream::iter([Ok(read.into()), Err(error)])),
-                None => ResponseBody::Complete(read.into()),
             };
             Ok(http_client::Response::from_parts(parts, body))
         }

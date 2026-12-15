@@ -1385,7 +1385,7 @@ fn start(
         let agent = item.agent.map(|agent| agent.0);
         let caller = agent.and_then(|agent| agents.get(agent).ok());
         let scope = caller.map(|id| id.0.as_str()).unwrap_or_default();
-        let origin = DispatchContext {
+        let origin = || DispatchContext {
             parent: effect.parent,
             scope: caller.map(|id| Arc::from(id.0.as_str())),
             purpose: effect.purpose.clone(),
@@ -1411,7 +1411,7 @@ fn start(
             let consume = move |reply| stream_reply(reply, sender, wake_up);
             let handler = connection.handler.0.clone();
             let cancel = CallCancel::new(Some(&wake));
-            let work = effects.run(effect.id, origin, handler, kind, cancel.token(), consume);
+            let work = effects.run(effect.id, origin(), handler, kind, cancel.token(), consume);
             let running = Running::finishing(model_pool(), &wake, work.instrument(span), answer);
             started.try_remove::<Adapted>().try_insert((
                 Started { at },
@@ -1466,13 +1466,12 @@ fn start(
             other => info_span!("effect", kind = other.name()),
         };
         let cancel = CallCancel::new(Some(&wake));
-        let token = cancel.token();
         let work = effects.run(
             effect.id,
-            origin,
+            origin(),
             handler.0,
             kind,
-            token,
+            cancel.token(),
             Reply::into_outcome,
         );
         let running = Running::finishing(effect_pool(), &wake, work.instrument(span), answer);
@@ -1556,13 +1555,10 @@ fn settle(
         .collect();
     settling.sort_unstable();
     for (_, entity) in settling {
-        let superseded = world.get::<SupersededBy>(entity).is_some();
-        settle_now(
-            world,
-            entity,
-            superseded.then_some(Disposition::Superseded),
-            None,
-        );
+        let disposition = world
+            .get::<SupersededBy>(entity)
+            .map(|_| Disposition::Superseded);
+        settle_now(world, entity, disposition, None);
     }
     record_nested(world, live);
 }
@@ -1641,10 +1637,7 @@ pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str, reason: Cance
 /// Writes the resolved records that belong to no unsettled effect: the
 /// dispatches nested in handlers.
 fn record_nested(world: &mut World, live: &mut QueryState<&Effect, Without<Settled>>) {
-    let Some(buffer) = world
-        .get_resource::<Effects>()
-        .map(|effects| effects.buffer().clone())
-    else {
+    let Some(buffer) = world.get_resource::<Effects>().map(Effects::buffer) else {
         return;
     };
     if buffer.resolved() == 0 {

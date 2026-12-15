@@ -204,6 +204,24 @@ mod middleware {
     }
 
     #[test]
+    fn extending_a_stack_leaves_clones_and_pending_sends_alone() {
+        let inner = RecordingHttpClient::new("ok");
+        let original = DynHttpClient::new(inner.clone()).with_middleware(Tagger {
+            tag: "a",
+            log: Arc::default(),
+        });
+        let pending = original.send(request("before"));
+        let extended = original.clone().with_middleware(FailAt("headers"));
+        assert!(original.ptr_eq(&extended));
+        assert!(block_on(extended.send(request("blocked"))).is_err());
+        block_on(pending).expect("existing send");
+        block_on(original.send(request("after"))).expect("sibling send");
+        let sent = inner.requests();
+        let bodies = sent.iter().map(|req| req.body.as_ref());
+        assert!(bodies.eq([b"beforea".as_slice(), b"aftera".as_slice()]));
+    }
+
+    #[test]
     fn request_side_failure_aborts_before_sending() {
         let inner = RecordingHttpClient::new("ok");
         let erased = DynHttpClient::new(inner.clone()).with_middleware(FailAt("headers"));

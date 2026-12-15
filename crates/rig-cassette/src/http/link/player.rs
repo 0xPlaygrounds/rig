@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::{Dir, Entry, LinkRules, What, capture};
 use crate::http::{LinkEntry, LinkFault};
-use crate::scrub::{Scrubber, canonical_json};
+use crate::scrub::{Scrubber, canonical_json, decode_json};
 
 #[cfg(test)]
 thread_local!(pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
@@ -153,7 +153,7 @@ impl Player {
                     media: held,
                     ..
                 },
-            ) => match (json, canonical_json(&text)) {
+            ) => match (json, decode_json(&text).ok()) {
                 (Some(recorded), Some(sent)) => {
                     difference(recorded, &sent, String::new()).or_else(|| {
                         media.sort_by(|a, b| a.at.cmp(&b.at));
@@ -220,13 +220,16 @@ impl Player {
     }
 
     /// R4: the entries not played, `up` ones not matched and `down` ones not read.
-    pub(crate) fn unplayed(&self) -> Vec<LinkEntry> {
-        let played = |index: &usize| match self.tape.get(*index).map(|entry| entry.dir) {
-            Some(Dir::Up) => *index < self.sent,
-            _ => *index < self.taken,
-        };
-        let unplayed = (0..self.tape.len()).filter(|index| !played(index));
-        unplayed.map(|index| self.place(index)).collect()
+    pub(crate) fn unplayed(&self) -> impl Iterator<Item = LinkEntry> {
+        let unplayed = self
+            .tape
+            .iter()
+            .enumerate()
+            .filter(move |(index, entry)| match entry.dir {
+                Dir::Up => *index >= self.sent,
+                Dir::Down => *index >= self.taken,
+            });
+        unplayed.map(move |(index, _)| self.place(index))
     }
 }
 

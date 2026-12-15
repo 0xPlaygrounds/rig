@@ -200,10 +200,6 @@ impl<W: LiveWire, E> SessionTap<W, LiveEvent<E>> for LiveTap {
         }
     }
 
-    fn on_dial_failed(&mut self, error: &ProviderError) {
-        self.ended(Some(error));
-    }
-
     fn prepare_send(&mut self, lane: LiveLane, frame: &String) {
         self.pending_send = self.visible(frame).map(|(startup, command)| {
             let frame = frame.clone();

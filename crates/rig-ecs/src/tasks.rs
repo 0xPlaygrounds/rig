@@ -93,17 +93,10 @@ pub(crate) fn run_settle_frames(wake: Res<Wake>, mut left: Local<u32>) {
 /// kind of output, so no plugin registers a system for its own. Dropping
 /// it, or the entity, cancels the task; so does the app's exit.
 #[derive(Component)]
-pub struct Running(Work);
-
-/// What a [`Running`] waits for.
-enum Work {
-    /// One output, when the task finishes.
-    Task(Task<Box<dyn FnOnce(EntityWorldMut) + Send>>),
-    /// An output per item, as they come, until the task ends.
-    Stream {
-        items: Receiver<Box<dyn FnOnce(EntityWorldMut) + Send>>,
-        task: Task<()>,
-    },
+pub struct Running {
+    /// Queued items apply before removal, a terminal output after it.
+    items: Option<Receiver<Box<dyn FnOnce(EntityWorldMut) + Send>>>,
+    task: Task<Option<Box<dyn FnOnce(EntityWorldMut) + Send>>>,
 }
 
 /// Takes only the items already queued, so a busy producer cannot hold the frame.
@@ -175,11 +168,12 @@ impl Running {
                 wake.wake();
             }
             wake.wake();
+            None
         });
-        Self(Work::Stream {
-            items: received,
+        Self {
+            items: Some(received),
             task,
-        })
+        }
     }
 
     /// Spawns `work` on `pool`; `finish` puts its output on the entity.
@@ -190,42 +184,33 @@ impl Running {
         finish: fn(EntityWorldMut, T),
     ) -> Self {
         let wake = wake.clone();
-        Self(Work::Task(pool.spawn(async move {
+        let task = pool.spawn(async move {
             let output = work.await;
             wake.wake();
-            Box::new(move |entity: EntityWorldMut| finish(entity, output))
-                as Box<dyn FnOnce(EntityWorldMut) + Send>
-        })))
+            let insert = move |entity: EntityWorldMut| finish(entity, output);
+            Some(Box::new(insert) as Box<dyn FnOnce(EntityWorldMut) + Send>)
+        });
+        Self { items: None, task }
     }
 
     /// Whether it is a [`Running::stream`], a source that may never end,
     /// rather than work that finishes.
     pub fn is_stream(&self) -> bool {
-        matches!(self.0, Work::Stream { .. })
+        self.items.is_some()
     }
 
     /// Whether the task ended; its output, if any, is dropped, as are the
     /// items a stream sent so far, so a full channel never holds it back.
     fn ended(&mut self) -> bool {
-        match &mut self.0 {
-            Work::Task(task) => check_ready(task).is_some(),
-            Work::Stream { items, task } => {
-                arrived(items).for_each(drop);
-                check_ready(task).is_some()
-            }
+        if let Some(items) = &self.items {
+            arrived(items).for_each(drop);
         }
+        check_ready(&mut self.task).is_some()
     }
 
     /// Cancels the task, once awaited.
     pub(crate) async fn cancel(self) {
-        match self.0 {
-            Work::Task(task) => {
-                task.cancel().await;
-            }
-            Work::Stream { task, .. } => {
-                task.cancel().await;
-            }
-        }
+        self.task.cancel().await;
     }
 }
 
@@ -361,23 +346,20 @@ pub(crate) fn finish<F: QueryFilter>(
     mut commands: Commands,
 ) {
     for (entity, mut running) in &mut tasks {
-        match &mut running.bypass_change_detection().0 {
-            Work::Task(task) => {
-                if let Some(finish) = check_ready(task) {
-                    commands.entity(entity).remove::<Running>().queue(finish);
-                }
+        let running = running.bypass_change_detection();
+        // Check completion first so the final batch includes every send.
+        let ended = check_ready(&mut running.task);
+        if let Some(items) = &running.items {
+            let mut entity = commands.entity(entity);
+            for insert in arrived(items) {
+                entity.queue(insert);
             }
-            Work::Stream { items, task } => {
-                // Check completion first so the final batch includes every send.
-                let ended = check_ready(task).is_some();
-                let batch = arrived(items);
-                let mut entity = commands.entity(entity);
-                for insert in batch {
-                    entity.queue(insert);
-                }
-                if ended {
-                    entity.remove::<Running>();
-                }
+        }
+        if let Some(output) = ended {
+            let mut entity = commands.entity(entity);
+            entity.remove::<Running>();
+            if let Some(finish) = output {
+                entity.queue(finish);
             }
         }
     }

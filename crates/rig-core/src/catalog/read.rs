@@ -84,36 +84,28 @@ pub enum OverrideErrorKind {
 
 impl fmt::Display for OverrideError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let at = if self.path.is_empty() {
-            String::new()
-        } else {
-            format!("`{}`: ", self.path)
-        };
-        let hint = |suggestion: Option<&str>| {
-            suggestion.map_or_else(String::new, |close| format!("; did you mean `{close}`?"))
-        };
-        match &self.kind {
-            OverrideErrorKind::UnknownVendor { suggestion } => {
-                write!(f, "{at}unknown vendor{}", hint(*suggestion))
-            }
-            OverrideErrorKind::UnknownField { suggestion } => {
-                write!(f, "{at}unknown field{}", hint(*suggestion))
-            }
-            OverrideErrorKind::NewModel {
-                missing,
-                suggestion,
-            } => write!(
-                f,
-                "{at}not a listed model{}; to add it, set {}",
-                hint(suggestion.as_deref()),
-                missing
-                    .iter()
-                    .map(|key| format!("`{key}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            OverrideErrorKind::InvalidValue(message) => write!(f, "{at}{message}"),
+        if !self.path.is_empty() {
+            write!(f, "`{}`: ", self.path)?;
         }
+        let (issue, suggestion) = match &self.kind {
+            OverrideErrorKind::UnknownVendor { suggestion } => ("unknown vendor", *suggestion),
+            OverrideErrorKind::UnknownField { suggestion } => ("unknown field", *suggestion),
+            OverrideErrorKind::NewModel { suggestion, .. } => {
+                ("not a listed model", suggestion.as_deref())
+            }
+            OverrideErrorKind::InvalidValue(message) => return f.write_str(message),
+        };
+        f.write_str(issue)?;
+        if let Some(close) = suggestion {
+            write!(f, "; did you mean `{close}`?")?;
+        }
+        if let OverrideErrorKind::NewModel { missing, .. } = &self.kind {
+            f.write_str("; to add it, set ")?;
+            if !missing.is_empty() {
+                write!(f, "`{}`", missing.join("`, `"))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -159,14 +151,13 @@ impl Catalog {
     /// a value of the wrong type. Text that is not a JSON object is one
     /// error with an empty path.
     pub fn from_overrides(json: &str, base: &Catalog) -> Result<Catalog, OverrideErrors> {
-        let whole = |message: String| {
-            OverrideErrors(vec![OverrideError {
-                path: String::new(),
-                kind: OverrideErrorKind::InvalidValue(message),
-            }])
-        };
         let sections: IndexMap<String, &RawValue> =
-            serde_json::from_str(json).map_err(|error| whole(error.to_string()))?;
+            serde_json::from_str(json).map_err(|error| {
+                OverrideErrors(vec![OverrideError {
+                    path: String::new(),
+                    kind: invalid(error.to_string()),
+                }])
+            })?;
         let mut errors = OverrideErrors(Vec::new());
         let mut catalog = Catalog::default();
         for (key, section) in &sections {
@@ -175,8 +166,7 @@ impl Catalog {
                 errors.push(key.clone(), OverrideErrorKind::UnknownVendor { suggestion });
                 continue;
             };
-            let Ok(section) = serde_json::from_str::<IndexMap<String, &RawValue>>(section.get())
-            else {
+            let Some(section) = object(section) else {
                 errors.push(key.clone(), invalid("expected an object with `models`"));
                 continue;
             };
@@ -190,8 +180,7 @@ impl Catalog {
             let Some(models) = section.get("models") else {
                 continue;
             };
-            let Ok(models) = serde_json::from_str::<IndexMap<String, &RawValue>>(models.get())
-            else {
+            let Some(models) = object(models) else {
                 errors.push(
                     format!("{key}.models"),
                     invalid("expected an object of model ids"),
@@ -200,37 +189,27 @@ impl Catalog {
             };
             for (id, value) in &models {
                 let path = format!("{key}.models.{id}");
-                let Ok(fields) = serde_json::from_str::<IndexMap<String, &RawValue>>(value.get())
-                else {
+                let Some(fields) = object(value) else {
                     errors.push(path, invalid("expected an object"));
                     continue;
                 };
-                let row = unknown_fields(&fields, &[], &mut |at, suggestion| {
-                    errors.push(
-                        format!("{path}.{at}"),
-                        OverrideErrorKind::UnknownField { suggestion },
-                    );
-                })
-                .and_then(|()| {
+                let row = unknown_fields(&fields, &[], &path, &mut errors).and_then(|()| {
                     serde_path_to_error::deserialize::<_, Row>(
                         &mut serde_json::Deserializer::from_str(value.get()),
                     )
-                    .map_err(|failed| OverrideError {
-                        path: failed.path().to_string(),
-                        kind: invalid(&failed.into_inner().to_string()),
+                    .inspect_err(|failed| {
+                        let at = match failed.path().to_string().as_str() {
+                            "." => path.clone(),
+                            at => format!("{path}.{at}"),
+                        };
+                        errors.push(at, invalid(failed.inner().to_string()));
                     })
-                })
-                .map_err(|failed| {
-                    let at = match failed.path.as_str() {
-                        "." => path.clone(),
-                        at => format!("{path}.{at}"),
-                    };
-                    errors.push(at, failed.kind);
+                    .ok()
                 });
-                if let Ok(row) = &row
+                if let Some(row) = &row
                     && let Some((key, why)) = unserved(provider, row)
                 {
-                    errors.push(format!("{path}.{key}"), invalid(&why));
+                    errors.push(format!("{path}.{key}"), invalid(why));
                 }
                 if base.get_exact(provider, id).is_none() {
                     let missing: Vec<&'static str> = NEW_MODEL_NEEDS
@@ -248,7 +227,7 @@ impl Catalog {
                         );
                     }
                 }
-                if let Ok(row) = row
+                if let Some(row) = row
                     && errors.0.is_empty()
                 {
                     catalog.put(provider, id, row, Row::overlay);
@@ -336,49 +315,66 @@ fn unserved(provider: ProviderId, row: &Row) -> Option<(&'static str, String)> {
     })
 }
 
-fn invalid(message: &str) -> OverrideErrorKind {
-    OverrideErrorKind::InvalidValue(message.to_owned())
+fn invalid(message: impl Into<String>) -> OverrideErrorKind {
+    OverrideErrorKind::InvalidValue(message.into())
 }
 
-/// Report each key of `object`, the object at `path` inside a row, that rig
+/// Read an object's fields in file order without decoding their values.
+fn object(raw: &RawValue) -> Option<IndexMap<String, &RawValue>> {
+    let text = raw.get();
+    if !text.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
+/// Report each key of `fields`, the object at `path` inside a row, that rig
 /// does not read there, then the same for each object below it. An object
-/// whose keys are free is not checked, but the objects below it are.
+/// whose keys are free is not checked, but the objects below it are. Stop
+/// before decoding a row that exceeds the nesting limit.
 fn unknown_fields(
-    object: &IndexMap<String, &RawValue>,
+    fields: &IndexMap<String, &RawValue>,
     path: &[&str],
-    report: &mut dyn FnMut(String, Option<&'static str>),
-) -> Result<(), OverrideError> {
+    row: &str,
+    errors: &mut OverrideErrors,
+) -> Option<()> {
     // RawValue scans below each object without serde_json's recursion limit.
     if path.len() >= 128 {
-        return Err(OverrideError {
-            path: path.join("."),
-            kind: invalid("catalog override nesting limit exceeded"),
-        });
+        errors.push(
+            format!("{row}.{}", path.join(".")),
+            invalid("catalog override nesting limit exceeded"),
+        );
+        return None;
     }
     let known = known_fields(path);
-    for (key, value) in object {
-        let mut at = path.to_vec();
-        at.push(key);
-        if let Some(known) = &known
+    for (key, value) in fields {
+        let at = || [path, &[key.as_str()]].concat();
+        if let Some(known) = known
             && !known.contains(&key.as_str())
         {
-            report(at.join("."), closest_name(key, known.iter().copied()));
+            let suggestion = closest_name(key, known.iter().copied());
+            errors.push(
+                format!("{row}.{}", at().join(".")),
+                OverrideErrorKind::UnknownField { suggestion },
+            );
             continue;
         }
-        if let Ok(inner) = serde_json::from_str::<IndexMap<String, &RawValue>>(value.get()) {
-            unknown_fields(&inner, &at, report)?;
-        } else if let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(value.get()) {
+        if let Some(inner) = object(value) {
+            unknown_fields(&inner, &at(), row, errors)?;
+        } else if value.get().starts_with('[')
+            && let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(value.get())
+        {
             for (index, item) in items.iter().enumerate() {
-                if let Ok(inner) = serde_json::from_str::<IndexMap<String, &RawValue>>(item.get()) {
+                if let Some(inner) = object(item) {
                     let index = index.to_string();
-                    let mut item_path = at.clone();
+                    let mut item_path = at();
                     item_path.push(&index);
-                    unknown_fields(&inner, &item_path, report)?;
+                    unknown_fields(&inner, &item_path, row, errors)?;
                 }
             }
         }
     }
-    Ok(())
+    Some(())
 }
 
 /// Every provider key a catalog file may use: rig's vendor names and the
