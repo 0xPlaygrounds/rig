@@ -165,6 +165,11 @@ fn hosts_program_tools_cannot_be_called_directly_or_inherited_by_subagents() {
     // preserves `ToolAccess::keeps` across temporary `RunTools`, still receives
     // ordinary tools registered later, and is refused late-registered `HostsProgram`
     // tools even on ordinary (non-caller) model tool calls.
+    app.add_observer(
+        |added: On<Add<Agent>>, access: Query<Has<NoProgramTools>>| {
+            assert_eq!(access.get(added.entity).ok(), Some(true), "scope at spawn");
+        },
+    );
     let open_call = app.world_mut().spawn_empty().id();
     let within = caller.within(open_call);
     let child_id = answered(
