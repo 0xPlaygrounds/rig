@@ -13,7 +13,8 @@ async fn structured_output_smoke() {
             let response: SmokeStructuredOutput =
                 rig::AgentBuilder::new(client.completion(DEFAULT_MODEL))
                     .build()
-                    .prompt_typed(STRUCTURED_OUTPUT_PROMPT)
+                    .prompt(STRUCTURED_OUTPUT_PROMPT)
+                    .typed()
                     .await
                     .expect("structured output prompt should succeed")
                     .output;

@@ -21,7 +21,8 @@ async fn prompt_typed_with_tool_call_roundtrip() -> Result<()> {
                 .default_max_turns(2)
                 .build();
             let response: WeatherResponse = agent
-                .prompt_typed("What is the weather in London?")
+                .prompt("What is the weather in London?")
+                .typed()
                 .await?
                 .output;
             anyhow::ensure!(weather.calls() >= 1);

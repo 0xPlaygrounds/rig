@@ -65,18 +65,25 @@ pub(crate) enum DriveItem {
     Done(PromptResponse),
 }
 
-pub(crate) enum Medium {
+/// Retain the typed result in the caller. A rejection ends the attempt without
+/// saving memory or yielding a successful response.
+pub(super) trait AcceptResponse: WasmCompatSend {
+    fn accept(&mut self, response: &PromptResponse) -> bool;
+}
+
+pub(super) enum Medium<'a> {
     Unary,
+    Typed(&'a mut dyn AcceptResponse),
     Streaming,
 }
 
 /// Drive `runner` under an agent span opened now in
-/// `ambient`. Yields stream items and a terminal response, or settles and
-/// yields an error with the usage consumed before failure. Only an agent span
-/// the run created receives run-level telemetry.
-pub(crate) fn drive_agent(
+/// `ambient`. Yields stream items and a terminal response or an error with
+/// usage. A typed rejection settles as an error but returns the error and usage
+/// through the callback instead. Only a new agent span receives run telemetry.
+pub(super) fn drive_agent(
     runner: AgentRunner,
-    medium: Medium,
+    mut medium: Medium<'_>,
     ambient: tracing::Span,
 ) -> impl Stream<Item = Result<DriveItem, (PromptError, Usage)>> {
     let streams = matches!(medium, Medium::Streaming);
@@ -523,6 +530,14 @@ pub(crate) fn drive_agent(
                 }
                 AgentRunStep::Done(response) => {
                     flush_entries!();
+                    // A schema-valid answer can still fail the caller's deserializer.
+                    if let Medium::Typed(accept) = &mut medium
+                        && !accept.accept(&response)
+                    {
+                        let outcome = SettledOutcome::Error("typed output rejected");
+                        settle_run(&runner, &hook_ctx, &run, outcome).await;
+                        break 'outer;
+                    }
                     if let Some((store, log, conversation)) = &mut memory {
                         conversation.extend(run.messages().iter().cloned());
                         if let Err(error) = store.save(log, conversation).await {
@@ -543,7 +558,7 @@ pub(crate) fn drive_agent(
                     }
                     settle_run(&runner, &hook_ctx, &run, SettledOutcome::Response(&response)).await;
                     yield Ok(match medium {
-                        Medium::Unary => DriveItem::Done(response),
+                        Medium::Unary | Medium::Typed(_) => DriveItem::Done(response),
                         Medium::Streaming => finish_streaming(
                             &runner,
                             response,

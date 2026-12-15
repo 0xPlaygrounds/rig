@@ -3,7 +3,7 @@
 //! Run it to map a short sentence into a structured sentiment enum.
 
 use anyhow::Result;
-use rig::extractor::ExtractorBuilder;
+use rig::Agent;
 use rig::providers::openai::{self, OpenAI};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,7 @@ struct DocumentSentiment {
 #[tokio::main]
 async fn main() -> Result<()> {
     let client = OpenAI::from_env()?;
-    let extractor =
-        ExtractorBuilder::<DocumentSentiment>::new(client.completion(openai::GPT_4O)).build();
+    let extractor = Agent::new(client.completion(openai::GPT_4O)).extractor::<DocumentSentiment>();
 
     let sentiment = extractor.extract("I am happy").await?.output;
 

@@ -388,7 +388,8 @@ async fn typed_prompt_response_preserves_completion_calls() {
     let agent = AgentBuilder::new(model).build();
 
     let response = agent
-        .prompt_typed::<TypedAnswer>("return typed json")
+        .prompt("return typed json")
+        .typed::<TypedAnswer>()
         .retries(1)
         .await
         .expect("typed prompt should succeed");
@@ -427,7 +428,8 @@ async fn typed_prompt_counts_deserialization_failures_but_not_unbilled_retries()
     ]);
     let response = AgentBuilder::new(model)
         .build()
-        .prompt_typed::<Address>("return an address")
+        .prompt("return an address")
+        .typed::<Address>()
         .retries(2)
         .await
         .expect("third attempt should succeed");
@@ -444,7 +446,8 @@ async fn typed_prompt_deserialization_error_keeps_the_model_output() {
     let agent = AgentBuilder::new(model).build();
 
     let error = agent
-        .prompt_typed::<Address>("return typed json")
+        .prompt("return typed json")
+        .typed::<Address>()
         .await
         .expect_err("the text is not an address");
 
@@ -660,7 +663,8 @@ async fn typed_prompt_invalid_tool_call_hook_can_repair_tool_name() {
     let agent = AgentBuilder::new(model).tool(MockAddTool).build();
 
     let response = agent
-        .prompt_typed::<TypedAnswer>("return typed json")
+        .prompt("return typed json")
+        .typed::<TypedAnswer>()
         .add_hook(RepairDefaultApiHook)
         .max_turns(3)
         .await
@@ -684,7 +688,8 @@ async fn typed_prompt_invalid_tool_call_hook_can_retry_and_parse_response() {
     let agent = AgentBuilder::new(model).tool(MockAddTool).build();
 
     let response = agent
-        .prompt_typed::<TypedAnswer>("return typed json")
+        .prompt("return typed json")
+        .typed::<TypedAnswer>()
         .add_hook(RetryDefaultApiHook)
         .max_invalid_tool_call_retries(1)
         .max_turns(3)

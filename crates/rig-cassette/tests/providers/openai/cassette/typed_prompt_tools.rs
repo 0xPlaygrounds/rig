@@ -1,4 +1,4 @@
-//! Live OpenAI coverage for combining `prompt_typed()` with tool calling.
+//! Live OpenAI coverage for combining `prompt(...).typed()` with tool calling.
 
 use anyhow::Result;
 
@@ -23,7 +23,8 @@ async fn prompt_typed_with_tool_call_roundtrip() -> Result<()> {
                 .build();
 
             let result = agent
-                .prompt_typed("Hello, whats the weather in London?")
+                .prompt("Hello, whats the weather in London?")
+                .typed()
                 .await;
 
             println!("prompt_typed result: {result:#?}");

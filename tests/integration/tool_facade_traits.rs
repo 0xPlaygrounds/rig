@@ -5,7 +5,7 @@
 //! Regression tests for the root `rig::tool` facade surface (PR #2188):
 //! `rig::tool::Tool` is the one contextual tool trait.
 
-use rig::tool::{Tool, ToolContext, ToolExecutionError};
+use rig::tool::{Scope, Tool, ToolContext, ToolExecutionError, Touches};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -32,6 +32,10 @@ impl Tool for ContextualAdder {
         json!({ "type": "object" })
     }
 
+    fn footprint(&self, _: &Self::Args) -> Touches {
+        Touches::Reads(Scope::Paths(Vec::new()))
+    }
+
     async fn call(
         &self,
         _context: &mut ToolContext,
@@ -45,6 +49,8 @@ impl Tool for ContextualAdder {
 fn classic_contextual_tool_impls_facade_tool() {
     fn assert_tool<T: Tool>() {}
     assert_tool::<ContextualAdder>();
+    let footprint = ContextualAdder.footprint(&Amount { x: 1 });
+    assert!(!footprint.conflicts_with(&Touches::Writes(Scope::Paths(vec!["/work".into()]))));
 }
 
 /// A single `use rig::prelude::*` provides `Model` and `AgentBuilder`: a
@@ -58,15 +64,17 @@ fn completion_client_single_import_surface() {
     // fails here, not merely a signature change.
     let openai = rig::providers::openai::OpenAI::new("test-key");
     let _model: Model<_> = openai.completion("gpt-4o");
-    let _agent = AgentBuilder::new(openai.completion("gpt-4o")).build();
+    let _agent = AgentBuilder::new(openai.completion("gpt-4o"))
+        .memory(rig::memory::MemoryStore::default())
+        .build();
 }
 
 /// The same surface is reachable through explicit imports, without the
 /// prelude glob, including the typed extractor.
 #[test]
 fn completion_provider_explicit_facade_import_surface() {
+    use rig::Agent;
     use rig::agent::AgentBuilder;
-    use rig::extractor::ExtractorBuilder;
 
     #[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
     struct Extracted {
@@ -76,7 +84,7 @@ fn completion_provider_explicit_facade_import_surface() {
     let openai = rig::providers::openai::OpenAI::new("test-key");
     let _model = openai.completion("gpt-4o");
     let _agent = AgentBuilder::new(openai.completion("gpt-4o")).build();
-    let _extractor = ExtractorBuilder::<Extracted>::new(openai.completion("gpt-4o")).build();
+    let _extractor = Agent::new(openai.completion("gpt-4o")).extractor::<Extracted>();
 }
 
 /// `use rig::prelude::*` still brings the classic contextual `Tool` and

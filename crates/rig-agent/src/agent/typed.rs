@@ -1,9 +1,9 @@
 //! Typed run outputs with optional retries for execution or deserialization failures.
-//! Native prompting parses final text; extractors require an output-tool call.
+//! Native prompting parses final text. Extractors request a submission tool.
 //!
 //! ```no_run
 //! # async fn example(agent: rig_agent::Agent) -> Result<(), rig_agent::completion::StructuredOutputError> {
-//! let response = agent.prompt_typed::<Vec<String>>("List three colors.").retries(1).await?;
+//! let response = agent.prompt("List three colors.").typed::<Vec<String>>().retries(1).await?;
 //! assert_eq!(response.output.len(), 3);
 //! # Ok(())
 //! # }
@@ -19,12 +19,16 @@ use rig_core::structured_output;
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use tracing_futures::Instrument;
 
-use super::{Agent, runner::AgentRunner};
+use super::{
+    engine::{AcceptResponse, DriveItem, Medium, drive_agent},
+    runner::{AgentRunner, no_final_response},
+};
 use crate::{
-    completion::{Message, StructuredOutputError, Usage},
+    completion::{StructuredOutputError, Usage},
     run::response::{CompletionCall, PromptResponse},
     run::{OutputMode, spec::UnhandledInvalidToolCall},
 };
+use futures::StreamExt;
 
 /// A typed run's response: the deserialized value plus the accepted attempt's
 /// transcript, the run's usage, and completion calls.
@@ -84,6 +88,23 @@ pub struct TypedOutput<T> {
     _t: PhantomData<fn() -> T>,
 }
 
+impl AgentRunner {
+    /// Request a native structured answer and parse the final text as `T`.
+    /// The schema and output mode apply only to this run. Use
+    /// [`Agent::extractor`](super::Agent::extractor) for the submit-tool protocol.
+    /// A resumed run already owns its output policy. Awaiting a typed resume
+    /// returns a request error without loading memory or calling the model.
+    pub fn typed<T>(mut self) -> AgentRunner<TypedOutput<T>>
+    where
+        T: JsonSchema + DeserializeOwned + WasmCompatSend,
+    {
+        let spec = self.config.spec_mut();
+        spec.output_schema = Some(rig_core::completion::OutputSchema::new(schema_for!(T)));
+        spec.output_mode = OutputMode::Native;
+        AgentRunner::from_runner(self, OutputSource::Native)
+    }
+}
+
 /// A run that deserializes its accepted output as `T`.
 ///
 /// Configure it with the same setters as [`AgentRunner`], then `.await` it for
@@ -94,17 +115,6 @@ impl<T> AgentRunner<TypedOutput<T>>
 where
     T: JsonSchema + DeserializeOwned + WasmCompatSend,
 {
-    /// A native-mode typed run: the schema for `T` is the run's structured
-    /// output schema and the model's final text is parsed as `T`.
-    pub(crate) fn native(agent: &Agent, prompt: impl Into<Message>) -> Self {
-        let mut runner = AgentRunner::from_agent(agent, prompt);
-        runner.config.spec_mut().output_schema =
-            Some(rig_core::completion::OutputSchema::new(schema_for!(T)));
-        // Native typed prompting parses final text rather than requiring an output call.
-        runner.config.spec_mut().output_mode = OutputMode::Native;
-        Self::from_runner(runner, OutputSource::Native)
-    }
-
     /// An output-tool typed run over an already configured runner: the value
     /// is the arguments of the run's output tool call. Unhandled invalid tool
     /// calls are ignored rather than failing the run.
@@ -126,7 +136,8 @@ where
 
     /// Retry a failed attempt up to `retries` more times. An attempt fails when
     /// the run errors, produces no output, or produces output that does not
-    /// parse as `T`. Usage accumulates across attempts.
+    /// parse as `T`. Usage accumulates across attempts. Only an accepted
+    /// answer enters automatic memory. Retrying can repeat tool effects.
     pub fn retries(mut self, retries: usize) -> Self {
         self.output.retries = retries;
         self
@@ -142,6 +153,14 @@ where
                 source, retries, ..
             },
         ) = self.replace_output(());
+        if matches!(runner.origin, super::runner::RunOrigin::Resume(_)) {
+            return Err(crate::completion::PromptError::Provider(
+                rig_core::ProviderError::request(
+                    "a resumed run keeps its saved output policy; use typed() on a fresh prompt",
+                ),
+            )
+            .into());
+        }
         let mut usage = Usage::default();
         let mut attempt = 0;
 
@@ -153,30 +172,27 @@ where
                 );
             }
             let next = (attempt < retries).then(|| runner.clone());
-            let result = runner.run_under(ambient.clone()).await;
+            let result = run_attempt::<T>(runner, ambient.clone(), source).await;
             let attempt_usage = match &result {
-                Ok(response) => response.usage,
+                Ok((response, _)) => response.usage,
                 Err((_, usage)) => *usage,
             };
             // An attempt that finished no call is not a call that reported nothing.
             if attempt_usage != Usage::default() {
                 usage += attempt_usage;
             }
-            let outcome = match result {
-                Ok(response) => {
-                    recover_output(&response, source).map(|output| TypedPromptResponse {
-                        output,
-                        usage,
-                        completion_calls: response.completion_calls,
-                        messages: response.messages,
-                    })
-                }
-                Err((err, _)) => Err(StructuredOutputError::Prompt(err)),
-            };
+            let outcome = result
+                .map(|(response, output)| TypedPromptResponse {
+                    output,
+                    usage,
+                    completion_calls: response.completion_calls,
+                    messages: response.messages,
+                })
+                .map_err(|(err, _)| err);
             match (outcome, next) {
-                (Err(err), Some(next)) => {
+                (Err(_), Some(next)) => {
                     tracing::warn!(
-                        "Attempt {attempt} to extract structured output failed: {err:?}. Retrying..."
+                        "Attempt {attempt} to extract structured output failed. Retrying..."
                     );
                     runner = next;
                     attempt += 1;
@@ -184,6 +200,49 @@ where
                 (outcome, _) => return outcome,
             }
         }
+    }
+}
+
+struct Attempt<T> {
+    source: OutputSource,
+    output: Option<Result<T, (StructuredOutputError, Usage)>>,
+}
+
+impl<T: DeserializeOwned + WasmCompatSend> AcceptResponse for Attempt<T> {
+    fn accept(&mut self, response: &PromptResponse) -> bool {
+        let output = recover_output(response, self.source).map_err(|err| (err, response.usage));
+        let accepted = output.is_ok();
+        self.output = Some(output);
+        accepted
+    }
+}
+
+/// Drain past the terminal yield so dispatch lineage closes before a retry.
+async fn run_attempt<T: DeserializeOwned + WasmCompatSend>(
+    runner: AgentRunner,
+    ambient: tracing::Span,
+    source: OutputSource,
+) -> Result<(PromptResponse, T), (StructuredOutputError, Usage)> {
+    let mut attempt = Attempt {
+        source,
+        output: None,
+    };
+    let mut driver = Box::pin(drive_agent(runner, Medium::Typed(&mut attempt), ambient));
+    let mut result = None;
+    while let Some(item) = driver.next().await {
+        match item {
+            Ok(DriveItem::Done(response)) => result = Some(Ok(response)),
+            Err(error) => result = Some(Err(error)),
+            _ => {}
+        }
+    }
+    drop(driver);
+    match (result, attempt.output) {
+        // A save can fail even after the value was accepted.
+        (Some(Err((err, usage))), _) => Err((err.into(), usage)),
+        (_, Some(Err(error))) => Err(error),
+        (Some(Ok(response)), Some(Ok(output))) => Ok((response, output)),
+        _ => Err((no_final_response().into(), Usage::default())),
     }
 }
 

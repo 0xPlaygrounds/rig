@@ -12,8 +12,7 @@ use super::EXTRACTOR_MODEL;
 async fn extractor_smoke() {
     let groq = OpenAiModels::from_env_for(&GROQ).expect("GROQ_API_KEY should be set");
     let extractor =
-        rig::extractor::ExtractorBuilder::<SmokePerson>::new(groq.completion(EXTRACTOR_MODEL))
-            .build();
+        rig::AgentBuilder::new(groq.completion(EXTRACTOR_MODEL)).extractor::<SmokePerson>();
 
     let response = extractor
         .extract(EXTRACTOR_TEXT)

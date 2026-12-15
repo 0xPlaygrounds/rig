@@ -2,7 +2,8 @@
 //! Public facade for Rig.
 //!
 //! Re-exports `rig_core` at `rig::...` paths and, under the default `agent`
-//! feature, the runtime from `rig_agent` at `rig::agent`. `rig::tool` then
+//! feature, the runtime from `rig_agent` at `rig::agent` and conversation
+//! storage from `rig_memory` at `rig::memory`. `rig::tool` then
 //! carries the agent's tool registry alongside the `rig-core` tool contracts,
 //! which are always available. `use rig::prelude::*;` brings in
 //! [`Model`], [`DynModel`] and, with `agent`, the common agent types. The
@@ -125,14 +126,9 @@ pub mod integrations {
 
 /// Common portable imports plus additive classic-runtime conveniences.
 pub mod prelude {
-    // The contextual `Tool` and its mutable `ToolContext`.
     #[cfg(feature = "agent")]
-    pub use crate::tool::{Tool, ToolContext};
-    #[cfg(feature = "agent")]
-    pub use rig_agent::prelude::{
-        Agent, AgentBuilder, MultiTurnStreamItem, PromptError, RunEvents, StructuredOutputError,
-        ToolSet,
-    };
+    pub use rig_agent::prelude::*;
+    #[cfg(not(feature = "agent"))]
     pub use rig_core::prelude::*;
 }
 
@@ -150,14 +146,7 @@ pub mod tool {
     #[cfg(feature = "agent")]
     #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
     pub use rig_agent::tool::{RegisteredTool, ToolCatalog, ToolSet};
-    pub use rig_core::tool::builtin;
-    pub use rig_core::tool::{
-        CancelReason, CancelScope, CancelToken, ContextValue, DynamicTool, Review, ReviewEnd, Tool,
-        ToolContext, ToolContextError, ToolEmbedding, tool_definition, tool_name,
-    };
-    pub use rig_core::tool::{
-        IntoToolOutput, ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult,
-    };
+    pub use rig_core::tool::*;
 
     /// MCP tool support from `rig-rmcp`, which supports native targets only.
     #[cfg(all(feature = "rmcp", not(target_family = "wasm")))]
@@ -188,8 +177,8 @@ pub use rig_core::conversation;
 
 /// Conversations over time (`rig-memory`): windows, compaction, and saving
 /// and resuming them in the `rig-session` format.
-#[cfg(feature = "memory")]
-#[cfg_attr(docsrs, doc(cfg(feature = "memory")))]
+#[cfg(any(feature = "agent", feature = "memory"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "agent", feature = "memory"))))]
 pub use rig_memory as memory;
 
 /// Declares one feature-gated facade module per companion crate, each row giving

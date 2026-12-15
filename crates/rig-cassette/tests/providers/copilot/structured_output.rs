@@ -50,7 +50,8 @@ async fn structured_output_smoke() {
             let agent = rig::AgentBuilder::new(client.completion(LIVE_MODEL)).build();
 
             let response: SmokeStructuredOutput = agent
-                .prompt_typed(STRUCTURED_OUTPUT_PROMPT)
+                .prompt(STRUCTURED_OUTPUT_PROMPT)
+                .typed()
                 .await
                 .expect("structured output prompt should succeed")
                 .output;
@@ -73,14 +74,16 @@ async fn prompt_typed_and_output_schema() {
                 .build();
 
             let forecast: WeatherForecast = agent
-                .prompt_typed("What's the weather forecast for New York City today?")
+                .prompt("What's the weather forecast for New York City today?")
+                .typed()
                 .await
                 .expect("prompt_typed should succeed")
                 .output;
             assert_weather_forecast(&forecast, &["new york", "nyc"]);
 
             let extended = agent
-                .prompt_typed::<WeatherForecast>("What's the weather forecast for Los Angeles?")
+                .prompt("What's the weather forecast for Los Angeles?")
+                .typed::<WeatherForecast>()
                 .await
                 .expect("extended prompt_typed should succeed");
             assert_weather_forecast(&extended.output, &["los angeles", "la"]);

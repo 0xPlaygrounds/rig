@@ -241,7 +241,7 @@ impl AgentRunner {
     /// Keep failure usage until the consumer chooses whether to retain it.
     fn events(
         self,
-        medium: Medium,
+        medium: Medium<'static>,
         ambient: tracing::Span,
     ) -> impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> {
         let driver = future::lazy(move |_| {

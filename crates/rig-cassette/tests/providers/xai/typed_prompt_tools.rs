@@ -1,4 +1,4 @@
-//! xAI live coverage for combining `prompt_typed()` with tool calling.
+//! xAI live coverage for combining `prompt(...).typed()` with tool calling.
 
 use anyhow::Result;
 use rig::providers::xai;
@@ -27,7 +27,8 @@ async fn prompt_typed_with_tool_call_roundtrip() -> Result<()> {
                 .build();
 
             let response: WeatherResponse = agent
-                .prompt_typed("Hello, whats the weather in London?")
+                .prompt("Hello, whats the weather in London?")
+                .typed()
                 .await?
                 .output;
 

@@ -33,18 +33,18 @@ async fn batch_multi_extract_chain() -> Result<()> {
     with_openrouter_cassette_result(
         CassetteSpec::new("multi_extract/batch_multi_extract_chain").unordered(),
         |client| async move {
-            let names_extractor = rig::extractor::ExtractorBuilder::<Names>::new(client.completion(DEFAULT_MODEL))
+            let names_extractor = rig::AgentBuilder::new(client.completion(DEFAULT_MODEL))
+                .extractor::<Names>()
                 .append_preamble("Extract names from the given text.")
-                .retries(2)
-                .build();
-            let topics_extractor = rig::extractor::ExtractorBuilder::<Topics>::new(client.completion(DEFAULT_MODEL))
+                .retries(2);
+            let topics_extractor = rig::AgentBuilder::new(client.completion(DEFAULT_MODEL))
+                .extractor::<Topics>()
                 .append_preamble("Extract topics from the given text.")
-                .retries(2)
-                .build();
-            let sentiment_extractor = rig::extractor::ExtractorBuilder::<Sentiment>::new(client.completion(DEFAULT_MODEL))
+                .retries(2);
+            let sentiment_extractor = rig::AgentBuilder::new(client.completion(DEFAULT_MODEL))
+                .extractor::<Sentiment>()
                 .append_preamble("Extract sentiment and confidence from the given text.")
-                .retries(2)
-                .build();
+                .retries(2);
 
             let inputs = vec![
                 "Ada Lovelace discussed analytical engines and early programming.",

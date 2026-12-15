@@ -18,7 +18,7 @@ use rig_agent::{
     completion::{
         CompletionRequest, CompletionResponse, Message, PromptError, ProviderCapabilities, Usage,
     },
-    extractor::{Extractor, ExtractorBuilder},
+    extractor::Extractor,
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
@@ -325,7 +325,7 @@ async fn downstream_models_keep_typed_low_level_apis_and_share_a_concrete_agent_
     assert_agent(alpha_agent.clone());
     assert_builder(AgentBuilder::new(alpha.clone()));
     assert_prompt_request(alpha_agent.prompt("typed request"));
-    assert_extractor(ExtractorBuilder::<ExtractedValue>::new(alpha.clone()).build());
+    assert_extractor(Agent::new(alpha.clone()).extractor::<ExtractedValue>());
     assert_agent_stream(alpha_agent.prompt("stream type").stream());
 
     let unary = alpha
@@ -360,12 +360,12 @@ async fn downstream_models_keep_typed_low_level_apis_and_share_a_concrete_agent_
         usage: usage(3),
         message_id: "extract-message".to_owned(),
     };
-    let extracted = ExtractorBuilder::<ExtractedValue>::new(scripted(Script::new(
+    let extracted = Agent::new(scripted(Script::new(
         "extractor",
         [extraction_turn.clone()],
         extraction_turn,
     )))
-    .build()
+    .extractor::<ExtractedValue>()
     .extract("extract a value")
     .await
     .expect("custom model extraction");
@@ -454,7 +454,8 @@ async fn replacement_and_override_scopes_have_value_semantics() {
     );
 
     let typed: ExtractedValue = original
-        .prompt_typed("typed one-run override")
+        .prompt("typed one-run override")
+        .typed()
         .using_model_value(beta_static(r#"{"value":"typed beta"}"#))
         .await
         .expect("typed override")

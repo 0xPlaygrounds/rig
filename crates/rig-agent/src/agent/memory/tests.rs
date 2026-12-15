@@ -286,7 +286,8 @@ async fn a_typed_retry_counts_but_does_not_remember_the_rejected_answer() {
     let response = AgentBuilder::new(model.clone())
         .memory(store.clone())
         .build()
-        .prompt_typed::<Address>(prompt)
+        .prompt(prompt)
+        .typed::<Address>()
         .retries(1)
         .await
         .expect("the retry returns an address");
@@ -307,7 +308,8 @@ async fn a_typed_deserialization_failure_leaves_existing_memory_unchanged() {
     let agent = agent(store.clone(), &["kept", r#"{"value":"invalid"}"#]);
     agent.prompt("first").await.expect("a saved turn");
     let failed = agent
-        .prompt_typed::<Address>("return an address")
+        .prompt("return an address")
+        .typed::<Address>()
         .retries(0)
         .await;
     assert!(
@@ -315,6 +317,26 @@ async fn a_typed_deserialization_failure_leaves_existing_memory_unchanged() {
         "{failed:?}"
     );
     assert_eq!(kept(&store, "agent"), ["first", "kept"]);
+}
+
+#[tokio::test]
+async fn typed_output_cannot_replace_a_saved_runs_policy() {
+    let store = MemoryStore::default();
+    let model = Model::text("unused");
+    let result = Agent::new(model.clone())
+        .resume(crate::AgentRun::new("saved"))
+        .memory(store.clone())
+        .typed::<Address>()
+        .retries(1)
+        .await;
+    assert!(matches!(
+        result,
+        Err(StructuredOutputError::Prompt(PromptError::Provider(
+            rig_core::ProviderError::Request(_)
+        )))
+    ));
+    assert_eq!(model.request_count(), 0);
+    assert!(store.logs().expect("logs").is_empty());
 }
 
 #[tokio::test]

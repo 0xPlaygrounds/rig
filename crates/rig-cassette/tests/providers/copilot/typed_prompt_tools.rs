@@ -1,4 +1,4 @@
-//! Live Copilot coverage for combining `prompt_typed()` with tool calling.
+//! Live Copilot coverage for combining `prompt(...).typed()` with tool calling.
 
 use anyhow::Result;
 
@@ -21,7 +21,8 @@ async fn prompt_typed_with_tool_call_roundtrip() -> Result<()> {
             .build();
 
         let response: WeatherResponse = agent
-            .prompt_typed("Hello, what's the weather in London?")
+            .prompt("Hello, what's the weather in London?")
+            .typed()
             .await?
             .output;
 

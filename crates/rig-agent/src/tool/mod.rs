@@ -17,11 +17,7 @@ pub mod server;
 
 pub use catalog::ToolCatalog;
 pub use registry::{RegisteredTool, ToolSet};
-pub use rig_core::tool::{
-    DynamicTool, IntoToolOutput, Tool, ToolEmbedding, ToolErrorKind, ToolExecutionError,
-    ToolOutput, ToolResult, tool_definition, tool_name,
-};
-pub use rig_core::tool::{ToolContext, ToolContextError};
+pub use rig_core::tool::*;
 
 #[cfg(test)]
 mod toolset_clone_tests;

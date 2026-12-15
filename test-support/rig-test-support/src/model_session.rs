@@ -1080,7 +1080,8 @@ async fn native_structured_output(
     let city = options
         .agent(AgentBuilder::new(model).max_tokens(2048))
         .build()
-        .prompt_typed::<City>("Name the capital of France and its country.")
+        .prompt("Name the capital of France and its country.")
+        .typed::<City>()
         .await
         .unwrap_or_else(|error| panic!("{}: native structured output: {error}", session.run))
         .output;
