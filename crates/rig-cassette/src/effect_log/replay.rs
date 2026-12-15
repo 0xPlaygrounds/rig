@@ -25,7 +25,7 @@ use rig_core::serve::{Dispatch, Reply, Serve};
 use rig_core::streaming::Relayed;
 use serde_json::Value;
 
-use super::log::{canonical_tool_args, stable_hash_value};
+use super::log::{canonical_tool_args, kept_len, stable_hash_value};
 use super::{EffectLog, canonical_local_ids};
 
 /// Selects request comparison by payload, by [`stable_hash`](super::stable_hash), or none. The
@@ -141,10 +141,10 @@ impl EffectLogReplayer {
         };
         let mut stream_errors = BTreeMap::new();
         let records = records.inspect(|record| {
-            if let Some(errors) = log.header.stream_errors.get(&record.id) {
-                stream_errors
-                    .entry(record.id)
-                    .or_insert_with(|| errors.clone());
+            if let Some(errors) = log.header.stream_errors.get(&record.id)
+                && kept_len(record).is_some()
+            {
+                stream_errors.insert(record.id, errors.clone());
             }
         });
         let queue = if by_id {
@@ -229,23 +229,45 @@ impl EffectLogReplayer {
     /// descriptors, and that every program's required key is described.
     /// Returns an error for invalid or conflicting metadata.
     pub fn check_header(log: &EffectLog) -> Result<(), ErrorReport> {
-        // A layer can patch the request's stream flag without changing delivery.
-        let kept_len = |record: &EffectRecord| match record.kind {
-            EffectKind::Completion { .. } => record.events.as_ref().map(|events| events.len()),
-            _ => None,
-        };
-        for (id, errors) in &log.header.stream_errors {
-            let count = log
-                .records
-                .iter()
-                .filter(|record| record.id == *id)
-                .find_map(kept_len)
-                .ok_or_else(|| {
-                    ErrorReport::new(
+        let mut owners = BTreeMap::new();
+        for record in &log.records {
+            if record.items_after_done.is_none() && log.header.stream_errors.is_empty() {
+                continue;
+            }
+            let count = kept_len(record);
+            let errors = log.header.stream_errors.get(&record.id);
+            if let (Some(count), Some(errors)) = (count, errors)
+                && owners.insert(record.id, count).is_some()
+                && !errors.is_empty()
+            {
+                return Err(ErrorReport::new(
+                    ErrorKind::Divergence,
+                    format!(
+                        "ambiguous stream errors: multiple kept streams for {}",
+                        record.id
+                    ),
+                ));
+            }
+            if let Some(trailing) = record.items_after_done {
+                let first_error = errors.and_then(|errors| errors.first());
+                let done = count.and_then(|count| count.checked_sub(trailing.get()));
+                if !matches!(record.outcome, Ok(Answered::Completion(_)))
+                    || done.is_none_or(|at| first_error.is_some_and(|error| error.item < at))
+                {
+                    return Err(ErrorReport::new(
                         ErrorKind::Divergence,
-                        format!("stream errors for {id} require a kept stream record"),
-                    )
-                })?;
+                        format!("invalid items_after_done ({trailing}) for {}", record.id),
+                    ));
+                }
+            }
+        }
+        for (id, errors) in &log.header.stream_errors {
+            let count = owners.get(id).ok_or_else(|| {
+                ErrorReport::new(
+                    ErrorKind::Divergence,
+                    format!("stream errors for {id} require a kept stream record"),
+                )
+            })?;
             let total = count.checked_add(errors.len()).ok_or_else(|| {
                 ErrorReport::new(ErrorKind::Divergence, "stream item count overflow")
             })?;
@@ -257,25 +279,6 @@ impl EffectLogReplayer {
                 return Err(ErrorReport::new(
                     ErrorKind::Divergence,
                     format!("invalid stream error positions for {id}"),
-                ));
-            }
-        }
-        for record in &log.records {
-            let Some(trailing) = record.items_after_done else {
-                continue;
-            };
-            let first_error = log
-                .header
-                .stream_errors
-                .get(&record.id)
-                .and_then(|errors| errors.first());
-            let done = kept_len(record).and_then(|count| count.checked_sub(trailing.get()));
-            if !matches!(record.outcome, Ok(Answered::Completion(_)))
-                || done.is_none_or(|at| first_error.is_some_and(|error| error.item < at))
-            {
-                return Err(ErrorReport::new(
-                    ErrorKind::Divergence,
-                    format!("invalid items_after_done ({trailing}) for {}", record.id),
                 ));
             }
         }

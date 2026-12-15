@@ -331,6 +331,30 @@ async fn kept_stream_replay_never_applies_another_keys_late_error() {
 }
 
 #[tokio::test]
+async fn kept_stream_replay_binds_errors_only_to_kept_completions() {
+    let mut log = check_kept_stream(vec![
+        Ok(done()),
+        Err(ErrorReport::new(ErrorKind::Response, "late")),
+    ])
+    .await;
+    let Some(record) = log.first().cloned() else {
+        panic!("missing stream")
+    };
+    log.records.push(record);
+    assert!(EffectLogReplayer::for_log(&log).is_err());
+    let mut control = log.clone();
+    control.header.stream_errors.clear();
+    assert!(EffectLogReplayer::for_log(&control).is_ok());
+    if let Some(folded) = log.records.last_mut() {
+        folded.events = None;
+    }
+    assert!(EffectLogReplayer::for_log(&log).is_ok());
+    assert!(log.tail(1).header.stream_errors.is_empty());
+    log.records.reverse();
+    assert_eq!(log.tail(1).header.stream_errors, log.header.stream_errors);
+}
+
+#[tokio::test]
 async fn kept_stream_replay_follows_delivery_when_a_layer_patches_the_request() {
     use futures::StreamExt;
     use rig_core::{

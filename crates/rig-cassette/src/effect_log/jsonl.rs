@@ -1049,7 +1049,14 @@ fn merge(into: &mut LogHeader, header: LogHeader) {
     for (key, family) in header.required {
         into.required.insert_if_absent(key, family);
     }
-    into.stream_errors.extend(header.stream_errors);
+    // A header with no errors cannot revoke an earlier record's error frames.
+    for (id, errors) in header.stream_errors {
+        if errors.is_empty() {
+            into.stream_errors.entry(id).or_default();
+        } else {
+            into.stream_errors.insert(id, errors);
+        }
+    }
     if !header.hooks.is_empty() {
         into.hooks = header.hooks;
     }

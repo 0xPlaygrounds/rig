@@ -54,6 +54,40 @@ async fn kept_stream_replay_jsonl_preserves_the_boundary() {
     EffectLogReplayer::check_header(&read).unwrap();
 }
 
+#[tokio::test]
+async fn an_empty_error_list_cannot_hide_a_stream_id_collision() -> io::Result<()> {
+    use crate::effect_log::{
+        EffectLogReplayer,
+        tests::{check_kept_stream, done},
+    };
+    use rig_core::error::{ErrorKind, ErrorReport};
+
+    let a = check_kept_stream(vec![
+        Ok(done()),
+        Err(ErrorReport::new(ErrorKind::Response, "late")),
+    ])
+    .await;
+    let mut b = check_kept_stream(vec![Ok(done())]).await;
+    let id = b
+        .first()
+        .ok_or_else(|| io::Error::other("missing record"))?
+        .id;
+    b.header.stream_errors.insert(id, Vec::new());
+    for (first, second) in [(&a, &b), (&b, &a)] {
+        let dir = assert_fs::TempDir::new().map_err(io::Error::other)?;
+        let path = dir.path().join("effects.jsonl");
+        let mut writer = writer_at(&path);
+        writer.append_log(first)?;
+        writer.append_log(second)?;
+        let log = read(&path)?;
+        if !matches!(EffectLogReplayer::check_header(&log), Err(report) if report.kind == ErrorKind::Divergence)
+        {
+            return Err(io::Error::other("expected ambiguous stream ids"));
+        }
+    }
+    Ok(())
+}
+
 fn record(id: u64, key: &str) -> EffectRecord {
     EffectRecord {
         scope: Some(Arc::from("agent")),
