@@ -142,10 +142,22 @@ jobs:
           fi
           grep -Fq 'resumed stream returned "", unary returned "done"' "$log"
           grep -Fq 'test result: FAILED. 0 passed; 1 failed; 0 ignored' "$log"
+      - name: Establish the live presentation control
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          path=crates/rig-agent/tests/live_presentation.rs
+          test ! -e "$path"
+          cp .github/genesis/fixture/presentation.rs.in "$path"
+          log="$RUNNER_TEMP/presentation.log"
+          cargo test --locked -p rig-agent --test live_presentation -- --nocapture 2>&1 | tee "$log"
+          grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored' "$log"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: receipt
-          path: ${{ runner.temp }}/receipt.log
+          path: |
+            ${{ runner.temp }}/receipt.log
+            ${{ runner.temp }}/presentation.log
           retention-days: 3
           if-no-files-found: error
