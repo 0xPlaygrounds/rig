@@ -68,6 +68,9 @@ jobs:
               grep -Eq '^test .*changed_.* \.\.\. ok$' "$out/$task-$pair.log" || fail=1
             done
           done
+          cp "$src/fresh/projection.rs.in" crates/rig-agent/tests/fresh_projection.rs
+          cargo test --locked -p rig-agent --features derive,test-utils --test fresh_projection -- --nocapture 2>&1 | tee "$out/projection.log" || fail=1
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/projection.log" || fail=1
           git diff --exit-code HEAD --
           exit "$fail"
       - uses: actions/upload-artifact@v4

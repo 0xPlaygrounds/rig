@@ -21,16 +21,20 @@ fn spec() -> RunSpec {
     }
 }
 
-pub async fn propose(model: Backend, question: &str) -> Result<(Vec<Review>, Vec<u8>)> {
-    let spec = spec();
-    let mut run = AgentRun::from_spec(&spec, question, None);
-    let tools = [Arc::new(ToolDefinition::new(
+// Keep tools declared through the final turn so replay preserves call IDs.
+fn tools() -> Result<[Arc<ToolDefinition>; 1]> {
+    Ok([Arc::new(ToolDefinition::new(
         ToolName::new("dispatch")?,
         "Send a reserved copy after approval",
         args_schema::<Parcel>(),
-    ))];
+    ))])
+}
+
+pub async fn propose(model: Backend, question: &str) -> Result<(Vec<Review>, Vec<u8>)> {
+    let spec = spec();
+    let mut run = AgentRun::from_spec(&spec, question, None);
     let calls = model
-        .drive(&mut run, &spec, &tools)
+        .drive(&mut run, &spec, &tools()?)
         .await?
         .continue_value()
         .context("expected dispatch proposals")?;
@@ -52,8 +56,9 @@ pub async fn decide(
     approve: bool,
 ) -> Result<Option<String>> {
     let spec = spec();
+    let tools = tools()?;
     let mut run: AgentRun = serde_json::from_slice(saved)?;
-    let Continue(calls) = model.drive(&mut run, &spec, &[]).await? else {
+    let Continue(calls) = model.drive(&mut run, &spec, &tools).await? else {
         return Ok(None);
     };
     let Some(call) = calls.into_iter().find(|call| call.id().wire() == id) else {
@@ -70,7 +75,7 @@ pub async fn decide(
         ))
     };
     run.answer(call.answer(result))?;
-    let reply = model.drive(&mut run, &spec, &[]).await?.break_value();
+    let reply = model.drive(&mut run, &spec, &tools).await?.break_value();
     *saved = serde_json::to_vec(&run)?;
     Ok(reply.map(|reply| reply.output()))
 }
