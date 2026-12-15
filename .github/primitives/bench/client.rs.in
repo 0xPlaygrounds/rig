@@ -1,0 +1,55 @@
+use super::Decision;
+use futures::TryStreamExt;
+use rig_agent::{
+    agent::{
+        AgentBuilder,
+        MultiTurnStreamItem::{FinalResponse, StreamAssistantItem},
+    },
+    streaming::{Item, StreamEvent},
+    test_utils::MockAddTool,
+};
+use rig_core::{completion::Usage, message::Message};
+
+pub async fn ask(
+    model: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    input: &str,
+) -> anyhow::Result<String> {
+    Ok(AgentBuilder::new(model)
+        .build()
+        .prompt(input)
+        .await?
+        .output())
+}
+
+pub async fn desk(
+    model: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    stream: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    mut display: impl FnMut(&str),
+) -> anyhow::Result<(u32, String, Usage, Vec<Message>)> {
+    let agent = AgentBuilder::new(model)
+        .tool(MockAddTool)
+        .max_turns(2)
+        .build();
+    let mut history = agent.prompt("sum").await?.messages;
+    let decision = agent
+        .prompt_typed::<Decision>("classify")
+        .max_output_retries(0)
+        .history(&history)
+        .await?;
+    history.extend(decision.messages);
+
+    let narrator = AgentBuilder::new(stream).max_turns(2).build();
+    let mut events = narrator.prompt("explain").history(&history).stream();
+    while let Some(event) = events.try_next().await? {
+        match event {
+            StreamAssistantItem(Item::Event(StreamEvent::Text { text, .. })) => display(&text),
+            FinalResponse(response) => {
+                let text = response.output();
+                history.extend(response.messages);
+                return Ok((decision.output.code, text, response.usage, history));
+            }
+            _ => {}
+        }
+    }
+    anyhow::bail!("stream ended without a final response")
+}

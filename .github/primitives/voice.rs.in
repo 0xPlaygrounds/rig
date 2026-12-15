@@ -1,0 +1,187 @@
+use rig_core::{
+    kit::{Manual, Memory},
+    link::Recv,
+    live::{AudioChunk, AudioFormat, LiveEvent, LiveLane, LiveMedia, LiveSetup, LiveSocket, Voice},
+    providers::{gemini::live::GeminiLive, openai::realtime::Realtime},
+    session::{Clock, LinkSession},
+};
+use serde_json::{Value, json};
+use std::{collections::HashMap, ops::ControlFlow, task::{Context, Poll, Waker}};
+
+#[derive(Debug, PartialEq)]
+enum Startup { Waiting, Ready, Mismatch }
+
+#[derive(Hash, Eq, PartialEq)]
+struct Caption {
+    reply: Option<u64>,
+    item: Option<String>,
+    part: Option<u64>,
+}
+
+struct Console<M: Voice<Link = LiveSocket>> {
+    session: LinkSession<M>,
+    wire: Memory<LiveSocket>,
+    clock: Manual,
+    expected: (AudioFormat, AudioFormat),
+    startup: Startup,
+    captions: HashMap<Caption, String>,
+    playback: Vec<AudioChunk>,
+}
+
+impl<M: Voice<Link = LiveSocket>> Console<M> {
+    fn open(machine: M) -> Self {
+        let wire = Memory::default();
+        let mut console = Self {
+            expected: (machine.input_format(), machine.output_format()),
+            session: LinkSession::from_opened(machine, wire.ordered()),
+            wire,
+            clock: Manual::default(),
+            startup: Startup::Waiting,
+            captions: HashMap::new(),
+            playback: Vec::new(),
+        };
+        console.pump();
+        console
+    }
+
+    fn feed(&mut self, frame: Value) {
+        self.wire.script().inbound.push_back(Recv::Frame(LiveLane::Control, frame.to_string()));
+        self.pump();
+        assert!(self.wire.script().inbound.is_empty());
+    }
+
+    fn pump(&mut self) {
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..16 {
+            let turn = self.session.poll_turn(&mut cx, &self.clock);
+            while let Some(event) = self.session.event() {
+                match event {
+                    LiveEvent::Ready { input, output, .. } => {
+                        self.startup = if input.is_some_and(|f| f != self.expected.0)
+                            || output.is_some_and(|f| f != self.expected.1) {
+                            Startup::Mismatch
+                        } else {
+                            Startup::Ready
+                        };
+                    }
+                    LiveEvent::Audio(chunk) if self.startup == Startup::Ready => self.playback.push(chunk),
+                    LiveEvent::PersonStarted { .. } => self.playback.clear(),
+                    LiveEvent::Heard { item, content_index, text, done } => {
+                        self.update(Caption { reply: None, item, part: content_index }, text, done);
+                    }
+                    LiveEvent::Said { reply, item, content_index, text, done } => {
+                        self.update(Caption { reply: Some(reply), item, part: content_index }, text, done);
+                    }
+                    LiveEvent::Error(error) => panic!("{error:?}"),
+                    _ => {}
+                }
+            }
+            match turn {
+                Poll::Pending => return,
+                Poll::Ready(Ok(ControlFlow::Continue(()))) => {}
+                other => panic!("unexpected turn: {other:?}"),
+            }
+        }
+        panic!("voice session did not settle");
+    }
+
+    fn update(&mut self, key: Caption, text: String, done: bool) {
+        let line = self.captions.entry(key).or_default();
+        if done { *line = text; } else { line.push_str(&text); }
+    }
+
+    fn microphone(&mut self, state: Startup, sent: usize) {
+        if self.startup == Startup::Ready {
+            let frame = LiveMedia::Audio(vec![1, 2, 3, 4].into());
+            assert!(matches!(self.session.media(self.clock.now(), frame), Ok(ControlFlow::Continue(()))));
+        }
+        self.pump();
+        assert_eq!(self.startup, state);
+        let script = self.wire.script();
+        assert_eq!(script.sent.iter().filter(|(lane, _)| *lane == LiveLane::Audio).count(), sent);
+    }
+
+    fn check(&self, reply: Option<u64>, text: &str) {
+        let mut lines = self.captions.iter().filter(|(key, _)| key.reply == reply);
+        assert_eq!(lines.next().map(|(_, line)| line.as_str()), Some(text));
+        assert!(lines.next().is_none());
+    }
+
+    fn queued(&self, reply: u64) {
+        assert!(matches!(self.playback.as_slice(), [chunk] if chunk.reply == reply && !chunk.data.is_empty()));
+    }
+}
+
+fn realtime(audio: Value) -> Console<Realtime> {
+    let mut app = Console::open(Realtime::new(LiveSetup {
+        model: "gpt-realtime-mini".into(), ..LiveSetup::default()
+    }));
+    app.feed(json!({"type":"session.created"}));
+    app.microphone(Startup::Waiting, 0);
+    app.feed(json!({"type":"session.updated", "session":{"audio":audio}}));
+    app
+}
+
+#[test]
+fn either_format_can_stop_startup() {
+    for direction in ["input", "output"] {
+        let mut app = realtime(json!({(direction):{"format":{"type":"audio/pcm","rate":16000}}}));
+        app.microphone(Startup::Mismatch, 0);
+    }
+    realtime(json!({"output":{"format":{"type":"audio/pcm","rate":24000}}})).microphone(Startup::Ready, 1);
+}
+
+#[test]
+fn realtime_keeps_corrections_with_their_reply() {
+    let mut app = realtime(json!({}));
+    app.microphone(Startup::Ready, 1);
+    for word in ["ask", " me"] {
+        app.feed(json!({"type":"conversation.item.input_audio_transcription.delta", "item_id":"q", "delta":word}));
+    }
+    app.check(None, "ask me");
+    app.feed(json!({"type":"conversation.item.input_audio_transcription.completed", "item_id":"q", "transcript":"Ask us."}));
+    app.check(None, "Ask us.");
+
+    let begin = |id: &str| json!({"type":"response.created", "response":{"id":id}});
+    let audio = |id: &str| json!({"type":"response.output_audio.delta", "response_id":id, "item_id":"out", "delta":"AQIDBA=="});
+    let say = |id: &str, word: &str| json!({"type":"response.output_audio_transcript.delta", "response_id":id, "item_id":"out", "delta":word});
+    app.feed(begin("a"));
+    app.feed(audio("a"));
+    app.feed(say("a", "where"));
+    app.feed(say("a", " to"));
+    app.check(Some(1), "where to");
+    app.queued(1);
+    app.feed(json!({"type":"input_audio_buffer.speech_started", "item_id":"next"}));
+    assert!(app.playback.is_empty());
+    app.feed(json!({"type":"response.done", "response":{"id":"a", "status":"cancelled"}}));
+    app.feed(begin("b"));
+    app.feed(audio("b"));
+    app.feed(say("b", "second"));
+    app.check(Some(2), "second");
+    app.feed(json!({"type":"response.output_audio_transcript.done", "response_id":"a", "item_id":"out", "transcript":"Where now?"}));
+    app.check(Some(1), "Where now?");
+    app.check(Some(2), "second");
+    app.queued(2);
+}
+
+#[test]
+fn gemini_interrupts_and_restarts_playback() {
+    let mut app = Console::open(GeminiLive::new(LiveSetup {
+        model: "gemini-live".into(), ..LiveSetup::default()
+    }));
+    app.microphone(Startup::Waiting, 0);
+    app.feed(json!({"setupComplete":{}}));
+    app.microphone(Startup::Ready, 1);
+    let audio = json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AQIDBA=="}}]}}});
+    app.feed(audio.clone());
+    for (heard, said) in [("come", "on"), (" here", " my way")] {
+        app.feed(json!({"serverContent":{"inputTranscription":{"text":heard},"outputTranscription":{"text":said}}}));
+    }
+    app.check(None, "come here");
+    app.check(Some(1), "on my way");
+    app.queued(1);
+    app.feed(json!({"serverContent":{"interrupted":true}}));
+    assert!(app.playback.is_empty());
+    app.feed(audio);
+    app.queued(2);
+}

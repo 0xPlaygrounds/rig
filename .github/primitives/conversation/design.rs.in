@@ -1,0 +1,64 @@
+use futures::StreamExt;
+use rig_agent::{
+    Agent, TypedPromptResponse,
+    agent::{MultiTurnStreamItem, PromptResponse},
+    completion::{PromptError, StructuredOutputError},
+    streaming::{Item, StreamEvent},
+};
+use rig_core::{error::ProviderError, message::Message, wasm_compat::WasmCompatSend};
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+
+/// An in-memory conversation. Each exchange can use a different agent.
+#[derive(Default)]
+pub struct Chat(Vec<Message>);
+
+impl Chat {
+    pub fn into_messages(self) -> Vec<Message> {
+        self.0
+    }
+
+    pub async fn ask(
+        &mut self,
+        agent: &Agent,
+        input: impl Into<Message> + WasmCompatSend,
+    ) -> Result<PromptResponse, PromptError> {
+        agent.chat(input, &mut self.0).await
+    }
+
+    pub async fn typed<T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static>(
+        &mut self,
+        agent: &Agent,
+        input: impl Into<Message>,
+    ) -> Result<TypedPromptResponse<T>, StructuredOutputError> {
+        let reply = agent.prompt_typed::<T>(input).history(&self.0).await?;
+        self.0.extend_from_slice(&reply.messages);
+        Ok(reply)
+    }
+
+    /// Display provisional text from every turn. Commit only the final transcript.
+    pub async fn stream(
+        &mut self,
+        agent: &Agent,
+        input: impl Into<Message>,
+        mut display: impl FnMut(&str),
+    ) -> Result<PromptResponse, PromptError> {
+        let mut events = agent.prompt(input).history(&self.0).stream();
+        let mut result = None;
+        while let Some(item) = events.next().await {
+            match item? {
+                MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
+                    text,
+                    ..
+                })) => display(&text),
+                MultiTurnStreamItem::FinalResponse(reply) => result = Some(reply),
+                _ => {}
+            }
+        }
+        let reply = result.ok_or_else(|| {
+            ProviderError::Response("agent stream ended without a final response".into())
+        })?;
+        self.0.extend_from_slice(&reply.messages);
+        Ok(reply)
+    }
+}

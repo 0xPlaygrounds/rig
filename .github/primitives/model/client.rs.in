@@ -1,0 +1,23 @@
+use super::Decision;
+use super::design::ModelExt;
+use rig_agent::test_utils::MockAddTool;
+use rig_core::{completion::Usage, message::Message};
+
+pub async fn ask(
+    model: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    input: &str,
+) -> anyhow::Result<String> {
+    Ok(model.ask(input).await?)
+}
+
+pub async fn desk(
+    model: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    stream: rig_core::Model<rig_core::test_utils::MockScript, rig_core::test_utils::MockRuntime>,
+    display: impl FnMut(&str),
+) -> anyhow::Result<(u32, String, Usage, Vec<Message>)> {
+    let mut chat = model.delegate([MockAddTool], 2);
+    chat.ask("sum").await?;
+    let decision: Decision = chat.typed("classify").await?;
+    let (text, usage) = stream.watch(&mut chat.history, "explain", display).await?;
+    Ok((decision.code, text, usage, chat.history))
+}
