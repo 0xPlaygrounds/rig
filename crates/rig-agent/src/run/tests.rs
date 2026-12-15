@@ -2784,20 +2784,40 @@ fn retry_model_turn_feedback_preserves_correction_on_failed_output_tool_turn() {
 #[test]
 fn a_result_for_different_arguments_cannot_close_the_same_position() {
     let mut run = AgentRun::new("add").max_turns(2);
-    step_turn(&mut run, tool_call_turn("same", "add"));
-    let correct = exec_call(expect_call_tools(&mut run).remove(0));
-    let mut changed = serde_json::to_value(&correct).expect("save ticket");
-    *changed
-        .pointer_mut("/tool_call/function/arguments/x")
-        .expect("argument") = json!(2);
-    let wrong: ExecCall = serde_json::from_value(changed).expect("restore changed ticket");
-    let mut restored = persist_and_resume(run);
-    assert_eq!(wrong.id(), correct.id());
-    assert_ne!(wrong.arguments(), correct.arguments());
-    assert!(restored.answer(wrong.answer(success("ok"))).is_err());
+    let issued = expect_call_model(&mut run);
+    let mut resumed = persist_and_resume(run.clone());
+    respond(&mut run, tool_call_turn("same", "add"));
+    let original = exec_call(expect_call_tools(&mut run).remove(0));
+    let saved = serde_json::to_vec(&original).expect("save ticket");
+
+    // The reissued model step can reuse the call id for different work.
+    assert_eq!(expect_call_model(&mut resumed), issued);
+    let mut turn = tool_call_turn("same", "add");
+    let [AssistantContent::ToolCall(call)] = turn.choice.as_mut_slice() else {
+        panic!("expected one tool call");
+    };
+    call.function.arguments.insert("x".into(), json!(2));
+    respond(&mut resumed, turn);
+    let correct = exec_call(expect_call_tools(&mut resumed).remove(0));
+    let stale: ExecCall = serde_json::from_slice(&saved).expect("restore ticket");
+    assert_eq!(stale.id(), correct.id());
+    assert_ne!(stale.arguments(), correct.arguments());
+
+    let mut restored = persist_and_resume(resumed);
+    let err = restored
+        .answer(stale.answer(success("stale")))
+        .expect_err("the pending arguments changed");
+    assert!(matches!(err, PromptError::Cancelled { .. }));
     assert!(!restored.effect_committed());
     assert_eq!(expect_call_tools(&mut restored).len(), 1);
     restored
-        .answer(correct.answer(success("ok")))
+        .answer(correct.answer(success("current")))
         .expect("correct call after rejection");
+    let (prompt, _, _) = expect_call_model(&mut restored);
+    assert_eq!(
+        *prompt,
+        Message::User {
+            content: vec![tool_result("same", "current")]
+        }
+    );
 }
