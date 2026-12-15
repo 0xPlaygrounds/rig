@@ -167,3 +167,107 @@ async fn dropping_a_live_direct_stream_commits_neither_side() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn driving_a_run_needs_no_executor_or_repeated_inference() -> Result<()> {
+    use rig_agent::run::{AgentRun, RunSpec};
+    use rig_core::{
+        completion::ToolDefinition,
+        message::{AssistantContent, ToolCall, ToolFunction, ToolName},
+        tool::{ToolOutput, ToolResult},
+    };
+    use std::ops::ControlFlow::{Break, Continue};
+
+    let name = ToolName::new("print")?;
+    let tools = [Arc::new(ToolDefinition::new(
+        name.clone(),
+        "Print a page",
+        json!({"type":"object"}),
+    ))];
+    let calls = ["cover", "index"].map(|page| {
+        AssistantContent::ToolCall(ToolCall::from_wire(
+            page,
+            ToolFunction::new(name.clone(), json!({"page": page})),
+        ))
+    });
+    let first = MockTurn::from_contents(calls).with_usage(Usage::new().total_tokens(7));
+    let raw = first.raw()?;
+    let model = Model::from_turns([first]);
+    let spec = RunSpec {
+        max_turns: Some(2),
+        ..RunSpec::new()
+    };
+    let mut run = AgentRun::from_spec(&spec, "print", None);
+    drop(model.drive(&mut run, &spec, &tools));
+    ensure!(run.turn() == 0 && model.request_count() == 0);
+    let Continue(calls) = model.drive(&mut run, &spec, &tools).await? else {
+        anyhow::bail!("missing proposals")
+    };
+    let [a, b] = calls.as_slice() else {
+        anyhow::bail!("expected a pair")
+    };
+    let answer = |output| ToolResult::success(ToolOutput::text(output));
+    run.answer(b.clone().answer(answer("second")))?;
+    let mut restored: AgentRun = serde_json::from_slice(&serde_json::to_vec(&run)?)?;
+    ensure!(
+        restored
+            .answer(b.clone().answer(answer("duplicate")))
+            .is_err()
+    );
+    let next = Model::from_turns([MockTurn::text("done").with_usage(Usage::new().total_tokens(3))])
+        .erase();
+    let pending = next.drive(&mut restored, &spec, &tools).await?;
+    ensure!(
+        matches!(pending, Continue(ref open) if matches!(open.as_slice(), [call] if call.id() == a.id()))
+    );
+    ensure!(restored.turn() == 1 && restored.messages().len() == 2);
+    restored.answer(a.clone().answer(answer("first")))?;
+    let Break(reply) = next.drive(&mut restored, &spec, &tools).await? else {
+        anyhow::bail!("pending after both answers")
+    };
+    ensure!(reply.output() == "done" && reply.usage.total_tokens == Some(10));
+    ensure!(reply.completion_calls.first().context("first call")?.raw == raw);
+    let results: Vec<_> = reply
+        .messages
+        .iter()
+        .flat_map(Message::results)
+        .map(|result| result.call.to_string())
+        .collect();
+    ensure!(results == ["cover", "index"]);
+    ensure!(model.request_count() == 1 && restored.turn() == 2);
+    ensure!(matches!(
+        model.drive(&mut restored, &spec, &[]).await?,
+        Break(_)
+    ));
+    ensure!(model.request_count() == 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_drive_reissues_the_same_turn_to_the_next_model() -> Result<()> {
+    use futures::FutureExt;
+    use rig_agent::run::{AgentRun, RunSpec};
+    use std::ops::ControlFlow::Break;
+
+    let spec = RunSpec::new();
+    let mut run = AgentRun::new("resume").max_turns(1);
+    run.set_previous_model("old".into());
+    let stalled = Model::new(MockScript::new("vendor").with_id("stalled"), HoldsTail);
+    ensure!(stalled.drive(&mut run, &spec, &[]).now_or_never().is_none());
+    let mut run: AgentRun = serde_json::from_slice(&serde_json::to_vec(&run)?)?;
+    ensure!(run.turn() == 1 && run.completion_calls().is_empty());
+    ensure!(run.previous_model().map(|id| id.as_str()) == Some("stalled"));
+    let model =
+        Model::from_turns([MockTurn::text("done").with_usage(Usage::new().total_tokens(11))])
+            .erase();
+    let Break(reply) = model.drive(&mut run, &spec, &[]).await? else {
+        anyhow::bail!("unexpected tool")
+    };
+    ensure!(
+        run.previous_model().map(|id| id.as_str())
+            == Some(model.id().unwrap_or_else(|| model.name()))
+    );
+    ensure!(run.turn() == 1 && run.completion_calls().len() == 1);
+    ensure!(reply.output() == "done" && reply.usage.total_tokens == Some(11));
+    Ok(())
+}

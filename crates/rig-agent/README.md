@@ -112,6 +112,20 @@ entries.
 
 ## The run protocol
 
+For a queue or a human decision, `ModelExt::drive` handles the unary model steps
+without executing local tools. Provider-hosted tools may still run during inference.
+Give it an `AgentRun` and the `RunSpec`
+you created it from, plus the definitions to advertise. `ControlFlow::Continue`
+contains the unanswered calls in proposal order. Validate arguments and authority,
+then use `run.answer(call.answer(result))` for each result, in any order. You can
+persist the run between answers. Drive again to get outstanding work or, once all
+answers are in, continue inference. `ControlFlow::Break` holds the final response.
+This driver does not run agent hooks, retrieval or automatic memory. It uses
+the run's invalid-call policy, and rejects a batch with malformed arguments.
+Use the stepper for custom recovery. An interrupted attempt can be reissued;
+persisting a run does not make external effects idempotent. Keep tickets bound
+to their originating run and resume only trusted, single-use checkpoints.
+
 `rig_agent::run::AgentRun` is a steppable, serializable state machine: it owns
 every *decision* the agent loop makes — turn budget, tool-call validation and
 recovery, history threading, structured-output policy, usage accounting, final

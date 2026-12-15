@@ -1,8 +1,18 @@
-use std::{ops::ControlFlow, sync::Arc};
+use std::{
+    ops::ControlFlow::{Break, Continue},
+    sync::Arc,
+};
 
 use anyhow::Result;
-use rig_agent::run::PromptError;
-use rig_core::{completion::ToolDefinition, message::Message};
+use rig_agent::{
+    ModelExt,
+    run::{PromptError, RunSpec},
+};
+use rig_core::{
+    completion::ToolDefinition,
+    message::Message,
+    tool::{ToolOutput, ToolResult},
+};
 
 use super::Script;
 pub use rig_agent::run::{AgentRun as State, ExecCall as Ticket};
@@ -34,7 +44,7 @@ pub fn job(ticket: &Ticket) -> (String, String, serde_json::Value) {
 }
 
 pub fn deliver(state: &mut State, ticket: Ticket, output: &str) -> Result<()> {
-    state.answer(ticket.answer_text(output))?;
+    state.answer(ticket.answer(ToolResult::success(ToolOutput::text(output))))?;
     Ok(())
 }
 
@@ -43,16 +53,12 @@ pub async fn advance(
     model: &Script,
     tool: &Arc<ToolDefinition>,
 ) -> Result<Boundary> {
-    match state
-        .drive(
-            model.clone(),
-            &Default::default(),
-            std::slice::from_ref(tool),
-        )
+    match model
+        .drive(state, &RunSpec::new(), std::slice::from_ref(tool))
         .await
     {
-        Ok(ControlFlow::Continue(jobs)) => Ok(Boundary::Jobs(jobs)),
-        Ok(ControlFlow::Break(reply)) => Ok(Boundary::Complete(reply.output())),
+        Ok(Continue(jobs)) => Ok(Boundary::Jobs(jobs)),
+        Ok(Break(reply)) => Ok(Boundary::Complete(reply.output())),
         Err(PromptError::MaxTurns {
             max_turns, prompt, ..
         }) => Ok(Boundary::Exhausted(max_turns, prompt)),

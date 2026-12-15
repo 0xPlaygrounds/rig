@@ -78,7 +78,7 @@ pub async fn start(
     };
     spec.options = spec.options.parallel_tool_calls(true);
     let mut run = AgentRun::from_spec(&spec, question, None);
-    let Continue(mut calls) = run.drive(model, &spec, &tools).await? else {
+    let Continue(mut calls) = model.drive(&mut run, &spec, &tools).await? else {
         bail!("missing review calls")
     };
     calls.sort_by_key(|call| call.name() == book.name());

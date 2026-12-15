@@ -80,6 +80,16 @@ jobs:
             done
             cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test "held_$exercise" -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/$exercise.log" || fail=1
           done
+          desk=crates/rig-agent/tests/dispatch_desk
+          queue=crates/rig-agent/tests/queue_jobs
+          mkdir "$desk" "$queue"
+          cat "$src/museum/main.rs.in" "$src/transfer/extra.rs.in" > "$desk/main.rs"
+          cp "$src/museum/client.rs.in" "$desk/client.rs"
+          cp "$src/transfer/${{ matrix.revision }}-museum.rs.in" "$desk/evolved.rs"
+          cp "$src/jobs/main.rs.in" "$queue/main.rs"
+          cp "$src/transfer/${{ matrix.revision }}-queue.rs.in" "$queue/client.rs"
+          printf '%s\0' "$desk/evolved.rs" "$queue/client.rs" | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/transfer.tsv"
+          cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test dispatch_desk --test queue_jobs 2>&1 | tee "$RUNNER_TEMP/out/transfer.log" || fail=1
           cargo test --locked --no-fail-fast -p rig-agent --features derive,test-utils --test integration model_chat:: 2>&1 | tee "$RUNNER_TEMP/out/model-chat.log" || fail=1
           cargo test --locked -p rig-ecs --lib caller::tests:: 2>&1 | tee "$RUNNER_TEMP/out/caller.log" || fail=1
           for suite in pairing model-chat caller; do
@@ -91,62 +101,5 @@ jobs:
         with:
           name: controls-${{ matrix.revision }}
           path: ${{ runner.temp }}/out
-          retention-days: 3
-          if-no-files-found: error
-  variants:
-    if: >-
-      github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'refactor/turn-algebra'
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TERM_COLOR: never
-      RIG_PROVIDER_TEST_MODE: replay
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Compare durable execution boundaries on a fixed agent revision
-        shell: bash
-        run: |
-          src="$GITHUB_WORKSPACE/.github/algebra"
-          out="$RUNNER_TEMP/variants"
-          mkdir "$out"
-          cp -R "$src/meter" "$RUNNER_TEMP/meter"
-          cp Cargo.lock "$RUNNER_TEMP/meter/"
-          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
-          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          git worktree add --detach "$RUNNER_TEMP/target-tree" 2a52e9547dd0cff158595c5da1faacbc48038026
-          cd "$RUNNER_TEMP/target-tree"
-          dest=crates/rig-agent/tests/dispatch_desk
-          jobs=crates/rig-agent/tests/queue_jobs
-          mkdir "$dest" "$jobs"
-          cp "$src/jobs/main.rs.in" "$jobs/main.rs"
-          cat "$src/museum/main.rs.in" "$src/variants/extra.rs.in" > "$dest/main.rs"
-          cp "$src/museum/client.rs.in" "$dest/client.rs"
-          fail=0
-          for arm in product-control pending continuation host-choice; do
-            cp "$src/variants/$arm-jobs.rs.in" "$jobs/client.rs"
-            printf '%s\0' "$jobs/client.rs" | "$meter" --consumers --top=0 > "$out/$arm-jobs.tsv"
-            cp "$src/variants/$arm.rs.in" "$dest/evolved.rs"
-            if [[ $arm != product-control ]]; then git apply --index "$src/variants/$arm.patch"; fi
-            printf '%s\0' "$dest/evolved.rs" | "$meter" --consumers --top=0 > "$out/$arm-client.tsv"
-            git ls-files -z '*.rs' ':!.github/**' | "$meter" --files-only --top=0 > "$out/$arm-library.tsv"
-            cargo test --locked -p rig-agent --features derive,test-utils --no-fail-fast --lib --test integration --test dispatch_desk --test queue_jobs 2>&1 | tee "$out/$arm.log" || fail=1
-            if [[ $arm != product-control ]]; then git apply --index -R "$src/variants/$arm.patch"; fi
-            git diff --exit-code HEAD
-          done
-          exit "$fail"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: turn-variants
-          path: ${{ runner.temp }}/variants
           retention-days: 3
           if-no-files-found: error

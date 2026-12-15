@@ -11,7 +11,7 @@
     )
 )]
 //! Direct model conversations and Rig's classic agent runtime. Import [`ModelExt`]
-//! for one-shot answers, caller-owned chat and explicit tool grants.
+//! for one-shot answers, caller-owned chat, external decisions and explicit tool grants.
 //!
 //! Portable contracts live in `rig_core`; recording accepts
 //! [`rig_core::serve::Recorder`], with concrete replay adapters in `rig-cassette`.
