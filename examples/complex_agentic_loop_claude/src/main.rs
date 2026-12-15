@@ -3,7 +3,7 @@ use rig::prelude::*;
 use rig::providers::anthropic::{self, Anthropic};
 use rig::providers::openai;
 use rig::{
-    Embed, embeddings::EmbeddingsBuilder, message::Message, tool::builtin::ThinkTool,
+    Embed, embeddings::EmbeddingBatch, message::Message, tool::builtin::ThinkTool,
     vector_store::in_memory_store::InMemoryVectorStore,
 };
 use serde::{Deserialize, Serialize};
@@ -70,9 +70,8 @@ async fn main() -> Result<(), anyhow::Error> {
     ];
 
     // Create embeddings for our knowledge base
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(knowledge_entries)?
-        .build()
+    let embeddings = EmbeddingBatch::new(knowledge_entries)?
+        .embed(embedding_model.clone())
         .await?;
 
     // Create vector store with the embeddings

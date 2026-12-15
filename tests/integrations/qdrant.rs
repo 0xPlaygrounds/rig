@@ -16,7 +16,7 @@ use qdrant_client::{
 use rig::qdrant::QdrantVectorStore;
 use rig::vector_store::request::VectorSearchRequest;
 use rig::{
-    Embed, driver::Model, embeddings::EmbeddingsBuilder, providers::openai,
+    Embed, driver::Model, embeddings::EmbeddingBatch, providers::openai,
     vector_store::VectorStoreIndex,
 };
 
@@ -131,10 +131,9 @@ async fn create_points(model: Model<openai::wire::Embeddings>) -> Vec<PointStruc
             definition: definition.to_string(),
         });
 
-    let documents = EmbeddingsBuilder::new(model)
-        .documents(words)
+    let documents = EmbeddingBatch::new(words)
         .unwrap()
-        .build()
+        .embed(model)
         .await
         .unwrap();
 

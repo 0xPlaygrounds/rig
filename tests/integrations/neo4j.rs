@@ -9,7 +9,7 @@ use rig::vector_store::request::VectorSearchRequest;
 use rig::{
     Embed,
     driver::Model,
-    embeddings::{Embedding, EmbeddingsBuilder},
+    embeddings::{Embedding, EmbeddingBatch},
     providers::openai,
 };
 
@@ -183,10 +183,9 @@ async fn create_embeddings(model: Model<openai::wire::Embeddings>) -> Vec<(Word,
             definition: definition.to_string(),
         });
 
-    EmbeddingsBuilder::new(model)
-        .documents(words)
+    EmbeddingBatch::new(words)
         .expect("")
-        .build()
+        .embed(model)
         .await
         .expect("")
 }

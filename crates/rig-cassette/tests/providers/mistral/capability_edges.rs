@@ -3,7 +3,7 @@
 //! Three defects live here, all found by comparing what the live API returns
 //! and accepts against what rig models:
 //!
-//! - `EmbeddingsBuilder` chunked by the shared OpenAI cap of 1024 inputs;
+//! - Batches used the shared OpenAI cap of 1024 inputs;
 //!   Mistral rejects anything over 256. The cap itself is pinned live here;
 //!   that rig now chunks *below* it is a unit assertion, because recording a
 //!   256-input success would commit ~5 MB of returned vectors to a fixture.

@@ -3,7 +3,7 @@ use rig::integrations::cli_chatbot::ChatBot;
 use rig::prelude::*;
 use rig::providers::ollama::OllamaConfig;
 use rig::{
-    Embed, embeddings::EmbeddingsBuilder, loaders::PdfFileLoader,
+    Embed, embeddings::EmbeddingBatch, loaders::PdfFileLoader,
     vector_store::in_memory_store::InMemoryVectorStore,
 };
 use serde::{Deserialize, Serialize};
@@ -69,19 +69,14 @@ async fn main() -> Result<()> {
     // Create embedding model
     let model = client.embedding("bge-m3", None).erase();
 
-    // Create embeddings builder
-    let mut builder = EmbeddingsBuilder::new(model.clone());
-
-    // Add chunks from pdf documents
-    for (i, chunk) in pdf_chunks.into_iter().enumerate() {
-        builder = builder.document(Document {
+    let documents = pdf_chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, content)| Document {
             id: format!("pdf_document_{i}"),
-            content: chunk,
-        })?;
-    }
-
-    // Build embeddings
-    let embeddings = builder.build().await?;
+            content,
+        });
+    let embeddings = EmbeddingBatch::new(documents)?.embed(model.clone()).await?;
     println!("Successfully generated embeddings");
 
     // Create vector store and index

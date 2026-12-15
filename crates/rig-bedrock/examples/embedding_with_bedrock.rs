@@ -1,6 +1,6 @@
 use rig_bedrock::client::BedrockRuntime;
 use rig_bedrock::embedding::AMAZON_TITAN_EMBED_TEXT_V2_0;
-use rig_core::embeddings::EmbeddingsBuilder;
+use rig_core::embeddings::EmbeddingBatch;
 use tracing::info;
 
 #[derive(rig_derive::Embed, Debug)]
@@ -17,15 +17,16 @@ async fn main() -> Result<(), anyhow::Error> {
         .init();
 
     let model = BedrockRuntime::from_env().embedding(AMAZON_TITAN_EMBED_TEXT_V2_0, Some(256));
-    let embeddings = EmbeddingsBuilder::new(model)
-        .document(Greetings {
+    let embeddings = EmbeddingBatch::new([
+        Greetings {
             message: "aa".to_string(),
-        })?
-        .document(Greetings {
+        },
+        Greetings {
             message: "bb".to_string(),
-        })?
-        .build()
-        .await?;
+        },
+    ])?
+    .embed(model)
+    .await?;
 
     info!("{:?}", embeddings);
 

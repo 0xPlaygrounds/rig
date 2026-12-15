@@ -2,7 +2,7 @@ use crate::embeddings::embed::{EmbedError, TextEmbedder};
 use crate::embeddings::{Embed, Embedding};
 use crate::error::ProviderError;
 
-use super::EmbeddingsBuilder;
+use super::EmbeddingBatch;
 use crate::driver::{Exchange, Local, Model, Opened, Opening, Step, Transport};
 use crate::test_utils::MockEmbeddings;
 use crate::wire::Capabilities;
@@ -64,11 +64,10 @@ fn returned(embeddings: &[Embedding]) -> Vec<String> {
 /// document after batch merge"`. Only the second assertion below is new
 /// behavior.
 #[tokio::test]
-async fn test_build_rejects_a_document_that_embeds_no_text() {
-    let error = EmbeddingsBuilder::new(MockEmbeddings::model())
-        .document(NTexts::new(0, 0))
+async fn batch_rejects_a_document_that_embeds_no_text() {
+    let error = EmbeddingBatch::new([NTexts::new(0, 0)])
         .unwrap()
-        .build()
+        .embed(MockEmbeddings::model())
         .await
         .expect_err("a document with no texts has no embeddings");
 
@@ -100,18 +99,17 @@ impl Transport<Local<crate::operation::Embedding>> for Counted {
 /// The same, for a document that is not the first: the index in the
 /// message is the document's own, and nothing is sent for the others.
 #[tokio::test]
-async fn test_build_names_the_document_that_embeds_no_text() {
+async fn batch_names_the_document_that_embeds_no_text() {
     let sent = Counted::default();
-    let error = EmbeddingsBuilder::new(Model::new(batches(1), sent.clone()))
-        .documents(vec![
-            NTexts::new(0, 2),
-            NTexts::new(1, 2),
-            NTexts::new(2, 0),
-        ])
-        .unwrap()
-        .build()
-        .await
-        .expect_err("a document with no texts has no embeddings");
+    let error = EmbeddingBatch::new(vec![
+        NTexts::new(0, 2),
+        NTexts::new(1, 2),
+        NTexts::new(2, 0),
+    ])
+    .unwrap()
+    .embed(Model::new(batches(1), sent.clone()))
+    .await
+    .expect_err("a document with no texts has no embeddings");
 
     assert!(
         error.to_string().contains("document 2 produced no text"),
@@ -161,17 +159,35 @@ impl Transport<Local<crate::operation::Embedding>> for OneAtATimeReversedLatency
 /// is its own batch, all of them run concurrently, and they finish in
 /// roughly reverse order. Nothing about the result may depend on that.
 #[tokio::test]
-async fn test_build_order_survives_one_text_per_batch_finishing_backwards() {
+async fn batch_order_survives_one_text_per_batch_finishing_backwards() {
     let doc = NTexts::new(0, 6);
     let expected = doc.expected();
 
-    let result = EmbeddingsBuilder::new(Model::new(batches(1), OneAtATimeReversedLatency))
-        .document(doc)
+    let result = EmbeddingBatch::new([doc])
         .unwrap()
-        .build()
+        .embed(Model::new(batches(1), OneAtATimeReversedLatency))
         .await
         .unwrap();
 
     assert_eq!(result.len(), 1);
     assert_eq!(returned(&result[0].1), expected);
+}
+
+#[test]
+fn a_failed_push_keeps_neither_the_document_nor_its_partial_text() {
+    struct Part(&'static str);
+    impl Embed for Part {
+        fn embed(&self, out: &mut TextEmbedder) -> Result<(), EmbedError> {
+            out.embed(self.0.to_owned());
+            if self.0 == "partial" {
+                return Err(EmbedError::new(std::io::Error::other("interrupted")));
+            }
+            Ok(())
+        }
+    }
+    let mut batch = EmbeddingBatch::new([Part("first")]).unwrap();
+    assert!(batch.push(Part("partial")).is_err());
+    batch.push(Part("last")).unwrap();
+    assert_eq!(batch.texts, ["first", "last"]);
+    assert_eq!(batch.documents.len(), 2);
 }

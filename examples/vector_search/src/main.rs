@@ -74,9 +74,8 @@ async fn main() -> Result<(), anyhow::Error> {
             .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
             .erase()
     };
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(sample_documents())?
-        .build()
+    let embeddings = EmbeddingBatch::new(sample_documents())?
+        .embed(embedding_model.clone())
         .await?;
 
     let namespace = String::from("dictionary");

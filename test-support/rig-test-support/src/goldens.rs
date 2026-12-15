@@ -519,12 +519,12 @@ pub async fn facts_index(
     let store = if facts.is_empty() {
         rig_core::vector_store::in_memory_store::InMemoryVectorStore::<String>::default()
     } else {
-        let embeddings = rig_core::embeddings::EmbeddingsBuilder::new(model.clone())
-            .documents(facts.iter().map(|fact| (*fact).to_owned()))
-            .expect("documents should be added")
-            .build()
-            .await
-            .expect("fact embeddings should succeed");
+        let embeddings =
+            rig_core::embeddings::EmbeddingBatch::new(facts.iter().map(|fact| (*fact).to_owned()))
+                .expect("documents should be added")
+                .embed(model.clone())
+                .await
+                .expect("fact embeddings should succeed");
         rig_core::vector_store::in_memory_store::InMemoryVectorStore::from_documents(embeddings)
     };
     store.index(model)
@@ -538,10 +538,9 @@ pub async fn tool_index(
 ) -> rig_core::vector_store::in_memory_store::InMemoryVectorIndex<rig_core::embeddings::ToolSchema>
 {
     let model: rig_core::DynModel<rig_core::operation::Embedding> = model.into();
-    let embeddings = rig_core::embeddings::EmbeddingsBuilder::new(model.clone())
-        .documents(toolset.schemas())
+    let embeddings = rig_core::embeddings::EmbeddingBatch::new(toolset.schemas())
         .expect("documents should be added")
-        .build()
+        .embed(model.clone())
         .await
         .expect("tool schema embeddings should succeed");
     rig_core::vector_store::in_memory_store::InMemoryVectorStore::from_documents_with_id_f(

@@ -2,7 +2,7 @@ use anyhow::Result;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
 use rig::{
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     tool::{Tool, ToolEmbedding, ToolSet},
     vector_store::in_memory_store::InMemoryVectorStore,
 };
@@ -127,9 +127,8 @@ async fn main() -> Result<(), anyhow::Error> {
     let mut toolset = ToolSet::default();
     toolset.add_retrieved_tool(Add)?;
     toolset.add_retrieved_tool(Subtract)?;
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(toolset.schemas())?
-        .build()
+    let embeddings = EmbeddingBatch::new(toolset.schemas())?
+        .embed(embedding_model.clone())
         .await?;
 
     // Create vector store with the embeddings

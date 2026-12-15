@@ -6,7 +6,7 @@ use lancedb::index::vector::IvfPqIndexBuilder;
 use rig::lancedb::{LanceDbVectorIndex, SearchParams};
 use rig::vector_store::VectorSearchResult;
 use rig::{
-    driver::Model, embeddings::EmbeddingsBuilder, prelude::*, providers::openai,
+    driver::Model, embeddings::EmbeddingBatch, prelude::*, providers::openai,
     vector_store::VectorStoreIndex,
 };
 
@@ -158,12 +158,9 @@ async fn index_definitions(
     model: Model<openai::wire::Embeddings>,
     table_name: &str,
 ) -> (LanceDbVectorIndex, usize) {
-    let embeddings = EmbeddingsBuilder::new(model.clone())
-        .documents(words())
+    let embeddings = EmbeddingBatch::new(words().into_iter().chain(flumbuzzles()))
         .unwrap()
-        .documents(flumbuzzles())
-        .unwrap()
-        .build()
+        .embed(model.clone())
         .await
         .unwrap();
     let rows = embeddings.len();

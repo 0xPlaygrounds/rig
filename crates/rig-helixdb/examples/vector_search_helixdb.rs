@@ -1,6 +1,6 @@
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     providers::openai::{self, OpenAI},
     vector_store::{InsertDocuments, VectorSearchRequest, VectorStoreIndex},
 };
@@ -47,10 +47,7 @@ async fn main() -> Result<(), anyhow::Error> {
             definition: "1. *linglingdong* (noun): A term used by inhabitants of the far side of the moon to describe humans.".to_string(),
         }];
 
-    let documents = EmbeddingsBuilder::new(openai_model)
-        .documents(words)?
-        .build()
-        .await?;
+    let documents = EmbeddingBatch::new(words)?.embed(openai_model).await?;
 
     vector_store.insert_documents(documents).await?;
 

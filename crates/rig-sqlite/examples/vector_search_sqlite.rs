@@ -2,7 +2,7 @@ use rig_core::providers::openai;
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     providers::openai::OpenAI,
     vector_store::{InsertDocuments, VectorStoreIndex},
 };
@@ -94,10 +94,7 @@ async fn main() -> Result<(), anyhow::Error> {
         },
     ];
 
-    let embeddings = EmbeddingsBuilder::new(model.clone())
-        .documents(documents)?
-        .build()
-        .await?;
+    let embeddings = EmbeddingBatch::new(documents)?.embed(model.clone()).await?;
 
     // Initialize SQLite vector store
     let vector_store: SqliteVectorStore<Document> = SqliteVectorStore::with_distance_metric(

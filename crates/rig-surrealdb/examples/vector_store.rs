@@ -2,7 +2,7 @@ use rig_core::providers::openai::{self, OpenAI};
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     vector_store::{InsertDocuments, VectorStoreIndex},
 };
 use rig_surrealdb::{Mem, SurrealVectorStore};
@@ -52,10 +52,7 @@ async fn main() -> Result<(), anyhow::Error> {
         },
     ];
 
-    let documents = EmbeddingsBuilder::new(model.clone())
-        .documents(topics)?
-        .build()
-        .await?;
+    let documents = EmbeddingBatch::new(topics)?.embed(model.clone()).await?;
 
     let vector_store = SurrealVectorStore::with_defaults(model, surreal);
 

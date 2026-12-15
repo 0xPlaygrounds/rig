@@ -12,7 +12,7 @@ pub use crate::error::ProviderError;
 
 // The root re-export includes the derive macro when enabled.
 pub use crate::Embed;
-pub use crate::embeddings::EmbeddingsBuilder;
+pub use crate::embeddings::EmbeddingBatch;
 
 pub use crate::tool::Tool;
 

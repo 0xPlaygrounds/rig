@@ -2,7 +2,7 @@ use rig_core::providers::openai::{self, OpenAI};
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     vector_store::{InsertDocuments, VectorStoreIndex},
 };
 use rig_surrealdb::{Mem, SurrealVectorStore};
@@ -53,10 +53,7 @@ async fn main() -> Result<(), anyhow::Error> {
             definition: "1. *linglingdong* (noun): A term used by inhabitants of the far side of the moon to describe humans.".to_string(),
         }];
 
-    let documents = EmbeddingsBuilder::new(model.clone())
-        .documents(words)?
-        .build()
-        .await?;
+    let documents = EmbeddingBatch::new(words)?.embed(model.clone()).await?;
 
     // init vector store
     let vector_store = SurrealVectorStore::with_defaults(model, surreal);

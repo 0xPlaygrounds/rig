@@ -2,7 +2,7 @@ use fixture::{Word, as_record_batch, words};
 use lancedb::index::vector::IvfPqIndexBuilder;
 use rig_agent::AgentBuilder;
 use rig_core::providers::openai;
-use rig_core::{embeddings::EmbeddingsBuilder, providers::openai::OpenAI};
+use rig_core::{embeddings::EmbeddingBatch, providers::openai::OpenAI};
 use rig_lancedb::{LanceDbVectorIndex, SearchParams};
 
 #[path = "./fixtures/lib.rs"]
@@ -22,17 +22,14 @@ async fn main() -> Result<(), anyhow::Error> {
     let db = lancedb::connect("data/lancedb-store").execute().await?;
 
     // Generate embeddings for the test data.
-    let embeddings = EmbeddingsBuilder::new(model.clone())
-        .documents(words())?
-        // Note: need at least 256 rows in order to create an index so copy the definition 256 times for testing purposes.
-        .documents(
-            (0..256)
+    // The index needs at least 256 rows.
+    let extra = (0..256)
                 .map(|i| Word {
                     id: format!("doc{i}"),
                     definition: "Definition of *flumbuzzle (noun)*: A sudden, inexplicable urge to rearrange or reorganize small objects, such as desk items or books, for no apparent reason.".to_string()
-                })
-        )?
-        .build()
+                });
+    let embeddings = EmbeddingBatch::new(words().into_iter().chain(extra))?
+        .embed(model.clone())
         .await?;
 
     let top_k = embeddings.len();

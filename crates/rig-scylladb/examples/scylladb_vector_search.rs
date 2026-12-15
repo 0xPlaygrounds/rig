@@ -1,6 +1,6 @@
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     providers::openai::{self, OpenAI},
     vector_store::{InsertDocuments, VectorStoreIndex, request::VectorSearchRequest},
 };
@@ -66,10 +66,7 @@ async fn main() -> Result<(), anyhow::Error> {
     ];
 
     // Generate embeddings for the documents
-    let embeddings = EmbeddingsBuilder::new(model)
-        .documents(words.clone())?
-        .build()
-        .await?;
+    let embeddings = EmbeddingBatch::new(words.clone())?.embed(model).await?;
 
     tracing::info!(
         "Inserting {} word definitions into ScyllaDB...",

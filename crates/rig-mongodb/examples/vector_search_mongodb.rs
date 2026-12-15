@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::env;
 
 use rig_core::{
-    Embed, embeddings::EmbeddingsBuilder, providers::openai::OpenAI, vector_store::VectorStoreIndex,
+    Embed, embeddings::EmbeddingBatch, providers::openai::OpenAI, vector_store::VectorStoreIndex,
 };
 use rig_mongodb::{MongoDbVectorIndex, SearchParams};
 
@@ -81,10 +81,7 @@ async fn main() -> Result<(), anyhow::Error> {
         }
     ];
 
-    let embeddings = EmbeddingsBuilder::new(model.clone())
-        .documents(words)?
-        .build()
-        .await?;
+    let embeddings = EmbeddingBatch::new(words)?.embed(model.clone()).await?;
 
     let mongo_documents = embeddings
         .iter()

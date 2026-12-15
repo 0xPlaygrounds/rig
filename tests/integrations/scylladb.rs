@@ -5,7 +5,7 @@ use rig::vector_store::request::VectorSearchRequest;
 use rig::vector_store::{VectorSearchIdResult, VectorSearchResult};
 use rig::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     vector_store::{InsertDocuments, VectorStoreIndex},
 };
 use serde::{Deserialize, Serialize};
@@ -80,10 +80,9 @@ async fn vector_search_test() {
             definition: definition.to_string(),
         });
 
-    let documents = EmbeddingsBuilder::new(model.clone())
-        .documents(words)
+    let documents = EmbeddingBatch::new(words)
         .unwrap()
-        .build()
+        .embed(model.clone())
         .await
         .expect("Failed to create embeddings");
 
@@ -236,11 +235,7 @@ async fn test_mock_server_setup() {
         definition: "Test definition".to_string(),
     }];
 
-    let result = EmbeddingsBuilder::new(model)
-        .documents(words)
-        .unwrap()
-        .build()
-        .await;
+    let result = EmbeddingBatch::new(words).unwrap().embed(model).await;
 
     match &result {
         Ok(embeddings) => {
