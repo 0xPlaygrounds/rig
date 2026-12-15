@@ -1,0 +1,83 @@
+use std::convert::Infallible;
+
+use rig_agent::{Agent, AgentBuilder, Chat};
+use rig_core::tool::{Tool, ToolContext, args_schema};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{Backend, Museum};
+
+struct Reading(Museum);
+
+#[derive(Deserialize, JsonSchema)]
+struct ReadingArgs {
+    number: u32,
+}
+
+impl Tool for Reading {
+    const NAME: &'static str = "reading";
+    type Args = ReadingArgs;
+    type Output = String;
+    type Error = Infallible;
+
+    fn description(&self) -> String {
+        "Read a crate's temperature band and sensor reference.".into()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(&self, _: &mut ToolContext, args: Self::Args) -> Result<String, Infallible> {
+        let (band, sensor) = self.0.reading(args.number);
+        Ok(format!("Band: {band}\nSensor: {sensor}"))
+    }
+}
+
+struct Booking(Museum);
+
+#[derive(Deserialize, JsonSchema)]
+struct BookingArgs {
+    number: u32,
+    band: String,
+}
+
+impl Tool for Booking {
+    const NAME: &'static str = "booking";
+    type Args = BookingArgs;
+    type Output = String;
+    type Error = Infallible;
+
+    fn description(&self) -> String {
+        "Provisionally book transport for a crate in the given temperature band and return its ticket.".into()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(&self, _: &mut ToolContext, args: Self::Args) -> Result<String, Infallible> {
+        Ok(self.0.booking(args.number, args.band))
+    }
+}
+
+pub struct Desk {
+    chat: Chat<Agent>,
+}
+
+impl Desk {
+    pub fn new(model: Backend, museum: Museum) -> Self {
+        let chat = AgentBuilder::new(model)
+            .preamble("For a transport reservation, read the crate's climate, book once using the returned band, and report the ticket. Answer follow-ups from the conversation.")
+            .tool(Reading(museum.clone()))
+            .tool(Booking(museum))
+            .max_turns(3)
+            .build_chat();
+        Self { chat }
+    }
+
+    pub async fn ask(&mut self, question: &str) -> anyhow::Result<String> {
+        Ok(self.chat.prompt(question).await?.output)
+    }
+}

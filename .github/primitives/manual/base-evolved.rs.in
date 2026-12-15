@@ -1,0 +1,93 @@
+use anyhow::{Result, bail, ensure};
+use rig_agent::{AgentBuilder, run::OutputMode};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::{Backend, Hit, Index};
+
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Disposition {
+    Inspect,
+    Replace,
+    Defer,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Advice {
+    pub disposition: Disposition,
+    #[schemars(range(min = 1, max = 90))]
+    pub days: u8,
+    pub key: String,
+    pub revision: u32,
+}
+
+fn select_hits(index: &Index, question: &str, edition: &str) -> Vec<Hit> {
+    let mut hits = Vec::<Hit>::with_capacity(2);
+    let mut cursor = None;
+    loop {
+        let (page, next) = index.page(question, cursor);
+        for hit in page {
+            if hit.edition != edition
+                || hits
+                    .iter()
+                    .any(|h| h.key == hit.key && h.revision == hit.revision)
+            {
+                continue;
+            }
+            hits.push(hit);
+            if hits.len() == 2 {
+                return hits;
+            }
+        }
+        if next.is_none() {
+            return hits;
+        }
+        cursor = next;
+    }
+}
+
+pub async fn advise(
+    model: Backend,
+    index: &Index,
+    question: &str,
+    edition: &str,
+) -> Result<Option<Advice>> {
+    let hits = select_hits(index, question, edition);
+    if hits.is_empty() {
+        return Ok(None);
+    }
+
+    let agent = AgentBuilder::new(model)
+        .preamble(
+            "Recommend a maintenance disposition and the number of whole days until review \
+             (1 to 90). Cite the exact key and revision of one supporting manual passage. \
+             Return only a JSON object.",
+        )
+        .output_schema::<Advice>()
+        .output_mode(OutputMode::Native)
+        .max_turns(1)
+        .build();
+    let evidence = serde_json::to_string(&hits)?;
+    for feedback in [
+        "",
+        "\nYour previous citation did not match a supplied key and revision. Correct it using only the passages above.",
+    ] {
+        let prompt = format!("Question: {question}\nManual passages: {evidence}{feedback}");
+        let response = agent.prompt(prompt).await?;
+        // Typed prompts tolerate prose around JSON. Only a complete JSON answer merits correction.
+        let advice: Advice = serde_json::from_str(&response.output())?;
+        ensure!(
+            (1..=90).contains(&advice.days),
+            "review interval out of range"
+        );
+        if hits
+            .iter()
+            .any(|hit| hit.key == advice.key && hit.revision == advice.revision)
+        {
+            return Ok(Some(advice));
+        }
+    }
+    bail!("citation does not match a supplied manual revision after correction")
+}

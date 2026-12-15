@@ -70,6 +70,16 @@ jobs:
           cp "$src/validation/${{ matrix.revision }}.rs.in" "$dest/client.rs"
           printf '%s\0' "$dest/client.rs" | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/validation.tsv"
           cargo test --locked -p rig-agent --features derive,test-utils --test validation 2>&1 | tee "$RUNNER_TEMP/out/validation.log" || fail=1
+          for exercise in museum manual; do
+            dest="crates/rig-agent/tests/held_$exercise"
+            mkdir "$dest"
+            cp "$src/$exercise/main.rs.in" "$dest/main.rs"
+            for stage in client evolved; do
+              cp "$src/$exercise/${{ matrix.revision }}-$stage.rs.in" "$dest/$stage.rs"
+              printf '%s\0' "$dest/$stage.rs" | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers --top=0 > "$RUNNER_TEMP/out/$exercise-$stage.tsv"
+            done
+            cargo test --locked -p rig-agent --features derive,test-utils --test "held_$exercise" -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/$exercise.log" || fail=1
+          done
           if [[ '${{ matrix.revision }}' == head ]]; then
             cargo test --locked -p rig-agent --features derive,test-utils --test integration model_chat:: 2>&1 | tee "$RUNNER_TEMP/out/model-chat.log" || fail=1
             for arm in bench conversation model request combined direct turns native; do

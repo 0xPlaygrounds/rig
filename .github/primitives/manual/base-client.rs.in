@@ -1,0 +1,54 @@
+use anyhow::{Result, ensure};
+use rig_agent::AgentBuilder;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::{Backend, Index};
+
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Disposition {
+    Inspect,
+    Replace,
+    Defer,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct Advice {
+    pub disposition: Disposition,
+    #[schemars(range(min = 1, max = 90))]
+    pub days: u8,
+    pub key: String,
+    pub revision: u32,
+}
+
+pub async fn advise(model: Backend, index: &Index, question: &str) -> Result<Option<Advice>> {
+    let (mut hits, _) = index.page(question, None);
+    hits.truncate(2);
+    if hits.is_empty() {
+        return Ok(None);
+    }
+
+    let agent = AgentBuilder::new(model)
+        .preamble(
+            "Recommend a maintenance disposition and the number of whole days until review \
+             (1 to 90). Cite the exact key and revision of one supporting manual passage.",
+        )
+        .max_output_retries(0)
+        .build();
+    let evidence = serde_json::to_string(&hits)?;
+    let advice = agent
+        .prompt_typed::<Advice>(format!("Question: {question}\nManual passages: {evidence}"))
+        .await?
+        .output;
+    ensure!(
+        (1..=90).contains(&advice.days),
+        "review interval out of range"
+    );
+    ensure!(
+        hits.iter()
+            .any(|hit| hit.key == advice.key && hit.revision == advice.revision),
+        "citation does not match a supplied manual revision"
+    );
+    Ok(Some(advice))
+}

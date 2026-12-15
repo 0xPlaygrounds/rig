@@ -1,0 +1,187 @@
+use std::convert::Infallible;
+
+use anyhow::{Context, Result, bail, ensure};
+use rig_agent::run::{
+    AgentRun, AgentRunStep, ExecCall, ModelTurn, PendingToolCall, prepare_request,
+};
+use rig_agent::{Agent, AgentBuilder};
+use rig_core::completion::Message;
+use rig_core::tool::{Tool, ToolContext, ToolResult, args_schema, decode_args};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::{Backend, Museum};
+
+pub struct Desk {
+    agent: Agent,
+    history: Vec<Message>,
+}
+
+impl Desk {
+    pub fn new(model: Backend, museum: Museum) -> Self {
+        let agent = AgentBuilder::new(model)
+            .tool(Reading(museum.clone()))
+            .tool(Booking(museum))
+            .max_turns(3)
+            .build();
+        Self {
+            agent,
+            history: Vec::new(),
+        }
+    }
+
+    pub async fn ask(&mut self, question: &str) -> Result<String> {
+        Ok(self.agent.chat(question, &mut self.history).await?.output())
+    }
+
+    async fn execute(&self, call: &ExecCall) -> ToolResult {
+        self.agent
+            .tool_server_handle()
+            .toolset()
+            .execute(
+                call.name().as_str(),
+                call.arguments().to_string(),
+                &mut ToolContext::default(),
+            )
+            .await
+    }
+}
+
+pub async fn start(
+    model: Backend,
+    museum: Museum,
+    question: &str,
+) -> Result<(u32, String, Vec<u8>)> {
+    let desk = Desk::new(model.clone(), museum);
+    let spec = desk.agent.run_spec();
+    let mut run = AgentRun::from_spec(&spec, question, None);
+    let AgentRunStep::CallModel {
+        prompt,
+        history,
+        turn,
+    } = run.next_step()?
+    else {
+        bail!("expected an initial model request");
+    };
+    let prepared = prepare_request(
+        &spec,
+        &model.capabilities().completion,
+        (*prompt).clone(),
+        &history,
+        desk.agent.tool_definitions(None).await?,
+        None,
+        None,
+    )?;
+    run.advertise_tools(turn, prepared.request.tools.clone());
+    let response = model.call(prepared.request).await?;
+    run.model_response(ModelTurn::from_policy(&response, prepared.policy))?;
+
+    let AgentRunStep::CallTools { calls } = run.next_step()? else {
+        bail!("expected a booking proposal");
+    };
+    let mut proposal = None;
+    for pending in calls {
+        let PendingToolCall::Execute(call) = pending else {
+            bail!("malformed tool call");
+        };
+        match call.name().as_str() {
+            Reading::NAME => {
+                let result = desk.execute(&call).await;
+                run.answer(call.answer(result))?;
+            }
+            Booking::NAME => {
+                ensure!(proposal.is_none(), "expected only one booking proposal");
+                proposal = Some(decode_args::<BookingArgs>(&call.arguments())?);
+            }
+            name => bail!("unexpected tool: {name}"),
+        }
+    }
+    let booking = proposal.context("missing booking proposal")?;
+    Ok((booking.number, booking.band, serde_json::to_vec(&run)?))
+}
+
+pub async fn resume(
+    model: Backend,
+    museum: Museum,
+    handoff: Vec<u8>,
+    approve: bool,
+) -> Result<(Desk, String)> {
+    let mut run: AgentRun = serde_json::from_slice(&handoff)?;
+    let AgentRunStep::CallTools { calls } = run.next_step()? else {
+        bail!("expected a pending booking");
+    };
+    let [PendingToolCall::Execute(call)] = calls.as_slice() else {
+        bail!("expected exactly one pending booking");
+    };
+    ensure!(
+        call.name().as_str() == Booking::NAME,
+        "pending call is not a booking"
+    );
+    let mut desk = Desk::new(model, museum);
+    let result = if approve {
+        desk.execute(call).await
+    } else {
+        ToolResult::skipped("The registrar rejected the booking. No reservation was made.")
+    };
+    run.answer(call.clone().answer(result))?;
+    // The decision covers only the reviewed call, not any subsequent proposal.
+    desk.agent.tool_server_handle().remove_tool(Booking::NAME);
+    let response = desk.agent.resume(run).await?;
+    let answer = response.output();
+    desk.history = response.messages;
+    Ok((desk, answer))
+}
+
+struct Reading(Museum);
+
+#[derive(Deserialize, JsonSchema)]
+struct ReadingArgs {
+    number: u32,
+}
+
+impl Tool for Reading {
+    const NAME: &'static str = "reading";
+    type Args = ReadingArgs;
+    type Output = String;
+    type Error = Infallible;
+
+    fn description(&self) -> String {
+        "Read a crate's temperature band and sensor reference before booking transport.".into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(&self, _: &mut ToolContext, args: Self::Args) -> Result<String, Infallible> {
+        let (band, sensor) = self.0.reading(args.number);
+        Ok(format!("Band: {band}\nSensor: {sensor}"))
+    }
+}
+
+struct Booking(Museum);
+
+#[derive(Deserialize, JsonSchema)]
+struct BookingArgs {
+    number: u32,
+    band: String,
+}
+
+impl Tool for Booking {
+    const NAME: &'static str = "booking";
+    type Args = BookingArgs;
+    type Output = String;
+    type Error = Infallible;
+
+    fn description(&self) -> String {
+        "Provisionally book transport using the crate's measured temperature band and return the ticket.".into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(&self, _: &mut ToolContext, args: Self::Args) -> Result<String, Infallible> {
+        Ok(self.0.booking(args.number, args.band))
+    }
+}
