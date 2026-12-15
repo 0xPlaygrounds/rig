@@ -1,0 +1,53 @@
+mod footprint {
+    use super::*;
+
+    // Match the fixture's static strings. Grow only the selected field(s),
+    // with deterministic ASCII that doesn't require additional JSON escaping.
+    fn grow(base: S, mut state: u32, bytes: usize) -> S {
+        let mut s = base.to_owned();
+        for _ in 0..bytes {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            s.push(char::from(b'A' + (state % 26) as u8));
+        }
+        s.leak()
+    }
+
+    #[test]
+    fn checkpoint_bytes() {
+        const N: usize = 32 * 1024;
+        let prompt = Case {
+            prompt: grow(BATCH.prompt, 1, N),
+            ..BATCH
+        };
+        let preface = Case {
+            intro: Box::leak(Box::new([BATCH.intro[0], grow(BATCH.intro[1], 2, N)])),
+            ..BATCH
+        };
+        let mut calls = BATCH.posts.to_vec();
+        for (i, call) in calls.iter_mut().enumerate() {
+            call.text = grow(call.text, 3 + i as u32, N / 2);
+        }
+        let tools = Case {
+            posts: calls.leak(),
+            ..BATCH
+        };
+        run(async {
+            for (shape, added, case) in [
+                ("base", 0, BATCH),
+                ("prompt", N, prompt),
+                ("preface", N, preface),
+                ("tools", N, tools),
+            ] {
+                let mut host = Host::new(case);
+                let cp = host.draft(Expect::Pending(&[0, 1]), Fault::None).await;
+                let draft = cp.len();
+                let cp = host.decide(cp, 1, Expect::Pending(&[0]), Fault::None).await;
+                let sibling = cp.len();
+                host.decide(cp, 0, Expect::Done, Fault::None).await;
+                println!("CHECKPOINT_BYTES\t{shape}\t{added}\t{draft}\t{sibling}");
+            }
+        });
+    }
+}

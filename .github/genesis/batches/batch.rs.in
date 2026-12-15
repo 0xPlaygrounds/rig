@@ -222,6 +222,13 @@ fn exercise(
         let Some((starts, release)) = waves.next() else {
             panic!("{label} extra wait: {:?}", tool.log)
         };
+        if expected.is_empty() && n >= 8 {
+            println!(
+                "PREFILL label={label} n={n} cap={cap} ordered={ordered} visits={} pairs={}",
+                VISITS.load(Relaxed),
+                Touches::study_conflicts().load(Relaxed)
+            );
+        }
         // Handlers yield once between the dispatch hook and the tool body.
         expected.extend(starts.iter().copied().map(Dispatch));
         for i in starts {
@@ -481,5 +488,35 @@ async fn work_matrix() {
             })
             .collect();
         exercise("late", calls, true, 64, Mode::Normal, waves);
+    }
+}
+
+#[tokio::test]
+async fn prefix_pressure() {
+    for n in [8, 64] {
+        let mut calls = vec![w("/held")];
+        calls.resize(n, w("/hot"));
+        let mut waves = vec![(vec![0, 1], 1)];
+        waves.extend((2..n).map(|i| (vec![i], i)));
+        waves.push((vec![], 0));
+        exercise("pinned", calls, true, 3, Mode::Normal, waves);
+
+        let mut calls = vec![Touches::Reads(Scope::Anything)];
+        calls.extend((1..n).map(|i| w(&format!("/f{i}"))));
+        let mut waves = vec![(vec![0], 0), (vec![1, 2], 1)];
+        waves.extend((2..n - 1).map(|i| (vec![i + 1], i)));
+        waves.push((vec![], n - 1));
+        exercise("broad", calls, true, 2, Mode::Normal, waves);
+
+        let m = n / 2;
+        let mut calls = vec![w("/a"); m];
+        calls.extend((m..n).map(|i| if i % 2 == 0 { w("/b") } else { w("/c") }));
+        let mut waves = vec![(vec![0, m, m + 1], 0)];
+        waves.extend((1..m).map(|i| (vec![i], i)));
+        for start in [m, m + 1] {
+            waves.push((vec![], start));
+            waves.extend((start + 2..n).step_by(2).map(|i| (vec![i], i)));
+        }
+        exercise("alternating", calls, true, 4, Mode::Normal, waves);
     }
 }

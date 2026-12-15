@@ -1,0 +1,141 @@
+//! Stream a release announcement and collect the editor's decisions.
+//!
+//! ```no_run
+//! # async fn start(model: rig_core::DynModel<rig_core::operation::Completion>, desk: &mut dyn news::Desk) -> Result<(), kernel::Error> {
+//! let update = news::advance(model, desk, news::Action::Draft("Announce 2.0".into())).await?;
+//! # Ok(()) }
+//! ```
+
+use kernel::{Error, Run};
+use rig_core::{
+    DynModel,
+    completion::{CompletionRequest, Effort, ToolDefinition, Usage},
+    message::{ToolCall, ToolName},
+    operation::Completion,
+    tool::{ToolOutput, ToolResult},
+};
+
+pub trait Desk {
+    fn show(&mut self, fragment: &str);
+    fn publish(&mut self, call_id: &str, text: &str) -> String;
+}
+
+pub enum Action {
+    Draft(String),
+    Decide {
+        checkpoint: Vec<u8>,
+        call_id: String,
+        approve: bool,
+    },
+}
+
+pub struct Proposal {
+    pub call_id: String,
+    pub text: String,
+}
+
+pub enum Page {
+    Review {
+        pending: Vec<Proposal>,
+        checkpoint: Vec<u8>,
+    },
+    Finished {
+        answer: String,
+    },
+}
+
+pub struct Update {
+    pub page: Page,
+    pub bills: Vec<Usage>,
+    pub total: Usage,
+}
+
+const PUBLISH: &str = "publish";
+
+fn draft(prompt: String) -> Result<Run, Error> {
+    if prompt.trim().is_empty() {
+        return Err("blank announcement prompt".into());
+    }
+    let publish = ToolDefinition::new(
+        ToolName::new(PUBLISH)?,
+        "Post one release note.",
+        serde_json::json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"],
+            "additionalProperties": false
+        }),
+    );
+    Ok(Run::new(
+        CompletionRequest::new(prompt)
+            .reasoning(Effort::Medium)
+            .tool(publish),
+    ))
+}
+
+fn text(call: &ToolCall) -> Result<&str, Error> {
+    let input = &call.function;
+    if input.name != PUBLISH || input.invalid_arguments.is_some() || input.arguments.len() != 1 {
+        return Err("invalid publish call".into());
+    }
+    input
+        .arguments
+        .get("text")
+        .and_then(|text| text.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| "missing or blank release note".into())
+}
+
+/// Start a draft or decide one outstanding proposal in a trusted, single-use
+/// checkpoint. A rejected ID has no effects. A stream failure after publication
+/// does not roll back the post.
+pub async fn advance(
+    model: DynModel<Completion>,
+    desk: &mut dyn Desk,
+    action: Action,
+) -> Result<Update, Error> {
+    let mut run = match action {
+        Action::Draft(prompt) => draft(prompt)?,
+        Action::Decide {
+            checkpoint,
+            call_id,
+            approve,
+        } => {
+            let mut run: Run = serde_json::from_slice(&checkpoint)?;
+            run.resolve(&call_id, |call| {
+                if !approve {
+                    return Ok(ToolResult::skipped("Declined by editor"));
+                }
+                let receipt = desk.publish(&call_id, text(call)?);
+                if receipt.trim().is_empty() {
+                    return Err("blank publication receipt".into());
+                }
+                Ok(ToolResult::success(ToolOutput::text(receipt)))
+            })?;
+            run
+        }
+    };
+    let page = match run.drive(&model, |fragment| desk.show(fragment)).await? {
+        Some(answer) => Page::Finished { answer },
+        None => {
+            let pending = run
+                .pending()
+                .map(|call| {
+                    Ok(Proposal {
+                        call_id: call.id.wire().into_owned(),
+                        text: text(call)?.to_owned(),
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            Page::Review {
+                pending,
+                checkpoint: serde_json::to_vec(&run)?,
+            }
+        }
+    };
+    Ok(Update {
+        page,
+        bills: run.bills().to_vec(),
+        total: run.total(),
+    })
+}

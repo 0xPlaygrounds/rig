@@ -1,0 +1,206 @@
+pub mod queue;
+
+use std::sync::Arc;
+
+use futures::StreamExt;
+use queue::Error;
+use rig_agent::run::{
+    AgentRun, AgentRunStep, ExecCall, ModelTurn, ModelTurnOutcome, PendingToolCall, TurnPolicy,
+};
+use rig_core::{
+    DynModel,
+    completion::{CompletionRequest, Effort, Message, ToolDefinition, Usage},
+    message::ToolName,
+    operation::Completion,
+    streaming::{Item, StreamEvent, Streamed},
+    tool::{ToolOutput, ToolResult},
+};
+use serde_json::json;
+
+pub trait Desk {
+    fn show(&mut self, fragment: &str);
+    fn publish(&mut self, call_id: &str, text: &str) -> String;
+}
+
+pub enum Action {
+    Draft(String),
+    Decide {
+        checkpoint: Vec<u8>,
+        call_id: String,
+        approve: bool,
+    },
+}
+
+pub struct Proposal {
+    pub call_id: String,
+    pub text: String,
+}
+
+pub enum Page {
+    Review {
+        pending: Vec<Proposal>,
+        checkpoint: Vec<u8>,
+    },
+    Finished {
+        answer: String,
+    },
+}
+
+pub struct Update {
+    pub page: Page,
+    pub bills: Vec<Usage>,
+    pub total: Usage,
+}
+
+const PUBLISH: &str = "publish";
+
+fn configure(request: CompletionRequest) -> Result<CompletionRequest, Error> {
+    Ok(request.reasoning(Effort::Medium).tool(ToolDefinition::new(
+        ToolName::new(PUBLISH)?,
+        "Post one release note.",
+        json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": false
+        }),
+    )))
+}
+
+fn text(call: &ExecCall) -> Result<&str, Error> {
+    call.tool_call()
+        .function
+        .arguments
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing release note text".into())
+}
+
+fn proposal(call: PendingToolCall) -> Result<Proposal, Error> {
+    let PendingToolCall::Execute(call) = call else {
+        return Err("invalid release note proposal".into());
+    };
+    Ok(Proposal {
+        call_id: call.id().wire().into_owned(),
+        text: text(&call)?.to_owned(),
+    })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Session {
+    run: AgentRun,
+    // Imported history has no completion records in this run.
+    prior: Vec<Usage>,
+}
+
+impl Session {
+    fn into_bills(mut self) -> Vec<Usage> {
+        self.prior
+            .extend(self.run.completion_calls().iter().map(|c| c.usage));
+        self.prior
+    }
+
+    fn decide(
+        checkpoint: &[u8],
+        call_id: &str,
+        approve: bool,
+        desk: &mut dyn Desk,
+        require_last: bool,
+    ) -> Result<Self, Error> {
+        let mut session: Self = serde_json::from_slice(checkpoint)?;
+        let AgentRunStep::CallTools { calls } = session.run.next_step()? else {
+            return Err("not a review checkpoint".into());
+        };
+        if require_last && calls.len() != 1 {
+            return Err("other proposals are outstanding".into());
+        }
+        let call = calls
+            .into_iter()
+            .find_map(|pending| match pending {
+                PendingToolCall::Execute(call) if call.id().wire().as_ref() == call_id => {
+                    Some(call)
+                }
+                _ => None,
+            })
+            .ok_or("proposal is not outstanding")?;
+        let result = if approve {
+            ToolResult::success(ToolOutput::text(desk.publish(call_id, text(&call)?)))
+        } else {
+            ToolResult::skipped("Declined by editor")
+        };
+        session.run.answer(call.answer(result))?;
+        Ok(session)
+    }
+
+    async fn drive(
+        mut self,
+        desk: &mut dyn Desk,
+        open: impl FnOnce(Arc<Message>, Vec<Arc<Message>>) -> Result<Streamed<Completion>, Error>,
+    ) -> Result<Update, Error> {
+        let mut step = self.run.next_step()?;
+        if let AgentRunStep::CallModel {
+            prompt, history, ..
+        } = step
+        {
+            let mut stream = open(prompt, history)?;
+            while let Some(item) = stream.next().await {
+                if let Item::Event(StreamEvent::Text { text, .. }) = item?
+                    && !text.is_empty()
+                {
+                    self.run.record_answer_forwarded();
+                    desk.show(&text);
+                }
+            }
+            let policy = TurnPolicy::new([PUBLISH.to_owned()].into(), None, None)?;
+            let turn = ModelTurn::from_response(stream.finish().await?, policy);
+            if !matches!(
+                self.run.model_response(turn)?,
+                ModelTurnOutcome::Continue { .. }
+            ) {
+                return Err("unexpected release note tool call".into());
+            }
+            step = self.run.next_step()?;
+        }
+        let page = match step {
+            AgentRunStep::CallTools { calls } => Page::Review {
+                pending: calls.into_iter().map(proposal).collect::<Result<_, _>>()?,
+                checkpoint: serde_json::to_vec(&self)?,
+            },
+            AgentRunStep::Done(reply) => Page::Finished {
+                answer: reply.output(),
+            },
+            AgentRunStep::CallModel { .. } => return Err("unexpected additional request".into()),
+        };
+        let bills = self.into_bills();
+        let total = bills
+            .iter()
+            .copied()
+            .fold(Usage::default(), std::ops::Add::add);
+        Ok(Update { page, bills, total })
+    }
+}
+
+pub async fn advance(
+    model: DynModel<Completion>,
+    desk: &mut dyn Desk,
+    action: Action,
+) -> Result<Update, Error> {
+    let session = match action {
+        Action::Draft(prompt) => Session {
+            run: AgentRun::new(Message::user(prompt)).max_turns(2),
+            prior: Vec::new(),
+        },
+        Action::Decide {
+            checkpoint,
+            call_id,
+            approve,
+        } => Session::decide(&checkpoint, &call_id, approve, desk, false)?,
+    };
+    session
+        .drive(desk, |prompt, history| {
+            let request = CompletionRequest::new(Arc::unwrap_or_clone(prompt)).messages(history);
+            Ok(model.stream(configure(request)?)?)
+        })
+        .await
+}

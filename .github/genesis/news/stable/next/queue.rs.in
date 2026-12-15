@@ -1,0 +1,46 @@
+use crate::{Desk, Session, Update, configure};
+use rig_agent::run::AgentRun;
+use rig_core::{
+    completion::{CompletionRequest, Message, Usage},
+    operation::Completion,
+    streaming::Streamed,
+};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+pub struct Job {
+    pub messages: Vec<Message>,
+    pub bills: Vec<Usage>,
+}
+
+pub fn enqueue(
+    checkpoint: Vec<u8>,
+    call_id: String,
+    approve: bool,
+    desk: &mut dyn Desk,
+) -> Result<Job, Error> {
+    let session = Session::decide(&checkpoint, &call_id, approve, desk, true)?;
+    Ok(Job {
+        messages: session.run.full_history(),
+        bills: session.into_bills(),
+    })
+}
+
+pub fn request(job: &Job) -> Result<CompletionRequest, Error> {
+    configure(job.messages.clone().into())
+}
+
+pub async fn receive(
+    mut job: Job,
+    stream: Streamed<Completion>,
+    desk: &mut dyn Desk,
+) -> Result<Update, Error> {
+    let prompt = job.messages.pop().ok_or("empty conversation")?;
+    let session = Session {
+        run: AgentRun::new(prompt)
+            .with_history(job.messages)
+            .max_turns(2),
+        prior: job.bills,
+    };
+    session.drive(desk, |_, _| Ok(stream)).await
+}

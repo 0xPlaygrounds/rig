@@ -1,0 +1,139 @@
+// Append inside the disposable batch module. Model keys are equality classes,
+// not production paths. Each bit in `needs` names a required completion.
+#[derive(Clone, Copy)]
+struct Access(char, bool);
+
+impl Access {
+    fn probe(self) -> Touches {
+        let path = format!("/{}", self.0);
+        if self.1 { w(&path) } else { r(&path) }
+    }
+}
+
+type Wave = (Vec<usize>, usize);
+
+fn release_tree(word: &[Access], cap: usize, mut check: impl FnMut(&[Wave])) {
+    let needs: Vec<usize> = word
+        .iter()
+        .enumerate()
+        .map(|(i, here)| {
+            word.iter()
+                .take(i)
+                .enumerate()
+                .filter(|(_, before)| before.0 == here.0 && (before.1 || here.1))
+                .fold(0, |mask, (j, _)| mask | (1 << j))
+        })
+        .collect();
+
+    fn walk(
+        needs: &[usize],
+        cap: usize,
+        done: usize,
+        active: usize,
+        waves: &mut Vec<Wave>,
+        check: &mut impl FnMut(&[Wave]),
+    ) {
+        if waves.len() == needs.len() {
+            check(waves);
+            return;
+        }
+        let starts: Vec<_> = needs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, mask)| {
+                ((done | active) & (1 << i) == 0 && *mask & !done == 0).then_some(i)
+            })
+            .take(cap - active.count_ones() as usize)
+            .collect();
+        let running = starts.iter().fold(active, |bits, &i| bits | (1 << i));
+        assert_ne!(running, 0, "incomplete acyclic batch");
+        for i in 0..needs.len() {
+            let bit = 1 << i;
+            if running & bit != 0 {
+                waves.push((starts.clone(), i));
+                walk(needs, cap, done | bit, running ^ bit, waves, check);
+                waves.pop();
+            }
+        }
+    }
+    walk(&needs, cap, 0, 0, &mut Vec::new(), &mut check);
+}
+
+#[tokio::test]
+async fn sweep() {
+    let alphabet = [
+        ('r', Access('a', false)),
+        ('w', Access('a', true)),
+        ('b', Access('b', true)),
+    ];
+    for (n, expected) in (1u32..=4).zip([3, 14, 71, 374]) {
+        let mut checked = 0;
+        for mut code in 0..alphabet.len().pow(n) {
+            let mut label = String::from("sweep");
+            let word: Vec<_> = (0..n)
+                .map(|_| {
+                    let &(name, access) = alphabet
+                        .get(code % alphabet.len())
+                        .expect("base three digit");
+                    code /= alphabet.len();
+                    label.push(name);
+                    access
+                })
+                .collect();
+            release_tree(&word, 2, |waves| {
+                let mut case = label.clone();
+                case.push('x');
+                case.extend(waves.iter().map(|(_, i)| char::from(b'a' + *i as u8)));
+                exercise(
+                    &case,
+                    word.iter().copied().map(Access::probe).collect(),
+                    true,
+                    2,
+                    Mode::Normal,
+                    waves.to_vec(),
+                );
+                checked += 1;
+            });
+        }
+        assert_eq!(checked, expected, "length {n}");
+    }
+
+    // Hold 5 until last. Releasing 1 wakes 3 and 4 with one free slot.
+    // Releasing 0 then wakes 2 ahead of ready 4, itself ahead of unseen 6.
+    let word = [
+        Access('a', true),
+        Access('b', true),
+        Access('a', false),
+        Access('b', false),
+        Access('b', false),
+        Access('c', true),
+        Access('d', true),
+    ];
+    let mut selected = 0;
+    release_tree(&word, 3, |waves| {
+        if waves.iter().map(|(_, i)| *i).eq([1, 0, 2, 4, 6, 3, 5]) {
+            assert_eq!(
+                waves,
+                &[
+                    (vec![0, 1, 5], 1),
+                    (vec![3], 0),
+                    (vec![2], 2),
+                    (vec![4], 4),
+                    (vec![6], 6),
+                    (vec![], 3),
+                    (vec![], 5)
+                ]
+            );
+            exercise(
+                "sweeppriority",
+                word.iter().copied().map(Access::probe).collect(),
+                true,
+                3,
+                Mode::Normal,
+                waves.to_vec(),
+            );
+            selected += 1;
+        }
+    });
+    assert_eq!(selected, 1);
+}

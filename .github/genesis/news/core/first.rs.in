@@ -1,0 +1,214 @@
+use futures::StreamExt;
+use rig_core::{
+    DynModel,
+    completion::{CompletionRequest, Effort, ToolDefinition, Usage},
+    message::{AssistantMessage, Message, ToolCall, ToolName, ToolResult, ToolResultContent},
+    operation::Completion,
+    streaming::{Item, StreamEvent},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+pub trait Desk {
+    fn show(&mut self, fragment: &str);
+    fn publish(&mut self, call_id: &str, text: &str) -> String;
+}
+
+pub enum Action {
+    Draft(String),
+    Decide {
+        checkpoint: Vec<u8>,
+        call_id: String,
+        approve: bool,
+    },
+}
+
+pub struct Proposal {
+    pub call_id: String,
+    pub text: String,
+}
+
+pub enum Page {
+    Review {
+        pending: Vec<Proposal>,
+        checkpoint: Vec<u8>,
+    },
+    Finished {
+        answer: String,
+    },
+}
+
+pub struct Update {
+    pub page: Page,
+    pub bills: Vec<Usage>,
+    pub total: Usage,
+}
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+impl Update {
+    fn new(page: Page, bills: Vec<Usage>) -> Self {
+        let total = bills
+            .iter()
+            .copied()
+            .fold(Usage::default(), std::ops::Add::add);
+        Self { page, bills, total }
+    }
+}
+
+const PUBLISH: &str = "publish";
+
+async fn stream(
+    model: &DynModel<Completion>,
+    desk: &mut dyn Desk,
+    request: CompletionRequest,
+) -> Result<(AssistantMessage, Usage, String), Error> {
+    let publish = ToolDefinition::new(
+        ToolName::new(PUBLISH)?,
+        "Post one release note.",
+        json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": false
+        }),
+    );
+    let mut stream = model.stream(request.reasoning(Effort::Medium).tool(publish))?;
+    let mut answer = String::new();
+    while let Some(item) = stream.next().await {
+        if let Item::Event(StreamEvent::Text { text, .. }) = item?
+            && !text.is_empty()
+        {
+            desk.show(&text);
+            answer.push_str(&text);
+        }
+    }
+    let reply = stream.finish().await?;
+    if reply.stop().is_failure() || reply.cut_off_calls().next().is_some() {
+        return Err("incomplete or failed reply".into());
+    }
+    let turn = reply.head().with_content(reply.choice);
+    Ok((turn, reply.usage, answer))
+}
+
+fn proposed_text(call: &ToolCall) -> Result<&str, Error> {
+    let f = &call.function;
+    if f.name.as_str() == PUBLISH
+        && f.invalid_arguments.is_none()
+        && f.arguments.len() == 1
+        && let Some(text) = f.arguments.get("text").and_then(|v| v.as_str())
+        && !text.trim().is_empty()
+    {
+        return Ok(text);
+    }
+    Err("invalid publish proposal".into())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Review {
+    prompt: String,
+    turn: AssistantMessage,
+    bill: Usage,
+    // One fixed slot per tool call, not per content block or per decision.
+    results: Vec<Option<ToolResult>>,
+}
+
+impl Review {
+    fn pending(&mut self) -> impl Iterator<Item = (&ToolCall, &mut Option<ToolResult>)> {
+        self.turn
+            .tool_calls()
+            .zip(&mut self.results)
+            .filter(|(_, slot)| slot.is_none())
+    }
+}
+
+/// Stream a draft or settle one outstanding proposal from a trusted checkpoint.
+/// Decisions are serial. A successful decision consumes its checkpoint.
+/// Unknown and settled IDs fail before callbacks. A stream error can follow
+/// visible text or a publication, so it does not imply that retrying is safe.
+pub async fn advance(
+    model: DynModel<Completion>,
+    desk: &mut dyn Desk,
+    action: Action,
+) -> Result<Update, Box<dyn std::error::Error + Send + Sync>> {
+    let mut review = match action {
+        Action::Draft(prompt) => {
+            if prompt.trim().is_empty() {
+                return Err("blank prompt".into());
+            }
+            let request = CompletionRequest::new(Message::user(&prompt));
+            let (turn, bill, answer) = stream(&model, desk, request).await?;
+            let count = turn.tool_calls().count();
+            if count == 0 {
+                return Ok(Update::new(Page::Finished { answer }, vec![bill]));
+            }
+            if count > 2 {
+                return Err("too many proposals".into());
+            }
+            Review {
+                prompt,
+                turn,
+                bill,
+                results: vec![None; count],
+            }
+        }
+        Action::Decide {
+            checkpoint,
+            call_id,
+            approve,
+        } => {
+            let mut review: Review = serde_json::from_slice(&checkpoint)?;
+            let (call, slot) = review
+                .pending()
+                .find(|(call, _)| call.id.wire() == call_id.as_str())
+                .ok_or("not an outstanding proposal")?;
+            let text = if approve {
+                desk.publish(&call_id, proposed_text(call)?)
+            } else {
+                "Declined by editor".to_owned()
+            };
+            let mut result = call.result(vec![ToolResultContent::text(text)]);
+            result.is_error = !approve;
+            *slot = Some(result);
+            review
+        }
+    };
+
+    let mut pending = Vec::new();
+    for (call, _) in review.pending() {
+        pending.push(Proposal {
+            call_id: call.id.wire().into_owned(),
+            text: proposed_text(call)?.to_owned(),
+        });
+    }
+    if !pending.is_empty() {
+        if let [a, b] = pending.as_slice()
+            && a.call_id == b.call_id
+        {
+            return Err("duplicate proposal ID".into());
+        }
+        let checkpoint = serde_json::to_vec(&review)?;
+        return Ok(Update::new(
+            Page::Review {
+                pending,
+                checkpoint,
+            },
+            vec![review.bill],
+        ));
+    }
+
+    // The request builder inserts history before its final message.
+    let results = review.results.into_iter().flatten().collect();
+    let request = CompletionRequest::new(Message::tool_results(results)).messages([
+        Message::user(review.prompt),
+        Message::Assistant(review.turn),
+    ]);
+    let (turn, bill, answer) = stream(&model, desk, request).await?;
+    if turn.tool_calls().next().is_some() {
+        return Err("unexpected proposal after review".into());
+    }
+    Ok(Update::new(
+        Page::Finished { answer },
+        vec![review.bill, bill],
+    ))
+}

@@ -1,0 +1,92 @@
+#[test]
+fn a_fresh_user_steer_preempts_a_ready_detached_reply_writer() {
+    #[derive(Resource, Default)]
+    struct Cut {
+        held: Option<(Entity, Entity)>,
+        ready_at_accept: bool,
+    }
+
+    fn replace(
+        calls: Query<(Entity, &ToolRequest, &ForAgent), (ReadyToStart, With<CallOf>)>,
+        mut cut: ResMut<Cut>,
+        mut commands: Commands,
+    ) {
+        for (original, request, &ForAgent(agent)) in &calls {
+            let writer = commands.spawn((request.clone(), ForAgent(agent))).id();
+            commands.entity(original).insert(SupersededBy(writer));
+            cut.held = Some((writer, commands.spawn(HoldOf(writer)).id()));
+        }
+    }
+
+    fn accepted(
+        started: On<Add<Started>>,
+        messages: Query<&Incoming>,
+        writers: Query<&Decision, (ReadyToStart, With<Supersedes>, Without<CallOf>)>,
+        mut cut: ResMut<Cut>,
+    ) {
+        if messages
+            .get(started.entity)
+            .is_ok_and(|message| message.text() == "stop now")
+            && let Some((writer, _)) = cut.held
+        {
+            cut.ready_at_accept = writers
+                .get(writer)
+                .is_ok_and(|decision| !decision.is_decided());
+        }
+    }
+
+    let model = Model::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("understood"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    app.init_resource::<Cut>()
+        .add_systems(AgentPass, replace.in_set(Stage::Gate))
+        .add_observer(accepted);
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run step", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        world.resource::<Cut>().held.is_some()
+    });
+    let held = app.world().resource::<Cut>().held;
+    assert!(held.is_some());
+    let Some((writer, hold)) = held else { return };
+    assert!(app.world().get::<Admitted>(writer).is_some());
+    assert!(started_ids(&app).is_empty());
+
+    // Release before delivery. Gate has not seen an accepted steer yet,
+    // but Start accepts it before selecting the dispatch batch.
+    app.world_mut().despawn(hold);
+    app.world_mut()
+        .trigger(Deliver::new(agent, "stop now", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<StartedCalls>().0.is_empty() || !world.resource::<Ended>().0.is_empty()
+    });
+    assert!(app.world().resource::<Cut>().ready_at_accept);
+    assert!(
+        app.world().resource::<StartedCalls>().0.is_empty(),
+        "dispatched after steering: {:?}",
+        app.world().resource::<StartedCalls>().0
+    );
+    let requests = model.requests();
+    assert!(requests.get(1).is_some());
+    let Some(next) = requests.get(1) else { return };
+    assert_eq!(
+        tool_results_in(next),
+        [("c1".to_owned(), true, STEERED_SKIP.to_owned())]
+    );
+    assert_eq!(
+        user_texts_in(next).last().map(String::as_str),
+        Some("stop now")
+    );
+}

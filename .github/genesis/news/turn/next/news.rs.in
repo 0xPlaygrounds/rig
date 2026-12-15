@@ -1,0 +1,134 @@
+//! Stream release announcements and hold each publishing batch for review.
+
+pub mod queue;
+
+use kernel::{Batch, Error, Step};
+use queue::Job;
+use rig_core::{
+    DynModel,
+    completion::{Message, Usage},
+    message::ToolCall,
+    operation::Completion,
+    tool::{ToolOutput, ToolResult},
+};
+
+pub trait Desk {
+    fn show(&mut self, fragment: &str);
+    fn publish(&mut self, call_id: &str, text: &str) -> String;
+}
+
+pub enum Action {
+    Draft(String),
+    Decide {
+        checkpoint: Vec<u8>,
+        call_id: String,
+        approve: bool,
+    },
+}
+
+pub struct Proposal {
+    pub call_id: String,
+    pub text: String,
+}
+
+pub enum Page {
+    Review {
+        pending: Vec<Proposal>,
+        checkpoint: Vec<u8>,
+    },
+    Finished {
+        answer: String,
+    },
+}
+
+pub struct Update {
+    pub page: Page,
+    pub bills: Vec<Usage>,
+    pub total: Usage,
+}
+
+const PUBLISH: &str = "publish";
+
+fn proposal(call: &ToolCall) -> Result<Proposal, Error> {
+    let f = &call.function;
+    if f.name.as_str() != PUBLISH || f.invalid_arguments.is_some() || f.arguments.len() != 1 {
+        return Err("invalid publish call".into());
+    }
+    let text = f
+        .arguments
+        .get("text")
+        .and_then(|v| v.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .ok_or("missing or blank release note")?;
+    Ok(Proposal {
+        call_id: call.id.to_string(),
+        text: text.to_owned(),
+    })
+}
+
+fn decision(
+    desk: &mut dyn Desk,
+    approve: bool,
+) -> impl FnOnce(&ToolCall) -> Result<ToolResult, Error> {
+    move |call| {
+        if !approve {
+            return Ok(ToolResult::skipped("Declined by editor"));
+        }
+        let note = proposal(call)?;
+        let receipt = desk.publish(&note.call_id, &note.text);
+        Ok(ToolResult::success(ToolOutput::text(receipt)))
+    }
+}
+
+fn update(page: Page, bills: Vec<Usage>) -> Update {
+    let total = bills
+        .iter()
+        .copied()
+        .fold(Usage::new(), |sum, bill| sum + bill);
+    Update { page, bills, total }
+}
+
+fn review(batch: Batch) -> Result<Update, Error> {
+    let pending = batch.pending().map(proposal).collect::<Result<_, _>>()?;
+    let checkpoint = serde_json::to_vec(&batch)?;
+    Ok(update(
+        Page::Review {
+            pending,
+            checkpoint,
+        },
+        batch.bills().to_vec(),
+    ))
+}
+
+/// Stream until the next review or answer. Decisions consume a trusted,
+/// same-version checkpoint. Rejected ids have no external effect.
+pub async fn advance(
+    model: DynModel<Completion>,
+    desk: &mut dyn Desk,
+    action: Action,
+) -> Result<Update, Error> {
+    let job = match action {
+        Action::Draft(prompt) => {
+            if prompt.trim().is_empty() {
+                return Err("empty draft prompt".into());
+            }
+            Job {
+                messages: vec![Message::user(prompt)],
+                bills: Vec::new(),
+            }
+        }
+        Action::Decide {
+            checkpoint,
+            call_id,
+            approve,
+        } => {
+            let batch: Batch = serde_json::from_slice(&checkpoint)?;
+            match batch.resolve(&call_id, decision(desk, approve))? {
+                Step::Waiting(batch) => return review(batch),
+                Step::Done(job) => job,
+            }
+        }
+    };
+    let stream = model.stream(queue::request(&job)?)?;
+    queue::receive(job, stream, desk).await
+}

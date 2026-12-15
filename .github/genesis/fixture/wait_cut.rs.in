@@ -1,0 +1,110 @@
+#[test]
+fn releasing_a_plugins_wait_does_not_release_a_reply_conflict() {
+    use crate::stage::{Admitted, GateSystems, Waiting};
+    use crate::tools::{ToolCalled, ToolOptions};
+
+    #[derive(Component)]
+    struct PluginWriter;
+
+    #[derive(Resource, Default)]
+    struct Cut {
+        blocker: Option<(Entity, Entity)>,
+        released: bool,
+        opened: bool,
+    }
+
+    // Both original reads passed the footprint check. The plugin's writer
+    // already has its own wait when it acquires the second position.
+    fn replace(
+        reads: Query<(Entity, &ToolRequest, &ForAgent), (ReadyToStart, Added<Admitted>)>,
+        mut cut: ResMut<Cut>,
+        mut commands: Commands,
+    ) {
+        let find = |name: &str| {
+            reads.iter().find_map(|(entity, request, agent)| {
+                (request.call.function.name.as_str() == name).then_some((entity, agent.0))
+            })
+        };
+        let (Some((first, agent)), Some((second, _))) = (find("look"), find("peek")) else {
+            return;
+        };
+        let Ok(name) = ToolName::new("writer") else {
+            return;
+        };
+        let call = ToolCall::from_wire(
+            "replacement",
+            ToolFunction::new(name, serde_json::json!({})),
+        );
+        cut.blocker = Some((first, commands.spawn(HoldOf(first)).id()));
+        commands
+            .spawn((ToolRequest { call }, ForAgent(agent), PluginWriter, Waiting))
+            .add_related::<SupersededBy>(&[second]);
+    }
+
+    // The loser already settled at a later Commit. Only the plugin's
+    // original wait is released here, not the earlier read's hold or a link.
+    fn release(
+        losers: Query<&SupersededBy, With<Settled>>,
+        writers: Query<&Footprint, (With<PluginWriter>, With<Admitted>, With<Waiting>)>,
+        blocked: Query<&Footprint, (With<Holds>, Without<Settled>)>,
+        mut cut: ResMut<Cut>,
+        mut commands: Commands,
+    ) {
+        if cut.released {
+            return;
+        }
+        let Some((first, _)) = cut.blocker else {
+            return;
+        };
+        for loser in &losers {
+            let (Ok(read), Ok(write)) = (blocked.get(first), writers.get(loser.0)) else {
+                continue;
+            };
+            if write.0.conflicts_with(&read.0) {
+                cut.released = true;
+                commands.entity(loser.0).remove::<Waiting>();
+            }
+        }
+    }
+
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::tool_call("first", "look", serde_json::json!({})),
+        MockStreamEvent::tool_call("second", "peek", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let mut app = tools_app(&MemoryStore::default(), &model, |app| {
+        let options = ToolOptions {
+            footprint: Some(Touches::Writes(Scope::Anything)),
+        };
+        app.init_resource::<Cut>()
+            .add_tool(Peek)
+            .add_open_tool(
+                "writer",
+                "Write and wait.",
+                options,
+                |_: On<ToolCalled<Value>>, mut cut: ResMut<Cut>| {
+                    cut.opened = true;
+                },
+            )
+            .add_systems(AgentPass, replace.in_set(Stage::Gate))
+            .add_systems(AgentPass, release.in_set(GateSystems::After));
+    });
+    if let Some(agent) = first_agent(&mut app) {
+        app.world_mut()
+            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    }
+    assert!(run_until(&mut app, |world| world
+        .resource::<Cut>()
+        .released));
+    let Some((first, hold)) = app.world().resource::<Cut>().blocker else {
+        return;
+    };
+    assert!(app.world().get::<Holds>(first).is_some());
+    assert!(app.world().get::<Settled>(first).is_none());
+    assert!(
+        !app.world().resource::<Cut>().opened,
+        "writer opened while the conflicting earlier read was still held"
+    );
+    app.world_mut().despawn(hold);
+    assert!(run_until(&mut app, |world| world.resource::<Cut>().opened));
+}

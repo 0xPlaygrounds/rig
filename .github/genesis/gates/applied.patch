@@ -120,12 +120,15 @@ index 42d7febf560d24e199c93ee962897ae8f55d7537..cd8b99fc7406e6505e5a1fe70049d9ed
 +        for item in changing.filter(|item| item.tool.is_some()) {
 +            if let Some(slots) = order.replacements.get(&item.entity) {
 diff --git a/crates/rig-ecs/src/turn.rs b/crates/rig-ecs/src/turn.rs
-index 5fa89183c3d538725fa88e9a165c7188ffa035b6..7411303b392bb583ed38dbe520286ca43a4d260f 100644
+index 5fa89183c3d538725fa88e9a165c7188ffa035b6..487e43eb83ec11c73283f920c4187c9d02efbccd 100644
 --- a/crates/rig-ecs/src/turn.rs
 +++ b/crates/rig-ecs/src/turn.rs
 @@ -23 +23 @@ use async_channel::{Receiver, Sender};
 -use bevy_ecs::entity::{EntityHashSet, EntityIndexMap};
 +use bevy_ecs::entity::EntityHashSet;
+@@ -26 +26 @@ use bevy_ecs::prelude::*;
+-use bevy_ecs::query::QueryData;
++use bevy_ecs::query::{QueryData, QueryFilter};
 @@ -72,2 +72,2 @@ use super::stage::{
 -    PendingDecision, Published, ReadyToSettle, Settled, Started, SupersededBy, Supersedes, Waiting,
 -    apply_decision, cancel, release, stop_running,
@@ -244,7 +247,7 @@ index 5fa89183c3d538725fa88e9a165c7188ffa035b6..7411303b392bb583ed38dbe520286ca4
 +                commands
 +                    .entity(call.entity)
 +                    .try_insert((Waiting, ReplyWait));
-@@ -2071,7 +2063,36 @@ pub(crate) fn wait_in_order(
+@@ -2071,7 +2063,37 @@ pub(crate) fn wait_in_order(
 -    for (entity, (waiting, required)) in waits {
 -        if waiting != required {
 -            if required {
@@ -260,15 +263,16 @@ index 5fa89183c3d538725fa88e9a165c7188ffa035b6..7411303b392bb583ed38dbe520286ca4
 +
 +/// Includes previous winners no longer answering any reply. A `Waiting`
 +/// inserted by a plugin alone is not a kernel wait.
-+pub(crate) type WaitingCall = (
-+    With<Waiting>,
-+    With<ReplyWait>,
-+    With<ToolRequest>,
-+    Without<Started>,
-+    Without<Settled>,
-+    Without<Outcome>,
-+    Without<SupersededBy>,
-+);
++#[derive(QueryFilter)]
++pub(crate) struct WaitingCall {
++    _waiting: With<Waiting>,
++    _owned: With<ReplyWait>,
++    _tool: With<ToolRequest>,
++    _unstarted: Without<Started>,
++    _unsettled: Without<Settled>,
++    _unanswered: Without<Outcome>,
++    _active: Without<SupersededBy>,
++}
 +
 +/// Only Gate can release a waiting call, so gates see it before dispatch.
 +pub(crate) fn wait_in_order(

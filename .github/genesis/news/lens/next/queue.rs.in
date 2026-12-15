@@ -1,0 +1,60 @@
+//! Hand off a settled conversation for host-controlled dispatch.
+//!
+//! ```no_run
+//! # async fn dispatch(model: rig_core::DynModel<rig_core::operation::Completion>, desk: &mut dyn news::Desk, job: news::queue::Job) -> Result<(), news::queue::Error> {
+//! let stream = model.stream(news::queue::request(&job)?)?;
+//! let update = news::queue::receive(job, stream, desk).await?;
+//! # Ok(()) }
+//! ```
+
+use crate::{Desk, PUBLISH, Update, decide, update};
+use kernel::Next;
+pub use kernel::{Error, Transcript as Job};
+use rig_core::{
+    completion::{CompletionRequest, Effort, ToolDefinition},
+    message::ToolName,
+    operation::Completion,
+    streaming::Streamed,
+};
+
+/// Settle the sole remaining proposal without model I/O. Other decisions
+/// fail before any callback.
+pub fn enqueue(
+    checkpoint: Vec<u8>,
+    call_id: String,
+    approve: bool,
+    desk: &mut dyn Desk,
+) -> Result<Job, Error> {
+    let job: Job = serde_json::from_slice(&checkpoint)?;
+    if !matches!(job.next(), Next::Tools(calls) if calls.len() == 1) {
+        return Err("expected one remaining proposal".into());
+    }
+    decide(job, &call_id, approve, desk)
+}
+
+/// Prepare the supplied settled history verbatim, including any correction.
+pub fn request(job: &Job) -> Result<CompletionRequest, Error> {
+    let publish = ToolDefinition::new(
+        ToolName::new(PUBLISH)?,
+        "Post one release note.",
+        serde_json::json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"],
+            "additionalProperties": false
+        }),
+    );
+    Ok(CompletionRequest::from(job.messages.clone())
+        .reasoning(Effort::Medium)
+        .tool(publish))
+}
+
+/// Consume just the matching live stream. A new proposal requires a fresh decision.
+pub async fn receive(
+    mut job: Job,
+    stream: Streamed<Completion>,
+    desk: &mut dyn Desk,
+) -> Result<Update, Error> {
+    job.receive(stream, |fragment| desk.show(fragment)).await?;
+    update(job)
+}

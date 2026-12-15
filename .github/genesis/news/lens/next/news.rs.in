@@ -1,0 +1,146 @@
+//! Stream a release announcement and collect one decision at a time.
+//!
+//! ```no_run
+//! # async fn start(model: rig_core::DynModel<rig_core::operation::Completion>, desk: &mut dyn news::Desk) -> Result<(), news::queue::Error> {
+//! let update = news::advance(model, desk, news::Action::Draft("Announce 2.0".into())).await?;
+//! # Ok(()) }
+//! ```
+
+pub mod queue;
+
+use kernel::Next;
+use queue::{Error, Job};
+use rig_core::{
+    DynModel,
+    completion::{Message, Usage},
+    message::ToolCall,
+    operation::Completion,
+    tool::{ToolOutput, ToolResult},
+};
+
+pub trait Desk {
+    fn show(&mut self, fragment: &str);
+    fn publish(&mut self, call_id: &str, text: &str) -> String;
+}
+
+pub enum Action {
+    Draft(String),
+    Decide {
+        checkpoint: Vec<u8>,
+        call_id: String,
+        approve: bool,
+    },
+}
+
+pub struct Proposal {
+    pub call_id: String,
+    pub text: String,
+}
+
+pub enum Page {
+    Review {
+        pending: Vec<Proposal>,
+        checkpoint: Vec<u8>,
+    },
+    Finished {
+        answer: String,
+    },
+}
+
+pub struct Update {
+    pub page: Page,
+    pub bills: Vec<Usage>,
+    pub total: Usage,
+}
+
+const PUBLISH: &str = "publish";
+
+fn text(call: &ToolCall) -> Result<&str, Error> {
+    let input = &call.function;
+    if input.name != PUBLISH || input.invalid_arguments.is_some() || input.arguments.len() != 1 {
+        return Err("invalid publish call".into());
+    }
+    input
+        .arguments
+        .get("text")
+        .and_then(|value| value.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| "missing or blank release note".into())
+}
+
+fn decide(mut job: Job, id: &str, approve: bool, desk: &mut dyn Desk) -> Result<Job, Error> {
+    job.resolve(id, |call| {
+        if !approve {
+            return Ok(ToolResult::skipped("Declined by editor"));
+        }
+        let receipt = desk.publish(id, text(call)?);
+        if receipt.trim().is_empty() {
+            return Err("blank publication receipt".into());
+        }
+        Ok(ToolResult::success(ToolOutput::text(receipt)))
+    })?;
+    Ok(job)
+}
+
+fn update(job: Job) -> Result<Update, Error> {
+    let page = match job.next() {
+        Next::Model => return Err("missing model reply".into()),
+        Next::Answer(answer) => Page::Finished { answer },
+        Next::Tools(calls) => {
+            let pending = calls
+                .iter()
+                .map(|call| {
+                    Ok(Proposal {
+                        call_id: call.id.wire().into_owned(),
+                        text: text(call)?.to_owned(),
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            Page::Review {
+                pending,
+                checkpoint: serde_json::to_vec(&job)?,
+            }
+        }
+    };
+    Ok(Update {
+        page,
+        total: job.total(),
+        bills: job.bills,
+    })
+}
+
+/// Start a draft or decide one outstanding ID. Use each trusted checkpoint
+/// successfully at most once. A failed continuation cannot undo publication.
+pub async fn advance(
+    model: DynModel<Completion>,
+    desk: &mut dyn Desk,
+    action: Action,
+) -> Result<Update, Error> {
+    let job = match action {
+        Action::Draft(prompt) => {
+            if prompt.trim().is_empty() {
+                return Err("blank announcement prompt".into());
+            }
+            Job {
+                messages: vec![Message::user(prompt)],
+                bills: vec![],
+            }
+        }
+        Action::Decide {
+            checkpoint,
+            call_id,
+            approve,
+        } => decide(
+            serde_json::from_slice(&checkpoint)?,
+            &call_id,
+            approve,
+            desk,
+        )?,
+    };
+    if matches!(job.next(), Next::Model) {
+        let stream = model.stream(queue::request(&job)?)?;
+        queue::receive(job, stream, desk).await
+    } else {
+        update(job)
+    }
+}
