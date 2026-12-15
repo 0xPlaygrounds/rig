@@ -304,6 +304,74 @@ fn recitation_sources_cite_the_answer() {
     assert_eq!(cited(tail), vec![(Some(quoted.to_owned()), vec![final_])]);
 }
 
+#[test]
+fn a_bad_endpoint_drops_the_entire_recitation() {
+    let parts = json!([
+        {"text": "xé", "thoughtSignature": "YQ=="},
+        {"text": "βy", "thoughtSignature": "Yg=="},
+    ]);
+    let uri = "https://example.org/report";
+    let metadata = json!({"citationMetadata": {"citationSources": [
+        {"startIndex": 1, "endIndex": 7, "uri": uri},
+        {"startIndex": 1, "endIndex": 4, "uri": uri},
+        {"startIndex": 2, "endIndex": 5, "uri": uri},
+        {"startIndex": -1, "endIndex": 5, "uri": uri},
+        {"endIndex": 3, "uri": uri},
+        {"startIndex": 3, "endIndex": 3, "uri": uri},
+        {"startIndex": 6, "endIndex": 6, "uri": uri},
+    ]}});
+    let reply = finished(chunk(parts, metadata));
+    let response = decode(&wire(), Mode::Unary, [frame(reply)])
+        .unwrap_or_else(|error| panic!("reply failed to decode: {error}"));
+    let blocks = texts(&response);
+    let [head, tail] = blocks.as_slice() else {
+        panic!("two text blocks: {:?}", response.choice);
+    };
+    let source = Source::new(SourceLocation::Url { url: uri.into() });
+    assert_eq!(cited(head), vec![(Some("xé".into()), vec![source.clone()])]);
+    assert_eq!(cited(tail), vec![(Some(String::new()), vec![source])]);
+}
+
+#[test]
+fn recitations_can_reach_text_in_later_chunks() {
+    let uri = "https://example.org/report";
+    let early = json!({"citationMetadata": {"citationSources": [
+        {"startIndex": 1, "endIndex": 6, "uri": uri, "title": "Report"},
+        {"startIndex": 5, "endIndex": 7, "uri": uri, "title": "Detail"},
+    ]}});
+    let streamed = [
+        chunk(json!([{"text": "xé"}]), early),
+        chunk(
+            json!([
+                {"text": "checking", "thought": true}, {"text": "β"},
+                {"functionCall": {"name": "lookup", "args": {}}},
+            ]),
+            json!({}),
+        ),
+        finished(chunk(json!([{"text": "z!"}]), json!({}))),
+    ];
+    let response = decode(&wire(), Mode::Streaming, streamed.map(frame))
+        .unwrap_or_else(|error| panic!("stream failed to decode: {error}"));
+    let blocks = texts(&response);
+    let [first, middle, last] = blocks.as_slice() else {
+        panic!("three text blocks: {:?}", response.choice);
+    };
+    let source = Source::new(SourceLocation::Url { url: uri.into() });
+    let report = source.clone().title("Report");
+    assert_eq!(cited(first), vec![(Some("é".into()), vec![report.clone()])]);
+    assert_eq!(
+        cited(middle),
+        vec![(Some("β".into()), vec![report.clone()])]
+    );
+    assert_eq!(
+        cited(last),
+        vec![
+            (Some("z".into()), vec![report]),
+            (Some("z!".into()), vec![source.title("Detail")]),
+        ]
+    );
+}
+
 /// The request body the REST wire sends to continue `response`.
 fn replayed(response: &CompletionResponse) -> Value {
     use crate::wire::{Operation, Wire};

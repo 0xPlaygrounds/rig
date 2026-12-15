@@ -66,8 +66,8 @@ pub struct GenerateContentDecoder {
     /// How many chunks carried parts: a reply over more than one counts a
     /// grounding segment's bytes in the whole answer, not in a part.
     chunks: usize,
-    /// The `citationMetadata` sources of every chunk, by block.
-    recitations: Vec<(usize, WireCitation)>,
+    /// Recitations may name bytes that arrive in a later chunk.
+    recitations: Vec<grounding::Recitation>,
 }
 
 impl Decoder<Completion> for GenerateContentDecoder {
@@ -166,16 +166,15 @@ impl Decoder<Completion> for GenerateContentDecoder {
             Some(_) => return Err(malformed("candidate parts that are not a list")),
         }
         // Each chunk restates the grounding whole; recitation sources add up.
-        let answer = grounding::AnswerText {
-            indices: &self.answer,
-            out: &out,
-        };
         if let Some(metadata) = candidate.get("groundingMetadata") {
+            let answer = grounding::AnswerText {
+                indices: &self.answer,
+                out: &out,
+            };
             self.grounding = grounding::grounding(metadata, &self.placed, &answer, self.chunks > 1);
         }
         if let Some(metadata) = candidate.get("citationMetadata") {
-            self.recitations
-                .extend(grounding::recitations(metadata, &answer));
+            self.recitations.extend(grounding::recitations(metadata));
         }
         // A failure is final: nothing after it is read.
         use crate::completion::FinishReason::{Length, Stop};
@@ -222,11 +221,20 @@ impl GenerateContentDecoder {
             return Err(ProviderError::Truncated);
         }
         out.end_run()?;
-        let citations = std::mem::take(&mut self.grounding)
-            .into_iter()
-            .chain(std::mem::take(&mut self.recitations));
-        for (index, citation) in citations {
+        for (index, citation) in self.grounding.drain(..) {
             out.cite(index, citation);
+        }
+        // Reuse the grounding buffer for one source's fragments at a time.
+        let mut fragments = std::mem::take(&mut self.grounding);
+        for recitation in std::mem::take(&mut self.recitations) {
+            let answer = grounding::AnswerText {
+                indices: &self.answer,
+                out: &out,
+            };
+            let last = answer.place(recitation, &mut fragments);
+            for (index, citation) in fragments.drain(..).chain(last) {
+                out.cite(index, citation);
+            }
         }
         Ok(out.end(std::mem::take(&mut self.finish)))
     }

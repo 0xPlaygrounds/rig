@@ -544,7 +544,7 @@ fn an_attached_signature_closes_a_run_before_another_signed_fragment() {
 
 #[test]
 fn signed_run_split_preserves_a_cross_block_citation() {
-    use crate::message::{Source, SourceLocation};
+    use crate::message::{AssistantContent::Text, Source, SourceLocation};
 
     let uri = "https://example.org/report";
     let response = decoded(json!({
@@ -559,9 +559,8 @@ fn signed_run_split_preserves_a_cross_block_citation() {
             "finishReason": "STOP"
         }]
     }))
-    .expect("the reply decodes");
-    let [AssistantContent::Text(first), AssistantContent::Text(second)] = response.choice.as_slice()
-    else {
+    .unwrap_or_else(|error| panic!("signed reply failed to decode: {error}"));
+    let [Text(first), Text(second)] = response.choice.as_slice() else {
         panic!("expected two signed text blocks");
     };
     let source = Source::new(SourceLocation::Url { url: uri.into() });
