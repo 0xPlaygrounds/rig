@@ -639,37 +639,39 @@ async fn supervise(name: String, start: Start, first: Duration, outbox: &Outbox)
 /// starts after. Starting and closing each hold its lock, so no process is
 /// ever outside it. Each server's [`Process`] kills its group as it is
 /// dropped, so nothing the server started outlives it.
-#[derive(Resource, Clone, Default)]
-struct Groups(Arc<Mutex<Live>>);
+#[derive(Resource, Clone)]
+struct Groups(Arc<Mutex<Option<Vec<process::Group>>>>);
 
-#[derive(Default)]
-struct Live {
-    closed: bool,
-    groups: Vec<process::Group>,
+impl Default for Groups {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Some(Vec::new()))))
+    }
 }
 
 impl Groups {
-    fn live(&self) -> MutexGuard<'_, Live> {
+    fn live(&self) -> MutexGuard<'_, Option<Vec<process::Group>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Starts `command`, its process in the registry; none once closed.
     fn spawn(&self, command: std::process::Command) -> io::Result<Process> {
         let mut live = self.live();
-        if live.closed {
-            return Err(io::Error::other("rig is exiting"));
-        }
+        let groups = live
+            .as_mut()
+            .ok_or_else(|| io::Error::other("rig is exiting"))?;
         let process = Process::start_with_stdio(command)?;
-        live.groups.retain(process::Group::running);
-        live.groups.push(process.group());
+        groups.retain(process::Group::running);
+        groups.push(process.group());
         Ok(process)
     }
 
     /// Kills every group, and starts none from now on.
     fn close(&self) {
-        let mut live = self.live();
-        live.closed = true;
-        live.groups.drain(..).for_each(|group| group.kill());
+        if let Some(groups) = self.live().take() {
+            for group in groups {
+                group.kill();
+            }
+        }
     }
 }
 
@@ -1128,39 +1130,38 @@ struct Servers<'w, 's> {
 
 impl Servers<'_, '_> {
     /// Spawns `name` again as the files name it now, if they do; a server
-    /// that is as it was keeps running. Whether it was spawned again.
-    fn settle(&mut self, name: &str) -> Result<bool, String> {
+    /// that is as it was keeps running. Returns the new server's source.
+    fn settle(&mut self, name: &str) -> Result<Option<Scope>, String> {
         // The client's server of that name runs, whatever the files say.
         if self
             .servers
             .iter()
             .any(|(_, server, ..)| server.scope == Scope::Client && server.name == name)
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let configured = self.connect.configured().desired(name)?;
-        let mut kept = false;
+        let mut configured = self.connect.configured().desired(name)?;
         for (entity, server, ..) in &self.servers {
             if server.name != name {
                 continue;
             }
-            let same = configured.as_ref().is_some_and(|configured| {
-                configured.scope == server.scope && configured.written == server.written
-            });
-            if same && !kept {
-                kept = true;
+            if configured
+                .as_ref()
+                .is_some_and(|entry| entry.scope == server.scope && entry.written == server.written)
+            {
+                // One matching server satisfies the request. Remove any duplicates.
+                configured = None;
             } else {
                 self.commands.entity(entity).despawn();
             }
         }
-        match configured {
-            Some(configured) if !kept => {
-                self.connect
-                    .spawn(&mut self.commands, name.to_owned(), configured)?;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        let Some(configured) = configured else {
+            return Ok(None);
+        };
+        let scope = configured.scope;
+        self.connect
+            .spawn(&mut self.commands, name.to_owned(), configured)?;
+        Ok(Some(scope))
     }
 
     /// Every server, a line each.
@@ -1233,7 +1234,7 @@ impl Servers<'_, '_> {
         ServerSpec::parse(&written)?;
         let file = self.connect.file(scope)?;
         file.add(name, written)?;
-        self.settle(name)?;
+        let _ = self.settle(name)?;
         Ok(format!(
             "Saved MCP server `{name}` in {}.",
             file.path().display()
@@ -1275,13 +1276,10 @@ impl Servers<'_, '_> {
             return Err(format!("{} names no server `{name}`.", path.display()));
         }
         let text = format!("Removed MCP server `{name}` from {}.", path.display());
-        if !self.settle(name)? {
+        let Some(replacement) = self.settle(name)? else {
             return Ok(text);
-        }
-        let other = self.connect.file(match scope {
-            Scope::User => Scope::Project,
-            Scope::Project | Scope::Client => Scope::User,
-        })?;
+        };
+        let other = self.connect.file(replacement)?;
         Ok(format!(
             "{text} The one in {} takes its place; /mcp shows it.",
             other.path().display()

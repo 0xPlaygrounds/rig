@@ -49,7 +49,7 @@ fn test_router(name: &str, program: PathBuf) -> Option<(PathBuf, Arc<Router>)> {
         client: Mutex::new(Some(acp::InitializeRequest::new(ProtocolVersion::V1))),
         sessions: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
-        tasks: Pending::new(),
+        tasks: watch::Sender::new(()),
         stopping: AtomicBool::new(false),
         writer: Writer::inline(std::io::sink(), std::io::sink()),
         limit: crate::LINE_LIMIT,
@@ -115,7 +115,7 @@ fn failed_open_on_new_session_removes_unsaved_session_dir() {
                 .await
                 .ok();
             let _ = server.await;
-            router.tasks.none().await;
+            router.tasks.closed().await;
             failed
         })
     });
@@ -157,7 +157,7 @@ fn child_exiting_before_publish_never_leaves_dead_entry_in_sessions() {
                         cx,
                         stop,
                         gone: futures::future::ready(()).boxed().shared(),
-                        pending: Pending::new(),
+                        pending: watch::Sender::new(()),
                     });
                     published = publish_session(&sessions, &key, 7, child);
                     empty_after = locked(&sessions).is_empty();

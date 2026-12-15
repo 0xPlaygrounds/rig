@@ -63,28 +63,6 @@ pub(crate) fn ended() -> Error {
     )
 }
 
-/// Each owed request owns one subscription until it is answered or dropped.
-#[derive(Clone)]
-pub(crate) struct Pending(watch::Sender<()>);
-
-impl Pending {
-    pub(crate) fn new() -> Self {
-        Self(watch::Sender::new(()))
-    }
-
-    pub(crate) fn hold(&self) -> watch::Receiver<()> {
-        self.0.subscribe()
-    }
-
-    pub(crate) fn is_none(&self) -> bool {
-        self.0.is_closed()
-    }
-
-    pub(crate) async fn none(&self) {
-        self.0.closed().await;
-    }
-}
-
 /// The answer to `initialize`, of the router and of each session's
 /// process alike: ACP v1, whatever version the client asked for.
 pub(crate) fn initialized() -> acp::InitializeResponse {

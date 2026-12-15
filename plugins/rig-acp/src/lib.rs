@@ -28,7 +28,7 @@ mod translate;
 mod tests;
 
 #[cfg(not(target_family = "wasm"))]
-use reply::{Pending, Reply, ended, error, initialized};
+use reply::{Reply, ended, error, initialized};
 #[cfg(not(target_family = "wasm"))]
 use rig_basics::models::FirstPickPlugin;
 #[cfg(not(target_family = "wasm"))]
