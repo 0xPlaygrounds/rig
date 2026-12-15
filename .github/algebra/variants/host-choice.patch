@@ -1,0 +1,444 @@
+diff --git a/crates/rig-agent/src/agent/completion.rs b/crates/rig-agent/src/agent/completion.rs
+index 18b4ba8c9..5bd63fa43 100644
+--- a/crates/rig-agent/src/agent/completion.rs
++++ b/crates/rig-agent/src/agent/completion.rs
+@@ -8,7 +8,7 @@
+ //! # }
+ //! ```
+
+-use super::hook::{HookStack, RequestPatch};
++use super::hook::HookStack;
+ use super::typed::TypedOutput;
+ use super::{AgentBuilder, Running};
+ use crate::handlers::{Handle, Handlers};
+@@ -37,21 +37,16 @@ pub(crate) fn retrieval_query(prompt: &Message, history: &[Arc<Message>]) -> Opt
+         .or_else(|| history.iter().rev().find_map(|message| message.rag_text()))
+ }
+
+-/// Retrieve tools and prepare a request from runner defaults and per-turn inputs.
+-/// Pins executable registrations and the selected model for this attempt.
+-/// Returns retrieval, preparation, and message-validation failures.
+-pub(crate) async fn build_prepared_completion_request(
++/// Retrieve and pin executable registrations for one model attempt.
++pub(crate) async fn retrieve_catalog(
+     runner: &AgentBuilder<Running>,
+     ctx: &crate::agent::HookContext,
+-    model: &Handle<CompletionRequest>,
+-    prompt: Arc<Message>,
++    prompt: &Message,
+     chat_history: &[Arc<Message>],
+-    committed_output_tool: Option<&str>,
+-    request_patch: Option<&RequestPatch>,
+-) -> Result<(crate::run::PreparedRequest, Arc<ToolCatalog>), ProviderError> {
++) -> Result<ToolCatalog, ProviderError> {
+     let tool_server_handle = &runner.stage.tool_server_handle;
+
+-    let retrieval_query = retrieval_query(&prompt, chat_history);
++    let retrieval_query = retrieval_query(prompt, chat_history);
+
+     // Tool retrieval is a `Retrieve` dispatch at the boundary (observe-only
+     // for hooks unless one opts in), recorded like every other effect.
+@@ -65,23 +60,7 @@ pub(crate) async fn build_prepared_completion_request(
+             })?;
+         dynamic_tool_ids.extend(ids);
+     }
+-    let mut tool_snapshot = tool_server_handle.snapshot_with_dynamic(&dynamic_tool_ids);
+-
+-    let prepared = crate::run::prepare::prepare_agent_request(
+-        &runner.config.spec,
+-        model.capabilities(),
+-        prompt,
+-        chat_history,
+-        tool_snapshot.definitions(),
+-        committed_output_tool,
+-        request_patch,
+-    )?;
+-
+-    // Narrow dispatch to the tools actually advertised this turn (a per-turn
+-    // `active_tools` allow-list), so the implementation behind every definition
+-    // the provider received is the one that runs.
+-    tool_snapshot.retain_names(prepared.policy.executable());
+-    Ok((prepared, Arc::new(tool_snapshot)))
++    Ok(tool_server_handle.snapshot_with_dynamic(&dynamic_tool_ids))
+ }
+
+ /// Configured model, request settings, hooks, and tool registry for runs.
+diff --git a/crates/rig-agent/src/agent/completion/request_identity_tests.rs b/crates/rig-agent/src/agent/completion/request_identity_tests.rs
+index 76c93a0b4..4be734e36 100644
+--- a/crates/rig-agent/src/agent/completion/request_identity_tests.rs
++++ b/crates/rig-agent/src/agent/completion/request_identity_tests.rs
+@@ -9,6 +9,7 @@
+
+ use super::*;
+ use crate::agent::{AgentBuilder, AgentHook, CompletionCallEvent, HookAction, HookContext};
++use crate::run::RequestPatch;
+ use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockSubtractTool, MockTurn};
+ use rig_core::Model;
+ use rig_core::completion::Document;
+diff --git a/crates/rig-agent/src/agent/engine.rs b/crates/rig-agent/src/agent/engine.rs
+index 6ea1ee378..8a75f6fcb 100644
+--- a/crates/rig-agent/src/agent/engine.rs
++++ b/crates/rig-agent/src/agent/engine.rs
+@@ -17,7 +17,7 @@ use tracing::{Instrument, span::Id};
+
+ use rig_core::error::ProviderError;
+ use rig_core::{
+-    completion::CompletionRequest,
++    completion::{CompletionRequest, ToolDefinition},
+     effect::{Answered, EffectKind, Family, ToolCallRequest},
+     error::{ErrorKind, ErrorReport},
+     message::{
+@@ -29,8 +29,8 @@ use rig_core::{
+ };
+
+ use super::{
+-    AgentBuilder, Running,
+-    completion::build_prepared_completion_request,
++    AgentBuilder, RunBoundary, Running,
++    completion::retrieve_catalog,
+     hook::{
+         AgentHook, CompletionCallEvent, HookAction, HookContext, HookStack, ModelSelection,
+         ModelTurnFinished, OutcomeAction, ReasoningDelta, RunSettled, RunStart, SettledOutcome,
+@@ -72,6 +72,10 @@ pub(super) trait Accept: WasmCompatSend {
+
+ pub(super) enum Medium<'a> {
+     Unary(Option<&'a mut dyn Accept>),
++    Host {
++        tools: &'a [Arc<ToolDefinition>],
++        result: &'a mut Option<(AgentRun, RunBoundary)>,
++    },
+     Streaming,
+ }
+
+@@ -85,6 +89,10 @@ pub(super) fn drive_agent(
+     ambient: tracing::Span,
+ ) -> impl Stream<Item = Result<DriveItem, (PromptError, Usage)>> {
+     let streams = matches!(medium, Medium::Streaming);
++    let host = match &medium {
++        Medium::Host { tools, .. } => Some(*tools),
++        _ => None,
++    };
+     let hooks = &runner.config.hooks;
+     let has_hooks = !hooks.is_empty();
+     // Only allocate aggregates for requested deltas. Every turn starts
+@@ -139,6 +147,14 @@ pub(super) fn drive_agent(
+                 $($exit)+;
+             }};
+         }
++        // Reading a terminal checkpoint must not settle twice or append its transcript again.
++        let replay = host.is_some() && run.is_done();
++        if let Some(tools) = host {
++            let mut names = std::collections::BTreeSet::new();
++            if tools.iter().any(|tool| !names.insert(tool.name.as_str())) {
++                fail!(run.cancel_error("duplicate host tool definition"), return);
++            }
++        }
+         // Set only after a model turn commits successfully and consumed by its
+         // immediately following CallTools step. This keeps the sans-IO run state
+         // serializable while pinning execution to the definitions sent that turn.
+@@ -165,7 +181,7 @@ pub(super) fn drive_agent(
+         // The conversation a memory store keeps: a fresh run goes on from it,
+         // a resumed one carries its own history; both are saved to it once done.
+         let mut memory = None;
+-        if let Some((store, log)) = runner.memory_log() {
++        if !replay && let Some((store, log)) = runner.memory_log() {
+             match store.load(&log).await {
+                 Ok(conversation) => {
+                     if matches!(runner.stage.origin, super::runner::RunOrigin::Prompt(_)) {
+@@ -192,7 +208,9 @@ pub(super) fn drive_agent(
+         }
+
+         // A hook's interests can change while the run is in flight.
+-        let settlement = if has_hooks || memory.is_some() {
++        let settlement = if host.is_some() {
++            Settlement::Checkpoint
++        } else if has_hooks || memory.is_some() {
+             Settlement::Observe
+         } else {
+             Settlement::Consume
+@@ -267,22 +285,31 @@ pub(super) fn drive_agent(
+                     let chat_span =
+                         chain_span(build_chat_span!(runner, effective_preamble));
+
+-                    // Pin output mode across registry changes between turns.
+-                    let (prepared, turn_tool_snapshot) = match build_prepared_completion_request(
+-                        &runner,
+-                        &hook_ctx,
+-                        &selected_model,
++                    let mut catalog = None;
++                    let definitions = if let Some(tools) = host {
++                        tools.to_vec()
++                    } else {
++                        match retrieve_catalog(&runner, &hook_ctx, &prompt, &history).await {
++                            Ok(snapshot) => catalog.insert(snapshot).definitions(),
++                            Err(err) => fail!(PromptError::from(err), break 'outer),
++                        }
++                    };
++                    let prepared = match crate::run::prepare::prepare_agent_request(
++                        &runner.config.spec,
++                        selected_model.capabilities(),
+                         prompt,
+                         &history,
++                        definitions,
+                         run.output_tool_name(),
+                         request_patch.as_ref(),
+-                    )
+-                    .await
+-                    {
++                    ) {
+                         Ok(prepared) => prepared,
+                         Err(err) => fail!(PromptError::from(err), break 'outer),
+                     };
+                     let crate::run::PreparedRequest { request, policy, .. } = prepared;
++                    if let Some(snapshot) = &mut catalog {
++                        snapshot.retain_names(policy.executable());
++                    }
+                     let max_tokens = request.max_tokens;
+                     // What this request advertises becomes run data, so a
+                     // resumed run or another driver can re-pair the calls
+@@ -299,13 +326,14 @@ pub(super) fn drive_agent(
+                     run.set_previous_model(selected_label);
+
+                     let observe_outcome = hooks.observes(StepEventKind::CompletionDispatch);
++                    hook_ctx.set_output_tool(policy.output_tool());
+                     let (mut scope, reply) = match CompletionScope::open(
+                         &runner,
+                         &hook_ctx,
+                         &run,
+                         request,
+                         &selected_model,
+-                        policy.output_tool(),
++                        host.is_some(),
+                         &chat_span,
+                     )
+                     .await
+@@ -318,7 +346,7 @@ pub(super) fn drive_agent(
+                         let recovered = match reply {
+                             CompletionReply::Unary(answer) => {
+                                 let outcome = accept_unary_reply(
+-                                    hooks, &hook_ctx, &mut run, policy, &mut scope, answer,
++                                    hooks, &hook_ctx, &mut run, policy, &mut scope, answer, host.is_some(),
+                                 ).await;
+                                 match outcome {
+                                     Ok(Some(recovered)) => recovered,
+@@ -479,9 +507,17 @@ pub(super) fn drive_agent(
+                     }
+                     // An abandoned turn commits its call and the answers.
+                     project!('outer);
+-                    pending_tool_snapshot = Some(turn_tool_snapshot);
++                    pending_tool_snapshot = catalog.map(Arc::new);
+                 }
+                 AgentRunStep::CallTools { calls } => {
++                    if let Medium::Host { tools, result } = medium {
++                        let jobs = match host_jobs(&run, calls, tools) {
++                            Ok(jobs) => jobs,
++                            Err(error) => fail!(error, break 'outer),
++                        };
++                        *result = Some((run, RunBoundary::Tools(jobs)));
++                        break 'outer;
++                    }
+                     // Resume cannot restore registration leases; bind advertised names
+                     // to this process's current implementations.
+                     if pending_tool_snapshot.is_none()
+@@ -558,7 +594,13 @@ pub(super) fn drive_agent(
+                         }
+                         agent_span.record_token_usage(&response.usage);
+                     }
+-                    settle_run(&runner, &hook_ctx, &run, SettledOutcome::Response(&response)).await;
++                    if !replay {
++                        settle_run(&runner, &hook_ctx, &run, SettledOutcome::Response(&response)).await;
++                    }
++                    if let Medium::Host { result, .. } = medium {
++                        *result = Some((run, RunBoundary::Done(response)));
++                        break 'outer;
++                    }
+                     yield Ok(if streams {
+                         finish_streaming(&runner, response, last_final_choice, last_response_id)
+                     } else {
+@@ -1047,6 +1089,40 @@ fn record_tool_result(span: &tracing::Span, result: &ToolResult) {
+     }
+ }
+
++/// Reissuing a pending batch must not silently rebind it to a different contract.
++fn host_jobs(
++    run: &AgentRun,
++    calls: Vec<PendingToolCall>,
++    tools: &[Arc<ToolDefinition>],
++) -> Result<Vec<crate::run::ExecCall>, PromptError> {
++    let advertised = run
++        .advertised_tools()
++        .filter(|offer| offer.turn == run.turn())
++        .ok_or_else(|| run.cancel_error("pending batch has no advertisement"))?;
++    calls
++        .into_iter()
++        .map(|pending| {
++            let PendingToolCall::Execute(call) = pending else {
++                return Err(run.cancel_error("malformed host tool call"));
++            };
++            let definition = tools
++                .iter()
++                .find(|tool| &tool.name == call.name())
++                .filter(|tool| advertised.definitions.contains(tool))
++                .ok_or_else(|| {
++                    run.cancel_error(format!("no matching contract for {}", call.name()))
++                })?;
++            if let Some(reason) = rig_core::tool::feedback::arguments_refusal(
++                &definition.parameters,
++                call.tool_call(),
++            ) {
++                return Err(run.cancel_error(reason));
++            }
++            Ok(call)
++        })
++        .collect()
++}
++
+ /// A retry abandons this reply. Otherwise report whether recovery suppressed settlement hooks.
+ async fn accept_unary_reply(
+     hooks: &HookStack,
+@@ -1055,13 +1131,19 @@ async fn accept_unary_reply(
+     policy: crate::run::TurnPolicy,
+     scope: &mut CompletionScope,
+     answer: Result<Answered, ErrorReport>,
++    host: bool,
+ ) -> Result<Option<bool>, PromptError> {
+     let response = scope.record_unary(answer)?;
+     let mut outcome = run.model_response(ModelTurn::from_policy(response, policy))?;
+     loop {
+         match outcome {
+             ModelTurnOutcome::NeedsResolution(context) => {
+-                outcome = match hooks.on_invalid_tool_call(ctx, &context).await {
++                let action = if host {
++                    Some(crate::run::InvalidToolCallAction::Fail)
++                } else {
++                    hooks.on_invalid_tool_call(ctx, &context).await
++                };
++                outcome = match action {
+                     Some(action) => run.resolve_invalid_tool_call(action),
+                     None => run.resolve_unhandled_invalid_tool_call(),
+                 }?;
+diff --git a/crates/rig-agent/src/agent/engine/dispatch.rs b/crates/rig-agent/src/agent/engine/dispatch.rs
+index 65dbf1177..6104ea3de 100644
+--- a/crates/rig-agent/src/agent/engine/dispatch.rs
++++ b/crates/rig-agent/src/agent/engine/dispatch.rs
+@@ -102,13 +102,21 @@ impl CompletionScope {
+         run: &AgentRun,
+         request: CompletionRequest,
+         model: &crate::handlers::Handle<CompletionRequest>,
+-        output_tool: Option<&str>,
++        host: bool,
+         chat_span: &tracing::Span,
+     ) -> Result<(Self, CompletionReply), PromptError> {
+-        hook_ctx.set_output_tool(output_tool);
+         let streams = hook_ctx.is_streaming();
++        if host
++            && request.additional_params.as_ref().is_some_and(|params| {
++                params.get("tools").is_some() || params.get("tool_choice").is_some()
++            })
++        {
++            return Err(run.cancel_error("host tools require typed definitions and choice"));
++        }
++        let request = Arc::new(request);
++        let prepared = host.then(|| Arc::clone(&request));
+         let kind = EffectKind::Completion {
+-            request: request.into(),
++            request,
+             stream: streams,
+         };
+         let mut scope = DispatchScope::open(runner, hook_ctx, kind, None)
+@@ -119,6 +127,11 @@ impl CompletionScope {
+                 _ => PromptError::Report(report),
+             })?;
+         if let EffectKind::Completion { request, stream } = &mut scope.kind {
++            // Only preparation hooks can change a host request. Later edits would
++            // leave its checkpoint and turn policy describing a different offer.
++            if prepared.is_some_and(|original| !Arc::ptr_eq(&original, request)) {
++                return Err(run.cancel_error("host request changed after preparation"));
++            }
+             *stream = streams;
+             // After dispatch hooks, so the span shows the tools actually sent.
+             rig_core::telemetry::record_tool_definitions(
+diff --git a/crates/rig-agent/src/agent/mod.rs b/crates/rig-agent/src/agent/mod.rs
+index 32faacdc9..a1a8e797e 100644
+--- a/crates/rig-agent/src/agent/mod.rs
++++ b/crates/rig-agent/src/agent/mod.rs
+@@ -51,7 +51,7 @@ pub use rig_core::completion::ModelRef;
+ /// completion calls, and hook events.
+ pub use rig_core::completion::ResponseIdentity;
+ pub use rig_core::message::Text;
+-pub use runner::Running;
++pub use runner::{RunBoundary, Running};
+ pub use settings::AgentBuilder;
+ pub use streaming::{
+     MultiTurnStreamItem, RUN_EVENTS_CAPACITY, RunEvents, StreamToStdoutError, stream_to_stdout,
+diff --git a/crates/rig-agent/src/agent/runner.rs b/crates/rig-agent/src/agent/runner.rs
+index 5457069a2..386c68484 100644
+--- a/crates/rig-agent/src/agent/runner.rs
++++ b/crates/rig-agent/src/agent/runner.rs
+@@ -16,7 +16,7 @@
+
+ use std::sync::Arc;
+
+-use futures::TryFutureExt;
++use futures::{StreamExt, TryFutureExt};
+ use tracing_futures::Instrument;
+
+ use super::{AgentBuilder, completion::Agent, hook::HookContext, telemetry::acquire_agent_span};
+@@ -31,6 +31,15 @@ use crate::{
+
+ use super::UNKNOWN_AGENT_NAME;
+
++/// A host-driven run either needs answers or has settled.
++#[derive(Debug)]
++pub enum RunBoundary {
++    /// Unanswered calls in proposal order. No tool was dispatched.
++    Tools(Vec<crate::run::ExecCall>),
++    /// The final response. The checkpoint retains the complete transcript.
++    Done(PromptResponse),
++}
++
+ /// The execution stage of an [`AgentBuilder`], created by [`Agent::prompt`]
+ /// or [`Agent::resume`]. `O` selects the raw [`PromptResponse`] or a
+ /// [`TypedOutput`](super::TypedOutput). Only raw runs expose streaming.
+@@ -329,6 +338,41 @@ impl AgentBuilder<Running> {
+         HookContext::new(is_streaming, self.config.handlers.clone())
+     }
+
++    /// Drive to the next unanswered batch or final response, returning a checkpoint.
++    /// `tools` replaces local registrations and retrieval. Only the host may
++    /// execute calls. Supply answers with [`AgentRun::answer`], then drive
++    /// [`Agent::resume`] with `until_tools` again. Awaiting a resumed runner
++    /// directly instead enables automatic execution with its registrations.
++    ///
++    /// Model selection and preparation hooks apply. Hosted tools, raw `tools`
++    /// or `tool_choice` parameters and dispatch-time request replacements fail.
++    /// Unknown calls and malformed arguments fail instead of triggering repair.
++    /// Validate domain constraints and authorize the whole batch before effects.
++    /// A pause does not settle or save memory. A finished run settles as in
++    /// [`Self::run`]. Pending calls require the same advertised definitions.
++    pub fn until_tools(
++        self,
++        tools: &[Arc<rig_core::completion::ToolDefinition>],
++    ) -> impl Future<Output = Result<(AgentRun, RunBoundary), PromptError>>
++    + rig_core::wasm_compat::WasmCompatSend {
++        let ambient = tracing::Span::current();
++        let parent = ambient.clone();
++        async move {
++            let mut result = None;
++            let medium = super::engine::Medium::Host {
++                tools,
++                result: &mut result,
++            };
++            let mut events = Box::pin(super::engine::drive_agent(self, medium, parent));
++            while let Some(event) = events.next().await {
++                event.map_err(|(err, _)| err)?;
++            }
++            drop(events);
++            result.ok_or_else(no_final_response)
++        }
++        .instrument(ambient)
++    }
++
+     /// Drive the agent loop to completion, returning the aggregated
+     /// [`PromptResponse`]. Hooks fire at every observable point; the first hook
+     /// to terminate cancels the run. The run belongs to the span this method

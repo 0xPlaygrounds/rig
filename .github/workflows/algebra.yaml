@@ -112,7 +112,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Compare durable execution boundaries on pinned main
+      - name: Compare durable execution boundaries on a fixed agent revision
         shell: bash
         run: |
           src="$GITHUB_WORKSPACE/.github/algebra"
@@ -122,26 +122,24 @@ jobs:
           cp Cargo.lock "$RUNNER_TEMP/meter/"
           cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
           meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          git worktree add --detach "$RUNNER_TEMP/target-tree" 78933865c93705d8826e5aeda53279ff6df2d6ee
+          git worktree add --detach "$RUNNER_TEMP/target-tree" 2a52e9547dd0cff158595c5da1faacbc48038026
           cd "$RUNNER_TEMP/target-tree"
           dest=crates/rig-agent/tests/dispatch_desk
           jobs=crates/rig-agent/tests/queue_jobs
           mkdir "$dest" "$jobs"
           cp "$src/jobs/main.rs.in" "$jobs/main.rs"
-          cp "$src/museum/main.rs.in" "$dest/main.rs"
+          cat "$src/museum/main.rs.in" "$src/variants/extra.rs.in" > "$dest/main.rs"
           cp "$src/museum/client.rs.in" "$dest/client.rs"
           fail=0
-          for arm in control invention advance boundary resolve; do
-            adapter="$src/jobs/client.rs.in"
-            if [[ -f "$src/variants/$arm-jobs.rs.in" ]]; then adapter="$src/variants/$arm-jobs.rs.in"; fi
-            cp "$adapter" "$jobs/client.rs"
+          for arm in product-control pending continuation host-choice; do
+            cp "$src/variants/$arm-jobs.rs.in" "$jobs/client.rs"
             printf '%s\0' "$jobs/client.rs" | "$meter" --consumers --top=0 > "$out/$arm-jobs.tsv"
             cp "$src/variants/$arm.rs.in" "$dest/evolved.rs"
-            if [[ $arm != control && $arm != invention ]]; then git apply --index "$src/variants/$arm.patch"; fi
+            if [[ $arm != product-control ]]; then git apply --index "$src/variants/$arm.patch"; fi
             printf '%s\0' "$dest/evolved.rs" | "$meter" --consumers --top=0 > "$out/$arm-client.tsv"
             git ls-files -z '*.rs' ':!.github/**' | "$meter" --files-only --top=0 > "$out/$arm-library.tsv"
             cargo test --locked -p rig-agent --features derive,test-utils --no-fail-fast --lib --test integration --test dispatch_desk --test queue_jobs 2>&1 | tee "$out/$arm.log" || fail=1
-            if [[ $arm != control && $arm != invention ]]; then git apply --index -R "$src/variants/$arm.patch"; fi
+            if [[ $arm != product-control ]]; then git apply --index -R "$src/variants/$arm.patch"; fi
             git diff --exit-code HEAD
           done
           exit "$fail"

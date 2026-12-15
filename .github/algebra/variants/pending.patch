@@ -1,0 +1,144 @@
+diff --git a/crates/rig-agent/src/agent/chat.rs b/crates/rig-agent/src/agent/chat.rs
+index 0b22d89cb..05da01b1c 100644
+--- a/crates/rig-agent/src/agent/chat.rs
++++ b/crates/rig-agent/src/agent/chat.rs
+@@ -1,11 +1,11 @@
+ //! Caller-owned exchanges with a completion model or a configured agent.
+
+-use std::sync::Arc;
++use std::{ops::ControlFlow, sync::Arc};
+
+ use futures::StreamExt;
+ use rig_core::{
+     DynModel,
+-    completion::{CompletionRequest, CompletionResponse, Usage},
++    completion::{CompletionRequest, CompletionResponse, ToolDefinition, Usage},
+     error::ProviderError,
+     message::{Message, StopReason, turn_failure},
+     operation::Completion,
+@@ -22,6 +22,61 @@ use super::{
+     typed::decode_native,
+ };
+ use crate::completion::{PromptError, StructuredOutputError};
++use crate::run::{
++    AgentRun, AgentRunStep, ExecCall, ModelTurn, ModelTurnOutcome, RunSpec, prepare_request,
++};
++
++impl AgentRun {
++    /// Drive unary model requests to completion (`Break`) or unanswered
++    /// proposals (`Continue`). Pending proposals return without model I/O.
++    /// Definitions advertise tools but never bind or run them. Validate and
++    /// authorize proposals before supplying results via [`Self::answer`].
++    ///
++    /// Pass request settings consistent with the run. Its stored budgets and
++    /// recovery policy still apply. Like [`Self::next_step`], an interrupted
++    /// attempt may be reissued. No agent hooks or memory are installed.
++    ///
++    /// Returns preparation, provider and protocol errors. Malformed proposals
++    /// fail as a batch as in [`Self::proposals`].
++    pub async fn drive(
++        &mut self,
++        model: impl Into<DynModel<Completion>>,
++        spec: &RunSpec,
++        tools: &[Arc<ToolDefinition>],
++    ) -> Result<ControlFlow<PromptResponse, Vec<ExecCall>>, PromptError> {
++        let model = model.into();
++        loop {
++            match self.next_step()? {
++                AgentRunStep::Done(reply) => return Ok(ControlFlow::Break(reply)),
++                AgentRunStep::CallTools { calls } => {
++                    return Self::executable(calls).map(ControlFlow::Continue);
++                }
++                AgentRunStep::CallModel {
++                    prompt,
++                    history,
++                    turn,
++                } => {
++                    let prepared = prepare_request(
++                        spec,
++                        &model.capabilities().completion,
++                        prompt,
++                        &history,
++                        tools.to_vec(),
++                        self.output_tool_name(),
++                        None,
++                    )?;
++                    self.advertise_tools(turn, prepared.request.tools.clone());
++                    let response = model.call(prepared.request).await?;
++                    let mut outcome =
++                        self.model_response(ModelTurn::from_policy(&response, prepared.policy))?;
++                    while matches!(outcome, ModelTurnOutcome::NeedsResolution(_)) {
++                        outcome = self.resolve_unhandled_invalid_tool_call()?;
++                    }
++                }
++            }
++        }
++    }
++}
+
+ /// Direct prompts and explicit tool grants for concrete and erased completion models.
+ /// Only [`Self::with_tool`] installs an agent runtime.
+diff --git a/crates/rig-agent/src/run/calls.rs b/crates/rig-agent/src/run/calls.rs
+index c44556faf..620c8b92f 100644
+--- a/crates/rig-agent/src/run/calls.rs
++++ b/crates/rig-agent/src/run/calls.rs
+@@ -4,7 +4,7 @@
+ use serde::{Deserialize, Serialize};
+
+ use rig_core::message::{CallId, ToolCall, ToolName};
+-use rig_core::tool::ToolResult;
++use rig_core::tool::{ToolOutput, ToolResult};
+
+ use super::InvalidToolCallAction;
+
+@@ -47,6 +47,11 @@ impl ExecCall {
+         self.tool_call.function.arguments_value()
+     }
+
++    /// Answer this call with a successful text result.
++    pub fn answer_text(self, text: impl Into<String>) -> ToolAnswer {
++        self.answer(ToolResult::success(ToolOutput::text(text)))
++    }
++
+     /// Answer this call with the result of executing it (or of a hook
+     /// skipping it, as [`ToolResult::skipped`]).
+     pub fn answer(self, result: ToolResult) -> ToolAnswer {
+diff --git a/crates/rig-agent/src/run/mod.rs b/crates/rig-agent/src/run/mod.rs
+index 16c9a6497..8dfcba262 100644
+--- a/crates/rig-agent/src/run/mod.rs
++++ b/crates/rig-agent/src/run/mod.rs
+@@ -895,6 +895,34 @@ impl AgentRun {
+         }
+     }
+
++    /// Return unanswered proposals in emission order, or none outside a tool
++    /// step. Never advance the run. A malformed call rejects the entire view;
++    /// use [`Self::next_step`] to handle it explicitly. Check argument schemas
++    /// and authorization before executing any proposal.
++    pub fn proposals(&self) -> Result<Vec<ExecCall>, PromptError> {
++        match &self.state {
++            RunState::ExecutingTools(batch, _) => {
++                Self::executable(batch.pending(self.current_turn))
++            }
++            _ => Ok(Vec::new()),
++        }
++    }
++
++    pub(crate) fn executable(calls: Vec<PendingToolCall>) -> Result<Vec<ExecCall>, PromptError> {
++        calls
++            .into_iter()
++            .map(|call| match call {
++                PendingToolCall::Execute(call) => Ok(call),
++                PendingToolCall::Malformed(call) => Err(ProviderError::Response(format!(
++                    "tool `{}` call `{}` has malformed arguments",
++                    call.name(),
++                    call.id()
++                ))
++                .into()),
++            })
++            .collect()
++    }
++
+     /// The invalid tool call currently awaiting
+     /// [`AgentRun::resolve_invalid_tool_call`], if any. Useful to re-derive
+     /// the resolution context after deserializing a suspended run.
