@@ -204,59 +204,37 @@ pub(crate) fn head(text: &str, most: usize) -> String {
 /// The last `most` characters of `text`, starting with `…` when cut.
 pub(crate) fn tail(text: &str, most: usize) -> String {
     let text = text.trim();
-    let count = text.chars().count();
-    if count <= most {
-        return text.to_owned();
-    }
-    let skip = count - most;
-    match text.char_indices().nth(skip) {
-        Some((at, _)) => format!("…{}", text.get(at..).unwrap_or_default().trim_start()),
-        None => String::new(),
-    }
-}
-
-/// What a turn's model reply says: its text, and its reasoning when the
-/// provider returned any.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Reply {
-    /// The reply's text, trimmed; empty when it has none.
-    pub(crate) text: String,
-    /// The reasoning shown, trimmed; empty when none.
-    pub(crate) reasoning: String,
-    /// Whether it asked for tool calls, so the turn goes on.
-    pub(crate) calls_tools: bool,
-}
-
-impl Reply {
-    /// What `response` says.
-    pub(crate) fn of(response: &CompletionResponse) -> Self {
-        let mut reply = Self::default();
-        let mut reasoning = Vec::new();
-        let mut text = Vec::new();
-        for content in &response.choice {
-            match content {
-                AssistantContent::Text(part) => text.push(part.text.as_str()),
-                AssistantContent::Reasoning(part) if !part.redacted => {
-                    reasoning.push(part.text.as_str());
-                }
-                AssistantContent::ToolCall(_) => reply.calls_tools = true,
-                _ => {}
-            }
+    match text.char_indices().nth_back(most) {
+        None => text.to_owned(),
+        Some(_) if most == 0 => String::new(),
+        Some((at, ch)) => {
+            let end = text.get(at + ch.len_utf8()..).unwrap_or_default();
+            format!("…{}", end.trim_start())
         }
-        reply.text = text.concat().trim().to_owned();
-        reply.reasoning = reasoning.join("\n\n").trim().to_owned();
-        reply
     }
+}
 
-    /// The activities it becomes: the reasoning and the text, each as a
-    /// lasting note scrubbed before it is cut short.
-    pub(crate) fn activities(&self, redactor: &Redactor) -> Vec<Activity> {
-        [&self.reasoning, &self.text]
-            .into_iter()
-            .filter(|text| !text.is_empty())
-            .map(|text| Activity::Note(head(&redactor.text(text), NOTE_MOST)))
-            .collect()
-    }
+/// The reasoning shown and the reply text, each as a lasting note scrubbed
+/// before it is cut short. The caller also keeps the text for the fallback.
+pub(crate) fn notes(
+    response: &CompletionResponse,
+    text: &str,
+    redactor: &Redactor,
+) -> impl Iterator<Item = Activity> {
+    let reasoning = response
+        .choice
+        .iter()
+        .filter_map(|part| match part {
+            AssistantContent::Reasoning(part) if !part.redacted => Some(part.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let note = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty()).then(|| Activity::Note(head(&redactor.text(text), NOTE_MOST)))
+    };
+    [note(&reasoning), note(text)].into_iter().flatten()
 }
 
 /// A settled call. Link detection, plan advancement and activity rendering
@@ -304,9 +282,24 @@ impl<'a> Call<'a> {
         }
     }
 
+    /// Whether it ran to the end and, for a shell command, exited with 0.
+    pub(crate) fn succeeded(&self) -> bool {
+        self.why().is_none()
+    }
+
     /// How it failed, if it did: its exit status or error kind, then the
     /// end of its output, scrubbed before it is cut short.
     fn failure(&self, redactor: &Redactor) -> Option<String> {
+        let why = self.why()?;
+        let output = tail(&redactor.text(self.output()), ACTION_MOST);
+        Some(match output.is_empty() {
+            true => why,
+            false => format!("{why}\n{output}"),
+        })
+    }
+
+    /// Its exit status or error kind, if it failed.
+    fn why(&self) -> Option<String> {
         let status = self
             .published
             .and_then(|published| published.get::<ExitStatus>().ok().flatten());
@@ -323,11 +316,7 @@ impl<'a> Call<'a> {
             (_, Some(ExitStatus::TimedOut)) => "timed out".to_owned(),
             (_, Some(ExitStatus::Killed)) => "stopped".to_owned(),
         };
-        let output = tail(&redactor.text(self.output()), ACTION_MOST);
-        Some(match output.is_empty() {
-            true => why,
-            false => format!("{why}\n{output}"),
-        })
+        Some(why)
     }
 
     /// The action it becomes: a verb by tool, what it acted on (scrubbed
@@ -396,6 +385,123 @@ pub(crate) fn pull_request(command: &str, output: &str) -> Option<SessionLink> {
             Some(SessionLink::new(format!("Pull request #{number}"), url))
         })
         .last()
+}
+
+/// Whether one of the `gh pr create`s in `command` opens a pull request that
+/// is not a draft.
+pub(crate) fn opens_ready_pull_request(command: &str) -> bool {
+    shell_words(command).iter().any(|words| {
+        words
+            .windows(3)
+            .position(|window| window == ["gh", "pr", "create"])
+            .is_some_and(|at| !drafts(words.get(at + 3..).unwrap_or_default()))
+    })
+}
+
+/// `gh pr create` options that take a value.
+const VALUED_OPTIONS: &[&str] = &[
+    "assignee",
+    "base",
+    "body",
+    "body-file",
+    "head",
+    "label",
+    "milestone",
+    "project",
+    "recover",
+    "repo",
+    "reviewer",
+    "template",
+    "title",
+];
+
+/// Short forms of [`VALUED_OPTIONS`].
+const VALUED_SHORTS: &str = "aBbFHlmpRrTt";
+
+/// Whether `gh pr create` with `args` opens a draft (`--draft`, `-d`, or the
+/// last of them that says `true`), skipping what other options take.
+fn drafts(args: &[String]) -> bool {
+    let mut draft = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            match long.split_once('=') {
+                Some(("draft", value)) => draft = is_true(value),
+                Some(_) => {}
+                None if long == "draft" => draft = true,
+                None if VALUED_OPTIONS.contains(&long) => {
+                    args.next();
+                }
+                None => {}
+            }
+        } else if let Some(shorts) = arg.strip_prefix('-') {
+            for (at, short) in shorts.char_indices() {
+                let rest = shorts.get(at + short.len_utf8()..).unwrap_or_default();
+                if short == 'd' {
+                    draft = rest.strip_prefix('=').is_none_or(is_true);
+                    if rest.starts_with('=') {
+                        break;
+                    }
+                } else if VALUED_SHORTS.contains(short) {
+                    if rest.is_empty() {
+                        args.next();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    draft
+}
+
+/// Whether a boolean option's `value` reads as `true` to `gh`.
+fn is_true(value: &str) -> bool {
+    matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True")
+}
+
+/// The words of each command `line` runs, unquoted, split at `;`, `&`, `|`
+/// and line breaks.
+fn shell_words(line: &str) -> Vec<Vec<String>> {
+    let mut commands = vec![Vec::new()];
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut escaped = false;
+    for c in line.chars() {
+        if escaped {
+            escaped = false;
+            if c != '\n' {
+                word.get_or_insert_default().push(c);
+            }
+            continue;
+        }
+        match (quote, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('"') | None, '\\') => escaped = true,
+            (Some(_), c) => word.get_or_insert_default().push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, ';' | '&' | '|' | '\n') => {
+                end_word(&mut commands, &mut word);
+                commands.push(Vec::new());
+            }
+            (None, c) if c.is_whitespace() => end_word(&mut commands, &mut word),
+            (None, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    end_word(&mut commands, &mut word);
+    commands
+}
+
+/// Adds the word read so far, if any, to the last command.
+fn end_word(commands: &mut [Vec<String>], word: &mut Option<String>) {
+    if let (Some(command), Some(word)) = (commands.last_mut(), word.take()) {
+        command.push(word);
+    }
 }
 
 /// Whether `part` reads as a GitHub owner or repository name.

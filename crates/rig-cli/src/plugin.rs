@@ -342,9 +342,8 @@ fn remove(home: &Home, type_path: &str) -> Result<(), Box<dyn Error>> {
             config::forget(document, branch, ["off"]);
         }
         let prefix = removed.decor().prefix().and_then(|it| it.as_str());
-        let kept = kept_comments(prefix.unwrap_or_default());
-        if !kept.is_empty() {
-            put_before_next(document, removed.position(), &kept);
+        if let Some(kept) = prefix.and_then(kept_comments) {
+            put_before_next(document, removed.position(), kept);
         }
         // Only a list that names it changes; an empty one of the user's stays.
         if let Some(plugins) = document
@@ -377,17 +376,15 @@ fn remove(home: &Home, type_path: &str) -> Result<(), Box<dyn Error>> {
 /// The part of a removed table's `prefix` that is not its own: everything
 /// up to the last blank line, when it holds a comment. The comment block
 /// touching the header goes with the table.
-fn kept_comments(prefix: &str) -> String {
-    let lines: Vec<&str> = prefix.split_inclusive('\n').collect();
-    let Some(last) = lines.iter().rposition(|line| line.trim().is_empty()) else {
-        return String::new();
-    };
-    let kept: String = lines.iter().take(last + 1).copied().collect();
-    if kept.contains('#') {
-        kept
-    } else {
-        String::new()
-    }
+fn kept_comments(prefix: &str) -> Option<&str> {
+    let attached: usize = prefix
+        .split_inclusive('\n')
+        .rev()
+        .take_while(|line| !line.trim().is_empty())
+        .map(str::len)
+        .sum();
+    let kept = prefix.get(..prefix.len() - attached)?;
+    kept.contains('#').then_some(kept)
 }
 
 /// Puts `text` in front of what follows the table at `after` in
@@ -522,7 +519,7 @@ fn uninline(file: &mut config::SettingsFile, key: &str) -> Result<(), Box<dyn Er
         )
         .into());
     }
-    let mut table = inline.clone().into_table();
+    let mut table = inside.into_table();
     let suffix = inline
         .decor()
         .suffix()
@@ -688,29 +685,29 @@ fn tree(
 fn enable(home: &Home, name: &str, on: bool) -> Result<(), Box<dyn Error>> {
     let path = home.settings();
     let (changed, forgot) = config::edit(&path, |file| -> Result<_, Box<dyn Error>> {
-        if !on && let Err(failure) = config::plugins(file) {
-            let plugin = built_in(name).is_some() || extra(file, name);
-            let branch = holds_any(file, name);
-            let wrong = [("enable", plugin), ("disable", plugin), ("off", branch)]
-                .into_iter()
-                .filter(|(_, fits)| !fits)
-                .map(|(list, _)| list);
-            if config::forget(&mut file.document, name, wrong) {
-                return Ok((true, true));
-            }
-            if !plugin && !branch {
-                return Err(failure.into());
-            }
-            // Turning off the plugin the file cannot run here is its fix.
-            if let config::Error::Unavailable { plugin, .. } = &failure
-                && plugin == name
-            {
-                let by_default = built_in(name).is_some_and(|built_in| built_in.on);
-                let changed = set_on(&mut file.document, name, false, by_default);
-                return Ok((changed, false));
-            }
+        // A single disable can only take plugins out. On a valid file it
+        // either succeeds or rejects an unknown name before changing it.
+        let failure = match config::turn(file, &[(name, on)]) {
+            Ok(changed) => return Ok((changed, false)),
+            Err(failure) if on => return Err(failure.into()),
+            Err(failure) => failure,
+        };
+        let plugin = built_in(name).is_some() || extra(file, name);
+        let branch = holds_any(file, name);
+        let wrong = [("enable", plugin), ("disable", plugin), ("off", branch)]
+            .into_iter()
+            .filter_map(|(list, fits)| (!fits).then_some(list));
+        if config::forget(&mut file.document, name, wrong) {
+            return Ok((true, true));
         }
-        Ok((config::turn(file, &[(name, on)])?, false))
+        // Turning off the plugin the file cannot run here is its fix.
+        if let config::Error::Unavailable { plugin, .. } = &failure
+            && plugin == name
+        {
+            let by_default = built_in(name).is_some_and(|built_in| built_in.on);
+            return Ok((set_on(&mut file.document, name, false, by_default), false));
+        }
+        Err(failure.into())
     })?;
     if forgot {
         println!(
@@ -756,15 +753,15 @@ fn enable(home: &Home, name: &str, on: bool) -> Result<(), Box<dyn Error>> {
         vec![name]
     };
     if on {
-        let mut keeping: Vec<&str> = Vec::new();
-        for plugin in &plugins {
-            if let Some(off) = chosen.off_with(plugin)
-                && !keeping.contains(&off)
-            {
-                keeping.push(off);
+        let mut keeping = Vec::new();
+        for off in plugins
+            .into_iter()
+            .filter_map(|plugin| chosen.off_with(plugin))
+        {
+            if keeping.contains(&off) {
+                continue;
             }
-        }
-        for off in keeping {
+            keeping.push(off);
             println!(
                 "The branch `{off}` is still off, which keeps {} off; \
                  `rig plugin enable {off}` turns it on.",

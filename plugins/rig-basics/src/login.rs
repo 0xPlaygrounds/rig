@@ -469,37 +469,28 @@ fn on_logout(
     }
     let pool = IoTaskPool::get_or_init(TaskPool::default);
     let session = session.auth.clone();
-    let sign_out = async move { SignOutEnded(session.sign_out(&rig_reqwest::shared()).await) };
+    let sign_out =
+        async move { SignOutEnded(agent, session.sign_out(&rig_reqwest::shared()).await) };
     commands.spawn((
         Name::new(format!("logout:{PROVIDER}")),
-        PendingLogout { agent },
         Running::spawn(pool, &wake, sign_out),
     ));
 }
 
-/// A sign-out under way, on an entity of its own whose [`Running`] task
-/// ends as a [`Done<SignOutEnded>`].
-#[derive(Component)]
-struct PendingLogout {
-    /// The agent that asked.
-    agent: Entity,
-}
-
-/// How a sign-out ended.
-struct SignOutEnded(Result<SignedOut, AuthError>);
+/// The agent that asked and how the sign-out ended.
+struct SignOutEnded(Entity, Result<SignedOut, AuthError>);
 
 /// Says how a sign-out ended.
 fn on_signed_out(
     done: On<Add<Done<SignOutEnded>>>,
-    logouts: Query<(&PendingLogout, &Done<SignOutEnded>)>,
+    logouts: Query<&Done<SignOutEnded>>,
     session: Res<Session>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    let Ok((logout, Done(SignOutEnded(ended)))) = logouts.get(done.entity) else {
+    let Ok(&Done(SignOutEnded(agent, ref ended))) = logouts.get(done.entity) else {
         return;
     };
-    let agent = logout.agent;
     session.offered.forget();
     notices.write(match ended {
         Ok(SignedOut::NotSignedIn) => Notice::info(agent, format!("Not signed in to {TITLE}.")),

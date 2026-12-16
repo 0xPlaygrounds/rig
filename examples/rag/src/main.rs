@@ -4,7 +4,6 @@
 use rig::prelude::*;
 use rig::providers::ollama::Ollama;
 use rig::providers::openai::{self, OpenAI};
-use rig::{Embed, embeddings::EmbeddingBatch, vector_store::in_memory_store::InMemoryVectorStore};
 use serde::Serialize;
 use std::vec;
 
@@ -45,8 +44,7 @@ async fn main() -> Result<(), anyhow::Error> {
             )
         };
 
-    // Generate embeddings for the definitions of all the documents using the specified embedding model.
-    let embeddings = EmbeddingBatch::new(vec![
+    let index = EmbeddingBatch::new(vec![
         WordDefinition {
             id: "doc0".to_string(),
             word: "flurbo".to_string(),
@@ -72,13 +70,8 @@ async fn main() -> Result<(), anyhow::Error> {
             ]
         },
     ])?
-        .embed(embedding_model.clone())
+        .in_memory_index(embedding_model)
         .await?;
-
-    // Create vector store with the embeddings
-    let vector_store = InMemoryVectorStore::from_documents(embeddings);
-    // Create vector store index
-    let index = vector_store.index(embedding_model);
     let rag_agent = AgentBuilder::new(completion_model)
         .preamble("
             You are a dictionary assistant here to assist the user in understanding the meaning of words.

@@ -9,6 +9,7 @@
 //! ```
 
 use super::hook::{HookStack, RequestPatch};
+use super::runner::RunOrigin;
 use super::typed::TypedOutput;
 use super::{AgentBuilder, Running};
 use crate::handlers::{Handle, Handlers};
@@ -41,7 +42,7 @@ pub(crate) fn retrieval_query(prompt: &Message, history: &[Arc<Message>]) -> Opt
 /// Pins executable registrations and the selected model for this attempt.
 /// Returns retrieval, preparation, and message-validation failures.
 pub(crate) async fn build_prepared_completion_request(
-    runner: &AgentBuilder<Running>,
+    runner: &AgentBuilder<super::runner::RunTools>,
     ctx: &crate::agent::HookContext,
     model: &Handle<CompletionRequest>,
     prompt: Arc<Message>,
@@ -63,7 +64,7 @@ pub(crate) async fn build_prepared_completion_request(
             .map_err(|report| {
                 ProviderError::request(format!("Failed to get tool definitions: {report}"))
             })?;
-        dynamic_tool_ids.extend(ids);
+        dynamic_tool_ids.extend(ids.into_iter().map(|(_, id)| id));
     }
     let mut tool_snapshot = tool_server_handle.snapshot_with_dynamic(&dynamic_tool_ids);
 
@@ -129,8 +130,7 @@ pub(crate) struct AgentConfig {
     pub(crate) anonymous_models: Arc<AtomicUsize>,
     /// The key of the default model in the table.
     pub(crate) model_key: Key<CompletionRequest>,
-    /// The request settings and run policy: the agent's
-    /// ([`Agent::run_spec`]), and a runner's overrides on a copy of it.
+    /// The request settings and run policy. Run overrides use copy-on-write.
     pub(crate) spec: Arc<RunSpec>,
     /// Whether to record sensitive request, response, and tool content on GenAI spans.
     ///
@@ -230,11 +230,6 @@ impl AgentConfig {
         self.spec.effective_max_turns()
     }
 
-    /// Bind the default model's typed view.
-    pub(crate) fn model_handle(&self) -> Result<Handle<CompletionRequest>, ErrorReport> {
-        self.handlers.bind(&self.model_key)
-    }
-
     /// The default model's label as registered now (the key's tail when
     /// nothing serves it).
     pub(crate) fn model_label(&self) -> ModelRef {
@@ -251,14 +246,6 @@ impl AgentConfig {
                 ModelRef::new(label.unwrap_or(key))
             }
         }
-    }
-
-    /// Bind the model registered under `label`.
-    pub(crate) fn model_by_ref(
-        &self,
-        label: &ModelRef,
-    ) -> Result<Handle<CompletionRequest>, ErrorReport> {
-        self.handlers.bind(&self.model_key_for(label.as_str()))
     }
 
     /// The key this agent mints for `suffix` (`model:<label>`,
@@ -404,19 +391,10 @@ impl Agent {
     pub fn required_row(&self) -> rig_core::effect::EffectRow {
         use rig_core::effect::EffectFamily;
         let mut row = rig_core::effect::EffectRow::new();
-        row.insert(
-            self.config.model_key.raw().clone(),
-            EffectFamily::Completion,
-        );
-        for route in &self.config.route_keys {
-            row.insert(route.raw().clone(), EffectFamily::Completion);
+        for model in std::iter::once(&self.config.model_key).chain(&self.config.route_keys) {
+            row.insert(model.raw().clone(), EffectFamily::Completion);
         }
-        for (_, tool) in self.tool_server_handle.toolset().iter() {
-            row.insert(tool.key().raw().clone(), EffectFamily::Tool);
-        }
-        for key in self.tool_server_handle.retrieval_keys() {
-            row.insert(key, EffectFamily::Retrieve);
-        }
+        self.tool_server_handle.add_required_keys(&mut row);
         for context in &self.config.context_keys {
             row.insert(context.raw().clone(), EffectFamily::Retrieve);
         }
@@ -484,7 +462,8 @@ impl Agent {
     /// # }
     /// ```
     pub fn prompt(&self, prompt: impl Into<Message>) -> AgentBuilder<Running> {
-        AgentBuilder::from_agent(self, prompt)
+        let origin = RunOrigin::Prompt(prompt.into());
+        self.clone().start_run(origin)
     }
 
     /// Continue a persisted run instead of starting one from a prompt.
@@ -495,9 +474,11 @@ impl Agent {
     /// The run is authoritative for what it persisted: its prompt, its
     /// history, its turn budget, its invalid-tool-call retry budget and its
     /// unhandled-invalid-tool-call policy, so
-    /// [`history`](AgentBuilder::history), [`max_turns`](AgentBuilder::max_turns)
-    /// and [`unhandled_invalid_tool_call`](AgentBuilder::unhandled_invalid_tool_call)
-    /// on the returned runner have no effect. Everything else still comes
+    /// [`max_turns`](AgentBuilder::max_turns) and
+    /// [`unhandled_invalid_tool_call`](AgentBuilder::unhandled_invalid_tool_call)
+    /// on the returned runner have no effect. [`history`](AgentBuilder::history)
+    /// and [`shared_history`](AgentBuilder::shared_history) bypass automatic
+    /// memory but do not replace the saved history. Everything else still comes
     /// from the agent and the runner: the request shape (preamble, documents,
     /// sampling parameters, additional params, tool choice, output mode),
     /// [`add_hook`](AgentBuilder::add_hook),
@@ -515,7 +496,8 @@ impl Agent {
     /// answered calls keep their results. Drive it like any runner: `.await`,
     /// [`stream`](AgentBuilder::stream) or
     /// [`run_channel`](AgentBuilder::run_channel). The run must have been
-    /// suspended by the same rig version.
+    /// suspended by the same rig version. A stream that finishes without
+    /// another model call returns the saved answer without replaying deltas.
     ///
     /// ```rust,no_run
     /// # use rig_agent::{Agent, AgentRun};
@@ -526,7 +508,7 @@ impl Agent {
     /// # }
     /// ```
     pub fn resume(&self, run: AgentRun) -> AgentBuilder<Running> {
-        AgentBuilder::resuming(self, run)
+        self.clone().start_run(RunOrigin::Resume(run))
     }
 
     /// Run `prompt` against caller-owned history with the agent's defaults,
@@ -544,7 +526,8 @@ impl Agent {
         prompt: impl Into<Message> + WasmCompatSend,
         chat_history: &mut Vec<Message>,
     ) -> Result<PromptResponse, PromptError> {
-        let response = AgentBuilder::from_agent(self, prompt)
+        let response = self
+            .prompt(prompt)
             .history(chat_history.iter().cloned())
             .await?;
         chat_history.extend(response.messages.iter().cloned());

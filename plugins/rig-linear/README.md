@@ -86,6 +86,10 @@ with environment overrides taking precedence over `[linear]`):
   unanswered replies when the run attaches with claiming enabled.
 - `done_state` (`RIG_LINEAR_DONE_STATE`): workflow state name set when
   `report_outcome` ends with `done`.
+- `pull_request_state` (`RIG_LINEAR_PULL_REQUEST_STATE`): workflow state name
+  set instead of `done_state` when `report_outcome` ends with `done` and a
+  `gh pr create` in the run succeeded and printed its pull request. A run that
+  opened none, or only drafts (`--draft`, `-d`), falls back to `done_state`.
 - `protected_states` (`RIG_LINEAR_PROTECTED_STATES`, comma-separated in env):
   workflow state names (in addition to `completed`, `canceled`, and `duplicate`
   state types) that automated claim, resume, and outcome transitions must not
@@ -104,6 +108,7 @@ require_outcome = false              # emit error if run exits without report_ou
 started_state = "In Progress"        # optional; RIG_LINEAR_STARTED_STATE
 needs_input_state = "Needs Input"    # optional; RIG_LINEAR_NEEDS_INPUT_STATE
 done_state = "Triaged"               # optional; RIG_LINEAR_DONE_STATE
+pull_request_state = "In Review"     # optional; RIG_LINEAR_PULL_REQUEST_STATE
 protected_states = ["In Review"]     # optional; RIG_LINEAR_PROTECTED_STATES (comma-separated)
 
 [[linear.plan]]

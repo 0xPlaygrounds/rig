@@ -4,8 +4,8 @@ use crate::json_utils::Lenient;
 use crate::{
     model::{ModelInfo, ModelList, listing},
     operation::{ModelListing, Verify, VerifyDecoder},
-    providers::internal::{wire::classify_marker_keyed_frame, with_query_pairs},
-    wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire},
+    providers::internal::{chat, wire::classify_marker_keyed_frame},
+    wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,7 +14,7 @@ const MAX_PAGE_SIZE: usize = 1000;
 
 /// The model a listing entry names: its `baseModelId`, else its `name`
 /// without the `models/` prefix, with the limits it reports.
-fn model_of(entry: &Value) -> Option<ModelInfo> {
+fn model_of(mut entry: Value) -> Option<ModelInfo> {
     let id = entry
         .str("baseModelId")
         .map(str::trim)
@@ -23,25 +23,20 @@ fn model_of(entry: &Value) -> Option<ModelInfo> {
     let name = name.strip_prefix("models/").unwrap_or(name);
     let id = id.or((!name.is_empty()).then_some(name))?;
     let limit = |key: &str| entry.u64(key).and_then(|limit| u32::try_from(limit).ok());
-    let mut model = ModelInfo::from_id(id.to_owned());
-    model.name = entry.str("displayName").map(str::to_owned);
-    model.description = entry.str("description").map(str::to_owned);
+    let mut model = ModelInfo::from_id(id);
     model.context_length = limit("inputTokenLimit");
     model.max_output_tokens = limit("outputTokenLimit");
+    model.name = super::take_string(&mut entry, "displayName");
+    model.description = super::take_string(&mut entry, "description");
     Some(model)
 }
 
 fn list_models_path(page_token: Option<&str>) -> String {
-    let page_size = MAX_PAGE_SIZE.to_string();
-    let mut pairs = vec![("pageSize", page_size.as_str())];
-    if let Some(page_token) = page_token {
-        pairs.push(("pageToken", page_token));
-    }
-    with_query_pairs("/v1beta/models", &pairs)
+    super::page_path("/v1beta/models", MAX_PAGE_SIZE, page_token)
 }
 
 /// A decoded model page with an optional nonempty continuation cursor.
-fn models_page(page: &Value, body: &str) -> Result<ModelList, ProviderError> {
+fn models_page(mut page: Value, body: &str) -> Result<ModelList, ProviderError> {
     // Report the original bytes, but never a previous page's cursor.
     let error = |details: &str| {
         listing::parse_error("Gemini", &list_models_path(None), details, body.as_bytes())
@@ -49,9 +44,7 @@ fn models_page(page: &Value, body: &str) -> Result<ModelList, ProviderError> {
     if page.get("models").is_some_and(|models| !models.is_array()) {
         return Err(error("parse_error=`models` is not a list"));
     }
-    let models = page
-        .arr("models")
-        .iter()
+    let models = chat::take_array(&mut page, "models")
         .map(|entry| {
             model_of(entry).ok_or_else(|| {
                 error("parse_error=model entry missing usable `baseModelId` and `name` values")
@@ -61,10 +54,7 @@ fn models_page(page: &Value, body: &str) -> Result<ModelList, ProviderError> {
     // Sending an empty cursor would repeatedly fetch the same page.
     Ok(ModelList {
         data: models,
-        next: page
-            .str("nextPageToken")
-            .filter(|token| !token.is_empty())
-            .map(str::to_owned),
+        next: super::take_string(&mut page, "nextPageToken").filter(|token| !token.is_empty()),
     })
 }
 
@@ -76,17 +66,6 @@ mod tests;
 /// A frame naming either must decode fully or it is corrupt; JSON naming
 /// neither is some other endpoint's reply rather than a page of this one.
 const MODEL_PAGE_MARKERS: &[&str] = &["models", "nextPageToken"];
-
-/// One page's request, after `page_token` when a page named one.
-fn list_models_request(
-    provider: &super::GeminiConfig,
-    page_token: Option<&str>,
-) -> Result<http::Request<Body>, EncodeError> {
-    provider
-        .request(http::Method::GET, &list_models_path(page_token))
-        .body(Body::empty())
-        .map_err(EncodeError::from)
-}
 
 /// The GenerateContent model-listing wire: `GET /v1beta/models`, paged on
 /// `nextPageToken`.
@@ -109,10 +88,9 @@ impl Wire for Models {
 
     /// A listing never streams, so both modes send the one request.
     fn encode(&self, cursor: Option<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
-        Ok(Encoded::new(
-            list_models_request(&self.provider, cursor.as_deref())?,
-            Framing::Whole,
-        ))
+        let path = list_models_path(cursor.as_deref());
+        let request = self.provider.get(&path)?;
+        Ok(Encoded::new(request, Framing::Whole))
     }
 
     fn decoder(&self) -> Self::Decoder {
@@ -125,7 +103,7 @@ fn models_decoder() -> DocumentDecoder<ModelListing, Result<ModelList, ProviderE
     DocumentDecoder::new(
         |body| {
             classify_marker_keyed_frame::<Value>(body, MODEL_PAGE_MARKERS)
-                .map(|page| models_page(&page, body))
+                .map(|page| models_page(page, body))
         },
         std::convert::identity,
     )
@@ -150,10 +128,7 @@ impl Wire for VerifyKey {
     }
 
     fn encode(&self, _request: (), _mode: Mode) -> Result<Encoded, EncodeError> {
-        let request = self
-            .provider
-            .request(http::Method::GET, "/v1beta/models")
-            .body(Body::empty())?;
+        let request = self.provider.get("/v1beta/models")?;
         Ok(Encoded::new(request, Framing::Whole))
     }
 

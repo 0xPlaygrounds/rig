@@ -49,6 +49,7 @@ mod policy;
 
 pub use auth::{HttpCredentialSource, Signed, StaticBearer};
 pub use dyn_model::DynModel;
+use dyn_model::ErasedModel;
 pub use local::{Local, Step};
 pub use policy::{
     AcquirePermit, Backoff, Deadline, Fallback, Hedge, Limits, Permit, PermitPool, PolicyClock,
@@ -141,9 +142,8 @@ impl<W, T> Model<W, T> {
 
     /// Apply response [`Limits`] (such as `max_response_bytes`) to this model.
     #[must_use]
-    pub fn with_limits(mut self, limits: Limits) -> Self {
-        limits.apply(&mut self.plan);
-        self
+    pub fn with_limits(self, limits: Limits) -> Self {
+        self.layer(limits)
     }
 
     /// Replace the [`PolicyClock`] used by request layers and stream stall
@@ -166,6 +166,15 @@ where
     W: Wire<Op = crate::operation::Completion>,
     T: Transport<W>,
 {
+    /// Project this request against the wire's known limits without sending it.
+    pub fn request_fit(
+        &self,
+        request: &crate::completion::CompletionRequest,
+        projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit {
+        self.wire.request_fit(request, projection)
+    }
+
     /// Every option of `request` this model would refuse, found by preparing
     /// and encoding it as [`Self::call`] does, with nothing sent. It lists
     /// the refusals of the model's catalog entry
@@ -192,25 +201,25 @@ where
         &self,
         request: &crate::completion::CompletionRequest,
     ) -> Result<(), crate::completion::CheckError> {
-        check_with(request, |request| self.dry_run(request))
+        check_with(request, self)
     }
 }
 
-/// The answer of `run`, a dry run of `request` without its messages, for
+/// A dry run of `request` on `model` without its messages, for
 /// [`Model::check`]. The run goes on past each refusal as under
 /// [`OnUnsupported::Ignore`](crate::completion::OnUnsupported::Ignore), so
 /// it meets every one; a request whose options are default stays default,
 /// so it is not checked against the catalog, as when it is sent.
-pub(crate) fn check_with(
+fn check_with(
     request: &crate::completion::CompletionRequest,
-    run: impl FnOnce(crate::completion::CompletionRequest) -> Result<(), ProviderError>,
+    model: &(impl ErasedModel<crate::operation::Completion> + ?Sized),
 ) -> Result<(), crate::completion::CheckError> {
     use crate::completion::{CheckError, OnUnsupported};
     let mut request = without_messages(request);
     if !request.options.is_default() {
         request.options.on_unsupported = Some(OnUnsupported::Ignore);
     }
-    match crate::completion::options::collect_refusals(|| run(request)) {
+    match crate::completion::options::collect_refusals(|| model.dry_run(request)) {
         (Err(error), _) => Err(CheckError::Invalid(error)),
         (Ok(()), refusals) if refusals.is_empty() => Ok(()),
         (Ok(()), refusals) => Err(CheckError::Unsupported(refusals)),
@@ -669,17 +678,6 @@ where
             .await
     }
 
-    /// `request` prepared and encoded as [`Self::call`] would, with nothing
-    /// sent.
-    pub(crate) fn dry_run(
-        &self,
-        request: <W::Op as Operation>::Request,
-    ) -> Result<(), ProviderError> {
-        let request = <W::Op as Operation>::prepare(request, &self.descriptor(&self.wire))?;
-        self.wire.encode(request, Mode::Unary)?;
-        Ok(())
-    }
-
     fn descriptor<'a>(&'a self, wire: &'a W) -> Descriptor<'a> {
         Descriptor {
             prepared: Some(&self.prepared),
@@ -743,12 +741,13 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
     /// Step with `frames` already in hand, then with the link's end, up to
     /// the step that ends the reply, and fold it as a stream does. `raw` is the reply's whole document
     /// as a transport reports it; `Null` lets the reassembler's stand.
-    pub(crate) fn decode(
+    fn feed(
         mut self,
         frames: impl IntoIterator<Item = F>,
         provider: &str,
         raw: serde_json::Value,
-    ) -> Decoded<Op> {
+        record: Option<&mut Vec<Result<Item<Op::Event>, ProviderError>>>,
+    ) -> Result<Op::Response, ProviderError> {
         let mut out = Tx::default();
         let inputs = frames.into_iter().map(|frame| Input::Frame(Sole, frame));
         let mut inputs = inputs.chain([Input::Closed(None)]);
@@ -756,7 +755,28 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
             Ok(ControlFlow::Continue(())) => None,
             ended => Some(ended.map(drop)),
         });
-        settle(self.state, out.events, fed.unwrap_or(Ok(())), provider, raw)
+        if !raw.is_null() {
+            self.state.set_whole(raw);
+        }
+        settle(
+            self.state,
+            out.events,
+            fed.unwrap_or(Ok(())),
+            provider,
+            record,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn decode(
+        self,
+        frames: impl IntoIterator<Item = F>,
+        provider: &str,
+        raw: serde_json::Value,
+    ) -> Decoded<Op> {
+        let mut items = Vec::new();
+        let outcome = self.feed(frames, provider, raw, Some(&mut items));
+        Decoded { items, outcome }
     }
 }
 
@@ -863,10 +883,9 @@ pub(crate) const LONGEST_TIMER: Duration = Duration::from_millis(2_147_483_647);
 
 /// A reply decoded from frames already in hand: its items, then its
 /// response or the error that ended it.
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) struct Decoded<Op: Operation> {
-    /// Read only by relays and tests; a websocket session needs the outcome.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) items: Vec<Result<crate::streaming::Item<Op::Event>, ProviderError>>,
+    pub(crate) items: Vec<Result<Item<Op::Event>, ProviderError>>,
     pub(crate) outcome: Result<Op::Response, ProviderError>,
 }
 
@@ -884,38 +903,21 @@ pub(crate) fn triage<E, T>(
     Ok((view(item), frame))
 }
 
-/// Fold a fed reply as a stream does: its items, then its response, or the
-/// error that ended it. `raw` stands unless it is null, when the decoder's
-/// record does.
+/// Fold a fed reply, optionally recording its items and terminal failure.
 pub(crate) fn settle<Op: Operation>(
     mut state: State<Op>,
     mut emitted: VecDeque<Result<Item<Op::Event>, ProviderError>>,
     fed: Result<(), ProviderError>,
     provider: &str,
-    raw: serde_json::Value,
-) -> Decoded<Op> {
-    if !raw.is_null() {
-        state.set_whole(raw);
-    }
-    #[cfg(any(test, feature = "test-utils"))]
-    let mut items = Vec::new();
-    let drained = state.drain(&mut emitted, |item| {
-        #[cfg(any(test, feature = "test-utils"))]
-        items.push(Ok(item));
-        #[cfg(not(any(test, feature = "test-utils")))]
-        drop(item);
-    });
+    mut record: Option<&mut Vec<Result<Item<Op::Event>, ProviderError>>>,
+) -> Result<Op::Response, ProviderError> {
+    let drained = state.drain(&mut emitted, record.as_deref_mut());
     let drained = drained.and_then(|()| fed.map_err(|error| state.stamp(error)));
     let outcome = state.conclude(provider, drained);
-    #[cfg(any(test, feature = "test-utils"))]
-    if let Err(error) = &outcome {
+    if let (Some(items), Err(error)) = (record, &outcome) {
         items.push(Err(error.clone()));
     }
-    Decoded {
-        #[cfg(any(test, feature = "test-utils"))]
-        items,
-        outcome,
-    }
+    outcome
 }
 
 /// [`decode_reply`](crate::wire::decode_reply), with `raw` the reply's
@@ -930,9 +932,8 @@ pub(crate) fn decode_reply<W: Wire>(
 ) -> Result<<W::Op as Operation>::Response, ProviderError> {
     let describe = wire.describe();
     let fold = <W::Op as Operation>::fold(request, &mut Call::new(&describe, mode));
-    Reply::new(fold, wire.decoder(), Some(wire.reassembler()))
-        .decode(frames, describe.name, raw)
-        .outcome
+    let reply = Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
+    reply.feed(frames, describe.name, raw, None)
 }
 
 /// A completion reply decoded from frames already in hand, as a handler
@@ -958,27 +959,18 @@ where
         describe.name,
         serde_json::Value::Null,
     );
-    let origin = decoded
-        .outcome
+    // An error that ended the reply is already its last item.
+    let response = decoded.outcome.ok();
+    let origin = response
         .as_ref()
-        .map(|response| response.origin.clone())
-        .ok();
-    let relayed: Vec<Result<Relayed, ErrorReport>> = origin
-        .map(|origin| Ok(Relayed::Origin(origin)))
+        .map(|reply| Ok(Relayed::Origin(reply.origin.clone())));
+    let items = decoded
+        .items
         .into_iter()
-        .chain(decoded.items.into_iter().map(|item| match item {
-            Ok(item) => Ok(Relayed::Item(item)),
-            Err(error) => Err(ErrorReport::from(&error)),
-        }))
-        // An error that ended the reply is already its last item.
-        .chain(
-            decoded
-                .outcome
-                .ok()
-                .map(|response| Ok(Relayed::Done(std::sync::Arc::new(response)))),
-        )
-        .collect();
-    Box::pin(futures::stream::iter(relayed))
+        .map(|item| item.map(Relayed::Item).map_err(ErrorReport::from));
+    let end = response.map(|reply| Ok(Relayed::Done(Arc::new(reply))));
+    let frames: Vec<_> = origin.into_iter().chain(items).chain(end).collect();
+    Box::pin(futures::stream::iter(frames))
 }
 
 #[cfg(test)]
@@ -1086,7 +1078,19 @@ pub(crate) fn decode_with<Op: Operation>(
 ) -> Decoded<Op> {
     let (mut state, mut items) = (State::new(fold), VecDeque::new());
     let fed = run(Replying(&mut state, &mut items));
-    settle(state, items, fed, provider, serde_json::Value::Null)
+    recorded(state, items, fed, provider)
+}
+
+#[cfg(test)]
+fn recorded<Op: Operation>(
+    state: State<Op>,
+    emitted: VecDeque<Result<Item<Op::Event>, ProviderError>>,
+    fed: Result<(), ProviderError>,
+    provider: &str,
+) -> Decoded<Op> {
+    let mut items = Vec::new();
+    let outcome = settle(state, emitted, fed, provider, Some(&mut items));
+    Decoded { items, outcome }
 }
 
 /// Read pages until one names no cursor, names the cursor it was asked

@@ -79,3 +79,19 @@ fn missing_data_succeeds_on_insert_and_fails_on_search() {
         );
     }
 }
+
+#[test]
+fn dynamic_predicates_use_milvus_equality_and_grouping() {
+    use rig_core::vector_store::request::{DynamicSearchFilter, Filter, SearchFilter};
+    use serde_json::json;
+    let condition = Filter::eq("title", json!("a\"b"))
+        .or(Filter::gt("price", json!(2)).and(Filter::lt("price", json!(5))));
+    let rendered = super::Filter::from_dynamic_filter(condition).map(super::Filter::into_inner);
+    assert!(
+        matches!(
+            rendered.as_deref(),
+            Ok(r#"(title == "a\"b") OR ((price > 2) AND (price < 5))"#)
+        ),
+        "{rendered:?}"
+    );
+}

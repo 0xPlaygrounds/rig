@@ -171,6 +171,14 @@ impl Serve for ModelAdapter<Completion> {
         }
     }
 
+    fn request_fit(
+        &self,
+        request: &crate::completion::CompletionRequest,
+        projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit {
+        self.model.request_fit(request, projection)
+    }
+
     /// What the model's wire or the model leaves out of a completion's
     /// request ([`DynModel::check`]); nothing for a request that cannot be
     /// built at all, which sending reports, or for another family. The

@@ -72,19 +72,15 @@ pub enum LogRecord {
         /// Its value.
         value: Option<Value>,
     },
-    /// The agent is gone for good.
+    /// The agent that wrote this record is gone for good. A fork keeps
+    /// the record in its history without inheriting the retirement.
     Retired,
 }
 
 /// A log read and folded.
 #[derive(Default)]
 pub(crate) struct Folded {
-    pub name: String,
-    pub header: Header,
-    pub started_ms: u64,
-    pub conversation: Conversation,
-    pub state: BTreeMap<String, Value>,
-    pub retired: bool,
+    pub agent: SavedAgent,
     /// The `seq` after the last record's.
     pub next_seq: u64,
     /// The session's `n` after the last record's.
@@ -185,9 +181,13 @@ impl Fold<'_> {
             return Ok(None);
         }
         let mut log = Folded {
-            name: name.to_owned(),
-            started_ms: started.t,
-            header,
+            agent: SavedAgent {
+                id: name.to_owned(),
+                parent: header.parent,
+                started_ms: started.t,
+                rewrites: header.rewrites,
+                ..SavedAgent::default()
+            },
             ..Folded::default()
         };
         // History also resolves escaped blob references absent from the raw bytes.
@@ -199,10 +199,14 @@ impl Fold<'_> {
         let mut last = started;
         let mut tallied = 0;
         let mut failed = None;
+        let mut stopped_at_cut = false;
         for (line, end, bytes) in lines.iter().skip(1) {
             let refuse = |why| SessionError::record(name, line, why);
             match self {
-                Fold::Before(n) if stamp_of(bytes).map_err(refuse)?.0.n >= *n => break,
+                Fold::Before(n) if stamp_of(bytes).map_err(refuse)?.0.n >= *n => {
+                    stopped_at_cut = true;
+                    break;
+                }
                 Fold::Tally => {
                     let (stamp, change) = stamp_of(bytes).map_err(refuse)?;
                     if change {
@@ -221,6 +225,12 @@ impl Fold<'_> {
                 }
             };
             last = stamp;
+            if matches!(body, Body::Meta(Meta::Retired))
+                && header.copied_through.is_some_and(|cut| stamp.seq <= cut)
+                && !matches!(self, Fold::History(_))
+            {
+                continue;
+            }
             self.record(&mut log, line, stamp, body, blob)?;
         }
         if let Some((line, end, why)) = failed
@@ -228,8 +238,19 @@ impl Fold<'_> {
         {
             return Err(SessionError::record(name, line, why));
         }
-        let changes = log.conversation.revision() + tallied;
-        log.conversation.continue_log(log.header.lineage, changes);
+        // Resuming inside the inherited prefix could hide a new local retirement.
+        if !stopped_at_cut
+            && let Some(cut) = header.copied_through
+            && cut > last.seq
+        {
+            let why = format!(
+                "copied_through {cut} exceeds the last sequence {}",
+                last.seq
+            );
+            return Err(SessionError::record(name, 1, why));
+        }
+        let changes = log.agent.conversation.revision() + tallied;
+        log.agent.conversation.continue_log(header.lineage, changes);
         log.next_seq = last.seq.saturating_add(1);
         log.next_n = last.n.saturating_add(1);
         log.len = lines.len();
@@ -244,7 +265,8 @@ impl Fold<'_> {
         body: Body,
         blob: Option<&dyn Fn(&str) -> io::Result<Vec<u8>>>,
     ) -> Result<(), SessionError> {
-        let refuse = |why| SessionError::record(&log.name, line, why);
+        let agent = &mut log.agent;
+        let refuse = |why| SessionError::record(&agent.id, line, why);
         let record = match body {
             Body::Meta(Meta::Header(_)) => return Err(refuse("a second header".to_owned())),
             Body::Meta(Meta::Retired) => LogRecord::Retired,
@@ -271,18 +293,19 @@ impl Fold<'_> {
             return Ok(());
         }
         match record {
-            LogRecord::Retired => log.retired = true,
+            LogRecord::Retired => agent.retired = true,
             LogRecord::Saved { key, value } => {
                 match value {
-                    Some(value) => log.state.insert(key, value),
-                    None => log.state.remove(&key),
+                    Some(value) => agent.saved.insert(key, value),
+                    None => agent.saved.remove(&key),
                 };
             }
             LogRecord::Change(recorded) => {
                 if let Fold::Replay(each) = self {
-                    each(&log.conversation, &recorded);
+                    each(&agent.conversation, &recorded);
                 }
-                log.conversation
+                agent
+                    .conversation
                     .apply(&recorded)
                     .map_err(|error| refuse(error.to_string()))?;
             }
@@ -332,23 +355,22 @@ pub(crate) fn read_all(
     }
     for log in &folded {
         repairs.extend(log.lost.iter().map(|why| Repair::LostImage {
-            log: log.name.clone(),
+            log: log.agent.id.clone(),
             why: why.to_string(),
         }));
     }
     Ok((folded, repairs))
 }
 
-fn retired_ids<'a>(
-    agents: impl Iterator<Item = (&'a str, Option<&'a str>, bool)>,
-) -> HashSet<&'a str> {
-    let (mut parents, mut gone) = (HashMap::new(), HashSet::new());
-    for (id, parent, retired) in agents {
-        parents.insert(id, parent);
-        if retired {
-            gone.insert(id);
-        }
+fn retired_ids<'a>(agents: impl Iterator<Item = &'a SavedAgent> + Clone) -> HashSet<&'a str> {
+    let retired = agents.clone().filter(|agent| agent.retired);
+    let gone: HashSet<_> = retired.map(|agent| agent.id.as_str()).collect();
+    if gone.is_empty() {
+        return gone;
     }
+    let parents: HashMap<_, _> = agents
+        .map(|agent| (agent.id.as_str(), agent.parent.as_deref()))
+        .collect();
     parents
         .keys()
         .copied()
@@ -363,7 +385,10 @@ fn retired_ids<'a>(
 
 /// Where each log of `folded` ends.
 fn ends(folded: &[Folded]) -> BTreeMap<String, (Lineage, u64)> {
-    let end = |log: &Folded| (log.name.clone(), (log.header.lineage, log.next_seq));
+    let end = |log: &Folded| {
+        let lineage = log.agent.conversation.lineage();
+        (log.agent.id.clone(), (lineage, log.next_seq))
+    };
     folded.iter().map(end).collect()
 }
 
@@ -379,28 +404,16 @@ pub(crate) fn session_of(
         ..Session::default()
     };
     if active_only {
-        let skipped = retired_ids(
-            folded
-                .iter()
-                .map(|log| (log.name.as_str(), log.header.parent.as_deref(), log.retired)),
-        );
+        let skipped = retired_ids(folded.iter().map(|log| &log.agent));
         let skipped: HashSet<_> = skipped.into_iter().map(str::to_owned).collect();
-        folded.retain(|log| !skipped.contains(&log.name));
+        folded.retain(|log| !skipped.contains(&log.agent.id));
     }
     for log in folded {
-        if log.name == SESSION {
-            session.saved = log.state;
+        if log.agent.id == SESSION {
+            session.saved = log.agent.saved;
             continue;
         }
-        session.agents.push(SavedAgent {
-            id: log.name,
-            parent: log.header.parent,
-            started_ms: log.started_ms,
-            conversation: log.conversation,
-            saved: log.state,
-            retired: log.retired,
-            rewrites: log.header.rewrites,
-        });
+        session.agents.push(log.agent);
     }
     session
         .agents
@@ -428,7 +441,8 @@ impl Session {
     ///
     /// As [`Self::read`], or when hydrating the store fails.
     pub async fn read_async<S: AsyncStore + ?Sized>(remote: &S) -> Result<Self, SessionError> {
-        Self::read(&Replica::hydrate(remote).await?)
+        let local = crate::MemoryStore::hydrate(remote, |name| name.starts_with(BLOBS)).await?;
+        Self::read(&local)
     }
 
     /// Saves through a hydrated replica. On failure, `self` is unchanged,
@@ -467,11 +481,7 @@ impl Session {
     /// Agents that are neither retired nor descended from a retired agent,
     /// in the same order as [`Self::agents`].
     pub fn active_agents(&self) -> impl Iterator<Item = &SavedAgent> {
-        let gone = retired_ids(
-            self.agents
-                .iter()
-                .map(|agent| (agent.id.as_str(), agent.parent.as_deref(), agent.retired)),
-        );
+        let gone = retired_ids(self.agents.iter());
         self.agents
             .iter()
             .filter(move |agent| !gone.contains(agent.id.as_str()))
@@ -548,7 +558,8 @@ impl Session {
             let log = log.cloned().unwrap_or_default();
             return Err(SessionError::Changed { log });
         }
-        let had = |id: &str| folded.iter().find(|log| log.name == id);
+        let known = folded.iter().map(|log| &log.agent);
+        let had = |id: &str| known.clone().find(|agent| agent.id == id);
         for agent in &self.agents {
             if agent.id == SESSION {
                 let why = format!("{SESSION:?} is the session's own log, not an agent's");
@@ -565,12 +576,12 @@ impl Session {
             let changes = book.stage(put, &agent.id, agent.parent.as_deref(), &agent.conversation);
             staged.push(changes.map(|changes| changes.revision));
             let known = had(&agent.id);
-            book.states(&agent.id, known.map(|log| &log.state), &agent.saved);
-            if agent.retired && !known.is_some_and(|log| log.retired) {
+            book.states(&agent.id, known.map(|a| &a.saved), &agent.saved);
+            if agent.retired && !known.is_some_and(|a| a.retired) {
                 book.retire(&agent.id);
             }
         }
-        let known = had(SESSION).map(|log| &log.state);
+        let known = had(SESSION).map(|a| &a.saved);
         book.states(SESSION, known, &self.saved);
         let flushed = book.flush(store);
         let complete = flushed.is_ok();
@@ -596,7 +607,7 @@ impl Session {
 /// its unsaved changes continue that log or the log holds no change, so
 /// a reset to it loses nothing.
 fn check_continues(
-    log: Option<&Folded>,
+    log: Option<&SavedAgent>,
     name: &str,
     conversation: &Conversation,
 ) -> Result<(), SessionError> {
@@ -604,7 +615,7 @@ fn check_continues(
         return Ok(());
     };
     let changes = log.conversation.revision();
-    if changes > 0 && !conversation.continues(log.header.lineage, changes) {
+    if changes > 0 && !conversation.continues(log.conversation.lineage(), changes) {
         return Err(SessionError::Changed {
             log: name.to_owned(),
         });
@@ -640,7 +651,7 @@ pub(crate) fn conversation_of(folded: Option<Folded>) -> Result<Conversation, Se
     let mut lost = folded.lost.into_iter();
     match lost.find(|failure| failure.kind() != io::ErrorKind::NotFound) {
         Some(failure) => Err(failure.into()),
-        None => Ok(folded.conversation),
+        None => Ok(folded.agent.conversation),
     }
 }
 
@@ -746,7 +757,7 @@ pub async fn save_async<S: crate::AsyncStore + ?Sized>(
     let mut lines =
         LogLines::split(log_bytes(store.read_log_async(log).await)?.unwrap_or_default());
     let folded = Fold::Tally.lines(log, &mut lines, None)?;
-    check_continues(folded.as_ref(), log, conversation)?;
+    check_continues(folded.as_ref().map(|log| &log.agent), log, conversation)?;
     let mut book = Book::after(folded.as_slice());
     book.set_aside(torn(log, &lines));
     book.start();

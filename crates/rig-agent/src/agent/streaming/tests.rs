@@ -30,6 +30,78 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[tokio::test]
+async fn resuming_before_or_after_done_streams_the_accepted_blocks_without_inference() {
+    let model = Model::from_stream_turns([[MockStreamEvent::text("unexpected")]]);
+    let agent = AgentBuilder::new(model.clone()).build();
+    let mut run = AgentRun::new("go");
+    assert!(matches!(
+        run.next_step(),
+        Ok(AgentRunStep::CallModel { .. })
+    ));
+    let usage = Usage::new().total_tokens(7);
+    let choice = vec![
+        AssistantContent::text("one"),
+        AssistantContent::reasoning("check"),
+        AssistantContent::text(" two"),
+    ];
+    run.record_streamed_completion_call(
+        usage,
+        Default::default(),
+        Some(FinishReason::Stop),
+        serde_json::Value::Null,
+    )
+    .expect("record");
+    run.streamed_turn(crate::run::streamed::StreamedTurn {
+        head: Default::default(),
+        choice: choice.clone(),
+        policy: Default::default(),
+        cut_off: Vec::new(),
+    })
+    .expect("accept");
+    let accepted = run.clone();
+    assert!(matches!(run.next_step(), Ok(AgentRunStep::Done(_))));
+    for checkpoint in [accepted, run] {
+        let bytes = serde_json::to_vec(&checkpoint).expect("checkpoint");
+        let restored = serde_json::from_slice(&bytes).expect("restore");
+        let mut stream = agent.resume(restored).stream();
+        let Some(Ok(MultiTurnStreamItem::FinalResponse(answer))) = stream.next().await else {
+            panic!("a finished turn should only yield its receipt");
+        };
+        assert!(stream.next().await.is_none());
+        assert_eq!(answer.content(), choice);
+        assert_eq!(answer.usage(), usage);
+        assert_eq!(answer.requests(), 1);
+    }
+    assert_eq!(model.request_count(), 0);
+}
+
+#[tokio::test]
+async fn a_live_ignored_call_collapses_prose_only_in_the_stream_receipt() {
+    let model = Model::from_stream_turns([[
+        MockStreamEvent::text("one"),
+        MockStreamEvent::reasoning("check").with_reasoning_id("r"),
+        MockStreamEvent::tool_call("id", "missing", serde_json::json!({})),
+        MockStreamEvent::text(" two"),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let stream = AgentBuilder::new(model)
+        .prompt("go")
+        .unhandled_invalid_tool_call(crate::run::UnhandledInvalidToolCall::Ignore)
+        .stream();
+    let answer = drive_to_final_response(stream).await;
+    let Some(Message::Assistant(turn)) = answer.messages().last() else {
+        panic!("missing assistant turn");
+    };
+    let [_, reasoning @ AssistantContent::Reasoning(_), _] = turn.content.as_slice() else {
+        panic!("expected separate prose around reasoning");
+    };
+    assert_eq!(
+        answer.content(),
+        [reasoning.clone(), AssistantContent::text("one two")]
+    );
+}
+
+#[tokio::test]
 async fn text_observation_is_lazy_and_a_visible_prefix_is_not_success() {
     let model = Model::from_stream_turns([
         vec![
@@ -373,12 +445,12 @@ fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
 
 #[tokio::test]
 async fn execution_commit_items_are_not_emitted_when_run_commit_fails() {
-    let runner = AgentBuilder::new(Model::from_turns([]))
+    let (runner, mut run) = AgentBuilder::new(Model::from_turns([]))
         .build()
-        .prompt("go");
+        .prompt("go")
+        .max_turns(2)
+        .into_driver();
     let tool_snapshot = Arc::new(runner.stage.tool_server_handle.snapshot_with_dynamic(&[]));
-
-    let mut run = AgentRun::new("go").max_turns(2);
     assert!(matches!(
         run.next_step().expect("initial model step"),
         AgentRunStep::CallModel { .. }
@@ -1752,6 +1824,169 @@ async fn invalid_completed_tool_call_skip_preserves_streaming_reasoning_history(
         ),
         "{follow_up_history:?}"
     );
+}
+
+#[tokio::test]
+async fn repeated_id_read_ahead_keeps_the_invalid_end_in_place_for_diagnostics_and_retry() {
+    replay_repeated_id(false).await;
+}
+
+#[tokio::test]
+async fn a_second_rejection_still_reserves_ends_buffered_by_the_first() {
+    replay_repeated_id(true).await;
+}
+
+async fn replay_repeated_id(earlier_rejection: bool) {
+    use rig_core::completion::CompletionResponse;
+    use rig_core::effect::{EffectKind, HandlerDescriptor, model_key};
+    use rig_core::message::{Origin, ToolCall, ToolFunction, ToolName};
+    use rig_core::serve::{Dispatch, Reply, Serve};
+    use rig_core::streaming::{Part, Relayed};
+    use rig_core::test_utils::MockRelay;
+
+    fn call(name: &str) -> AssistantContent {
+        AssistantContent::ToolCall(ToolCall::from_wire(
+            "shared",
+            ToolFunction::new(
+                ToolName::new(name).expect("tool name"),
+                serde_json::json!({"x": 1, "y": 2}),
+            ),
+        ))
+    }
+
+    fn assert_prefix(message: &Message, name: &str) {
+        let Message::Assistant(turn) = message else {
+            panic!("expected the rejected turn, got {message:?}");
+        };
+        assert_eq!(
+            turn.content,
+            [AssistantContent::text("between"), call(name)]
+        );
+    }
+
+    #[derive(Clone)]
+    struct RetryTypo(Arc<AtomicU32>);
+
+    impl AgentHook for RetryTypo {
+        async fn on_invalid_tool_call(
+            &self,
+            _: &HookContext,
+            context: &InvalidToolCallContext,
+        ) -> Option<InvalidToolCallAction> {
+            let message = context.chat_history.last().expect("diagnostic turn");
+            if context.tool_name == "discard" {
+                assert_prefix(message, "discard");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                return None;
+            }
+            assert_eq!(context.tool_name, "typo");
+            assert_prefix(message, "typo");
+            Some(InvalidToolCallAction::retry("retry typo"))
+        }
+    }
+
+    // Relay directly so all calls share an id and all ends and Done are ready.
+    struct Replay(MockRelay, bool);
+
+    impl Serve for Replay {
+        fn descriptor(&self) -> HandlerDescriptor {
+            self.0.descriptor()
+        }
+
+        async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+            let EffectKind::Completion {
+                request,
+                stream: true,
+            } = &kind
+            else {
+                panic!("expected streamed completion");
+            };
+            if request.chat_history.len() > 1 {
+                let history = &request.chat_history;
+                assert_eq!(history.len(), 3);
+                let assistant = history.get(1).expect("rollback turn");
+                assert_prefix(assistant, "typo");
+                let results = history.last().expect("feedback");
+                assert_retry_transcript_ids_pair(assistant, results);
+                let Message::User { content } = results.as_ref() else {
+                    panic!("expected retry feedback");
+                };
+                let [UserContent::ToolResult(result)] = content.as_slice() else {
+                    panic!("expected feedback only for typo, got {content:?}");
+                };
+                assert_eq!(result.name, "typo");
+                assert!(
+                    matches!(result.content.as_slice(), [ToolResultContent::Text(text)] if text.text == "retry typo")
+                );
+                return self.0.serve(kind, dispatch).await;
+            }
+
+            let add = call("add");
+            let text = AssistantContent::text("between");
+            let typo = call("typo");
+            let mut events = StreamEvent::whole(Part::new(0), &add);
+            let add_end = events.pop().expect("add end");
+            events.extend(StreamEvent::whole(Part::new(1), &text));
+            events.extend(StreamEvent::whole(Part::new(2), &typo));
+            let mut choice = vec![add, text, typo];
+            if self.1 {
+                // The first rejected end buffers both remaining ends and Done.
+                let typo_end = events.pop().expect("typo end");
+                let discard = call("discard");
+                events.extend(StreamEvent::whole(Part::new(3), &discard));
+                events.push(typo_end);
+                choice.push(discard);
+            }
+            events.push(add_end);
+            let origin = Origin::new("test.api", "mock", "relay");
+            let response = CompletionResponse::new(
+                choice,
+                Usage::default(),
+                origin.clone(),
+                serde_json::json!({}),
+            );
+            let items = std::iter::once(Relayed::Origin(origin))
+                .chain(
+                    events
+                        .into_iter()
+                        .map(|event| Relayed::Item(Item::Event(event))),
+                )
+                .chain(std::iter::once(Relayed::Done(Arc::new(response))));
+            Reply::Stream(Box::pin(futures::stream::iter(items.map(Ok))))
+        }
+    }
+
+    let handlers = crate::handlers::Handlers::default();
+    let retry = MockRelay::new(
+        "relay",
+        [[
+            MockStreamEvent::text("retried"),
+            MockStreamEvent::final_response(Usage::default()),
+        ]],
+    );
+    handlers
+        .register("model:relay", Replay(retry, earlier_rejection))
+        .expect("register");
+    let add_calls = Arc::new(AtomicU32::new(0));
+    let agent = AgentBuilder::over_handlers(handlers, "relay", model_key("relay"))
+        .tool(Counted(MockAddTool, add_calls.clone()))
+        .build();
+    let discards = Arc::new(AtomicU32::new(0));
+    let mut run = agent
+        .prompt("go")
+        .add_hook(RetryTypo(discards.clone()))
+        .max_invalid_tool_call_retries(1)
+        .max_turns(3);
+    if earlier_rejection {
+        run = run.unhandled_invalid_tool_call(crate::run::UnhandledInvalidToolCall::Ignore);
+    }
+    let response = drive_to_final_response(run.stream()).await;
+    assert_eq!(
+        discards.load(Ordering::SeqCst),
+        u32::from(earlier_rejection)
+    );
+    assert_eq!(response.output(), "retried");
+    assert_eq!(add_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

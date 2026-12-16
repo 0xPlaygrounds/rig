@@ -1,4 +1,4 @@
-//! A streamed reply that reached the output limit inside a tool call leaves
+//! A reply that reached the output limit inside a tool call leaves
 //! that call cut off. The call never runs, whatever its arguments look like,
 //! and the model reads that its reply reached the limit, so it sends less
 //! rather than the same call again. A cut-off call is not a malformed one.
@@ -164,6 +164,62 @@ fn answer(requests: &[CompletionRequest]) -> Option<String> {
             }),
             Message::System { .. } | Message::Assistant(_) => None,
         })
+}
+
+/// A unary request can still fold several frames into one reply. The call
+/// opens but never closes, and the fold supplies valid `{}` arguments.
+#[derive(Clone, Default)]
+struct UnaryCut(Arc<AtomicU32>);
+
+impl rig_core::driver::Transport<MockScript> for UnaryCut {
+    fn send(
+        &self,
+        _request: CompletionRequest,
+        exchange: rig_core::driver::Exchange,
+    ) -> rig_core::driver::Opening<rig_core::test_utils::MockFrame> {
+        assert_eq!(exchange.mode, rig_core::wire::Mode::Unary);
+        let events = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            cut_turn("write_file", Cut::Empty)
+        } else {
+            vec![
+                MockStreamEvent::text("split it"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ]
+        };
+        let frames = events
+            .into_iter()
+            .map(|event| Ok(rig_core::test_utils::MockFrame::Event(event)));
+        rig_core::driver::Opening::ready(rig_core::driver::Opened::new(futures::stream::iter(
+            frames,
+        )))
+    }
+}
+
+#[tokio::test]
+async fn a_whole_unary_reply_cannot_grant_a_cut_call_to_either_driver() {
+    use crate::agent::ModelExt;
+    use crate::run::{AgentRun, RunSpec};
+
+    let model = || Model::new(MockScript::default(), UnaryCut::default());
+    let tool = WriteFile::default();
+    let ran = tool.0.clone();
+    let tool = rig_core::tool::RegisteredTool::from(tool);
+    let spec = RunSpec {
+        max_turns: Some(2),
+        ..RunSpec::default()
+    };
+    let mut run = AgentRun::from_spec(&spec, "write", None);
+    let outcome = model()
+        .drive(&mut run, &spec, std::slice::from_ref(tool.definition()))
+        .await;
+    assert!(
+        matches!(outcome, Ok(std::ops::ControlFlow::Break(reply)) if reply.output() == "split it")
+    );
+
+    let agent = AgentBuilder::new(model()).tool(tool).build();
+    let reply = agent.prompt("write").max_turns(2).await.expect("after cut");
+    assert_eq!(reply.output(), "split it");
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

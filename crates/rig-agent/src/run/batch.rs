@@ -1,19 +1,21 @@
 //! The tool calls of one assistant turn and the answers fed for them.
 
+use std::sync::Arc;
+
 use rig_core::message::{Message, ToolCall, UserContent};
 use rig_core::tool::feedback::{output_limit_feedback, tool_result_message};
 use serde::{Deserialize, Serialize};
 
 use super::TurnState;
-use super::calls::{ExecCall, MalformedCall, PendingToolCall};
+use super::calls::{ExecCall, MalformedCall, PendingToolCall, Ticket};
 
 /// What one tool call of the current batch requires, decided at batch creation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum ToolSlot {
     /// The driver executes the call.
-    Execute(ToolCall),
+    Execute(Arc<ToolCall>),
     /// The call's arguments are not a JSON object; it is answered, never run.
-    Malformed(ToolCall),
+    Malformed(Arc<ToolCall>),
     /// The call's result content is settled.
     Answered(UserContent),
 }
@@ -43,9 +45,9 @@ impl ToolBatch {
                         ToolSlot::Answered(tool_result_message(call.id.clone(), name.clone(), why))
                     }
                     None if function.invalid_arguments.is_some() => {
-                        ToolSlot::Malformed(call.clone())
+                        ToolSlot::Malformed(Arc::new(call.clone()))
                     }
-                    None => ToolSlot::Execute(call.clone()),
+                    None => ToolSlot::Execute(Arc::new(call.clone())),
                 })
             })
             .collect();
@@ -57,18 +59,19 @@ impl ToolBatch {
         self.slots
             .iter()
             .enumerate()
-            .filter_map(|(index, slot)| match slot {
-                ToolSlot::Execute(tool_call) => Some(PendingToolCall::Execute(ExecCall {
+            .filter_map(|(index, slot)| {
+                let ticket = |call| Ticket {
                     turn,
                     index,
-                    tool_call: tool_call.clone(),
-                })),
-                ToolSlot::Malformed(tool_call) => Some(PendingToolCall::Malformed(MalformedCall {
-                    turn,
-                    index,
-                    tool_call: tool_call.clone(),
-                })),
-                ToolSlot::Answered(_) => None,
+                    tool_call: Arc::clone(call),
+                };
+                Some(match slot {
+                    ToolSlot::Execute(call) => PendingToolCall::Execute(ExecCall(ticket(call))),
+                    ToolSlot::Malformed(call) => {
+                        PendingToolCall::Malformed(MalformedCall(ticket(call)))
+                    }
+                    ToolSlot::Answered(_) => return None,
+                })
             })
             .collect()
     }
@@ -79,38 +82,18 @@ impl ToolBatch {
             .all(|slot| matches!(slot, ToolSlot::Answered(_)))
     }
 
-    /// Preview an interruption without consuming the batch.
-    pub(super) fn close(&self) -> Message {
-        Message::User {
-            content: self.slots.iter().map(ToolSlot::closed).collect(),
-        }
-    }
-
-    /// Move settled results into history once the batch ends.
-    pub(super) fn take_results(&mut self) -> Message {
-        let content = self
-            .slots
-            .drain(..)
+    /// Preview and commit use the same closure for interrupted slots.
+    pub(super) fn close(slots: impl Iterator<Item = ToolSlot>) -> Message {
+        let content = slots
             .map(|slot| match slot {
                 ToolSlot::Answered(content) => content,
-                pending => pending.closed(),
+                ToolSlot::Execute(call) | ToolSlot::Malformed(call) => tool_result_message(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    rig_core::conversation::pairing::NO_RESULT_PROVIDED.to_owned(),
+                ),
             })
             .collect();
         Message::User { content }
-    }
-}
-
-impl ToolSlot {
-    /// An interrupted slot gets the same error as
-    /// [`close_pending`](rig_core::conversation::pairing::close_pending).
-    fn closed(&self) -> UserContent {
-        match self {
-            Self::Answered(content) => content.clone(),
-            Self::Execute(call) | Self::Malformed(call) => tool_result_message(
-                call.id.clone(),
-                call.function.name.clone(),
-                rig_core::conversation::pairing::NO_RESULT_PROVIDED.to_owned(),
-            ),
-        }
     }
 }

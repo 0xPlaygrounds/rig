@@ -14274,7 +14274,6 @@ dependencies = [
  "rig-harness-test-support",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "tokio",
  "uuid",
 ]
@@ -14961,18 +14960,16 @@ dependencies = [
  "bevy_tasks",
  "futures",
  "futures-timer",
- "proc-macro2",
  "rig-basics",
  "rig-core",
  "rig-ecs",
  "rig-harness",
  "rig-harness-test-support",
  "rig-tools",
+ "rig-tui",
  "schemars 1.2.1",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
- "toml",
 ]
 
 [[package]]

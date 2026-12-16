@@ -426,7 +426,7 @@ fn the_exit_counts_a_child_whose_end_is_not_in_as_unknown() {
             Last,
             queue_late
                 .after(rig_ecs::StopTurnsOnExit)
-                .before(record_at_exit)
+                .before(record::<true>)
                 .run_if(on_message::<AppExit>),
         );
         app.world_mut().write_message(AppExit::Success);
@@ -534,9 +534,9 @@ fn a_helper_in_tilde_is_in_the_home_directory() {
     };
     let lent = Lent {
         model: None,
-        access: ToolAccess::all(),
-        lendable: Vec::new(),
-        base: std::env::temp_dir().join(format!("rig-helpers-tilde-{}", std::process::id())),
+        access: &ToolAccess::all(),
+        lendable: &[],
+        base: &std::env::temp_dir().join(format!("rig-helpers-tilde-{}", std::process::id())),
     };
     let job = Job {
         task: "look around".into(),
@@ -625,9 +625,9 @@ fn a_helper_runs_in_a_base_reached_through_a_symlink() {
     assert!(std::os::unix::fs::symlink(&real, &link).is_ok());
     let lent = Lent {
         model: None,
-        access: ToolAccess::all(),
-        lendable: Vec::new(),
-        base: link.clone(),
+        access: &ToolAccess::all(),
+        lendable: &[],
+        base: &link,
     };
     let job = Job {
         task: "look around".into(),

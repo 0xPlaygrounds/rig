@@ -1,7 +1,9 @@
 //! Shared agent drive loop, tool dispatch, and turn settlement. The engine
 //! advances the sans-I/O [`AgentRun`] with unary or streamed model replies.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::{ControlFlow, Range};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -20,9 +22,7 @@ use rig_core::{
     completion::CompletionRequest,
     effect::{Answered, EffectKind, Family, ToolCallRequest},
     error::{ErrorKind, ErrorReport},
-    message::{
-        self, AssistantContent, Message, ToolCall, ToolFunction, ToolName, ToolResultContent,
-    },
+    message::{self, AssistantContent, Message, ToolCall, ToolName, ToolResultContent},
     telemetry::SpanCombinator,
     tool::Touches,
     wasm_compat::{WasmBoxedFuture, WasmCompatSend},
@@ -36,20 +36,21 @@ use super::{
         ModelTurnFinished, OutcomeAction, ReasoningDelta, RunSettled, RunStart, SettledOutcome,
         StepEventKind, TextDelta, ToolCallDelta,
     },
+    runner::{RunOrigin, RunTools},
     telemetry::{build_chat_span, new_execute_tool_span},
 };
 use crate::run::{
-    AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall,
+    AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall, Settlement,
     response::{CompletionCall, PromptResponse, output_content},
-    streamed::{StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent},
+    streamed::{StreamedResolution, StreamedTurnAssembler},
 };
 use crate::{
     completion::{PromptError, Usage},
-    streaming::{Item, Part, StreamEvent},
+    streaming::{Item, StreamEvent},
     tool::{ToolCatalog, ToolResult},
 };
 use dispatch::{CompletionReply, CompletionScope, DispatchScope};
-use projection::{ProjectedItems, committed_stream_items};
+use projection::{Executions, ProjectedItem, committed_stream_items};
 
 mod dispatch;
 mod projection;
@@ -61,7 +62,7 @@ pub(crate) enum DriveItem {
     CompletionCall(CompletionCall),
     ModelTurnRetried { turn: usize },
     Live(LiveTool),
-    Projected(ProjectedItems),
+    Projected(ProjectedItem),
     Done(PromptResponse),
 }
 
@@ -87,17 +88,17 @@ pub(super) fn drive_agent(
     let streams = matches!(medium, Medium::Streaming);
     let hooks = &runner.config.hooks;
     let has_hooks = !hooks.is_empty();
-    // Only allocate aggregates for requested deltas. Every turn starts
-    // with a fresh copy of these empty buffers.
-    let observes = |kind| streams && hooks.observes(kind);
-    let buffers = DeltaBuffers {
-        text: observes(StepEventKind::TextDelta).then(String::new),
-        reasoning: observes(StepEventKind::ReasoningDelta).then(BTreeMap::new),
-        arguments: observes(StepEventKind::ToolCallDelta).then(BTreeMap::new),
-    };
+    let [text, reasoning, arguments] = [
+        StepEventKind::TextDelta,
+        StepEventKind::ReasoningDelta,
+        StepEventKind::ToolCallDelta,
+    ]
+    .map(|kind| streams && hooks.observes(kind));
     let (agent_span, created_agent_span) = runner.open_agent_span(ambient);
     let hook_ctx = runner.hook_context(streams);
-    let mut run = runner.build_run();
+    let memory_log = runner.memory_log();
+    let fresh = matches!(runner.stage.origin, RunOrigin::Prompt(_));
+    let (runner, mut run) = runner.into_driver();
     let driver_span = agent_span.clone();
     let driver = async_stream::stream! {
         // Unary chat and tool spans form a linear follows_from chain. The
@@ -115,9 +116,8 @@ pub(super) fn drive_agent(
             }
             span
         };
-        // Keep the provider order for the stream even if history reorders it.
-        let mut last_final_choice = Vec::new();
-        let mut last_response_id = None;
+        // A checkpoint can settle without another live model turn.
+        let mut live_calls = None;
         // Hooks must see resumed entries from their first invocation.
         hook_ctx.seed_entries(run.entries());
         // Step-boundary flushing includes hook state in serialization; settlement
@@ -143,16 +143,15 @@ pub(super) fn drive_agent(
         // immediately following CallTools step. This keeps the sans-IO run state
         // serializable while pinning execution to the definitions sent that turn.
         let mut pending_tool_snapshot: Option<Arc<ToolCatalog>> = None;
-        // Tool items stream only as the projection of what the run committed
-        // past `cursor`, which starts at `projection_start`. `executed` holds
-        // the settled batch's slots in commit order; both surfaces check it.
         let mut cursor = run.projection_start();
-        let mut executed: Vec<Option<ToolCall>> = Vec::new();
         macro_rules! project {
-            ($label:lifetime) => {{
+            ($label:lifetime, $batch:expr) => {{
                 let committed = run.messages().get(cursor..).unwrap_or_default();
-                match committed_stream_items(committed, &std::mem::take(&mut executed)) {
-                    Ok(items) => yield Ok(DriveItem::Projected(items)),
+                match committed_stream_items(committed, $batch) {
+                    Ok(items) if streams => for item in items {
+                        yield Ok(DriveItem::Projected(item));
+                    },
+                    Ok(_) => {}
                     Err(at) => fail!(run.cancel_error(format!(
                         "agent run driver protocol violation: tool batch \
                          does not line up with its committed results at {at}"
@@ -165,10 +164,10 @@ pub(super) fn drive_agent(
         // The conversation a memory store keeps: a fresh run goes on from it,
         // a resumed one carries its own history; both are saved to it once done.
         let mut memory = None;
-        if let Some((store, log)) = runner.memory_log() {
+        if let Some((store, log)) = memory_log {
             match store.load(&log).await {
                 Ok(conversation) => {
-                    if matches!(runner.stage.origin, super::runner::RunOrigin::Prompt(_)) {
+                    if fresh {
                         run = run.with_history(conversation.messages().iter().cloned());
                     }
                     memory = Some((store, log, conversation));
@@ -191,17 +190,23 @@ pub(super) fn drive_agent(
             }
         }
 
+        // A hook's interests can change while the run is in flight.
+        let settlement = if has_hooks || memory.is_some() {
+            Settlement::Observe
+        } else {
+            Settlement::Consume
+        };
         let mut turn_retries_used: u32 = 0;
 
         'outer: loop {
             flush_entries!();
             // A failed step is not projected: a failed turn may have committed
             // calls it never answers, and the error carries that history.
-            let step = match run.next_step() {
+            let step = match run.advance(settlement) {
                 Ok(step) => step,
                 Err(err) => fail!(err, break 'outer),
             };
-            project!('outer);
+            project!('outer, Default::default());
 
             match step {
                 AgentRunStep::CallModel { prompt, history, turn } => {
@@ -221,33 +226,29 @@ pub(super) fn drive_agent(
                         HookAction::Continue => None,
                     };
 
-                    // Preparation and execution must use the same selected model's capabilities.
-                    let default_label = runner.config.model_label();
-                    let selected_label = match hooks.on_model_select(
-                        &hook_ctx,
-                        ModelSelection {
-                            prompt: &prompt,
-                            history: &history,
-                            request_patch: request_patch.as_ref(),
-                            previous_model: run.previous_model(),
-                            default_model: &default_label,
-                            selected_model: &default_label,
-                        },
-                    ) {
-                        HookAction::Continue => default_label.clone(),
-                        HookAction::Apply(model) => model,
-                        HookAction::Stop(reason) => {
-                            fail!(run.cancel_error(reason), break 'outer)
+                    let config = &runner.config;
+                    let default_label = config.model_label();
+                    let selection = ModelSelection {
+                        prompt: &prompt,
+                        history: &history,
+                        request_patch: request_patch.as_ref(),
+                        previous_model: run.previous_model(),
+                        default_model: &default_label,
+                        selected_model: &default_label,
+                    };
+                    // Only a different label names a route. The default key need not be derived
+                    // from the label its handler currently advertises.
+                    let bind_default = || hook_ctx.bind(&config.model_key);
+                    let (selected_label, handle) = match hooks.on_model_select(&hook_ctx, selection) {
+                        HookAction::Continue => (default_label, bind_default()),
+                        HookAction::Apply(label) if label == default_label => (label, bind_default()),
+                        HookAction::Apply(label) => {
+                            let key = config.model_key_for(label.as_str());
+                            (label, hook_ctx.bind(&key))
                         }
+                        HookAction::Stop(reason) => fail!(run.cancel_error(reason), break 'outer),
                     };
-                    // Bind the typed view now: an unregistered label is a
-                    // wiring error, surfaced before any request is built.
-                    let selected_model = if selected_label == default_label {
-                        runner.config.model_handle()
-                    } else {
-                        runner.config.model_by_ref(&selected_label)
-                    };
-                    let selected_model = match selected_model {
+                    let selected_model = match handle {
                         Ok(model) => model,
                         Err(report) => fail!(PromptError::Report(report), break 'outer),
                     };
@@ -292,7 +293,6 @@ pub(super) fn drive_agent(
                     // Only issued attempts advance routing history, including provider errors.
                     run.set_previous_model(selected_label);
 
-                    let observe_outcome = hooks.observes(StepEventKind::CompletionDispatch);
                     let (mut scope, reply) = match CompletionScope::open(
                         &runner,
                         &hook_ctx,
@@ -322,9 +322,12 @@ pub(super) fn drive_agent(
                             }
                             CompletionReply::Streaming(mut stream) => {
                                 let mut assembler = StreamedTurnAssembler::new(policy);
-                                let mut deltas = buffers.clone();
+                                let mut deltas = DeltaBuffers {
+                                    text: text.then(String::new),
+                                    reasoning: reasoning.then(BTreeMap::new),
+                                    arguments: arguments.then(BTreeMap::new),
+                                };
                                 let mut recovered = false;
-                                let mut held: BTreeMap<Part, Vec<StreamEvent>> = BTreeMap::new();
                                 let mut ahead = VecDeque::new();
                                 let assembler = 'events: loop {
                                     let next = match ahead.pop_front() {
@@ -336,85 +339,43 @@ pub(super) fn drive_agent(
                                         Some(Ok(item)) => item,
                                         Some(Err(err)) => break 'attempt Some(err.into()),
                                     };
-                                    let event = match assembler.ingest(&item) {
-                                        Ok(event) => event,
+                                    let items = match assembler.ingest(item) {
                                         Err(err) => break 'attempt Some(err.into()),
-                                    };
-                                    // A rejected end can still be a cut-off proposal. Look only
-                                    // through immediately available items, retaining their order.
-                                    let event = if let StreamedTurnEvent::InvalidToolCall(invalid) = event {
-                                        while !matches!(ahead.back(), Some(None)) {
-                                            match futures::FutureExt::now_or_never(stream.next()) {
-                                                Some(item) => ahead.push_back(item),
-                                                None => break,
+                                        Ok(ControlFlow::Continue(items)) => items,
+                                        Ok(ControlFlow::Break(invalid)) => {
+                                            // A rejected end can still be a cut-off proposal. Look only
+                                            // through immediately available items, retaining their order.
+                                            while !matches!(ahead.back(), Some(None))
+                                                && let Some(item) = futures::FutureExt::now_or_never(stream.next())
+                                            {
+                                                ahead.push_back(item);
                                             }
-                                        }
-                                        let partial = stream.partial();
-                                        let cut = matches!(ahead.back(), Some(None))
-                                            && partial.cut_off_calls().any(|cut| cut.id == invalid.tool_call.id);
-                                        if cut {
-                                            assembler.keep_pending_cut_off()
-                                        } else {
-                                            let partial = assembler.partial_turn(&partial);
-                                            let action = if has_hooks {
-                                                let context = run.streamed_invalid_tool_call_context(&partial, &invalid);
-                                                hooks.on_invalid_tool_call(&hook_ctx, &context).await
+                                            let partial = stream.partial();
+                                            let cut = matches!(ahead.back(), Some(None))
+                                                && partial.cut_off_calls().any(|cut| cut.id == invalid.tool_call.id);
+                                            if cut {
+                                                assembler.keep_pending_cut_off()
                                             } else {
-                                                None
-                                            };
-                                            let resolution = match action.or_else(|| run.unhandled_action()) {
-                                                Some(action) => run.resolve_streamed_invalid_tool_call(&partial, &invalid, action),
-                                                None => run.ignore_streamed_invalid_tool_call(),
-                                            };
-                                            let resolution = match resolution {
-                                                Ok(resolution) => resolution,
-                                                Err(err) => break 'attempt Some(err),
-                                            };
-                                            let next = assembler.resolve_pending_invalid(&resolution);
-                                            match resolution {
-                                                StreamedResolution::Ignored => {
-                                                    if let Item::Event(event) = &item {
-                                                        held.remove(&event.part());
-                                                    }
+                                                let partial = assembler.partial_with_buffered(
+                                                    Cow::Owned(partial), ahead.iter().flatten().flatten(),
+                                                );
+                                                let action = if has_hooks {
+                                                    let context = run.streamed_invalid_tool_call_context(&partial, &invalid);
+                                                    hooks.on_invalid_tool_call(&hook_ctx, &context).await
+                                                } else {
+                                                    None
+                                                };
+                                                match run.resolve_streamed_invalid_tool_call(&mut assembler, &partial, action) {
+                                                    Ok(StreamedResolution::Ignored) => continue,
+                                                    Ok(StreamedResolution::Repaired { items, .. }) => { recovered = true; items },
+                                                    Ok(StreamedResolution::TurnAbandoned) => break 'events None,
+                                                    Err(err) => break 'attempt Some(err),
                                                 }
-                                                StreamedResolution::Repaired { .. } => recovered = true,
-                                                StreamedResolution::TurnAbandoned => break 'events None,
                                             }
-                                            next
                                         }
-                                    } else {
-                                        Some(event)
                                     };
-                                    let mut prefix = Vec::new();
-                                    let mut repaired = None;
-                                    let item = match event {
-                                        Some(StreamedTurnEvent::HoldToolCall) => {
-                                            if let Item::Event(event) = item {
-                                                held.entry(event.part()).or_default().push(event);
-                                            }
-                                            continue;
-                                        }
-                                        Some(StreamedTurnEvent::EmitToolCall { call }) => {
-                                            let Item::Event(StreamEvent::End { part, .. }) = item else { continue };
-                                            if let Some(arguments) = &mut deltas.arguments {
-                                                arguments.remove(&part.index());
-                                            }
-                                            prefix = held.remove(&part).unwrap_or_default();
-                                            if !prefix.is_empty() {
-                                                repaired = Some(call.function.name.clone());
-                                            }
-                                            Item::Event(StreamEvent::End { part, content: AssistantContent::ToolCall(call) })
-                                        }
-                                        Some(StreamedTurnEvent::EmitIngested | StreamedTurnEvent::EmitToolCallDelta) => item,
-                                        None | Some(StreamedTurnEvent::InvalidToolCall(_)) => continue,
-                                    };
-                                    // Held fragments pass through the same hooks and retry latch as live ones.
-                                    for mut item in prefix.into_iter().map(Item::Event).chain([item]) {
-                                        if let Item::Event(event) = &mut item {
-                                            if let StreamEvent::Start { name, .. } = event && repaired.is_some() {
-                                                name.clone_from(&repaired);
-                                            }
-                                            let name = |index| repaired.as_ref().or_else(|| assembler.streaming_tool_name(index));
+                                    for (item, name) in items {
+                                        if let Item::Event(event) = &item {
                                             if has_hooks && let Some(reason) = deltas.observe(hooks, &hook_ctx, event, name).await {
                                                 break 'attempt Some(run.cancel_error(reason));
                                             }
@@ -425,16 +386,15 @@ pub(super) fn drive_agent(
                                 };
 
                                 // Even an abandoned stream must drain and report its usage once.
-                                let finished = scope.finish_stream(stream, &mut run, &chat_span, observe_outcome).await;
+                                let finished = scope.finish_stream(stream, &mut run, &chat_span).await;
                                 let (response, call) = match finished {
                                     Ok(finished) => finished,
                                     Err(err) => break 'attempt Some(err),
                                 };
                                 yield Ok(DriveItem::CompletionCall(call));
                                 let Some(assembler) = assembler else { break 'attempt None };
-                                let turn = assembler.finish(response);
-                                last_response_id = response.response_id().map(str::to_owned);
-                                last_final_choice = std::mem::replace(&mut response.choice, turn.choice.clone());
+                                let (turn, had_calls) = assembler.for_driver(response, has_hooks);
+                                live_calls = Some(had_calls);
                                 if let Err(err) = run.streamed_turn(turn) {
                                     break 'attempt Some(err);
                                 }
@@ -447,9 +407,7 @@ pub(super) fn drive_agent(
                         ).await;
                         match decision {
                             Err(err) => break 'attempt Some(err),
-                            Ok(ModelTurnDecision::Advance { replaced: Some(choice) }) if streams => {
-                                last_final_choice = choice;
-                            }
+                            Ok(ModelTurnDecision::Replaced) => live_calls = Some(false),
                             Ok(ModelTurnDecision::Retried) if streams => {
                                 yield Ok(DriveItem::ModelTurnRetried { turn });
                             }
@@ -457,7 +415,7 @@ pub(super) fn drive_agent(
                         }
                         None
                     };
-                    scope.fire(&runner, &hook_ctx, turn_error.as_ref()).await;
+                    scope.fire(&runner, &hook_ctx, &run, turn_error.as_ref()).await;
                     if let Some(err) = turn_error {
                         if let Some(policy) = &runner.config.turn_retry
                             && run.can_retry_turn()
@@ -472,7 +430,7 @@ pub(super) fn drive_agent(
                         fail!(err, break 'outer);
                     }
                     // An abandoned turn commits its call and the answers.
-                    project!('outer);
+                    project!('outer, Default::default());
                     pending_tool_snapshot = Some(turn_tool_snapshot);
                 }
                 AgentRunStep::CallTools { calls } => {
@@ -497,8 +455,8 @@ pub(super) fn drive_agent(
                         )), break 'outer);
                     };
                     // Live items are reported only where something forwards them.
-                    let (report, mut reports) = mpsc::unbounded();
-                    let settled = {
+                    let (report, mut reports) = streams.then(mpsc::unbounded).unzip();
+                    let settled = 'settling: {
                         let mut settle = drive_tool_calls(
                             &runner,
                             &hook_ctx,
@@ -506,25 +464,25 @@ pub(super) fn drive_agent(
                             calls,
                             tool_snapshot,
                             chain_span,
-                            streams.then_some(report),
+                            report,
                         );
-                        loop {
+                        while let Some(reports) = &mut reports {
                             match future::select(&mut settle, reports.next()).await {
-                                Either::Left((settled, _)) => break settled,
+                                Either::Left((settled, _)) => break 'settling settled,
                                 Either::Right((Some((live, taken)), _)) => {
                                     yield Ok(DriveItem::Live(live));
                                     // The consumer took the item: the call goes on.
                                     let _ = taken.send(());
                                 }
-                                Either::Right((None, _)) => break settle.await,
+                                Either::Right((None, _)) => break,
                             }
                         }
+                        settle.await
                     };
                     match settled {
-                        Ok(ran) => executed = ran,
+                        Ok(batch) => project!('outer, batch),
                         Err(err) => fail!(err, break 'outer),
                     }
-                    project!('outer);
                 }
                 AgentRunStep::Done(response) => {
                     flush_entries!();
@@ -554,7 +512,7 @@ pub(super) fn drive_agent(
                     }
                     settle_run(&runner, &hook_ctx, &run, SettledOutcome::Response(&response)).await;
                     yield Ok(if streams {
-                        finish_streaming(&runner, response, last_final_choice, last_response_id)
+                        finish_streaming(&runner, response, live_calls)
                     } else {
                         DriveItem::Done(response)
                     });
@@ -570,7 +528,7 @@ pub(super) fn drive_agent(
 /// Call `on_run_settled` with `outcome` and the messages `run` committed,
 /// when a hook observes it.
 async fn settle_run(
-    runner: &AgentBuilder<Running>,
+    runner: &AgentBuilder<RunTools>,
     hook_ctx: &HookContext,
     run: &AgentRun,
     outcome: SettledOutcome<'_>,
@@ -585,9 +543,7 @@ async fn settle_run(
 }
 
 /// Execute a turn's tool calls **atomically per batch**, shared by both surfaces.
-/// It streams nothing: the engine projects what it commits. It returns one
-/// slot per committed result, in commit order, holding the effective call when
-/// that body ran (a [`ToolExecutionCommitted`](crate::agent::MultiTurnStreamItem::ToolExecutionCommitted)).
+/// Returns the result count and original positions of actual executions.
 ///
 /// - Every tool runs (sequentially at `tool_concurrency <= 1`, else
 ///   concurrently bounded by it), with outcomes collected. Ordered by
@@ -614,35 +570,48 @@ async fn settle_run(
 /// its hooks and body run, then its accepted output items once its outcome
 /// hooks ran, and waits until each report is taken.
 pub(crate) fn drive_tool_calls<'a, F>(
-    runner: &'a AgentBuilder<Running>,
+    runner: &'a AgentBuilder<RunTools>,
     hook_ctx: &'a HookContext,
     run: &'a mut AgentRun,
     calls: Vec<PendingToolCall>,
     tool_snapshot: Arc<ToolCatalog>,
     chain_tool_span: F,
     live: Option<mpsc::UnboundedSender<(LiveTool, oneshot::Sender<()>)>>,
-) -> WasmBoxedFuture<'a, Result<Vec<Option<ToolCall>>, PromptError>>
+) -> WasmBoxedFuture<'a, Result<Executions, PromptError>>
 where
     F: Fn(tracing::Span) -> tracing::Span + WasmCompatSend + 'a,
 {
     Box::pin(async move {
-        let mut queued: Vec<_> = calls
+        // Starting consumes the proposal. Only settlement releases its footprint.
+        enum Slot<T> {
+            Active(Option<(PendingToolCall, tracing::Span)>, Option<Guard>),
+            Settled(T),
+        }
+        struct Guard {
+            touches: Touches,
+            blocker: usize,
+            unchecked: Range<usize>,
+            // Cover all calls waiting on us, empty until the first conflict.
+            wake: Range<usize>,
+        }
+        use Slot::{Active, Settled};
+        let mut slots: Vec<_> = calls
             .into_iter()
-            .map(|call| Some((call, chain_tool_span(new_execute_tool_span()))))
+            .map(|call| Active(Some((call, chain_tool_span(new_execute_tool_span()))), None))
             .collect();
-        // Only unsettled calls block later calls. Keep their footprints even
-        // after the scheduler has taken them out of the queue.
-        let mut footprints: Vec<_> = queued
-            .iter()
-            .map(|entry| match entry {
-                Some((PendingToolCall::Execute(call), _)) if runner.stage.ordered => {
-                    Some(footprint(&tool_snapshot, call.tool_call()))
+        if runner.stage.ordered {
+            let count = slots.len();
+            for (index, slot) in slots.iter_mut().enumerate() {
+                if let Active(Some((PendingToolCall::Execute(call), _)), guard) = slot {
+                    *guard = Some(Guard {
+                        touches: footprint(&tool_snapshot, call.tool_call()),
+                        blocker: index,
+                        unchecked: 0..index,
+                        wake: count..0,
+                    });
                 }
-                _ => None,
-            })
-            .collect();
-        let mut collected = Vec::with_capacity(queued.len());
-        collected.resize_with(queued.len(), || None);
+            }
+        }
         let tool_body_ran = AtomicBool::new(false);
         {
             // A scheduled future may not have been polled when a sibling
@@ -667,10 +636,10 @@ where
                             &tool_body_ran,
                         )
                         .await;
-                        if let (Some(live), Ok(outcome)) = (&live, &outcome) {
-                            report_output(live, tool_call, &outcome.result).await;
+                        if let (Some(live), Ok((result, _))) = (&live, &outcome) {
+                            report_output(live, tool_call, result).await;
                         }
-                        outcome.map(|outcome| (call.answer(outcome.result), outcome.executed))
+                        outcome.map(|(result, args)| (call.answer(result), args))
                     }
                     PendingToolCall::Malformed(call) => {
                         let context = run.malformed_context(&call, hook_ctx.is_streaming());
@@ -685,32 +654,68 @@ where
                 (index, Some(outcome))
             };
             let mut running = stream::FuturesUnordered::new();
+            let mut agenda = 0..slots.len();
+            let mut first = 0;
             loop {
-                for (index, slot) in queued.iter_mut().enumerate() {
-                    if terminating.load(Ordering::SeqCst)
-                        || running.len() >= runner.stage.concurrency.max(1)
-                    {
-                        break;
+                'candidate: while !terminating.load(Ordering::SeqCst)
+                    && running.len() < runner.stage.concurrency.max(1)
+                    && let Some(index) = agenda.next()
+                {
+                    let (earlier, rest) = slots.split_at_mut(index);
+                    let Some(Active(queued @ Some(_), guard)) = rest.first_mut() else {
+                        continue;
+                    };
+                    if let Some(guard) = guard {
+                        // A wake range can include calls still waiting on someone else.
+                        if matches!(earlier.get(guard.blocker), Some(Active(..))) {
+                            continue;
+                        }
+                        while matches!(earlier.get(first), Some(Settled(_))) {
+                            first += 1;
+                        }
+                        // Try both the nearest predecessor and the oldest outstanding work.
+                        // Settlement can only remove blockers, so no checked pair needs revisiting.
+                        let range = &mut guard.unchecked;
+                        range.start = range.start.max(first);
+                        let mut near = true;
+                        while let Some(prior) = if near {
+                            range.next_back()
+                        } else {
+                            range.next()
+                        } {
+                            near = !near;
+                            if let Some(Active(_, Some(other))) = earlier.get_mut(prior)
+                                && guard.touches.conflicts_with(&other.touches)
+                            {
+                                guard.blocker = prior;
+                                other.wake.start = other.wake.start.min(index);
+                                other.wake.end = other.wake.end.max(index + 1);
+                                continue 'candidate;
+                            }
+                        }
                     }
-                    if slot.is_some()
-                        && !waits(&footprints, index)
-                        && let Some((call, span)) = slot.take()
-                    {
+                    if let Some((call, span)) = queued.take() {
                         running.push(start(index, call).instrument(span));
                     }
                 }
                 let Some((index, outcome)) = running.next().await else {
                     break;
                 };
-                if let Some(footprint) = footprints.get_mut(index) {
-                    *footprint = None;
-                }
                 if let Some(outcome) = outcome {
                     if !matches!(&outcome, Ok((answer, _)) if !answer.ends_run()) {
                         terminating.store(true, Ordering::SeqCst);
                     }
-                    if let Some(slot) = collected.get_mut(index) {
-                        *slot = Some(outcome);
+                    if let Some(slot) = slots.get_mut(index) {
+                        // Merge with work we did not reach before hitting capacity.
+                        if let Active(_, Some(guard)) = slot {
+                            if agenda.is_empty() {
+                                agenda = guard.wake.clone();
+                            } else {
+                                agenda.start = agenda.start.min(guard.wake.start);
+                                agenda.end = agenda.end.max(guard.wake.end);
+                            }
+                        }
+                        *slot = Settled(outcome);
                     }
                 }
             }
@@ -722,24 +727,23 @@ where
         // before the first dispatch error. Always submit settled results.
         let mut first_error = None;
         let mut ran = Vec::new();
-        run.answer_all(
-            collected
-                .into_iter()
-                .flatten()
-                .filter_map(|outcome| match outcome {
-                    Err(report) => {
-                        first_error.get_or_insert(report);
-                        None
-                    }
-                    Ok((answer, _)) if first_error.is_some() && answer.ends_run() => None,
-                    Ok((answer, executed)) => {
-                        if let Some(call) = executed {
-                            ran.push((answer.index, call));
-                        }
-                        Some(answer)
-                    }
-                }),
-        )?;
+        run.answer_all(slots.into_iter().filter_map(|slot| match slot {
+            Active(..) => None,
+            Settled(Err(report)) => {
+                first_error.get_or_insert(report);
+                None
+            }
+            Settled(Ok((answer, executed))) => {
+                if first_error.is_some() && answer.ends_run() {
+                    return None;
+                }
+                if let Some(args) = executed {
+                    let ticket = &answer.ticket;
+                    ran.push((ticket.index, Arc::clone(&ticket.tool_call), args));
+                }
+                Some(answer)
+            }
+        }))?;
         if let Some(report) = first_error {
             return Err(match report.kind {
                 ErrorKind::Cancelled => run.cancel_error(report.message),
@@ -747,20 +751,11 @@ where
             });
         }
 
-        // The batch is committed as one user message holding a result per
-        // call, in call order: a call answered here holds its effective call
-        // when its body ran, and any other slot (answered before) holds none.
-        let committed = match run.messages().last().map(|message| &**message) {
+        let slots = match run.messages().last().map(|message| &**message) {
             Some(Message::User { content }) => content.len(),
             _ => 0,
         };
-        let mut executed: Vec<Option<ToolCall>> = vec![None; committed];
-        for (index, call) in ran {
-            if let Some(slot) = executed.get_mut(index) {
-                *slot = Some(call);
-            }
-        }
-        Ok(executed)
+        Ok(Executions { slots, ran })
     })
 }
 
@@ -769,11 +764,7 @@ pub(crate) enum LiveTool {
     /// See [`MultiTurnStreamItem::ToolExecutionStarted`](crate::agent::MultiTurnStreamItem::ToolExecutionStarted).
     Started(ToolCall),
     /// See [`MultiTurnStreamItem::ToolResultItem`](crate::agent::MultiTurnStreamItem::ToolResultItem).
-    Output {
-        tool_result: message::ToolResult,
-        index: usize,
-        count: usize,
-    },
+    Output(message::ToolResult, usize, usize),
 }
 
 /// Report `live` and wait until the report is taken. A report nobody
@@ -792,16 +783,8 @@ async fn report_output(
     call: &ToolCall,
     result: &ToolResult,
 ) {
-    let send = |tool_result, index, count| {
-        report(
-            sender,
-            LiveTool::Output {
-                tool_result,
-                index,
-                count,
-            },
-        )
-    };
+    let send =
+        |tool_result, index, count| report(sender, LiveTool::Output(tool_result, index, count));
     // Clone each element only as the consumer accepts it, not the entire array.
     if let Some(serde_json::Value::Array(elements)) = result.output().as_json() {
         for (index, value) in elements.iter().enumerate() {
@@ -816,17 +799,6 @@ async fn report_output(
     }
 }
 
-/// Whether call `index` waits for an earlier unsettled call of its batch,
-/// started or not, that it conflicts with. A call without a footprint waits
-/// for nothing and holds nothing back.
-fn waits(footprints: &[Option<Touches>], index: usize) -> bool {
-    let earlier = footprints.iter().take(index).flatten();
-    footprints
-        .get(index)
-        .and_then(Option::as_ref)
-        .is_some_and(|footprint| footprint.must_wait(earlier))
-}
-
 /// What `call` may read and change: what its tool says of the arguments the
 /// model sent, else anything ([`Touches::default`]), with `.` and `..`
 /// folded away.
@@ -839,7 +811,6 @@ fn footprint(catalog: &ToolCatalog, call: &ToolCall) -> Touches {
 }
 
 /// Presence of a buffer is the run's interest in the corresponding hook.
-#[derive(Clone)]
 struct DeltaBuffers {
     text: Option<String>,
     reasoning: Option<BTreeMap<usize, String>>,
@@ -849,12 +820,12 @@ struct DeltaBuffers {
 impl DeltaBuffers {
     /// Observe one streamed delta through its matching hook, appending to its
     /// aggregated buffer first. Returns the stop reason when a hook cancels.
-    async fn observe<'a>(
+    async fn observe(
         &mut self,
         hooks: &HookStack,
         ctx: &HookContext,
         event: &StreamEvent,
-        tool_name: impl FnOnce(usize) -> Option<&'a ToolName>,
+        tool_name: Option<&ToolName>,
     ) -> Option<String> {
         let action = match event {
             StreamEvent::Text { text: delta, .. } => {
@@ -877,9 +848,7 @@ impl DeltaBuffers {
             StreamEvent::Arguments { part, json } => {
                 let aggregated = self.arguments.as_mut()?.entry(part.index()).or_default();
                 aggregated.push_str(json);
-                let tool_name = tool_name(part.index())
-                    .map(ToolName::as_str)
-                    .unwrap_or_default();
+                let tool_name = tool_name.map(ToolName::as_str).unwrap_or_default();
                 let event = ToolCallDelta {
                     part: *part,
                     tool_name,
@@ -887,6 +856,13 @@ impl DeltaBuffers {
                     aggregated,
                 };
                 hooks.on_tool_call_delta(ctx, event).await
+            }
+            StreamEvent::End {
+                part,
+                content: AssistantContent::ToolCall(_),
+            } => {
+                self.arguments.as_mut()?.remove(&part.index());
+                return None;
             }
             _ => return None,
         };
@@ -899,44 +875,47 @@ impl DeltaBuffers {
 }
 
 fn finish_streaming(
-    runner: &AgentBuilder<Running>,
+    runner: &AgentBuilder<RunTools>,
     mut response: PromptResponse,
-    choice: Vec<AssistantContent>,
-    response_id: Option<String>,
+    live_calls: Option<bool>,
 ) -> DriveItem {
-    response.content = if crate::run::has_tool_calls(&choice) {
-        output_content(choice, response.output())
-    } else {
-        if choice.iter().all(AssistantContent::is_blank) {
+    match live_calls {
+        // The stream collapses accompanying prose even when every tool was
+        // ignored. A successful output submission is already in this form.
+        Some(true) if response.output_tool_calls() == 0 => {
+            let output = response.output();
+            response.content = output_content(response.content, output);
+        }
+        Some(false) if response.content.iter().all(AssistantContent::is_blank) => {
+            let response_id = response
+                .completion_calls
+                .last()
+                .and_then(|call| call.identity.response_id.as_deref());
             tracing::warn!(
                 agent_name = runner.agent_name_or_default(),
                 ?response_id,
                 "Streaming turn completed without assistant text; final response will be empty"
             );
         }
-        choice
-    };
+        _ => {}
+    }
     DriveItem::Done(response.with_output_tool_calls(0))
 }
 
 /// Resolved outcome of the shared, medium-neutral model-turn hook.
 enum ModelTurnDecision {
-    /// Accept the turn and advance normally. Carries the content a hook
-    /// replaced the turn with, when one did. The streaming surface's final item
-    /// follows it.
-    Advance {
-        replaced: Option<Vec<AssistantContent>>,
-    },
+    Advance,
+    Replaced,
     /// The turn was rejected and the run is ready to issue another model call.
     Retried,
 }
 
 /// Close an accepted turn with `on_outcome`, then `on_model_turn_finished`.
 /// Recovered turns advance with only the driver's observe-only close.
-/// Record content on advance or termination, never on retry. Unary telemetry
-/// uses the parked choice and streaming telemetry the scope's choice.
+/// Record content on advance or termination, never on retry. A replacement
+/// changes the unary response but not what a streaming caller already saw.
 async fn settle_model_turn(
-    runner: &AgentBuilder<Running>,
+    runner: &AgentBuilder<RunTools>,
     hook_ctx: &HookContext,
     run: &mut AgentRun,
     scope: &mut CompletionScope,
@@ -944,53 +923,63 @@ async fn settle_model_turn(
     recovered: bool,
     chat_span: &tracing::Span,
 ) -> Result<ModelTurnDecision, PromptError> {
-    let record = |run: &AgentRun, scope: &CompletionScope| {
-        let enabled = runner.config.record_telemetry_content;
-        if hook_ctx.is_streaming() {
-            rig_core::telemetry::record_model_output(chat_span, scope.choice(), enabled);
-        } else if enabled && let Some(choice) = run.accepted_turn_choice() {
-            rig_core::telemetry::record_model_output(chat_span, &choice, true);
+    let streaming = hook_ctx.is_streaming();
+    let telemetry = runner.config.record_telemetry_content;
+    let record = |choice: Option<&Vec<AssistantContent>>| {
+        if telemetry
+            && let Some(choice) = choice
+            && (streaming || !choice.is_empty())
+        {
+            rig_core::telemetry::record_model_output(chat_span, choice, true);
         }
     };
     if recovered {
-        record(run, scope);
-        return Ok(ModelTurnDecision::Advance { replaced: None });
+        record(run.accepted_content());
+        return Ok(ModelTurnDecision::Advance);
     }
-    let (action, response) = scope.close(runner, hook_ctx).await?;
+    let action = scope.fire(runner, hook_ctx, run, None).await;
     let hooks = &runner.config.hooks;
-    let mut replaced: Option<Vec<AssistantContent>> = None;
-    match action {
-        OutcomeAction::Proceed => {}
+    let mut visible = None;
+    let decision = match action {
+        OutcomeAction::Proceed => ModelTurnDecision::Advance,
         OutcomeAction::Replace(Ok(Answered::Completion(replacement))) => {
-            let replacement = Arc::unwrap_or_clone(replacement);
-            run.replace_accepted_turn_choice(replacement.choice.clone())?;
-            replaced = Some(replacement.choice);
+            let prior = run.exchange_choice(Arc::unwrap_or_clone(replacement).choice)?;
+            if streaming && telemetry {
+                visible = Some(prior);
+            }
+            ModelTurnDecision::Replaced
         }
         OutcomeAction::Replace(Ok(other)) => {
             return Err(PromptError::Report(CompletionRequest::mismatch(&other)));
         }
         OutcomeAction::Replace(Err(report)) => {
             if report.kind == ErrorKind::Cancelled {
-                record(run, scope);
+                record(run.accepted_content());
                 return Err(run.cancel_error(report.message));
             }
             return Err(PromptError::Report(report));
         }
-    }
-    let identity = response.identity();
-    let finish_reason = response.finish_reason();
-    let content = replaced.as_ref().unwrap_or(&response.choice);
+    };
+    let (content, call) = run
+        .accepted_content()
+        .zip(run.completion_calls().last())
+        .ok_or_else(|| {
+            PromptError::Report(ErrorReport::new(
+                ErrorKind::Internal,
+                "accepted turn missing its receipt",
+            ))
+        })?;
     let action = hooks
         .on_model_turn_finished(
             hook_ctx,
             ModelTurnFinished {
                 turn: hook_ctx.turn(),
                 content,
-                usage: response.usage,
-                identity: &identity,
-                finish_reason: finish_reason.as_ref(),
+                usage: call.usage,
+                identity: &call.identity,
+                finish_reason: call.finish_reason.as_ref(),
                 max_tokens,
-                raw: &response.raw,
+                raw: &call.raw,
             },
         )
         .await;
@@ -998,11 +987,11 @@ async fn settle_model_turn(
         run.retry_model_turn(request)?;
         return Ok(ModelTurnDecision::Retried);
     }
-    record(run, scope);
+    record(Some(visible.as_ref().unwrap_or(content)));
     if let HookAction::Stop(reason) = action {
         return Err(run.cancel_error(reason));
     }
-    Ok(ModelTurnDecision::Advance { replaced })
+    Ok(decision)
 }
 
 /// Dispatch any effect through the agent's handlers at the dispatch boundary:
@@ -1011,7 +1000,7 @@ async fn settle_model_turn(
 /// through here; completions and tool calls have their own
 /// entry points because their denials have run-level meaning.
 pub(crate) async fn dispatch_effect(
-    runner: &AgentBuilder<Running>,
+    runner: &AgentBuilder<RunTools>,
     ctx: &HookContext,
     key: &rig_core::effect::HandlerKey,
     kind: EffectKind,
@@ -1032,19 +1021,6 @@ pub(crate) async fn dispatch_effect(
     }
 }
 
-/// Outcome of [`run_single_tool`]: the tool result plus whether the tool's
-/// body ran (and the effective call) or the call was skipped or denied.
-pub(crate) struct ToolCallOutcome {
-    /// The tool result delivered to the model (a real output, a redacted
-    /// replacement, or the reason it was skipped or denied).
-    pub result: ToolResult,
-    /// The effective call when the tool's body ran: the model's call with any
-    /// [`DispatchAction::Patch`] hook rewrite applied, reported as
-    /// [`ToolExecutionCommitted`](crate::agent::streaming::MultiTurnStreamItem::ToolExecutionCommitted).
-    /// `None` when the call was skipped or denied before it ran.
-    pub executed: Option<ToolCall>,
-}
-
 fn record_tool_result(span: &tracing::Span, result: &ToolResult) {
     span.record("gen_ai.tool.call.outcome", result.status_name());
     if let Some(error) = result.error() {
@@ -1061,8 +1037,13 @@ async fn accept_unary_reply(
     scope: &mut CompletionScope,
     answer: Result<Answered, ErrorReport>,
 ) -> Result<Option<bool>, PromptError> {
-    let response = scope.record_unary(answer)?;
-    let mut outcome = run.model_response(ModelTurn::from_policy(response, policy))?;
+    let response = CompletionRequest::unwrap(answer?)?;
+    let turn = if hooks.is_empty() {
+        ModelTurn::from_response(response, policy)
+    } else {
+        ModelTurn::from_policy(scope.retain(response), policy)
+    };
+    let mut outcome = run.model_response(turn)?;
     loop {
         match outcome {
             ModelTurnOutcome::NeedsResolution(context) => {
@@ -1082,20 +1063,34 @@ async fn accept_unary_reply(
 #[cfg(test)]
 mod tests;
 
+struct ExecutionArgs {
+    text: String,
+    rewritten: bool,
+}
+
+impl ExecutionArgs {
+    fn new(text: String, proposed: &str) -> Self {
+        Self {
+            rewritten: text != proposed,
+            text,
+        }
+    }
+}
+
 /// Execute a single tool call through the dispatch boundary, shared by the
 /// blocking and streaming drivers: `on_dispatch` before (patch the arguments,
 /// skip with a reason, or stop), the catalog's handler, `on_outcome` after
 /// (replace what the run sees, or stop). A hook's skip becomes
 /// [`ToolResult::skipped`]. A stop, a call no handler serves, or a replay
 /// divergence ends the run with its report; other failures are tool results.
-/// Records `gen_ai.tool.*` on the current span.
-pub(crate) async fn run_single_tool(
-    runner: &AgentBuilder<Running>,
+/// Return the accepted result and, only for executions, the arguments sent.
+async fn run_single_tool(
+    runner: &AgentBuilder<RunTools>,
     ctx: &HookContext,
     tool_snapshot: &ToolCatalog,
     tool_call: &ToolCall,
     tool_body_ran: &AtomicBool,
-) -> Result<ToolCallOutcome, ErrorReport> {
+) -> Result<(ToolResult, Option<ExecutionArgs>), ErrorReport> {
     let record_content = runner.config.record_telemetry_content;
     let (tool_name, call_id) = (tool_call.function.name.as_str(), &tool_call.id);
     let model_args = tool_call.function.arguments_json();
@@ -1124,10 +1119,6 @@ pub(crate) async fn run_single_tool(
             tracing::info!(tool_name = tool_name, reason = %report.message, "Tool call rejected");
             (scope, Some(report))
         }
-    };
-    let args = match scope.kind() {
-        EffectKind::ToolCall { args, .. } => args.clone(),
-        _ => String::new(),
     };
     let mut published: Option<crate::tool::ToolContext> = None;
     let mut executed = false;
@@ -1209,9 +1200,14 @@ pub(crate) async fn run_single_tool(
 
     // A hook patched the arguments: re-record the span so the trace reflects
     // what the tool actually received rather than what the model emitted.
-    if args != model_args {
+    let args = match scope.into_kind() {
+        EffectKind::ToolCall { args, .. } => args,
+        _ => String::new(),
+    };
+    let args = ExecutionArgs::new(args, &model_args);
+    if args.rewritten {
         if record_content {
-            tool_span.record("gen_ai.tool.call.arguments", &args);
+            tool_span.record("gen_ai.tool.call.arguments", &args.text);
         }
         tracing::debug!(
             tool_name = tool_name,
@@ -1219,14 +1215,6 @@ pub(crate) async fn run_single_tool(
         );
     }
 
-    // A skip runs nothing and surfaces no execution commit; a real execution
-    // carries the effective tool call (the model's call with any patch
-    // applied) so a redaction rewrite does not leak.
-    let executed = executed.then(|| {
-        let mut effective_tool_call = tool_call.clone();
-        effective_tool_call.function = ToolFunction::parse(tool_call.function.name.clone(), &args);
-        effective_tool_call
-    });
     // Outcome metadata describes the execution itself, while result content
     // follows the same presentation policy as the model: what the outcome
     // hook let through is what telemetry records.
@@ -1234,7 +1222,7 @@ pub(crate) async fn run_single_tool(
     if record_content {
         tool_span.record("gen_ai.tool.call.result", result.output().render());
     }
-    Ok(ToolCallOutcome { result, executed })
+    Ok((result, executed.then_some(args)))
 }
 
 fn turn_retry_delay(

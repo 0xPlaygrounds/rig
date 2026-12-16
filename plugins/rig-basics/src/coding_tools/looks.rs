@@ -13,23 +13,30 @@ use rig_tui::{LookLine, OUTPUT_INDENT, ToolRender, text_rows};
 
 pub(super) fn read(view: &ToolRender) -> Vec<LookLine> {
     let path = view.argument("path").unwrap_or_default();
-    let number = |key: &str| usize::try_from(view.call.function.arguments.get(key)?.as_u64()?).ok();
-    let range = match (number("offset"), number("limit")) {
-        (Some(offset), Some(limit)) => format!("lines {offset}..{}", offset.saturating_add(limit)),
-        (Some(offset), None) => format!("from line {offset}"),
-        (None, Some(limit)) => format!("first {}", lines(limit)),
-        (None, None) => String::new(),
+    let shown = view.facts.as_ref().and_then(|facts| {
+        let FilesRead(files) = facts.get().ok().flatten()?;
+        files.first()?.lines
+    });
+    let requested = || {
+        let number =
+            |key: &str| usize::try_from(view.call.function.arguments.get(key)?.as_u64()?).ok();
+        match (number("offset"), number("limit")) {
+            (Some(offset), Some(limit)) => {
+                format!("lines {offset}..{}", offset.saturating_add(limit))
+            }
+            (Some(offset), None) => format!("from line {offset}"),
+            (None, Some(limit)) => format!("first {}", lines(limit)),
+            (None, None) => String::new(),
+        }
     };
-    let shown = view
-        .facts
-        .as_ref()
-        .and_then(|facts| facts.get::<FilesRead>().ok().flatten());
-    let shown = shown.and_then(|read| read.0.first().and_then(|file| file.lines));
-    let detail = shown.map_or(range, span);
+    let detail = shown.map_or_else(requested, span);
     let mut rows = vec![view.header(format!("read {path}"), detail).into()];
-    match view.result_text() {
-        Some(text) if !view.failed() => rows.extend(read_rows(&text, path, shown)),
-        _ => rows.extend(view.result_lines()),
+    if !view.failed()
+        && let Some(text) = view.result_text()
+    {
+        rows.extend(read_rows(&text, path, shown));
+    } else {
+        rows.extend(view.result_lines());
     }
     rows
 }
@@ -75,25 +82,24 @@ fn span(shown: LinesShown) -> String {
 pub(super) fn edit(view: &ToolRender) -> Vec<LookLine> {
     let path = view.argument("path").unwrap_or_default();
     let mut lines = vec![view.header(format!("edit {path}"), "").into()];
-    let changed = view
-        .facts
-        .as_ref()
-        .and_then(|facts| facts.get::<FilesChanged>().ok().flatten())
-        .filter(|changed| changed.0.iter().any(|change| !change.hunks.is_empty()));
-    match (view.result_text(), changed) {
-        (Some(reply), Some(FilesChanged(changes))) if !view.failed() => {
-            // The file's lines the reply shows the model are in the diff.
-            let said = reply.split("\n[lines ").next().unwrap_or_default();
-            lines.extend(
-                text_rows(said, Style::new().dim())
-                    .into_iter()
-                    .map(LookLine::from),
-            );
-            for change in &changes {
-                lines.extend(rig_tui::diff::change_lines(change, &view.theme));
-            }
+    if !view.failed()
+        && let Some(facts) = &view.facts
+        && let Ok(Some(FilesChanged(changes))) = facts.get()
+        && changes.iter().any(|change| !change.hunks.is_empty())
+        && let Some(reply) = view.result_text()
+    {
+        // The file's lines the reply shows the model are in the diff.
+        let said = reply.split("\n[lines ").next().unwrap_or_default();
+        lines.extend(
+            text_rows(said, Style::new().dim())
+                .into_iter()
+                .map(LookLine::from),
+        );
+        for change in &changes {
+            lines.extend(rig_tui::diff::change_lines(change, &view.theme));
         }
-        _ => lines.extend(view.result_lines()),
+    } else {
+        lines.extend(view.result_lines());
     }
     lines
 }
@@ -125,7 +131,7 @@ pub(super) fn shell(view: &ToolRender) -> Vec<LookLine> {
     if lines.is_empty() {
         lines.push(view.header("$", "").into());
     }
-    lines.extend(view.result_lines());
+    lines.extend(view.command_lines(None));
     lines
 }
 

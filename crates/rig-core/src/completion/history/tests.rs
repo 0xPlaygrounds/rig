@@ -535,6 +535,47 @@ fn normalized_ids_that_collide_stay_distinct() {
 }
 
 #[test]
+fn a_normalization_collision_does_not_consume_an_identical_id_occurrence() {
+    let history = [
+        Message::user("q"),
+        turn(Some(other()), vec![call("a_b"), call("a|b"), call("a_b")]),
+        Message::User {
+            content: vec![result("a_b", "first")],
+        },
+        Message::system("held"),
+        Message::User {
+            content: vec![
+                result("a_b", "third"),
+                result("a|b", "second"),
+                result("a_b", "extra"),
+            ],
+        },
+    ];
+    let adapted = adapt_for(&history, &TARGET, &Request::default());
+    let [
+        _,
+        Message::Assistant(reply),
+        answers,
+        Message::System { .. },
+    ] = adapted.as_slice()
+    else {
+        panic!("results must stay together before the held system message");
+    };
+    let ids: Vec<_> = reply.tool_calls().map(|call| &call.id).collect();
+    let [first, second, third] = ids.as_slice() else {
+        panic!("three calls")
+    };
+    assert_eq!(first.wire(), "a_b");
+    assert_ne!(second, third);
+    assert!(
+        answers
+            .results()
+            .map(|answer| &answer.call)
+            .eq([*first, *third, *second])
+    );
+}
+
+#[test]
 fn tool_result_images_move_to_a_user_message_when_only_users_send_images() {
     let image = Image {
         data: crate::message::DocumentSourceKind::base64("aW1hZ2U="),

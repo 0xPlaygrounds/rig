@@ -13,7 +13,8 @@
 //!   the `[subagents]` settings table, as `task`'s description says;
 //!   `message` sends a child or a peer a request, or any agent it can reach
 //!   a message; `wait` keeps the caller's turn open until an agent messages
-//!   it or ends its turn without owing it a report. Ambiguous short ids
+//!   it, another steering message arrives, or the awaited agent ends its
+//!   turn without owing it a report. Ambiguous short ids
 //!   are refused.
 //! - Each request stays in the asker's [`Awaiting`] (saved) until the
 //!   report on it arrives: the asked agent's final answer is its report on

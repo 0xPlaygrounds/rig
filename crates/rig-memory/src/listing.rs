@@ -25,11 +25,11 @@ pub fn read_conversation(
         Some(agent) => Fold::Whole.read(store, agent)?,
         None => main_log(store)?,
     };
-    let Some(folded) = folded.filter(|folded| folded.name != SESSION) else {
+    let Some(folded) = folded.filter(|folded| folded.agent.id != SESSION) else {
         let why = format!("the session has no agent {}", agent.unwrap_or("to talk to"));
         return Err(io::Error::new(io::ErrorKind::NotFound, why).into());
     };
-    Ok((folded.name.clone(), conversation_of(Some(folded))?))
+    Ok((folded.agent.id.clone(), conversation_of(Some(folded))?))
 }
 
 /// The main agent's log, folded: of the logs whose header names no parent
@@ -43,7 +43,7 @@ fn main_log(store: &dyn Store) -> Result<Option<Folded>, SessionError> {
             &mut LogLines::split(log_bytes(store.read_log(SESSION))?.unwrap_or_default()),
             None,
         )?
-        .and_then(|session| session.state.get(CURRENT)?.as_str().map(str::to_owned));
+        .and_then(|log| log.agent.saved.get(CURRENT)?.as_str().map(str::to_owned));
     let mut candidates = Vec::new();
     for name in store.logs()? {
         if name == SESSION {
@@ -63,7 +63,7 @@ fn main_log(store: &dyn Store) -> Result<Option<Folded>, SessionError> {
     for (.., name) in candidates {
         if let Some(folded) = Fold::Whole
             .read(store, &name)?
-            .filter(|folded| !folded.retired)
+            .filter(|folded| !folded.agent.retired)
         {
             return Ok(Some(folded));
         }

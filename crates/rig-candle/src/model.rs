@@ -32,10 +32,7 @@ use crate::generation::{
     GenerationConfig, GenerationEvent, infer, stream_generate, validate_generation,
 };
 #[cfg(test)]
-use crate::generation::{
-    IncrementalTextDecoder, effective_generation, effective_output_limit, max_tokens_to_usize,
-    recent_tokens, sampling,
-};
+use crate::generation::{decode_turn, effective_generation, effective_output_limit, recent_tokens};
 #[cfg(test)]
 use crate::loader::*;
 use crate::loader::{LoadedModel, ModelSource, load_model_with_family};
@@ -254,27 +251,6 @@ fn render_prompt_for(
     family: ConversationProtocol,
 ) -> Result<String, CandleError> {
     crate::protocol::render_prompt(request, family)
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn stream_infer(
-    loaded: &LoadedModel,
-    request: &CandleRequest,
-    cancellation: &CancellationSignal,
-    sender: &tokio::sync::mpsc::Sender<Result<GenerationEvent, ProviderError>>,
-) -> Result<(), CandleError> {
-    let response = stream_generate(loaded, request, cancellation, |event| {
-        #[cfg(test)]
-        if let Some(control) = &loaded.test_control {
-            control.record_delivery_attempt();
-        }
-        sender
-            .blocking_send(Ok(event))
-            .map_err(|_| CandleError::StreamingChannelClosed)
-    })?;
-    sender
-        .blocking_send(Ok(GenerationEvent::Final(response)))
-        .map_err(|_| CandleError::StreamingChannelClosed)
 }
 
 /// Local generation: the wire a [`CandleModel`] transport answers. Its
@@ -591,93 +567,74 @@ impl Transport<Generation> for CandleModel {
         if let Err(error) = self.state.concurrency.check_open() {
             return Opening::failed(error.into());
         }
-        let model = self.clone();
+        let loaded = Arc::clone(&self.state);
         Opening::new(async move {
-            Ok(match mode {
-                // The local response record is the response's `raw`.
-                Mode::Unary => match model.infer_completion(request).await {
-                    Ok(inferred) => {
-                        let document = serde_json::to_value(&inferred.response)?;
-                        Opened::once(Ok(CandleFrame::Whole(inferred))).with_document(document)
-                    }
-                    Err(error) => Opened::failed(error),
-                },
-                Mode::Streaming => model
-                    .open_stream(request)
-                    .await
-                    .unwrap_or_else(Opened::failed),
-            })
-        })
-    }
-}
-
-impl CandleModel {
-    async fn infer_completion(
-        &self,
-        request: CandleRequest,
-    ) -> Result<crate::generation::InferredCompletion, ProviderError> {
-        let loaded = &self.state;
-
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let cancellation = CancellationSignal::default();
-            let _cancel_on_drop = CancelOnDrop(cancellation.clone());
-            let permit = loaded.concurrency.acquire().await?;
-            let loaded = Arc::clone(loaded);
-            tokio::task::spawn_blocking(move || {
-                let result = loaded
-                    .runtime
-                    .device()
-                    .with_context(|| infer(&loaded, &request, &cancellation));
-                drop(permit);
-                result
-            })
-            .await
-            .map_err(|error| CandleError::BlockingTaskJoin(error.to_string()))?
-            .map_err(ProviderError::from)
-        }
-
-        #[cfg(target_family = "wasm")]
-        {
-            infer(loaded, &request, &CancellationSignal).map_err(ProviderError::from)
-        }
-    }
-
-    /// Open a stream of this model's generation events. Dropping the stream
-    /// signals cancellation between forward passes.
-    async fn open_stream(
-        self,
-        request: CandleRequest,
-    ) -> Result<Opened<CandleFrame>, ProviderError> {
-        let loaded = self.state;
-
-        #[cfg(not(target_family = "wasm"))]
-        let events = {
-            let permit = loaded.concurrency.acquire().await?;
-            spawn_stream(permit, move |cancellation, sender| {
-                let result = loaded
-                    .runtime
-                    .device()
-                    .with_context(|| stream_infer(&loaded, &request, cancellation, sender));
-                if let Err(error) = result {
-                    let _ = sender.blocking_send(Err(error.into()));
+            #[cfg(not(target_family = "wasm"))]
+            let permit = match loaded.concurrency.acquire().await {
+                Ok(permit) => permit,
+                Err(error) => return Ok(Opened::failed(error.into())),
+            };
+            match mode {
+                Mode::Unary => {
+                    #[cfg(not(target_family = "wasm"))]
+                    let result = {
+                        let cancellation = CancellationSignal::default();
+                        let _cancel = CancelOnDrop(cancellation.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            loaded
+                                .runtime
+                                .device()
+                                .with_context(|| infer(&loaded, &request, &cancellation))
+                        })
+                        .await
+                        .unwrap_or_else(|error| {
+                            Err(CandleError::BlockingTaskJoin(error.to_string()))
+                        })
+                    };
+                    #[cfg(target_family = "wasm")]
+                    let result = infer(&loaded, &request, &CancellationSignal);
+                    let inferred = match result {
+                        Ok(inferred) => inferred,
+                        Err(error) => return Ok(Opened::failed(error.into())),
+                    };
+                    let document = serde_json::to_value(&inferred.response)?;
+                    Ok(Opened::once(Ok(CandleFrame::Whole(inferred))).with_document(document))
                 }
-            })
-        };
-
-        #[cfg(target_family = "wasm")]
-        let events = {
-            let mut events = Vec::new();
-            let response = stream_generate(&loaded, &request, &CancellationSignal, |event| {
-                events.push(Ok(event));
-                Ok(())
-            })?;
-            events.push(Ok(GenerationEvent::Final(response)));
-            futures::stream::iter(events)
-        };
-        Ok(Opened::new(
-            events.map(|event| event.map(CandleFrame::Event)),
-        ))
+                Mode::Streaming => {
+                    #[cfg(not(target_family = "wasm"))]
+                    let events = spawn_stream(permit, move |cancellation, emit| {
+                        loaded.runtime.device().with_context(|| {
+                            stream_generate(&loaded, &request, cancellation, |event| {
+                                #[cfg(test)]
+                                if let Some(control) = &loaded.test_control {
+                                    control.record_delivery_attempt();
+                                }
+                                emit(event)
+                            })
+                            .map(GenerationEvent::Final)
+                        })
+                    });
+                    #[cfg(target_family = "wasm")]
+                    let events = {
+                        let mut events = Vec::new();
+                        let result =
+                            stream_generate(&loaded, &request, &CancellationSignal, |event| {
+                                events.push(Ok(event));
+                                Ok(())
+                            });
+                        match result {
+                            Ok(response) => events.push(Ok(GenerationEvent::Final(response))),
+                            Err(error) => return Ok(Opened::failed(error.into())),
+                        }
+                        futures::stream::iter(events)
+                    };
+                    Ok(Opened::new(
+                        events.map(|event| event.map(CandleFrame::Event)),
+                    ))
+                }
+            }
+        })
     }
 }
 

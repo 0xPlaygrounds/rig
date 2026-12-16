@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use crate::SessionLink;
 use crate::activity::{Activity, Redactor, head};
 use crate::api::{
-    Api, ApiError, Credentials, Mutation, Seen, Session, Started, Workflow, authorization,
+    Api, ApiError, Credentials, Mutation, Seen, Session, Started, Team, Workflow, authorization,
 };
 use crate::webhook::Prompted;
 
@@ -62,6 +62,24 @@ impl Pacer {
 
     async fn write(&mut self, api: &Api, mutation: Mutation) -> Result<(), ApiError> {
         self.request(|| api.mutate(&mutation)).await.map(drop)
+    }
+
+    /// Refresh mutable state before each decision. A successful mutation
+    /// is not evidence for the next one.
+    async fn workflow<'a>(
+        &mut self,
+        api: &Api,
+        id: &str,
+        team: &'a mut Team,
+    ) -> Result<Workflow<'a>, ApiError> {
+        let issue = if team.viewer_id.is_none() || team.states.is_empty() {
+            let mut issue = self.request(|| api.issue(id, false)).await?;
+            *team = issue.take_team();
+            issue
+        } else {
+            self.request(|| api.issue_current_state(id)).await?
+        };
+        Ok(issue.workflow(team))
     }
 
     /// Only a 429 permits a retry. Startup covers both pacing and the call.
@@ -119,12 +137,7 @@ pub(crate) enum Job {
     /// Add an activity.
     Activity(Activity),
     /// Replace the plan.
-    Plan {
-        /// The serialized plan entries.
-        plan: Value,
-        /// Whether an external [`crate::SessionPlan`] owns this update.
-        external: bool,
-    },
+    Plan(PlanUpdate),
     /// Add external links.
     Links(Vec<SessionLink>),
     /// Transition the issue to a named workflow state (case-insensitive).
@@ -133,10 +146,10 @@ pub(crate) enum Job {
     Close(std::sync::mpsc::Sender<()>),
 }
 
-/// Initial plan supplied at startup, either static `[linear] plan` or
+/// Serialized plan, either static `[linear] plan` or
 /// owned by another plugin via [`crate::SessionPlan`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum InitialPlan {
+pub(crate) enum PlanUpdate {
     Static(Value),
     External(Value),
 }
@@ -151,7 +164,7 @@ pub(crate) struct Config {
     /// The session to create or attach to.
     pub(crate) target: Target,
     /// The plan as it starts, if there is one.
-    pub(crate) plan: Option<InitialPlan>,
+    pub(crate) plan: Option<PlanUpdate>,
     /// Whether the caller passed the initial prompt via `-p`, so a
     /// never-answered session's creation prompt is not told again.
     pub(crate) skip_creation_prompt: bool,
@@ -232,13 +245,16 @@ const MAX_CLOSING_NOTES: usize = 20;
 /// the last plan, and merges every queued link into the first links job.
 pub(crate) fn coalesce(queue: &mut VecDeque<Job>) {
     let close = queue.iter().position(|job| matches!(job, Job::Close(_)));
-    let mut remaining = MAX_CLOSING_NOTES;
+    let mut remaining = 0..MAX_CLOSING_NOTES;
     let mut passing = false;
     let mut plan = false;
-    let mut links = Vec::new();
-    for job in queue.iter_mut() {
-        if let Job::Links(more) = job {
-            links.append(more);
+    let mut links = queue.iter_mut().filter_map(|job| match job {
+        Job::Links(links) => Some(links),
+        _ => None,
+    });
+    if let Some(first) = links.next() {
+        for more in links {
+            first.append(more);
         }
     }
     // Work backwards so the budget only counts surviving notes. A lasting
@@ -247,36 +263,22 @@ pub(crate) fn coalesce(queue: &mut VecDeque<Job>) {
     for (index, job) in queue.iter().enumerate().rev() {
         keep.push(match job {
             Job::Activity(activity) => {
-                let replaced = passing && activity.ephemeral();
-                passing = activity.ephemeral();
-                if replaced {
-                    false
-                } else if close.is_some_and(|end| index < end) && activity.outcome().is_none() {
-                    let allowed = remaining > 0;
-                    remaining = remaining.saturating_sub(1);
-                    allowed
-                } else {
-                    true
-                }
+                let previous = std::mem::replace(&mut passing, activity.ephemeral());
+                !(previous && passing)
+                    && (close.is_none_or(|end| index >= end)
+                        || activity.outcome().is_some()
+                        || remaining.next().is_some())
             }
             Job::Close(_) => {
                 passing = false;
                 true
             }
-            Job::Plan { .. } => !std::mem::replace(&mut plan, true),
-            Job::Links(_) | Job::TransitionState(_) => true,
+            Job::Plan(_) => !std::mem::replace(&mut plan, true),
+            Job::Links(links) => !links.is_empty(),
+            Job::TransitionState(_) => true,
         });
     }
-    queue.retain_mut(|job| {
-        if !keep.pop().unwrap_or(true) {
-            return false;
-        }
-        if let Job::Links(empty) = job {
-            empty.append(&mut links);
-            return !empty.is_empty();
-        }
-        true
-    });
+    queue.retain(|_| keep.pop().unwrap_or(true));
 }
 
 /// Sends `event` on `told` and wakes the headless app runner if present.
@@ -356,7 +358,6 @@ pub(crate) async fn run_with_wake(
     if let Some(url) = &started.url {
         eprintln!("Linear agent session: {url}");
     }
-    let has_plan = started.has_plan;
     started.listening = listener.is_some();
     tell_app(&told, wake.as_ref(), Told::Started(started)).await;
     let has_unanswered_prompt = unanswered
@@ -370,20 +371,19 @@ pub(crate) async fn run_with_wake(
             config.model.as_deref(),
         ))))
         .await;
-    if let Some(initial) = plan {
-        let (plan, external) = match initial {
-            InitialPlan::External(plan) => (plan, true),
-            InitialPlan::Static(plan) => (plan, false),
-        };
-        let empty = plan.as_array().is_some_and(Vec::is_empty);
-        let send = match config.target {
-            Target::Issue(_) => !empty,
-            Target::Session(_) if external => !empty || has_plan,
-            Target::Session(_) => !empty && !has_plan,
-            Target::Saved(_) => false,
+    // An empty external plan clears an existing plan on attach. Static
+    // plans never overwrite one, even when queued before startup settled.
+    if let Some(plan) = plan
+        && !matches!(config.target, Target::Saved(_))
+    {
+        let send = match &plan {
+            PlanUpdate::External(_) if sender.keep_existing_plan => true,
+            PlanUpdate::External(items) | PlanUpdate::Static(items) => {
+                !items.as_array().is_some_and(Vec::is_empty)
+            }
         };
         if send {
-            sender.send(Job::Plan { plan, external }).await;
+            sender.send(Job::Plan(plan)).await;
         }
     }
     if config.claim
@@ -466,13 +466,13 @@ async fn start<'a>(
     pacer.deadline = None;
     let catch_up = matches!(config.target, Target::Session(_));
     let (inbox, unanswered) = Inbox::attach(&mut session, catch_up, config.skip_creation_prompt);
-    let (mut started, issue_id, workflow) = session.open(config.prefetch_issue, &redactor);
+    let (mut started, issue_id, team) = session.open(config.prefetch_issue, &redactor);
     started.exchanged_token = exchanged_token;
     let connected = Connected {
         api,
         config,
         issue_id,
-        workflow,
+        team,
         keep_existing_plan: catch_up && started.has_plan,
         redactor,
         pacer,
@@ -490,11 +490,9 @@ async fn start<'a>(
 struct Inbox {
     /// The session's id.
     session: String,
-    /// The ids of the prompts already known (including those present at
-    /// attachment).
-    seen: HashSet<String>,
-    /// Whether prompts are still told: a stop ends that.
-    open: bool,
+    /// Known prompt ids, including those present at attachment. A stop
+    /// closes the inbox permanently and releases its deduplication set.
+    seen: Option<HashSet<String>>,
     /// Whether a prompt of another session came, so the next one warns no
     /// more.
     strayed: bool,
@@ -510,8 +508,7 @@ impl Inbox {
     ) -> (Self, Vec<Told>) {
         let mut inbox = Self {
             session: session.started.id.clone(),
-            seen: HashSet::new(),
-            open: true,
+            seen: Some(HashSet::new()),
             strayed: false,
         };
         let after = session
@@ -528,7 +525,9 @@ impl Inbox {
             .into_iter()
             .filter_map(|seen| inbox.take(seen))
             .collect();
-        inbox.seen.extend(older.into_iter().map(|seen| seen.id));
+        if let Some(known) = &mut inbox.seen {
+            known.extend(older.into_iter().map(|seen| seen.id));
+        }
         (inbox, told)
     }
 
@@ -549,19 +548,18 @@ impl Inbox {
     /// What `seen` tells, unless it is known already, it is an app's, it is
     /// blank, or a stop came before it.
     fn take(&mut self, seen: Seen) -> Option<Told> {
-        if !self.seen.insert(seen.id) || !self.open {
+        if !self.seen.as_mut()?.insert(seen.id) {
             return None;
         }
-        let told = match (seen.stop, seen.from_app, seen.prompt) {
-            (true, _, _) => Told::Stop { by: seen.by },
-            (false, false, Some(body)) if !body.trim().is_empty() => Told::Prompt {
-                body: body.trim().to_owned(),
-                by: seen.by,
-            },
-            _ => return None,
-        };
-        self.open = !matches!(told, Told::Stop { .. });
-        Some(told)
+        if seen.stop {
+            self.seen = None;
+            return Some(Told::Stop { by: seen.by });
+        }
+        let body = seen.prompt.as_deref().filter(|_| !seen.from_app)?.trim();
+        (!body.is_empty()).then(|| Told::Prompt {
+            body: body.to_owned(),
+            by: seen.by,
+        })
     }
 }
 
@@ -576,7 +574,7 @@ struct Connected<'a> {
     api: Api,
     config: &'a Config,
     issue_id: Option<String>,
-    workflow: Workflow,
+    team: Team,
     /// Whether static `[linear] plan` updates must not overwrite an
     /// existing remote plan on the attached session.
     keep_existing_plan: bool,
@@ -659,39 +657,22 @@ impl Connected<'_> {
     /// protected or terminal state, each request retried after 429 up to
     /// [`RETRIES`] times.
     async fn claim(&mut self) -> Result<(), ApiError> {
-        let Some(issue) = self.issue_id.clone() else {
+        let Some(issue) = &self.issue_id else {
             return Ok(());
         };
-        self.refresh_issue_state(&issue).await?;
-        let Some(input) = self.workflow.claim_input(
+        let workflow = self
+            .pacer
+            .workflow(&self.api, issue, &mut self.team)
+            .await?;
+        let Some(input) = workflow.claim_input(
             self.config.started_state.as_deref(),
             &self.config.protected_states,
         ) else {
             return Ok(());
         };
         self.pacer
-            .write(&self.api, Mutation::issue(&issue, input))
+            .write(&self.api, Mutation::issue(issue, input))
             .await
-    }
-
-    /// Always reread mutable state before a decision. A successful update is
-    /// not evidence of the issue's state at the next transition.
-    async fn refresh_issue_state(&mut self, issue_id: &str) -> Result<(), ApiError> {
-        let details = &mut self.workflow;
-        let mut issue = if details.viewer_id.is_none() || details.team_states.is_empty() {
-            let mut issue = self
-                .pacer
-                .request(|| self.api.issue(issue_id, false))
-                .await?;
-            *details = issue.take_team();
-            issue
-        } else {
-            self.pacer
-                .request(|| self.api.issue_current_state(issue_id))
-                .await?
-        };
-        issue.take_state(details);
-        Ok(())
     }
 
     /// Refreshes the issue and changes its state if the target and guards allow it.
@@ -700,17 +681,23 @@ impl Connected<'_> {
         if matches!(target, StateTarget::Resume) && waiting.is_none() {
             return;
         }
-        let Some(issue_id) = self.issue_id.clone() else {
+        let Some(issue_id) = &self.issue_id else {
             return;
         };
-        if let Err(why) = self.refresh_issue_state(&issue_id).await {
-            warn!(
-                "Linear: could not refresh issue state before transition: {}",
-                self.redactor.text(&why.to_string())
-            );
-            return;
-        }
-        let details = &self.workflow;
+        let details = match self
+            .pacer
+            .workflow(&self.api, issue_id, &mut self.team)
+            .await
+        {
+            Ok(details) => details,
+            Err(why) => {
+                warn!(
+                    "Linear: could not refresh issue state before transition: {}",
+                    self.redactor.text(&why.to_string())
+                );
+                return;
+            }
+        };
         if details.delegated_elsewhere() || details.protected(&self.config.protected_states) {
             return;
         }
@@ -746,7 +733,7 @@ impl Connected<'_> {
         let input = serde_json::json!({ "stateId": matched.id });
         if let Err(why) = self
             .pacer
-            .write(&self.api, Mutation::issue(&issue_id, input))
+            .write(&self.api, Mutation::issue(issue_id, input))
             .await
         {
             warn!(
@@ -774,10 +761,8 @@ impl Connected<'_> {
                 let activity = self.redactor.activity(activity);
                 (Mutation::activity(session, &activity), Some(activity))
             }
-            Job::Plan { mut plan, external } => {
-                if self.keep_existing_plan && !external {
-                    return;
-                }
+            Job::Plan(PlanUpdate::Static(_)) if self.keep_existing_plan => return,
+            Job::Plan(PlanUpdate::Static(mut plan) | PlanUpdate::External(mut plan)) => {
                 self.redactor.json(&mut plan);
                 (Mutation::plan(session, plan), None)
             }

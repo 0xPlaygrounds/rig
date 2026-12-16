@@ -7,7 +7,9 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::audio::AudioFormat;
-use super::{LiveError, SetupError};
+use super::{LiveError, LiveEvent, LiveWire, SetupError};
+use crate::error::ProviderError;
+use crate::session::{Tx, next_period};
 
 /// Default age after which queued microphone frames are dropped under
 /// [`Pacing::AsReceived`].
@@ -150,14 +152,6 @@ impl InputTrack {
     }
 }
 
-/// Result of handing raw microphone bytes to [`InputTrackState::push`].
-pub(crate) struct PushOutput {
-    /// Frame to send immediately (non-empty for `AsReceived` or initial `WallTime` flush).
-    pub(crate) send_now: Option<(Bytes, Option<Duration>)>,
-    /// Backlog threshold crossing events to emit (`1x`, `2x`, `4x`, ...).
-    pub(crate) backlogs: Vec<Duration>,
-}
-
 /// Sans-I/O state machine managing input track position, wall-time pacing,
 /// bounded buffering, and doubling backlog notifications.
 pub(crate) struct InputTrackState {
@@ -223,27 +217,28 @@ impl InputTrackState {
         )
     }
 
-    /// Hand new microphone bytes to the track at session time `now`.
-    pub(crate) fn push(&mut self, now: Duration, data: Bytes) -> PushOutput {
+    /// Report crossed backlog thresholds in order or return an immediate frame.
+    pub(crate) fn push<W: LiveWire, E>(
+        &mut self,
+        now: Duration,
+        data: Bytes,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<Option<(Bytes, Option<Duration>)>, ProviderError> {
         self.handed_bytes = self.handed_bytes.saturating_add(data.len() as u64);
-        match self.config.pacing {
-            Pacing::AsReceived => PushOutput {
-                send_now: Some(self.frame(now, data)),
-                backlogs: Vec::new(),
-            },
-            Pacing::WallTime { tick, .. } => {
-                self.arm(now, tick);
-                self.config.format.enqueue_bounded(
-                    &mut self.queue,
-                    &data,
-                    self.config.capacity_bytes,
-                );
-                PushOutput {
-                    send_now: None,
-                    backlogs: self.collect_backlog_reports(),
-                }
-            }
+        let Pacing::WallTime { tick, .. } = self.config.pacing else {
+            return Ok(Some(self.frame(now, data)));
+        };
+        self.arm(now, tick);
+        self.config
+            .format
+            .enqueue_bounded(&mut self.queue, &data, self.config.capacity_bytes);
+        let queued = self.queued_duration();
+        while let Some(threshold) = self.next_backlog_threshold.filter(|&at| at <= queued) {
+            out.emit(LiveEvent::InputBacklog { queued: threshold })?;
+            let doubled = threshold.saturating_mul(2);
+            self.next_backlog_threshold = (doubled > threshold).then_some(doubled);
         }
+        Ok(None)
     }
 
     /// Advance wall-time pacing at session time `now`, returning the next
@@ -279,31 +274,9 @@ impl InputTrackState {
         } else {
             None
         };
-        self.next_due = (fill_silence || self.queue.len() >= bps).then(|| {
-            // Skip missed ticks without moving the phase to the current time.
-            let late = now.saturating_sub(due);
-            if late < tick {
-                return due.saturating_add(tick);
-            }
-            let remaining = tick.as_nanos() - late.as_nanos() % tick.as_nanos();
-            let until = Duration::new(
-                (remaining / 1_000_000_000) as u64,
-                (remaining % 1_000_000_000) as u32,
-            );
-            now.saturating_add(until)
-        });
+        self.next_due =
+            (fill_silence || self.queue.len() >= bps).then(|| next_period(due, now, tick));
         Some(self.frame(now, chunk?))
-    }
-
-    fn collect_backlog_reports(&mut self) -> Vec<Duration> {
-        let queued = self.queued_duration();
-        let mut reports = Vec::new();
-        while let Some(threshold) = self.next_backlog_threshold.filter(|&at| at <= queued) {
-            reports.push(threshold);
-            let doubled = threshold.saturating_mul(2);
-            self.next_backlog_threshold = (doubled > threshold).then_some(doubled);
-        }
-        reports
     }
 }
 

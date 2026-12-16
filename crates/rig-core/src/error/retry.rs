@@ -10,7 +10,27 @@ use crate::provider_response::RetryAfter;
 /// The code of a report that the request outgrew the context window.
 pub(crate) const CONTEXT_OVERFLOW: &str = "context_length_exceeded";
 
+impl super::ProviderError {
+    /// The same hint as the report, without copying its reply and source chain.
+    pub(crate) fn retry_after(&self, now: SystemTime) -> Option<Duration> {
+        if let Self::Relayed(report) = self {
+            return report.retry_after(now);
+        }
+        match self.provider_response() {
+            Some(response) => response.retry_after(now),
+            None => body_wait(&self.to_string()),
+        }
+    }
+}
+
 impl ProviderResponseError {
+    fn retry_after(&self, now: SystemTime) -> Option<Duration> {
+        Some(match self.retry_hint()? {
+            RetryAfter::Delay(wait) => wait,
+            RetryAfter::At(at) => at.duration_since(now).unwrap_or_default(),
+        })
+    }
+
     pub(crate) fn retry_hint(&self) -> Option<RetryAfter> {
         let headers = self.headers.as_ref();
         let header = |name: &str| headers?.get(name)?.to_str().ok().map(str::trim);
@@ -47,13 +67,10 @@ impl ErrorReport {
     /// preserves dates and relative delays without rounding. Serialization
     /// omits headers and scrubbed hints. The retry policy caps the timer.
     pub fn retry_after(&self, now: SystemTime) -> Option<Duration> {
-        let Some(response) = &self.provider_response else {
-            return body_wait(&self.message);
-        };
-        Some(match response.retry_hint()? {
-            RetryAfter::Delay(wait) => wait,
-            RetryAfter::At(at) => at.duration_since(now).unwrap_or_default(),
-        })
+        match &self.provider_response {
+            Some(response) => response.retry_after(now),
+            None => body_wait(&self.message),
+        }
     }
 
     /// Whether this report says the request does not fit the model's
@@ -84,6 +101,7 @@ const OVERFLOW: &[&str] = &[
     "prompt exceeds max length",
     "request_too_large",
     "input is too long for requested model",
+    "input exceeds the maximum length of",
     "exceeds the context window",
     "maximum context length",
     "maximum prompt length is",

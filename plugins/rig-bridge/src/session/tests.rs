@@ -13,7 +13,7 @@ use rig_harness::rig_core::message::{
     AssistantMessage, ToolCall, ToolFunction, ToolName, ToolResultContent, UserContent,
 };
 use rig_harness::rig_core::message::{DocumentSourceKind, Image};
-use rig_harness::rig_core::serve::{Dispatch, Reply, Serve};
+use rig_harness::rig_core::serve::{Dispatch, Projection, Reply, RequestFit, Serve};
 use rig_harness::rig_core::streaming::Relayed;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -190,7 +190,7 @@ impl Harness for Scripted {
                     .parts
                     .iter()
                     .map(|part| match part {
-                        Part::Text(text) => text.as_str(),
+                        Part::Text { text } => text.as_str(),
                         Part::Image { .. } => "[image]",
                     })
                     .collect::<Vec<_>>()
@@ -279,7 +279,7 @@ impl Harness for Scripted {
             tokio::spawn(async move {
                 while let Some(steer) = steered.recv().await {
                     let taken = match (takes, steer.parts.as_slice()) {
-                        (true, [Part::Text(text)]) => {
+                        (true, [Part::Text { text }]) => {
                             let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
                             seen.steered.push(text.clone());
                             Ok(())
@@ -1115,19 +1115,19 @@ fn cold_replay_keeps_unanswered_images_in_tool_order() {
         .iter()
         .filter_map(|part| match part {
             Part::Image { data, .. } => Some(data.as_str()),
-            Part::Text(_) => None,
+            Part::Text { .. } => None,
         })
         .collect();
     assert_eq!(images, ["USER", "BBBB", "BBBB", "CCCC", "CCCC"]);
     assert!(
         !parts
             .iter()
-            .any(|part| matches!(part, Part::Text(text) if text.trim().is_empty()))
+            .any(|part| matches!(part, Part::Text { text } if text.trim().is_empty()))
     );
     assert!(
-        matches!(parts.first(), Some(Part::Text(text)) if text.contains("## Tool result of `screen`"))
+        matches!(parts.first(), Some(Part::Text { text }) if text.contains("## Tool result of `screen`"))
     );
-    assert!(matches!(parts.last(), Some(Part::Text(text)) if text == "compare"));
+    assert!(matches!(parts.last(), Some(Part::Text { text }) if text == "compare"));
 }
 
 /// A new session's opening replays the whole history, however large, the
@@ -1142,7 +1142,7 @@ fn a_cold_opening_replays_the_whole_history() {
     let texts: Vec<&str> = parts
         .iter()
         .filter_map(|part| match part {
-            Part::Text(text) => Some(text.as_str()),
+            Part::Text { text } => Some(text.as_str()),
             Part::Image { .. } => None,
         })
         .collect();
@@ -1232,6 +1232,42 @@ async fn a_cold_opening_counts_utf16_units() {
     let history = huge_tool_history("LATEST_USER_CANARY");
     assert!(refused_cold("", &history, 15_000).await);
     assert!(!refused_cold("", &history, 25_000).await);
+}
+
+/// Repeated projections leave the live session intact, even when a replay would be refused.
+#[tokio::test]
+async fn projecting_a_cold_refusal_does_not_consume_a_warm_session() {
+    let (model, seen, _) = on(
+        Scripted {
+            opening_prompt_bytes: Some(12),
+            ..Default::default()
+        },
+        1,
+    );
+    let mut history = vec![Message::user("界".repeat(4))];
+    let first = asks("", &history);
+    assert_eq!(
+        model.request_fit(&first, Projection::Cold),
+        RequestFit::Fits
+    );
+    let reply = answer(&model, first).await;
+    history.push(turn(reply.as_ref()));
+    history.push(Message::user("go"));
+    let next = asks("", &history);
+    assert!(matches!(
+        model.request_fit(&next, Projection::Cold),
+        RequestFit::Over {
+            limit: 12,
+            unit: "bytes",
+            ..
+        }
+    ));
+    assert_eq!(
+        model.request_fit(&next, Projection::Current),
+        RequestFit::Fits
+    );
+    assert!(answer(&model, next).await.is_some());
+    assert_eq!(prompts(&seen), vec![vec!["界".repeat(4), "go".to_owned()]]);
 }
 
 /// A harness with a single-prompt byte cap refuses an oversized cold opening
@@ -1324,6 +1360,23 @@ fn a_reply_s_context_is_its_last_inference_s_not_the_sum() {
     let fixed = turn.total();
     assert_eq!(fixed.context_tokens(), Some(2_921));
     assert_eq!(fixed.input_tokens, Some(5_736));
+}
+
+#[test]
+fn repeated_usage_counts_once_per_inference_and_not_once_per_session() {
+    let usage = Usage::new()
+        .input_tokens(100)
+        .output_tokens(1)
+        .total_tokens(101);
+    let mut turn = TurnUsage::default();
+    for total in [101, 101, 202, 101] {
+        turn.metered(usage, total);
+    }
+    assert_eq!(turn.total().context_tokens(), Some(101));
+    assert_eq!(turn.total().input_tokens, Some(200));
+    let mut next = TurnUsage::default();
+    next.metered(usage, 202);
+    assert_eq!(next.total().input_tokens, Some(100));
 }
 
 #[test]
@@ -1421,7 +1474,7 @@ async fn a_prompt_the_harness_refuses_fails_alone_and_its_session_takes_the_next
                         .parts
                         .into_iter()
                         .filter_map(|part| match part {
-                            Part::Text(text) => Some(text),
+                            Part::Text { text } => Some(text),
                             Part::Image { .. } => None,
                         })
                         .collect();
@@ -1490,7 +1543,7 @@ async fn a_refused_prompt_after_reopening_a_saved_session_restores_its_stand() {
                         .parts
                         .into_iter()
                         .filter_map(|part| match part {
-                            Part::Text(text) => Some(text),
+                            Part::Text { text } => Some(text),
                             Part::Image { .. } => None,
                         })
                         .collect();
@@ -1808,7 +1861,7 @@ async fn warm_prompt_failing_before_output_recovers_on_fresh_session() {
                         .parts
                         .into_iter()
                         .filter_map(|p| match p {
-                            Part::Text(t) => Some(t),
+                            Part::Text { text: t } => Some(t),
                             Part::Image { .. } => None,
                         })
                         .collect();
@@ -2159,4 +2212,66 @@ async fn a_tool_free_grok_worker_is_not_directed_to_search_for_tools() {
             .last()
             .is_some_and(|(system, _)| system.contains("x__read"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_native_checkpoint_invalidates_continuation_and_saved_replay() {
+    let (bridge, model, starts) = fn_model(
+        Vendor::Codex,
+        true,
+        |_, _, _, mut prompted, events| async move {
+            while prompted.recv().await.is_some() {
+                let _ = events.send(Event::Saved("thread".to_owned()));
+                let _ = events.send(Event::Compacted);
+                let _ = events.send(Event::Text("answered".to_owned()));
+                let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+            }
+        },
+    );
+    let mut history = vec![Message::user("first")];
+    assert!(answer(&model, asks("", &history)).await.is_some());
+    assert!(bridge.snapshot().warm.is_empty());
+    history.extend([Message::assistant("answered"), Message::user("next")]);
+    let (setup, messages) = model.project(&asks("", &history));
+    assert!(
+        bridge
+            .saved(Vendor::Codex, true, &setup, &messages)
+            .is_none()
+    );
+    assert!(answer(&model, asks("", &history)).await.is_some());
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert!(
+        bridge
+            .vendor_stats()
+            .get(&Vendor::Codex)
+            .and_then(|stats| stats.last_note.as_ref())
+            .is_some_and(|text| text.contains("native compaction"))
+    );
+}
+
+#[tokio::test]
+async fn restored_window_admits_a_cold_three_hundred_thousand_token_replay() {
+    let (_, mut model, starts) = fn_model(
+        Vendor::Codex,
+        true,
+        |_, _, _, mut prompted, events| async move {
+            while prompted.recv().await.is_some() {
+                let _ = events.send(Event::Text("ok".into()));
+                let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+            }
+        },
+    );
+    model.context_limit = Some(258_400);
+    // Two UTF-16 units per scalar, so the Codex character cap is independent.
+    let request = asks("", &[Message::user("🦊".repeat(525_000))]);
+    assert!(
+        matches!(model.request_fit(&request,Projection::Cold),RequestFit::Over{unit:"estimated tokens",actual,..} if actual>=300_000)
+    );
+    assert_eq!(model.restore_window(872_000), Some(872_000));
+    assert_eq!(
+        model.request_fit(&request, Projection::Cold),
+        RequestFit::Fits
+    );
+    assert!(answer(&model, request).await.is_some());
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
 }

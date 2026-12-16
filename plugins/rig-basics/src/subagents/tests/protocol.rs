@@ -223,6 +223,23 @@ fn an_asker_waits_for_a_report_not_just_the_end_of_a_busy_turn() {
             assert!(session.call(from, MESSAGE, id, ask).contains("Sent"));
         }
         session.advance();
+        // `a` reads `c`'s request before deciding to wait on `b`; otherwise `c`'s
+        // unread steering message in `a`'s inbox would answer `wait(a, b)` at once.
+        let world = session.app.world_mut();
+        let read_ca: Vec<Entity> = world
+            .query_filtered::<(Entity, &Incoming, &ForAgent), (With<Started>, Without<Outcome>)>()
+            .iter(world)
+            .filter(|(_, msg, of)| {
+                of.0 == a && msg.author.request.as_ref().is_some_and(|id| id.0 == "ca")
+            })
+            .map(|(entity, ..)| entity)
+            .collect();
+        for entity in read_ca {
+            world
+                .entity_mut(entity)
+                .insert(Outcome::custom(json!(null)));
+        }
+        session.advance();
         session.wait(a, b);
         let world = session.app.world_mut();
         let held = world
@@ -302,4 +319,373 @@ fn a_report_wakes_the_loop_under_the_askers_effect() {
     let report = reports.iter(world).find(|(of, _)| of.0 == lead);
     assert_eq!(report.and_then(|(_, effect)| effect.parent), expected);
     assert!(rx.try_recv().is_ok());
+}
+
+/// Captures the rendered tool output when `call` gets its [`Outcome`].
+fn watch_outcome(session: &mut Session, call: Entity) -> Arc<Mutex<Option<String>>> {
+    let captured = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&captured);
+    session.app.world_mut().entity_mut(call).observe(
+        move |added: On<Add<Outcome>>, results: Query<&Outcome>| {
+            if let Ok(outcome) = results.get(added.entity)
+                && let Ok(mut guard) = slot.lock()
+            {
+                *guard = Some(outcome.tool_result().output().render());
+            }
+        },
+    );
+    captured
+}
+
+fn outcome_of(slot: &Arc<Mutex<Option<String>>>) -> Option<String> {
+    slot.lock().ok().and_then(|guard| guard.clone())
+}
+
+fn start_parent_turn(session: &mut Session) {
+    let parent = session.parent;
+    session
+        .app
+        .world_mut()
+        .trigger(Deliver::new(parent, "go", DeliveryMode::Steer));
+    session.advance();
+    assert!(session.app.world().get::<ActiveTurn>(parent).is_some());
+}
+
+#[test]
+fn sibling_report_releases_wait_without_settling_awaited_target() {
+    let mut session = Session::scripted();
+    start_parent_turn(&mut session);
+    let x = session.task("arm-x");
+    let y = session.task("arm-y");
+    session.advance();
+    let x_short = session.short(x);
+    let y_short = session.short(y);
+
+    let wait = session.wait(session.parent, x);
+    let output = watch_outcome(&mut session, wait);
+
+    session.answer(y);
+
+    assert!(session.app.world().get::<Awaits>(wait).is_none());
+    let text = outcome_of(&output).unwrap_or_default();
+    assert!(
+        text.contains(&y_short) && text.contains(&format!("while you waited on `{x_short}`")),
+        "unexpected wait output: {text}"
+    );
+    assert!(session.app.world().get::<ActiveTurn>(x).is_some());
+    let x_id = session.app.world().get::<AgentId>(x).cloned();
+    let open: Vec<_> = session
+        .app
+        .world()
+        .get::<Awaiting>(session.parent)
+        .into_iter()
+        .flat_map(|a| a.0.iter().map(|r| r.to.clone()))
+        .collect();
+    assert_eq!(open, x_id.into_iter().collect::<Vec<_>>());
+
+    session.answer(x);
+    let open_after = session
+        .app
+        .world()
+        .get::<Awaiting>(session.parent)
+        .map_or(0, |a| a.0.len());
+    assert_eq!(open_after, 0);
+}
+
+#[test]
+fn sibling_message_question_releases_wait() {
+    let mut session = Session::scripted();
+    start_parent_turn(&mut session);
+    let x = session.task("arm-x");
+    let y = session.task("arm-y");
+    session.advance();
+    let x_short = session.short(x);
+    let y_short = session.short(y);
+
+    let wait = session.wait(session.parent, x);
+    let output = watch_outcome(&mut session, wait);
+
+    let ask = json!({"agent": session.short(session.parent), "text": "Need a decision?"});
+    let sent = session.call(y, MESSAGE, "q1", ask);
+    assert!(sent.contains("Sent to"), "{sent}");
+    session.advance();
+
+    assert!(session.app.world().get::<Awaits>(wait).is_none());
+    let text = outcome_of(&output).unwrap_or_default();
+    assert!(
+        text.contains(&y_short) && text.contains(&format!("while you waited on `{x_short}`")),
+        "unexpected wait output: {text}"
+    );
+    assert!(session.app.world().get::<ActiveTurn>(x).is_some());
+}
+
+#[test]
+fn user_steer_releases_wait_without_stopping_subagents() {
+    let mut session = Session::scripted();
+    start_parent_turn(&mut session);
+    let x = session.task("arm-x");
+    session.advance();
+    let x_short = session.short(x);
+
+    let wait = session.wait(session.parent, x);
+    let output = watch_outcome(&mut session, wait);
+
+    let parent = session.parent;
+    session
+        .app
+        .world_mut()
+        .trigger(Deliver::new(parent, "pivot", DeliveryMode::Steer));
+    session.advance();
+
+    assert!(session.app.world().get::<Awaits>(wait).is_none());
+    let text = outcome_of(&output).unwrap_or_default();
+    assert!(
+        text.contains("The user sent you a message")
+            && text.contains(&format!("while you waited on `{x_short}`")),
+        "unexpected wait output: {text}"
+    );
+    assert!(session.app.world().get::<ActiveTurn>(x).is_some());
+    assert_eq!(
+        session
+            .app
+            .world()
+            .get::<Awaiting>(parent)
+            .map_or(0, |a| a.0.len()),
+        1
+    );
+}
+
+#[test]
+fn queue_inform_and_gated_steer_do_not_release_wait() {
+    let mut session = Session::scripted();
+    let refuse_blocked = |mut incoming: Query<(&Incoming, &mut Decision), ReadyToStart>| {
+        for (msg, mut decision) in &mut incoming {
+            if msg.text() == "blocked" {
+                decision.decide(Decider::plugin("gate"), Outcome::refused("blocked"));
+            }
+        }
+    };
+    session
+        .app
+        .add_systems(AgentPass, refuse_blocked.in_set(Stage::Gate));
+    start_parent_turn(&mut session);
+    let x = session.task("arm-x");
+    let y = session.task("arm-y");
+    session.advance();
+
+    let wait = session.wait(session.parent, x);
+    let output = watch_outcome(&mut session, wait);
+    let parent = session.parent;
+
+    // Tab-queued user message must not interrupt wait.
+    session
+        .app
+        .world_mut()
+        .trigger(Deliver::new(parent, "later", DeliveryMode::Queue));
+    // Passive Inform note must not interrupt wait.
+    session
+        .app
+        .world_mut()
+        .trigger(Deliver::new(parent, "fyi", DeliveryMode::Inform));
+    // Gated/refused Steer message (never Started) must not interrupt wait.
+    session
+        .app
+        .world_mut()
+        .trigger(Deliver::new(parent, "blocked", DeliveryMode::Steer));
+    // Stopping an unrelated sibling sends an Inform report that must not interrupt wait(x).
+    session.app.world_mut().trigger(StopTurn::new(y));
+    session.advance();
+
+    assert!(session.app.world().get::<Awaits>(wait).is_some());
+    assert!(outcome_of(&output).is_none());
+
+    // Stopping the awaited target itself still releases the wait so the caller is not stranded.
+    session.app.world_mut().trigger(StopTurn::new(x));
+    session.advance();
+    assert!(session.app.world().get::<Awaits>(wait).is_none());
+    assert!(outcome_of(&output).is_some());
+}
+
+#[test]
+fn accepted_steer_in_inbox_answers_wait_immediately() {
+    let mut session = Session::scripted();
+    start_parent_turn(&mut session);
+    let x = session.task("arm-x");
+    let y = session.task("arm-y");
+    session.advance();
+    let x_short = session.short(x);
+    let y_short = session.short(y);
+
+    // y finishes first so its Steer report is already accepted in parent's inbox.
+    session.answer(y);
+
+    // Target's own accepted message still takes precedence and answers wait(y) directly.
+    let target_res = session.call(session.parent, WAIT, "w-target", json!({"agent": y_short}));
+    assert!(
+        target_res.contains("sent you a message"),
+        "target's own accepted message should still answer wait(y): {target_res}"
+    );
+
+    // Calling wait on busy x returns immediately because y's accepted Steer waits in inbox.
+    let res = session.call(session.parent, WAIT, "w-x", json!({"agent": x_short}));
+    assert!(
+        res.contains(&y_short) && res.contains(&format!("while you waited on `{x_short}`")),
+        "unexpected wait(x) output: {res}"
+    );
+    let mut open_waits = session.app.world_mut().query::<&Awaits>();
+    assert_eq!(open_waits.iter(session.app.world()).count(), 0);
+
+    // Calling wait on an idle target with nothing coming is still refused even with Steer in inbox.
+    let mut idle_session = Session::scripted();
+    let child = idle_session.task("worker");
+    idle_session.advance();
+    idle_session
+        .app
+        .world_mut()
+        .trigger(Deliver::new(child, "heads up", DeliveryMode::Steer));
+    idle_session.advance();
+    let refused = idle_session.call(
+        child,
+        WAIT,
+        "w-idle-parent",
+        json!({"agent": idle_session.short(idle_session.parent)}),
+    );
+    assert!(
+        refused.contains("is idle"),
+        "expected idle refusal: {refused}"
+    );
+
+    // A plugin Steer message (author.from == None) also wakes wait cleanly.
+    let mut plugin_session = Session::scripted();
+    start_parent_turn(&mut plugin_session);
+    let px = plugin_session.task("arm-px");
+    plugin_session.advance();
+    let px_short = plugin_session.short(px);
+    let w_plugin = plugin_session.wait(plugin_session.parent, px);
+    let out_plugin = watch_outcome(&mut plugin_session, w_plugin);
+    let p_parent = plugin_session.parent;
+    plugin_session.app.world_mut().trigger(
+        Deliver::new(p_parent, "watch fired", DeliveryMode::Steer)
+            .with_author(Author::plugin("watch")),
+    );
+    plugin_session.advance();
+    assert!(plugin_session.app.world().get::<Awaits>(w_plugin).is_none());
+    let plugin_text = outcome_of(&out_plugin).unwrap_or_default();
+    assert!(
+        plugin_text.contains("A message arrived")
+            && plugin_text.contains(&format!("while you waited on `{px_short}`")),
+        "unexpected plugin steer wait output: {plugin_text}"
+    );
+}
+
+#[test]
+fn parallel_waits_both_release_when_one_target_reports() {
+    let mut session = Session::scripted();
+    start_parent_turn(&mut session);
+    let x = session.task("arm-x");
+    let y = session.task("arm-y");
+    session.advance();
+    let x_short = session.short(x);
+    let y_short = session.short(y);
+
+    let w_x = session.wait(session.parent, x);
+    let out_x = watch_outcome(&mut session, w_x);
+
+    // Start a second parallel wait on y in the same turn.
+    let world = session.app.world_mut();
+    let turn = world
+        .get::<ActiveTurn>(session.parent)
+        .map(ActiveTurn::turn);
+    let w_y = start_call(
+        world,
+        session.parent,
+        (WAIT, "wait-y"),
+        json!({"agent": y_short}),
+    )
+    .unwrap_or(Entity::PLACEHOLDER);
+    world
+        .entity_mut(w_y)
+        .insert(CallOf(turn.unwrap_or(Entity::PLACEHOLDER)));
+    session.passes(|world| world.get::<Awaits>(w_y).is_some());
+    assert!(session.app.world().get::<Awaits>(w_y).is_some());
+    let out_y = watch_outcome(&mut session, w_y);
+
+    session.answer(y);
+
+    assert!(session.app.world().get::<Awaits>(w_x).is_none());
+    assert!(session.app.world().get::<Awaits>(w_y).is_none());
+    let text_x = outcome_of(&out_x).unwrap_or_default();
+    let text_y = outcome_of(&out_y).unwrap_or_default();
+    assert!(
+        text_y.contains(&format!("`{y_short}` sent you a message; it follows.")),
+        "unexpected wait(y) output: {text_y}"
+    );
+    assert!(
+        text_x.contains(&y_short) && text_x.contains(&format!("while you waited on `{x_short}`")),
+        "unexpected wait(x) output: {text_x}"
+    );
+}
+
+#[test]
+fn two_simultaneous_steers_release_wait_once() {
+    let mut session = Session::scripted();
+    start_parent_turn(&mut session);
+    let x = session.task("arm-x");
+    session.advance();
+    let x_short = session.short(x);
+
+    let wait = session.wait(session.parent, x);
+    let output = watch_outcome(&mut session, wait);
+    let parent = session.parent;
+
+    // Deliver two Steer messages in the same pass before advancing.
+    session
+        .app
+        .world_mut()
+        .trigger(Deliver::new(parent, "first", DeliveryMode::Steer));
+    session.app.world_mut().trigger(
+        Deliver::new(parent, "second", DeliveryMode::Steer).with_author(Author::plugin("watch")),
+    );
+    session.advance();
+
+    assert!(session.app.world().get::<Awaits>(wait).is_none());
+    let text = outcome_of(&output).unwrap_or_default();
+    assert!(
+        text.contains(&format!("while you waited on `{x_short}`")),
+        "unexpected wait output: {text}"
+    );
+    let mut open_waits = session.app.world_mut().query::<&Awaits>();
+    assert_eq!(open_waits.iter(session.app.world()).count(), 0);
+}
+
+#[test]
+fn unrelated_steer_does_not_release_joined_task() {
+    let mut session = Session::scripted();
+    start_parent_turn(&mut session);
+    let parent = session.parent;
+    let world = session.app.world_mut();
+    let turn = world.get::<ActiveTurn>(parent).map(ActiveTurn::turn);
+    let joined = start_call(
+        world,
+        parent,
+        (TASK, "joined"),
+        json!({"description": "joined", "prompt": "Work.", "join": true}),
+    )
+    .unwrap_or(Entity::PLACEHOLDER);
+    world
+        .entity_mut(joined)
+        .insert(CallOf(turn.unwrap_or(Entity::PLACEHOLDER)));
+    session.passes(|world| world.get::<Awaits>(joined).is_some());
+    assert!(session.app.world().get::<Awaits>(joined).is_some());
+    let output = watch_outcome(&mut session, joined);
+
+    // An unrelated user Steer must not abort a joined task call.
+    session
+        .app
+        .world_mut()
+        .trigger(Deliver::new(parent, "unrelated steer", DeliveryMode::Steer));
+    session.advance();
+
+    assert!(session.app.world().get::<Awaits>(joined).is_some());
+    assert!(outcome_of(&output).is_none());
 }

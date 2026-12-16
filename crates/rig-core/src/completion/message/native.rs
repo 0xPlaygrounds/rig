@@ -141,7 +141,7 @@ pub struct Fingerprint(u64);
 
 impl Serialize for Fingerprint {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&format!("{:016x}", self.0))
+        serializer.collect_str(&format_args!("{:016x}", self.0))
     }
 }
 
@@ -326,20 +326,21 @@ fn blob_in(item: &serde_json::Value, slot: &'static str) -> Option<Cow<'static, 
         .map(Cow::Owned)
 }
 
-pub(super) fn baseline(value: serde_json::Value) -> serde_json::Value {
-    use serde_json::Value;
-    match value {
-        Value::Number(number) if !number.is_f64() => Value::String(format!("i:{number}")),
-        Value::String(text) => Value::String(format!("s:{text}")),
-        Value::Array(values) => Value::Array(values.into_iter().map(baseline).collect()),
-        Value::Object(fields) => Value::Object(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key, baseline(value)))
-                .collect(),
-        ),
-        value => value,
+pub(super) fn baseline(mut value: serde_json::Value) -> serde_json::Value {
+    fn mark(value: &mut serde_json::Value) {
+        use serde_json::Value;
+        match value {
+            Value::Number(number) if !number.is_f64() => {
+                *value = Value::String(format!("i:{number}"))
+            }
+            Value::String(text) => *text = format!("s:{text}"),
+            Value::Array(values) => values.iter_mut().for_each(mark),
+            Value::Object(fields) => fields.values_mut().for_each(mark),
+            _ => {}
+        }
     }
+    mark(&mut value);
+    value
 }
 
 pub(super) fn matches_baseline(saved: &serde_json::Value, current: &serde_json::Value) -> bool {

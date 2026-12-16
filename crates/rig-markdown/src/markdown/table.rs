@@ -186,24 +186,25 @@ fn records(
     room: usize,
     prefixes: &mut impl Iterator<Item = Vec<Span<'static>>>,
 ) -> Vec<Line<'static>> {
-    let labels: Vec<String> = rows
-        .first()
-        .filter(|_| header_rows > 0)
-        .map(|header| {
-            let text = |cell: &Cell| {
-                let lines = cell.lines.iter().map(|spans| {
-                    spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect::<String>()
-                });
-                untabbed(&lines.collect::<Vec<_>>().join(" "))
-            };
-            header.iter().map(text).collect()
-        })
-        .unwrap_or_default();
+    let header = rows.first().filter(|_| header_rows > 0);
+    let mut labels = Vec::new();
+    for cell in header.into_iter().flatten() {
+        let mut text = String::new();
+        for (at, spans) in cell.lines.iter().enumerate() {
+            if at != 0 {
+                text.push(' ');
+            }
+            text.extend(spans.iter().map(|span| &*span.content));
+        }
+        if text.contains('\t') {
+            text = untabbed(&text);
+        }
+        labels.push(text);
+    }
     let label_width = labels.iter().map(|label| label.width()).max().unwrap_or(0);
     let beside = label_width + 2 + 2 * NARROWEST <= room;
+    let indent = if beside { label_width + 2 } else { 2 };
+    let width = room.saturating_sub(indent).max(1);
     let mut lines = Vec::new();
     for (index, row) in rows.into_iter().skip(header_rows).enumerate() {
         if index > 0 {
@@ -212,8 +213,7 @@ fn records(
         for (at, cell) in row.into_iter().enumerate() {
             let label = labels.get(at).cloned().unwrap_or_default();
             let mut spans = prefixes.next().unwrap_or_default();
-            let indent = if beside { label_width + 2 } else { 2 };
-            let mut value = wrapped(cell, room.saturating_sub(indent).max(1)).into_iter();
+            let mut value = wrapped(cell, width).into_iter();
             let pad = indent.saturating_sub(label.width());
             spans.push(Span::from(label).bold());
             if beside {

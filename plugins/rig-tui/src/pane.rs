@@ -93,6 +93,16 @@ pub enum TranscriptSource {
     Value(Conversation),
 }
 
+impl TranscriptSource {
+    pub(crate) fn agent(&self, shown: Option<Entity>) -> Option<Entity> {
+        match self {
+            Self::Shown => shown,
+            Self::Agent(agent) => Some(*agent),
+            Self::Value(_) => None,
+        }
+    }
+}
+
 /// Marks the transcript pane the keys scroll and select in while
 /// no other pane has the [`KeyFocus`](crate::KeyFocus): the default
 /// screen's. An app that builds its own screen marks its own.
@@ -197,47 +207,36 @@ fn bind_pane_keys(mut world: DeferredWorld, context: HookContext) {
 pub(crate) fn lay_out_panes(
     world: &mut World,
     changes: &mut bevy_ecs::system::SystemState<(
-        Query<Entity, Or<(Changed<AgentConversation>, Changed<Replaced>)>>,
-        Query<Entity, Changed<TranscriptPane>>,
+        Query<(), Or<(Changed<AgentConversation>, Changed<Replaced>)>>,
+        Query<(Entity, Ref<TranscriptPane>, &mut PaneState)>,
     )>,
 ) {
-    let Ok((agents, panes)) = changes.get(world) else {
-        return;
-    };
-    let changed_agents: std::collections::HashSet<Entity> = agents.iter().collect();
-    let changed_panes: std::collections::HashSet<Entity> = panes.iter().collect();
-    let entities: Vec<Entity> = world
-        .query_filtered::<Entity, With<TranscriptPane>>()
-        .iter(world)
-        .collect();
     let revision = world
         .get_resource::<crate::RenderRevision>()
         .copied()
         .unwrap_or_default()
         .0;
     let shown_agent = world.get_resource::<ShownAgent>().and_then(|shown| shown.0);
-    let agent_of = |pane: &TranscriptPane| match &pane.source {
-        TranscriptSource::Shown => shown_agent,
-        TranscriptSource::Agent(agent) => Some(*agent),
-        TranscriptSource::Value(_) => None,
+    let Ok((changed, mut panes)) = changes.get_mut(world) else {
+        return;
     };
+    let mut entities = Vec::with_capacity(panes.iter().len());
     // This run is the only one to see these changes, so every pane notes
     // them before any is passed over, for want of room or of a theme: those
     // of the agent it shows, and of the one its rows are kept from, which
     // may be shown again before it has room.
-    for &entity in &entities {
-        let agent = world.get::<TranscriptPane>(entity).and_then(agent_of);
-        let replaced = changed_panes.contains(&entity);
-        let Some(mut stored) = world.get_mut::<PaneState>(entity) else {
-            continue;
-        };
-        let mut agents = agent.into_iter().chain(stored.key.3);
-        if replaced || agents.any(|agent| changed_agents.contains(&agent)) {
-            let stored = stored.bypass_change_detection();
-            stored.conversation_dirty = true;
-            if replaced {
-                stored.transcript.clear();
-            }
+    for (entity, pane, mut stored) in &mut panes {
+        entities.push(entity);
+        let state = stored.bypass_change_detection();
+        if pane.is_changed() {
+            state.transcript.clear();
+            state.conversation_dirty = true;
+        } else if !state.conversation_dirty {
+            let current = pane.source.agent(shown_agent);
+            state.conversation_dirty = current
+                .into_iter()
+                .chain(state.key.3)
+                .any(|agent| changed.contains(agent));
         }
     }
     let Some(theme) = world.get_resource::<Theme>().copied() else {
@@ -247,7 +246,7 @@ pub(crate) fn lay_out_panes(
         let Some(pane) = world.get::<TranscriptPane>(entity).cloned() else {
             continue;
         };
-        let agent = agent_of(&pane);
+        let agent = pane.source.agent(shown_agent);
         let Some(canvas) = world.get::<PanelCanvas>(entity) else {
             continue;
         };

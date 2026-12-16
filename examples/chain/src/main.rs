@@ -5,9 +5,7 @@
 use rig::operation::Completion;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
-use rig::vector_store::request::VectorSearchRequest;
-use rig::vector_store::{VectorSearchResult, VectorStoreIndex};
-use rig::{embeddings::EmbeddingBatch, vector_store::in_memory_store::InMemoryVectorStore};
+use rig::vector_store::VectorSearchResult;
 
 const QUERY: &str = "What does \"glarb-glarb\" mean?";
 
@@ -44,15 +42,9 @@ fn lookup_context(docs: Vec<VectorSearchResult<String>>, prompt: &str) -> String
 async fn main() -> Result<(), anyhow::Error> {
     tracing_subscriber::fmt().init();
     let client = OpenAI::from_env()?;
-    let embedding_model = client
-        .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
-        .erase();
-
-    let embeddings = EmbeddingBatch::new(sample_definitions())?
-        .embed(embedding_model.clone())
+    let index = EmbeddingBatch::new(sample_definitions())?
+        .in_memory_index(client.embedding(openai::TEXT_EMBEDDING_ADA_002, None))
         .await?;
-    let vector_store = InMemoryVectorStore::from_documents(embeddings);
-    let index = vector_store.index(embedding_model);
     let agent = build_dictionary_agent(client.completion(openai::GPT_4O));
 
     // Retrieve the most relevant definition, fold it into the prompt, then

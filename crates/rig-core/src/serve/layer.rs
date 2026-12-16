@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::handler::terminal_outcome;
-use super::{Dispatch, ErasedHandler, Reply, Serve, stream_truncated};
+use super::{Dispatch, ErasedHandler, Reply, Serve};
 use crate::streaming::Relayed;
 
 /// What a layer decides about a dispatch before the handler sees it.
@@ -65,6 +65,15 @@ pub enum AfterServe {
     /// error. A replacement of another family reaches the consumer as an
     /// `Internal` error naming the layer.
     Replace(Result<Answered, ErrorReport>),
+}
+
+impl AfterServe {
+    fn apply(self, original: Result<Answered, ErrorReport>) -> Result<Answered, ErrorReport> {
+        match self {
+            Self::Keep => original,
+            Self::Replace(replacement) => replacement,
+        }
+    }
 }
 
 /// Host policy before a handler and after its first answer. A suspended
@@ -136,6 +145,18 @@ impl<P: Around> Serve for Layer<P> {
         self.inner.footprint(kind)
     }
 
+    fn request_fit(
+        &self,
+        request: &crate::completion::CompletionRequest,
+        projection: super::Projection,
+    ) -> super::RequestFit {
+        self.inner.request_fit(request, projection)
+    }
+
+    fn restore_window(&self, limit: u32) -> Option<u32> {
+        self.inner.restore_window(limit)
+    }
+
     fn check(&self, kind: &EffectKind) -> Vec<crate::completion::UnsupportedOption> {
         self.inner.check(kind)
     }
@@ -195,10 +216,7 @@ impl<I: Intercept> Around for Arc<I> {
         let reply = inner.handle(kind.clone(), dispatch.inner()).await;
         if !streaming {
             let outcome = reply.into_outcome().await;
-            return Reply::Outcome(match self.after(id, &kind, &outcome).await {
-                AfterServe::Keep => outcome,
-                AfterServe::Replace(replacement) => replacement,
-            });
+            return Reply::Outcome(self.after(id, &kind, &outcome).await.apply(outcome));
         }
         let stream = reply.into_stream().fuse();
         let intercept = Arc::clone(self);
@@ -209,13 +227,10 @@ impl<I: Intercept> Around for Arc<I> {
                 let outcome = terminal_outcome(item.as_ref(), decided);
                 let item = if let Some(outcome) = outcome {
                     decided = true;
-                    match intercept.after(id, &kind, &outcome).await {
-                        AfterServe::Keep => item.unwrap_or_else(|| Err(stream_truncated())),
-                        AfterServe::Replace(Err(report)) => Err(report),
-                        AfterServe::Replace(Ok(Answered::Completion(response))) => {
-                            Ok(Relayed::Done(response))
-                        }
-                        AfterServe::Replace(Ok(other)) => Err(internal(
+                    match intercept.after(id, &kind, &outcome).await.apply(outcome) {
+                        Err(report) => Err(report),
+                        Ok(Answered::Completion(response)) => Ok(Relayed::Done(response)),
+                        Ok(other) => Err(internal(
                             &*intercept,
                             format!(
                                 "replaced a streamed completion with a {} outcome",

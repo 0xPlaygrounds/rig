@@ -8,6 +8,10 @@
 //! assert!(invalid_arguments_feedback("add", "[1]").contains("not a JSON object"));
 //! ```
 
+use std::fmt::Write as _;
+
+use super::validate::{quoted, validate_object};
+use crate::json_utils::Lenient;
 use crate::message::{
     self, AssistantContent, CallId, ToolCall, ToolName, ToolResultContent, UserContent,
 };
@@ -161,53 +165,35 @@ pub fn arguments_refusal(parameters: &serde_json::Value, call: &ToolCall) -> Opt
         .get("additionalProperties")
         .is_some_and(|more| more != &serde_json::Value::Bool(false))
         || parameters.get("patternProperties").is_some();
-    let declared = parameters
-        .get("properties")
-        .and_then(serde_json::Value::as_object)
-        .filter(|_| !allows_more);
-    fn quoted<'a>(names: impl Iterator<Item = &'a String>) -> String {
-        names
-            .map(|arg| format!("`{arg}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-    if let Some(declared) = declared
-        && call
-            .function
-            .arguments
-            .keys()
-            .any(|arg| !declared.contains_key(arg.as_str()))
-    {
-        let unknown = quoted(
-            call.function
-                .arguments
+    let arguments = &call.function.arguments;
+    if !allows_more
+        && let Some(declared) = parameters.obj("properties")
+        && let Some(unknown) = quoted(
+            arguments
                 .keys()
                 .filter(|arg| !declared.contains_key(arg.as_str())),
-        );
-        let mut known = quoted(declared.keys());
-        if known.is_empty() {
-            known = "none".to_owned();
-        }
+        )
+    {
+        let known = quoted(declared.keys()).unwrap_or_else(|| "none".to_owned());
         return Some(format!(
             "`{name}` has no argument {unknown}. Its arguments are: {known}. Call it again with \
              only those."
         ));
     }
     const SHOWN: usize = 5;
-    let problems =
-        crate::tool::validate::validate_object(parameters, &call.function.arguments).err()?;
-    let mut named: Vec<String> = problems
-        .iter()
-        .take(SHOWN)
-        .map(ToString::to_string)
-        .collect();
-    if let Some(more) = problems.len().checked_sub(SHOWN).filter(|more| *more > 0) {
-        named.push(format!("and {more} more"));
+    let problems = validate_object(parameters, arguments).err()?;
+    let mut message = format!("`{name}`'s arguments do not fit its schema: ");
+    for (index, problem) in problems.iter().take(SHOWN).enumerate() {
+        if index > 0 {
+            message.push_str("; ");
+        }
+        let _ = write!(message, "{problem}");
     }
-    Some(format!(
-        "`{name}`'s arguments do not fit its schema: {}. Call it again with arguments that fit.",
-        named.join("; ")
-    ))
+    if problems.len() > SHOWN {
+        let _ = write!(message, "; and {} more", problems.len() - SHOWN);
+    }
+    message.push_str(". Call it again with arguments that fit.");
+    Some(message)
 }
 
 /// What the model reads of a call that did not finish, for any early end

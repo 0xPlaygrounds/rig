@@ -2,11 +2,7 @@ use anyhow::Result;
 use rig::integrations::cli_chatbot::ChatBot;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
-use rig::{
-    embeddings::EmbeddingBatch,
-    tool::{Tool, ToolEmbedding, ToolSet},
-    vector_store::in_memory_store::InMemoryVectorStore,
-};
+use rig::tool::ToolEmbedding;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -226,16 +222,10 @@ async fn main() -> Result<(), anyhow::Error> {
     toolset.add_retrieved_tool(Subtract)?;
     toolset.add_retrieved_tool(Multiply)?;
     toolset.add_retrieved_tool(Divide)?;
-    let embedding_model = openai_client
-        .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
-        .erase();
-    let embeddings = EmbeddingBatch::new(toolset.schemas())?
-        .embed(embedding_model.clone())
+    let embedding_model = openai_client.embedding(openai::TEXT_EMBEDDING_ADA_002, None);
+    let index = EmbeddingBatch::new(toolset.schemas())?
+        .in_memory_tool_index(embedding_model)
         .await?;
-
-    let vector_store =
-        InMemoryVectorStore::from_documents_with_id_f(embeddings, |tool| tool.name.clone());
-    let index = vector_store.index(embedding_model);
 
     // Create RAG agent with a single context prompt and a dynamic tool source
     let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4O))

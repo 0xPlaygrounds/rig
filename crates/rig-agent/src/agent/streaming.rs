@@ -17,10 +17,7 @@ use crate::{
     streaming::{Item, StreamEvent},
 };
 use futures::{
-    FutureExt, SinkExt, Stream, StreamExt,
-    channel::mpsc,
-    future,
-    stream::{self, FusedStream},
+    FutureExt, SinkExt, Stream, StreamExt, TryStreamExt, channel::mpsc, future, stream::FusedStream,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -174,23 +171,6 @@ pub enum MultiTurnStreamItem {
     FinalResponse(PromptResponse),
 }
 
-impl From<LiveTool> for MultiTurnStreamItem {
-    fn from(live: LiveTool) -> Self {
-        match live {
-            LiveTool::Started(tool_call) => Self::ToolExecutionStarted { tool_call },
-            LiveTool::Output {
-                tool_result,
-                index,
-                count,
-            } => Self::ToolResultItem {
-                tool_result,
-                index,
-                count,
-            },
-        }
-    }
-}
-
 impl AgentBuilder<Running> {
     /// Drive the agent loop as a stream of assistant content, tool activity
     /// and, last, the [`FinalResponse`](MultiTurnStreamItem::FinalResponse).
@@ -263,7 +243,9 @@ impl AgentBuilder<Running> {
         self,
         ambient: tracing::Span,
     ) -> impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> {
-        self.events(Medium::Streaming, ambient.clone())
+        let parent = ambient.clone();
+        future::lazy(move |_| self.events(Medium::Streaming, parent))
+            .flatten_stream()
             .instrument(ambient)
     }
 
@@ -272,28 +254,22 @@ impl AgentBuilder<Running> {
         self,
         medium: Medium<'_>,
         ambient: tracing::Span,
-    ) -> impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> {
-        let driver = future::lazy(move |_| {
-            // Keep the large driver off the lazy adapter's stack.
-            Box::pin(drive_agent(self, medium, ambient))
-        });
-        driver.flatten_stream().flat_map(|item| {
-            let single = match item {
-                Ok(DriveItem::Provider(item)) => Ok(MultiTurnStreamItem::StreamAssistantItem(item)),
-                Ok(DriveItem::CompletionCall(call)) => {
-                    Ok(MultiTurnStreamItem::CompletionCall(call))
-                }
-                Ok(DriveItem::ModelTurnRetried { turn }) => {
-                    Ok(MultiTurnStreamItem::ModelTurnRetried { turn })
-                }
-                Ok(DriveItem::Live(live)) => Ok(live.into()),
-                Ok(DriveItem::Projected(items)) => {
-                    return stream::iter(items).map(Ok).left_stream();
-                }
-                Ok(DriveItem::Done(done)) => Ok(MultiTurnStreamItem::FinalResponse(done)),
-                Err(error) => Err(error),
-            };
-            stream::iter([single]).right_stream()
+    ) -> impl Stream<Item = Result<MultiTurnStreamItem, (PromptError, Usage)>> + Unpin {
+        use MultiTurnStreamItem as Event;
+        Box::pin(drive_agent(self, medium, ambient)).map_ok(|item| match item {
+            DriveItem::Provider(item) => Event::StreamAssistantItem(item),
+            DriveItem::CompletionCall(call) => Event::CompletionCall(call),
+            DriveItem::ModelTurnRetried { turn } => Event::ModelTurnRetried { turn },
+            DriveItem::Live(LiveTool::Started(tool_call)) => {
+                Event::ToolExecutionStarted { tool_call }
+            }
+            DriveItem::Live(LiveTool::Output(tool_result, index, count)) => Event::ToolResultItem {
+                tool_result,
+                index,
+                count,
+            },
+            DriveItem::Projected(item) => item.into(),
+            DriveItem::Done(done) => Event::FinalResponse(done),
         })
     }
 
@@ -302,7 +278,7 @@ impl AgentBuilder<Running> {
         ambient: tracing::Span,
         reader: Option<&mut dyn Accept>,
     ) -> Result<PromptResponse, (PromptError, Usage)> {
-        Self::collect_run(Box::pin(self.events(Medium::Unary(reader), ambient)), None).await
+        Self::collect_run(self.events(Medium::Unary(reader), ambient), None).await
     }
 
     /// Drain through terminal yields so spans and dispatch lineage close before returning.

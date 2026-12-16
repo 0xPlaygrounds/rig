@@ -6,7 +6,6 @@
 //! let config = GenerationConfig { temperature: 0.0, ..Default::default() };
 //! ```
 
-use candle_transformers::generation::Sampling;
 use rig_core::completion::CompletionRequest;
 use rig_core::completion::options::FinalBody;
 use serde::Deserialize;
@@ -130,17 +129,6 @@ pub(crate) fn validate_generation(
     Ok(())
 }
 
-pub(crate) fn sampling(config: &GenerationConfig) -> Sampling {
-    let temperature = config.temperature;
-    match (config.top_k, config.top_p) {
-        _ if temperature == 0.0 => Sampling::ArgMax,
-        (Some(k), Some(p)) => Sampling::TopKThenTopP { k, p, temperature },
-        (Some(k), None) => Sampling::TopK { k, temperature },
-        (None, Some(p)) => Sampling::TopP { p, temperature },
-        (None, None) => Sampling::All { temperature },
-    }
-}
-
 pub(crate) fn effective_output_limit(
     prompt_tokens: usize,
     requested_max_tokens: u64,
@@ -159,24 +147,8 @@ pub(crate) fn effective_output_limit(
             context_limit,
         });
     }
-    let remaining = u64::try_from(remaining).map_err(|_| CandleError::NumericConversion {
-        field: "remaining_context_tokens",
-        value: u64::MAX,
-    })?;
-    max_tokens_to_usize(requested_max_tokens.min(remaining), usize::MAX as u64)
-}
-
-pub(crate) fn max_tokens_to_usize(value: u64, platform_max: u64) -> Result<usize, CandleError> {
-    if value > platform_max {
-        return Err(CandleError::NumericConversion {
-            field: "max_tokens",
-            value,
-        });
-    }
-    usize::try_from(value).map_err(|_| CandleError::NumericConversion {
-        field: "max_tokens",
-        value,
-    })
+    // A request wider than usize always exhausts the remaining context.
+    Ok(remaining.min(usize::try_from(requested_max_tokens).unwrap_or(usize::MAX)))
 }
 
 pub(crate) fn recent_tokens(tokens: &[u32], repeat_last_n: usize) -> &[u32] {
@@ -193,11 +165,7 @@ use candle_transformers::models::quantized_llama::ModelWeights as QuantizedLlama
 use candle_transformers::models::quantized_qwen3::ModelWeights as QuantizedQwen3;
 use rig_core::completion::AssistantContent;
 use rig_core::message::{Reasoning, ToolCall};
-use tokenizers::tokenizer::DecodeStream;
-use tokenizers::{
-    DecoderWrapper, ModelWrapper, NormalizerWrapper, PostProcessorWrapper, PreTokenizerWrapper,
-    Tokenizer,
-};
+use tokenizers::Tokenizer;
 use web_time::{Duration, Instant};
 
 use crate::loader::{LoadedModel, LoadedWeights};
@@ -209,62 +177,31 @@ use crate::types::{CandleCompletionResponse, FinishReason};
 /// Maximum cached quantized weight clones retained per model for reuse across requests.
 const MAX_POOLED_WEIGHTS: usize = 4;
 
-pub(crate) struct IncrementalTextDecoder<'a> {
-    tokenizer: &'a Tokenizer,
-    stream: DecodeStream<
-        'a,
-        ModelWrapper,
-        NormalizerWrapper,
-        PreTokenizerWrapper,
-        PostProcessorWrapper,
-        DecoderWrapper,
-    >,
-    text: String,
-}
-
-impl<'a> IncrementalTextDecoder<'a> {
-    pub(crate) fn new(tokenizer: &'a Tokenizer) -> Self {
-        Self {
-            tokenizer,
-            stream: tokenizer.decode_stream(true),
-            text: String::new(),
-        }
-    }
-
-    pub(crate) fn push(&mut self, token: u32) -> Result<Option<String>, CandleError> {
-        let fragment = self
-            .stream
-            .step(token)
-            .map_err(|error| CandleError::TokenizerDecoding(error.to_string()))?;
-        if let Some(fragment) = &fragment {
-            self.text.push_str(fragment);
-        }
-        Ok(fragment)
-    }
-
-    pub(crate) fn finish(self, generated: &[u32]) -> Result<(String, Option<String>), CandleError> {
-        let fully_decoded = self
-            .tokenizer
-            .decode(generated, true)
-            .map_err(|error| CandleError::TokenizerDecoding(error.to_string()))?;
-        let suffix = fully_decoded.strip_prefix(&self.text).ok_or_else(|| {
-            CandleError::TokenizerDecoding(
-                "incremental decoding did not match complete decoding".to_string(),
-            )
-        })?;
-        let suffix = (!suffix.is_empty()).then(|| suffix.to_string());
-        Ok((fully_decoded, suffix))
-    }
+/// Decode the full turn once, checking any text already delivered before flushing the suffix.
+pub(crate) fn decode_turn(
+    tokenizer: &Tokenizer,
+    generated: &[u32],
+    delivered: Option<&str>,
+) -> Result<(String, Option<String>), CandleError> {
+    let text = tokenizer
+        .decode(generated, true)
+        .map_err(|error| CandleError::TokenizerDecoding(error.to_string()))?;
+    let Some(prefix) = delivered else {
+        return Ok((text, None));
+    };
+    let suffix = text.strip_prefix(prefix).ok_or_else(|| {
+        CandleError::TokenizerDecoding(
+            "incremental decoding did not match complete decoding".to_string(),
+        )
+    })?;
+    let suffix = (!suffix.is_empty()).then(|| suffix.to_string());
+    Ok((text, suffix))
 }
 
 /// Deterministic seeded PRNG (SplitMix64) driven strictly by `generation.seed`.
 struct SeededRng(u64);
 
 impl SeededRng {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
     fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -281,30 +218,37 @@ impl SeededRng {
 /// Reusable scratch-buffer sampler avoiding per-token tensor and full-vocab allocations.
 struct Sampler {
     rng: SeededRng,
-    sampling: Sampling,
+    config: GenerationConfig,
     logits: Vec<f32>,
     seen: Vec<u32>,
     candidates: Vec<(f32, u32)>,
 }
 
 impl Sampler {
-    fn new(seed: u64, sampling: Sampling) -> Self {
+    fn new(mut config: GenerationConfig) -> Self {
+        if config.repeat_penalty == 1.0 {
+            config.repeat_last_n = 0;
+        }
         Self {
-            rng: SeededRng::new(seed),
-            sampling,
+            rng: SeededRng(config.seed),
+            config,
             logits: Vec::new(),
             seen: Vec::new(),
             candidates: Vec::new(),
         }
     }
 
-    fn sample(
-        &mut self,
-        logits: &Tensor,
-        repeat_penalty: f32,
-        recent: &[u32],
-    ) -> Result<u32, CandleError> {
-        let apply_penalty = repeat_penalty != 1.0 && !recent.is_empty();
+    fn sample(&mut self, logits: &Tensor, tokens: &[u32]) -> Result<u32, CandleError> {
+        let GenerationConfig {
+            temperature,
+            top_k,
+            top_p,
+            repeat_penalty,
+            repeat_last_n,
+            ..
+        } = self.config;
+        let recent = recent_tokens(tokens, repeat_last_n);
+        let apply_penalty = !recent.is_empty();
 
         // Zero-copy fast path for contiguous CPU F32 logits.
         let mut copied = false;
@@ -316,7 +260,7 @@ impl Sampler {
                 let start = layout.start_offset();
                 let len = layout.shape().elem_count();
                 if let Some(view) = slice.get(start..start.saturating_add(len)) {
-                    if matches!(self.sampling, Sampling::ArgMax) && !apply_penalty {
+                    if temperature == 0.0 && !apply_penalty {
                         return argmax(view);
                     }
                     self.logits.clear();
@@ -354,38 +298,39 @@ impl Sampler {
             }
         }
 
-        let (temperature, top_k, top_p) = match self.sampling {
-            Sampling::ArgMax => return argmax(&self.logits),
-            Sampling::All { temperature } | Sampling::GumbelSoftmax { temperature } => {
-                (temperature, None, None)
-            }
-            Sampling::TopK { k, temperature } => (temperature, Some(k), None),
-            Sampling::TopP { p, temperature } => (temperature, None, Some(p)),
-            Sampling::TopKThenTopP { k, p, temperature } => (temperature, Some(k), Some(p)),
-        };
+        if temperature == 0.0 {
+            return argmax(&self.logits);
+        }
         let sum = softmax_in_place(&mut self.logits, temperature)?;
-        if let Some(k) = top_k.filter(|&k| k < self.logits.len()) {
-            return self.sample_top_k(k, top_p);
-        }
-        if let Some(p) = top_p
-            && !(p <= 0.0 || p >= 1.0)
-        {
-            return self.sample_top_p(p as f32);
-        }
-        Ok(sample_linear(&self.logits, sum, self.rng.next_f32()))
+        let u = self.rng.next_f32();
+        let (candidates, threshold) = if let Some(k) = top_k.filter(|&k| k < self.logits.len()) {
+            self.fill_all_candidates();
+            let (top, _, _) = self
+                .candidates
+                .select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
+            let sum_k = top.iter().map(|&(prob, _)| prob).sum::<f32>();
+            let threshold = top_p.unwrap_or_default() as f32;
+            if threshold <= 0.0 || threshold >= sum_k {
+                return Ok(draw(top.iter().copied(), sum_k, u));
+            }
+            (top, threshold)
+        } else if let Some(p) = top_p.filter(|&p| p < 1.0) {
+            self.fill_nucleus_candidates(p as f32);
+            (self.candidates.as_mut_slice(), p as f32)
+        } else {
+            return Ok(draw(probabilities(&self.logits), sum, u));
+        };
+        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        let (keep, keep_sum) = nucleus_prefix(candidates, threshold);
+        Ok(draw(keep.iter().copied(), keep_sum, u))
     }
 
     fn fill_all_candidates(&mut self) {
         self.candidates.clear();
-        self.candidates.extend(
-            self.logits
-                .iter()
-                .enumerate()
-                .map(|(idx, &prob)| (prob, idx as u32)),
-        );
+        self.candidates.extend(probabilities(&self.logits));
     }
 
-    fn sample_top_p(&mut self, top_p: f32) -> Result<u32, CandleError> {
+    fn fill_nucleus_candidates(&mut self, top_p: f32) {
         let n = self.logits.len();
         // Any token with probability below `(1 - p) / n` cannot belong to the
         // nucleus because all such tokens sum to strictly less than `1 - p`.
@@ -393,34 +338,23 @@ impl Sampler {
         let cutoff = 0.5 * (1.0 - top_p) / (n as f32).max(1.0);
         self.candidates.clear();
         let mut kept_sum = 0.0_f32;
-        for (idx, &prob) in self.logits.iter().enumerate() {
+        for (prob, idx) in probabilities(&self.logits) {
             if prob >= cutoff {
-                self.candidates.push((prob, idx as u32));
+                self.candidates.push((prob, idx));
                 kept_sum += prob;
             }
         }
         if kept_sum < top_p || self.candidates.is_empty() {
             self.fill_all_candidates();
         }
-        self.candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let (keep, keep_sum) = nucleus_prefix(&self.candidates, top_p);
-        Ok(sample_pairs(keep, keep_sum, self.rng.next_f32()))
     }
+}
 
-    fn sample_top_k(&mut self, k: usize, top_p: Option<f64>) -> Result<u32, CandleError> {
-        self.fill_all_candidates();
-        let (top, _, _) = self
-            .candidates
-            .select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
-        let sum_k: f32 = top.iter().map(|&(prob, _)| prob).sum();
-        let top_p = top_p.unwrap_or_default() as f32;
-        if top_p <= 0.0 || top_p >= sum_k {
-            return Ok(sample_pairs(top, sum_k, self.rng.next_f32()));
-        }
-        top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let (keep, keep_sum) = nucleus_prefix(top, top_p);
-        Ok(sample_pairs(keep, keep_sum, self.rng.next_f32()))
-    }
+fn probabilities(logits: &[f32]) -> impl Iterator<Item = (f32, u32)> + '_ {
+    logits
+        .iter()
+        .enumerate()
+        .map(|(idx, &prob)| (prob, idx as u32))
 }
 
 fn argmax(logits: &[f32]) -> Result<u32, CandleError> {
@@ -485,25 +419,11 @@ fn nucleus_prefix(sorted: &[(f32, u32)], top_p: f32) -> (&[(f32, u32)], f32) {
     (keep, cumsum)
 }
 
-fn sample_linear(probs: &[f32], sum: f32, u: f32) -> u32 {
+fn draw(candidates: impl Iterator<Item = (f32, u32)>, sum: f32, u: f32) -> u32 {
     let mut remaining = u * sum;
-    let mut last_positive = 0_u32;
-    for (idx, &prob) in probs.iter().enumerate() {
-        if prob > 0.0 {
-            last_positive = idx as u32;
-            remaining -= prob;
-            if remaining <= 0.0 {
-                return last_positive;
-            }
-        }
-    }
-    last_positive
-}
-
-fn sample_pairs(candidates: &[(f32, u32)], sum: f32, u: f32) -> u32 {
-    let mut remaining = u * sum;
-    let mut last = candidates.first().map_or(0, |&(_, idx)| idx);
-    for &(prob, idx) in candidates {
+    // Every cutoff retains a positive maximum. Rounding may leave a residue.
+    let mut last = 0;
+    for (prob, idx) in candidates {
         if prob > 0.0 {
             last = idx;
             remaining -= prob;
@@ -653,13 +573,16 @@ fn generate(
     check_cancellation(cancellation)?;
     let mut logits = weights.forward(&input, 0)?;
     let prefill_duration = started.elapsed();
-    let mut sampler = Sampler::new(generation.seed, sampling(&generation));
-    let mut all_tokens = Vec::with_capacity(prompt_ids.len().saturating_add(max_tokens.min(4096)));
-    all_tokens.extend_from_slice(prompt_ids);
     let prompt_tokens = prompt_ids.len();
+    // Only the repeat window can observe prompt IDs after prefill.
+    let mut sampler = Sampler::new(generation);
+    let history = recent_tokens(prompt_ids, sampler.config.repeat_last_n);
+    let history_len = history.len();
+    let mut tokens = Vec::with_capacity(history_len + max_tokens.min(4096));
+    tokens.extend_from_slice(history);
     drop(encoding);
     drop(input);
-    let mut decoder = streaming.then(|| IncrementalTextDecoder::new(&loaded.tokenizer));
+    let mut decoder = streaming.then(|| (loaded.tokenizer.decode_stream(true), String::new()));
     let mut delivery = Duration::ZERO;
     let mut deliver = |fragment: Option<String>| -> Result<(), CandleError> {
         if let Some(text) = fragment.filter(|text| !text.is_empty()) {
@@ -673,19 +596,24 @@ fn generate(
     let mut generated_tokens = 0usize;
     let finish_reason = loop {
         check_cancellation(cancellation)?;
-        let recent = recent_tokens(&all_tokens, generation.repeat_last_n);
-        let token = sampler.sample(&logits, generation.repeat_penalty, recent)?;
+        let token = sampler.sample(&logits, &tokens)?;
         // The nonzero output limit bounds this counter, including EOS.
         generated_tokens += 1;
         time_to_first_token.get_or_insert_with(|| started.elapsed());
         if loaded.profile.stop_tokens.contains(&token) {
             break FinishReason::Eos;
         }
-        let position = all_tokens.len();
-        all_tokens.push(token);
-        let fragment = match &mut decoder {
-            Some(decoder) => decoder.push(token)?,
-            None => None,
+        tokens.push(token);
+        let fragment = if let Some((stream, delivered)) = &mut decoder {
+            let fragment = stream
+                .step(token)
+                .map_err(|error| CandleError::TokenizerDecoding(error.to_string()))?;
+            if let Some(text) = &fragment {
+                delivered.push_str(text);
+            }
+            fragment
+        } else {
+            None
         };
         if generated_tokens == max_tokens {
             deliver(fragment)?;
@@ -694,31 +622,26 @@ fn generate(
         check_cancellation(cancellation)?;
         let next = Tensor::from_slice(&[token], (1, 1), device)
             .map_err(|error| CandleError::Inference(error.to_string()))?;
-        logits = weights.forward(&next, position)?;
+        logits = weights.forward(&next, prompt_tokens + generated_tokens - 1)?;
         deliver(fragment)?;
     };
     check_cancellation(cancellation)?;
-    let generated = all_tokens.get(prompt_tokens..).unwrap_or_default();
-    let text = match decoder {
-        Some(decoder) => {
-            let (text, suffix) = decoder.finish(generated)?;
-            if let Some(suffix) = suffix {
-                deliver(Some(suffix))?;
-                check_cancellation(cancellation)?;
-            }
-            text
-        }
-        None => loaded
-            .tokenizer
-            .decode(generated, true)
-            .map_err(|error| CandleError::TokenizerDecoding(error.to_string()))?,
-    };
+    let generated = tokens.get(history_len..).unwrap_or_default();
+    let (text, suffix) = decode_turn(
+        &loaded.tokenizer,
+        generated,
+        decoder.map(|(_, delivered)| delivered).as_deref(),
+    )?;
+    if suffix.is_some() {
+        deliver(suffix)?;
+        check_cancellation(cancellation)?;
+    }
     let generation_duration = started.elapsed().saturating_sub(delivery);
     Ok(CandleCompletionResponse {
         text,
         prompt_tokens: prompt_tokens as u64,
         generated_tokens: generated_tokens as u64,
-        requested_max_tokens: generation.max_tokens,
+        requested_max_tokens: sampler.config.max_tokens,
         effective_max_tokens: max_tokens as u64,
         finish_reason,
         prefill_duration_ms: duration_millis(prefill_duration),

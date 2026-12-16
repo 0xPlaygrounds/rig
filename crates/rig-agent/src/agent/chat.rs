@@ -1,11 +1,11 @@
 //! Caller-owned exchanges with a completion model or a configured agent.
 
-use std::sync::Arc;
+use std::{ops::ControlFlow, sync::Arc};
 
 use futures::StreamExt;
 use rig_core::{
     DynModel,
-    completion::{CompletionRequest, CompletionResponse, Usage},
+    completion::{CompletionRequest, CompletionResponse, ToolDefinition, Usage},
     error::ProviderError,
     message::{Message, StopReason, turn_failure},
     operation::Completion,
@@ -22,9 +22,13 @@ use super::{
     typed::decode_native,
 };
 use crate::completion::{PromptError, StructuredOutputError};
+use crate::run::{
+    AgentRun, AgentRunStep, ExecCall, ModelTurn, ModelTurnOutcome, PendingToolCall, RunSpec,
+    prepare_request,
+};
 
-/// Direct prompts and explicit tool grants for concrete and erased completion models.
-/// Only [`Self::with_tool`] installs an agent runtime.
+/// Direct prompts and agent configuration for concrete and erased completion models.
+/// [`Self::instruct`] and [`Self::with_tool`] start an agent builder.
 ///
 /// ```no_run
 /// use rig_agent::ModelExt;
@@ -72,12 +76,80 @@ pub trait ModelExt: Into<DynModel<Completion>> {
         }
     }
 
+    /// Drive a run to its next external decision without installing handlers.
+    /// `Continue` returns unanswered calls in emission order. `Break` returns
+    /// the completed receipt. Only a model step sends a request.
+    /// Provider-hosted tools can run during inference. No local tool executes.
+    ///
+    /// Supply the request settings used to start the run. Its saved budgets
+    /// and invalid-call policy apply. Check arguments and permission before
+    /// acting. Answer any subset with [`AgentRun::answer`] and drive again.
+    /// An interrupted request may be reissued as in [`AgentRun::next_step`].
+    /// The preceding model label records the model id, or the provider name if absent.
+    ///
+    /// ```no_run
+    /// use rig_agent::{AgentRun, ModelExt, run::{ExecCall, RunSpec}, tool::ToolResult};
+    /// use std::ops::ControlFlow::{Break, Continue};
+    /// # async fn example(
+    /// #     model: impl ModelExt + Clone,
+    /// #     tools: &[std::sync::Arc<rig_core::completion::ToolDefinition>],
+    /// #     mut review: impl FnMut(&ExecCall) -> ToolResult,
+    /// # ) -> Result<String, rig_agent::completion::PromptError> {
+    /// let spec = RunSpec { max_turns: Some(4), ..RunSpec::new() };
+    /// let mut run = AgentRun::from_spec(&spec, "Schedule a meeting", None);
+    /// loop {
+    ///     match model.drive(&mut run, &spec, tools).await? {
+    ///         Break(reply) => return Ok(reply.output()),
+    ///         Continue(calls) => {
+    ///             for call in calls {
+    ///                 let result = review(&call);
+    ///                 run.answer(call.answer(result))?;
+    ///             }
+    ///         }
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns preparation, provider and run errors. If any pending call
+    /// is malformed after argument normalization, the batch remains available
+    /// through [`AgentRun::next_step`] for individual recovery.
+    fn drive<'a>(
+        &self,
+        run: &'a mut AgentRun,
+        spec: &'a RunSpec,
+        tools: &'a [Arc<ToolDefinition>],
+    ) -> impl Future<Output = Result<ControlFlow<PromptResponse, Vec<ExecCall>>, PromptError>>
+    + WasmCompatSend
+    + 'a
+    where
+        Self: Clone,
+    {
+        drive(self.clone().into(), run, spec, tools)
+    }
+
     /// Start a new transcript. Each prompt sends one logical model request.
     fn chat(self) -> Chat<DynModel<Completion>> {
         Chat {
             destination: self.into(),
             history: Vec::new(),
         }
+    }
+
+    /// Configure an agent with a system prompt. Use [`AgentBuilder::prompt`]
+    /// for one run or [`AgentBuilder::build`] for reuse.
+    ///
+    /// ```no_run
+    /// use rig_agent::ModelExt;
+    /// # async fn example(model: impl ModelExt) -> Result<(), rig_agent::completion::PromptError> {
+    /// let reply = model.instruct("Speak French.").prompt("Hello!").await?;
+    /// println!("{reply}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn instruct(self, preamble: impl Into<String>) -> AgentBuilder {
+        AgentBuilder::new(self).preamble(preamble)
     }
 
     /// Grant a tool and configure an agent. Set [`AgentBuilder::max_turns`] to
@@ -88,6 +160,55 @@ pub trait ModelExt: Into<DynModel<Completion>> {
 }
 
 impl<M: Into<DynModel<Completion>>> ModelExt for M {}
+
+async fn drive(
+    model: DynModel<Completion>,
+    run: &mut AgentRun,
+    spec: &RunSpec,
+    tools: &[Arc<ToolDefinition>],
+) -> Result<ControlFlow<PromptResponse, Vec<ExecCall>>, PromptError> {
+    loop {
+        let (prompt, history, turn) = match run.next_step()? {
+            AgentRunStep::Done(reply) => return Ok(ControlFlow::Break(reply)),
+            AgentRunStep::CallTools { calls } => {
+                return calls
+                    .into_iter()
+                    .map(|call| match call {
+                        PendingToolCall::Execute(call) => Ok::<_, PromptError>(call),
+                        PendingToolCall::Malformed(call) => Err(ProviderError::Response(format!(
+                            "tool `{}` has malformed arguments",
+                            call.name()
+                        ))
+                        .into()),
+                    })
+                    .collect::<Result<_, _>>()
+                    .map(ControlFlow::Continue);
+            }
+            AgentRunStep::CallModel {
+                prompt,
+                history,
+                turn,
+            } => (prompt, history, turn),
+        };
+        let prepared = prepare_request(
+            spec,
+            &model.capabilities().completion,
+            prompt,
+            &history,
+            tools.to_vec(),
+            run.output_tool_name(),
+            None,
+        )?;
+        run.advertise_tools(turn, prepared.request.tools.clone());
+        run.set_previous_model(model.id().unwrap_or_else(|| model.name()).into());
+        let response = model.call(prepared.request).await?;
+        let mut outcome =
+            run.model_response(ModelTurn::from_response(response, prepared.policy))?;
+        while matches!(outcome, ModelTurnOutcome::NeedsResolution(_)) {
+            outcome = run.resolve_unhandled_invalid_tool_call()?;
+        }
+    }
+}
 
 /// A destination and an explicit transcript. Each turn borrows the chat exclusively.
 /// Only a successful result appends messages. Dropping a turn cannot undo external effects.
@@ -286,9 +407,8 @@ impl AgentBuilder {
 }
 
 impl Chat<Agent> {
-    fn start<O>(&self, mut run: AgentBuilder<Running<O>>) -> AgentBuilder<Running<O>> {
-        run.stage.chat_history = Some(self.history.clone());
-        run
+    fn start<O>(&self, run: AgentBuilder<Running<O>>) -> AgentBuilder<Running<O>> {
+        run.shared_history(self.history.clone())
     }
 
     fn text(&mut self, reply: PromptResponse) -> ChatReply<String> {

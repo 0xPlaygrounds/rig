@@ -146,6 +146,12 @@ Rig supports the following LLM providers out of the box:
 The built-in `rig_core::vector_store::in_memory_store::InMemoryVectorStore`
 stores serializable documents without requiring `Eq` or `Default`. Its custom
 ID callbacks accept closures that capture and mutate application state.
+When the same model embeds documents and queries, use
+`batch.in_memory_index(model).await?` for automatic IDs or
+`batch.in_memory_index_with_id(model, |doc| doc.id.clone()).await?` for custom IDs.
+Use `batch.in_memory_tool_index(model).await?` for `ToolSchema` documents so that
+the returned IDs match tool names. For asymmetric encoders, build the store from `batch.embed(document_model).await?`
+and call `store.index(query_model)`.
 
 Backends that can share a query between full and ID-only searches can implement
 `ProjectedIndex`. Select fields with `SearchProjection::WITH_DOCUMENT` and pass

@@ -20,15 +20,6 @@ const MSG_GET_VERSION: u32 = 7;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 
-/// A leaf of the compositor's layout tree.
-pub struct WindowInfo {
-    pub id: i64,
-    app_id: String,
-    name: String,
-    focused: bool,
-    rect: RawRect,
-}
-
 #[derive(Deserialize)]
 struct RawRect {
     x: i32,
@@ -87,14 +78,13 @@ fn roundtrip(socket: &Path, msg_type: u32, payload: &[u8]) -> Result<Vec<u8>, De
         .and_then(|()| stream.write_all(payload))
         .map_err(|e| failed(format!("sway IPC write failed: {e}")))?;
 
-    let mut reply_hdr = [0u8; 14];
     stream
-        .read_exact(&mut reply_hdr)
+        .read_exact(&mut header)
         .map_err(|e| failed(format!("sway IPC header read failed: {e}")))?;
-    if reply_hdr.get(..6) != Some(MAGIC.as_slice()) {
+    let (magic, fields) = header.split_at(MAGIC.len());
+    if magic != MAGIC {
         return Err(failed("sway IPC reply had invalid magic"));
     }
-    let (_, fields) = reply_hdr.split_at(MAGIC.len());
     let [length, kind] = fields.as_chunks::<4>().0 else {
         return Err(failed("short sway IPC header"));
     };
@@ -123,33 +113,31 @@ pub fn ping_version(socket: &Path) -> Result<(), DesktopError> {
     Ok(())
 }
 
-/// Lists open application windows from sway's layout tree.
-pub fn get_windows(socket: &Path) -> Result<Vec<WindowInfo>, DesktopError> {
+fn tree(socket: &Path) -> Result<RawNode, DesktopError> {
     let bytes = roundtrip(socket, MSG_GET_TREE, b"")?;
-    let root: RawNode =
-        serde_json::from_slice(&bytes).map_err(|e| failed(format!("sway get_tree parse: {e}")))?;
-    let mut out = Vec::new();
-    collect_windows(root, &mut out);
-    Ok(out)
+    serde_json::from_slice(&bytes).map_err(|e| failed(format!("sway get_tree parse: {e}")))
 }
 
-fn collect_windows(node: RawNode, out: &mut Vec<WindowInfo>) {
-    let is_leaf_window = matches!(node.node_type.as_str(), "con" | "floating_con")
-        && node.nodes.is_empty()
-        && node.floating_nodes.is_empty()
-        && (node.pid.is_some() || node.app_id.is_some() || node.name.is_some());
-    if is_leaf_window {
-        out.push(WindowInfo {
-            id: node.id,
-            app_id: node.app_id.unwrap_or_default(),
-            name: node.name.unwrap_or_default(),
-            focused: node.focused,
-            rect: node.rect,
-        });
+impl RawNode {
+    fn windows<'a, T>(&'a self, project: fn(&'a Self) -> T, out: &mut Vec<T>) {
+        if matches!(self.node_type.as_str(), "con" | "floating_con")
+            && self.nodes.is_empty()
+            && self.floating_nodes.is_empty()
+            && (self.pid.is_some() || self.app_id.is_some() || self.name.is_some())
+        {
+            out.push(project(self));
+        }
+        for child in self.nodes.iter().chain(&self.floating_nodes) {
+            child.windows(project, out);
+        }
     }
-    for child in node.nodes.into_iter().chain(node.floating_nodes) {
-        collect_windows(child, out);
-    }
+}
+
+/// Lists open application window IDs in layout order.
+pub fn window_ids(socket: &Path) -> Result<Vec<i64>, DesktopError> {
+    let mut ids = Vec::new();
+    tree(socket)?.windows(|w| w.id, &mut ids);
+    Ok(ids)
 }
 
 /// Runs a sway command and verifies every sub-command succeeded.
@@ -175,9 +163,12 @@ pub fn focus_window(socket: &Path, con_id: i64) -> Result<(), DesktopError> {
 }
 
 /// Formats a compact window summary for tool results.
-pub fn format_windows(windows: &[WindowInfo]) -> String {
+pub fn format_windows(socket: &Path) -> Result<String, DesktopError> {
+    let tree = tree(socket)?;
+    let mut windows = Vec::new();
+    tree.windows(|w| w, &mut windows);
     if windows.is_empty() {
-        return "windows: none".to_owned();
+        return Ok("windows: none".to_owned());
     }
     let mut text = format!("windows ({}): ", windows.len());
     for (index, w) in windows.iter().enumerate() {
@@ -185,7 +176,8 @@ pub fn format_windows(windows: &[WindowInfo]) -> String {
             text.push_str("; ");
         }
         let star = if w.focused { " [focused]" } else { "" };
-        let app = if w.app_id.is_empty() { "?" } else { &w.app_id };
+        let app = w.app_id.as_deref().filter(|s| !s.is_empty()).unwrap_or("?");
+        let title = w.name.as_deref().unwrap_or_default();
         let RawRect {
             x,
             y,
@@ -194,9 +186,9 @@ pub fn format_windows(windows: &[WindowInfo]) -> String {
         } = w.rect;
         let _ = write!(
             text,
-            "id={} app={app} title={:?} rect=[{x},{y},{width},{height}]{star}",
-            w.id, w.name
+            "id={} app={app} title={title:?} rect=[{x},{y},{width},{height}]{star}",
+            w.id
         );
     }
-    text
+    Ok(text)
 }

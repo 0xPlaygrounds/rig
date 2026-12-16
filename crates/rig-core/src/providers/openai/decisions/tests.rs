@@ -31,6 +31,26 @@ fn repeated_answer_fields_cannot_change_the_interpretation() {
 }
 
 #[test]
+fn choice_rows_prefer_choice_over_value_before_normalization() {
+    let decode = |kind| {
+        decode_response(json!({"answers": [{
+            "type": kind, "choice": true, "probability": 0.75,
+            "distribution": [
+                {"value": false, "choice": "true", "probability": 0.25},
+                {"choice": true, "value": false, "probability": 0.75}
+            ]
+        }]}))
+    };
+    assert!(decode("choice").is_ok_and(|r| matches!(
+        r.answers.first(),
+        Some(Answer::Choice { distribution: Some(d), .. })
+            if d.get(&ChoiceValue::from("true")) == Some(&0.25)
+                && d.get(&ChoiceValue::from(true)) == Some(&0.75)
+    )));
+    assert!(decode("predicate").is_err_and(|e| e.to_string().contains("duplicate_key")));
+}
+
+#[test]
 fn score_aliases_share_one_integer_domain() {
     for left in ["level", "score", "value"] {
         for right in ["level", "score", "value"] {

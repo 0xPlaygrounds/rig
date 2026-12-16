@@ -116,25 +116,25 @@ fn write(
     };
     let bytes = content.as_bytes();
     let (held, before) = match (seen.text(resolved), seen.hash(resolved)) {
-        (Some((hash, text)), _) => (Some(hash), Some(Previous::of(text.as_bytes().to_vec()))),
+        (Some((hash, text)), _) => (Some(hash), Some(Previous::Read(text.as_bytes().to_vec()))),
         // Seen in part: what it holds is read for the diff.
         (None, Some(hash)) => match workspace.read(resolved, MAX_FILE_BYTES) {
             Err(error) if error.kind() == ErrorKind::NotFound => (None, None),
-            now => (Some(hash), Previous::read(Ok(now.map_err(failed)?))),
+            now => (Some(hash), Some(Previous::read(now.map_err(failed)?))),
         },
         (None, None) => (None, None),
     };
-    match workspace.write_if(resolved, bytes, held.as_ref()) {
-        Ok(None) => Ok(before),
-        Ok(Some(now)) => Err(refused(asked, resolved, &now, held.is_some())),
-        // Gone since it was seen: nothing is lost by writing it anew.
+    let result = workspace.write_if(resolved, bytes, held.as_ref());
+    // Gone since it was seen: nothing is lost by writing it anew.
+    let (result, before) = match result {
         Err(error) if error.kind() == ErrorKind::NotFound && held.is_some() => {
-            match workspace.write_if(resolved, bytes, None).map_err(failed)? {
-                None => Ok(None),
-                Some(now) => Err(refused(asked, resolved, &now, true)),
-            }
+            (workspace.write_if(resolved, bytes, None), None)
         }
-        Err(error) => Err(failed(error)),
+        _ => (result, before),
+    };
+    match result.map_err(failed)? {
+        None => Ok(before),
+        Some(now) => Err(refused(asked, resolved, &now, held.is_some())),
     }
 }
 

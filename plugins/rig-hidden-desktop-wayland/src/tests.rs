@@ -145,6 +145,22 @@ fn typing_4000_unicode_chars_uploads_the_keymap_once_per_65_new_chars() {
 }
 
 #[test]
+fn planning_keeps_used_bindings_even_for_characters_late_in_a_run() {
+    let mut km = KeymapState::new();
+    let (_, first) = km.plan(&['界', '好']);
+    km.mark_uploaded();
+    let (_, next) = km.plan(&['猫', '界']);
+    assert!(km.needs_upload());
+    assert_eq!(next.len(), 2);
+    assert_eq!(next.last(), first.first());
+    assert_eq!(next.first(), first.last());
+    km.mark_uploaded();
+    let (_, reordered) = km.plan(&['界', '猫']);
+    assert_eq!(first, reordered);
+    assert!(!km.needs_upload());
+}
+
+#[test]
 fn a_refused_secret_never_names_its_control_character() {
     let refusal = |secret| {
         KeymapState::validate_text("pa\x1bss", secret)
@@ -200,6 +216,8 @@ fn schema_validation_enforces_contracts_url_safety_and_secret_defaults() {
     assert!(validate_browser_url("https://example.com/a b").is_err());
     assert!(validate_browser_url("https://example.com/ok").is_ok());
     assert!(validate_browser_url("about:blank").is_ok());
+    assert!(validate_browser_url("Https://example.com/ü").is_ok());
+    assert!(validate_browser_url("http:/ü").is_err());
 
     let secret_type = ScreenArgs {
         secret_file: Some("/run/secrets/token".to_owned()),
@@ -371,7 +389,7 @@ fn poll_waits_out_a_sub_millisecond_timeout_and_log_tails_read_only_the_tail() {
 
 #[test]
 fn a_failed_start_leaves_the_slot_reusable_and_uncounted() {
-    let slot = DesktopSlot::new();
+    let slot = DesktopSlot::default();
     assert!(slot.is_active());
     let attempts = AtomicUsize::new(0);
     let fail = |_: [u32; 2]| {
@@ -403,18 +421,18 @@ fn a_failed_start_leaves_the_slot_reusable_and_uncounted() {
     // past `max_desktops = 1`, replaces closed slots with a fresh active slot, and releasing
     // an unstarted slot marks it failed again.
     let mut world = World::new();
-    let failed_a = Arc::new(DesktopSlot::new());
+    let failed_a = Arc::new(DesktopSlot::default());
     let _ = failed_a.get_or_start(None, [1280, 800], fail);
-    let failed_b = Arc::new(DesktopSlot::new());
+    let failed_b = Arc::new(DesktopSlot::default());
     let _ = failed_b.get_or_start(None, [1280, 800], fail);
-    let closed_c = Arc::new(DesktopSlot::new());
+    let closed_c = Arc::new(DesktopSlot::default());
     assert!(closed_c.close().is_ok());
-    let agent_a = world.spawn(LiveDesktop(failed_a.clone())).id();
-    let agent_b = world.spawn(LiveDesktop(failed_b.clone())).id();
-    let agent_c = world.spawn(LiveDesktop(closed_c.clone())).id();
+    let agent_a = world.spawn(LiveDesktop(failed_a)).id();
+    let agent_b = world.spawn(LiveDesktop(failed_b)).id();
+    let agent_c = world.spawn(LiveDesktop(closed_c)).id();
 
     #[derive(Resource, Default)]
-    struct SlotCheck(Vec<Result<bool, String>>);
+    struct SlotCheck(Vec<Result<bool, String>>, Option<crate::plugin::StartGuard>);
     world.insert_resource(SlotCheck::default());
     let mut sched = Schedule::default();
     sched.add_systems(
@@ -424,15 +442,26 @@ fn a_failed_start_leaves_the_slot_reusable_and_uncounted() {
                 size: None,
             };
             let first = crate::plugin::slot_for(&launch, agent_a, 1, &desktops, &mut commands);
-            out.0.push(first.map(|(_, r)| r).map_err(|e| e.to_string()));
+            out.0.push(
+                first
+                    .as_ref()
+                    .map(|g| g.reserved)
+                    .map_err(|e| e.to_string()),
+            );
             // While `agent_a`'s retried slot is synchronously reserved, `agent_b` must hit cap.
             let second = crate::plugin::slot_for(&launch, agent_b, 1, &desktops, &mut commands);
             out.0
-                .push(second.map(|(_, r)| r).map_err(|e| e.to_string()));
+                .push(second.map(|g| g.reserved).map_err(|e| e.to_string()));
             // Releasing `agent_a` (simulating cancelled unpolled task) frees capacity for `agent_c`.
-            failed_a.mark_failed_if_unstarted();
+            drop(first);
             let third = crate::plugin::slot_for(&launch, agent_c, 1, &desktops, &mut commands);
-            out.0.push(third.map(|(_, r)| r).map_err(|e| e.to_string()));
+            out.0.push(
+                third
+                    .as_ref()
+                    .map(|g| g.reserved)
+                    .map_err(|e| e.to_string()),
+            );
+            out.1 = third.ok();
         },
     );
     sched.run(&mut world);
@@ -450,6 +479,12 @@ fn a_failed_start_leaves_the_slot_reusable_and_uncounted() {
             .get::<LiveDesktop>(agent_c)
             .is_some_and(|live| live.0.is_active() && !live.0.is_closed()),
         "closed slot must be replaced with a fresh active slot"
+    );
+    drop(world.resource_mut::<SlotCheck>().1.take());
+    assert!(
+        world
+            .get::<LiveDesktop>(agent_c)
+            .is_some_and(|live| !live.0.is_active())
     );
 
     // Partial copy cleanup removes read-only `0555` subtrees without leaving state behind.
@@ -479,12 +514,20 @@ fn sway_ipc_refuses_malformed_replies() {
         out
     };
     let failure = br#"[{"success":false,"error":"nope"}]"#;
+    let tree = br#"{
+        "id":0,"type":"root","rect":{"x":0,"y":0,"width":100,"height":80},
+        "nodes":[{"id":2,"type":"con","pid":1,"rect":{"x":0,"y":1,"width":50,"height":20}}],
+        "floating_nodes":[{"id":1,"type":"floating_con","app_id":"demo","name":"app","focused":true,
+            "rect":{"x":-1,"y":2,"width":10,"height":8}}]
+    }"#;
     let replies = vec![
         frame(b"i3-ipX", 7, 2, b"{}"),
         frame(b"i3-ipc", 4, 2, b"{}"),
         frame(b"i3-ipc", 7, 8 * 1024 * 1024 + 1, b""),
         frame(b"i3-ipc", 7, 2, b"{}"),
         frame(b"i3-ipc", 0, failure.len() as u32, failure),
+        frame(b"i3-ipc", 4, tree.len() as u32, tree),
+        frame(b"i3-ipc", 4, tree.len() as u32, tree),
     ];
     let server = std::thread::spawn(move || {
         for reply in replies {
@@ -512,6 +555,10 @@ fn sway_ipc_refuses_malformed_replies() {
     assert!(sway_ipc::ping_version(&sock).is_ok());
     let refused = error(sway_ipc::run_command(&sock, "exit")).unwrap_or_default();
     assert_eq!(refused, "nope");
+    assert_eq!(sway_ipc::window_ids(&sock).ok(), Some(vec![2, 1]));
+    let summary = sway_ipc::format_windows(&sock).unwrap_or_default();
+    assert!(summary.starts_with(r#"windows (2): id=2 app=? title="" rect=[0,1,50,20]; "#));
+    assert!(summary.ends_with(r#"id=1 app=demo title="app" rect=[-1,2,10,8] [focused]"#));
     assert!(server.join().is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -891,8 +938,8 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
     let state_dir = session.state_dir().to_path_buf();
     let capture_file = state_dir.join("typed.txt");
 
-    let launch_msg = session.launch_argv(
-        &[
+    let launch_msg = session.launch(
+        crate::schema::Program::Argv(vec![
             "foot".to_owned(),
             "sh".to_owned(),
             "-c".to_owned(),
@@ -900,7 +947,7 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
                 "IFS= read -r line; printf '%s' \"$line\" > '{}'; sleep 2",
                 capture_file.display()
             ),
-        ],
+        ]),
         &cancel,
     );
     assert!(
@@ -909,7 +956,7 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
             .is_ok_and(|msg| msg.contains("window appeared")),
         "{launch_msg:?}"
     );
-    let windows = sway_ipc::get_windows(session.swaysock());
+    let windows = sway_ipc::window_ids(session.swaysock());
     assert!(windows.as_ref().is_ok_and(|w| !w.is_empty()));
 
     let shot = session.engine(&cancel, |e, _| e.screenshot(None));

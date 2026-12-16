@@ -17,6 +17,8 @@
 
 #[cfg(feature = "tui")]
 mod overview;
+#[cfg(test)]
+mod tests;
 
 use super::show;
 use crate::subagents::{Awaiting, Awaits, Lifecycle, MESSAGE, Peers, Report, TASK, WAIT};
@@ -25,6 +27,7 @@ use rig_core::completion::Message;
 use rig_ecs::prelude::*;
 use rig_harness::pick::{PickItem, Picked, Picker};
 use rig_harness::prelude::CurrentAgentSystems;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
@@ -156,8 +159,8 @@ struct Node {
 struct Edge {
     from: Entity,
     to: Entity,
-    relation: String,
-    source: String,
+    relation: Cow<'static, str>,
+    source: Cow<'static, str>,
 }
 
 impl Graph {
@@ -165,8 +168,8 @@ impl Graph {
         &mut self,
         from: Entity,
         to: Entity,
-        relation: impl Into<String>,
-        source: impl Into<String>,
+        relation: impl Into<Cow<'static, str>>,
+        source: impl Into<Cow<'static, str>>,
     ) {
         self.edges.push(Edge {
             from,
@@ -369,7 +372,7 @@ enum Row {
     Open(Entity, String),
     History(Option<Entity>),
     Node(Entity),
-    Follow(Entity, String, String),
+    Follow(Entity, String, Cow<'static, str>),
     Past(Reverse<u64>, Entity, Reverse<u64>),
 }
 
@@ -430,8 +433,8 @@ impl Sources<'_, '_> {
         let Graph { nodes, edges } = self.graph();
         let label = |id: Entity| {
             nodes.get(&id).map_or_else(
-                || std::borrow::Cow::Owned(format!("unavailable {id}")),
-                |node| std::borrow::Cow::Borrowed(node.label.as_str()),
+                || Cow::Owned(format!("unavailable {id}")),
+                |node| Cow::Borrowed(node.label.as_str()),
             )
         };
         if page == Page::Links {

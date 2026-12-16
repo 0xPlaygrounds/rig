@@ -71,6 +71,8 @@ struct Row {
     name: String,
     /// Whether its own choice in settings.toml is on.
     on: bool,
+    /// Whether the settings enable it, ignoring dependencies loaded at runtime.
+    enabled: bool,
     /// Whether rig's defaults turn it on here: an extra always.
     default: bool,
     /// The `target_os` values it builds on, when this is none of them.
@@ -154,11 +156,17 @@ impl Tree {
         }
     }
 
-    fn rows(&self) -> impl Iterator<Item = &Row> {
-        self.nodes.iter().filter_map(|(node, _)| match node {
-            Node::Plugin(row) => Some(row),
-            _ => None,
-        })
+    /// In tree order, optionally only under one branch. Its subtree ends
+    /// at the first parent outside it, including the next root.
+    fn rows(&self, branch: Option<usize>) -> impl Iterator<Item = &Row> {
+        self.nodes
+            .iter()
+            .skip(branch.map_or(0, |at| at + 1))
+            .take_while(move |(_, parent)| *parent >= branch)
+            .filter_map(|(node, _)| match node {
+                Node::Plugin(row) => Some(row),
+                _ => None,
+            })
     }
 
     /// Each plugin's own choice, each branch out of `[plugins] off`.
@@ -243,11 +251,7 @@ impl Tree {
                               another plugin can still turn one on.";
         const KEEPS: &str = "Enter turns it off, into [plugins] off, and each plugin keeps its \
                              own choice for when it is back on.";
-        let held: Vec<&str> = self
-            .rows()
-            .filter(|row| config::holds(name, &row.krate, &row.plugin))
-            .map(|row| row.name.as_str())
-            .collect();
+        let held: Vec<_> = self.rows(Some(node)).map(|row| row.name.as_str()).collect();
         let parents: Vec<_> = self.nodes.iter().map(|(_, parent)| *parent).collect();
         let ticked: Vec<usize> = (on.iter().enumerate())
             .filter_map(|(at, on)| on.then_some(at))
@@ -492,10 +496,14 @@ fn plugins(
         return;
     }
     if !interactive {
-        let names = tree.rows().map(|row| row.name.len()).max().unwrap_or(0);
-        let paths = tree.rows().map(|row| row.plugin.len()).max().unwrap_or(0);
+        let names = tree.rows(None).map(|row| row.name.len()).max().unwrap_or(0);
+        let paths = tree
+            .rows(None)
+            .map(|row| row.plugin.len())
+            .max()
+            .unwrap_or(0);
         let lines: Vec<String> = tree
-            .rows()
+            .rows(None)
             .map(|row| {
                 format!(
                     "{:<names$}  {:<paths$}  {}",
@@ -563,13 +571,14 @@ fn annotate(picker: &mut Picker, tree: &Tree, on: &[bool]) {
             format!("{keys} {changes} changes: leaving asks whether to reload now or later.")
         }
     };
-    for (item, ((node, parent), &now)) in picker.items.iter_mut().zip(tree.nodes.iter().zip(on)) {
+    let nodes = picker.items.iter_mut().zip(tree.nodes.iter().zip(on));
+    for (at, (item, ((node, parent), &now))) in nodes.enumerate() {
         item.detail = Some(match node {
             Node::Parts => parts_detail(tree, on),
             Node::Part(_) if now && ticked(on, *parent) => "shown".to_owned(),
             Node::Part(_) => "hidden".to_owned(),
-            Node::Branch(name) => branch_detail(tree, name, (tree.on(node), now), &trial),
-            Node::Plugin(row) => detail(tree, row, now, &trial),
+            Node::Branch(_) => branch_detail(tree, at, (tree.on(node), now), &trial),
+            Node::Plugin(row) => detail(row, now, &trial),
         });
     }
 }
@@ -671,46 +680,44 @@ fn parts_detail(tree: &Tree, on: &[bool]) -> String {
     }
 }
 
-/// What the list shows beside the branch `name`, on in settings.toml or
+/// What the list shows beside the branch at `at`, on in settings.toml or
 /// not and ticked or not (`was`, `now`) as `trial` tries.
-fn branch_detail(tree: &Tree, name: &str, (was, now): (bool, bool), trial: &Trial) -> String {
+fn branch_detail(tree: &Tree, at: usize, (was, now): (bool, bool), trial: &Trial) -> String {
     match (was, now) {
         (true, false) => "- off".to_owned(),
         (false, true) => "+ on".to_owned(),
         (false, false) => "off ([plugins] off)".to_owned(),
         (true, true) => {
             let plugins = trial.after().unwrap_or(&tree.before);
-            let held = tree.before.held(name);
-            let on = held.iter().filter(|plugin| runs(plugins, plugin)).count();
-            format!("{on} of {} on", held.len())
+            let (on, count) = tree.rows(Some(at)).fold((0, 0usize), |(on, count), row| {
+                (on + usize::from(runs(plugins, &row.plugin)), count + 1)
+            });
+            format!("{on} of {count} on")
         }
     }
 }
 
 /// What the list shows beside `row`, ticked or not (`now`), as `trial`
 /// tries: its state, or how the ticks change it.
-fn detail(tree: &Tree, row: &Row, now: bool, trial: &Trial) -> String {
+fn detail(row: &Row, now: bool, trial: &Trial) -> String {
     if let Some(targets) = row.unbuilt.filter(|_| now && !row.on) {
         return format!("+ on, but it builds on {} only", targets.join("/"));
     }
     let Some(after) = trial.after() else {
         return row.state.clone();
     };
-    let plugin = row.plugin.as_str();
-    let (was, will) = (runs(&tree.before, plugin), runs(after, plugin));
-    let branch = after.off_with(plugin);
-    let moved = branch != tree.before.off_with(plugin);
-    let what = (row.essential.filter(|_| was && !will))
+    let will = runs(after, &row.plugin);
+    let what = (row.essential.filter(|_| row.enabled && !will))
         .map(|what| format!(", takes away {what}"))
         .unwrap_or_default();
-    match (row.on, now, branch) {
-        (true, false, _) => format!("- off{what}"),
-        (false, true, Some(branch)) if !will => {
-            format!("+ on, still off with its branch {branch}")
-        }
-        (false, true, _) => "+ on".to_owned(),
-        // The branch is the row above, or the preview names it.
-        _ if was != will && moved => {
+    match (row.on, now) {
+        (true, false) => format!("- off{what}"),
+        (false, true) => match after.off_with(&row.plugin) {
+            Some(branch) => format!("+ on, still off with its branch {branch}"),
+            None => "+ on".to_owned(),
+        },
+        // With the own choice unchanged, only a branch can change the result.
+        _ if row.enabled != will => {
             let word = if will { "+ on" } else { "- off" };
             format!("{word} with its branch{what}")
         }
@@ -740,7 +747,8 @@ fn rows(chosen: &Plugins, running: &[(&str, Option<&str>)]) -> Vec<Row> {
         let found = running.iter().find(|(runs, _)| *runs == plugin);
         let runs = found.is_some();
         let by = found.and_then(|(_, by)| *by);
-        let runs_on = on && branch_off.is_none() || by.is_some();
+        let enabled = on && branch_off.is_none();
+        let runs_on = enabled || by.is_some();
         let essential = builtin.and_then(|it| it.essential);
         let unbuilt = builtin.filter(|it| !it.available()).map(|it| it.targets);
         let word = |on: bool| if on { "on" } else { "off" };
@@ -808,6 +816,7 @@ fn rows(chosen: &Plugins, running: &[(&str, Option<&str>)]) -> Vec<Row> {
             krate: krate.to_owned(),
             name,
             on,
+            enabled,
             default: builtin.is_none_or(|it| it.on && it.available()),
             unbuilt,
             state,
@@ -983,18 +992,19 @@ fn mark(
     for (entity, list, shown, ticked) in &lists {
         let on = ticks(list.tree.nodes.len(), &ticked.0);
         #[cfg(feature = "tui")]
-        {
+        let on = {
             status.apply(home.as_deref(), list, &on, &mut notices);
             // A branch switch leaves its parts' own ticks behind: the list
             // opens again with each part ticked as shown.
-            let running = status.as_running(&list.tree, &on);
-            if running != on {
+            let mut running = on;
+            if status.reset(&list.tree, &mut running) {
                 let at = highlights.get(entity).map_or(shown.selected, |h| h.0);
                 commands.entity(entity).try_despawn();
                 open_list(&mut commands, list.clone(), &running, at);
                 continue;
             }
-        }
+            running
+        };
         let mut picker = shown.clone();
         annotate(&mut picker, &list.tree, &on);
         if picker != *shown {
@@ -1053,7 +1063,7 @@ fn turned_lines(tree: &Tree, trial: &Trial, verb: &str, sep: &str) -> Vec<String
             if on != want {
                 continue;
             }
-            let Some(row) = tree.rows().find(|row| row.plugin == name) else {
+            let Some(row) = tree.rows(None).find(|row| row.plugin == name) else {
                 branches.push(name);
                 continue;
             };
@@ -1080,29 +1090,17 @@ fn turned_lines(tree: &Tree, trial: &Trial, verb: &str, sep: &str) -> Vec<String
     lines
 }
 
-/// What `trial` takes away beyond the changes themselves, in `tree` with
-/// `on` ticked: the plugins that go off or come on with a branch, the
-/// essentials that go with every command that brings each back, and the
-/// plugins ticked on that do not build here.
-fn sum(tree: &Tree, on: &[bool], trial: &Trial, after: &Plugins) -> Vec<String> {
-    let own = tree
-        .nodes
-        .iter()
-        .zip(on)
-        .filter_map(|((node, _), &now)| match node {
-            Node::Plugin(row) => Some((row, now)),
-            _ => None,
-        });
+/// What `trial` takes away beyond the changes themselves: the plugins
+/// switched by a branch, every command that brings each essential back,
+/// and the plugins ticked on that do not build here.
+fn sum(tree: &Tree, trial: &Trial, after: &Plugins) -> Vec<String> {
     let mut lines = Vec::new();
     for (word, gone) in [("off", true), ("on", false)] {
-        let branched: Vec<&str> = own
-            .clone()
-            .filter(|(row, now)| row.on == *now)
-            .filter(|(row, _)| {
-                let (was, will) = (runs(&tree.before, &row.plugin), runs(after, &row.plugin));
-                was != will && was == gone
-            })
-            .map(|(row, _)| row.name.as_str())
+        let branched: Vec<_> = tree
+            .rows(None)
+            .filter(|row| row.enabled == gone && runs(after, &row.plugin) != gone)
+            .filter(|row| row.on && after.own.contains(&row.plugin))
+            .map(|row| row.name.as_str())
             .collect();
         if !branched.is_empty() {
             lines.push(format!(
@@ -1111,10 +1109,9 @@ fn sum(tree: &Tree, on: &[bool], trial: &Trial, after: &Plugins) -> Vec<String> 
             ));
         }
     }
-    for (row, _) in own {
+    for row in tree.rows(None).filter(|row| row.enabled) {
         let plugin = row.plugin.as_str();
-        let gone = runs(&tree.before, plugin) && !runs(after, plugin);
-        if let Some(what) = row.essential.filter(|_| gone) {
+        if let Some(what) = row.essential.filter(|_| !runs(after, plugin)) {
             // Every branch that holds it, and its own choice when that is off.
             let own = after.own.iter().any(|on| on == plugin);
             let back: Vec<String> = (after.off.iter())
@@ -1165,7 +1162,7 @@ fn ask(
             &[Leave::Edit, Leave::Discard]
         }
         Ok(after) => {
-            lines.extend(sum(tree, &on, &trial, after));
+            lines.extend(sum(tree, &trial, after));
             let blocked = if !slash.iter().any(|name| name.as_str() == "/reload") {
                 Some(
                     "Reloading now needs the Reload plugin, which is off; the changes apply when \

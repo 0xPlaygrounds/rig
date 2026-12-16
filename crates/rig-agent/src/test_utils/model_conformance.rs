@@ -1397,13 +1397,7 @@ where
             let Some(response) = event.completion() else {
                 return OutcomeAction::proceed();
             };
-            *crate::lock(&self.0) = Some(ModelTurn::new(
-                response.head(),
-                response.choice.clone(),
-                response.usage,
-                TurnPolicy::default(),
-                response.raw.clone(),
-            ));
+            *crate::lock(&self.0) = Some(ModelTurn::from_policy(response, TurnPolicy::default()));
             OutcomeAction::stop("captured conformance model turn")
         }
     }
@@ -1448,13 +1442,7 @@ where
     };
     let policy = TurnPolicy::new(executable, Some(only_sum), None)
         .map_err(|error| ScenarioError::contract(SCENARIO, error.to_string()))?;
-    let turn = ModelTurn::new(
-        response.head,
-        response.choice,
-        response.usage,
-        policy,
-        response.raw,
-    );
+    let turn = ModelTurn { policy, ..response };
 
     let mut fail = restricted_recovery_run(PROMPT, turn.clone(), 0)?;
     let error = match fail.resolve_invalid_tool_call(InvalidToolCallAction::fail()) {

@@ -6,7 +6,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rig_core::tool::{FileChange, content_hash};
+use rig_core::tool::FileChange;
 
 use crate::fs::Previous;
 use crate::process::{Launcher, Process, Spawn};
@@ -92,18 +92,10 @@ impl Overlay {
                     Ok(Stat::File { .. }) => self.inner.previous(&path),
                     _ => None,
                 };
-                let unchanged = |before: &Previous, after: &[u8]| {
-                    let hash = before.state.as_ref().and_then(|it| it.hash.as_ref());
-                    hash.is_some_and(|hash| *hash == content_hash(after))
-                };
-                match (&before, &after) {
+                match (&before, after.as_deref()) {
                     (None, None) => None,
-                    (Some(before), Some(after)) if unchanged(before, after) => None,
-                    _ => Some(Previous::change(
-                        before,
-                        &path.to_string_lossy(),
-                        after.as_deref(),
-                    )),
+                    (Some(Previous::Read(bytes)), Some(now)) if bytes == now => None,
+                    (_, after) => Some(Previous::change(before, &path.to_string_lossy(), after)),
                 }
             })
             .collect()
@@ -227,30 +219,28 @@ impl Workspace for Overlay {
     /// then the files created here that `listing` keeps by their names
     /// ([`Listing::keeps`]; ignore files are not read for them).
     fn files(&self, root: &Path, glob: Option<&str>, listing: Listing) -> io::Result<Listed> {
-        let Listed {
-            files: listed,
-            failed,
-        } = self.inner.files(root, glob, listing)?;
+        let mut listed = self.inner.files(root, glob, listing)?;
         let matcher = glob.map(|glob| globbed(root, glob)).transpose()?;
         let kept = self.kept().clone();
-        let removed = |path: &PathBuf| {
-            kept.iter()
+        listed.files.retain(|path| {
+            !kept
+                .iter()
                 .any(|(kept, bytes)| kept == path && bytes.is_none())
-        };
-        let created = kept.iter().filter_map(|(path, bytes)| {
-            let visible = listing.keeps(path.strip_prefix(root).ok()?, false);
-            let matches = matcher
-                .as_ref()
-                .is_none_or(|matcher| matcher.matched(path, false).is_whitelist());
-            (bytes.is_some() && visible && matches && !listed.contains(path)).then(|| path.clone())
         });
-        let mut files: Vec<PathBuf> = listed
-            .iter()
-            .filter(|path| !removed(path))
-            .cloned()
-            .collect();
-        files.extend(created);
-        Ok(Listed { files, failed })
+        let original = listed.files.len();
+        for (path, bytes) in kept {
+            if bytes.is_some()
+                && let Ok(below) = path.strip_prefix(root)
+                && listing.keeps(below, false)
+                && matcher
+                    .as_ref()
+                    .is_none_or(|matcher| matcher.matched(&path, false).is_whitelist())
+                && !listed.files.split_at(original).0.contains(&path)
+            {
+                listed.files.push(path);
+            }
+        }
+        Ok(listed)
     }
 
     fn spawn(

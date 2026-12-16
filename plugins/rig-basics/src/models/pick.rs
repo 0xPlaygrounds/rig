@@ -57,12 +57,15 @@ pub(super) struct ModelList;
 /// The [`ModelItem`]s, then the catalog's models that can be used, after
 /// the agent's `current` model when it is not one of them, such as one
 /// whose key is gone; the current one says so. Returns the lines and the
-/// one to select at first.
-fn model_items(
+/// one to select at first, or tells the agent why there is no choice.
+pub(super) fn model_items(
     models: &Models,
     contributed: &Query<&ModelItem>,
-    current: Option<&ModelChoice>,
-) -> (Vec<PickItem>, usize) {
+    agent: Option<Entity>,
+    chosen: &Query<&ModelChoice>,
+    notices: &mut MessageWriter<Notice>,
+) -> Option<(Vec<PickItem>, usize)> {
+    let current = agent.and_then(|agent| chosen.get(agent).ok());
     let contributed = contributions(contributed.iter())
         .into_iter()
         .map(|item| PickItem::new(item.label.clone(), item.command.clone()));
@@ -75,36 +78,17 @@ fn model_items(
     });
     let current = current.map(|current| format!("model {}", current.0));
     let mut items: Vec<PickItem> = contributed.chain(listed).collect();
-    let at = items
-        .iter()
-        .position(|item| Some(&item.command) == current.as_ref());
+    if items.is_empty() {
+        if let Some(agent) = agent {
+            notices.write(Notice::error(agent, nothing_usable(models)));
+        }
+        return None;
+    }
+    let at = current.and_then(|command| items.iter().position(|item| item.command == command));
     if let Some(item) = at.and_then(|at| items.get_mut(at)) {
         item.detail = Some("current".to_owned());
     }
-    (items, at.unwrap_or(0))
-}
-
-/// Lets the user pick one of the [`model_items`], selecting the agent's
-/// `current` model at first; with none, says how to make one usable.
-pub(super) fn pick_model(
-    agent: Entity,
-    (models, contributed, current): (&Models, &Query<&ModelItem>, Option<&ModelChoice>),
-    notices: &mut MessageWriter<Notice>,
-    commands: &mut Commands,
-) {
-    let (items, selected) = model_items(models, contributed, current);
-    if items.is_empty() {
-        notices.write(Notice::error(agent, nothing_usable(models)));
-        return;
-    }
-    commands.spawn((
-        Picker {
-            items,
-            selected,
-            ..Picker::new("Model").for_agent(agent)
-        },
-        ModelList,
-    ));
+    Some((items, at.unwrap_or(0)))
 }
 
 /// Why no model can be used, when an unreadable saved key file or a
@@ -166,14 +150,13 @@ pub(super) fn relist(
         return;
     }
     for (list, mut picker) in &mut lists {
-        let current = picker.agent.and_then(|agent| chosen.get(agent).ok());
-        let (items, selected) = model_items(&models, &contributed, current);
-        if items.is_empty() {
+        let Some((items, selected)) =
+            model_items(&models, &contributed, picker.agent, &chosen, &mut notices)
+        else {
             commands.entity(list).despawn();
-            if let Some(agent) = picker.agent {
-                notices.write(Notice::error(agent, nothing_usable(&models)));
-            }
-        } else if picker.items != items {
+            continue;
+        };
+        if picker.items != items {
             // Read only by a picker not shown yet, such as one queued behind
             // another; a shown one keeps its own selection.
             picker.items = items;

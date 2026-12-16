@@ -3,7 +3,7 @@
 use convert_case::{Case, Casing};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
-use syn::{Attribute, Expr, ExprLit, GenericArgument, Lit, Meta, PathArguments, ReturnType, Type};
+use syn::{Attribute, GenericArgument, Meta, PathArguments, ReturnType, Type};
 
 use crate::resolve::{CrateRefs, crate_attr_string};
 use crate::tool::args::MacroArgs;
@@ -15,10 +15,7 @@ fn extract_doc_comment(attrs: &[Attribute]) -> Option<String> {
     for attr in attrs {
         if attr.path().is_ident("doc")
             && let Meta::NameValue(nv) = &attr.meta
-            && let Expr::Lit(ExprLit {
-                lit: Lit::Str(line),
-                ..
-            }) = &nv.value
+            && let Some(line) = crate::string_literal(&nv.value)
         {
             let line = line.value();
             text.push_str(line.strip_prefix(' ').unwrap_or(&line));
@@ -146,13 +143,12 @@ pub(crate) fn expand_rig_tool(
             let ty = &pat_type.ty;
             let optional = is_option_type(ty);
             model_params.push((ident, optional));
-            let name = ident.to_string();
-            let field_doc_attr = if let Some(explicit) = args.description_for(&name) {
+            let field_doc_attr = if let Some(explicit) = args.description_for(ident) {
                 quote! { #[schemars(description = #explicit)] }
             } else if let Some(doc) = extract_doc_comment(&pat_type.attrs) {
                 quote! { #[doc = #doc] }
             } else {
-                let default_desc = format!("Parameter {name}");
+                let default_desc = format!("Parameter {ident}");
                 quote! { #[schemars(description = #default_desc)] }
             };
 

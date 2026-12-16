@@ -68,6 +68,38 @@ fn tool_history_diagnostics_keep_their_order_and_tiers_their_names() {
 }
 
 #[test]
+fn only_clearing_both_reasoning_fields_clears_the_whole_object() {
+    use Patch::{Clear, Keep, Set};
+
+    for (reasoning, reasoning_summary, expected) in [
+        (Keep, Keep, None),
+        (Clear, Clear, Some(Value::Null)),
+        (Keep, Clear, Some(json!({"summary": null}))),
+        (
+            Set(Reasoning::Off),
+            Clear,
+            Some(json!({"effort": "none", "summary": null})),
+        ),
+        (
+            Clear,
+            Set("auto".to_owned()),
+            Some(json!({"effort": null, "summary": "auto"})),
+        ),
+    ] {
+        let patch = SessionPatch {
+            reasoning,
+            reasoning_summary,
+            ..Default::default()
+        };
+        let encoded = encode_session_patch(&patch);
+        assert!(
+            matches!(encoded, Ok(ref body) if body.pointer("/delegation/reasoning") == expected.as_ref()),
+            "{patch:?}: {encoded:?}"
+        );
+    }
+}
+
+#[test]
 fn decision_wins_over_response_and_other_inner_kinds_are_ignored() {
     let both = |kind: &str| {
         let decision = json!({"model": "d", "answers": []});
@@ -89,7 +121,7 @@ fn decision_wins_over_response_and_other_inner_kinds_are_ignored() {
     ] {
         let model = match decode_decision_frame("decision.event", &frame.to_string(), 0, |_| None) {
             DecodedDecision::Completed { decision, .. } => decision.model,
-            DecodedDecision::Failed { message, .. } => Some(format!("failed: {message}")),
+            DecodedDecision::Failed { error, .. } => Some(format!("failed: {}", error.message)),
             DecodedDecision::Ignore => Some("ignored".into()),
         };
         assert_eq!(model.as_deref(), Some(expected), "{frame}");
@@ -107,8 +139,8 @@ fn duplicate_checks_follow_the_selected_decision_route() {
         "event":{"type":"unknown","type":"decision.completed","answers":[],"answers":[]}}"#;
     assert!(
         matches!(decode_decision_frame("decision.failed", failed, 0, |_| None),
-        DecodedDecision::Failed { id, code: Some(code), message, .. }
-        if id.delegation.as_deref() == Some("a") && code == "blocked" && message == "denied")
+        DecodedDecision::Failed { id, error }
+        if id.delegation.as_deref() == Some("a") && error.code.as_deref() == Some("blocked") && error.message == "denied")
     );
     let done = r#"{"source":{"type":"input","type":"output"},"answers":[]}"#;
     assert!(matches!(

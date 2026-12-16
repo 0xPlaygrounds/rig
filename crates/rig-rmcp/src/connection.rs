@@ -59,12 +59,8 @@ impl McpConnection {
     pub fn new<S: Service<RoleClient>>(service: RunningService<RoleClient, S>) -> Self {
         let peer = service.peer().clone();
         let cancel = Mutex::new(Some(service.cancellation_token()));
-        let service = async move {
-            // A connection that ends on its own is already logged by rmcp.
-            let _ = service.waiting().await;
-        }
-        .boxed()
-        .shared();
+        // A connection that ends on its own is already logged by rmcp.
+        let service = service.waiting().map(drop).boxed().shared();
         Self(Arc::new(Inner {
             peer,
             service,
@@ -236,7 +232,7 @@ impl McpResourceContext {
             if contents.len() >= samples {
                 break;
             }
-            let read = self
+            let mut read = self
                 .connection
                 .read_resource(uri.as_str())
                 .await
@@ -246,17 +242,17 @@ impl McpResourceContext {
                         format!("failed to read MCP resource `{uri}`: {error}"),
                     )
                 })?;
+            read.truncate(samples - contents.len());
             contents.extend(read);
         }
-        contents.truncate(samples);
         Ok(contents)
     }
 }
 
-fn resource_uri(contents: &ResourceContents) -> String {
+fn resource_uri(contents: ResourceContents) -> String {
     match contents {
         ResourceContents::TextResourceContents { uri, .. }
-        | ResourceContents::BlobResourceContents { uri, .. } => uri.clone(),
+        | ResourceContents::BlobResourceContents { uri, .. } => uri,
         _ => String::new(),
     }
 }
@@ -271,18 +267,15 @@ impl Serve for McpResourceContext {
     }
 
     async fn serve(&self, kind: EffectKind, _dispatch: Dispatch) -> Reply {
-        let query = match kind {
-            EffectKind::Retrieve { query } => query,
-            other => {
-                return Reply::Outcome(Err(ErrorReport::new(
-                    ErrorKind::HandlerUnavailable,
-                    format!(
-                        "a {} handler cannot serve a `{}` effect",
-                        EffectFamily::Retrieve,
-                        other.name()
-                    ),
-                )));
-            }
+        let EffectKind::Retrieve { query } = kind else {
+            return Reply::Outcome(Err(ErrorReport::new(
+                ErrorKind::HandlerUnavailable,
+                format!(
+                    "a {} handler cannot serve a `{}` effect",
+                    EffectFamily::Retrieve,
+                    kind.name()
+                ),
+            )));
         };
         let (RetrieveQuery::TopN { req } | RetrieveQuery::TopNIds { req }) = &query;
         let samples = usize::try_from(req.samples()).unwrap_or(usize::MAX);
@@ -290,9 +283,9 @@ impl Serve for McpResourceContext {
             let documents = match query {
                 RetrieveQuery::TopN { .. } => RetrievedDocuments::Scored(
                     contents
-                        .iter()
+                        .into_iter()
                         .map(|contents| {
-                            serde_json::to_value(contents)
+                            serde_json::to_value(&contents)
                                 .map(|document| (1.0, resource_uri(contents), document))
                         })
                         .collect::<Result<_, _>>()
@@ -300,7 +293,7 @@ impl Serve for McpResourceContext {
                 ),
                 RetrieveQuery::TopNIds { .. } => RetrievedDocuments::Ids(
                     contents
-                        .iter()
+                        .into_iter()
                         .map(|contents| (1.0, resource_uri(contents)))
                         .collect(),
                 ),

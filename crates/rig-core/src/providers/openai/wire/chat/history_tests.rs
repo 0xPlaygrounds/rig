@@ -445,6 +445,43 @@ fn a_mistyped_part_never_fails_a_reply() {
     assert_eq!(call.function.arguments_value(), json!({"x": 1}));
 }
 
+#[test]
+fn the_native_moves_out_of_the_primary_choice_without_editing_the_document() {
+    let part = json!({"type":"future", "details":[1,2]});
+    let image = json!({"type":"image_url", "image_url":{"url":"data:image/png;base64,YQ=="}});
+    let call = json!({"index":8, "type":"function", "id":"call_a", "extra":null,
+        "function":{"name":"lookup", "arguments":"{}"}});
+    let message = json!({"role":"assistant", "content":[part, image], "tool_calls":[call]});
+    let reply = json!({"object":"chat.completion", "choices":[
+        {"index":1, "message":{"role":"assistant", "content":"alternate"}},
+        {"index":0, "message":message, "finish_reason":"tool_calls"}
+    ]});
+    let response = decode(
+        &wire(&OPENAI, "gpt-4o"),
+        Mode::Unary,
+        [WireFrame::Text(reply.to_string())],
+    )
+    .expect("whole answer");
+    assert_eq!(response.raw.pointer("/choices/0/message"), Some(&message));
+    assert_eq!(
+        response.raw.pointer("/choices/1/message/content"),
+        Some(&json!("alternate"))
+    );
+    let [
+        AssistantContent::Opaque(opaque),
+        AssistantContent::Image(decoded),
+        block @ AssistantContent::ToolCall(_),
+    ] = response.choice.as_slice()
+    else {
+        panic!("unexpected answer: {:?}", response.choice);
+    };
+    assert_eq!(opaque.item, part);
+    assert_eq!(decoded.data, DocumentSourceKind::base64("YQ=="));
+    let native = block.native_item().expect("native call");
+    assert!(native.get("index").is_none());
+    assert_eq!(native.get("extra"), Some(&Value::Null));
+}
+
 /// chatB (audio): an answer's audio transcript is a text block whose native
 /// is the audio item, so the same model gets the audio back by its id with
 /// the transcript, and another model gets the transcript.

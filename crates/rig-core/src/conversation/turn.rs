@@ -141,17 +141,19 @@ impl Conversation {
     /// Ends the last turn record, when it is open, with `end`. Returns
     /// whether it was open.
     pub fn end_turn(&mut self, end: TurnEnd) -> bool {
-        let Some((id, record)) = self.turns().next_back() else {
+        let mut turns = self.asides.iter().enumerate().rev();
+        let Some((at, mut record)) =
+            turns.find_map(|(at, (_, aside))| Some((at, TurnRecord::of(aside)?)))
+        else {
             return false;
         };
-        let Some(aside) = self.aside(id).filter(|_| record.end.is_none()).cloned() else {
+        if record.end.is_some() {
             return false;
-        };
-        let ended = TurnRecord {
-            end: Some(end),
-            ..record
-        };
-        let value = serde_json::to_value(ended).unwrap_or_default();
-        self.replace_aside(id, Aside { value, ..aside })
+        }
+        record.end = Some(end);
+        self.edit_aside(at, None, |aside| {
+            aside.value = serde_json::to_value(record).unwrap_or_default()
+        });
+        true
     }
 }

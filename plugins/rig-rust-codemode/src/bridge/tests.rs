@@ -1,3 +1,4 @@
+use std::fs;
 use std::io::Read;
 use std::time::Instant;
 
@@ -6,13 +7,13 @@ use rig_ecs::AgentPlugin;
 
 use super::*;
 
-fn bridge() -> Option<Bridge> {
+fn bridge() -> Option<(App, Bridge)> {
     let mut app = App::new();
     app.add_plugins((TaskPoolPlugin::default(), AgentPlugin));
     app.finish();
     app.update();
     let caller = app.world().get_resource::<AgentCaller>().cloned()?;
-    Bridge::serve(caller, AgentId::default()).ok()
+    Some((app, Bridge::serve(caller, AgentId::default()).ok()?))
 }
 
 fn open_calls(bridge: &Bridge) -> usize {
@@ -32,7 +33,7 @@ fn soon(held: impl Fn() -> bool) -> bool {
 fn the_end_closes_idle_connections_without_needing_the_socket_file() {
     let bridge = bridge();
     assert!(bridge.is_some(), "the bridge serves");
-    let Some(bridge) = bridge else { return };
+    let Some((_app, bridge)) = bridge else { return };
     // A peer that connects and never sends a request.
     let idle = UnixStream::connect(bridge.socket());
     assert!(idle.is_ok(), "{idle:?}");
@@ -40,7 +41,7 @@ fn the_end_closes_idle_connections_without_needing_the_socket_file() {
     assert!(soon(|| open_calls(&bridge) == 1));
     // The end does not wake the accepting thread through the socket's path.
     assert!(fs::remove_file(bridge.socket()).is_ok());
-    let dir = bridge.dir.clone();
+    let dir = bridge._dir.0.clone();
     let ending = Instant::now();
     drop(bridge);
     assert!(
@@ -59,7 +60,7 @@ fn the_end_closes_idle_connections_without_needing_the_socket_file() {
 fn an_answered_call_gives_up_its_connection_while_the_bridge_serves() {
     let bridge = bridge();
     assert!(bridge.is_some(), "the bridge serves");
-    let Some(bridge) = bridge else { return };
+    let Some((_app, bridge)) = bridge else { return };
     for _ in 0..3 {
         let stream = UnixStream::connect(bridge.socket());
         assert!(stream.is_ok(), "{stream:?}");
@@ -73,5 +74,23 @@ fn an_answered_call_gives_up_its_connection_while_the_bridge_serves() {
         soon(|| open_calls(&bridge) == 0),
         "{} still open",
         open_calls(&bridge)
+    );
+}
+
+#[test]
+fn shutdown_counts_an_admitted_request_without_a_result() {
+    let bridge = bridge();
+    assert!(bridge.is_some());
+    let Some((_app, bridge)) = bridge else { return };
+    // Leave the app alive without driving it, so the request cannot settle.
+    let stream = UnixStream::connect(bridge.socket());
+    assert!(stream.is_ok());
+    let Ok(mut stream) = stream else { return };
+    assert!(writeln!(stream, "{}", json!({"name":"echo", "args":{}})).is_ok());
+    assert!(soon(|| bridge.open.calls().attempts.submitted == 1));
+    let note = bridge.close().failure_note();
+    assert!(
+        note.contains("0 successful, 0 unsuccessful, 1 unconfirmed"),
+        "{note}"
     );
 }

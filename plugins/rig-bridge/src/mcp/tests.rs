@@ -99,7 +99,7 @@ async fn a_call_stays_open_until_the_session_answers_it() {
         let asked = (made.name.clone(), Value::Object(made.arguments.clone()));
         let open = !answered.is_finished();
         let _ = made.answer.send(Outcome {
-            content: vec![Part::Text("hello".to_owned())],
+            content: vec![Part::text("hello")],
             is_error: false,
         });
         let (_, response) = answered.await??;

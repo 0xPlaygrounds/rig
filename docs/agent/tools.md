@@ -112,10 +112,15 @@ message to that asker.
 - Nothing waits for them, so you can keep talking to the main agent, or
   steer it, meanwhile.
 
-`wait` keeps a turn open for a message. An unrelated waiter is released
-when the target ends its turn without a message. An asker still owed a
-report can keep waiting across turns. Rig refuses a wait or request that
-would create a cycle. Use the full ID if a short ID is ambiguous.
+Ending your turn while subagents work wakes you automatically when a
+worker finishes or messages you (a stopped worker's note starts no
+turn). `wait` keeps the current turn open for a message. Any incoming
+steering message (from another agent, a plugin, or the user) also
+releases `wait` so nothing blocks behind it. An unrelated waiter is
+released when the target ends its turn without a message. An asker still
+owed a report can keep waiting across turns. Rig refuses a wait or
+request that would create a cycle. Use the full ID if a short ID is
+ambiguous.
 
 A subagent whose turn ends while a request it made is open is waiting, not
 done. A stopped worker's note does not wake it. It keeps waiting if other

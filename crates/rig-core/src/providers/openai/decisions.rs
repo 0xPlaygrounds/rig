@@ -37,14 +37,13 @@ use crate::error::{EncodeError, ProviderError};
 use crate::http_client::NoRedirects;
 use crate::json_utils::{Lenient, remove_preserving_order};
 use crate::providers::internal::wire::decode_known;
-use crate::wire::{
-    Body, Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame,
-};
+use crate::providers::internal::{object, set_fields};
+use crate::wire::{Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame};
 
 pub(super) use self::distribution::Members;
 use self::distribution::decode_distribution;
 use super::OpenAIConfig;
-use super::wire::{chat::reported, encoded};
+use super::wire::{Route, chat::reported, json_post_to};
 
 /// OpenAI's Decisions wire (`POST .../decisions`).
 /// Direct encoding and GPT Live setup both reject predicate criteria in
@@ -113,18 +112,21 @@ impl Wire for Decisions {
         }
         validate_questions(&request.questions).map_err(|(_, err)| EncodeError::request(err))?;
         let uri = decisions_uri(&self.provider.base_url)?;
-        let mut body = Map::new();
-        body.insert("model".into(), Value::String(self.model.clone()));
-        body.insert("input".into(), encode_input(request.input)?);
+        let input = encode_input(request.input)?;
         let questions = request
             .questions
             .into_iter()
             .map(encode_question)
-            .collect::<Result<Vec<_>, _>>()?;
-        body.insert("questions".into(), Value::Array(questions));
-        if let Some(safety) = request.safety_identifier {
-            body.insert("safety_identifier".into(), Value::String(safety));
-        }
+            .collect::<Result<_, _>>()?;
+        let mut body = set_fields([
+            ("model", Some(self.model.clone().into())),
+            ("input", Some(input)),
+            ("questions", Some(Value::Array(questions))),
+            (
+                "safety_identifier",
+                request.safety_identifier.map(Value::String),
+            ),
+        ]);
         if let Some(extra) = request.extra {
             let Value::Object(extra) = extra else {
                 return Err(EncodeError::request(
@@ -138,9 +140,7 @@ impl Wire for Decisions {
             }
             crate::json_utils::deep_merge(&mut body, extra);
         }
-        let bytes = serde_json::to_vec(&Value::Object(body))?;
-        let builder = http::Request::post(uri).header("Content-Type", "application/json");
-        let mut out = encoded(&self.provider, builder, Body::Bytes(bytes))?;
+        let mut out = json_post_to(&self.provider, uri, &Value::Object(body))?;
         out.request.extensions_mut().insert(NoRedirects);
         Ok(out.with_scrubbed_error_body())
     }
@@ -150,9 +150,7 @@ impl Wire for Decisions {
     }
 
     fn with_model(&self, model: &str) -> Option<Self> {
-        let mut next = self.clone();
-        next.model = model.to_owned();
-        Some(next)
+        Some(Self::new(self.provider.clone(), model))
     }
 }
 
@@ -192,37 +190,22 @@ fn encode_message(message: DecisionMessage) -> Value {
     let content = message
         .parts
         .into_iter()
-        .map(|part| {
-            let mut obj = Map::new();
-            match part {
-                DecisionPart::Text(text) => {
-                    obj.insert("type".into(), "input_text".into());
-                    obj.insert("text".into(), Value::String(text));
-                }
-                DecisionPart::Image { url, detail } => {
-                    obj.insert("type".into(), "input_image".into());
-                    obj.insert("image_url".into(), Value::String(url));
-                    if let Some(detail) = detail {
-                        obj.insert("detail".into(), detail.as_str().into());
-                    }
-                }
-            }
-            Value::Object(obj)
+        .map(|part| match part {
+            DecisionPart::Text(text) => Route::Responses.text_part(text),
+            DecisionPart::Image { url, detail } => Value::Object(set_fields([
+                ("type", Some("input_image".into())),
+                ("image_url", Some(url.into())),
+                ("detail", detail.map(|detail| detail.as_str().into())),
+            ])),
         })
-        .collect();
-    Value::Object(Map::from_iter([
-        ("role".into(), "user".into()),
-        ("content".into(), Value::Array(content)),
-    ]))
+        .collect::<Vec<_>>();
+    object! {"role": "user", "content": content}
 }
 
 fn alternative(value: Value, description: Option<Value>) -> Value {
     match description {
         None => value,
-        Some(description) => Value::Object(Map::from_iter([
-            ("value".into(), value),
-            ("description".into(), description),
-        ])),
+        Some(description) => object! {"value": value, "description": description},
     }
 }
 
@@ -257,7 +240,7 @@ pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> 
         } => {
             let choices = choices
                 .into_iter()
-                .map(|c| alternative(c.value.to_json_value(), c.description))
+                .map(|c| alternative(c.value.into_json_value(), c.description))
                 .collect();
             ("choice", name, instructions, Some(("choices", choices)))
         }
@@ -273,16 +256,15 @@ pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> 
             ("score", name, instructions, Some(("levels", levels)))
         }
     };
-    let mut obj = Map::new();
-    obj.insert("type".into(), kind.into());
-    if let Some(name) = name {
-        obj.insert("name".into(), Value::String(name));
-    }
     let instructions = match instructions {
         Value::String(text) => text,
         other => serde_json::to_string(&other)?,
     };
-    obj.insert("instructions".into(), Value::String(instructions));
+    let mut obj = set_fields([
+        ("type", Some(kind.into())),
+        ("name", name.map(Value::String)),
+        ("instructions", Some(Value::String(instructions))),
+    ]);
     if let Some((key, options)) = options {
         obj.insert(key.into(), Value::Array(options));
     }
@@ -476,9 +458,9 @@ impl Members<&RawValue> {
             None | Some(Value::Null) => Ok(None),
             Some(_) => required("confidence").map(Some),
         };
-        let choices = |normalize: fn(ChoiceValue) -> ChoiceValue| {
+        let choices = |distribution, normalize: fn(ChoiceValue) -> ChoiceValue| {
             decode_distribution(
-                distribution.as_ref(),
+                distribution,
                 index,
                 ["choice", "value"],
                 |s| Some(normalize(s.into())),
@@ -489,7 +471,7 @@ impl Members<&RawValue> {
             Some("predicate") => Ok(Answer::Predicate {
                 name,
                 probability: required("probability")?,
-                distribution: choices(|key| match key {
+                distribution: choices(distribution, |key| match key {
                     ChoiceValue::String(s) if s == "true" => true.into(),
                     ChoiceValue::String(s) if s == "false" => false.into(),
                     other => other,
@@ -503,7 +485,7 @@ impl Members<&RawValue> {
                     .and_then(|v| ChoiceValue::deserialize(v).ok())
                     .ok_or_else(|| error("choice", "expected_boolean_or_string"))?,
                 confidence: confidence()?,
-                distribution: choices(std::convert::identity)?,
+                distribution: choices(distribution, std::convert::identity)?,
                 extra: answer_extra(fields, &["choice", "confidence"]),
             }),
             Some("score") => Ok(Answer::Score {
@@ -511,11 +493,11 @@ impl Members<&RawValue> {
                 score: required("score")?,
                 confidence: confidence()?,
                 distribution: decode_distribution(
-                    distribution.as_ref(),
+                    distribution,
                     index,
                     ["level", "score", "value"],
                     |s| s.parse().ok(),
-                    Value::as_i64,
+                    |v| v.as_i64(),
                 )?,
                 legend: None,
                 extra: answer_extra(fields, &["score", "confidence"]),

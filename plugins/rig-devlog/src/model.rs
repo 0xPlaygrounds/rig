@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::fmt;
 
 use rig_basics::external_session::{OutcomeKind, PlanItem, PlanStatus};
 use rig_core::redact::{REDACTED, has_secret, text as redact_text};
@@ -48,17 +47,6 @@ pub enum TaskStatus {
     Completed,
     /// Dropped or no longer applicable.
     Canceled,
-}
-
-impl fmt::Display for TaskStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Pending => f.write_str("pending"),
-            Self::InProgress => f.write_str("in_progress"),
-            Self::Completed => f.write_str("completed"),
-            Self::Canceled => f.write_str("canceled"),
-        }
-    }
 }
 
 impl From<TaskStatus> for PlanStatus {

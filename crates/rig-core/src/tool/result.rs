@@ -42,15 +42,14 @@ pub enum ToolErrorKind {
     Other,
 }
 
-// One row per kind: (stable name, default retryability, default model
-// feedback). The macro emits the three parallel accessors from the single
-// table so a new kind cannot update one and miss another.
+// Each constructor names its kind and supplies the policy defaults.
+// `refused` also sets a disposition, so it is not a new kind.
 macro_rules! kind_defaults {
-    ($($variant:ident => ($name:literal, $retryable:expr, $feedback:literal)),+ $(,)?) => {
+    ($($(#[$doc:meta])* $ctor:ident => $variant:ident($retryable:expr, $feedback:literal)),+ $(,)?) => {
         impl ToolErrorKind {
             /// Stable machine-readable name.
             pub const fn as_str(self) -> &'static str {
-                match self { $(Self::$variant => $name,)+ }
+                match self { $(Self::$variant => stringify!($ctor),)+ }
             }
 
             /// Default retryability, or `None` when the tool must supply a verdict.
@@ -63,26 +62,6 @@ macro_rules! kind_defaults {
                 match self { $(Self::$variant => $feedback,)+ }
             }
         }
-    };
-}
-
-kind_defaults! {
-    InvalidArgs => ("invalid_args", Some(false), "tool arguments were invalid"),
-    Timeout => ("timeout", Some(true), "tool execution timed out"),
-    Cancelled => ("cancelled", Some(false), "tool execution was cancelled"),
-    NotFound => ("not_found", Some(false), "the requested tool or resource was not found"),
-    PermissionDenied => ("permission_denied", Some(false), "the tool denied the request"),
-    RateLimited => ("rate_limited", Some(true), "the tool was rate limited; try again later"),
-    Provider => ("provider", None, "the tool provider failed"),
-    Network => ("network", Some(true), "the tool could not reach its upstream service"),
-    Other => ("other", None, "the tool failed"),
-}
-
-// One `ToolExecutionError` constructor per kind, from a single table so a new
-// kind cannot miss its shorthand. `refused` stays hand-written because it also
-// sets the refusal disposition.
-macro_rules! kind_ctors {
-    ($($(#[$doc:meta])* $ctor:ident => $variant:ident),+ $(,)?) => {
         impl ToolExecutionError {
             $($(#[$doc])*
             pub fn $ctor(message: impl Into<String>) -> Self {
@@ -92,29 +71,29 @@ macro_rules! kind_ctors {
     };
 }
 
-kind_ctors! {
+kind_defaults! {
     /// Invalid arguments.
-    invalid_args => InvalidArgs,
+    invalid_args => InvalidArgs(Some(false), "tool arguments were invalid"),
     /// Timeout.
-    timeout => Timeout,
+    timeout => Timeout(Some(true), "tool execution timed out"),
     /// Cancellation.
-    cancelled => Cancelled,
+    cancelled => Cancelled(Some(false), "tool execution was cancelled"),
     /// Missing tool or resource.
-    not_found => NotFound,
+    not_found => NotFound(Some(false), "the requested tool or resource was not found"),
     /// An authorization or permission failure.
     ///
     /// This is an ordinary execution error. Use [`Self::refused`] when the tool
     /// intentionally declines the operation so hooks and telemetry can preserve
     /// the refusal as a distinct disposition.
-    permission_denied => PermissionDenied,
+    permission_denied => PermissionDenied(Some(false), "the tool denied the request"),
     /// Rate limit.
-    rate_limited => RateLimited,
+    rate_limited => RateLimited(Some(true), "the tool was rate limited; try again later"),
     /// Upstream provider failure.
-    provider => Provider,
+    provider => Provider(None, "the tool provider failed"),
     /// Network failure.
-    network => Network,
+    network => Network(Some(true), "the tool could not reach its upstream service"),
     /// Catch-all failure.
-    other => Other,
+    other => Other(None, "the tool failed"),
 }
 
 impl std::fmt::Display for ToolErrorKind {

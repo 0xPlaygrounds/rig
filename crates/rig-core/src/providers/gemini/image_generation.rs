@@ -29,7 +29,7 @@ use crate::image_generation::ImageGenerationRequest;
 use crate::json_utils::Lenient;
 use crate::message::{DocumentSourceKind, Image, MimeType};
 use crate::operation::ImageGeneration;
-use crate::providers::internal::object;
+use crate::providers::internal::{object, set_fields};
 use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Mode, Wire};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -136,11 +136,13 @@ impl ImageOptions {
     /// The options as `additional_params`: a `generationConfig` the wire
     /// merges over its own.
     pub fn params(self) -> Value {
-        let modalities = self.text.then(|| json!(["TEXT", "IMAGE"]));
-        let mut config = json!({ "imageConfig": self });
-        if let (Some(modalities), Some(config)) = (modalities, config.as_object_mut()) {
-            config.insert("responseModalities".to_owned(), modalities);
-        }
+        let config = set_fields([
+            ("imageConfig", Some(json!(self))),
+            (
+                "responseModalities",
+                self.text.then(|| json!(["TEXT", "IMAGE"])),
+            ),
+        ]);
         object! { "generationConfig": config }
     }
 }
@@ -236,7 +238,9 @@ fn create_request_body(request: ImageGenerationRequest) -> Result<Value, EncodeE
         "safetySettings": Value::Null,
         "systemInstruction": Value::Null,
     };
-    super::apply_params(&mut body, request.additional_params);
+    if let Some(params) = request.additional_params {
+        crate::json_utils::merge_value(&mut body, params);
+    }
     Ok(body)
 }
 

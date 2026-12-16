@@ -233,8 +233,7 @@ impl ReplayTarget for Interactions {
     /// A request naming `previous_interaction_id` continues an interaction
     /// the API stored, which holds the calls its first results answer.
     fn continues_stored(&self, request: &CompletionRequest) -> bool {
-        crate::completion::options::param(self, request, "previous_interaction_id")
-            .is_some_and(|id| !id.is_null())
+        crate::completion::options::any_param(self, request, ["previous_interaction_id"])
     }
 
     fn normalize_tool_call_id(
@@ -386,10 +385,7 @@ impl crate::wire::Wire for InteractionResume {
                 (path, crate::wire::Framing::Sse)
             }
         };
-        let request = self
-            .provider
-            .request(http::Method::GET, &path)
-            .body(crate::wire::Body::empty())?;
+        let request = self.provider.get(&path)?;
         Ok(crate::wire::Encoded::new(request, framing))
     }
 

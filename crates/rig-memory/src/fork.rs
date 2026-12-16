@@ -43,6 +43,7 @@ pub(crate) struct Prefix<'a> {
     pub header: Stamp,
     pub lineage: Lineage,
     pub seq: u64,
+    pub has_retirement: bool,
     pub records: &'a [u8],
 }
 
@@ -62,6 +63,7 @@ pub(crate) fn prefix<'a>(
     }
     let mut conversation = Conversation::new();
     let mut held = false;
+    let mut first_retirement = None;
     let (mut cut, mut seq) = (start, stamp.seq);
     for (line, end, bytes) in records {
         if matches!(point, ForkPoint::Checkpoint { seq: target, .. } if seq == target) {
@@ -69,6 +71,9 @@ pub(crate) fn prefix<'a>(
         }
         let refuse = |why| SessionError::record(name, line, why);
         let (at, body) = parse(bytes).map_err(refuse)?;
+        if matches!(body, Body::Meta(Meta::Retired)) {
+            first_retirement.get_or_insert(end);
+        }
         if let Body::Change(change) = body {
             conversation
                 .apply(&change)
@@ -115,6 +120,7 @@ pub(crate) fn prefix<'a>(
         },
         lineage: header.lineage,
         seq,
+        has_retirement: first_retirement.is_some_and(|end| end <= cut),
         records,
     })
 }

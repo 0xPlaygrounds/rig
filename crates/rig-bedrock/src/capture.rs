@@ -131,15 +131,15 @@ fn event(message: &Message) -> Option<Value> {
             .iter()
             .find(|header| header.name().as_str() == name)
             .and_then(|header| header.value().as_string().ok())
-            .map(|value| value.as_str().to_owned())
+            .map(|value| value.as_str())
     };
-    let kind = match header(":message-type")?.as_str() {
+    let kind = match header(":message-type")? {
         "event" => header(":event-type")?,
         "exception" => header(":exception-type")?,
         _ => return None,
     };
     let payload = serde_json::from_slice(message.payload()).unwrap_or(Value::Null);
-    Some(Value::Object(serde_json::Map::from_iter([(kind, payload)])))
+    Some(crate::streaming::field(kind, payload))
 }
 
 #[cfg(test)]

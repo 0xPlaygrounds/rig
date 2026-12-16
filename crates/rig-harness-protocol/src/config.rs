@@ -262,9 +262,8 @@ is not sandboxed.";
 branches on their results; with Subagents on, it also runs agents.";
             off rig_rust_codemode::RustCodeModePlugin, "rig-rust-codemode", "Rust programs",
                 ["linux", "macos"], None,
-                "The run_rust tool: builds a Rust program with cargo and any crates.io crates and \
-runs it natively, unsandboxed, as shell runs a command; it calls Rig tools through the usual \
-gates.";
+                "The cargo tool: runs Cargo in the current project or a persistent home workspace. \
+Native and unsandboxed. Home binaries can call gated Rig tools.";
             off rig_basics::telemetry::effect_log::EffectLogPlugin, "rig-basics",
                 "Effect log", [], None,
                 "The effect log: every model call, tool call and message, as a record in the \

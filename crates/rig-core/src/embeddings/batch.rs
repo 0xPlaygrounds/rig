@@ -16,14 +16,17 @@
 use std::cmp::max;
 
 use futures::{StreamExt, stream};
+use serde::Serialize;
 
 use crate::driver::DynModel;
-use crate::embeddings::{Embed, EmbedError, Embedding, EmbeddingResponse, to_texts};
+use crate::embeddings::{Embed, EmbedError, Embedding, EmbeddingResponse, ToolSchema, to_texts};
 use crate::error::ProviderError;
 use crate::operation::Embedding as EmbeddingOp;
+use crate::vector_store::in_memory_store::{InMemoryVectorIndex, InMemoryVectorStore};
+use crate::wasm_compat::WasmCompatSend;
 
 /// Documents and their text fragments in insertion order, prepared without a model.
-#[must_use = "call embed to send this batch to an embedding model"]
+#[must_use = "embed or index this batch to send it to an embedding model"]
 pub struct EmbeddingBatch<T> {
     documents: Vec<(T, usize)>,
     texts: Vec<String>,
@@ -66,44 +69,93 @@ impl<T: Embed> EmbeddingBatch<T> {
     pub fn embed(
         self,
         model: impl Into<DynModel<EmbeddingOp>>,
-    ) -> impl Future<Output = Result<Vec<(T, Vec<Embedding>)>, ProviderError>>
-    + crate::wasm_compat::WasmCompatSend
+    ) -> impl Future<Output = Result<Vec<(T, Vec<Embedding>)>, ProviderError>> + WasmCompatSend
     where
-        T: crate::wasm_compat::WasmCompatSend,
+        T: WasmCompatSend,
     {
         let model = model.into();
-        async move {
-            use stream::TryStreamExt;
-            let Self { documents, texts } = self;
-            if let Some(index) = documents.iter().position(|(_, len)| *len == 0) {
-                return Err(ProviderError::Response(format!(
-                    "document {index} produced no text to embed, so it has no \
+        async move { Ok(self.pairs(&model).await?.collect()) }
+    }
+
+    async fn pairs(
+        self,
+        model: &DynModel<EmbeddingOp>,
+    ) -> Result<impl Iterator<Item = (T, Vec<Embedding>)>, ProviderError> {
+        use stream::TryStreamExt;
+        let Self { documents, texts } = self;
+        if let Some(index) = documents.iter().position(|(_, len)| *len == 0) {
+            return Err(ProviderError::Response(format!(
+                "document {index} produced no text to embed, so it has no \
                      embeddings to return; an empty collection in an `#[embed]` \
                      field embeds nothing"
-                )));
-            }
-            // Batches finish in any order; numbering them keeps a document that
-            // spans batches in order. Every reply holds one embedding per text.
-            let model = &model;
-            let max_documents = max(1, model.capabilities().max_documents);
-            let mut batches: Vec<(usize, Vec<Embedding>)> = stream::iter(texts)
-                .chunks(max_documents)
-                .enumerate()
-                .map(|(at, batch)| async move {
-                    let response: EmbeddingResponse = model.call(batch).await?;
-                    Ok::<_, ProviderError>((at, response.embeddings))
-                })
-                .buffer_unordered(max(1, 1024 / max_documents))
-                .try_collect()
-                .await?;
-            batches.sort_unstable_by_key(|(at, _)| *at);
-            let mut embeddings = batches.into_iter().flat_map(|(_, batch)| batch);
-
-            Ok(documents
-                .into_iter()
-                .map(|(doc, len)| (doc, embeddings.by_ref().take(len).collect()))
-                .collect())
+            )));
         }
+        // Batches finish in any order; numbering them keeps a document that
+        // spans batches in order. Every reply holds one embedding per text.
+        let max_documents = max(1, model.capabilities().max_documents);
+        let mut batches: Vec<(usize, Vec<Embedding>)> = stream::iter(texts)
+            .chunks(max_documents)
+            .enumerate()
+            .map(|(at, batch)| async move {
+                let response: EmbeddingResponse = model.call(batch).await?;
+                Ok::<_, ProviderError>((at, response.embeddings))
+            })
+            .buffer_unordered(max(1, 1024 / max_documents))
+            .try_collect()
+            .await?;
+        batches.sort_unstable_by_key(|(at, _)| *at);
+        let mut embeddings = batches.into_iter().flat_map(|(_, batch)| batch);
+
+        Ok(documents
+            .into_iter()
+            .map(move |(doc, len)| (doc, embeddings.by_ref().take(len).collect())))
+    }
+}
+
+impl<T: Embed + Serialize + WasmCompatSend> EmbeddingBatch<T> {
+    /// Embed this batch and use the same model for in-memory search.
+    /// Assigns IDs `doc0`, `doc1`, ... in input order. Returns the errors of
+    /// [`Self::embed`]. For separate document and query models, use
+    /// [`Self::embed`] followed by [`InMemoryVectorStore::index`].
+    /// Searching the index requires `T: WasmCompatSync`. For tool retrieval
+    /// use [`EmbeddingBatch::in_memory_tool_index`] instead.
+    pub fn in_memory_index(
+        self,
+        model: impl Into<DynModel<EmbeddingOp>>,
+    ) -> impl Future<Output = Result<InMemoryVectorIndex<T>, ProviderError>> + WasmCompatSend {
+        let model = model.into();
+        async move {
+            let store = InMemoryVectorStore::from_documents(self.pairs(&model).await?);
+            Ok(store.index(model))
+        }
+    }
+
+    /// Like [`Self::in_memory_index`], calling `id` once per document in input
+    /// order after embedding succeeds. A duplicate ID replaces the document
+    /// without moving its slot. The future holds `id` across embedding requests.
+    pub fn in_memory_index_with_id(
+        self,
+        model: impl Into<DynModel<EmbeddingOp>>,
+        id: impl FnMut(&T) -> String,
+    ) -> impl Future<Output = Result<InMemoryVectorIndex<T>, ProviderError>> {
+        let model = model.into();
+        async move {
+            let store =
+                InMemoryVectorStore::from_documents_with_id_f(self.pairs(&model).await?, id);
+            Ok(store.index(model))
+        }
+    }
+}
+
+impl EmbeddingBatch<ToolSchema> {
+    /// Build a searchable tool index keyed by dispatch name, not document number.
+    /// Uses the same model for queries and returns the errors of [`Self::embed`].
+    pub fn in_memory_tool_index(
+        self,
+        model: impl Into<DynModel<EmbeddingOp>>,
+    ) -> impl Future<Output = Result<InMemoryVectorIndex<ToolSchema>, ProviderError>> + WasmCompatSend
+    {
+        self.in_memory_index_with_id(model, |tool| tool.name.clone())
     }
 }
 

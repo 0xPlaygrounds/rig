@@ -89,17 +89,14 @@ fn wrapped_transient(error: &(dyn std::error::Error + 'static)) -> bool {
         if let Some(error) = error.downcast_ref::<reqwest::Error>() {
             return is_transient(error);
         }
-        match error.downcast_ref::<reqwest_middleware::Error>() {
-            Some(reqwest_middleware::Error::Reqwest(error)) => return is_transient(error),
-            Some(reqwest_middleware::Error::Middleware(error)) => {
-                return wrapped_transient(&**error);
-            }
-            None => {}
-        }
         if let Some(error) = error.downcast_ref::<Error>() {
             return error.is_transient();
         }
-        link = error.source();
+        link = match error.downcast_ref::<reqwest_middleware::Error>() {
+            Some(reqwest_middleware::Error::Reqwest(error)) => return is_transient(error),
+            Some(reqwest_middleware::Error::Middleware(error)) => Some(&**error),
+            None => error.source(),
+        };
     }
     true
 }

@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::MultipartForm;
 use crate::streaming::Item;
+use crate::telemetry::{GenAiOperation, SpanBuilder};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 
 pub use crate::http_client::framing::{Framing, WireFrame};
@@ -287,10 +288,21 @@ impl<'a> Call<'a> {
         }
     }
 
-    /// Existing call span to reuse instead of creating a new GenAI span, when
-    /// building a secondary attempt or placeholder fold.
-    pub(crate) fn reused_span(&self) -> Option<tracing::Span> {
-        self.reuse_span.clone()
+    /// Share one span with the fold. Secondary attempts reuse the caller's
+    /// span without building another or collecting request content again.
+    pub(crate) fn start_span<'m>(
+        &'m mut self,
+        model: &'m str,
+        default: GenAiOperation,
+        configure: impl FnOnce(SpanBuilder<'m>) -> SpanBuilder<'m>,
+    ) -> tracing::Span {
+        let operation = self.wire.telemetry.map_or(default, |op| op(self.mode));
+        debug_assert_eq!(operation.is_completion(), default.is_completion());
+        let span = self.reuse_span.clone().unwrap_or_else(|| {
+            configure(SpanBuilder::new(self.wire.name, model, operation)).build()
+        });
+        self.instrument(span.clone());
+        span
     }
 
     /// Run the call under `span`: a unary call sends under it and a stream
@@ -302,10 +314,10 @@ impl<'a> Call<'a> {
 
 /// One reply's state for an operation.
 ///
-/// Each event is [`absorb`](Self::absorb)ed as the consumer takes it, so
-/// the fold never runs ahead of what was delivered. The reply's end is what
-/// [`finish`](Self::finish) needs: without the provider's end there is no
-/// response.
+/// A [`Free`] operation absorbs each event in order, including when the
+/// caller drains the reply without reading individual events. The completion
+/// writer can take whole blocks when no partial response is needed.
+/// [`finish`](Self::finish) requires the provider's end.
 pub trait Fold<Op: Operation> {
     /// Absorb one event the consumer is about to see. An error fails the
     /// reply.
@@ -361,7 +373,7 @@ pub(crate) mod reply {
         pub(crate) usage: Option<crate::completion::Usage>,
         raw: Option<serde_json::Value>,
         whole: bool,
-        /// The response a relayed reply's origin already folded.
+        /// A response already folded by the unary attempt or relay origin.
         pub(crate) response: Option<Op::Response>,
         /// The transport's request id, HTTP status and request path.
         pub(crate) request_id: Option<String>,
@@ -464,18 +476,20 @@ pub(crate) mod reply {
             self.raw.as_ref()
         }
 
-        /// Deliver `item`: an event is absorbed by the fold before
-        /// it leaves. Only unscrubbed errors inherit the reply's request id.
+        /// Only errors from the queue inherit the request id, not failures of the fold.
         pub(crate) fn deliver(
             &mut self,
-            item: Option<Result<Item<Op::Event>, ProviderError>>,
-        ) -> Option<Result<Item<Op::Event>, ProviderError>> {
-            self.notes.drain(..).for_each(Note::log);
-            Some(match item? {
-                Ok(Item::Event(event)) => self.fold.absorb(&event).map(|()| Item::Event(event)),
-                Ok(unknown) => Ok(unknown),
+            how: Disposition,
+            item: Result<Item<Op::Event>, ProviderError>,
+        ) -> Result<Option<Item<Op::Event>>, ProviderError> {
+            match item {
+                Ok(Item::Event(event)) => {
+                    <Op::Emit as Closing<Op>>::take(&mut self.fold, how, event)
+                        .map(|event| event.map(Item::Event))
+                }
+                Ok(unknown) => Ok(Some(unknown)),
                 Err(error) => Err(self.stamp(error)),
-            })
+            }
         }
 
         pub(crate) fn stamp(&self, error: ProviderError) -> ProviderError {
@@ -486,14 +500,20 @@ pub(crate) mod reply {
             }
         }
 
-        /// Absorb queued items in order, stopping at the first failure.
+        /// Fold queued items in order, moving them unless a recording needs them.
         pub(crate) fn drain(
             &mut self,
             items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
-            mut record: impl FnMut(Item<Op::Event>),
+            mut record: Option<&mut Vec<Result<Item<Op::Event>, ProviderError>>>,
         ) -> Result<(), ProviderError> {
-            while let Some(item) = self.deliver(items.pop_front()) {
-                record(item?);
+            self.notes.drain(..).for_each(Note::log);
+            // A rejected unary fold must not leave a visible suffix for attempt selection.
+            for item in items.drain(..) {
+                if let Some(record) = &mut record {
+                    record.extend(self.deliver(Disposition::Forward, item)?.map(Ok));
+                } else {
+                    drop(self.deliver(Disposition::Consume, item)?);
+                }
             }
             Ok(())
         }
@@ -515,9 +535,9 @@ pub(crate) mod reply {
             if let Some(response) = self.response {
                 return Ok(response);
             }
-            let reply = reply(provider, self.raw, self.request_id);
             let end = self.end.ok_or(ProviderError::Truncated)?;
-            self.fold.finish(end, reply)
+            self.fold
+                .finish(end, reply(provider, self.raw, self.request_id))
         }
     }
 
@@ -532,8 +552,25 @@ pub(crate) mod reply {
         }
     }
 
-    /// What the reply's end closes, after it is recorded.
+    /// Who still needs a queued event after the fold takes it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Disposition {
+        Observe,
+        Forward,
+        Consume,
+    }
+
+    /// How a reply takes events and closes. Only Consume may keep the event.
     pub trait Closing<Op: Operation> {
+        fn take(
+            fold: &mut Op::Fold,
+            _how: Disposition,
+            event: Op::Event,
+        ) -> Result<Option<Op::Event>, ProviderError> {
+            fold.absorb(&event)?;
+            Ok(Some(event))
+        }
+
         fn close(
             state: &mut State<Op>,
             items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
@@ -584,29 +621,6 @@ impl Capabilities {
     pub const fn declaring(mut self, declared: Option<usize>) -> Self {
         self.declared = declared;
         self
-    }
-
-    /// Returns [`ProviderError::MismatchedDimensions`] for the first width
-    /// differing from a positive caller declaration. Otherwise succeeds.
-    pub(crate) fn honour_declaration(
-        &self,
-        provider: &str,
-        widths: impl IntoIterator<Item = usize>,
-    ) -> Result<(), ProviderError> {
-        // Zero is rig's sentinel for an unknown width, never a claim about
-        // one: a model absent from every table this build knows resolves to
-        // it, and treating that as a declaration would fail every reply.
-        let Some(requested) = self.declared.filter(|declared| *declared > 0) else {
-            return Ok(());
-        };
-        let Some(returned) = widths.into_iter().find(|width| *width != requested) else {
-            return Ok(());
-        };
-        Err(ProviderError::MismatchedDimensions {
-            provider: provider.to_owned(),
-            requested,
-            returned,
-        })
     }
 }
 
@@ -912,6 +926,15 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
 
     /// What the wire says about itself.
     fn describe(&self) -> Descriptor<'_>;
+
+    /// Project a request before encoding or sending it. Unknown local limits do not reject it.
+    fn request_fit(
+        &self,
+        _request: &<Self::Op as Operation>::Request,
+        _projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit {
+        crate::serve::RequestFit::Fits
+    }
 
     /// The request to send. Pure: it may read `self`, `request` and `mode`,
     /// and nothing else. A request that cannot be built is an

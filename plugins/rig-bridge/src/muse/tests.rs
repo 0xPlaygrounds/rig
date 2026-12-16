@@ -227,11 +227,11 @@ async fn a_turn_the_program_refuses_to_start_fails_alone() {
     });
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
-    let mut wire = Wire::<_, _, Codec>::new(reader, writer, events);
+    let mut wire = Wire::new(reader, writer, events, Codec::default());
     let (prompts, prompted) = mpsc::unbounded_channel();
     for text in ["one", "two"] {
         let _ = prompts.send(Prompt {
-            parts: vec![Part::Text(text.to_owned())],
+            parts: vec![Part::text(text)],
             effort: None,
         });
     }

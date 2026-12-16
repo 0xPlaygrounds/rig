@@ -43,10 +43,12 @@ pub use rig_basics::external_session::{
     SessionLink, SessionPlan,
 };
 
-use crate::activity::{Activity, Call, Redactor, Reply, head, pull_request};
+use crate::activity::{
+    Activity, Call, Redactor, head, notes, opens_ready_pull_request, pull_request,
+};
 use crate::api::{Credentials, Started};
 use crate::plan::Plan;
-use crate::send::{Config, InitialPlan, Job, Listen, Target, Told};
+use crate::send::{Config, Job, Listen, PlanUpdate, Target, Told};
 
 mod activity;
 mod api;
@@ -105,6 +107,10 @@ pub const NEEDS_INPUT_STATE_ENV: &str = "RIG_LINEAR_NEEDS_INPUT_STATE";
 /// Variable naming the workflow state to transition into when reporting `done`
 /// (e.g. `"Triaged"`).
 pub const DONE_STATE_ENV: &str = "RIG_LINEAR_DONE_STATE";
+
+/// Variable naming the workflow state to transition into when reporting `done`
+/// after the run opened a pull request that is not a draft (e.g. `"In Review"`).
+pub const PULL_REQUEST_STATE_ENV: &str = "RIG_LINEAR_PULL_REQUEST_STATE";
 
 /// Comma-separated list of workflow state names that automated claim, resume,
 /// and outcome transitions must never overwrite (e.g. `"In Review"`).
@@ -211,6 +217,11 @@ pub struct LinearSettings {
     pub needs_input_state: Option<String>,
     /// Workflow state name to transition into on `done` (e.g. `"Triaged"`).
     pub done_state: Option<String>,
+    /// Workflow state name to transition into on `done` when a `gh pr create`
+    /// in the run printed a pull request it did not open as a draft (e.g.
+    /// `"In Review"`), instead of
+    /// `done_state` (overridden by [`PULL_REQUEST_STATE_ENV`]).
+    pub pull_request_state: Option<String>,
     /// Workflow state names that automated claim, resume, and outcome
     /// transitions must never overwrite (overridden by [`PROTECTED_STATES_ENV`]).
     pub protected_states: Vec<String>,
@@ -230,6 +241,7 @@ impl Default for LinearSettings {
             started_state: None,
             needs_input_state: None,
             done_state: None,
+            pull_request_state: None,
             protected_states: Vec::new(),
         }
     }
@@ -263,6 +275,7 @@ struct Setup {
     redactor: Redactor,
     require_outcome: bool,
     done_state: Option<String>,
+    pull_request_state: Option<String>,
     wait_for_input: Duration,
 }
 
@@ -284,7 +297,7 @@ struct Linear {
     /// to stop.
     told: Receiver<Told>,
     /// What [`start`] hands the task.
-    pending: Option<(Config, Receiver<Job>, Sender<Told>, Redactor)>,
+    pending: Option<(Config, Receiver<Job>, Sender<Told>)>,
     /// Scrubs the plugin's own credentials before any truncation.
     redactor: Redactor,
     plan: Plan,
@@ -296,9 +309,7 @@ struct Linear {
     /// The issue target as requested (`--linear-issue` / `RIG_LINEAR_ISSUE`),
     /// kept so reloads match even when the target was a UUID.
     target_issue: Option<String>,
-    /// The session's own link.
-    session_url: Option<String>,
-    /// The links sent.
+    /// URLs already accounted for, including the session's own link.
     linked: HashSet<String>,
     /// Whether the agent reported the outcome since its turn started.
     reported: bool,
@@ -321,6 +332,14 @@ struct Linear {
     needs_input_state: Option<String>,
     /// Workflow state name on `done`.
     done_state: Option<String>,
+    /// Workflow state name on `done` once the run opened a pull request.
+    pull_request_state: Option<String>,
+    /// Whether a `gh pr create` in the run succeeded, printed a pull request
+    /// and did not open it as a draft.
+    opened_pull_request: bool,
+    /// Whether `report_outcome` reported `done` since the records were last
+    /// read, so the issue moves once those records are in.
+    reported_done: bool,
     /// Pre-fetched, redacted, immutable `<issue>` section rendered at session start.
     issue_section: Option<String>,
     /// Frozen prior elicitation body shown in `<linear>` when resuming.
@@ -339,16 +358,14 @@ impl Linear {
             Target::Session(_) => (None, setup.plan),
             Target::Saved(_) => (None, Vec::new()),
         };
-        let redactor = setup.redactor.clone();
         Self {
             jobs,
             told,
-            redactor,
+            redactor: setup.redactor,
             plan: Plan::new(static_plan),
             last_external_plan: None,
             target_issue: issue.clone(),
             issue,
-            session_url: None,
             linked: HashSet::new(),
             reported: false,
             last_reply: None,
@@ -359,8 +376,11 @@ impl Linear {
             announced_model: None,
             require_outcome: setup.require_outcome,
             needs_input_state: setup.config.needs_input_state.clone(),
-            pending: Some((setup.config, queued, tell, setup.redactor)),
+            pending: Some((setup.config, queued, tell)),
             done_state: setup.done_state,
+            pull_request_state: setup.pull_request_state,
+            opened_pull_request: false,
+            reported_done: false,
             issue_section: None,
             last_elicitation: None,
             listening: false,
@@ -392,13 +412,19 @@ impl Linear {
         }
     }
 
+    /// The first external plan takes ownership even when it is empty.
+    fn external_plan(&mut self, plan: &SessionPlan) -> Option<PlanUpdate> {
+        if self.last_external_plan.as_ref() == Some(&plan.0) {
+            return None;
+        }
+        self.last_external_plan = Some(plan.0.clone());
+        Some(PlanUpdate::External(plan::external_json(&plan.0)))
+    }
+
     /// Only the static plan advances in response to local events.
     fn update_plan(&mut self, advance: impl FnOnce(&mut Plan) -> bool) {
         if self.last_external_plan.is_none() && advance(&mut self.plan) {
-            self.queue(Job::Plan {
-                plan: self.plan.json(),
-                external: false,
-            });
+            self.queue(Job::Plan(PlanUpdate::Static(self.plan.json())));
         }
     }
 
@@ -431,15 +457,16 @@ impl Linear {
             {
                 match outcome {
                     Ok(Answered::Completion(response)) => {
-                        let reply = Reply::of(response);
+                        let text = response.text();
+                        let text = text.trim();
                         self.last_error = response.error.clone();
                         if !self.reported {
-                            for activity in reply.activities(&self.redactor) {
+                            for activity in notes(response, text, &self.redactor) {
                                 self.queue(Job::Activity(activity));
                             }
                         }
-                        if !reply.text.is_empty() {
-                            self.last_reply = Some(reply.text);
+                        if !text.is_empty() {
+                            self.last_reply = Some(text.to_owned());
                         }
                     }
                     Err(report) => self.last_error = Some(report.message.clone()),
@@ -453,10 +480,11 @@ impl Linear {
                 }
                 let call = Call::new(name, args, outcome, record.published.as_ref());
                 if name == "shell"
-                    && let Some(link) = call
-                        .arg("command")
-                        .and_then(|command| pull_request(command, call.output()))
+                    && let Some(command) = call.arg("command")
+                    && let Some(link) = pull_request(command, call.output())
                 {
+                    self.opened_pull_request |=
+                        call.succeeded() && opens_ready_pull_request(command);
                     commands.spawn(link);
                 }
                 if !show {
@@ -684,6 +712,8 @@ fn configure(
     let needs_input_state =
         given(env(NEEDS_INPUT_STATE_ENV)).or_else(|| given(settings.needs_input_state.clone()));
     let done_state = given(env(DONE_STATE_ENV)).or_else(|| given(settings.done_state.clone()));
+    let pull_request_state =
+        given(env(PULL_REQUEST_STATE_ENV)).or_else(|| given(settings.pull_request_state.clone()));
     let protected_states =
         csv_env_or_setting(PROTECTED_STATES_ENV, env, &settings.protected_states);
     let wait_for_input = given(env(WAIT_FOR_INPUT_ENV))
@@ -711,6 +741,7 @@ fn configure(
         redactor,
         require_outcome,
         done_state,
+        pull_request_state,
         wait_for_input: Duration::from_secs(u64::from(wait_for_input)),
     })
 }
@@ -830,7 +861,7 @@ fn start(
     starting: Query<Entity, With<LinearStarting>>,
     mut commands: Commands,
 ) {
-    let Some((mut config, jobs, told, redactor)) = linear.pending.take() else {
+    let Some((mut config, jobs, told)) = linear.pending.take() else {
         return;
     };
     let Some(runtime) = runtime else {
@@ -859,16 +890,14 @@ fn start(
         linear.plan = Plan::new(Vec::new());
         config.plan = None;
     } else if let Some(plan) = plan {
-        let value = plan::external_json(&plan.0);
-        linear.last_external_plan = Some(plan.0.clone());
-        config.plan = Some(InitialPlan::External(value));
+        config.plan = linear.external_plan(&plan);
     } else if !linear.plan.is_empty() {
-        config.plan = Some(InitialPlan::Static(linear.plan.json()));
+        config.plan = Some(PlanUpdate::Static(linear.plan.json()));
     }
     runtime.0.spawn(send::run_with_wake(
         config,
         rig_reqwest::shared(),
-        redactor,
+        linear.redactor.clone(),
         jobs,
         told,
         wake.map(|w| (*w).clone()),
@@ -877,17 +906,11 @@ fn start(
 
 /// Mirrors [`SessionPlan`] to Linear when another plugin manages the plan.
 fn sync_plan(plan: Option<Res<SessionPlan>>, mut linear: ResMut<Linear>) {
-    let Some(plan) = plan else {
-        return;
-    };
-    if linear.last_external_plan.as_deref() == Some(plan.0.as_slice()) {
-        return;
+    if let Some(plan) = plan
+        && let Some(update) = linear.external_plan(&plan)
+    {
+        linear.queue(Job::Plan(update));
     }
-    linear.last_external_plan = Some(plan.0.clone());
-    linear.queue(Job::Plan {
-        plan: plan::external_json(&plan.0),
-        external: true,
-    });
 }
 
 /// Posts a note when the main agent's model is chosen after startup or
@@ -1108,7 +1131,7 @@ impl Linear {
         }
         self.issue_section = started.issue_section;
         if let Some(url) = started.url {
-            self.session_url = Some(url.clone());
+            self.linked.insert(url.clone());
             commands.spawn(SessionLink::new(SESSION_LINK_LABEL, url));
         }
     }
@@ -1146,9 +1169,7 @@ fn publish_link(
     let Ok(link) = links.get(added.entity) else {
         return;
     };
-    if linear.session_url.as_deref() == Some(link.url.as_str())
-        || !linear.linked.insert(link.url.clone())
-    {
+    if !linear.linked.insert(link.url.clone()) {
         return;
     }
     linear.queue(Job::Links(vec![link.clone()]));
@@ -1169,7 +1190,8 @@ fn turn_started(
     }
 }
 
-/// Takes in the records written since the last frame.
+/// Takes in the records written since the last frame, then moves the issue
+/// for a `done` reported meanwhile.
 fn read_records(
     mut records: MessageReader<EffectRecorded>,
     agents: MainAgentQuery,
@@ -1183,6 +1205,15 @@ fn read_records(
     for EffectRecorded(record) in records.read() {
         let is_main = main.is_some() && record.scope.as_deref() == main;
         linear.record(record, is_main, &mut commands);
+    }
+    if std::mem::take(&mut linear.reported_done) {
+        let state = match linear.opened_pull_request {
+            true => linear.pull_request_state.clone(),
+            false => None,
+        };
+        if let Some(state) = state.or_else(|| linear.done_state.clone()) {
+            linear.queue(Job::TransitionState(state));
+        }
     }
 }
 
@@ -1236,10 +1267,10 @@ fn report_outcome(
             linear.queue(Job::TransitionState(state));
         }
         linear.end(activity);
-        if matches!(called.args.status, OutcomeKind::Done)
-            && let Some(state) = linear.done_state.clone()
-        {
-            linear.queue(Job::TransitionState(state));
+        // The state waits for `read_records`: a `gh pr create` that settled
+        // in this frame decides between `done_state` and `pull_request_state`.
+        if matches!(called.args.status, OutcomeKind::Done) {
+            linear.reported_done = true;
         }
         ToolResult::success(ToolOutput::text(
             "Posted to the Linear issue. End the run now, without a comment of your own.",

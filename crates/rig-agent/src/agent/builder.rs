@@ -97,12 +97,12 @@ enum Binding {
 /// build: `<owner>/model:<label>` and `<owner>/retrieve:context#<n>`. Hosts sharing a table must choose distinct
 /// owners to avoid replacing each other's bindings. The explicit owner takes
 /// precedence over the agent name, then a generated `agent#<n>` label.
+#[derive(Default)]
 pub struct Building {
     /// The tools added through the builder.
     tools: ToolServer,
     /// The shared registry, if any; the builder's tools join it at build.
     shared: Option<ToolServerHandle>,
-    owner: Option<String>,
     pending: Vec<(Binding, ErasedHandler)>,
     recorder: Option<Arc<dyn Recorder + Send + Sync>>,
 }
@@ -274,7 +274,7 @@ impl AgentBuilder {
     /// Defaults to the agent's name, or a process-local `agent#<n>` counter.
     /// Use stable, distinct owners for replay and agents sharing a table.
     pub fn owner(mut self, label: impl Into<String>) -> Self {
-        self.stage.owner = Some(label.into());
+        self.stage.tools = self.stage.tools.owner(label);
         self
     }
 
@@ -292,13 +292,12 @@ impl AgentBuilder {
     /// Build the agent.
     pub fn build(self) -> Agent {
         let Self { mut config, stage } = self;
-        // Named agents need stable keys across processes for replay.
-        config.owner = Arc::from(
-            stage
-                .owner
-                .or_else(|| config.name.clone())
-                .unwrap_or_else(default_owner),
-        );
+        // Named agents and their own tools need stable keys across processes.
+        let mut tools = stage.tools;
+        let owner = tools
+            .owner
+            .get_or_insert_with(|| config.name.clone().unwrap_or_else(default_owner));
+        config.owner = Arc::from(owner.as_str());
         for (binding, handler) in stage.pending {
             let key = match binding {
                 Binding::Default => {
@@ -325,12 +324,10 @@ impl AgentBuilder {
         }
         let tool_server_handle = match stage.shared {
             Some(handle) => {
-                handle.extend(stage.tools);
+                handle.extend(tools);
                 handle
             }
-            // The builder's own registry takes the agent's owner, so a
-            // named agent's tool keys are stable too.
-            None => stage.tools.owner(config.owner.to_string()).run(),
+            None => tools.run(),
         };
         tool_server_handle.attach(&config.handlers);
         Agent {
@@ -368,13 +365,7 @@ impl AgentBuilder {
     fn start(handlers: Handlers, model: HandlerKey) -> Self {
         Self {
             config: AgentConfig::new(handlers, Key::new_unchecked(model)),
-            stage: Building {
-                tools: ToolServer::new(),
-                shared: None,
-                owner: None,
-                pending: Vec::new(),
-                recorder: None,
-            },
+            stage: Building::default(),
         }
     }
 

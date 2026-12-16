@@ -132,6 +132,84 @@ async fn shares_committed_messages_and_switches_agents_without_losing_the_receip
     assert_eq!(chat.into_messages().len(), 6);
 }
 
+#[tokio::test]
+async fn a_switched_model_sees_the_saved_branch_even_when_the_totals_match() {
+    use crate::test_utils::MockAddTool;
+    use rig_core::conversation::Conversation;
+    use serde_json::json;
+
+    let parent =
+        Conversation::from_messages([Message::user("numbers"), Message::assistant("ready")]);
+    for x in [1, 2] {
+        let args = json!({"x": x, "y": 5 - x});
+        let model = Model::from_turns([
+            MockTurn::tool_call("sum", "add", args.clone())
+                .with_usage(Usage::new().total_tokens(2)),
+            MockTurn::text("five").with_usage(Usage::new().total_tokens(4)),
+        ]);
+        let mut chat = AgentBuilder::new(model)
+            .tool(MockAddTool)
+            .max_turns(2)
+            .build_chat();
+        let mut branch = parent.clone();
+        chat.history = branch.messages().to_vec();
+        let start = chat.history.len();
+        let first = chat.prompt("sum").await.expect("tool roundtrip");
+        branch.extend(chat.history.drain(start..));
+        branch.validate().expect("paired history");
+        let saved = serde_json::to_vec(&branch).expect("save");
+        let restored: Conversation = serde_json::from_slice(&saved).expect("reload");
+
+        let next = Model::from_stream_turns([[
+            MockStreamEvent::text("ok"),
+            MockStreamEvent::final_response_with_total_tokens(7),
+        ]]);
+        chat.history = restored.into_messages();
+        let mut switched = chat.delegate(AgentBuilder::new(next.clone()).tool(MockAddTool).build());
+        let last = switched
+            .stream_text("which inputs?", |_| {})
+            .await
+            .expect("follow-up");
+        let requests = next.requests();
+        let [request] = requests.as_slice() else {
+            panic!("one follow-up")
+        };
+        let [_, _, _, proposal, result, _, _] = request.chat_history.as_slice() else {
+            panic!("one branch plus the follow-up")
+        };
+        let Message::Assistant(turn) = proposal.as_ref() else {
+            panic!("expected proposal")
+        };
+        let call = turn.tool_calls().next().expect("lookup");
+        assert_eq!(Some(&call.function.arguments), args.as_object());
+        assert_eq!(result.results().next().expect("result").call, call.id);
+        assert_eq!(first.output, "five");
+        assert_eq!(first.usage.total_tokens, Some(6));
+        assert_eq!(first.completion_calls.len(), 2);
+        assert_eq!(last.usage.total_tokens, Some(7));
+        assert_eq!(parent.messages().len(), 2);
+
+        let plain = Model::text("done");
+        let mut reader = switched.on(plain.clone());
+        reader.prompt("again").await.expect("tool-free follow-up");
+        let requests = plain.requests();
+        let [request] = requests.as_slice() else {
+            panic!("one tool-free follow-up")
+        };
+        let [_, _, _, proposal, result, ..] = request.chat_history.as_slice() else {
+            panic!("missing projected branch")
+        };
+        assert!(matches!(proposal.as_ref(), Message::Assistant(turn)
+            if turn.tool_calls().next().is_none() && turn.text().contains("add")));
+        assert!(
+            result
+                .rag_text()
+                .is_some_and(|text| text.contains("add") && text.contains('5'))
+        );
+        assert!(reader.history.starts_with(branch.messages()));
+    }
+}
+
 struct HoldSettlement(Arc<Notify>);
 
 impl AgentHook for HoldSettlement {

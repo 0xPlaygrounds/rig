@@ -105,13 +105,7 @@ impl ProjectedIndex for VectorizeVectorStore {
             .matches
             .into_iter()
             .filter(|m| threshold.is_none_or(|t| m.score >= t))
-            .map(|m| {
-                P::project(m.score, m.id, || {
-                    Ok(rig_core::json_utils::from_value(
-                        &m.metadata.unwrap_or_default(),
-                    )?)
-                })
-            })
+            .map(|m| P::project_json(m.score, m.id, || Ok(m.metadata.unwrap_or_default())))
             .collect()
     }
 }

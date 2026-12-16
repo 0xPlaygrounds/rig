@@ -34,7 +34,7 @@ pub(crate) fn set_fields<const N: usize>(
 ) -> serde_json::Map<String, serde_json::Value> {
     fields
         .into_iter()
-        .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+        .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value)))
         .collect()
 }
 

@@ -4,32 +4,22 @@
 
 use anyhow::Result;
 use rig::prelude::*;
-use rig::providers::openai::{self, OpenAI};
-
-const PREAMBLE: &str = "You are a comedian here to entertain the user using humour and jokes.";
-const PROMPT: &str = "Entertain me!";
-
-fn sample_history() -> Vec<Message> {
-    vec![
-        Message::user("Tell me a joke!"),
-        Message::assistant("Why did the chicken cross the road?\n\nTo get to the other side!"),
-    ]
-}
+use rig::providers::openai::{GPT_4O, OpenAI};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let agent = AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_4O))
-        .preamble(PREAMBLE)
-        .build();
-
-    let history = sample_history();
-    let reply = agent
-        .prompt(PROMPT)
-        .history(&history)
+    let reply = OpenAI::from_env()?
+        .completion(GPT_4O)
+        .instruct("You are a comedian here to entertain the user using humour and jokes.")
+        .prompt("Entertain me!")
+        .history([
+            Message::user("Tell me a joke!"),
+            Message::assistant("Why did the chicken cross the road?\n\nTo get to the other side!"),
+        ])
         .stream_text(|_| eprint!("."))
         .await?;
     eprintln!();
-    println!("{}", reply.output());
+    println!("{reply}");
 
     Ok(())
 }

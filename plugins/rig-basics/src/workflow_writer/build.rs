@@ -19,8 +19,12 @@ use crate::reload::ReloadStatus;
 pub(super) struct Checked {
     pub package: Package,
     pub settings: String,
-    pub evidence: Value,
-    pub staged: Option<Arc<Staged>>,
+    pub examples: usize,
+}
+
+pub(super) enum Built {
+    Probe(Checked, Value),
+    Trial(String, SessionId, Arc<Staged>),
 }
 
 pub(super) struct Staged {
@@ -61,20 +65,13 @@ impl Drop for Staged {
 }
 
 /// The exact material presented for this decision, not a model-supplied path.
-#[derive(Clone, Component)]
+#[derive(Clone)]
 pub(super) enum Work {
-    Check(Package, Vec<u8>),
+    Check(Package, String),
     Stage(Checked),
 }
 
 impl Work {
-    pub fn package(&self) -> &Package {
-        match self {
-            Self::Check(package, _) => package,
-            Self::Stage(checked) => &checked.package,
-        }
-    }
-
     pub fn start(
         &self,
         call: Entity,
@@ -94,10 +91,10 @@ impl Work {
                     .map_err(ToolExecutionError::from_error)
             }),
         );
-        commands.entity(call).try_insert((running, self.clone()));
+        commands.entity(call).try_insert(running);
     }
 
-    fn build(self, home: &Home, launcher: rig_tools::process::Launcher) -> io::Result<Checked> {
+    fn build(self, home: &Home, launcher: rig_tools::process::Launcher) -> io::Result<Built> {
         let rig = harness_protocol::launcher().ok_or_else(|| {
             io::Error::other("Start the agent with rig to build a native workflow")
         })?;
@@ -107,7 +104,6 @@ impl Work {
         let file = config::SettingsFile::read(&home.settings())
             .map_err(|_| io::Error::other("Could not check workflow settings"))?;
         let settings = base(&file);
-        let settings_text = file.document.to_string();
         let (package, operation, input) = match self {
             Self::Check(package, examples) => {
                 package.write(home)?;
@@ -125,7 +121,6 @@ impl Work {
         let sources = &package.sources;
         package.verify(home)?;
         workflow::candidate(home, &package.name, &package.revision)?;
-        let probe = input.is_some();
         let mut command = launcher.command(rig);
         command.args([
             "plugin",
@@ -139,14 +134,13 @@ impl Work {
             .env(env::HOME, home.root())
             .env(env::RUN, run.path());
         let (bytes, staged) = if let Some(examples) = input {
-            let examples = std::str::from_utf8(&examples).map_err(io::Error::other)?;
-            (sources.encode(&[examples]), None)
+            (sources.encode(&[&examples]), None)
         } else {
             let staged = Arc::new(Staged::new(&run)?);
             command
                 .arg(staged.id.as_str())
                 .env(env::SESSION, session.as_str());
-            (sources.encode(&[&settings_text]), Some(staged))
+            (sources.encode(&[&file.document.to_string()]), Some(staged))
         };
         let mut process = Process::start(
             command,
@@ -183,18 +177,23 @@ impl Work {
                 "Settings changed during workflow build. Check the workflow again.",
             ));
         }
-        let evidence = if probe {
-            serde_json::from_slice(&stdout)
-                .map_err(|e| io::Error::other(format!("Invalid probe output: {e}")))?
-        } else {
-            Value::Null
-        };
-        Ok(Checked {
-            package,
-            settings,
+        if let Some(staged) = staged {
+            return Ok(Built::Trial(package.name, package.revision, staged));
+        }
+        let evidence: Value = serde_json::from_slice(&stdout)
+            .map_err(|e| io::Error::other(format!("Invalid probe output: {e}")))?;
+        let examples = evidence
+            .get("cases")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        Ok(Built::Probe(
+            Checked {
+                package,
+                settings,
+                examples,
+            },
             evidence,
-            staged,
-        })
+        ))
     }
 }
 
@@ -203,43 +202,41 @@ pub(super) fn add(app: &mut App) {
 }
 
 fn finished(
-    event: On<Add<Done<Result<Checked, ToolExecutionError>>>>,
-    jobs: Query<(&Done<Result<Checked, ToolExecutionError>>, &Work), Without<Outcome>>,
+    event: On<Add<Done<Result<Built, ToolExecutionError>>>>,
+    jobs: Query<&Done<Result<Built, ToolExecutionError>>, Without<Outcome>>,
     status: Option<Res<ReloadStatus>>,
     mut commands: Commands,
 ) {
     let call = event.entity;
-    let Ok((job, work)) = jobs.get(call) else {
+    let Ok(job) = jobs.get(call) else {
         return;
     };
     let result = match &job.0 {
         Err(error) => ToolResult::failed(ToolExecutionError::other(error.to_string())),
-        Ok(checked) => {
-            let package = &checked.package;
-            if matches!(work, Work::Stage(_)) {
-                if matches!(
-                    status.as_deref(),
-                    Some(ReloadStatus::Idle | ReloadStatus::Failed)
-                ) {
-                    ToolResult::success(format!("Staged {} revision {} for a trial, not yet installed. End this turn now. Check for confirmation after reload. Do not repeat the action.", package.name, package.revision).into())
-                } else {
-                    ToolResult::failed(ToolExecutionError::other(
-                        "Reload unavailable or already pending. The workflow was not activated.",
-                    ))
-                }
+        Ok(Built::Trial(name, revision, _)) => {
+            if matches!(
+                status.as_deref(),
+                Some(ReloadStatus::Idle | ReloadStatus::Failed)
+            ) {
+                ToolResult::success(format!("Staged {name} revision {revision} for a trial, not yet installed. End this turn now. Check for confirmation after reload. Do not repeat the action.").into())
             } else {
-                let passed = checked.evidence.get("passed").and_then(Value::as_bool) == Some(true);
-                let output = rig_core::tool::ToolOutput::json(json!({
-                    "name": package.name, "revision": package.revision.as_str(), "probe": checked.evidence,
-                }));
-                if passed {
-                    ToolResult::success(output)
-                } else {
-                    ToolResult::failed(ToolExecutionError::other(
-                        "Probe failed. Inspect the requests and decisions before revising.",
-                    ))
-                    .with_output(output)
-                }
+                ToolResult::failed(ToolExecutionError::other(
+                    "Reload unavailable or already pending. The workflow was not activated.",
+                ))
+            }
+        }
+        Ok(Built::Probe(checked, evidence)) => {
+            let package = &checked.package;
+            let output = rig_core::tool::ToolOutput::json(json!({
+                "name": package.name, "revision": package.revision.as_str(), "probe": evidence,
+            }));
+            if evidence.get("passed").and_then(Value::as_bool) == Some(true) {
+                ToolResult::success(output)
+            } else {
+                ToolResult::failed(ToolExecutionError::other(
+                    "Probe failed. Inspect the requests and decisions before revising.",
+                ))
+                .with_output(output)
             }
         }
     };

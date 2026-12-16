@@ -107,6 +107,29 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn cargo_renderer_follows_the_terminal_plugin() {
+    let home = Home::at("/home/rig");
+    for (disable, terminal) in [
+        (String::new(), true),
+        (format!("disable = [\"{TUI}\"]"), false),
+    ] {
+        let plugins = home_with(&format!(
+            "[plugins]\nenable = [\"rig_rust_codemode::RustCodeModePlugin\"]\n{disable}\n"
+        ))
+        .unwrap_or_default();
+        let (manifest, _) = manifest(&home, &plugins, &RigSource::Registry).unwrap_or_default();
+        let dependency = manifest
+            .lines()
+            .find(|line| line.starts_with("rig-rust-codemode = "));
+        assert!(
+            dependency.is_some_and(|line| line.contains("\"tui\"") == terminal),
+            "{manifest}"
+        );
+    }
+}
+
 /// Enabling the database sessions plugin adds it, and its session stores,
 /// to the agent's build.
 #[test]

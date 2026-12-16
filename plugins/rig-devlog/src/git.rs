@@ -75,17 +75,8 @@ pub struct GitStore {
 /// Devlog and WIP revisions observed together for one issue.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RefPair {
-    devlog: Option<String>,
+    pub(crate) devlog: Option<String>,
     pub(crate) wip: Option<String>,
-}
-
-/// Devlog data loaded from Git ref storage.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoadedDevlog {
-    /// Parsed `state.json` contents.
-    pub state: DevlogState,
-    /// Commit SHA at `ref_name`.
-    pub commit: String,
 }
 
 /// Result of committing and optionally pushing a devlog snapshot.
@@ -250,7 +241,7 @@ impl GitStore {
     ///
     /// Returns `Ok(None)` when neither remote nor local ref exists yet, and returns `Err` when
     /// the ref exists with missing or corrupt `state.json`.
-    pub fn load_from_ref(&mut self, launcher: &Launcher) -> Result<Option<LoadedDevlog>, GitError> {
+    pub fn load_from_ref(&mut self, launcher: &Launcher) -> Result<Option<DevlogState>, GitError> {
         let git = Git::new(launcher, &self.repo);
         // update-ref's line protocol requires ordinary, fully qualified refnames.
         git.checked(&["check-ref-format", &self.ref_name])?;
@@ -283,10 +274,7 @@ impl GitStore {
                 context: format!("parse {}:state.json", self.ref_name),
                 source,
             })?;
-            Some(LoadedDevlog {
-                state,
-                commit: commit.clone(),
-            })
+            Some(state)
         } else {
             None
         };

@@ -51,7 +51,7 @@ use rig_core::conversation::{Aside, AsideId, Author, CallRef, Entry, StopCause};
 use rig_core::effect::Decider;
 use rig_core::message::{CallId, ToolCall};
 use rig_core::tool::{ToolResult, ToolResultContext};
-use rig_memory::Session;
+use rig_memory::{SavedAgent, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use web_time::SystemTime;
@@ -65,7 +65,7 @@ use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
 use super::stage::{Admitted, Decision, ForAgent, PendingDecision, Started};
-use super::tools::{Footprint, ToolRequest};
+use super::tools::{OriginalCall, ToolRequest};
 use super::turn::{Stopper, not_finished, turn_call};
 
 /// The kind of the aside that marks a call that may change something from
@@ -144,32 +144,88 @@ fn reconcile_marks(
         .map(move |i| Some(marks.get_mut(i?)?.take()?.1))
 }
 
-/// Writes a fresh start mark after the last entry, or settles a call in
-/// place. An already settled call needs neither a rewrite nor its facts.
-pub(crate) fn mark_call(
-    conversation: &mut rig_core::conversation::Conversation,
-    (call, at): (&CallId, CallRef),
-    settled: Option<&dyn Fn() -> (ToolResult, ToolResultContext)>,
+/// Position, aside and settlement status of each valid positioned mark.
+fn positions(conversation: &Conversation) -> impl Iterator<Item = (CallRef, AsideId, bool)> {
+    marks(conversation).filter_map(|(id, mark)| {
+        Some((mark.slot().1?, id, matches!(mark, CallMark::Settled { .. })))
+    })
+}
+
+/// Writes starts or lazy settlements in caller order. For a batch, select the
+/// first valid mark per requested position before writing any new ones.
+pub(crate) fn mark_calls<'a, F: Fn() -> (ToolResult, ToolResultContext)>(
+    agents: &mut Query<&mut Conversation>,
+    calls: impl Iterator<Item = (Entity, &'a OriginalCall, Option<F>)> + Clone,
 ) {
-    let had = marks(conversation).find(|(_, mark)| mark.slot().1 == Some(at));
-    let mark = match settled {
-        Some(_) if matches!(had, Some((_, CallMark::Settled { .. }))) => return,
+    let mut probe = calls.clone();
+    if probe.next().is_none() {
+        return;
+    }
+    let mut selected = HashMap::<Entity, HashMap<CallRef, _>>::new();
+    if probe.next().is_some() {
+        for (agent, call, _) in calls.clone() {
+            selected.entry(agent).or_default().insert(call.at, None);
+        }
+        for (&agent, slots) in &mut selected {
+            let Ok(conversation) = agents.get(agent) else {
+                continue;
+            };
+            let mut missing = slots.len();
+            for (at, id, settled) in positions(conversation) {
+                if let Some(slot) = slots.get_mut(&at).filter(|slot| slot.is_none()) {
+                    *slot = Some((id, settled));
+                    missing -= 1;
+                    if missing == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (agent, original, answer) in calls {
+        let Ok(conversation) = agents.get_mut(agent) else {
+            continue;
+        };
+        let conversation = conversation.into_inner();
+        // Singles need no index. At saturation an earlier addition can
+        // overwrite the selected aside, so look it up live as well.
+        let had = selected
+            .get_mut(&agent)
+            .and_then(|slots| slots.remove(&original.at))
+            .filter(|had| had.is_none_or(|(id, _)| id.get() != u64::MAX))
+            .unwrap_or_else(|| {
+                positions(conversation)
+                    .find_map(|(at, id, done)| (at == original.at).then_some((id, done)))
+            });
+        if answer.is_some() && matches!(had, Some((_, true))) {
+            continue;
+        }
+        write_mark(conversation, original, answer, had.map(|(id, _)| id));
+    }
+}
+
+fn write_mark(
+    conversation: &mut rig_core::conversation::Conversation,
+    original: &OriginalCall,
+    settled: Option<impl Fn() -> (ToolResult, ToolResultContext)>,
+    had: Option<AsideId>,
+) {
+    let call = original.id.clone();
+    let at = Some(original.at);
+    let mark = match &settled {
         Some(answer) => {
             let (result, facts) = answer();
             CallMark::Settled {
-                call: call.clone(),
-                at: Some(at),
+                call,
+                at,
                 result,
                 facts,
             }
         }
-        None => CallMark::Started {
-            call: call.clone(),
-            at: Some(at),
-        },
+        None => CallMark::Started { call, at },
     };
     let value = serde_json::to_value(mark).unwrap_or_default();
-    if let Some((id, _)) = had
+    if let Some(id) = had
         && settled.is_some()
     {
         if let Some(aside) = conversation.aside(id).cloned() {
@@ -179,7 +235,7 @@ pub(crate) fn mark_call(
     }
     let after = conversation.entries().next_back().map(|entry| entry.id);
     let aside = Aside::new(CALL_MARK, Author::rig(), value).after(after);
-    if let Some((id, _)) = had {
+    if let Some(id) = had {
         conversation.replace_aside(id, aside);
     } else {
         conversation.add_aside(aside);
@@ -234,7 +290,7 @@ pub(crate) fn commit_results(
 /// ```
 #[derive(Component, Clone, Debug)]
 pub enum Interrupted {
-    /// It started and had no result.
+    /// This call or its replacement may have changed something and left no result.
     Started,
     /// It settled with this result while its reply still ran.
     Settled(ToolResult),
@@ -285,17 +341,16 @@ pub(crate) fn stop_restored(
 
 /// Answers each restored call still [`Interrupted`], undecided and unheld,
 /// once every gate ran, as `rig-ecs`.
-pub(crate) fn answer_interrupted(
-    mut calls: Query<(&Interrupted, Option<&Footprint>, &mut Decision), PendingDecision>,
-) {
-    for (interrupted, footprint, mut decision) in &mut calls {
+pub(crate) fn answer_interrupted(mut calls: Query<(&Interrupted, &mut Decision), PendingDecision>) {
+    for (interrupted, mut decision) in &mut calls {
         if decision.is_decided() {
             continue;
         }
         let result = match interrupted {
             Interrupted::Settled(result) => result.clone(),
             Interrupted::Started => {
-                not_finished(&StopCause::Restarted.to_string(), true, footprint)
+                // The mark is for a possible write, even if the original only reads.
+                not_finished(&StopCause::Restarted.to_string(), true, None)
             }
         };
         decision.decide(Decider::plugin("rig-ecs"), result);
@@ -341,7 +396,7 @@ pub(crate) fn restore_session(world: &mut World) {
             return;
         }
     }
-    let Some(Opened(session)) = world.remove_resource::<Opened>() else {
+    let Some(Opened(mut session)) = world.remove_resource::<Opened>() else {
         return;
     };
     let Some(SessionLog(log)) = world.get_resource::<SessionLog>().cloned() else {
@@ -352,7 +407,12 @@ pub(crate) fn restore_session(world: &mut World) {
         .iter()
         .map(|repair| Notice::warn(None, format!("While resuming the session: {repair}.")))
         .collect();
-    let agents = populate_world(world, &session, &mut notices);
+    // Writer::open already removed retired agents and their descendants.
+    let active = session.agents.iter_mut().map(|agent| {
+        let conversation = std::mem::take(&mut agent.conversation);
+        (&*agent, Conversation(conversation))
+    });
+    let agents = populate_world(world, &session.saved, active, &mut notices);
     let mut parents = world.query::<&SpawnedBy>();
     let parents = parents.query(world);
     let bound = agents.len();
@@ -391,14 +451,22 @@ pub(crate) fn restore_session(world: &mut World) {
 /// ```
 pub fn project_session(world: &mut World, session: &Session) -> Vec<Entity> {
     let mut notices = Vec::new();
-    let agents = populate_world(world, session, &mut notices);
+    let active = session
+        .active_agents()
+        .map(|a| (a, Conversation(a.conversation.clone())));
+    let agents = populate_world(world, &session.saved, active, &mut notices);
     for notice in notices {
         warn!("{}", notice.text);
     }
     agents
 }
 
-fn populate_world(world: &mut World, session: &Session, notices: &mut Vec<Notice>) -> Vec<Entity> {
+fn populate_world<'a>(
+    world: &mut World,
+    saved: &BTreeMap<String, Value>,
+    agents: impl Iterator<Item = (&'a SavedAgent, Conversation)>,
+    notices: &mut Vec<Notice>,
+) -> Vec<Entity> {
     let registry = world.get_resource::<AppTypeRegistry>().cloned();
     let registry = registry.unwrap_or_default();
     let registry = registry.read();
@@ -414,7 +482,7 @@ fn populate_world(world: &mut World, session: &Session, notices: &mut Vec<Notice
             format!("Skipped saved {what} `{key}`: {failure}; its next save replaces it."),
         )),
     };
-    for (key, value) in &session.saved {
+    for (key, value) in saved {
         let restored = read_saved(&keys, &registry, key, value).and_then(|(component, value)| {
             let mut resource = resource_entity(world, component).map_err(Unread::Failed)?;
             component.insert(&mut resource, value.as_partial_reflect(), &registry);
@@ -426,8 +494,7 @@ fn populate_world(world: &mut World, session: &Session, notices: &mut Vec<Notice
     }
     let mut entities = HashMap::new();
     let mut links = Vec::new();
-    for agent in session.active_agents() {
-        let conversation = Conversation(agent.conversation.clone());
+    for (agent, conversation) in agents {
         let mut read = Vec::new();
         for (key, value) in &agent.saved {
             match read_saved(&keys, &registry, key, value) {

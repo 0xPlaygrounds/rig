@@ -608,7 +608,7 @@ fn fed_replies_keep_unknown_items_and_only_the_first_failure() {
         } else {
             Ok(()) // Without a provider end, conclusion itself fails.
         };
-        let decoded = super::settle(state, items, fed, "echo", serde_json::Value::Null);
+        let decoded = super::recorded(state, items, fed, "echo");
         let expected = |error: &ProviderError| match error {
             ProviderError::Provider(message) => queued && message == "first failure",
             ProviderError::Truncated => !queued,
@@ -650,12 +650,11 @@ fn a_fed_error_keeps_the_request_id_and_outranks_the_end() {
     let mut state = State::<Completion>::new(ReplyFold::relayed("echo"));
     state.request_id = Some("opening".into());
     state.end = Some(Finish::default());
-    let decoded = super::settle(
+    let decoded = super::recorded(
         state,
         Default::default(),
         Err(ProviderError::from_provider_body("tail")),
         "echo",
-        serde_json::Value::Null,
     );
     let failure = decoded.outcome.expect_err("a failed turn cannot finish");
     assert_eq!(failure.provider_request_id(), Some("opening"));
@@ -1423,4 +1422,21 @@ async fn a_streamed_reply_with_another_2xx_status_is_read() {
             "status {status}: {response:?}"
         );
     }
+}
+
+#[test]
+fn a_rejected_unary_batch_leaves_no_visible_suffix() {
+    use crate::operation::ModelListing;
+    use crate::streaming::Item;
+    use crate::wire::State;
+
+    let mut state = State::<ModelListing>::new(Default::default());
+    let mut items = [
+        Err(ProviderError::from_provider_body("first")),
+        Ok(Item::Unknown(json!("later").into())),
+    ]
+    .into();
+    let error = state.drain(&mut items, None).expect_err("queued failure");
+    assert_eq!(error.provider_response_body(), Some("first"));
+    assert!(items.is_empty(), "a failed attempt exposed its suffix");
 }

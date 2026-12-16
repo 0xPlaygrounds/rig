@@ -336,8 +336,8 @@ fn last(path: &syn::Path) -> Option<String> {
 struct Function {
     /// Whether it destructures `OptionFields`.
     destructures_fields: bool,
-    /// The lines it calls `options::param` on.
-    param_calls: Vec<usize>,
+    /// The lines and names of pre-encode parameter readers it calls.
+    param_calls: Vec<(usize, &'static str)>,
     /// Its parameters typed `CompletionRequest` or a reference to one.
     request_bindings: Vec<String>,
 }
@@ -459,9 +459,9 @@ impl Guard<'_> {
         if let Some(function) = self.function.pop()
             && function.destructures_fields
         {
-            for line in function.param_calls {
+            for (line, reader) in function.param_calls {
                 self.findings.push(format!(
-                    "options-mapping: {}:{line}: `options::param` in a function that maps \
+                    "options-mapping: {}:{line}: `options::{reader}` in a function that maps \
                      `OptionFields`: a mapping cannot defer to a raw key",
                     self.file
                 ));
@@ -603,11 +603,14 @@ impl<'ast> Visit<'ast> for Guard<'_> {
                     "builds a CompletionRequest, whose options the wire would choose",
                 );
             }
-            if self.ends_with(&func.path, &["options", "param"]) {
-                let line = call.span().start().line;
-                if let Some(function) = self.function.last_mut() {
-                    function.param_calls.push(line);
-                }
+            if let Some(reader) = ["param", "any_param"]
+                .into_iter()
+                .find(|name| self.ends_with(&func.path, &["options", name]))
+                && let Some(function) = self.function.last_mut()
+            {
+                function
+                    .param_calls
+                    .push((call.span().start().line, reader));
             }
             let serializes = ["to_value", "to_vec", "to_string"]
                 .iter()

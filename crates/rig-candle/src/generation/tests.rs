@@ -53,62 +53,54 @@ fn sampler_respects_repeat_penalty_cutoffs_and_same_seed_determinism() {
 
     // Greedy picks argmax (token 1); heavy repeat penalty on duplicate token 1
     // drops logit 1 from 3.0 to 1.5, so token 3 (2.5) wins.
-    let mut greedy = Sampler::new(7, Sampling::ArgMax);
-    assert_eq!(greedy.sample(&logits, 1.0, &[]).expect("argmax"), 1);
-    assert_eq!(
-        greedy.sample(&logits, 2.0, &[1, 1, 1]).expect("penalized"),
-        3
-    );
+    let mut greedy = Sampler::new(GenerationConfig {
+        temperature: 0.0,
+        repeat_penalty: 2.0,
+        ..Default::default()
+    });
+    assert_eq!(greedy.sample(&logits, &[]).expect("argmax"), 1);
+    assert_eq!(greedy.sample(&logits, &[1, 1, 1]).expect("penalized"), 3);
 
     // Top-K = 2 must only draw from the top 2 tokens ({1, 3}).
-    let mut top_k = Sampler::new(
-        42,
-        Sampling::TopK {
-            k: 2,
-            temperature: 1.0,
-        },
-    );
+    let mut top_k = Sampler::new(GenerationConfig {
+        seed: 42,
+        top_k: Some(2),
+        top_p: None,
+        temperature: 1.0,
+        ..Default::default()
+    });
     for _ in 0..64 {
-        let tok = top_k.sample(&logits, 1.0, &[]).expect("top_k");
+        let tok = top_k.sample(&logits, &[]).expect("top_k");
         assert!(tok == 1 || tok == 3, "unexpected token {tok}");
     }
 
     // Top-P with peaked distribution must never draw low-probability tail tokens.
     let peaked =
         Tensor::new(&[20.0_f32, 0.0, -20.0, -20.0, -20.0, -20.0], &Device::Cpu).expect("peaked");
-    let mut top_p = Sampler::new(
-        99,
-        Sampling::TopP {
-            p: 0.9,
-            temperature: 1.0,
-        },
-    );
+    let mut top_p = Sampler::new(GenerationConfig {
+        seed: 99,
+        top_p: Some(0.9),
+        temperature: 1.0,
+        ..Default::default()
+    });
     for _ in 0..32 {
-        assert_eq!(top_p.sample(&peaked, 1.0, &[]).expect("top_p"), 0);
+        assert_eq!(top_p.sample(&peaked, &[]).expect("top_p"), 0);
     }
 
     // Same seed produces identical draw sequences for TopKThenTopP.
-    let mut a = Sampler::new(
-        123,
-        Sampling::TopKThenTopP {
-            k: 4,
-            p: 0.85,
-            temperature: 0.8,
-        },
-    );
-    let mut b = Sampler::new(
-        123,
-        Sampling::TopKThenTopP {
-            k: 4,
-            p: 0.85,
-            temperature: 0.8,
-        },
-    );
+    let config = GenerationConfig {
+        seed: 123,
+        top_k: Some(4),
+        top_p: Some(0.85),
+        ..Default::default()
+    };
+    let mut a = Sampler::new(config.clone());
+    let mut b = Sampler::new(config);
     let seq_a: Vec<u32> = (0..32)
-        .map(|_| a.sample(&logits, 1.1, &[0, 2]).expect("a"))
+        .map(|_| a.sample(&logits, &[0, 2]).expect("a"))
         .collect();
     let seq_b: Vec<u32> = (0..32)
-        .map(|_| b.sample(&logits, 1.1, &[0, 2]).expect("b"))
+        .map(|_| b.sample(&logits, &[0, 2]).expect("b"))
         .collect();
     assert_eq!(seq_a, seq_b);
 
@@ -121,6 +113,48 @@ fn sampler_respects_repeat_penalty_cutoffs_and_same_seed_determinism() {
         .expect("narrow")
         .squeeze(0)
         .expect("sq");
-    let mut s = Sampler::new(1, Sampling::ArgMax);
-    assert_eq!(s.sample(&strided, 1.0, &[]).expect("strided"), 0);
+    assert_eq!(greedy.sample(&strided, &[]).expect("strided"), 0);
+}
+
+#[test]
+fn truncating_prompt_history_preserves_each_draw_as_the_window_moves() {
+    let logits =
+        Tensor::new(&[1.0_f32, 1.5, 1.6, -1.0], &candle_core::Device::Cpu).expect("logits");
+    for (repeat_penalty, repeat_last_n) in [(1.0, 4), (2.0, 0), (2.0, 3), (2.0, 64)] {
+        let mut full = vec![1, 0, 2, 1, 2, 3];
+        let config = GenerationConfig {
+            repeat_penalty,
+            repeat_last_n,
+            ..Default::default()
+        };
+        let mut a = Sampler::new(config.clone());
+        let mut b = Sampler::new(config);
+        let mut trimmed = recent_tokens(&full, b.config.repeat_last_n).to_vec();
+        for _ in 0..12 {
+            let token = a.sample(&logits, &full).expect("full");
+            assert_eq!(b.sample(&logits, &trimmed).expect("trimmed"), token);
+            full.push(token);
+            trimmed.push(token);
+        }
+    }
+}
+
+#[test]
+fn effective_cutoffs_match_uncut_and_single_winner_draws() {
+    let logits = Tensor::new(&[0.0_f32, 0.1, 0.2, 0.3], &candle_core::Device::Cpu).expect("logits");
+    let draws = |top_k, top_p| {
+        let mut sampler = Sampler::new(GenerationConfig {
+            top_k,
+            top_p,
+            ..Default::default()
+        });
+        (0..32)
+            .map(|_| sampler.sample(&logits, &[]).expect("draw"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(draws(Some(4), Some(1.0)), draws(None, None));
+    assert_eq!(draws(Some(4), Some(0.8)), draws(None, Some(0.8)));
+    assert_eq!(draws(Some(3), Some(0.1)), vec![3; 32]);
+    assert_eq!(draws(None, Some(0.1)), vec![3; 32]);
+    assert_eq!(draws(Some(1), None), vec![3; 32]);
 }
