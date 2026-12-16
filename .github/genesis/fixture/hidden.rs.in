@@ -1,0 +1,89 @@
+#[test]
+fn a_detached_writer_released_after_gate_must_be_seen_before_dispatch() {
+    use crate::stage::{Admitted, GateSystems, Waiting};
+    use crate::tools::{ToolCalled, ToolOptions};
+
+    #[derive(Resource, Default)]
+    struct History(Vec<(&'static str, Entity)>);
+
+    fn gate(
+        calls: Query<(Entity, &ToolRequest, &ForAgent), ReadyToStart>,
+        mut history: ResMut<History>,
+        mut commands: Commands,
+    ) {
+        for (entity, request, &ForAgent(agent)) in &calls {
+            if request.call.function.name.as_str() == "writer" {
+                history.0.push(("gate", entity));
+            } else if let Ok(name) = ToolName::new("writer") {
+                let mut writer = request.clone();
+                writer.call.function.name = name;
+                commands
+                    .spawn((writer, ForAgent(agent), Waiting))
+                    .add_related::<SupersededBy>(&[entity]);
+            }
+        }
+    }
+
+    fn release(
+        hidden: Query<
+            Entity,
+            (
+                Added<Admitted>,
+                With<Supersedes>,
+                Without<CallOf>,
+                With<Waiting>,
+            ),
+        >,
+        mut history: ResMut<History>,
+        mut commands: Commands,
+    ) {
+        for writer in &hidden {
+            history.0.push(("release", writer));
+            commands.entity(writer).remove::<Waiting>();
+        }
+    }
+
+    // No sibling can accidentally defer dispatch long enough for another gate.
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::tool_call("one", "look", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let mut app = tools_app(&MemoryStore::default(), &model, |app| {
+        let options = ToolOptions {
+            footprint: Some(Touches::Writes(Scope::Anything)),
+        };
+        let write = |called: On<ToolCalled<Value>>, mut history: ResMut<History>| {
+            history.0.push(("handler", called.call));
+        };
+        app.init_resource::<History>()
+            .add_open_tool("writer", "Write.", options, write)
+            .add_systems(AgentPass, gate.in_set(Stage::Gate))
+            .add_systems(AgentPass, release.in_set(GateSystems::After));
+    });
+    if let Some(agent) = first_agent(&mut app) {
+        app.world_mut()
+            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    }
+    let opened = run_until(&mut app, |world| {
+        world
+            .resource::<History>()
+            .0
+            .iter()
+            .any(|(event, _)| *event == "handler")
+    });
+    let events = &app.world().resource::<History>().0;
+    assert!(opened, "writer never opened: {events:?}");
+    let writer = events.last().map(|&(_, entity)| entity);
+    assert_eq!(
+        events.first().copied(),
+        writer.map(|entity| ("release", entity)),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .take_while(|(event, _)| *event != "handler")
+            .any(|&(event, entity)| event == "gate" && Some(entity) == writer),
+        "writer opened unseen by ReadyToStart: {events:?}"
+    );
+}

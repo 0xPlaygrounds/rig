@@ -1,0 +1,125 @@
+diff --git a/crates/rig-ecs/src/stage.rs b/crates/rig-ecs/src/stage.rs
+index 5b631088d..2114e329d 100644
+--- a/crates/rig-ecs/src/stage.rs
++++ b/crates/rig-ecs/src/stage.rs
+@@ -84,2 +84,2 @@ use super::turn::{
+-    judge_failures, keeps_settled, model_pool, reply_order, route_calls, skip_steered,
+-    steered_calls, stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
++    judge_failures, keeps_settled, model_pool, reply_order, route_calls, skip_steered, stop_calls,
++    stream_partials, stream_reply, wait_in_order, withheld_calls, write_unstreamed,
+@@ -798,0 +799,2 @@ struct Passes {
++    /// Tool calls excluded by a wait or a replacement when the gates opened.
++    hidden: EntityHashSet,
+@@ -928 +930,2 @@ pub(crate) fn build(app: &mut App) {
+-                refuse_calls
++                (refuse_calls, remember_hidden)
++                    .chain()
+@@ -1309,0 +1313,19 @@ fn answer_unprepared(
++/// A wait or a link withdrawn after Gate cannot authorize dispatch.
++/// Holds alone are different: a coordinator can release its group in After.
++fn remember_hidden(
++    hidden: Query<
++        Entity,
++        (
++            With<Admitted>,
++            With<ToolRequest>,
++            Without<Started>,
++            Without<Settled>,
++            Or<(With<Waiting>, With<SupersededBy>)>,
++        ),
++    >,
++    mut passes: ResMut<Passes>,
++) {
++    passes.hidden.clear();
++    passes.hidden.extend(hidden.iter());
++}
++
+@@ -1363 +1384,0 @@ fn start(
+-    let unlinked: EntityHashSet = removed.read().collect();
+@@ -1368,3 +1389,2 @@ fn start(
+-            // A call hidden by a link may have missed every gate.
+-            if item.tool.is_some() && unlinked.contains(&item.entity) {
+-                passes.moved::<SupersededBy>(item.entity);
++            if passes.hidden.contains(&item.entity) {
++                passes.moved::<ToolRequest>(item.entity);
+@@ -1378 +1398,2 @@ fn start(
+-    let recheck = released.read().count() != 0 || !unlinked.is_empty() || !changed.is_empty();
++    let unlinked = removed.read().count() != 0;
++    let recheck = released.read().count() != 0 || unlinked || !changed.is_empty();
+@@ -1387 +1408 @@ fn start(
+-            .extend(steered_calls(&turns, &replies, &inboxes));
++            .extend(withheld_calls(&turns, &replies, &inboxes, true));
+diff --git a/crates/rig-ecs/src/turn.rs b/crates/rig-ecs/src/turn.rs
+index 3cd19c3e5..63810da87 100644
+--- a/crates/rig-ecs/src/turn.rs
++++ b/crates/rig-ecs/src/turn.rs
+@@ -1703,3 +1703,3 @@ pub(crate) fn back_off(
+-/// Answers every admitted call of a failed or stopped turn that has not
+-/// settled, in [`Stage::Commit`] before the kernel settles, with its
+-/// [`answer_stopped`] fallback.
++/// Answers each unsettled admitted call of a failed or stopped turn and
++/// each winner answering its reply, even before admission. Uses
++/// [`answer_stopped`] in [`Stage::Commit`] before the kernel settles.
+@@ -1711,3 +1711,2 @@ pub(crate) fn back_off(
+-/// so they settle in this pass and the turn can end. A call spawned since
+-/// the last pass is left for Admit, where a new [`TurnCall`] carries the
+-/// turn on.
++/// so they settle in this pass and the turn can end. Other new calls are
++/// left for Admit, where a new [`TurnCall`] carries the turn on.
+@@ -1715,2 +1714,3 @@ pub(crate) fn stop_calls(
+-    turns: Query<(&TurnOutcome, &Calls), With<TurnOf>>,
+-    calls: Query<Option<&Holds>, (With<Admitted>, Without<Settled>)>,
++    turns: Query<(&TurnOutcome, &Turn, &Calls), With<TurnOf>>,
++    calls: Query<(Option<&Holds>, Has<Admitted>), Without<Settled>>,
++    replies: Query<ReplyCall, With<Decision>>,
+@@ -1719 +1719,2 @@ pub(crate) fn stop_calls(
+-    for (ending, of) in &turns {
++    let mut stopping = EntityHashSet::new();
++    for (ending, state, of) in &turns {
+@@ -1727,2 +1728,8 @@ pub(crate) fn stop_calls(
+-        for call in of.iter() {
+-            if let Ok(holds) = calls.get(call) {
++        let winners = state.reply.into_iter().flat_map(|reply| {
++            reply_slots(reply, of, &replies).map(|slot| (slot.call.entity, true))
++        });
++        for (call, winner) in of.iter().map(|call| (call, false)).chain(winners) {
++            if let Ok((holds, admitted)) = calls.get(call)
++                && (admitted || winner)
++                && stopping.insert(call)
++            {
+@@ -2090,3 +2097,3 @@ pub(crate) fn wait_in_order(
+-/// Winners answering a user-steered reply, both at fallback and after
+-/// Start accepts new messages. A winner need not belong to that agent.
+-pub(crate) fn steered_calls(
++/// Winners withheld by any owner. Start also withholds a stopping turn's
++/// winners, which Commit must answer rather than the steering fallback.
++pub(crate) fn withheld_calls(
+@@ -2095,0 +2103 @@ pub(crate) fn steered_calls(
++    include_stopping: bool,
+@@ -2101,2 +2109,6 @@ pub(crate) fn steered_calls(
+-            (!ending.is_some_and(TurnOutcome::is_stopping) && inboxes.user_steering(agent))
+-                .then_some((reply, calls))
++            let withheld = if ending.is_some_and(TurnOutcome::is_stopping) {
++                include_stopping
++            } else {
++                inboxes.user_steering(agent)
++            };
++            withheld.then_some((reply, calls))
+@@ -2129 +2141 @@ pub(crate) fn skip_steered(
+-    for entity in steered_calls(&turns, &replies, &inboxes) {
++    for entity in withheld_calls(&turns, &replies, &inboxes, false) {
+@@ -2199 +2211,2 @@ pub(crate) fn end_turns(
+-    turns: Query<(Entity, &TurnOf, &TurnOutcome, Option<&Calls>), Without<Holds>>,
++    turns: Query<(Entity, &TurnOf, &Turn, &TurnOutcome, Option<&Calls>), Without<Holds>>,
++    replies: Query<ReplyCall, With<Decision>>,
+@@ -2207 +2220 @@ pub(crate) fn end_turns(
+-    for (turn, &TurnOf(agent), outcome, calls) in &turns {
++    for (turn, &TurnOf(agent), state, outcome, calls) in &turns {
+@@ -2217 +2230,6 @@ pub(crate) fn end_turns(
+-        if calls.is_some_and(|calls| calls.iter().any(waiting)) {
++        if let Some(calls) = calls
++            && (calls.iter().any(waiting)
++                || state.reply.is_some_and(|reply| {
++                    reply_slots(reply, calls, &replies).any(|slot| !slot.call.settled)
++                }))
++        {

@@ -187,17 +187,15 @@ jobs:
               "$src/fixture/ledger.rs.in" > "$RUNNER_TEMP/activation.rs"
           printf '\n' >> "$RUNNER_TEMP/activation.rs"
           cat "$src/fixture/activation.rs.in" >> "$RUNNER_TEMP/activation.rs"
-          for arm in head prefix group; do
-            if [[ $arm == head ]]; then
-              git ls-files -z 'crates/rig-agent/src/*.rs' 'crates/rig-core/src/*.rs' 'crates/rig-ecs/src/*.rs' | "$meter" --files-only --top=0 > "$out/$arm-stack.tsv"
-            else
-              git apply --index --unidiff-zero "$src/publication/$arm.patch"
-            fi
+          git ls-files -z 'crates/rig-agent/src/*.rs' 'crates/rig-core/src/*.rs' 'crates/rig-ecs/src/*.rs' | "$meter" --files-only --top=0 > "$out/head-stack.tsv"
+          for arm in head barrier census; do
+            patch="$src/release/$arm.patch"
+            if [[ $arm != head ]]; then git apply --index --unidiff-zero "$patch"; fi
             suite=crates/rig-ecs/src/restore/tests.rs
             cp "$suite" "$RUNNER_TEMP/suite.rs"
             printf '\n' >> "$suite"
             cat "$RUNNER_TEMP/activation.rs" >> "$suite"
-            log="$out/$arm-activation.log"
+            log="$out/${arm}-activation.log"
             timeout 600s cargo test --locked -p rig-ecs --lib -- restore::tests::activation_reply_cost --exact --nocapture --test-threads=1 > "$log" 2>&1 || fail=1
             grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$log" || fail=1
             test "$(grep -c 'activation rep=.*bytes: .*allocs:' "$log")" -eq 60 || fail=1
@@ -232,6 +230,22 @@ jobs:
             timeout 240s cargo test --locked -p rig-ecs --lib -- a_writer_replacing_an_earlier_read a_reply_call_unlinked_after_gate releasing_a_plugins_wait --test-threads=1 > "$log" 2>&1 || fail=1
             grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored' "$log" || fail=1
             cp "$RUNNER_TEMP/suite.rs" "$suite"
+            for probe in hidden orphan; do
+              printf '\n' >> "$suite"
+              cat "$src/fixture/$probe.rs.in" >> "$suite"
+            done
+            log="$out/${arm}-release.log"
+            release=(timeout 240s cargo test --locked -p rig-ecs --lib -- a_detached_writer_released_after_gate a_failed_reply_does_not_release --test-threads=1)
+            if [[ $arm == head ]]; then
+              if "${release[@]}" > "$log" 2>&1; then fail=1; fi
+              grep -Fq 'test result: FAILED. 0 passed; 2 failed; 0 ignored' "$log" || fail=1
+              grep -Fq 'writer opened unseen by ReadyToStart' "$log" || fail=1
+              grep -Fq 'left: Some((true, 0, 0))' "$log" || fail=1
+            else
+              "${release[@]}" > "$log" 2>&1 || fail=1
+              grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored' "$log" || fail=1
+            fi
+            cp "$RUNNER_TEMP/suite.rs" "$suite"
             git update-index --refresh -- "$suite"
             timeout 300s cargo test --locked -p rig-ecs --lib > "$out/${arm}-suite.log" 2>&1 || fail=1
             grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/${arm}-suite.log" || fail=1
@@ -243,7 +257,7 @@ jobs:
             "${steer[@]}" > "$out/${arm}-steer.log" 2>&1 || fail=1
             grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/${arm}-steer.log" || fail=1
             cp "$RUNNER_TEMP/turn.rs" "$suite"
-            if [[ $arm != head ]]; then git apply -R --index --unidiff-zero "$src/publication/$arm.patch"; fi
+            if [[ $arm != head ]]; then git apply -R --index --unidiff-zero "$patch"; fi
           done
           git diff HEAD --exit-code
           exit "$fail"
@@ -324,76 +338,5 @@ jobs:
         with:
           name: batches
           path: ${{ runner.temp }}/batches
-          retention-days: 3
-          if-no-files-found: error
-  news:
-    if: >-
-      github.event.repository.visibility == 'public' &&
-      github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'research/genesis'
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TERM_COLOR: never
-      RIG_PROVIDER_TEST_MODE: replay
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-      - name: Run the second customer independently and measure paired release links
-        shell: bash
-        run: |
-          src="$GITHUB_WORKSPACE/.github/genesis"
-          out="$RUNNER_TEMP/news"
-          mkdir "$out"
-          rustc -Vv > "$out/compiler.txt"
-          cp -R "$src/meter" "$RUNNER_TEMP/meter"
-          cp Cargo.lock "$RUNNER_TEMP/meter/"
-          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
-          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          python3 -I "$src/news/prepare.py" "$RUNNER_TEMP/publishing"
-          cd "$RUNNER_TEMP/publishing"
-          cargo metadata --format-version 1 > /dev/null
-          cp Cargo.lock "$out/"
-          unset NEWS_OBSERVER_CHILD_BATCH NEWS_QUEUE_STAGE NEWS_QUEUE_JOB
-          fail=0
-          export RUST_MIN_STACK=16777216
-          for arm in core stable lens turn; do
-            pkg="news-$arm-joint"
-            kernel="kernel-$arm-joint"
-            sources=("$pkg/src/lib.rs" "$pkg/src/queue.rs" "$pkg/src/intake.rs" "booth-$arm/src/lib.rs")
-            if [[ -f "$kernel/src/lib.rs" ]]; then sources+=("$kernel/src/lib.rs"); fi
-            printf '%s\0' "${sources[@]}" | "$meter" --top=0 > "$out/$arm.tsv"
-            cargo tree --locked --edges normal -p "booth-$arm" -p "$pkg" > "$out/$arm.tree"
-            timeout 600s cargo check --locked --release --lib -p "booth-$arm" > "$out/$arm-check.log" 2>&1 || fail=1
-            for target in booth review joined; do
-              case "$target" in
-                booth) package="booth-$arm"; count=11 ;;
-                review) package="$pkg"; count=22 ;;
-                joined) package="joined-$arm"; count=33 ;;
-              esac
-              file="$out/$arm-$target"
-              if ! timeout 900s cargo test --release --locked -p "$package" --test "$target" --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.jsonl" 2> "$file-build.log"; then
-                fail=1
-                continue
-              fi
-              bin=$(jq -r --arg name "$target" 'select(.reason=="compiler-artifact" and .target.name==$name and .executable!=null) | .executable' "$RUNNER_TEMP/build.jsonl")
-              test -x "$bin"
-              size "$bin" > "$file.size"
-              timeout 180s "$bin" --test-threads=1 --nocapture > "$file.log" 2>&1 || fail=1
-              grep -Fq "test result: ok. $count passed; 0 failed; 0 ignored" "$file.log" || fail=1
-            done
-          done
-          exit "$fail"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: news
-          path: ${{ runner.temp }}/news
           retention-days: 3
           if-no-files-found: error
