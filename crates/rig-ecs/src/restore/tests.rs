@@ -1743,6 +1743,110 @@ fn a_writer_linked_in_gate_waits_while_an_earlier_read_is_held() {
     assert!(run_until(&mut app, started));
 }
 
+#[derive(Resource)]
+struct ReleasedCall(Entity);
+
+fn two_reads(configure: impl FnOnce(&mut App)) -> App {
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::tool_call("first", "look", serde_json::json!({})),
+        MockStreamEvent::tool_call("second", "peek", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let mut app = tools_app(&MemoryStore::default(), &model, |app| {
+        app.add_tool(Peek).add_tool(Wait);
+        configure(app);
+    });
+    if let Some(agent) = first_agent(&mut app) {
+        app.world_mut()
+            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    }
+    let released = World::contains_resource::<ReleasedCall>;
+    assert!(run_until(&mut app, released));
+    app
+}
+
+#[test]
+fn an_unlinked_call_reaches_gate_before_it_starts() {
+    use crate::stage::{Admitted, GateSystems};
+
+    fn combine(calls: Query<(Entity, &ToolRequest), Added<Admitted>>, mut commands: Commands) {
+        let find = |name: &str| {
+            calls
+                .iter()
+                .find(|(_, tool)| tool.call.function.name == name)
+        };
+        if let (Some((look, _)), Some((peek, _))) = (find("look"), find("peek")) {
+            commands.entity(peek).insert(SupersededBy(look));
+        }
+    }
+
+    // Unlike releasing a hold after approval, this exposes a call Gate never saw.
+    fn unlink(links: Query<Entity, With<SupersededBy>>, mut commands: Commands) {
+        for entity in &links {
+            commands.entity(entity).remove::<SupersededBy>();
+            commands.insert_resource(ReleasedCall(entity));
+        }
+    }
+
+    let mut app = two_reads(|app| {
+        app.add_systems(AgentPass, combine.in_set(PrepareSystems::Edit))
+            .add_systems(AgentPass, unlink.in_set(GateSystems::After));
+    });
+    let peek = app.world().resource::<ReleasedCall>().0;
+    let started = |world: &World| world.get::<Started>(peek).is_some();
+    assert!(run_until(&mut app, started));
+    let gated = &app.world().resource::<Gated>().0;
+    assert!(gated.iter().any(|(name, _)| name == "peek"), "{gated:?}");
+}
+
+#[test]
+fn a_plugin_releasing_its_wait_cannot_overtake_an_earlier_read() {
+    use crate::stage::{Admitted, GateSystems, Waiting};
+
+    #[derive(Resource)]
+    struct ReadHold(Entity);
+
+    fn replace(
+        reads: Query<(Entity, &ToolRequest, &ForAgent), (ReadyToStart, Added<Admitted>)>,
+        mut commands: Commands,
+    ) {
+        for (entity, request, &ForAgent(agent)) in &reads {
+            if request.call.function.name.as_str() == "look" {
+                let hold = commands.spawn(HoldOf(entity)).id();
+                commands.insert_resource(ReadHold(hold));
+            } else if let Ok(name) = ToolName::new("wait") {
+                let mut writer = request.clone();
+                writer.call.function.name = name;
+                commands
+                    .spawn((writer, ForAgent(agent), Waiting))
+                    .add_related::<SupersededBy>(&[entity]);
+            }
+        }
+    }
+
+    // A later pass admits the writer. The link stays; only the plugin's wait goes.
+    fn release(
+        writers: Query<Entity, (Added<Admitted>, With<Supersedes>, With<Waiting>)>,
+        mut commands: Commands,
+    ) {
+        for writer in &writers {
+            commands.insert_resource(ReleasedCall(writer));
+            commands.entity(writer).remove::<Waiting>();
+        }
+    }
+
+    let mut app = two_reads(|app| {
+        app.add_systems(AgentPass, replace.in_set(Stage::Gate))
+            .add_systems(AgentPass, release.in_set(GateSystems::After));
+    });
+    let writer = app.world().resource::<ReleasedCall>().0;
+    let hold = app.world().resource::<ReadHold>().0;
+    let started = |world: &World| world.get::<Started>(writer).is_some();
+    assert!(!started(app.world()));
+    app.world_mut().despawn(hold);
+    assert!(run_until(&mut app, started));
+}
+
 /// Restarts from just the log visible to the writer when it was invoked.
 fn check_writer_restart(asked: &[(&str, &str)], resume: bool, configure: impl FnOnce(&mut App)) {
     use crate::stage::Admitted;

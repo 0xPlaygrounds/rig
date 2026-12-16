@@ -1787,6 +1787,59 @@ fn double_stop_in_same_frame_commits_and_notifies_once() {
     );
 }
 
+#[test]
+fn an_earlier_replacement_writer_waits_for_a_later_running_read() {
+    use crate::tools::{DeclaredFootprint, Footprint};
+    use rig_core::tool::{Scope, Touches};
+
+    fn reads(calls: Query<(Entity, &InReply, &CallOf), Added<Admitted>>, mut commands: Commands) {
+        for (call, slot, _) in &calls {
+            let read = Footprint(Touches::Reads(Scope::Anything));
+            commands.entity(call).insert((read, DeclaredFootprint));
+            if slot.at().index == 0 {
+                commands.spawn(HoldOf(call));
+            }
+        }
+    }
+
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+        MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    app.add_systems(AgentPass, reads.in_set(Stage::Prepare));
+    app.world_mut()
+        .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    let running = |world: &World| !world.resource::<StartedCalls>().0.is_empty();
+    run_until(&mut app, &wakes, running);
+    assert_eq!(started_ids(&app), ["c2"]);
+
+    // The detached replacement has the tool's default write footprint.
+    let world = app.world_mut();
+    let mut holds = world.query::<(Entity, &HoldOf)>();
+    let held = holds.single(world).ok().and_then(|(hold, &HoldOf(first))| {
+        Some((hold, first, world.get::<ToolRequest>(first)?.clone()))
+    });
+    assert!(held.is_some());
+    let Some((hold, first, request)) = held else {
+        return;
+    };
+    let writer = world.spawn((request, ForAgent(agent))).id();
+    world.entity_mut(first).insert(SupersededBy(writer));
+    world.despawn(hold);
+    app.update();
+    assert_eq!(started_ids(&app), ["c2"]);
+    assert!(app.world().get::<crate::stage::Waiting>(writer).is_some());
+    finish_started(&mut app, 0, "read complete");
+    app.update();
+    assert_eq!(started_ids(&app), ["c2", "c1"]);
+}
+
 /// When two reply slots supersede to one shared unstarted winner with a write
 /// footprint, `wait_in_order` must process the winner once so it does not mark
 /// itself `Waiting` on its own footprint.

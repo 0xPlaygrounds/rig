@@ -2034,7 +2034,8 @@ pub(crate) fn reply_order<'a>(
         if !conflicts && !steered && order.replacements.is_empty() {
             continue;
         }
-        let mut earlier = Vec::new();
+        let mut running = Vec::new();
+        let mut queued = Vec::new();
         let mut seen = EntityHashSet::new();
         for ReplySlot { call, original, .. } in reply_slots(reply, calls, replies) {
             if let Some(slots) = order.replacements.get_mut(&call.entity) {
@@ -2047,17 +2048,23 @@ pub(crate) fn reply_order<'a>(
                 continue;
             }
             let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
-            if !call.started
-                && call.outcome.is_none()
-                && footprint.must_wait(earlier.iter().copied())
-                && order.blocked.insert(call.entity)
-                && !call.waiting
-            {
-                commands
-                    .entity(call.entity)
-                    .try_insert((Waiting, ReplyWait));
+            if call.started {
+                running.push(footprint);
+            } else {
+                queued.push((call.entity, footprint, call.outcome.is_none(), call.waiting));
             }
-            earlier.push(footprint);
+        }
+        // A replacement at an earlier position can conflict with work that
+        // already started farther down the reply. Running work goes first.
+        for (i, &(entity, footprint, open, waiting)) in queued.iter().enumerate() {
+            let earlier = queued.iter().take(i).map(|(_, touches, ..)| *touches);
+            if open
+                && footprint.must_wait(running.iter().copied().chain(earlier))
+                && order.blocked.insert(entity)
+                && !waiting
+            {
+                commands.entity(entity).try_insert((Waiting, ReplyWait));
+            }
         }
     }
     order

@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bevy_app::prelude::*;
+use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::error::{BevyError, ErrorContext, ErrorHandler, FallbackErrorHandler};
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
@@ -530,7 +531,8 @@ pub struct Holds(Vec<Entity>);
 /// loser of a race gets `insert(SupersededBy(winner))`. A successor without
 /// an [`InReply`] inherits the first predecessor's position for attribution.
 /// A tool that may make changes marks each original reply position it
-/// answers at Start. Link replacements before dispatch.
+/// answers at Start. Link replacements before dispatch and keep their
+/// ordering constraints acyclic. An unlinked tool can need another Gate pass.
 #[derive(Component, Reflect, Debug)]
 #[component(on_add = superseded)]
 #[reflect(Component)]
@@ -1318,9 +1320,10 @@ fn start(
         Query<ReplyCall, With<Decision>>,
         Inboxes,
     ),
-    (changed, mut removed, waiting): (
+    (changed, mut removed, mut released, waiting): (
         Query<(), Changed<SupersededBy>>,
         RemovedComponents<SupersededBy>,
+        RemovedComponents<Waiting>,
         Query<
             (Entity, &Decision, Option<&CallOf>),
             (
@@ -1361,9 +1364,21 @@ fn start(
         .iter_mut()
         .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item.of))
         .collect();
-    // A changed link can block even an unrelated later position. Commands
-    // are deferred, so filter this batch before writing any start marks.
-    let recheck = removed.read().count() != 0 || !changed.is_empty();
+    // A call hidden by a link may have missed every gate. After unlinking,
+    // give it a new gate pass before it can dispatch.
+    let unlinked: EntityHashSet = removed.read().collect();
+    if !unlinked.is_empty() {
+        ready.retain(|item| {
+            if item.tool.is_some() && unlinked.contains(&item.entity) {
+                passes.moved::<SupersededBy>(item.entity);
+                return false;
+            }
+            true
+        });
+    }
+    // Changing an earlier slot or releasing a plugin's wait can expose a
+    // conflict. Filter before writing any start marks, not via deferred commands.
+    let recheck = released.read().count() != 0 || !unlinked.is_empty() || !changed.is_empty();
     let order = if recheck || ready.iter().any(|item| item.tool.is_some()) {
         let replacements = ready
             .iter()
