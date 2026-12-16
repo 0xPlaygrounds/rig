@@ -1,8 +1,13 @@
-use std::{error::Error, pin::Pin};
+use std::{error::Error, io, pin::Pin, sync::Arc};
 
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{
+    FutureExt, Stream, StreamExt, TryStreamExt,
+    future::{Fuse, LocalBoxFuture, try_join},
+    select_biased,
+};
 use rig_core::{
-    DynModel,
+    DynModel, ProviderError,
+    completion::CompletionRequest,
     message::Message,
     operation::Completion,
     streaming::{Item, StreamEvent},
@@ -51,4 +56,127 @@ pub async fn listen(
         }
     }
     Ok(())
+}
+
+pub enum Mic {
+    Ridge,
+    Quay,
+}
+
+pub enum Edit {
+    Sample { beat: u8, mic: Mic, text: String },
+    Seal,
+}
+
+struct Beat {
+    ridge: Option<Message>,
+    quay: Option<Message>,
+    work: Fuse<LocalBoxFuture<'static, Result<Option<String>, ProviderError>>>,
+    agreement: Option<String>,
+}
+
+impl Beat {
+    fn new() -> Self {
+        Self {
+            ridge: None,
+            quay: None,
+            work: Fuse::terminated(),
+            agreement: None,
+        }
+    }
+
+    fn sample(
+        &mut self,
+        mic: Mic,
+        text: String,
+        history: &[Arc<Message>],
+        [left, right]: &[DynModel<Completion>; 2],
+    ) -> Result<(), ProviderError> {
+        let (slot, name) = match mic {
+            Mic::Ridge => (&mut self.ridge, "ridge"),
+            Mic::Quay => (&mut self.quay, "quay"),
+        };
+        let reading = Message::user(format!("{name}: {text}"));
+        if slot.as_ref() == Some(&reading) {
+            return Ok(());
+        }
+        *slot = Some(reading);
+        let (Some(ridge), Some(quay)) = (&self.ridge, &self.quay) else {
+            return Ok(());
+        };
+
+        // The pair owns both streams. Drop them before opening the replacement.
+        self.work = Fuse::terminated();
+        self.agreement = None;
+        let request = CompletionRequest::new(quay.clone())
+            .messages(history.iter().cloned())
+            .message(ridge.clone());
+        let left = left.stream(request.clone())?;
+        let right = right.stream(request)?;
+        self.work = async move {
+            let (a, b) = try_join(left.finish(), right.finish()).await?;
+            let tower = a.text();
+            Ok((tower == b.text()).then_some(tower))
+        }
+        .boxed_local()
+        .fuse();
+        Ok(())
+    }
+}
+
+/// Compare two providers per beat and commit the earliest agreement at seal
+/// once both current pairs have finished. A model error ends the comparison.
+pub async fn compare(
+    models: [DynModel<Completion>; 2],
+    mut input: Pin<Box<dyn Stream<Item = Edit> + '_>>,
+    display: &mut dyn Display,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut history = Vec::new();
+    loop {
+        let mut first = Beat::new();
+        let mut second = Beat::new();
+        let mut leading = None;
+        let mut sealed = false;
+        loop {
+            let mut edit = if sealed {
+                Fuse::terminated()
+            } else {
+                input.next().fuse()
+            };
+            // Poll new pairs before taking another edit. After Seal only live pairs remain.
+            select_biased! {
+                result = &mut first.work => first.agreement = result?,
+                result = &mut second.work => second.agreement = result?,
+                event = edit => match event {
+                    Some(Edit::Sample { beat, mic, text }) => {
+                        let target = match beat {
+                            1 => &mut first,
+                            2 => &mut second,
+                            _ => return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("invalid beat {beat}"),
+                            ).into()),
+                        };
+                        target.sample(mic, text, &history, &models)?;
+                    }
+                    Some(Edit::Seal) => sealed = true,
+                    None => return Ok(()),
+                },
+                complete => break,
+            }
+            let tower = first.agreement.as_ref().or(second.agreement.as_ref());
+            if tower != leading.as_ref() {
+                if let Some(text) = tower {
+                    display.provisional(text);
+                }
+                leading = tower.cloned();
+            }
+        }
+        let verdict = leading.as_deref().unwrap_or("unknown");
+        display.commit(verdict);
+        for beat in [first, second] {
+            history.extend(beat.ridge.into_iter().chain(beat.quay).map(Arc::new));
+        }
+        history.push(Arc::new(Message::assistant(verdict)));
+    }
 }

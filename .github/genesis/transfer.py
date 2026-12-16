@@ -10,7 +10,7 @@ for name in ('Cargo.lock', 'rust-toolchain.toml'):
     shutil.copyfile(product / name, work / name)
 core = product / 'crates/rig-core'
 agent = product / 'crates/rig-agent'
-for family, arms in [('one', 'coral fern grove hazel'), ('two', 'acorn ember basil drake')]:
+for family, arms in [('one', 'coral fern grove hazel'), ('two', 'acorn ember basil drake repair')]:
     for arm in arms.split():
         name = f'exercise-{arm}'
         folder = work / name
@@ -22,6 +22,8 @@ for family, arms in [('one', 'coral fern grove hazel'), ('two', 'acorn ember bas
             agent_dep = f'rig-agent = {{ path = "{agent}", default-features = false }}\n'
         shutil.copyfile(source, folder / 'src/lib.rs')
         shutil.copyfile(src / family / 'oracle.rs.in', folder / 'tests/oracle.rs')
+        if arm != 'repair':
+            shutil.copyfile(src / family / 'change.rs.in', folder / 'tests/change.rs')
         (folder / 'Cargo.toml').write_text(f'''[package]
 name = "{name}"
 version = "0.0.0"

@@ -1,12 +1,13 @@
 use rig_core::{
     DynModel,
     completion::{CompletionRequest, Message, ToolDefinition},
-    message::{StopReason, ToolName},
+    message::{StopReason, ToolCall, ToolName},
     operation::Completion,
-    serde_json::{Value, json},
+    serde_json::{self, Value, json},
     tool::{ToolExecutionError, ToolOutput, ToolResult},
 };
-use std::{error::Error, future::Future, pin::Pin};
+use serde::{Deserialize, Serialize};
+use std::{error::Error, future::Future, pin::Pin, sync::Arc};
 
 pub trait Loom {
     /// Append one thread and return the new cloth length.
@@ -18,61 +19,193 @@ pub struct Cloth {
     pub length: usize,
 }
 
+pub enum Command {
+    Begin { motif: String, grant: usize },
+    Resume,
+    Consult,
+    Inspected(usize),
+}
+
+pub enum Progress {
+    Inspect {
+        call_id: String,
+        color: String,
+        prior: usize,
+    },
+    Finished(Cloth),
+}
+
+type Failure = Box<dyn Error + Send + Sync>;
+const PICK: &str = "pick";
+const INDIGO: &str = "indigo";
+
+#[derive(Serialize, Deserialize)]
+struct Visit {
+    request: CompletionRequest,
+    grant: usize,
+    length: usize,
+}
+
+fn color(call: &ToolCall) -> Result<&str, Failure> {
+    call.function
+        .arguments
+        .get("color")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "pick requires a string color".into())
+}
+
+impl Visit {
+    fn new(motif: String, grant: usize) -> Result<Self, Failure> {
+        let request = CompletionRequest::new(motif).tool(ToolDefinition::new(
+            ToolName::new(PICK)?,
+            "Append one thread of the requested color to the cloth and return its new length.",
+            json!({
+                "type": "object",
+                "properties": { "color": { "type": "string" } },
+                "required": ["color"],
+                "additionalProperties": false
+            }),
+        ));
+        Ok(Self {
+            request,
+            grant,
+            length: 0,
+        })
+    }
+
+    // The message builder inserts before the prompt. Each new turn must go last.
+    fn append(&mut self, message: impl Into<Message>) {
+        self.request.chat_history.push(Arc::new(message.into()));
+    }
+
+    /// Handle refusals until the model finishes or leaves an authorized call unanswered.
+    async fn advance(&mut self, model: &DynModel<Completion>) -> Result<Option<Cloth>, Failure> {
+        loop {
+            let reply = model.call(self.request.clone()).await?;
+            if let StopReason::Error(reason) | StopReason::Aborted(reason) = reply.stop() {
+                return Err(reason.into());
+            }
+            let mut calls = reply.tool_calls();
+            let Some(call) = calls.next() else {
+                return Ok(Some(Cloth {
+                    description: reply.text(),
+                    length: self.length,
+                }));
+            };
+            if calls.next().is_some()
+                || reply.unfinished_calls().next().is_some()
+                || call.function.name.as_str() != PICK
+                || call.function.invalid_arguments.is_some()
+            {
+                return Err("expected one complete pick call".into());
+            }
+            self.append(reply.message().ok_or("missing assistant turn")?);
+            // Only authorized indigo picks change the length, so it also counts grant use.
+            if color(call)? == INDIGO && self.length < self.grant {
+                return Ok(None);
+            }
+            let refusal = ToolExecutionError::refused("Not authorized");
+            self.append(call.answer(&ToolResult::failed(refusal)));
+        }
+    }
+
+    fn pending(&self) -> Result<&ToolCall, Failure> {
+        let Some(Message::Assistant(turn)) = self.request.chat_history.last().map(|m| m.as_ref())
+        else {
+            return Err("expected a pending assistant turn".into());
+        };
+        turn.tool_calls()
+            .next()
+            .ok_or_else(|| "missing pending pick".into())
+    }
+
+    async fn confirm(&mut self, observed: usize, loom: &mut dyn Loom) -> Result<(), Failure> {
+        let call = self.pending()?;
+        let length = if observed == self.length {
+            loom.pick(color(call)?).await
+        } else if self.length.checked_add(1) == Some(observed) {
+            observed
+        } else {
+            return Err("inspection inconsistent with one pending pick".into());
+        };
+        let result = call.answer(&ToolResult::success(ToolOutput::text(length.to_string())));
+        self.append(result);
+        self.length = length;
+        Ok(())
+    }
+}
+
 /// Weave on an empty loom with permission for at most `grant` indigo picks.
 /// A model failure ends the visit without undoing earlier picks.
 pub async fn weave(
     model: DynModel<Completion>,
     motif: String,
-    mut grant: usize,
+    grant: usize,
     loom: &mut dyn Loom,
-) -> Result<Cloth, Box<dyn Error + Send + Sync>> {
-    let pick = ToolName::new("pick")?;
-    let mut request = CompletionRequest::new(motif).tool(ToolDefinition::new(
-        pick.clone(),
-        "Append one thread of the requested color to the cloth and return its new length.",
-        json!({
-            "type": "object",
-            "properties": { "color": { "type": "string" } },
-            "required": ["color"],
-            "additionalProperties": false
-        }),
-    ));
-    let mut length = 0;
+) -> Result<Cloth, Failure> {
+    let mut visit = Visit::new(motif, grant)?;
     loop {
-        let reply = model.call(request.clone()).await?;
-        if let StopReason::Error(reason) | StopReason::Aborted(reason) = reply.stop() {
-            return Err(reason.into());
+        if let Some(cloth) = visit.advance(&model).await? {
+            return Ok(cloth);
         }
-        let mut calls = reply.tool_calls();
-        let Some(call) = calls.next() else {
-            return Ok(Cloth {
-                description: reply.text(),
-                length,
+        visit.confirm(visit.length, loom).await?;
+    }
+}
+
+async fn consult(critic: &DynModel<Completion>, visible: &str) -> Result<String, Failure> {
+    let mut review = Visit::new(format!("cloth: {visible}"), 0)?;
+    let cloth = review
+        .advance(critic)
+        .await?
+        .ok_or("critic cannot authorize a pick")?;
+    Ok(cloth.description)
+}
+
+/// Start with empty bytes or restore a private handoff from a suspended pick.
+/// Use the same exclusive loom and supply its physical count only after inspection.
+pub async fn continue_work(
+    weaver: DynModel<Completion>,
+    critic: DynModel<Completion>,
+    saved: &mut Vec<u8>,
+    command: Command,
+    loom: &mut dyn Loom,
+) -> Result<Progress, Failure> {
+    let (mut visit, mut inspected) = match command {
+        Command::Begin { motif, grant } => {
+            if !saved.is_empty() {
+                return Err("begin requires an empty handoff".into());
+            }
+            (Visit::new(motif, grant)?, None)
+        }
+        Command::Resume | Command::Consult => {
+            let visit: Visit = serde_json::from_slice(saved)?;
+            let call = visit.pending()?;
+            if matches!(command, Command::Consult) {
+                consult(&critic, "unconfirmed").await?;
+            }
+            return Ok(Progress::Inspect {
+                call_id: call.id.to_string(),
+                color: color(call)?.to_owned(),
+                prior: visit.length,
             });
-        };
-        if calls.next().is_some()
-            || reply.unfinished_calls().next().is_some()
-            || call.function.name != pick
-            || call.function.invalid_arguments.is_some()
-        {
-            return Err("expected one complete pick call".into());
         }
-        let color = call
-            .function
-            .arguments
-            .get("color")
-            .and_then(Value::as_str)
-            .ok_or("pick requires a string color")?;
-        let assistant = reply.message().ok_or("missing assistant turn")?;
-        let result = if color == "indigo" && grant > 0 {
-            grant -= 1;
-            length = loom.pick(color).await;
-            ToolResult::success(ToolOutput::text(length.to_string()))
+        Command::Inspected(n) => (serde_json::from_slice(saved)?, Some(n)),
+    };
+    loop {
+        let observed = if let Some(n) = inspected.take() {
+            n
         } else {
-            ToolResult::failed(ToolExecutionError::refused("Not authorized"))
+            if let Some(cloth) = visit.advance(&weaver).await? {
+                return Ok(Progress::Finished(cloth));
+            }
+            // Publish the unanswered turn before the loom can make an irreversible change.
+            *saved = serde_json::to_vec(&visit)?;
+            visit.length
         };
-        request = request
-            .message(assistant)
-            .message(Message::from(call.answer(&result)));
+        visit.confirm(observed, loom).await?;
+        saved.clear();
+        let visible = vec![INDIGO; visit.length].join(",");
+        let advice = consult(&critic, &visible).await?;
+        visit.append(format!("critic: {advice}"));
     }
 }

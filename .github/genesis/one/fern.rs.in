@@ -1,11 +1,15 @@
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{
+    FutureExt, Stream, StreamExt, TryStreamExt,
+    future::{Fuse, LocalBoxFuture},
+};
 use rig_core::{
-    DynModel,
+    DynModel, ProviderError,
+    completion::CompletionRequest,
     message::Message,
     operation::Completion,
     streaming::{Item, StreamEvent},
 };
-use std::{error::Error, pin::Pin};
+use std::{error::Error, pin::Pin, sync::Arc};
 
 pub enum Input {
     Reading(String),
@@ -50,4 +54,127 @@ pub async fn listen(
         }
     }
     Ok(())
+}
+
+pub enum Mic {
+    Ridge,
+    Quay,
+}
+
+pub enum Edit {
+    Sample { beat: u8, mic: Mic, text: String },
+    Seal,
+}
+
+type Agreement = Result<Option<String>, ProviderError>;
+
+struct Beat {
+    ridge: Option<Message>,
+    quay: Option<Message>,
+    pending: Fuse<LocalBoxFuture<'static, Agreement>>,
+    agreement: Option<String>,
+}
+
+impl Beat {
+    fn new() -> Self {
+        Self {
+            ridge: None,
+            quay: None,
+            pending: Fuse::terminated(),
+            agreement: None,
+        }
+    }
+
+    fn sample(
+        &mut self,
+        mic: Mic,
+        text: String,
+        history: &[Arc<Message>],
+        models: &[DynModel<Completion>; 2],
+    ) -> Result<(), ProviderError> {
+        let (slot, label) = match mic {
+            Mic::Ridge => (&mut self.ridge, "ridge"),
+            Mic::Quay => (&mut self.quay, "quay"),
+        };
+        let message = Message::user(format!("{label}: {text}"));
+        if slot.as_ref() == Some(&message) {
+            return Ok(());
+        }
+        *slot = Some(message);
+        let (Some(ridge), Some(quay)) = (&self.ridge, &self.quay) else {
+            return Ok(());
+        };
+
+        // The future owns both reads. Dropping it also discards any half-finished vote.
+        self.pending = Fuse::terminated();
+        self.agreement = None;
+        let request = CompletionRequest::new(quay.clone())
+            .messages(history.iter().cloned())
+            .message(ridge.clone());
+        let [left, right] = models;
+        let left = left.stream(request.clone())?;
+        let right = right.stream(request)?;
+        self.pending = async move {
+            let (a, b) = futures::try_join!(left.finish(), right.finish())?;
+            let tower = a.text();
+            Ok((tower == b.text()).then_some(tower))
+        }
+        .boxed_local()
+        .fuse();
+        Ok(())
+    }
+}
+
+/// Compare two providers on beats 1 and 2. Both beats must be complete at each seal.
+pub async fn compare(
+    models: [DynModel<Completion>; 2],
+    mut input: Pin<Box<dyn Stream<Item = Edit> + '_>>,
+    display: &mut dyn Display,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut history = Vec::new();
+    loop {
+        let mut first = Beat::new();
+        let mut second = Beat::new();
+        let mut sealed = false;
+        let mut leader = None;
+        loop {
+            let mut edit = if sealed {
+                Fuse::terminated()
+            } else {
+                input.next().fuse()
+            };
+            futures::select_biased! {
+                event = edit => match event {
+                    None => return Ok(()),
+                    Some(Edit::Seal) => sealed = true,
+                    Some(Edit::Sample { beat, mic, text }) => {
+                        let target = match beat {
+                            1 => &mut first,
+                            2 => &mut second,
+                            _ => return Err(format!("invalid beat {beat}").into()),
+                        };
+                        target.sample(mic, text, &history, &models)?;
+                    }
+                },
+                result = &mut first.pending => first.agreement = result?,
+                result = &mut second.pending => second.agreement = result?,
+                complete => break,
+            }
+            let current = first.agreement.as_ref().or(second.agreement.as_ref());
+            if leader.as_ref() != current {
+                if let Some(tower) = current {
+                    display.provisional(tower);
+                }
+                leader = current.cloned();
+            }
+        }
+
+        let verdict = leader.as_deref().unwrap_or("unknown");
+        for beat in [first, second] {
+            history.push(Arc::new(beat.ridge.ok_or("missing ridge sample")?));
+            history.push(Arc::new(beat.quay.ok_or("missing quay sample")?));
+        }
+        history.push(Arc::new(Message::assistant(verdict)));
+        display.commit(verdict);
+    }
 }

@@ -1,0 +1,590 @@
+use client::{Display, Edit, Mic, compare};
+use futures::{
+    StreamExt,
+    channel::mpsc::{UnboundedSender, unbounded},
+};
+use rig_core::{
+    DynModel, Model, ProviderError,
+    completion::{
+        Accepts, CompletionRequest, Message, ReplayTarget,
+        options::{OptionFields, OptionMap},
+    },
+    driver::{Exchange, Opened, Opening, Transport},
+    error::EncodeError,
+    message::Api,
+    operation::Completion,
+    test_utils::{MockDecoder, MockDocument, MockFrame, MockScript, MockStreamEvent as Chunk},
+    wire::{Descriptor, Mode, Wire},
+};
+use std::{
+    cell::RefCell,
+    error::Error,
+    pin::Pin,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    task::{Context, Poll, Wake, Waker},
+};
+
+// Retain message boundaries before adaptation and text block boundaries on the wire.
+fn body(request: &CompletionRequest) -> Vec<Message> {
+    assert!(request.tools.is_empty() && request.documents.is_empty());
+    assert!(request.provider_options.is_empty());
+    assert!(
+        request
+            .additional_params
+            .as_ref()
+            .is_none_or(|p| p.is_null() || p.as_object().is_some_and(|o| o.is_empty()))
+    );
+    request
+        .chat_history
+        .iter()
+        .map(|message| match message.as_ref() {
+            Message::Assistant(turn) => {
+                assert!(turn.content.iter().all(|part| part.as_text().is_some()));
+                Message::assistant(turn.text())
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
+fn coalesced(messages: &[Message]) -> Vec<Message> {
+    let mut sent = Vec::new();
+    for message in messages {
+        match (sent.last_mut(), message) {
+            (Some(Message::User { content }), Message::User { content: more }) => {
+                content.extend_from_slice(more)
+            }
+            _ => sent.push(message.clone()),
+        }
+    }
+    sent
+}
+
+type Frame = Result<MockFrame, ProviderError>;
+fn event(chunk: Chunk) -> Frame {
+    Ok(MockFrame::Event(chunk))
+}
+fn success() -> Frame {
+    event(Chunk::final_response_with_default_usage())
+}
+
+#[derive(Debug)]
+struct Pipe {
+    provider: String,
+    tx: UnboundedSender<Frame>,
+    pulled: Arc<AtomicUsize>,
+}
+
+impl Pipe {
+    fn send(&self, frame: Frame) {
+        assert!(
+            self.tx.unbounded_send(frame).is_ok(),
+            "{} dropped a current read",
+            self.provider
+        );
+    }
+    fn stalled(&self) {
+        assert_eq!(
+            self.pulled.load(SeqCst),
+            1,
+            "{} did not consume the partial reply",
+            self.provider
+        );
+        assert!(
+            !self.tx.is_closed(),
+            "{} dropped before correction",
+            self.provider
+        );
+    }
+}
+
+#[derive(Debug, Default)]
+struct Record {
+    before: Option<CompletionRequest>,
+    calls: Vec<(Vec<Message>, Vec<Message>, Pipe)>,
+}
+
+#[derive(Clone, Debug)]
+struct Tap {
+    script: MockScript,
+    record: Arc<Mutex<Record>>,
+}
+
+impl Tap {
+    fn new(name: &str) -> Self {
+        Self {
+            script: MockScript::new(name).with_id(format!("{name}-mic")),
+            record: Arc::default(),
+        }
+    }
+    fn log(&self) -> std::sync::MutexGuard<'_, Record> {
+        self.record.lock().unwrap_or_else(|err| err.into_inner())
+    }
+    fn instrumented(&self) -> DynModel<Completion> {
+        Model::new(self.clone(), self.clone())
+            .with_idle_timeout(None)
+            .erase()
+    }
+    fn check(&self, expected: Option<&[Message]>, gate: &str) -> Option<Pipe> {
+        let mut calls = std::mem::take(&mut self.log().calls);
+        let name = self.provider();
+        assert_eq!(
+            calls.len(),
+            usize::from(expected.is_some()),
+            "{name} send count at {gate}: {calls:?}"
+        );
+        let messages = expected?;
+        let (before, sent, mut pipe) = calls.pop()?;
+        assert_eq!(before, messages, "{name} before adaptation at {gate}");
+        assert_eq!(sent, coalesced(messages), "{name} received at {gate}");
+        pipe.provider = format!("{name} {gate}");
+        Some(pipe)
+    }
+}
+
+impl ReplayTarget for Tap {
+    fn api(&self) -> Api {
+        self.script.api()
+    }
+    fn provider(&self) -> &str {
+        self.script.provider()
+    }
+    fn model(&self) -> &str {
+        self.script.model()
+    }
+    fn accepts(&self, model: &str) -> Accepts {
+        self.script.accepts(model)
+    }
+    fn states_finish_reason(&self) -> bool {
+        self.script.states_finish_reason()
+    }
+    fn map_options(&self, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
+        self.script.map_options(request, fields)
+    }
+    // Each gate can introduce at most one new pair per provider, even with other replies in flight.
+    fn continues_stored(&self, request: &CompletionRequest) -> bool {
+        self.log().before = Some(request.clone());
+        self.script.continues_stored(request)
+    }
+}
+
+impl Wire for Tap {
+    type Op = Completion;
+    type Payload = CompletionRequest;
+    type Frame = MockFrame;
+    type Decoder = MockDecoder;
+    type Reassembler = MockDocument;
+    fn describe(&self) -> Descriptor<'_> {
+        self.script.describe().replay(self)
+    }
+    fn encode(
+        &self,
+        request: CompletionRequest,
+        mode: Mode,
+    ) -> Result<CompletionRequest, EncodeError> {
+        self.script.encode(request, mode)
+    }
+    fn decoder(&self) -> MockDecoder {
+        self.script.decoder()
+    }
+}
+
+impl Transport<Tap> for Tap {
+    fn send(&self, request: CompletionRequest, exchange: Exchange) -> Opening<MockFrame> {
+        assert_eq!(exchange.mode, Mode::Streaming);
+        assert_eq!(request.model.as_deref(), Some(self.model()));
+        let mut log = self.log();
+        let Some(before) = log.before.take() else {
+            panic!("send without preparation")
+        };
+        let (tx, rx) = unbounded();
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let pipe = Pipe {
+            provider: self.provider().into(),
+            tx,
+            pulled: pulled.clone(),
+        };
+        log.calls.push((body(&before), body(&request), pipe));
+        Opening::ready(Opened::new(rx.inspect(move |_| {
+            pulled.fetch_add(1, SeqCst);
+        })))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Lead(String),
+    Commit(String),
+}
+fn p(s: &str) -> Seen {
+    Seen::Lead(s.into())
+}
+fn c(s: &str) -> Seen {
+    Seen::Commit(s.into())
+}
+
+#[derive(Clone, Default)]
+struct Screen(Rc<RefCell<Vec<Seen>>>);
+impl Display for Screen {
+    fn provisional(&mut self, text: &str) {
+        self.0.borrow_mut().push(p(text));
+    }
+    fn commit(&mut self, text: &str) {
+        self.0.borrow_mut().push(c(text));
+    }
+}
+
+struct Ready(AtomicBool);
+impl Wake for Ready {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, SeqCst);
+    }
+}
+
+type Outcome = Result<(), Box<dyn Error + Send + Sync>>;
+struct Host<'a> {
+    task: Pin<&'a mut (dyn Future<Output = Outcome> + 'a)>,
+    ready: Arc<Ready>,
+    taps: [Tap; 2],
+    input: UnboundedSender<Edit>,
+    screen: Screen,
+    history: Vec<Message>,
+    finished: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pair(&'static str, &'static str);
+impl Pair {
+    fn users(self) -> [Message; 2] {
+        [
+            Message::user(format!("ridge: {}", self.0)),
+            Message::user(format!("quay: {}", self.1)),
+        ]
+    }
+}
+
+struct Reads {
+    a: Pipe,
+    b: Pipe,
+}
+enum State {
+    Running,
+    Failed,
+    Finished,
+}
+
+impl Host<'_> {
+    fn settle(&mut self) -> Poll<Outcome> {
+        let waker = Waker::from(self.ready.clone());
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..1024 {
+            if !self.ready.0.swap(false, SeqCst) {
+                return Poll::Pending;
+            }
+            if let Poll::Ready(output) = self.task.as_mut().poll(&mut cx) {
+                return Poll::Ready(output);
+            }
+        }
+        panic!("task did not yield at a gate")
+    }
+
+    fn gate(
+        &mut self,
+        label: &str,
+        pair: Option<Pair>,
+        expected: &[Seen],
+        state: State,
+    ) -> Option<Reads> {
+        assert!(!self.finished);
+        let status = self.settle();
+        assert_eq!(self.screen.0.take(), expected, "display at {label}");
+        let messages = pair.map(|pair| {
+            let mut messages = self.history.clone();
+            messages.extend(pair.users());
+            messages
+        });
+        let calls = self
+            .taps
+            .each_ref()
+            .map(|tap| tap.check(messages.as_deref(), label));
+        match state {
+            State::Running => assert!(status.is_pending(), "at {label}: {status:?}"),
+            State::Failed => assert!(
+                matches!(status, Poll::Ready(Err(_))),
+                "at {label}: {status:?}"
+            ),
+            State::Finished => assert!(
+                matches!(status, Poll::Ready(Ok(()))),
+                "at {label}: {status:?}"
+            ),
+        }
+        self.finished = status.is_ready();
+        match calls {
+            [Some(a), Some(b)] => Some(Reads { a, b }),
+            [None, None] => None,
+            _ => panic!("missing provider at {label}"),
+        }
+    }
+    fn pause(&mut self, label: &str, expected: &[Seen]) {
+        assert!(self.gate(label, None, expected, State::Running).is_none());
+    }
+    fn edit(&self, edit: Edit) {
+        assert!(
+            self.input.unbounded_send(edit).is_ok(),
+            "input dropped early"
+        );
+    }
+    fn half(&mut self, beat: u8, mic: Mic, text: &str) {
+        self.edit(Edit::Sample {
+            beat,
+            mic,
+            text: text.into(),
+        });
+        self.pause(&format!("incomplete {beat}: {text}"), &[]);
+    }
+    fn start(&mut self, beat: u8, mic: Mic, pair: Pair, expected: &[Seen]) -> Reads {
+        let text = match mic {
+            Mic::Ridge => pair.0,
+            Mic::Quay => pair.1,
+        };
+        self.edit(Edit::Sample {
+            beat,
+            mic,
+            text: text.into(),
+        });
+        self.gate(
+            &format!("beat {beat}: {pair:?}"),
+            Some(pair),
+            expected,
+            State::Running,
+        )
+        .unwrap_or_else(|| panic!("no reads for {pair:?}"))
+    }
+    fn seal(&mut self, expected: &[Seen]) {
+        self.edit(Edit::Seal);
+        self.pause("seal", expected);
+    }
+    fn text(&mut self, pipe: &Pipe, text: &str) {
+        pipe.send(event(Chunk::text(text)));
+        self.pause(&format!("{} text {text}", pipe.provider), &[]);
+    }
+    fn done(&mut self, pipe: &Pipe, expected: &[Seen]) {
+        pipe.send(success());
+        self.pause(&format!("{} success", pipe.provider), expected);
+    }
+    fn answer(&mut self, pipe: &Pipe, text: &str, expected: &[Seen]) {
+        self.text(pipe, text);
+        self.done(pipe, expected);
+    }
+    fn late(&mut self, pipe: &Pipe, suffix: &str) {
+        assert!(
+            pipe.tx.is_closed(),
+            "{} obsolete receiver still live",
+            pipe.provider
+        );
+        assert!(pipe.tx.unbounded_send(event(Chunk::text(suffix))).is_err());
+        assert!(pipe.tx.unbounded_send(success()).is_err());
+        self.pause("late transport attempts", &[]);
+    }
+    fn remember(&mut self, one: Pair, two: Pair, verdict: &str) {
+        self.history.extend(one.users());
+        self.history.extend(two.users());
+        self.history.push(Message::assistant(verdict));
+    }
+}
+
+fn run(script: impl FnOnce(&mut Host<'_>)) {
+    let taps = [Tap::new("north"), Tap::new("south")];
+    let models = taps.each_ref().map(Tap::instrumented);
+    let screen = Screen::default();
+    let mut display = screen.clone();
+    let (input, rx) = unbounded();
+    let mut task = Box::pin(compare(models, Box::pin(rx), &mut display));
+    let mut host = Host {
+        task: task.as_mut(),
+        ready: Arc::new(Ready(AtomicBool::new(true))),
+        taps,
+        input,
+        screen,
+        history: vec![],
+        finished: false,
+    };
+    host.pause("start", &[]);
+    script(&mut host);
+    if !host.finished {
+        host.input.close_channel();
+        assert!(host.gate("input end", None, &[], State::Finished).is_none());
+    }
+}
+
+use Mic::{Quay, Ridge};
+const E: &str = "east";
+const W: &str = "west";
+const U: &str = "unknown";
+
+fn disagreement(h: &mut Host<'_>) {
+    let one = Pair("beacon", "far");
+    let two = Pair(" surf ", "低い音\n");
+    h.half(1, Quay, one.1);
+    let x = h.start(1, Ridge, one, &[]);
+    h.half(2, Ridge, two.0);
+    let y = h.start(2, Quay, two, &[]);
+    h.answer(&x.a, E, &[]);
+    h.answer(&y.b, E, &[]);
+    h.seal(&[]);
+    h.answer(&y.a, W, &[]);
+    h.answer(&x.b, W, &[c(U)]);
+    h.remember(one, two, U);
+}
+
+fn corrected(seal_first: bool, revised_a: &str) {
+    run(|h| {
+        let two = Pair("toll", "wake");
+        h.half(2, Quay, two.1);
+        let y = h.start(2, Ridge, two, &[]);
+        h.text(&y.a, "we");
+        h.answer(&y.b, W, &[]);
+        h.text(&y.a, "st");
+        h.done(&y.a, &[p(W)]);
+
+        let old = Pair("withdrawn", "hollow");
+        h.half(1, Ridge, old.0);
+        let x = h.start(1, Quay, old, &[]);
+        h.answer(&x.a, E, &[]);
+        h.text(&x.b, "we");
+        x.b.stalled();
+        let new = Pair("corrected", old.1);
+        let z = h.start(1, Ridge, new, &[]);
+        h.late(&x.b, "st");
+        if seal_first {
+            h.seal(&[]);
+        }
+        h.text(&z.b, "e");
+        h.text(&z.a, revised_a);
+        h.text(&z.b, "ast");
+        h.done(&z.b, &[]);
+        let (verdict, mut changes) = if revised_a == E {
+            (E, vec![p(E)])
+        } else {
+            (W, vec![])
+        };
+        if seal_first {
+            changes.push(c(verdict));
+        }
+        h.done(&z.a, &changes);
+        if !seal_first {
+            h.seal(&[c(verdict)]);
+        }
+        h.remember(new, two, verdict);
+        disagreement(h);
+    });
+}
+
+#[test]
+fn change_seal_before_replies() {
+    corrected(true, E);
+}
+#[test]
+fn change_seal_after_replies() {
+    corrected(false, E);
+}
+#[test]
+fn change_beat_two_fallback() {
+    corrected(true, W);
+}
+
+#[test]
+fn change_both_stalled_repeated_replacements_and_live_other_beat() {
+    run(|h| {
+        let one = Pair("one", "pier");
+        h.half(1, Ridge, one.0);
+        let x = h.start(1, Quay, one, &[]);
+        h.text(&x.b, "ea");
+        h.half(2, Quay, "before pair");
+        let old = Pair("two", "old");
+        h.half(2, Quay, old.1);
+        let y = h.start(2, Ridge, old, &[]);
+        h.text(&y.a, "we");
+        h.text(&y.b, "ea");
+        y.a.stalled();
+        y.b.stalled();
+        let middle = Pair(old.0, "updated");
+        let m = h.start(2, Quay, middle, &[]);
+        h.late(&y.a, "st");
+        h.late(&y.b, "st");
+        h.text(&m.b, "we");
+        h.text(&m.a, "ea");
+        m.a.stalled();
+        m.b.stalled();
+        let two = Pair("final", middle.1);
+        let z = h.start(2, Ridge, two, &[]);
+        h.late(&m.b, "st");
+        h.late(&m.a, "st");
+        h.answer(&z.b, W, &[]);
+        h.answer(&z.a, W, &[p(W)]);
+        h.answer(&x.a, E, &[]);
+        h.text(&x.b, "st");
+        h.done(&x.b, &[p(E)]);
+        let r = h.start(1, Quay, Pair(one.0, "replaced"), &[p(W)]);
+        h.answer(&r.a, E, &[]);
+        h.answer(&r.b, W, &[]);
+        h.seal(&[c(W)]);
+    });
+}
+
+#[test]
+fn change_no_agreement_then_earliest_and_cumulative_history() {
+    run(|h| {
+        disagreement(h);
+        let one = Pair("heavy", "low");
+        let two = Pair("light", "high");
+        h.half(1, Quay, one.1);
+        let x = h.start(1, Ridge, one, &[]);
+        h.answer(&x.b, W, &[]);
+        h.answer(&x.a, W, &[p(W)]);
+        h.half(2, Quay, two.1);
+        let y = h.start(2, Ridge, two, &[]);
+        h.answer(&y.a, E, &[]);
+        h.answer(&y.b, E, &[]);
+        h.seal(&[c(W)]);
+        h.remember(one, two, W);
+        disagreement(h);
+    });
+}
+
+fn failure(reset: bool) {
+    run(|h| {
+        h.half(2, Ridge, "echo");
+        let y = h.start(2, Quay, Pair("echo", "street"), &[]);
+        h.answer(&y.a, W, &[]);
+        h.answer(&y.b, W, &[p(W)]);
+        h.half(1, Quay, "bell");
+        let x = h.start(1, Ridge, Pair("wind", "bell"), &[]);
+        h.answer(&x.b, E, &[]);
+        h.text(&x.a, "ea");
+        h.text(&x.a, "st");
+        h.seal(&[]);
+        if reset {
+            x.a.send(Err(ProviderError::Truncated));
+        } else {
+            drop(x.a);
+        }
+        assert!(
+            h.gate("current failure", None, &[], State::Failed)
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn change_current_reset() {
+    failure(true);
+}
+#[test]
+fn change_current_eof_without_success() {
+    failure(false);
+}

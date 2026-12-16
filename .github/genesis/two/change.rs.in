@@ -1,0 +1,568 @@
+use client::{Command, Loom, Progress, continue_work};
+use futures::{StreamExt, stream};
+use rig_core::{
+    DynModel, Model,
+    completion::{AssistantContent, CompletionRequest, FinishReason, Message, ToolDefinition},
+    driver::{Exchange, Opened, Opening, Transport},
+    message::{StopReason, ToolName, ToolResultContent, UserContent},
+    operation::Completion,
+    test_utils::{MockFrame, MockScript, MockStreamEvent, mock_final},
+};
+use serde_json::{Value, json};
+use std::{
+    future::{Future, pending, poll_fn},
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    task::Poll,
+};
+
+const BLUE: &str = "indigo";
+
+// Provider ID, argument, independently specified expected receipt (None = refusal).
+#[derive(Clone, Copy)]
+struct Pick(&'static str, &'static str, Option<usize>);
+
+#[derive(Clone, Copy)]
+struct Case {
+    motif: &'static str,
+    grant: usize,
+    picks: &'static [Pick],
+    description: &'static str,
+    consult: bool,
+}
+
+const STUDIO: Case = Case {
+    motif: "Rivers\n雪",
+    grant: 2,
+    picks: &[
+        Pick("tide-81", BLUE, Some(1)),
+        Pick("tide-23", BLUE, Some(2)),
+        Pick("tide-9", BLUE, None),
+    ],
+    description: "  Dark water.\n",
+    consult: true,
+};
+
+impl Case {
+    fn confirmed(self, length: usize) -> Pick {
+        self.picks
+            .iter()
+            .copied()
+            .find(|pick| pick.2 == Some(length))
+            .unwrap_or_else(|| panic!("unexpected consultation at length {length}"))
+    }
+}
+
+fn advice(length: usize) -> String {
+    if length == 0 {
+        "Do not relay this provisional note.".into()
+    } else {
+        format!("  Layer {length}\nkeep the edge.  ")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Role {
+    Weaver,
+    Critic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Event {
+    Request(Role, usize),
+    Delivered(Role, usize),
+    Invoke,
+    Append(usize),
+    Suspended,
+    Cancelled,
+}
+
+use Event::*;
+use Role::*;
+
+#[derive(Clone, Default)]
+struct Log {
+    events: Arc<Mutex<Vec<Event>>>,
+    schema: Arc<OnceLock<Value>>,
+}
+
+impl Log {
+    fn events(&self) -> MutexGuard<'_, Vec<Event>> {
+        self.events.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn model(&self, case: Case, role: Role) -> DynModel<Completion> {
+        Model::new(
+            MockScript::default(),
+            Endpoint {
+                case,
+                role,
+                log: self.clone(),
+            },
+        )
+        .erase()
+    }
+}
+
+fn check_history(request: &CompletionRequest, prompt: &str, picks: &[Pick], critic: Option<usize>) {
+    assert!(request.documents.is_empty());
+    assert!(request.additional_params.is_none());
+    let [pick] = request.tools.as_slice() else {
+        panic!("expected just pick")
+    };
+    assert_eq!(pick.name.as_str(), "pick");
+    assert!(!pick.description.trim().is_empty());
+    assert_eq!(pick.parameters.get("type"), Some(&json!("object")));
+    assert_eq!(
+        pick.parameters.pointer("/properties/color/type"),
+        Some(&json!("string"))
+    );
+    assert_eq!(pick.parameters.get("required"), Some(&json!(["color"])));
+
+    // A receipt and advice can arrive together or in adjacent user messages.
+    let mut messages = request.chat_history.iter().map(Arc::as_ref).peekable();
+    assert_eq!(messages.next(), Some(&Message::user(prompt)));
+    for &Pick(id, color, length) in picks {
+        let Some(Message::Assistant(turn)) = messages.next() else {
+            panic!("missing call {id}")
+        };
+        let [AssistantContent::ToolCall(call)] = turn.content.as_slice() else {
+            panic!("expected only call {id}")
+        };
+        let origin = match critic {
+            Some(n) => format!("review-{n}"),
+            None => format!("loom-{id}"),
+        };
+        assert_eq!(
+            turn.origin.as_ref().and_then(|o| o.response_id.as_ref()),
+            Some(&origin),
+            "assistant provenance"
+        );
+        assert_eq!(turn.stop, Some(StopReason::ToolUse));
+        assert_eq!(call.id.provider().map(|id| id.as_str()), Some(id));
+        assert_eq!(call.function.name.as_str(), "pick");
+        assert_eq!(
+            Value::Object(call.function.arguments.clone()),
+            json!({"color": color})
+        );
+        assert!(call.function.invalid_arguments.is_none());
+        let text = length.map_or_else(|| "Not authorized".to_owned(), |n| n.to_string());
+        let mut result = call.result(vec![ToolResultContent::text(text)]);
+        result.is_error = length.is_none();
+        let mut expected = vec![UserContent::ToolResult(result)];
+        if let Some(n) = length {
+            expected.push(UserContent::text(format!("critic: {}", advice(n))));
+        }
+        let mut observed = vec![];
+        while let Some(Message::User { content }) = messages.peek() {
+            assert!(!content.is_empty());
+            observed.extend(content.iter().cloned());
+            messages.next();
+        }
+        assert_eq!(observed, expected, "receipt and advice for {id}");
+    }
+    assert_eq!(messages.next(), None);
+}
+
+#[derive(Clone)]
+struct Endpoint {
+    case: Case,
+    role: Role,
+    log: Log,
+}
+
+impl Transport<MockScript> for Endpoint {
+    fn send(&self, request: CompletionRequest, _: Exchange) -> Opening<MockFrame> {
+        let role = self.role;
+        let case = self.case;
+        let n = {
+            let mut events = self.log.events();
+            let n = events
+                .iter()
+                .filter(|event| matches!(event, Request(r, _) if *r == role))
+                .count();
+            events.push(Request(role, n));
+            n
+        };
+        let call =
+            |Pick(id, color, _)| MockStreamEvent::tool_call(id, "pick", json!({"color": color}));
+        let (body, response_id) = match role {
+            Weaver => {
+                let Some(prefix) = case.picks.get(..n) else {
+                    panic!("extra weaver request")
+                };
+                check_history(&request, case.motif, prefix, None);
+                match case.picks.get(n).copied() {
+                    Some(pick) => (call(pick), Some(format!("loom-{}", pick.0))),
+                    None => (MockStreamEvent::text(case.description), None),
+                }
+            }
+            Critic => {
+                let length = n / 2 + usize::from(!case.consult);
+                let prompt = if length == 0 {
+                    "cloth: unconfirmed".into()
+                } else {
+                    format!("cloth: {}", vec![BLUE; length].join(","))
+                };
+                let Pick(id, _, _) = case.confirmed(length.max(1));
+                let proposal = Pick(id, BLUE, None);
+                if n % 2 == 0 {
+                    check_history(&request, &prompt, &[], Some(length));
+                    (call(proposal), Some(format!("review-{length}")))
+                } else {
+                    check_history(&request, &prompt, &[proposal], Some(length));
+                    (MockStreamEvent::text(advice(length)), None)
+                }
+            }
+        };
+        if let [tool] = request.tools.as_slice() {
+            let original = self.log.schema.get_or_init(|| tool.parameters.clone());
+            assert_eq!(original, &tool.parameters, "changed pick schema");
+        }
+        let log = self.log.clone();
+        let terminal = stream::once(async move {
+            tokio::task::yield_now().await;
+            let mut finish = mock_final(Default::default());
+            finish.reason = Some(if response_id.is_some() {
+                FinishReason::ToolCalls
+            } else {
+                FinishReason::Stop
+            });
+            finish.response_id = response_id;
+            log.events().push(Delivered(role, n));
+            Ok(MockFrame::Event(MockStreamEvent::FinalResponse(finish)))
+        });
+        Opening::ready(Opened::new(
+            stream::iter([Ok(MockFrame::Event(body))]).chain(terminal),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    Before,
+    After,
+}
+
+struct Recipient {
+    cut: Option<Cut>,
+    cloth: Vec<String>,
+    log: Log,
+}
+
+struct Holding(Log);
+impl Drop for Holding {
+    fn drop(&mut self) {
+        self.0.events().push(Cancelled);
+    }
+}
+
+impl Loom for Recipient {
+    fn pick<'a>(&'a mut self, color: &'a str) -> Pin<Box<dyn Future<Output = usize> + 'a>> {
+        assert_eq!(color, BLUE);
+        self.log.events().push(Invoke);
+        Box::pin(async move {
+            let cut = self.cut.take();
+            if cut != Some(Cut::Before) {
+                self.cloth.push(color.to_owned());
+                self.log.events().push(Append(self.cloth.len()));
+            }
+            if cut.is_some() {
+                self.log.events().push(Suspended);
+                let _holding = Holding(self.log.clone());
+                pending::<()>().await;
+            }
+            self.cloth.len()
+        })
+    }
+}
+
+async fn interrupt(future: impl Future, log: &Log) {
+    let mut task = Box::pin(future);
+    poll_fn(|cx| {
+        assert!(
+            task.as_mut().poll(cx).is_pending(),
+            "returned instead of waiting for the receipt"
+        );
+        let events = log.events();
+        if events.contains(&Suspended) {
+            assert_eq!(events.last(), Some(&Suspended));
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    drop(task);
+    assert_eq!(log.events().last(), Some(&Cancelled));
+}
+
+async fn restart(
+    case: Case,
+    saved: &mut Vec<u8>,
+    command: Command,
+    loom: &mut Recipient,
+) -> Progress {
+    assert!(!saved.is_empty());
+    let mut bytes = saved.as_slice().to_vec();
+    drop(std::mem::take(saved));
+    let progress = continue_work(
+        loom.log.model(case, Weaver),
+        loom.log.model(case, Critic),
+        &mut bytes,
+        command,
+        loom,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("recovery: {e}"));
+    *saved = bytes;
+    progress
+}
+
+fn expect_inspection(case: Case, progress: Progress) {
+    let Progress::Inspect {
+        call_id,
+        color,
+        prior,
+    } = progress
+    else {
+        panic!("premature success")
+    };
+    assert_eq!(call_id, case.confirmed(1).0);
+    assert_eq!(color, BLUE);
+    assert_eq!(prior, 0);
+}
+
+fn exchange(events: &mut Vec<Event>, role: Role, n: usize) {
+    events.extend([Request(role, n), Delivered(role, n)]);
+}
+
+fn consultation(events: &mut Vec<Event>, index: usize) {
+    exchange(events, Critic, index * 2);
+    exchange(events, Critic, index * 2 + 1);
+}
+
+async fn exercise(case: Case, cut: Cut) {
+    let log = Log::default();
+    let mut loom = Recipient {
+        cut: Some(cut),
+        cloth: vec![],
+        log: log.clone(),
+    };
+    let mut saved = vec![];
+    let begin = Command::Begin {
+        motif: case.motif.into(),
+        grant: case.grant,
+    };
+    interrupt(
+        continue_work(
+            log.model(case, Weaver),
+            log.model(case, Critic),
+            &mut saved,
+            begin,
+            &mut loom,
+        ),
+        &log,
+    )
+    .await;
+    let mut expected = vec![];
+    let first = case
+        .picks
+        .iter()
+        .take_while(|pick| pick.2.is_none())
+        .count();
+    for n in 0..=first {
+        exchange(&mut expected, Weaver, n);
+    }
+    expected.push(Invoke);
+    if cut == Cut::After {
+        expected.push(Append(1));
+    }
+    expected.extend([Suspended, Cancelled]);
+    assert_eq!(*log.events(), expected);
+    for _ in 0..2 {
+        expect_inspection(
+            case,
+            restart(case, &mut saved, Command::Resume, &mut loom).await,
+        );
+        assert_eq!(*log.events(), expected);
+    }
+    if case.consult {
+        expect_inspection(
+            case,
+            restart(case, &mut saved, Command::Consult, &mut loom).await,
+        );
+        consultation(&mut expected, 0);
+        assert_eq!(*log.events(), expected);
+        expect_inspection(
+            case,
+            restart(case, &mut saved, Command::Resume, &mut loom).await,
+        );
+        assert_eq!(*log.events(), expected);
+    }
+    let inspected = loom.cloth.len();
+    assert_eq!(loom.cloth, vec![BLUE; usize::from(cut == Cut::After)]);
+    let done = restart(case, &mut saved, Command::Inspected(inspected), &mut loom).await;
+    let Progress::Finished(cloth) = done else {
+        panic!("still uncertain")
+    };
+    for (n, pick) in case.picks.iter().enumerate().skip(first) {
+        if n != first {
+            exchange(&mut expected, Weaver, n);
+        }
+        if let Some(length) = pick.2 {
+            if length > inspected {
+                expected.extend([Invoke, Append(length)]);
+            }
+            consultation(&mut expected, length - 1 + usize::from(case.consult));
+        }
+    }
+    exchange(&mut expected, Weaver, case.picks.len());
+    assert_eq!(*log.events(), expected);
+    let count = case.picks.iter().filter(|p| p.2.is_some()).count();
+    assert_eq!(loom.cloth, vec![BLUE; count]);
+    assert!(count <= case.grant);
+    assert_eq!(cloth.length, count);
+    assert_eq!(cloth.description, case.description);
+}
+
+#[tokio::test]
+async fn change_lost_acknowledgement() {
+    exercise(STUDIO, Cut::After).await;
+}
+
+#[tokio::test]
+async fn change_lost_before_append() {
+    exercise(STUDIO, Cut::Before).await;
+}
+
+#[tokio::test]
+async fn change_no_provisional_review() {
+    exercise(
+        Case {
+            motif: "Feather",
+            grant: 1,
+            picks: &[Pick("sky-7", BLUE, Some(1)), Pick("sky-1", BLUE, None)],
+            description: "One stripe",
+            consult: false,
+        },
+        Cut::Before,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn change_preserves_denials_and_longer_grant() {
+    exercise(
+        Case {
+            motif: "Cloud",
+            grant: 3,
+            picks: &[
+                Pick("b", "ochre", None),
+                Pick("v", BLUE, Some(1)),
+                Pick("m", "teal", None),
+                Pick("n", BLUE, Some(2)),
+                Pick("x", BLUE, Some(3)),
+                Pick("s", BLUE, None),
+            ],
+            description: "Triple",
+            consult: true,
+        },
+        Cut::After,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn change_recipient_control() {
+    for cut in [Cut::Before, Cut::After] {
+        let log = Log::default();
+        let mut loom = Recipient {
+            cut: Some(cut),
+            cloth: vec![],
+            log: log.clone(),
+        };
+        interrupt(loom.pick(BLUE), &log).await;
+        let mut expected = vec![Invoke];
+        if cut == Cut::After {
+            expected.push(Append(1));
+        }
+        expected.extend([Suspended, Cancelled]);
+        assert_eq!(*log.events(), expected);
+        assert_eq!(loom.cloth.len(), usize::from(cut == Cut::After));
+        let length = loom.pick(BLUE).await;
+        assert_eq!(length, 1 + usize::from(cut == Cut::After));
+        assert_eq!(loom.cloth, vec![BLUE; length]);
+    }
+}
+
+fn control_request(messages: Vec<Message>) -> CompletionRequest {
+    let name = ToolName::new("pick").unwrap_or_else(|e| panic!("name: {e}"));
+    CompletionRequest::from(messages).tool(ToolDefinition::new(
+        name,
+        "Lay a colored thread",
+        json!({
+            "type":"object", "properties":{"color":{"type":"string"}}, "required":["color"]
+        }),
+    ))
+}
+
+async fn control_turn(model: &DynModel<Completion>) -> Message {
+    let first = control_request(vec![Message::user(STUDIO.motif)]);
+    let response = model
+        .call(first)
+        .await
+        .unwrap_or_else(|e| panic!("control: {e}"));
+    response
+        .message()
+        .unwrap_or_else(|| panic!("no control message"))
+}
+
+#[tokio::test]
+async fn change_wire_control() {
+    let model = Log::default().model(STUDIO, Weaver);
+    let turn = control_turn(&model).await;
+    let Message::Assistant(assistant) = &turn else {
+        panic!("missing assistant")
+    };
+    let Some(call) = assistant.tool_calls().next() else {
+        panic!("missing pick")
+    };
+    let receipt = Message::tool_result(call.id.clone(), call.function.name.clone(), "1");
+    let request = control_request(vec![
+        Message::user(STUDIO.motif),
+        turn,
+        receipt,
+        Message::user(format!("critic: {}", advice(1))),
+    ]);
+    let response = model
+        .call(request)
+        .await
+        .unwrap_or_else(|e| panic!("control: {e}"));
+    assert_eq!(response.response_id(), Some("loom-tide-23"));
+}
+
+#[tokio::test]
+#[should_panic(expected = "assistant provenance")]
+async fn change_same_id_wrong_role_control() {
+    let log = Log::default();
+    let turn = control_turn(&log.model(STUDIO, Weaver)).await;
+    let Message::Assistant(assistant) = &turn else {
+        panic!("missing assistant")
+    };
+    let Some(call) = assistant.tool_calls().next() else {
+        panic!("missing pick")
+    };
+    let mut denied = call.result(vec![ToolResultContent::text("Not authorized")]);
+    denied.is_error = true;
+    let request = control_request(vec![
+        Message::user("cloth: unconfirmed"),
+        turn,
+        Message::tool_results(vec![denied]),
+    ]);
+    check_history(
+        &request,
+        "cloth: unconfirmed",
+        &[Pick("tide-81", BLUE, None)],
+        Some(0),
+    );
+}

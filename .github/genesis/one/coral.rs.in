@@ -1,11 +1,14 @@
-use futures::{Stream, StreamExt};
+use futures::{
+    FutureExt, Stream, StreamExt,
+    future::{Fuse, LocalBoxFuture, try_join},
+};
 use rig_core::{
-    DynModel,
+    DynModel, ProviderError,
     completion::{CompletionRequest, Message},
     operation::Completion,
     streaming::{Item, StreamEvent},
 };
-use std::{error::Error, pin::Pin};
+use std::{error::Error, io, pin::Pin, sync::Arc};
 
 pub enum Input {
     Reading(String),
@@ -57,4 +60,133 @@ pub async fn listen(
         }
     }
     Ok(())
+}
+
+pub enum Mic {
+    Ridge,
+    Quay,
+}
+
+pub enum Edit {
+    Sample { beat: u8, mic: Mic, text: String },
+    Seal,
+}
+
+struct Beat {
+    ridge: Option<Arc<Message>>,
+    quay: Option<Arc<Message>>,
+    pending: Fuse<LocalBoxFuture<'static, Result<Option<String>, ProviderError>>>,
+    agreement: Option<String>,
+}
+
+impl Beat {
+    fn new() -> Self {
+        Self {
+            ridge: None,
+            quay: None,
+            pending: Fuse::terminated(),
+            agreement: None,
+        }
+    }
+
+    fn pair(&self) -> Option<[Arc<Message>; 2]> {
+        Some([self.ridge.clone()?, self.quay.clone()?])
+    }
+
+    fn sample(
+        &mut self,
+        mic: Mic,
+        text: String,
+        history: &CompletionRequest,
+        models: &[DynModel<Completion>; 2],
+    ) -> Result<(), ProviderError> {
+        let (slot, label) = match mic {
+            Mic::Ridge => (&mut self.ridge, "ridge"),
+            Mic::Quay => (&mut self.quay, "quay"),
+        };
+        let message = Message::user(format!("{label}: {text}"));
+        if slot.as_deref() == Some(&message) {
+            return Ok(());
+        }
+        *slot = Some(Arc::new(message));
+        let Some(pair) = self.pair() else {
+            return Ok(());
+        };
+
+        // The join owns both streams and any answer already returned by one of them.
+        self.pending = Fuse::terminated();
+        self.agreement = None;
+        let mut request = history.clone();
+        request.chat_history.extend(pair);
+        let [a, b] = models;
+        let left = a.stream(request.clone())?;
+        let right = b.stream(request)?;
+        self.pending = async move {
+            let (left, right) = try_join(left.finish(), right.finish()).await?;
+            let tower = left.text();
+            Ok((tower == right.text()).then_some(tower))
+        }
+        .boxed_local()
+        .fuse();
+        Ok(())
+    }
+}
+
+/// Compare two providers on each complete beat. Seal only after both beats
+/// are complete. A current provider error stops the window without a commit.
+pub async fn compare(
+    models: [DynModel<Completion>; 2],
+    mut input: Pin<Box<dyn Stream<Item = Edit> + '_>>,
+    display: &mut dyn Display,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut history = CompletionRequest::from(Vec::new());
+    loop {
+        let mut first = Beat::new();
+        let mut second = Beat::new();
+        let mut sealed = false;
+        let mut leader = None;
+        loop {
+            let mut next = if sealed {
+                Fuse::terminated()
+            } else {
+                input.next().fuse()
+            };
+            futures::select_biased! {
+                edit = next => match edit {
+                    Some(Edit::Sample { beat, mic, text }) => {
+                        let target = match beat {
+                            1 => &mut first,
+                            2 => &mut second,
+                            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid beat {beat}")).into()),
+                        };
+                        target.sample(mic, text, &history, &models)?;
+                    }
+                    Some(Edit::Seal) => sealed = true,
+                    None => return Ok(()),
+                },
+                answer = &mut first.pending => first.agreement = answer?,
+                answer = &mut second.pending => second.agreement = answer?,
+                complete => break,
+            }
+            let current = first.agreement.as_ref().or(second.agreement.as_ref());
+            if current != leader.as_ref() {
+                if let Some(tower) = current {
+                    display.provisional(tower);
+                }
+                leader = current.cloned();
+            }
+        }
+
+        for beat in [first, second] {
+            let pair = beat.pair().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "sealed an incomplete beat")
+            })?;
+            history.chat_history.extend(pair);
+        }
+        let verdict = leader.unwrap_or_else(|| "unknown".to_owned());
+        display.commit(&verdict);
+        history
+            .chat_history
+            .push(Message::assistant(verdict).into());
+    }
 }

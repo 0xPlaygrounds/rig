@@ -57,7 +57,7 @@ jobs:
           cp Cargo.lock "$out/"
           export RUST_MIN_STACK=16777216
           fail=0
-          for arm in coral fern grove hazel acorn ember basil drake; do
+          for arm in coral fern grove hazel acorn ember basil drake repair; do
             pkg="exercise-$arm"
             printf '%s\0' "$pkg/src/lib.rs" | "$meter" --top=0 > "$out/$arm.tsv" || fail=1
             cargo tree --locked -p "$pkg" --edges normal > "$out/$arm.tree" || fail=1
@@ -66,6 +66,10 @@ jobs:
             count=8
             if [[ -f "$src/one/$arm.rs.in" ]]; then count=7; fi
             grep -Fq "test result: ok. $count passed; 0 failed; 0 ignored" "$out/$arm.log" || fail=1
+            if [[ $arm != repair ]]; then
+              timeout 240s cargo test --locked -p "$pkg" --test change -- --nocapture --test-threads=1 > "$out/$arm-change.log" 2>&1 || fail=1
+              grep -Fq 'test result: ok. 7 passed; 0 failed; 0 ignored' "$out/$arm-change.log" || fail=1
+            fi
           done
           exit "$fail"
       - uses: actions/upload-artifact@v4
