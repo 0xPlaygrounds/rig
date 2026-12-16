@@ -267,7 +267,11 @@ fn a_question_ends_a_wait_for_another_subagent_and_each_answer_goes_to_its_asker
     let read = read_by(&parent, 2);
     assert!(read.contains("Keep the wrapper?"), "{read}");
     assert!(!read.contains("Which port?"), "{read}");
-    assert!(session.output("w1").contains("asked you a question"));
+    assert!(
+        session.output("w1").contains("while you waited on"),
+        "{}",
+        session.output("w1")
+    );
 
     // The port's subagent asks too; the parent answers it first, and passes
     // the wrapper's question on to the user.

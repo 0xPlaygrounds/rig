@@ -3,7 +3,7 @@
 use bevy_ecs::query::QueryData;
 use bevy_ecs::system::SystemParam;
 use rig_core::completion::Message;
-use rig_core::conversation::TurnEnd;
+use rig_core::conversation::{TurnEnd, short_id};
 use rig_core::tool::feedback::not_finished;
 
 use super::tools::{MESSAGE, PEER_ROLE, SUBAGENT_ROLE, WAIT};
@@ -92,6 +92,22 @@ pub(super) struct Agents<'w, 's> {
     /// Where each reply call is, which names its request.
     pub(super) places: Query<'w, 's, &'static InReply>,
     pub(super) commands: Commands<'w, 's>,
+}
+
+/// The text returned to a `wait` call for `awaited` when `author` woke it.
+pub(super) fn wait_woken_by(author: &Author, awaited: &AgentId) -> String {
+    let short = awaited.short();
+    match author.from.as_deref() {
+        Some(from) if from == awaited.0 => format!("`{short}` sent you a message; it follows."),
+        Some(from) => {
+            let other = short_id(from);
+            format!("`{other}` sent you a message while you waited on `{short}`; it follows.")
+        }
+        None if author.kind == AuthorKind::User => {
+            format!("The user sent you a message while you waited on `{short}`; it follows.")
+        }
+        None => format!("A message arrived while you waited on `{short}`; it follows."),
+    }
 }
 
 /// Only a turn boundary can release waits belonging to other recipients.
@@ -204,6 +220,39 @@ impl Agents<'_, '_> {
             }
         }
         found
+    }
+
+    /// If an accepted steering message already waits in `to`'s inbox, the text
+    /// that ends a `wait` on `awaited` at once.
+    pub(super) fn pending_steer(&self, to: Entity, awaited: &AgentId) -> Option<String> {
+        let work = self.work.relationship_sources::<AgentWork>(to);
+        self.inboxes
+            .iter_many(work)
+            .flatten()
+            .find(|(message, _, accepted, _)| *accepted && message.mode == DeliveryMode::Steer)
+            .map(|(message, ..)| wait_woken_by(&message.author, awaited))
+    }
+
+    /// End every open `wait` of `to` when an accepted steering message arrives.
+    fn release_steering_waits(&mut self, to: Entity, author: &Author) {
+        let work = self.work.relationship_sources::<AgentWork>(to);
+        let open: Vec<(Entity, Entity)> = work
+            .filter_map(|call| {
+                let (&Awaits(awaited), &ForAgent(waiter), false) = self.waits.get(call).ok()?
+                else {
+                    return None;
+                };
+                (waiter == to).then_some((call, awaited))
+            })
+            .collect();
+        for (call, awaited) in open {
+            let Ok(target) = self.agents.get_inner(awaited) else {
+                continue;
+            };
+            let output = wait_woken_by(author, target.id);
+            self.commands.entity(call).remove::<Awaits>();
+            self.answer(call, answered(output));
+        }
     }
 
     /// End waits on delivery to one recipient, or at turn end for waiters
@@ -449,26 +498,32 @@ fn settle_report(
             .ok()?
             .lost(message, to, report, matches!(end, WaitEnd::Delivered(_)))
     });
+    let mode = message.mode;
     let (author, to, report, end) = match &lost {
-        Some((parent, author)) => (author, *parent, true, Some(WaitEnd::Taken(*parent))),
-        None => (&message.author, to, report, end),
+        Some((parent, author)) => (author.clone(), *parent, true, Some(WaitEnd::Taken(*parent))),
+        None => (message.author.clone(), to, report, end),
     };
+    let taken = matches!(end, Some(WaitEnd::Taken(_)));
+    let delivered_steer = matches!(end, Some(WaitEnd::Delivered(_))) && mode == DeliveryMode::Steer;
+    if delivered_steer && !agents.awaited_by.is_empty() {
+        agents.release_steering_waits(to, &author);
+    }
     let Some(from) = &author.from else {
         return;
     };
-    let taken = matches!(end, Some(WaitEnd::Taken(_)));
-    let silent = message.mode == DeliveryMode::Inform || taken;
+    let silent = mode == DeliveryMode::Inform || taken;
     // Restored inbox messages carry their author but no transient Report marker.
     let settled = end.is_some()
         && (report || restored.contains(event))
         && agents
             .ledgers
             .get_mut(to)
-            .is_ok_and(|mut open| open.settle(author));
+            .is_ok_and(|mut open| open.settle(&author));
     let reconsider = report && silent && (settled || end.is_none());
     // A wait can depend on a held message even after a newer report
     // settled the whole prefix. Recheck the recipient on every takeover.
     if let Some(end) = end
+        && !delivered_steer
         && !agents.awaited_by.is_empty()
         && let Some(sender) = agents.agents.iter_inner().find(|a| a.id.0 == *from)
     {
