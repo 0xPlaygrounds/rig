@@ -41,8 +41,10 @@ const TASK_DESCRIPTION: &str = "Start a subagent: a new agent with a conversatio
     know of the environment and cannot see in `environment`: where the work is, how to reach other \
     machines (the exact command), what is missing locally. Do not give two subagents changes to \
     the same files. One report can answer several requests to the same worker. Reports can arrive \
-    together. Keep working on what does not need them, or end your turn; call `wait` only when you \
-    cannot go on without a report, and never poll. Never invent, simulate or paraphrase as fact \
+    together. Keep working on what does not need them, or end your turn: ending your turn while \
+    subagents work wakes you automatically when a worker finishes or messages you (a stopped \
+    worker's note starts no turn). Call `wait` only when you must keep the current turn open (such \
+    as a subagent asking its parent or waiting on a peer), and never poll. Never invent, simulate or paraphrase as fact \
     another agent's reply; if the requested interaction is not supported, say so before offering \
     an alternative.";
 
@@ -55,9 +57,11 @@ const MESSAGE_DESCRIPTION: &str = "Send `text` to an agent you can reach, by its
     answer, when your turn ends. If a short id is ambiguous, use a listed full id.";
 
 const WAIT_DESCRIPTION: &str = "Wait, without ending your turn, until the agent `agent` sends \
-    you a message. If it owes you no report, its turn ending also releases you. Do not wait \
-    for a report you already read. An idle agent with nothing to send and a wait that would \
-    create a cycle are refused. Use a full id if a short id is ambiguous.";
+    you a message. Any incoming steering message (from another agent, a plugin, or the user) also \
+    releases the wait so nothing blocks behind it. If `agent` owes you no report, its turn ending \
+    also releases you. Do not wait for a report you already read. An idle agent with nothing to \
+    send and a wait that would create a cycle are refused. Use a full id if a short id is \
+    ambiguous.";
 
 /// What every subagent is told about its role, in a prompt section of its
 /// own after its parent's own system prompt.
@@ -77,7 +81,8 @@ pub(super) const PEER_ROLE: &str = "Other subagents of that agent work beside yo
     agent: a message names each one when it starts. `message` sends one of them a request by its \
     id, or an answer to one it sent you; your final answer also reports on every request you \
     were sent. To wait for a peer's message, call `wait`, which returns once that peer messages \
-    you: never end your turn to wait, since your final answer is your report. Ask only for \
+    you or another steering message arrives: never end your turn to wait, since your final answer \
+    is your report. Ask only for \
     what you need.";
 
 pub(super) fn add(app: &mut App) {
@@ -503,6 +508,8 @@ fn on_wait(called: On<ToolCalled<WaitArgs>>, mut agents: Agents) {
         refused(format!(
             "`{short}` is waiting for you, so waiting for it would never end."
         ))
+    } else if let Some(woke) = agents.pending_steer(caller, target.id) {
+        answered(woke)
     } else {
         agents.commands.entity(call).insert(Awaits(target.entity));
         return;

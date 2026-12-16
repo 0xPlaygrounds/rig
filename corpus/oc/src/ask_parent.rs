@@ -7,11 +7,10 @@
 //! `HoldOf` the call), spawned by a Gate system, so the call never starts
 //! until it is answered: its answer decides the call. The parent reads the
 //! question as a message from the subagent, delivered into its running
-//! turn's next model call, or starting a turn when it is idle. A parent's
-//! open `wait` calls end once the question is in its inbox: `rig_basics::subagents`
-//! ends a wait for the subagent that asked (a message from it), and this
-//! plugin ends its waits for any other agent ([`Awaits`]), so the question
-//! goes with the parent's next model call.
+//! turn's next model call, or starting a turn when it is idle. Because the
+//! question is a steering message, `rig_basics::subagents` ends any open
+//! `wait` calls of the parent once it is in the parent's inbox, so the
+//! question goes with the parent's next model call.
 //!
 //! After a crash the subagent's unanswered call is restored and gated
 //! again, so the question is asked again, and its turn carries on
@@ -20,7 +19,7 @@
 //! below a stopped one, and `rig_basics::subagents` keeps their reports for the
 //! parent's next turn instead of starting one.
 
-use rig_basics::subagents::{Awaits, SpawnSubagent};
+use rig_basics::subagents::SpawnSubagent;
 use rig_harness::prelude::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -106,9 +105,7 @@ impl Plugin for AskParentPlugin {
                     (escalated, ask).chain().in_set(AskParentSystems::Gate),
                 ),
             )
-            .add_observer(time_out)
-            .add_observer(question_accepted)
-            .add_observer(wait_started);
+            .add_observer(time_out);
     }
 }
 
@@ -132,10 +129,6 @@ pub struct Question {
 #[derive(Component)]
 #[component(storage = "SparseSet")]
 struct Asked;
-
-/// On a question's message to the parent: the subagent that asked.
-#[derive(Component)]
-struct QuestionFrom(Entity);
 
 /// On the user's question a parent passed a subagent's question on as: the
 /// [`Question`] and the parent's `answer_child` call, both answered with
@@ -273,14 +266,14 @@ fn ask(
             question.text,
             question.id,
         );
-        // From the subagent, so a parent's `wait` for it ends with it.
+        // Steering message from the subagent: ends any open `wait` of the parent.
         let author = Author::agent(id.0.clone(), None);
         let author = match task {
             Some(task) => author.titled(task.clone()),
             None => author,
         };
         let message = Incoming::new(text, DeliveryMode::Steer).with_author(author);
-        commands.spawn((message, ForAgent(parent), QuestionFrom(child)));
+        commands.spawn((message, ForAgent(parent)));
         let wait = WakeAt::after(Duration::from_secs(settings.timeout_secs));
         let name = Name::new(format!(
             "waiting for its parent's answer to `{}`",
@@ -436,54 +429,6 @@ fn time_out(
         decision.decide(Decider::plugin(DECIDER), answered(text));
     }
     commands.entity(due.entity).despawn();
-}
-
-/// A question accepted into its parent's inbox ends the parent's open
-/// `wait` calls for other agents, so it goes with the next model call.
-fn question_accepted(
-    accepted: On<Add<Started>>,
-    messages: Query<(&ForAgent, &QuestionFrom)>,
-    mut waits: Query<(Entity, &Awaits, &ForAgent, &mut Decision), ToolCalls>,
-    mut commands: Commands,
-) {
-    let Ok((&ForAgent(parent), &QuestionFrom(child))) = messages.get(accepted.entity) else {
-        return;
-    };
-    for (call, &Awaits(awaited), &ForAgent(waiter), mut decision) in &mut waits {
-        if waiter == parent && awaited != child {
-            end_wait(call, &mut decision, &mut commands);
-        }
-    }
-}
-
-/// A `wait` started while a question for its agent is in the agent's
-/// inbox ends at once, unless it waits for the subagent that asked
-/// (`rig_basics::subagents` ends that one).
-fn wait_started(
-    added: On<Add<Awaits>>,
-    mut waits: Query<(&Awaits, &ForAgent, &mut Decision), ToolCalls>,
-    inbox: Query<(&ForAgent, &QuestionFrom), (With<Started>, Without<Outcome>)>,
-    mut commands: Commands,
-) {
-    let Ok((&Awaits(awaited), &ForAgent(waiter), mut decision)) = waits.get_mut(added.entity)
-    else {
-        return;
-    };
-    let asked = inbox
-        .iter()
-        .any(|(&ForAgent(to), &QuestionFrom(child))| to == waiter && child != awaited);
-    if asked {
-        end_wait(added.entity, &mut decision, &mut commands);
-    }
-}
-
-/// Ends the open `wait` call `call` for a subagent's question.
-fn end_wait(call: Entity, decision: &mut Decision, commands: &mut Commands) {
-    let text = "A subagent asked you a question, which follows: answer it with `answer_child`, \
-                then `wait` again if you still need to.";
-    if decision.decide(Decider::plugin(DECIDER), answered(text)) {
-        commands.entity(call).remove::<Awaits>();
-    }
 }
 
 #[cfg(test)]
