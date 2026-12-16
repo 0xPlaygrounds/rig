@@ -19,6 +19,12 @@ pub(super) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
     fn open(&self, request: Op::Request, exchange: Exchange)
     -> Result<Streamed<Op>, ProviderError>;
 
+    fn request_fit(
+        &self,
+        request: &Op::Request,
+        projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit;
+
     fn dry_run(&self, request: Op::Request) -> Result<(), ProviderError>;
 }
 
@@ -143,6 +149,15 @@ impl<Op: Operation> DynModel<Op> {
 }
 
 impl DynModel<crate::operation::Completion> {
+    /// Project this request without sending it, as in [`Model::request_fit`].
+    pub fn request_fit(
+        &self,
+        request: &crate::completion::CompletionRequest,
+        projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit {
+        self.inner.request_fit(request, projection)
+    }
+
     /// Every option of `request` this model would refuse, with nothing
     /// sent; [`Model::check`] with the model erased.
     ///

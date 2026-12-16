@@ -73,14 +73,14 @@ mod writer;
 
 pub use blobs::BLOBS;
 pub use compaction::{
-    CompactionPreparation, CompactionSettings, FileLists, MIN_SUMMARY_OUTPUT,
-    SUMMARIZATION_SYSTEM_PROMPT, SummaryFailure, SummaryState, already_compacted, apply_summary,
-    clamp_max_tokens, estimate_message_tokens, estimate_tokens, find_cut_point, fit_prefix,
-    fit_to_model, merge_split_turn, no_history, prepare_compaction, prepare_compaction_at,
-    request_tokens, serialize_bounded, serialize_conversation, serialize_turn_prefix,
-    summarization_request, summarized_in_log, summarized_prefix, summary_author, summary_budget,
-    summary_in, summary_input_budget, summary_request, summary_state, summary_text,
-    turn_prefix_budget, turn_prefix_request,
+    CompactReason, CompactionPreparation, CompactionProgress, CompactionRun, CompactionSettings,
+    FileLists, MIN_SUMMARY_OUTPUT, SUMMARIZATION_SYSTEM_PROMPT, SummaryFailure, SummaryState,
+    already_compacted, apply_summary, clamp_max_tokens, estimate_message_tokens, estimate_tokens,
+    find_cut_point, fit_prefix, fit_to_model, merge_split_turn, no_history, prepare_compaction,
+    prepare_compaction_at, request_tokens, serialize_bounded, serialize_conversation,
+    serialize_turn_prefix, summarization_request, summarized_in_log, summarized_prefix,
+    summary_author, summary_budget, summary_in, summary_input_budget, summary_request,
+    summary_state, summary_text, turn_prefix_budget, turn_prefix_request,
 };
 #[cfg(feature = "fs")]
 pub use dir::{DirFiles, DirStore};

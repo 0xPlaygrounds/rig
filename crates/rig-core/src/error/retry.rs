@@ -101,6 +101,7 @@ const OVERFLOW: &[&str] = &[
     "prompt exceeds max length",
     "request_too_large",
     "input is too long for requested model",
+    "input exceeds the maximum length of",
     "exceeds the context window",
     "maximum context length",
     "maximum prompt length is",

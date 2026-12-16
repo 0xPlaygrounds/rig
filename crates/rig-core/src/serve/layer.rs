@@ -145,6 +145,18 @@ impl<P: Around> Serve for Layer<P> {
         self.inner.footprint(kind)
     }
 
+    fn request_fit(
+        &self,
+        request: &crate::completion::CompletionRequest,
+        projection: super::Projection,
+    ) -> super::RequestFit {
+        self.inner.request_fit(request, projection)
+    }
+
+    fn restore_window(&self, limit: u32) -> Option<u32> {
+        self.inner.restore_window(limit)
+    }
+
     fn check(&self, kind: &EffectKind) -> Vec<crate::completion::UnsupportedOption> {
         self.inner.check(kind)
     }

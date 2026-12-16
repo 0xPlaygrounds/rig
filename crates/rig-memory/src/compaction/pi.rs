@@ -35,6 +35,7 @@ use std::sync::Arc;
 use rig_core::catalog::ModelSpec;
 use rig_core::completion::{
     AssistantContent, CompletionRequest, CompletionResponse, Message, Reasoning, UnsupportedOption,
+    projected_tokens as provider_tokens,
 };
 use rig_core::conversation::Conversation;
 use rig_core::message::{StopReason, ToolResultContent, UserContent};
@@ -158,9 +159,8 @@ fn message_tokens(message: &Message, tokens: impl Fn(u64) -> u64) -> u64 {
     tools.saturating_add(tokens(rest))
 }
 
-/// The estimated tokens of `message`, at four characters a token, rounded up: on the high side,
-/// as pi's compaction counts. Each tool result counts as a message of its own, rounded apart,
-/// beside the rest of a user message.
+/// The weight of `message` for retention policy, at four UTF-16 units per token.
+/// Round each tool result separately. Use [`request_tokens`] for model input estimates.
 pub fn estimate_message_tokens(message: &Message) -> u64 {
     message_tokens(message, |count| count.div_ceil(4))
 }
@@ -171,11 +171,6 @@ pub fn estimate_tokens(messages: &[impl Borrow<Message>]) -> u64 {
         .iter()
         .map(|message| estimate_message_tokens(message.borrow()))
         .fold(0, u64::saturating_add)
-}
-
-/// Tokens of `chars` characters at pi-ai's 3.5 characters a token, rounded up.
-fn provider_tokens(chars: u64) -> u64 {
-    chars.saturating_mul(2).div_ceil(7)
 }
 
 /// The tokens of a request as pi-ai's provider layer estimates them before it fits the output
@@ -461,7 +456,10 @@ pub fn serialize_conversation(messages: &[impl Borrow<Message>]) -> String {
     transcript_parts(messages, TOOL_RESULT_MAX_CHARS).join("\n\n")
 }
 
-fn transcript_parts(messages: &[impl Borrow<Message>], tool_chars: usize) -> Vec<String> {
+pub(super) fn transcript_parts(
+    messages: &[impl Borrow<Message>],
+    tool_chars: usize,
+) -> Vec<String> {
     messages
         .iter()
         .flat_map(|message| message_parts(message.borrow(), tool_chars))

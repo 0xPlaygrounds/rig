@@ -902,6 +902,15 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     /// What the wire says about itself.
     fn describe(&self) -> Descriptor<'_>;
 
+    /// Project a request before encoding or sending it. Unknown local limits do not reject it.
+    fn request_fit(
+        &self,
+        _request: &<Self::Op as Operation>::Request,
+        _projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit {
+        crate::serve::RequestFit::Fits
+    }
+
     /// The request to send. Pure: it may read `self`, `request` and `mode`,
     /// and nothing else. A request that cannot be built is an
     /// [`EncodeError`], which always reports as a request failure.

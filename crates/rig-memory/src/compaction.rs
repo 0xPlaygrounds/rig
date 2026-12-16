@@ -24,6 +24,8 @@ use crate::session::Fold;
 use crate::{SessionError, Store};
 
 mod pi;
+mod run;
+pub use run::{CompactReason, CompactionProgress, CompactionRun};
 
 pub use pi::{
     CompactionPreparation, CompactionSettings, FileLists, MIN_SUMMARY_OUTPUT,
@@ -44,7 +46,7 @@ const CLOSES: &str = "\n</summary>";
 /// The default is the state before the first compaction. The summary's entry in the
 /// conversation is its only record: [`apply_summary`] writes it and [`read`](Self::read) reads
 /// it back.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SummaryState {
     /// The summary; empty before the first compaction. File lists a model wrote at its end are
     /// not kept: the lists below are the only ones.

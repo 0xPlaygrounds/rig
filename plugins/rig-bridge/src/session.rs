@@ -35,7 +35,7 @@ use rig_harness::rig_core::message::{
     Api, DocumentSourceKind, Image, MimeType, Origin, ToolResult, ToolResultContent, UserContent,
 };
 use rig_harness::rig_core::operation::Finish;
-use rig_harness::rig_core::serve::{Dispatch, Reply, Serve};
+use rig_harness::rig_core::serve::{Dispatch, Projection, Reply, RequestFit, Serve};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
@@ -74,10 +74,6 @@ const STOP: Duration = Duration::from_secs(10);
 /// The input limit a new session's opening is held to when the model's is
 /// not known ([`replay_budget`]).
 const FALLBACK_CONTEXT_TOKENS: u64 = 200_000;
-
-/// Characters a token of a replayed conversation counts for, as Rig
-/// estimates it.
-const CHARS_PER_TOKEN: u64 = 4;
 
 /// Tokens an image of a new session's opening counts for, as Rig estimates
 /// an attachment.
@@ -403,6 +399,9 @@ impl Bridge {
 
     /// Keeps `session` for its next request, ending those past the limit.
     fn keep(&self, mut session: Session) {
+        if session.compacted {
+            return;
+        }
         // An open tool call leaves the saved conversation mid-turn.
         if session.open.is_empty() {
             session.record(true);
@@ -468,6 +467,40 @@ pub(crate) struct Model {
 }
 
 impl Serve for Model {
+    fn restore_window(&self, limit: u32) -> Option<u32> {
+        Some(
+            *lock(&self.bridge.windows)
+                .entry((self.vendor, self.model.clone()))
+                .or_insert(limit),
+        )
+    }
+
+    fn request_fit(&self, request: &CompletionRequest, projection: Projection) -> RequestFit {
+        let (setup, history) = self.project(request);
+        if projection == Projection::Current {
+            for session in lock(&self.bridge.waiting).iter().rev() {
+                if !session.running.prompts.is_closed()
+                    && session
+                        .setup
+                        .fits(&setup, session.changes_effort && session.open.is_empty())
+                    && let Some(next) = session.next(&history)
+                {
+                    return match next {
+                        Next::Prompt(parts) => self.prompt_fit(session.queued.iter().chain(&parts)),
+                        Next::Results { .. } => RequestFit::Fits,
+                    };
+                }
+            }
+            if let Some((_, _, parts)) =
+                self.bridge
+                    .saved(self.vendor, self.harness.retools_saved(), &setup, &history)
+            {
+                return self.prompt_fit(parts.iter());
+            }
+        }
+        self.cold_fit(&setup, &opening(&history))
+    }
+
     fn descriptor(&self) -> HandlerDescriptor {
         let label = format!("{}/{}", self.vendor, self.model);
         HandlerDescriptor {
@@ -557,6 +590,30 @@ enum Wrote {
 }
 
 impl Model {
+    fn project(&self, request: &CompletionRequest) -> (Setup, Vec<Arc<Message>>) {
+        let (mut system, history) = split(&request.chat_history);
+        // Grok retains its discovery tools with an empty Rig tool set. Include
+        // that distinction in the session key so a later grant gets a fresh note.
+        if self.vendor == Vendor::GrokBuild && request.tools.is_empty() {
+            if !system.is_empty() {
+                system.push_str("\n\n");
+            }
+            system
+                .push_str("Rig offers no tools here. Answer directly without searching for tools.");
+        }
+        let setup = Setup {
+            program: self.program.clone(),
+            model: self.model.clone(),
+            effort: match request.options.reasoning {
+                Some(Reasoning::Effort(effort)) => Some(effort),
+                _ => None,
+            },
+            system,
+            tools: request.tools.iter().cloned().collect(),
+        };
+        (setup, history)
+    }
+
     fn input_limit(&self) -> Option<u32> {
         lock(&self.bridge.windows)
             .get(&(self.vendor, self.model.clone()))
@@ -580,26 +637,7 @@ impl Model {
         request: &CompletionRequest,
         out: &mpsc::UnboundedSender<Wrote>,
     ) -> Result<Option<Finish>, ErrorReport> {
-        let (mut system, history) = split(&request.chat_history);
-        // Grok retains its discovery tools with an empty Rig tool set. Include
-        // that distinction in the session key so a later grant gets a fresh note.
-        if self.vendor == Vendor::GrokBuild && request.tools.is_empty() {
-            if !system.is_empty() {
-                system.push_str("\n\n");
-            }
-            system
-                .push_str("Rig offers no tools here. Answer directly without searching for tools.");
-        }
-        let setup = Setup {
-            program: self.program.clone(),
-            model: self.model.clone(),
-            effort: match request.options.reasoning {
-                Some(Reasoning::Effort(effort)) => Some(effort),
-                _ => None,
-            },
-            system,
-            tools: request.tools.iter().cloned().collect(),
-        };
+        let (setup, history) = self.project(request);
         let _flight = self.bridge.fly(&setup, &history, out).await;
         // A reply dropped meanwhile is seen below, with a session to stop:
         // one dropped here would be ended in the middle of its turn.
@@ -696,6 +734,12 @@ impl Model {
             Err(reason) => reason,
             Ok((mut session, next)) => {
                 let is_prompt = matches!(next, Next::Prompt(_));
+                if let Next::Prompt(parts) = &next
+                    && let Err(why) = admit(self.prompt_fit(session.queued.iter().chain(parts)))
+                {
+                    self.bridge.keep(session);
+                    return Err(why);
+                }
                 if is_prompt {
                     session.setup.effort = setup.effort;
                 }
@@ -714,6 +758,7 @@ impl Model {
         if let Some((dir, resumed, prompt)) =
             self.bridge.saved(self.vendor, retools, &setup, history)
         {
+            admit(self.prompt_fit(prompt.iter()))?;
             if let Ok(session) = self.launch(setup.clone(), dir, Some(resumed), prompt).await {
                 let note = "went on from a saved session".to_owned();
                 self.bridge.record_note(self.vendor, note);
@@ -732,23 +777,54 @@ impl Model {
         Ok((session, None))
     }
 
-    /// A new session, sent the whole of `history` as its first prompt. One
-    /// that would not fit the model ([`replay_budget`]) or the harness's
-    /// single-prompt byte limit ([`Harness::opening_prompt_bytes`]) is refused
-    /// as an overflow before any harness starts: none of it is left out.
+    fn prompt_fit<'a>(&self, parts: impl Iterator<Item = &'a Part>) -> RequestFit {
+        let (limit, unit, measure): (_, _, fn(&str) -> usize) =
+            match self.harness.opening_prompt_bytes() {
+                Some(bytes) => (bytes, "bytes", str::len),
+                None if self.vendor == Vendor::Codex => {
+                    (1_048_576, "characters", |text| text.chars().count())
+                }
+                None => return RequestFit::Fits,
+            };
+        let size = parts
+            .map(|part| match part {
+                Part::Text { text } => measure(text),
+                Part::Image { .. } => 0,
+            })
+            .fold(0usize, usize::saturating_add);
+        if size > limit {
+            RequestFit::Over {
+                actual: size as u64,
+                limit: limit as u64,
+                unit,
+            }
+        } else {
+            RequestFit::Fits
+        }
+    }
+
+    fn cold_fit(&self, setup: &Setup, prompt: &[Part]) -> RequestFit {
+        let fit = self.prompt_fit(prompt.iter());
+        if fit != RequestFit::Fits {
+            return fit;
+        }
+        let actual = opening_tokens((&self.system(setup), &setup.tools), prompt);
+        let limit = replay_budget(self.input_limit());
+        if actual > limit {
+            RequestFit::Over {
+                actual,
+                limit,
+                unit: "estimated tokens",
+            }
+        } else {
+            RequestFit::Fits
+        }
+    }
+
+    /// Refuse before launch without omitting any history.
     async fn start(&self, setup: Setup, history: &[Arc<Message>]) -> Result<Session, ErrorReport> {
         let prompt = opening(history);
-        if let Some(max_bytes) = self.harness.opening_prompt_bytes() {
-            let bytes = opening_bytes(&prompt);
-            if bytes > max_bytes {
-                return Err(too_long_bytes(bytes, max_bytes));
-            }
-        }
-        let tokens = opening_tokens((&self.system(&setup), &setup.tools), &prompt);
-        let budget = replay_budget(self.input_limit());
-        if tokens > budget {
-            return Err(too_long(tokens, budget));
-        }
+        admit(self.cold_fit(&setup, &prompt))?;
         let dir = SessionDir::create(&self.bridge.kept_root)
             .map_err(|why| failure(format!("could not make a directory: {why}")))?;
         self.launch(setup, dir, None, prompt).await.map_err(failure)
@@ -788,6 +864,7 @@ impl Model {
             cache_health: CacheHealth::Healthy,
             last_context_tokens: None,
             context_limit: self.input_limit(),
+            compacted: false,
             seen,
             last_reply,
             open: Vec::new(),
@@ -1023,6 +1100,7 @@ struct Session {
     last_context_tokens: Option<u64>,
     /// Input/context limit known from the catalog or reported by the harness.
     context_limit: Option<u32>,
+    compacted: bool,
     /// The history of the last request this session answered. The reply to
     /// it is the message after.
     seen: Vec<Arc<Message>>,
@@ -1139,6 +1217,7 @@ impl Session {
                     event = self.running.events.recv() => match event {
                         Some(Event::Stopped | Event::Done(Ok(_))) => return true,
                         Some(Event::Done(Err(_)) | Event::Refused(_)) | None => return false,
+                        Some(Event::Compacted) => self.compacted = true,
                         Some(Event::Saved(name)) => self.saved = Some(name),
                         Some(_) => {}
                     },
@@ -1230,8 +1309,16 @@ impl Session {
                         said.get_or_insert_default();
                         drop(out.send(Wrote::Reasoning(text)));
                     }
+                    Some(Event::Compacted) => {
+                        self.compacted = true;
+                        bridge.record_note(self.vendor, "native compaction changed the session; next request will replay Rig's history".to_owned());
+                    }
                     Some(Event::Began) => settle = settle.began(Instant::now()),
                     Some(Event::Saved(name)) => self.saved = Some(name),
+                    Some(Event::Metered {usage: counted, total}) => {
+                        usage.metered(counted, total);
+                        settle = settle.counted();
+                    }
                     Some(Event::Usage(counted)) => {
                         usage.count(counted);
                         settle = settle.counted();
@@ -1331,6 +1418,7 @@ impl SettleState {
 /// The counters of one reply, summed over its inferences.
 #[derive(Debug, Default)]
 struct TurnUsage {
+    last_total: Option<u64>,
     usage: Usage,
     reports: u32,
     /// The context fill of the last inference that reported one.
@@ -1340,6 +1428,15 @@ struct TurnUsage {
 }
 
 impl TurnUsage {
+    /// Cumulative totals identify reports only within this reply. A new reply can
+    /// report the same context fill and still needs to advance the usage anchor.
+    fn metered(&mut self, usage: Usage, total: u64) {
+        if self.last_total.is_none_or(|last| total > last) {
+            self.last_total = Some(total);
+            self.count(usage);
+        }
+    }
+
     /// Adds the counters of one inference.
     fn count(&mut self, counted: Usage) {
         let context = counted.context_tokens().filter(|tokens| *tokens > 0);
@@ -1610,10 +1707,12 @@ pub(crate) fn opening(history: &[Arc<Message>]) -> Vec<Part> {
 
 /// The tokens a new session's first input costs as Rig estimates them: its
 /// `system` prompt, its `tools` (their definitions as JSON) and its
-/// `prompt`, four UTF-16 code units of text a token, each rounded up, and
+/// `prompt`, 3.5 UTF-16 code units of text a token, each rounded up, and
 /// [`IMAGE_TOKENS`] an image.
 fn opening_tokens((system, tools): (&str, &[Arc<ToolDefinition>]), prompt: &[Part]) -> u64 {
-    let text = |text: &str| (text.encode_utf16().count() as u64).div_ceil(CHARS_PER_TOKEN);
+    let text = |text: &str| {
+        rig_harness::rig_core::completion::projected_tokens(text.encode_utf16().count() as u64)
+    };
     let tools = serde_json::to_string(tools).unwrap_or_default();
     prompt
         .iter()
@@ -1636,35 +1735,16 @@ pub(crate) fn replay_budget(context_limit: Option<u32>) -> u64 {
         .map_or(FALLBACK_CONTEXT_TOKENS, u64::from)
 }
 
-/// Total UTF-8 text bytes carried by an opening prompt.
-fn opening_bytes(prompt: &[Part]) -> usize {
-    prompt
-        .iter()
-        .map(|part| match part {
-            Part::Text { text } => text.len(),
-            Part::Image { .. } => 0,
-        })
-        .fold(0usize, usize::saturating_add)
-}
-
-/// The refusal of an opening whose text exceeds a harness's single-prompt byte
-/// ceiling: an overflow, which compaction answers by shortening the
-/// conversation before the call is sent again.
-fn too_long_bytes(bytes: usize, max_bytes: usize) -> ErrorReport {
-    failure(format!(
-        "the conversation is too long to open a new session with: {bytes} bytes, over \
-         the harness's single-prompt limit of {max_bytes}"
-    ))
-    .with_code(CONTEXT_OVERFLOW)
-}
-
-/// The refusal of an opening of about `tokens` over the `budget`: an
-/// overflow, which compaction answers by shortening the conversation before
-/// the call is sent again.
-fn too_long(tokens: u64, budget: u64) -> ErrorReport {
-    failure(format!(
-        "the conversation is too long to open a new session with: about {tokens} tokens, over \
-         the model's {budget}"
-    ))
-    .with_code(CONTEXT_OVERFLOW)
+fn admit(fit: RequestFit) -> Result<(), ErrorReport> {
+    match fit {
+        RequestFit::Fits => Ok(()),
+        RequestFit::Over {
+            actual,
+            limit,
+            unit,
+        } => Err(failure(format!(
+            "the conversation is too long: {actual} {unit}, over the limit of {limit}"
+        ))
+        .with_code(CONTEXT_OVERFLOW)),
+    }
 }
