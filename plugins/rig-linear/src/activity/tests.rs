@@ -156,3 +156,34 @@ fn ephemerality_and_outcome_per_activity() {
         assert_eq!((activity.ephemeral(), activity.outcome()), expected);
     }
 }
+
+#[test]
+fn opens_ready_pull_request_reads_the_draft_flags_of_each_gh_pr_create() {
+    for ready in [
+        "gh pr create --fill",
+        "gh pr create --draft=false --fill",
+        "gh pr create --draft --draft=false",
+        "gh pr create --title \"Add --draft support\" --fill",
+        "gh pr create --title '--draft' --fill",
+        "gh pr create -t -d --fill",
+        "gh pr create --body=-d --fill",
+        "gh pr create --fill -- --draft",
+        "gh pr create --fill; gh pr list --draft",
+        "gh pr create --body-file draft.md",
+        "gh pr create --draft --head wip --fill && gh pr create --head fix --fill",
+    ] {
+        assert!(opens_ready_pull_request(ready), "{ready}");
+    }
+    for not_ready in [
+        "gh pr create --draft --fill",
+        "gh pr create -d --fill",
+        "gh pr create -fd",
+        "git push && gh pr create --base main --draft=true",
+        "gh pr create --title 'Fix' \\\n  --draft",
+        "gh pr create --title '' --draft",
+        "gh pr ready --draft",
+        "gh pr list",
+    ] {
+        assert!(!opens_ready_pull_request(not_ready), "{not_ready}");
+    }
+}
