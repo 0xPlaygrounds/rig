@@ -1999,17 +1999,9 @@ fn reply_slots<'a>(
 
 /// The calls blocked by any reply, and the original positions a changing
 /// replacement must mark. A winner can answer replies across agents.
-#[derive(Default)]
 pub(crate) struct ReplyOrder<'a> {
-    blocked: EntityHashSet,
-    steered: EntityHashSet,
+    pub(crate) blocked: EntityHashSet,
     pub(crate) replacements: HashMap<Entity, Vec<(Entity, &'a OriginalCall)>>,
-}
-
-impl ReplyOrder<'_> {
-    pub(crate) fn defers(&self, entity: Entity) -> bool {
-        self.blocked.contains(&entity) || self.steered.contains(&entity)
-    }
 }
 
 /// Resolves the replies needed for this boundary. Each winner contributes its
@@ -2018,31 +2010,25 @@ pub(crate) fn reply_order<'a>(
     turns: &Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
     replies: &'a Query<ReplyCall, With<Decision>>,
     conflicts: bool,
-    inboxes: Option<&Inboxes>,
     replacements: impl Iterator<Item = Entity>,
     commands: &mut Commands,
 ) -> ReplyOrder<'a> {
-    let anything = Touches::default();
     let mut order = ReplyOrder {
+        blocked: EntityHashSet::new(),
         replacements: replacements.map(|entity| (entity, Vec::new())).collect(),
-        ..Default::default()
     };
-    for (&TurnOf(agent), state, calls, ending) in turns {
+    if !conflicts && order.replacements.is_empty() {
+        return order;
+    }
+    let anything = Touches::default();
+    for (&TurnOf(agent), state, calls, _) in turns {
         let Some(reply) = state.reply else { continue };
-        let steered = !ending.is_some_and(TurnOutcome::is_stopping)
-            && inboxes.is_some_and(|inboxes| inboxes.user_steering(agent));
-        if !conflicts && !steered && order.replacements.is_empty() {
-            continue;
-        }
         let mut running = Vec::new();
         let mut queued = Vec::new();
         let mut seen = EntityHashSet::new();
         for ReplySlot { call, original, .. } in reply_slots(reply, calls, replies) {
             if let Some(slots) = order.replacements.get_mut(&call.entity) {
                 slots.push((agent, original));
-            }
-            if steered {
-                order.steered.insert(call.entity);
             }
             if !conflicts || call.settled || !seen.insert(call.entity) {
                 continue;
@@ -2093,19 +2079,31 @@ pub(crate) fn wait_in_order(
     waiting: Query<Entity, WaitingCall>,
     mut commands: Commands,
 ) {
-    let order = reply_order(
-        &turns,
-        &replies,
-        true,
-        None,
-        std::iter::empty(),
-        &mut commands,
-    );
+    let order = reply_order(&turns, &replies, true, std::iter::empty(), &mut commands);
     for entity in &waiting {
         if !order.blocked.contains(&entity) {
             commands.entity(entity).try_remove::<Waiting>();
         }
     }
+}
+
+/// Winners answering a user-steered reply, both at fallback and after
+/// Start accepts new messages. A winner need not belong to that agent.
+pub(crate) fn steered_calls(
+    turns: &Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
+    replies: &Query<ReplyCall, With<Decision>>,
+    inboxes: &Inboxes,
+) -> impl Iterator<Item = Entity> {
+    turns
+        .iter()
+        .filter_map(move |(&TurnOf(agent), state, calls, ending)| {
+            let reply = state.reply?;
+            (!ending.is_some_and(TurnOutcome::is_stopping) && inboxes.user_steering(agent))
+                .then_some((reply, calls))
+        })
+        .flat_map(move |(reply, calls)| {
+            reply_slots(reply, calls, replies).map(|slot| slot.call.entity)
+        })
 }
 
 /// Skips each unstarted, undecided, unheld tool call of a turn's running
@@ -2128,23 +2126,14 @@ pub(crate) fn skip_steered(
     >,
     inboxes: Inboxes,
 ) {
-    for (&TurnOf(agent), state, calls, ending) in &turns {
-        let Some(reply) = state.reply else {
-            continue;
-        };
-        if ending.is_some_and(TurnOutcome::is_stopping) || !inboxes.user_steering(agent) {
-            continue;
-        }
-        // A shared winner is already decided by its first eligible slot.
-        for ReplySlot { call, .. } in reply_slots(reply, calls, &replies) {
-            if let Ok(mut decision) = open.get_mut(call.entity)
-                && !decision.is_decided()
-            {
-                decision.decide(
-                    Decider::plugin("rig-ecs"),
-                    ToolResult::skipped(STEERED_SKIP),
-                );
-            }
+    for entity in steered_calls(&turns, &replies, &inboxes) {
+        if let Ok(mut decision) = open.get_mut(entity)
+            && !decision.is_decided()
+        {
+            decision.decide(
+                Decider::plugin("rig-ecs"),
+                ToolResult::skipped(STEERED_SKIP),
+            );
         }
     }
 }

@@ -81,8 +81,8 @@ use super::tools::{
 use super::turn::{
     Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall, back_off,
     build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
-    judge_failures, keeps_settled, model_pool, reply_order, route_calls, skip_steered, stop_calls,
-    stream_partials, stream_reply, wait_in_order, write_unstreamed,
+    judge_failures, keeps_settled, model_pool, reply_order, route_calls, skip_steered,
+    steered_calls, stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
 };
 
 /// One pass over the stages. Plugins add their systems to it in a
@@ -1360,48 +1360,38 @@ fn start(
     // Messages are accepted before. An effect decided since the decisions
     // were applied, such as by an observer of an answer they applied, is
     // answered by the next pass's.
+    let unlinked: EntityHashSet = removed.read().collect();
     let mut ready: Vec<_> = ready
         .iter_mut()
         .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item.of))
-        .collect();
-    // A call hidden by a link may have missed every gate. After unlinking,
-    // give it a new gate pass before it can dispatch.
-    let unlinked: EntityHashSet = removed.read().collect();
-    if !unlinked.is_empty() {
-        ready.retain(|item| {
+        .filter(|item| {
+            // A call hidden by a link may have missed every gate.
             if item.tool.is_some() && unlinked.contains(&item.entity) {
                 passes.moved::<SupersededBy>(item.entity);
                 return false;
             }
             true
-        });
-    }
+        })
+        .collect();
     // Changing an earlier slot or releasing a plugin's wait can expose a
     // conflict. Filter before writing any start marks, not via deferred commands.
     let recheck = released.read().count() != 0 || !unlinked.is_empty() || !changed.is_empty();
-    let order = if recheck || ready.iter().any(|item| item.tool.is_some()) {
-        let replacements = ready
-            .iter()
-            .filter(|item| item.supersedes && item.tool.is_some() && changes(true, item.footprint))
-            .map(|item| item.entity);
-        let order = reply_order(
-            &turns,
-            &replies,
-            recheck,
-            Some(&inboxes),
-            replacements,
-            &mut commands,
-        );
-        ready.retain(|item| !order.defers(item.entity));
+    let replacements = ready
+        .iter()
+        .filter(|item| item.supersedes && item.tool.is_some() && changes(true, item.footprint))
+        .map(|item| item.entity);
+    let mut order = reply_order(&turns, &replies, recheck, replacements, &mut commands);
+    if recheck || ready.iter().any(|item| item.tool.is_some()) {
         order
-    } else {
-        Default::default()
-    };
+            .blocked
+            .extend(steered_calls(&turns, &replies, &inboxes));
+        ready.retain(|item| !order.blocked.contains(&item.entity));
+    }
     // Replacing a link need not fire its add hook. Give a newly free
     // call a Gate pass instead of starting it unseen.
     if recheck
         && let Some((entity, ..)) = waiting.iter().find(|(entity, decision, of)| {
-            !decision.is_decided() && !stopping(*of) && !order.defers(*entity)
+            !decision.is_decided() && !stopping(*of) && !order.blocked.contains(entity)
         })
     {
         passes.moved::<Waiting>(entity);
