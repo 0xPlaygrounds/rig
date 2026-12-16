@@ -8,6 +8,9 @@ description = "Rust code mode for Rig agents: build and run native Rust programs
 repository = "https://github.com/0xPlaygrounds/rig"
 readme = "README.md"
 
+[features]
+tui = ["dep:rig-tui"]
+
 [lints]
 workspace = true
 
@@ -21,10 +24,10 @@ rig-core = { workspace = true }
 rig-ecs = { path = "../../crates/rig-ecs", version = "0.48.0-rc.2", default-features = false }
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.2" }
 rig-tools = { path = "../../crates/rig-tools", version = "0.48.0-rc.2" }
+rig-tui = { path = "../rig-tui", version = "0.48.0-rc.2", optional = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-toml = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 rig-basics = { path = "../rig-basics", default-features = false }

@@ -8,25 +8,24 @@ not establish that a worker stopped. There is no automatic retry.
 
 These files are inputs to [Rust code mode](../../README.md), not Cargo
 example targets. Use a Rig build with `rig_host::delegate_with_inputs`, native subagents
-and `run_rust` enabled. Use a scripted session or check your model budget
+and `cargo` enabled. Use a scripted session or check your model budget
 first. Each run requests three delegations. Guest Rust is unsandboxed.
 
-From this directory, generate the arguments for one `run_rust` call:
+In the home workspace, use `write` to create `src/bin/review.rs` with
+[typed.rs](typed.rs) followed by [run.rs](run.rs). Run it with:
 
-```sh
-python3 - bsn <<'PY'
-import json, pathlib, sys
-kind = sys.argv[1]
-files = [pathlib.Path(kind + '.rs'), pathlib.Path('run.rs')]
-crates = {'bsn': ['bevy_app', 'bevy_asset', 'bevy_ecs', 'bevy_scene'], 'typed': []}
-print(json.dumps({'code': '\n'.join(f.read_text() for f in files),
-                  'dependencies': {name: '=0.20.1' for name in crates[kind]}}))
-PY
+```json
+{"project":"home","args":["run","--bin","review"]}
 ```
 
-Ask the agent to invoke `run_rust` with that JSON object as its arguments.
-Rig supplies `rig_host`. For the control, substitute `typed` for `bsn` on
-the first line. The control builds the same branches without Bevy. Both
+For the scene version use [bsn.rs](bsn.rs) instead of `typed.rs` and add
+the four dependencies to the home package first:
+
+```json
+{"project":"home","args":["add","bevy_app@=0.20.1","bevy_asset@=0.20.1","bevy_ecs@=0.20.1","bevy_scene@=0.20.1"]}
+```
+
+The typed control builds the same branches without Bevy. Both
 programs should print the `left` report before the `right` report regardless
 of arrival order.
 
@@ -35,7 +34,7 @@ outer `bsn_list!` into each instance. Names are local to a macro invocation.
 The guest resolves entity references in its own world and sends ordinary
 requests, not Bevy entities, to Rig. No renderer or `.bsn` file is needed.
 
-Try these changes one at a time, regenerating the arguments each time:
+Try these changes one at a time, editing the file and rerunning each time:
 
 - Change `@review("right", #Shared)` to `@review("right", #Blind)`. Only
   the right request should lose its `Baseline:` line. It still starts after

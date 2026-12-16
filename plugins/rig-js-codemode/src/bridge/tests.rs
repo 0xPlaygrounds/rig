@@ -100,12 +100,7 @@ fn tools_it_was_not_given_are_refused_to_the_program() {
     let bridge = running(Limits::default());
     assert!(bridge.is_some());
     let Some(mut bridge) = bridge else { return };
-    for (id, tool) in [
-        (1, "run_js"),
-        (2, "run_steel"),
-        (3, "run_rust"),
-        (4, "shell"),
-    ] {
+    for (id, tool) in [(1, "run_js"), (2, "run_steel"), (3, "cargo"), (4, "shell")] {
         let refused = refusal(&bridge.on_message(&call(id, tool)), id);
         assert_eq!(refused, Some(format!("`{tool}` is not one of your tools")));
     }

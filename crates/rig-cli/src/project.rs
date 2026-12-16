@@ -476,9 +476,8 @@ fn named_manifest(
         .collect();
     for name in ["rig-harness"].into_iter().chain(built_ins.iter().copied()) {
         let mut from = rig_source(source, name)?;
-        // rig-basics' default `tui` feature builds rig-tui, for the terminal
-        // view alone.
-        if name == "rig-basics" {
+        // Only terminal builds need tool renderers.
+        if matches!(name, "rig-basics" | "rig-rust-codemode") {
             from.push_str(", default-features = false");
             if built_ins.contains("rig-tui") {
                 from.push_str(", features = [\"tui\"]");

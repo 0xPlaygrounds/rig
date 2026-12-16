@@ -1,88 +1,103 @@
 # Rig Rust code mode
 
-`run_rust` runs a complete Rust source file or invokes Cargo directly.
-Both modes run native code without sandboxing. They can access files, the
-network and processes. Neither requires the shell plugin. On Linux or macOS
-with a Rust toolchain on `PATH`, enable it with:
+The `cargo` tool runs Cargo in the current project or in a persistent
+workspace shared by sessions under `RIG_HOME/rust`. It requires Linux or
+macOS and a Rust toolchain on `PATH`. Native programs and Cargo commands
+are **unsandboxed**. They can access files, processes and the network,
+even with the shell tool disabled. Use only trusted projects.
 
-```sh
-rig plugin enable rig_rust_codemode::RustCodeModePlugin
+## Migration
+
+Keep `rig_rust_codemode::RustCodeModePlugin` enabled. Replace `run_rust`
+with `cargo` in tool lists, prompts and callers. There is no inline source
+argument. Use the ordinary file tools to inspect and change programs.
+The plugin never enables these tools for you. If they were disabled,
+remove `rig_basics::coding_tools::ReadTool`, `rig_basics::coding_tools::WriteTool`
+and `rig_basics::coding_tools::EditTool` from `[plugins].disable` in
+`RIG_HOME/settings.toml`. Keep `ShellTool` disabled. Merge these entries
+with unrelated settings rather than replacing your lists:
+
+```toml
+[plugins]
+enable = ["rig_rust_codemode::RustCodeModePlugin"]
+disable = ["rig_basics::coding_tools::ShellTool"]
 ```
 
-Supply exactly one of `code` and `cargo`. Both accept `cwd` (relative to the
-agent's directory), `stdin` (text, closed after writing), and `timeout_secs`.
-The timeout covers the whole Cargo command or the inline executable after
-compilation. Arguments are literal strings, without shell expansion.
+Reload Rig. For a restricted run use `--tools=read,write,edit,cargo`.
+A file tool confined to a different directory cannot edit home utilities.
 
-Use `max_output_bytes` to request a smaller preview. The byte budget applies
-separately to inline build diagnostics and program output. It leaves the
-session limits in force. Status lines and truncation notices are extra.
-When a session spill directory is available, the `full output:` notice gives
-the path to the full text. Pass it to a second program as an argument and
-inspect it with `std::fs`. This works with only `run_rust` enabled and avoids
-repeating a command that may already have changed files or started workers.
+## Write once, run from different repositories
 
-## Cargo projects
-
-Pass the argument list after `cargo`. To create and reuse a library with
-only `run_rust`, start in an empty directory and make these separate calls:
+The tool description names the absolute home workspace. Discover its
+packages and targets before writing another utility:
 
 ```json
-{"cargo":["new","--lib","--vcs","none","probe"]}
+{"project":"home","args":["metadata","--no-deps","--format-version","1"]}
 ```
 
-```json
-{
-  "cwd": "probe",
-  "code": "fn main() -> std::io::Result<()> { std::fs::write(\"src/lib.rs\", std::io::read_to_string(std::io::stdin())?) }",
-  "stdin": "pub fn label() -> &'static str { \"project\" }\n"
+The first home command initializes the workspace. Existing files are not
+replaced. An existing `Cargo.toml` means the workspace is already set up.
+`rig_host/` is the bundled support crate. Upgrades leave that copy alone.
+Keep reusable functions in `src/lib.rs`, binaries in `src/bin/` and notes
+in `README.md`. Use ordinary Cargo workspace members for larger projects.
+There is no inventory in the model prompt. Keep useful programs, retire
+your own obsolete ones deliberately and never put secrets in source.
+
+For example, write `src/bin/label.rs` under the home workspace:
+
+```rust
+fn main() -> std::io::Result<()> {
+    let label = std::env::args().nth(1).unwrap_or_default();
+    println!("{label}: {}", std::env::current_dir()?.display());
+    Ok(())
 }
 ```
 
 ```json
-{"cwd":"probe","cargo":["check","--offline"]}
+{"project":"home","args":["run","-q","--bin","label","--","first argument"]}
 ```
 
-The next program can use that library without repeating its source:
+From another session, change only the argument. Cargo owns dependency
+resolution, `Cargo.lock` and freshness. `clean` removes build artifacts,
+not source. In the terminal the file tools show highlighted source and
+diffs. The run result records the entry path and a short SHA-256 of its
+contents observed at launch when available. `read` shows the current file,
+not a historical snapshot. Check earlier writes and edits in the transcript.
+The hash is not a proof of build inputs or the contents of other modules.
 
-```json
-{
-  "dependencies": {"sample": {"package": "probe", "path": "./probe"}},
-  "code": "fn main() { println!(\"{}\", sample::label()); }"
-}
-```
+## Command contract
 
-For a binary package, use `{"cargo":["run","--","first argument","second"]}`.
-Use ordinary project files for modules, workspaces, dependencies, profiles
-and build scripts. Cargo owns the manifest, lockfile and build cache. Set
-`cwd` to the project directory for Cargo's configuration discovery. Rig
-does not inject `rig_host` or a tool socket into Cargo commands. Cargo's
-output goes through the same output limits and spill handling as inline
-programs. A nonzero exit fails the call.
+- `project` defaults to `current`. `{"args":["test","--workspace"]}` passes
+  literal arguments directly to Cargo in `cwd` (default: the agent directory).
+  Cargo discovers configuration there. No shell expansion or host socket.
+- `home` runs Cargo from the home workspace, including `add`, `metadata`,
+  `test`, `fmt`, `clippy` and `bench` when installed. Relative build paths
+  and Cargo config discovery start there, not in the caller repository.
+  Put the subcommand first. Rig sets `CARGO_TARGET_DIR` to the workspace's
+  `target/` and rejects manifest, directory, target directory and `--config`
+  overrides. This is routing, not a restriction on what native code can do.
+- Home `run` (or `r`) requires one `--bin NAME`. Use `-p PACKAGE` for a
+  member below the workspace root. Before `--` use Cargo build flags, for
+  example `--release` or `--locked`. Rig builds with JSON diagnostics,
+  selects one binary artifact and runs a private copy directly in the
+  caller's `cwd`. Use a native target. Cargo runners and Cargo's runtime
+  environment adjustments are not applied. Arguments after `--` go only
+  to the program. Other home commands run entirely at home.
+- `stdin` sends text to the executable or direct Cargo command.
+  `timeout_secs` includes the build. `max_output_bytes` lowers the preview
+  budget separately for build diagnostics and execution. Inspect spilled
+  output rather than repeating a command with possible side effects.
+  A nonzero exit fails the call. Stopping ends the active process group.
 
-## Inline programs
+## Calling Rig tools
 
-Rig writes `code` unchanged to `src/main.rs`. Supply a complete program.
-For `?`, give `main` a compatible return type and return `Ok(())` on success.
-`dependencies` names crates as Cargo.toml's `[dependencies]` does. `args`
-passes arguments to the executable without changing its source:
-
-```json
-{
-  "code": "fn main() -> Result<(), regex::Error> { let re = regex::Regex::new(r\"\\d+\")?; println!(\"{}\", re.is_match(&std::env::args().nth(1).unwrap_or_default())); Ok(()) }",
-  "args": ["a1"],
-  "dependencies": {"regex": "1"}
-}
-```
-
-Relative `path` dependencies start at the call's working directory. Cargo
-still builds the inline source in a generated package. To use a project's own
-modules, build scripts or workspace dependencies, run `cargo` in that project.
-
-Inline programs can call the agent's Rig tools with the `rig_host` crate. A
-call goes through the same gates as the agent's own calls, and it ends when
-the `run_rust` call ends. Calls from several threads run at once. Recursive
-calls to `run_rust`, `run_steel` and `run_js` are refused.
+Only the selected home executable gets the live `rig_host` connection.
+It can pass its environment to children. This is not a sandbox. Cargo,
+build scripts and test processes are not given the connection by Rig.
+Calls go through the agent's gates and end with the outer call. Recursive
+calls to program tools are refused. After failure, attempted requests and
+host result counts do not establish which effects committed. Check before
+retrying.
 
 ```rust,ignore
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -95,32 +110,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `call_tool` blocks until the tool answers; in async code, call it from
 `spawn_blocking`. Its error says whether the tool failed
 (`ToolError::Failed`) or the call could not be made (`ToolError::Unreachable`).
-
-Inline builds read Cargo JSON and show compiler diagnostics, including
-warnings, before the program's interleaved stdout, stderr and exit status.
-Direct `cargo` commands keep their own output format. An exit code other
-than 0 fails the call. If an inline program fails after contacting Rig, the
-failure counts attempted requests and host results: successful, unsuccessful
-(including refusals), or unconfirmed when the bridge closed. These counts
-cannot establish which side effects committed or which replies reached the
-guest. Check before retrying. Native operations outside the bridge are not
-counted.
-
-Inline builds share a Cargo target directory under `RIG_HOME/cache/rust-codemode`.
-Up to four builds can hold slots across Rig processes. Cargo runs from the
-working directory and may serialize access to the shared cache. A slot keeps
-its generated lockfile across source edits. Changing its generated manifest
-starts a fresh resolution without clearing compiled artifacts. For pinned
-versions across calls use your own project with `cargo` and `--locked`.
-
-Inline execution requires one distinct executable for the generated package's
-binary. If `build.target` selects multiple platforms, use a single target or
-pass `--target` to a direct Cargo command. Rig never chooses by event order.
-Each program runs from a private copy after releasing its build slot.
-The first build fetches
-`serde` and `serde_json` for `rig_host`, and needs crates.io. A launcher
-wrapper set for every process (a sandbox with a private `/tmp`, say) also
-wraps cargo and the program, which then may not reach the tool socket.
 
 ## Collecting native reports
 
@@ -163,8 +152,8 @@ answer (`delegate`) or a linkable `Report` (`report`). Omitting `tools` uses
 host defaults. `Some(&[])` requests no tools beyond the implicit `message`
 and `wait` when available. Requests cannot widen the parent grant.
 
-With `rig --tools=run_rust,task`, workers started by the program can reason
-about evidence in their prompts. They cannot invoke `run_rust` recursively,
+With `rig --tools=cargo,task`, workers started by the program can reason
+about evidence in their prompts. They cannot invoke `cargo` recursively,
 and `read` is outside this run's grants. Have the parent select the evidence:
 
 ```rust,ignore

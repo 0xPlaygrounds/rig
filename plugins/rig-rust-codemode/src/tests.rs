@@ -6,7 +6,7 @@ use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_ecs::prelude::*;
 use rig_harness::prelude::Home;
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, scratch_dir, start_call};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 
@@ -75,10 +75,10 @@ fn no_model() -> Model<MockScript, MockRuntime> {
     Model::from_stream_turns(Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new())
 }
 
-/// The answer to a `run_rust` call of `args`: whether it succeeded, and its text.
+/// The answer to a `cargo` call of `args`: whether it succeeded, and its text.
 fn ran(app: &mut App, wake: &Receiver<()>, agent: Entity, args: Value) -> (bool, String) {
     let call =
-        start_call(app.world_mut(), agent, (RUN_RUST, "rust"), args).unwrap_or(Entity::PLACEHOLDER);
+        start_call(app.world_mut(), agent, (CARGO, "rust"), args).unwrap_or(Entity::PLACEHOLDER);
     run_until(app, wake, |world| world.get::<Outcome>(call).is_some());
     let result = app.world().get::<Outcome>(call).map(Outcome::tool_result);
     let text = result
@@ -88,68 +88,61 @@ fn ran(app: &mut App, wake: &Receiver<()>, agent: Entity, args: Value) -> (bool,
     (result.is_some_and(|result| result.is_success()), text)
 }
 
+fn utility(root: &Path, source: &str) -> Value {
+    let workspace = root.join("rust");
+    assert!(project::initialize(&workspace).is_ok());
+    assert!(std::fs::write(workspace.join("src/bin/probe.rs"), source).is_ok());
+    json!({"project":"home","args":["run","--offline","--bin","probe"]})
+}
+
 #[test]
 fn cargo_uses_the_selected_project_and_literal_arguments() {
     let root = scratch_dir("rust-codemode-cargo");
     let (mut app, wake, agent) = app(&root, &no_model());
-    // Keep `cargo new` from adding the probe to an enclosing workspace.
-    assert!(std::fs::write(root.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\n").is_ok());
+    assert!(std::fs::create_dir_all(root.join("src")).is_ok());
+    assert!(
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\n[package]\nname='caller'\nversion='0.1.0'\n"
+        )
+        .is_ok()
+    );
+    assert!(std::fs::create_dir(root.join(".cargo")).is_ok());
+    assert!(
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[env]\nRIG_PROBE_LABEL = 'local'\n"
+        )
+        .is_ok()
+    );
+    let source = r#"fn main() {
+        assert!(std::env::var_os("RIG_TOOL_SOCKET").is_none());
+        println!("{}: {}", env!("RIG_PROBE_LABEL"), std::env::args().nth(1).unwrap());
+    }"#;
+    assert!(std::fs::write(root.join("src/main.rs"), source).is_ok());
     app.insert_resource(ProjectRoot(root.clone()))
-        .insert_resource(RunTools::new([RUN_RUST]));
-    app.world_mut()
-        .entity_mut(agent)
-        .insert(WorkDir(root.clone()));
+        .insert_resource(RunTools::new([CARGO]));
     app.finish();
     app.update();
     let (ok, text) = ran(
         &mut app,
         &wake,
         agent,
-        json!({"cargo": ["new", "--offline", "--vcs", "none", "--bin", "probe"]}),
+        json!({"args":["run","--offline","--","a b '$HOME; *"]}),
     );
-    assert!(ok, "{text}");
-    // The caller has only run_rust. Let its program author the project.
+    assert!(ok && text.contains("local: a b '$HOME; *"), "{text}");
     let (ok, text) = ran(
         &mut app,
         &wake,
         agent,
-        json!({"cwd": "probe", "code": r##"fn main() -> std::io::Result<()> {
-            use std::fs;
-            fs::create_dir("../consumer")?;
-            fs::create_dir(".cargo")?;
-            fs::write(".cargo/config.toml", "[env]\nRIG_PROBE_LABEL = 'local'\n")?;
-            fs::write("src/helper.rs", r#"pub fn label() -> &'static str { "project" }"#)?;
-            fs::write("src/lib.rs", "mod helper; pub use helper::label;")?;
-            fs::write("src/main.rs", r#"fn main() {
-                println!("{} {}: {}", env!("RIG_PROBE_LABEL"), probe::label(), std::env::args().nth(1).unwrap());
-            }"#)
-        }"##}),
-    );
-    assert!(ok, "{text}");
-    let (ok, text) = ran(
-        &mut app,
-        &wake,
-        agent,
-        json!({"cwd":"probe", "cargo":["run", "--offline", "--", "a b '$HOME; *"]}),
-    );
-    assert!(
-        ok && text.contains("local project: a b '$HOME; *"),
-        "{text}"
-    );
-    let (ok, text) = ran(
-        &mut app,
-        &wake,
-        agent,
-        json!({"cwd":"probe", "cargo":["check", "--offline", "--bin", "missing"]}),
+        json!({"args":["check","--offline","--bin","missing"]}),
     );
     assert!(!ok && text.contains("missing"), "{text}");
-    // Changing the run grant should affect the same cached program. The
-    // session still owns echo, but this run has only run_rust.
-    let consumer = json!({
-        "cwd": "consumer",
-        "dependencies": {"sample": {"package": "probe", "path": "../probe"}},
-        "code": r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
-            let label = sample::label();
+    let consumer = utility(
+        &root,
+        r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
+            assert!(std::fs::read_to_string("Cargo.toml")?.contains("caller"));
+            let label = "project";
             match rig_host::call_tool("echo", rig_host::json!({"text": label})) {
                 Ok(answer) => println!("{label}: echo returned {answer}"),
                 Err(rig_host::ToolError::Failed(_)) => println!("{label}: echo refused"),
@@ -157,7 +150,14 @@ fn cargo_uses_the_selected_project_and_literal_arguments() {
             }
             Ok(())
         }"#,
-    });
+    );
+    assert!(
+        std::fs::write(
+            root.join("rust/build.rs"),
+            r#"fn main(){assert!(std::env::var_os("RIG_TOOL_SOCKET").is_none());}"#
+        )
+        .is_ok()
+    );
     let (ok, text) = ran(&mut app, &wake, agent, consumer.clone());
     assert!(ok && text.contains("project: echo refused"), "{text}");
     app.world_mut().remove_resource::<RunTools>();
@@ -177,14 +177,13 @@ fn ambiguous_or_empty_requests_are_rejected_before_execution() {
     app.finish();
     app.update();
     for request in [
-        json!({}),
-        json!({"cargo": []}),
-        json!({"code":"fn main() {}", "cargo":["--version"]}),
-        json!({"cargo":["--version"], "args":["unused"]}),
-        json!({"cargo":["--version"], "dependencies":{"regex":"1"}}),
+        json!({"args":[]}),
+        json!({"project":"home","args":["run"]}),
+        json!({"project":"home","args":["add","--manifest-path=other","itoa"]}),
+        json!({"project":"home","args":["-C","..","build"]}),
     ] {
         let (ok, text) = ran(&mut app, &wake, agent, request);
-        assert!(!ok && text.contains("`code`"), "{text}");
+        assert!(!ok, "{text}");
     }
     let _ = std::fs::remove_dir_all(root);
 }
@@ -198,20 +197,21 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
     app.finish();
     app.update();
 
-    // A fallible main with `?`, a crates.io dependency, a tool call and a thread.
+    // A fallible main with `?`, tool calls and threads.
     let (ok, text) = ran(
         &mut app,
         &wake,
         agent,
-        json!({
-            "code": r#"
+        utility(
+            &root,
+            r#"
             fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let calls = rig_host::parallel([0, 1, 2, 3], |n| {
                     rig_host::call_tool("echo", rig_host::json!({"text": format!("hi 🌱 {n}")}))
                 });
                 let texts = calls.into_iter().collect::<Result<Vec<_>, _>>()?;
-                let mut buffer = itoa::Buffer::new();
-                println!("{} {}", texts.join(","), buffer.format(42));
+
+                println!("{} {}", texts.join(","), 42);
                 let [refused, good] = rig_host::parallel(["run_js", "echo"], |name| {
                     rig_host::call_tool(name, rig_host::json!({"text": "still ran"}))
                 });
@@ -220,8 +220,7 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
                 Ok(())
             }
             "#,
-            "dependencies": {"itoa": "1"},
-        }),
+        ),
     );
     assert!(ok, "{text}");
     assert!(
@@ -234,20 +233,18 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
     );
     assert!(text.contains("[exit code 0]"), "{text}");
 
-    let (ok, text) = ran(
-        &mut app,
-        &wake,
-        agent,
-        json!({
-            "code": r#"fn main() -> std::io::Result<()> {
+    let (ok, text) = ran(&mut app, &wake, agent, {
+        utility(
+            &root,
+            r#"fn main() -> std::io::Result<()> {
                 let mut input = String::new();
                 std::io::stdin().read_line(&mut input)?;
                 println!("{}: {input}", std::env::args().nth(1).unwrap());
                 Ok(())
             }"#,
-            "args": ["$HOME ' *"], "stdin": "literal input",
-        }),
-    );
+        );
+        json!({"project":"home","args":["run", "--bin=probe", "--", "$HOME ' *"],"stdin":"literal input"})
+    });
     assert!(ok && text.contains("$HOME ' *: literal input"), "{text}");
 
     // A main that fails fails the call, with what it printed.
@@ -255,12 +252,15 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         &mut app,
         &wake,
         agent,
-        json!({"code": r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
+        utility(
+            &root,
+            r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
             rig_host::call_tool("echo", rig_host::json!({"text":"private argument"}))?;
             assert!(rig_host::call_tool("run_js", rig_host::json!({})).is_err());
             println!("before");
             Err("main failed".into())
-        }"#}),
+        }"#,
+        ),
     );
     assert!(
         !ok && text.contains("before") && text.contains("main failed"),
@@ -279,30 +279,22 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         &mut app,
         &wake,
         agent,
-        json!({"code": "fn main() { let x: usize = \"no\"; }"}),
+        utility(&root, "fn main() { let x: usize = \"no\"; }"),
     );
     assert!(
         !ok && text.contains("did not build") && text.contains("mismatched types"),
         "{text}"
     );
 
-    // A dependency that is no Cargo.toml value is refused before cargo runs.
-    let (ok, text) = ran(
-        &mut app,
-        &wake,
-        agent,
-        json!({"code": "", "dependencies": {"rig_host": "1"}}),
-    );
-    assert!(!ok && text.contains("always there"), "{text}");
-
     // A program past its timeout is stopped.
-    let (ok, text) = ran(
-        &mut app,
-        &wake,
-        agent,
-        json!({"code": "fn main() { std::thread::sleep(std::time::Duration::from_secs(60)); }", "timeout_secs": 1}),
-    );
-    assert!(!ok && text.contains("timed out after 1s"), "{text}");
+    let (ok, text) = ran(&mut app, &wake, agent, {
+        utility(
+            &root,
+            "fn main() { std::thread::sleep(std::time::Duration::from_secs(60)); }",
+        );
+        json!({"project":"home","args":["run","--bin","probe"],"timeout_secs":5})
+    });
+    assert!(!ok && text.contains("timed out"), "{text}");
     assert!(!text.contains("python3"), "{text}");
 
     // A build target named in cargo's environment puts the program
@@ -319,26 +311,29 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         processes
             .launcher()
             .with_env("CARGO_BUILD_TARGET", host.unwrap_or_default())
-            .with_env("RUSTFLAGS", "--cfg rig_run_rust_test"),
+            .with_env("RUSTFLAGS", "--cfg rig_cargo_test"),
     );
     let (ok, text) = ran(
         &mut app,
         &wake,
         agent,
-        json!({"code": "fn main() { if cfg!(rig_run_rust_test) { println!(\"built with the user's flags\"); } }"}),
+        utility(
+            &root,
+            "fn main() { if cfg!(rig_cargo_test) { println!(\"built with the user's flags\"); } }",
+        ),
     );
     assert!(ok && text.contains("built with the user's flags"), "{text}");
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn inline_diagnostics_and_execution_output_spill_separately() {
+fn build_diagnostics_and_execution_output_spill_separately() {
     let root = scratch_dir("rust-codemode-spill");
     let (mut app, wake, agent) = app(&root, &no_model());
     app.insert_resource(Scratch(Some(root.clone())));
     app.world_mut()
         .entity_mut(agent)
-        .insert(ToolAccess::only([RUN_RUST]));
+        .insert(ToolAccess::only([CARGO]));
     app.finish();
     app.update();
     // The fixture needs a successful build with a warning even under CI's -D warnings.
@@ -348,19 +343,20 @@ fn inline_diagnostics_and_execution_output_spill_separately() {
             .launcher()
             .with_env("CARGO_ENCODED_RUSTFLAGS", "--force-warn=deprecated"),
     );
-    let (ok, text) = ran(
-        &mut app,
-        &wake,
-        agent,
-        json!({"code": r#"
+    let (ok, text) = ran(&mut app, &wake, agent, {
+        utility(
+            &root,
+            r#"
             #[deprecated(note = "use the new function")]
             fn old() {}
             fn main() {
                 old();
                 for i in 0..500 { println!("row {i}"); }
             }
-        "#, "max_output_bytes": 128}),
-    );
+        "#,
+        );
+        json!({"project":"home","args":["run","--bin","probe"],"max_output_bytes":128})
+    });
     assert!(ok && text.contains("[exit code 0]"), "{text}");
     assert!(!text.contains("row 250"), "{text}");
     assert!(
@@ -381,20 +377,21 @@ fn inline_diagnostics_and_execution_output_spill_separately() {
     };
     assert_ne!(build, execution);
     // Use only what the guest sees. No read tool, directory scan or replay.
-    let (ok, recovered) = ran(
-        &mut app,
-        &wake,
-        agent,
-        json!({"code": r#"fn main() -> std::io::Result<()> {
+    let (ok, recovered) = ran(&mut app, &wake, agent, {
+        utility(
+            &root,
+            r#"fn main() -> std::io::Result<()> {
             let mut paths = std::env::args_os().skip(1);
             let diagnostics = std::fs::read_to_string(paths.next().unwrap())?;
-            assert!(diagnostics.contains("use the new function") && diagnostics.contains("main.rs:"));
+            assert!(diagnostics.contains("use the new function") && diagnostics.contains("probe.rs:"));
             let output = std::fs::read_to_string(paths.next().unwrap())?;
             assert_eq!(output.lines().count(), 500);
             println!("{} / {}", output.lines().nth(250).unwrap(), output.lines().last().unwrap());
             Ok(())
-        }"#, "args": [build, execution]}),
-    );
+        }"#,
+        );
+        json!({"project":"home","args":["run","--bin","probe","--",build,execution]})
+    });
     assert!(ok && recovered.contains("row 250 / row 499"), "{recovered}");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -414,10 +411,10 @@ fn assert_stopped(pid_file: &Path) {
 }
 
 #[test]
-fn stop_during_build_releases_the_slot_without_starting_the_guest() {
+fn stop_during_build_does_not_start_the_guest() {
     let root = scratch_dir("rust-codemode-stop-build");
     let pid = root.join("pid");
-    let model = Model::from_stream_turns([calls("rust", RUN_RUST, json!({"code":"fn main() {}"}))]);
+    let model = Model::from_stream_turns([calls("rust", CARGO, utility(&root, "fn main() {}"))]);
     let (mut app, wake, agent) = app(&root, &model);
     let processes = app.world().resource::<Processes>();
     processes.set(
@@ -438,24 +435,12 @@ fn stop_during_build_releases_the_slot_without_starting_the_guest() {
     run_until(&mut app, &wake, |_| {
         pid.metadata().is_ok_and(|m| m.len() > 0) || start.elapsed() > Duration::from_secs(10)
     });
-    let lock = std::fs::File::open(root.join("cache/rust-codemode/slots/0/lock"));
-    assert!(lock.is_ok(), "no build slot");
-    let Ok(lock) = lock else { return };
-    assert!(matches!(
-        lock.try_lock(),
-        Err(std::fs::TryLockError::WouldBlock)
-    ));
     app.world_mut().trigger(StopTurn::new(agent));
     app.world_mut().flush();
     assert_stopped(&pid);
-    let start = std::time::Instant::now();
-    while lock.try_lock().is_err() {
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "build slot still held"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let lease = futures::executor::block_on(project::acquire(&root.join("rust"), Some(deadline)));
+    assert!(lease.is_ok(), "stopped build kept the workspace lock");
     assert!(!root.join("cache/rust-codemode/runs").exists());
     let _ = std::fs::remove_dir_all(root);
 }
@@ -473,7 +458,7 @@ fn stop_turn_ends_the_program_and_its_waiting_tool_call() {
         }}"#,
         pid_file.to_string_lossy()
     );
-    let model = Model::from_stream_turns([calls("rust", RUN_RUST, json!({"code": code}))]);
+    let model = Model::from_stream_turns([calls("rust", CARGO, utility(&root, &code))]);
     let (mut app, wake, agent) = app(&root, &model);
     app.add_systems(AgentPass, hold_echo.in_set(Stage::Gate));
     app.finish();
@@ -496,7 +481,7 @@ fn stop_turn_ends_the_program_and_its_waiting_tool_call() {
     app.world_mut().flush();
     assert_eq!(held(&mut app), 0);
     assert_stopped(&pid_file);
-    // The nested call ended with the run_rust call; only that one is left.
+    // The nested call ended with the cargo call; only that one is left.
     assert_eq!(
         app.world_mut()
             .query::<&ToolRequest>()
@@ -504,6 +489,67 @@ fn stop_turn_ends_the_program_and_its_waiting_tool_call() {
             .count(),
         1
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn home_run_separates_program_arguments_from_cargo_options() {
+    let args = [
+        "run",
+        "--bin=probe",
+        "--",
+        "--manifest-path",
+        "a b",
+        "--",
+        "",
+    ]
+    .map(String::from);
+    let call = home_command(args.into());
+    assert!(matches!(call, Ok(HomeCommand::Run { name, flags, args })
+        if name == "probe" && flags.last().is_some_and(|f| f == "--bin=probe")
+            && args == ["--manifest-path", "a b", "--", ""]));
+    for conflict in [
+        "--config=x",
+        "--target-dir=x",
+        "--bin=second",
+        "--test",
+        "--example=demo",
+        "--bench=measure",
+        "--benches",
+        "--examples",
+        "--lib",
+        "--message-format=json",
+    ] {
+        assert!(home_command(["run", "--bin=probe", conflict].map(String::from).into()).is_err());
+    }
+}
+
+#[test]
+fn two_homes_ignore_a_shared_target_and_keep_their_own_binaries() {
+    let root = scratch_dir("cargo-separate-homes");
+    let shared = root.join("shared");
+    for name in ["first", "second", "first"] {
+        let home = root.join(name);
+        let request = if home.exists() {
+            json!({"project":"home","args":["run","--offline","--bin","probe"]})
+        } else {
+            utility(
+                &home,
+                &format!("fn main() {{ println!(\"from {name}\"); }}"),
+            )
+        };
+        let (mut app, wake, agent) = app(&home, &no_model());
+        let processes = app.world().resource::<Processes>();
+        processes.set(processes.launcher().with_env("CARGO_TARGET_DIR", &shared));
+        app.finish();
+        app.update();
+        let (ok, text) = ran(&mut app, &wake, agent, request);
+        assert!(
+            ok && text.contains(&format!("from {name}")) && text.contains("entry at launch:"),
+            "{text}"
+        );
+        assert!(home.join("rust/target").is_dir() && !shared.exists());
+    }
     let _ = std::fs::remove_dir_all(root);
 }
 

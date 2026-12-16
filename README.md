@@ -59,9 +59,9 @@ The [agent guide](docs/agent.md) covers the rest, and the
 [plugin guide](crates/rig-harness/PLUGINS.md) shows how to write a plugin.
 
 The optional [Rust code mode plugin](plugins/rig-rust-codemode) lets a model
-build and run a native Rust program, with any crates.io crates, that calls
-its Rig tools. With Subagents enabled, the program can also collect final
-reports from [workers on different models](docs/agent/tools.md#subagents).
+use `cargo` in the current project or build persistent utilities in
+`$RIG_HOME/rust`. Home binaries can call gated Rig tools. With Subagents
+enabled, the program can also collect final reports from [workers on different models](docs/agent/tools.md#subagents).
 Native Rust is not sandboxed.
 
 For recurring checks, the optional [Review desk](docs/agent/tools.md#review-workflows)

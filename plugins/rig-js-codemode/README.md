@@ -5,7 +5,7 @@ browser. `JsCodeModePlugin` adds the `run_js` tool: the model writes one async
 JavaScript program that calls the agent's own tools as
 `await tools.<name>(args)`, fans them out with `Promise.all`, logs with
 `console.log`, and returns a value, which becomes the tool's output. A program
-cannot call a code mode (`run_js`, `run_steel`, `run_rust`), so they never
+cannot call a code mode (`run_js`, `run_steel`, `cargo`), so they never
 nest.
 
 ```rust,no_run
