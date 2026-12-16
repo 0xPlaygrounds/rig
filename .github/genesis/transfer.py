@@ -1,4 +1,5 @@
 """Compile each consumer as a separate library against one pinned product."""
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -24,6 +25,16 @@ for family, arms in [('one', 'coral fern grove hazel'), ('two', 'acorn ember bas
         shutil.copyfile(src / family / 'oracle.rs.in', folder / 'tests/oracle.rs')
         if arm != 'repair':
             shutil.copyfile(src / family / 'change.rs.in', folder / 'tests/change.rs')
+            (folder / 'tests/counter').mkdir()
+            shutil.copyfile(src / 'counter.rs.in', folder / 'tests/counter/mod.rs')
+            for suite in ['oracle', 'change']:
+                body = (folder / f'tests/{suite}.rs').read_text()
+                scripts = re.findall(r'^(?:async )?fn ((?:bell|oracle|change)_\w+)\(\)', body, re.M)
+                scripts = [s for s in scripts if not s.endswith('_control')]
+                table = ''.join(f'    ("{s}", {s}),\n' for s in scripts)
+                instrument = (src / 'price.rs.in').read_text()
+                (folder / f'tests/price_{suite}.rs').write_text(
+                    body + '\n' + instrument + '\nconst TRANSFER_SCRIPTS: &[(&str, fn())] = &[\n' + table + '];\n')
         (folder / 'Cargo.toml').write_text(f'''[package]
 name = "{name}"
 version = "0.0.0"

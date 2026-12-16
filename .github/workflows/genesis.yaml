@@ -69,6 +69,18 @@ jobs:
             if [[ $arm != repair ]]; then
               timeout 240s cargo test --locked -p "$pkg" --test change -- --nocapture --test-threads=1 > "$out/$arm-change.log" 2>&1 || fail=1
               grep -Fq 'test result: ok. 7 passed; 0 failed; 0 ignored' "$out/$arm-change.log" || fail=1
+              for suite in oracle change; do
+                case "$count/$suite" in
+                  7/oracle) cases=6 ;;
+                  8/change) cases=4 ;;
+                  *) cases=7 ;;
+                esac
+                file="$out/$arm-$suite-price"
+                timeout 240s cargo test --locked -p "$pkg" --test "price_$suite" -- --exact price_scripts --nocapture --test-threads=1 > "$file.log" 2>&1 || fail=1
+                grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$file.log" || fail=1
+                grep -o $'TRANSFER_COST\t.*' "$file.log" > "$file.tsv" || fail=1
+                awk -F '\t' -v n="$cases" 'NF!=5 || seen[$2,$3]++ || $3!~/^[0-3]$/ {bad=1} {scripts[$2]=1} END {exit (bad || length(scripts)!=n || NR!=4*n)}' "$file.tsv" || fail=1
+              done
             fi
           done
           exit "$fail"

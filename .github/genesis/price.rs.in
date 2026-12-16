@@ -1,0 +1,22 @@
+
+mod counter;
+
+fn measure_script(label: &str, script: fn()) {
+    for run in 0..4 {
+        counter::COUNT.with(|c| c.set((0, 0)));
+        script();
+        let (calls, bytes) = counter::COUNT.with(|c| c.get());
+        println!("TRANSFER_COST\t{label}\t{run}\t{calls}\t{bytes}");
+    }
+}
+
+#[test]
+fn price_scripts() {
+    counter::COUNT.with(|c| c.set((0, 0)));
+    let v = std::hint::black_box(vec![0_u8; std::hint::black_box(4096)]);
+    assert_eq!(counter::COUNT.with(|c| c.get()), (1, 4096));
+    drop(v);
+    for &(label, script) in TRANSFER_SCRIPTS {
+        measure_script(label, script);
+    }
+}
