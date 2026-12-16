@@ -5,9 +5,7 @@ use std::os::unix::net::UnixStream;
 
 const USAGE: &str = "files read PATH [FIRST [COUNT]] | image PATH | write PATH [--empty] < text | edit PATH [--all] < pairs.json";
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-fn input() -> Result<String> {
+fn input() -> Result<String, Box<dyn std::error::Error>> {
     const LIMIT: u64 = 16 * 1024 * 1024;
     let mut text = String::new();
     io::stdin()
@@ -20,7 +18,7 @@ fn input() -> Result<String> {
     Ok(text)
 }
 
-fn request(name: &str, args: Value, image: bool) -> Result<String> {
+fn request(name: &str, args: Value, image: bool) -> Result<String, Box<dyn std::error::Error>> {
     let socket = std::env::var_os("RIG_TOOL_SOCKET")
         .ok_or("run with Rig home Cargo; no file service connection")?;
     let mut stream = UnixStream::connect(socket)?;
@@ -45,7 +43,7 @@ fn request(name: &str, args: Value, image: bool) -> Result<String> {
     Ok(text.to_owned())
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let [op, path, flags @ ..] = args.as_slice() else {
         return Err(USAGE.into());
