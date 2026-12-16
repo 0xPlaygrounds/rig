@@ -95,6 +95,49 @@ The hash is not a proof of build inputs or the contents of other modules.
   output rather than repeating a command with possible side effects.
   A nonzero exit fails the call. Stopping ends the active process group.
 
+## File services for programs
+
+To let the model use one Cargo interface while retaining workspace checks,
+copy [guest/files.rs](guest/files.rs) into the home package as
+`src/bin/files.rs` and add `serde_json` version `1` there. Then opt in:
+
+```toml
+[rust_codemode]
+file_services = true
+```
+
+This registers `read`, `write` and `edit` as host services even with their
+model-facing plugins disabled. It uses existing registrations when present.
+They are available through `AgentCaller`, including other code modes, and
+not offered to models. A direct model call is refused. The run and agent
+still need grants for each service. For example, `--tools=cargo,read` allows
+nested reads only. `--tools=cargo,read,write,edit` grants all three and
+advertises only `cargo`. `--tools=cargo` alone grants none of the services.
+The setting is off by default. It does not enable approval or logging policy.
+It also hides these tools from workers. A joined worker barred from program
+execution cannot read files directly, even with a read grant. Supply its
+evidence in the prompt or leave this setting off for read-only workflows.
+
+```json
+{"project":"home","args":["run","-q","--bin","files","--","read","src/lib.rs","1","40"]}
+```
+
+Use `image PATH` for an image, `write PATH` with the entire text on stdin,
+or `edit PATH` with JSON pairs such as `[["old", "new"]]` on stdin. The
+file calls use the agent's workspace and base, not the executable's `cwd`.
+Configured `HOST:PATH` routes work as for a direct file call. The host
+records read and change facts on the nested effects, not the outer command.
+To retain them enable `rig_basics::telemetry::effect_log::EffectLogPlugin`.
+
+A socket request for `read` can set `attach_image: true`. A successful
+response with `attached: true` confirms one image was retained for the
+outer tool result, returned only on successful program exit. The host
+forwards the image from the settled read, never a path from stdout.
+
+These checks cover service calls only. Native programs, including Cargo
+build scripts, are not confined by tool grants. Do not grant Cargo to an
+agent that must be restricted to approved filesystem access.
+
 ## Calling Rig tools
 
 Only the selected home executable gets the live `rig_host` connection.

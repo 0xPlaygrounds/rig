@@ -553,4 +553,158 @@ fn two_homes_ignore_a_shared_target_and_keep_their_own_binaries() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn file_services_stay_caller_only_in_either_registration_order() {
+    use rig_basics::coding_tools::ReadTool;
+    for first in [true, false] {
+        let (mut app, wake) = app_on(&MemoryStore::default());
+        app.insert_resource(rig_harness::prelude::Settings::from_toml(
+            "[rust_codemode]\nfile_services=true",
+        ))
+        .add_plugins((AgentPlugin, SessionLogPlugin));
+        if first {
+            app.add_plugins((ReadTool, RustCodeModePlugin));
+        } else {
+            app.add_plugins((RustCodeModePlugin, ReadTool));
+        }
+        let worker = spawn_root(
+            app.world_mut(),
+            (ToolAccess::only([CARGO, "read"]), NoProgramTools),
+        )
+        .id();
+        app.finish();
+        app.update();
+        let world = app.world_mut();
+        let reads: Vec<_> = world
+            .query::<(&ToolDef, Has<CallerOnly>)>()
+            .iter(world)
+            .filter_map(|(d, hidden)| (d.0.name.as_str() == "read").then_some(hidden))
+            .collect();
+        assert_eq!(reads, [true]);
+        for (name, args) in [
+            ("read", json!({"path":"Cargo.toml"})),
+            (CARGO, json!({"args":["--version"]})),
+        ] {
+            let call = start_call(app.world_mut(), worker, (name, name), args)
+                .unwrap_or(Entity::PLACEHOLDER);
+            run_until(&mut app, &wake, |w| w.get::<Outcome>(call).is_some());
+            assert!(
+                app.world()
+                    .get::<Outcome>(call)
+                    .is_some_and(|out| !out.tool_result().is_success())
+            );
+        }
+    }
+}
+
+#[test]
+fn file_services_require_a_grant_and_return_typed_images_only_through_cargo() {
+    let root = scratch_dir("cargo-file-services");
+    let (mut app, wake) = app_on(&MemoryStore::default());
+    app.insert_resource(RigHome(Home::at(&root)))
+        .insert_resource(ProjectRoot(root.clone()))
+        .insert_resource(rig_harness::prelude::Settings::from_toml(
+            "[rust_codemode]\nfile_services=true",
+        ))
+        .add_plugins((AgentPlugin, SessionLogPlugin, RustCodeModePlugin));
+    let agent = spawn_root(app.world_mut(), ToolAccess::only([CARGO, "read"])).id();
+    app.finish();
+    app.update();
+    let image = "logo.png";
+    use rig_core::message::{DocumentSourceKind, ImageMediaType};
+    // A one-pixel grayscale PNG.
+    let png = [
+        137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8,
+        0, 0, 0, 0, 58, 126, 155, 85, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 96, 0, 0, 0, 2, 0,
+        1, 72, 175, 164, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let data = DocumentSourceKind::Base64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==".into());
+    assert!(std::fs::write(root.join(image), png).is_ok());
+    let direct = start_call(
+        app.world_mut(),
+        agent,
+        ("read", "direct"),
+        json!({"path":image}),
+    )
+    .unwrap_or(Entity::PLACEHOLDER);
+    run_until(&mut app, &wake, |world| {
+        world.get::<Outcome>(direct).is_some()
+    });
+    assert!(
+        app.world()
+            .get::<Outcome>(direct)
+            .is_some_and(|out| !out.tool_result().is_success())
+    );
+    let source = format!(
+        "{}\nuse rig_host::serde_json;",
+        include_str!("../guest/files.rs")
+    );
+    utility(&root, &source);
+    let request =
+        json!({"project":"home","args":["run","--offline","--bin","probe","--","image",image]});
+    let call = start_call(app.world_mut(), agent, (CARGO, "image"), request)
+        .unwrap_or(Entity::PLACEHOLDER);
+    run_until(&mut app, &wake, |world| {
+        world.get::<Outcome>(call).is_some()
+    });
+    let result = app.world().get::<Outcome>(call).map(Outcome::tool_result);
+    assert!(
+        result.as_ref().is_some_and(|r| r.is_success()
+            && matches!(
+                r.output().as_content(),
+                [ToolResultContent::Text(_), ToolResultContent::Image(actual)] if actual.data == data && actual.media_type == Some(ImageMediaType::PNG)
+            )),
+        "{result:?}"
+    );
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"project":"home","args":["run","--offline","--bin","probe","--","write","blocked"],"stdin":"no"}),
+    );
+    assert!(
+        !ok && text.contains("no tool named") && !root.join("blocked").exists(),
+        "{text}"
+    );
+    // A second attachment fails, and a failed run must not publish the first.
+    let repeat = r##"use std::io::{BufRead, BufReader, Write};
+    fn main() -> std::io::Result<()> {
+        for _ in 0..2 {
+            let mut socket = std::os::unix::net::UnixStream::connect(std::env::var_os("RIG_TOOL_SOCKET").unwrap())?;
+            socket.write_all(br#"{"name":"read","args":{"path":"logo.png"},"attach_image":true}
+"#)?;
+            let mut reply = String::new();
+            BufReader::new(socket).read_line(&mut reply)?;
+            print!("{reply}");
+        }
+        std::process::exit(1)
+    }"##;
+    let call = start_call(
+        app.world_mut(),
+        agent,
+        (CARGO, "repeat"),
+        utility(&root, repeat),
+    )
+    .unwrap_or(Entity::PLACEHOLDER);
+    run_until(&mut app, &wake, |world| {
+        world.get::<Outcome>(call).is_some()
+    });
+    let result = app.world().get::<Outcome>(call).map(Outcome::tool_result);
+    assert!(
+        result.as_ref().is_some_and(|r| {
+            let text = r.output().render();
+            !r.is_success()
+                && text.contains("Image attached")
+                && text.contains("Only one image")
+                && !r
+                    .output()
+                    .as_content()
+                    .iter()
+                    .any(|block| matches!(block, ToolResultContent::Image(_)))
+        }),
+        "{result:?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 mod teams;

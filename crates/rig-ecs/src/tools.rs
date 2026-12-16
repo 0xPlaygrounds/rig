@@ -269,6 +269,11 @@ pub struct DeclaredFootprint;
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct HostsProgram;
 
+/// A tool available through [`crate::caller::AgentCaller`] but never offered
+/// to or callable directly by a model. Ordinary access and gate checks apply.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct CallerOnly;
+
 /// Marker on an agent spawned inside a code-mode program (or descended from
 /// one): the kernel never offers [`HostsProgram`] tools in its model requests
 /// and refuses to start them, without altering its saved [`ToolAccess`] or
@@ -639,8 +644,18 @@ pub(crate) fn keep_within_parents(
 /// access to them.
 #[derive(SystemParam)]
 pub(crate) struct ToolStarts<'w, 's> {
-    tools: Query<'w, 's, (Entity, &'static ToolDef, &'static Serves, Has<HostsProgram>)>,
-    defs: Query<'w, 's, (&'static ToolDef, Has<HostsProgram>)>,
+    tools: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static ToolDef,
+            &'static Serves,
+            Has<HostsProgram>,
+            Has<CallerOnly>,
+        ),
+    >,
+    defs: Query<'w, 's, (&'static ToolDef, Has<HostsProgram>), Without<CallerOnly>>,
     agents: Query<'w, 's, (Option<&'static ToolAccess>, Has<NoProgramTools>), With<AgentId>>,
 }
 
@@ -674,14 +689,14 @@ impl ToolStarts<'_, '_> {
             let why = unknown_tool_feedback(name, names);
             (ErrorReport::new(kind, why), named)
         };
-        let Some((tool, def, serves, hosts_program)) = self
+        let Some((tool, def, serves, hosts_program, caller_only)) = self
             .tools
             .iter()
-            .find(|(_, def, _, _)| def.0.name.as_str() == name)
+            .find(|(_, def, ..)| def.0.name.as_str() == name)
         else {
             return Err(missing(ErrorKind::Tool(ToolErrorKind::NotFound)));
         };
-        if !access.is_some_and(|access| access.allows(name)) {
+        if (caller_only && !from_caller) || !access.is_some_and(|access| access.allows(name)) {
             let (report, named) = missing(ErrorKind::Denied);
             return Err((report.refused(), named));
         }
