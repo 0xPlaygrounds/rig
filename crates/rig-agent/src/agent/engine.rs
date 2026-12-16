@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -590,8 +590,15 @@ where
     Box::pin(async move {
         // Starting consumes the proposal. Only settlement releases its footprint.
         enum Slot<T> {
-            Active(Option<(PendingToolCall, tracing::Span)>, Option<Touches>),
+            Active(Option<(PendingToolCall, tracing::Span)>, Option<Guard>),
             Settled(T),
+        }
+        struct Guard {
+            touches: Touches,
+            blocker: usize,
+            unchecked: Range<usize>,
+            // Cover all calls waiting on us, empty until the first conflict.
+            wake: Range<usize>,
         }
         use Slot::{Active, Settled};
         let mut slots: Vec<_> = calls
@@ -599,9 +606,15 @@ where
             .map(|call| Active(Some((call, chain_tool_span(new_execute_tool_span()))), None))
             .collect();
         if runner.stage.ordered {
-            for slot in &mut slots {
-                if let Active(Some((PendingToolCall::Execute(call), _)), touches) = slot {
-                    *touches = Some(footprint(&tool_snapshot, call.tool_call()));
+            let count = slots.len();
+            for (index, slot) in slots.iter_mut().enumerate() {
+                if let Active(Some((PendingToolCall::Execute(call), _)), guard) = slot {
+                    *guard = Some(Guard {
+                        touches: footprint(&tool_snapshot, call.tool_call()),
+                        blocker: index,
+                        unchecked: 0..index,
+                        wake: count..0,
+                    });
                 }
             }
         }
@@ -647,24 +660,47 @@ where
                 (index, Some(outcome))
             };
             let mut running = stream::FuturesUnordered::new();
+            let mut agenda = 0..slots.len();
+            let mut first = 0;
             loop {
-                for index in 0..slots.len() {
-                    if terminating.load(Ordering::SeqCst)
-                        || running.len() >= runner.stage.concurrency.max(1)
-                    {
-                        break;
-                    }
+                'candidate: while !terminating.load(Ordering::SeqCst)
+                    && running.len() < runner.stage.concurrency.max(1)
+                    && let Some(index) = agenda.next()
+                {
                     let (earlier, rest) = slots.split_at_mut(index);
-                    let Some(Active(queued @ Some(_), touches)) = rest.first_mut() else {
+                    let Some(Active(queued @ Some(_), guard)) = rest.first_mut() else {
                         continue;
                     };
-                    let pending = earlier.iter().filter_map(|slot| match slot {
-                        Active(_, touches) => touches.as_ref(),
-                        Settled(_) => None,
-                    });
-                    if !touches.as_ref().is_some_and(|t| t.must_wait(pending))
-                        && let Some((call, span)) = queued.take()
-                    {
+                    if let Some(guard) = guard {
+                        // A wake range can include calls still waiting on someone else.
+                        if matches!(earlier.get(guard.blocker), Some(Active(..))) {
+                            continue;
+                        }
+                        while matches!(earlier.get(first), Some(Settled(_))) {
+                            first += 1;
+                        }
+                        // Try both the nearest predecessor and the oldest outstanding work.
+                        // Settlement can only remove blockers, so no checked pair needs revisiting.
+                        let range = &mut guard.unchecked;
+                        range.start = range.start.max(first);
+                        let mut near = true;
+                        while let Some(prior) = if near {
+                            range.next_back()
+                        } else {
+                            range.next()
+                        } {
+                            near = !near;
+                            if let Some(Active(_, Some(other))) = earlier.get_mut(prior)
+                                && guard.touches.conflicts_with(&other.touches)
+                            {
+                                guard.blocker = prior;
+                                other.wake.start = other.wake.start.min(index);
+                                other.wake.end = other.wake.end.max(index + 1);
+                                continue 'candidate;
+                            }
+                        }
+                    }
+                    if let Some((call, span)) = queued.take() {
                         running.push(start(index, call).instrument(span));
                     }
                 }
@@ -676,6 +712,15 @@ where
                         terminating.store(true, Ordering::SeqCst);
                     }
                     if let Some(slot) = slots.get_mut(index) {
+                        // Merge with work we did not reach before hitting capacity.
+                        if let Active(_, Some(guard)) = slot {
+                            if agenda.is_empty() {
+                                agenda = guard.wake.clone();
+                            } else {
+                                agenda.start = agenda.start.min(guard.wake.start);
+                                agenda.end = agenda.end.max(guard.wake.end);
+                            }
+                        }
                         *slot = Settled(outcome);
                     }
                 }

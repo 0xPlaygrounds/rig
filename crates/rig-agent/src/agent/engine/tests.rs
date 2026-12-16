@@ -1927,6 +1927,18 @@ async fn a_waiting_directory_write_reserves_the_whole_directory() {
     }
 }
 
+/// One settlement can release more siblings than fit in the next wave.
+#[tokio::test]
+async fn a_directory_write_wakes_every_child_in_proposal_order() {
+    let log = touch_log(&["/work", "/work/a", "/work/b", "/work/c", "/work/d"], true).await;
+    let starts: Vec<_> = log
+        .iter()
+        .filter_map(|line| line.strip_prefix("start "))
+        .collect();
+    assert_eq!(starts, ["1", "2", "3", "4", "5"]);
+    assert!(log.starts_with(&["start 1", "end 1", "start 2", "start 3"].map(String::from)));
+}
+
 /// With ordering off, as by default, calls on one file run side by side as
 /// before.
 #[tokio::test]
