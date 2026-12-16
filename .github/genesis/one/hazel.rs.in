@@ -1,0 +1,54 @@
+use std::{error::Error, pin::Pin};
+
+use futures::{Stream, StreamExt, TryStreamExt};
+use rig_core::{
+    DynModel,
+    message::Message,
+    operation::Completion,
+    streaming::{Item, StreamEvent},
+};
+
+pub enum Input {
+    Reading(String),
+    Close,
+}
+
+pub trait Display {
+    fn provisional(&mut self, fragment: &str);
+    fn commit(&mut self, verdict: &str);
+}
+
+/// Stream one verdict per nonempty closed window, stopping on the first model error.
+pub async fn listen(
+    model: DynModel<Completion>,
+    mut input: Pin<Box<dyn Stream<Item = Input> + '_>>,
+    display: &mut dyn Display,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut history = Vec::new();
+    while let Some(event) = input.next().await {
+        match event {
+            Input::Reading(text) => {
+                if !text.trim().is_empty() {
+                    history.push(Message::user(text));
+                }
+            }
+            Input::Close => {
+                if !matches!(history.last(), Some(Message::User { .. })) {
+                    continue;
+                }
+                let mut reply = model.stream(history.clone())?;
+                while let Some(item) = reply.try_next().await? {
+                    if let Item::Event(StreamEvent::Text { text, .. }) = item
+                        && !text.is_empty()
+                    {
+                        display.provisional(&text);
+                    }
+                }
+                let verdict = reply.finish().await?.text();
+                display.commit(&verdict);
+                history.push(Message::assistant(verdict));
+            }
+        }
+    }
+    Ok(())
+}

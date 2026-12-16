@@ -1,0 +1,79 @@
+use rig_core::{
+    DynModel,
+    completion::{CompletionRequest, Message, ToolDefinition},
+    message::{StopReason, ToolName, ToolResultContent},
+    operation::Completion,
+};
+use serde_json::json;
+use std::{error::Error, future::Future, pin::Pin};
+
+pub trait Loom {
+    /// Append one thread and return the new cloth length.
+    fn pick<'a>(&'a mut self, color: &'a str) -> Pin<Box<dyn Future<Output = usize> + 'a>>;
+}
+
+pub struct Cloth {
+    pub description: String,
+    pub length: usize,
+}
+
+/// Weave on an initially empty loom. Completed picks survive a later model failure.
+pub async fn weave(
+    model: DynModel<Completion>,
+    motif: String,
+    grant: usize,
+    loom: &mut dyn Loom,
+) -> Result<Cloth, Box<dyn Error + Send + Sync>> {
+    let pick = ToolDefinition::new(
+        ToolName::new("pick")?,
+        "Append one thread of the requested color and return the new cloth length.",
+        json!({
+            "type": "object",
+            "properties": { "color": { "type": "string" } },
+            "required": ["color"],
+            "additionalProperties": false
+        }),
+    );
+    let mut request = CompletionRequest::new(motif).tool(pick);
+    let mut length = 0;
+    let mut remaining = grant;
+
+    loop {
+        let reply = model.call(request.clone()).await?;
+        if let StopReason::Error(reason) | StopReason::Aborted(reason) = reply.stop() {
+            return Err(reason.into());
+        }
+        let mut calls = reply.tool_calls();
+        let Some(call) = calls.next() else {
+            return Ok(Cloth {
+                description: reply.text(),
+                length,
+            });
+        };
+        if calls.next().is_some()
+            || reply.unfinished_calls().next().is_some()
+            || call.function.name.as_str() != "pick"
+            || call.function.invalid_arguments.is_some()
+        {
+            return Err("expected one complete pick call".into());
+        }
+        let color = call
+            .function
+            .arguments
+            .get("color")
+            .and_then(|v| v.as_str())
+            .ok_or("missing or invalid pick color")?;
+        let assistant = reply.message().ok_or("missing assistant turn")?;
+        let result = if color == "indigo" && remaining > 0 {
+            remaining -= 1;
+            length = loom.pick(color).await;
+            call.result(vec![ToolResultContent::text(length.to_string())])
+        } else {
+            let mut refusal = call.result(vec![ToolResultContent::text("Not authorized")]);
+            refusal.is_error = true;
+            refusal
+        };
+        request.chat_history.push(assistant.into());
+        request.chat_history.push(Message::from(result).into());
+    }
+}

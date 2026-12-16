@@ -6,13 +6,21 @@ concurrency:
   group: genesis-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 jobs:
-  receipt:
+  transfer:
     if: >-
       github.event.repository.visibility == 'public' &&
       github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'research/genesis'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: control
+            revision: 459bd473986ce40b81932a8149db78eaebfc040d
+          - label: candidate
+            revision: ca360b5e826236ae410eabe0593fb7e8cbffa86d
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
@@ -25,305 +33,45 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - name: Transfer terminal handoffs without losing existing live presentations
-        shell: bash
-        run: |
-          src="$GITHUB_WORKSPACE/.github/genesis"
-          out="$RUNNER_TEMP/receipt"
-          tests=crates/rig-agent/tests
-          mkdir "$out" "$tests/genesis_count"
-          rustc -Vv > "$out/compiler.txt"
-          cp -R "$src/meter" "$RUNNER_TEMP/meter"
-          cp Cargo.lock "$RUNNER_TEMP/meter/"
-          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
-          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          files=(crates/rig-agent/src/{agent/engine,run/mod,run/streamed}.rs)
-          cp "$src/fixture/counter.rs.in" "$tests/genesis_count/mod.rs"
-          for name in resume presentation receipt-cost; do
-            test ! -e "$tests/$name.rs"
-            cp "$src/fixture/$name.rs.in" "$tests/$name.rs"
-          done
-          fail=0
-          mkdir -p corpus/rf-07/tests
-          test ! -e corpus/rf-07/tests/process.rs
-          cp "$src/fixture/process.rs.in" corpus/rf-07/tests/process.rs
-          printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/head.tsv"
-          run=(cargo test --locked -p rig-agent)
-          "${run[@]}" --test resume > "$out/head-resume.log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-resume.log" || fail=1
-          "${run[@]}" --test presentation > "$out/head-presentation.log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored' "$out/head-presentation.log" || fail=1
-          "${run[@]}" --test receipt-cost -- --nocapture > "$out/head-cost.log" 2>&1 || fail=1
-          test "$(grep -c '^receipt ' "$out/head-cost.log")" -eq 32 || fail=1
-          "${run[@]}" --lib --test integration > "$out/head-suite.log" 2>&1 || fail=1
-          test "$(grep -Ec 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/head-suite.log")" -eq 2 || fail=1
-          replay=(cargo test --locked -p corpus-rf-07 --lib a_recorded_run_replays_forks_and_refuses_from_its_files)
-          "${replay[@]}" > "$out/head-customer.log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-customer.log" || fail=1
-          live=(timeout 180s cargo test --locked -p corpus-rf-07 --test process)
-          "${live[@]}" > "$out/head-process.log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-process.log" || fail=1
-          git diff HEAD --exit-code
-          exit "$fail"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: receipt
-          path: ${{ runner.temp }}/receipt
-          retention-days: 3
-          if-no-files-found: error
-  streaming:
-    if: >-
-      github.event.repository.visibility == 'public' &&
-      github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'research/genesis'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TERM_COLOR: never
-      RIG_PROVIDER_TEST_MODE: replay
-      RUST_MIN_STACK: '16777216'
-    steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ matrix.revision }}
           persist-credentials: false
-      - name: Transfer the same application between actual drivers
+          path: subject
+      - name: Exercise the same external clients against both pinned products
         shell: bash
         run: |
           src="$GITHUB_WORKSPACE/.github/genesis"
-          out="$RUNNER_TEMP/stream"
-          study="$RUNNER_TEMP/control"
-          mkdir -p "$out" "$study/tests/counter"
-          rustc -Vv > "$out/compiler.txt"
-          rustup target add wasm32-unknown-unknown
-          cp Cargo.lock "$study/"
-          cp "$src/fixture/counter.rs.in" "$study/tests/counter/mod.rs"
-          for suite in cuts measure retention; do cp "$src/fixture/$suite.rs.in" "$study/tests/$suite.rs"; done
-          cat > "$study/Cargo.toml" <<EOF
-          [package]
-          name = "transfer"
-          version = "0.0.0"
-          edition = "2024"
-          publish = false
-          [dev-dependencies]
-          rig-core = { path = "$GITHUB_WORKSPACE/crates/rig-core", default-features = false, features = ["test-utils"] }
-          futures = "=0.3.34"
-          serde_json = "=1.0.154"
-          EOF
-          cargo metadata --manifest-path "$study/Cargo.toml" --format-version 1 > /dev/null
-          cp "$study/Cargo.lock" "$out/"
-          cp -R "$src/meter" "$RUNNER_TEMP/meter"
-          cp Cargo.lock "$RUNNER_TEMP/meter/"
-          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
-          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          files=(crates/rig-core/src/{driver.rs,driver/policy.rs,operation/completion.rs,serve/writer.rs,streaming/mod.rs,wire.rs,providers/openai/responses_api/websocket.rs,test_utils/history_conformance.rs})
-          fail=0
-          printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/head.tsv"
-          cargo check --locked --target wasm32-unknown-unknown -p rig-core --lib --no-default-features > "$out/head-wasm.log" 2>&1 || fail=1
-          check=(cargo test --locked --manifest-path "$study/Cargo.toml")
-          timeout 240s "${check[@]}" --test cuts -- --skip baseline_gap > "$out/head-cuts.log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$out/head-cuts.log" || fail=1
-          gap=(timeout 60s "${check[@]}" --test cuts -- --exact baseline_gap_drained_native_matches_finish)
-          "${gap[@]}" > "$out/head-gap.log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-gap.log" || fail=1
-          timeout 600s cargo test --locked -p rig-core --lib > "$out/head-suite.log" 2>&1 || fail=1
-          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/head-suite.log" || fail=1
-          timeout 120s "${check[@]}" --test retention -- --exact retention --test-threads=1 --nocapture > "$out/head-retention.log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-retention.log" || fail=1
-          grep -o $'RETENTION\t.*' "$out/head-retention.log" > "$out/head-retention.tsv" || fail=1
-          awk -F '\t' 'NF!=14 || seen[$2,$3,$4,$5]++ {bad=1} $5=="held" {h++} $5=="stalled" {s++} $5=="open_pending" {p++} END {exit (bad || NR!=264 || h!=24 || s!=18 || p!=6)}' "$out/head-retention.tsv" || fail=1
-          timeout 180s "${check[@]}" --test measure -- --exact measure --nocapture --test-threads=1 > "$out/head-measure.log" 2>&1 || fail=1
-          grep -o $'RIGPROBE\t.*' "$out/head-measure.log" > "$out/head-measure.tsv" || fail=1
-          awk -F '\t' 'NF!=12 {bad=1} $8=="total" {n++} END {exit (bad || NR!=4220 || n!=690)}' "$out/head-measure.tsv" || fail=1
-          git diff HEAD --exit-code
-          exit "$fail"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: streaming
-          path: ${{ runner.temp }}/stream
-          retention-days: 3
-          if-no-files-found: error
-  ledger:
-    if: >-
-      github.event.repository.visibility == 'public' &&
-      github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'research/genesis'
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TERM_COLOR: never
-      RIG_PROVIDER_TEST_MODE: replay
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-      - name: Drive the real ECS against staggered settlements and restore its saved changes
-        shell: bash
-        run: |
-          src="$GITHUB_WORKSPACE/.github/genesis"
-          out="$RUNNER_TEMP/ledger"
+          out="$RUNNER_TEMP/transfer"
           mkdir "$out"
+          git -C subject rev-parse HEAD > "$out/revision.txt"
+          grep -Fxq '${{ matrix.revision }}' "$out/revision.txt"
           rustc -Vv > "$out/compiler.txt"
           cp -R "$src/meter" "$RUNNER_TEMP/meter"
           cp Cargo.lock "$RUNNER_TEMP/meter/"
           cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
           meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          files=(crates/rig-ecs/src/{restore,stage,tools,turn}.rs crates/rig-core/src/conversation/mod.rs)
-          suite=crates/rig-ecs/src/restore/tests.rs
+          python3 -I "$src/transfer.py" "$GITHUB_WORKSPACE/subject" "$RUNNER_TEMP/study"
+          cd "$RUNNER_TEMP/study"
+          cargo metadata --format-version 1 > /dev/null
+          cp Cargo.lock "$out/"
+          export RUST_MIN_STACK=16777216
           fail=0
-          sed -e '/^    bytes: usize,$/a\    allocs: usize,' \
-              -e '/cost.bytes = cost.bytes.saturating_add(size);/a\            cost.allocs = cost.allocs.saturating_add(1);' \
-              "$src/fixture/ledger.rs.in" > "$RUNNER_TEMP/activation.rs"
-          printf '\n' >> "$RUNNER_TEMP/activation.rs"
-          cat "$src/fixture/activation.rs.in" >> "$RUNNER_TEMP/activation.rs"
-          git ls-files -z 'crates/rig-agent/src/*.rs' 'crates/rig-core/src/*.rs' 'crates/rig-ecs/src/*.rs' | "$meter" --files-only --top=0 > "$out/head-stack.tsv"
-          cp "$suite" "$RUNNER_TEMP/suite.rs"
-          printf '\n' >> "$suite"
-          cat "$RUNNER_TEMP/activation.rs" >> "$suite"
-          log="$out/head-activation.log"
-          timeout 600s cargo test --locked -p rig-ecs --lib -- restore::tests::activation_reply_cost --exact --nocapture --test-threads=1 > "$log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$log" || fail=1
-          test "$(grep -c 'activation rep=.*bytes: .*allocs:' "$log")" -eq 60 || fail=1
-          cp "$RUNNER_TEMP/suite.rs" "$suite"
-          printf '\n' >> "$suite"
-          cat "$src/fixture/ledger.rs.in" >> "$suite"
-          timeout 600s cargo test --locked -p rig-ecs --lib -- restore::tests::ledger_staggered_open_reply --exact --nocapture --test-threads=1 > "$out/head.log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head.log" || fail=1
-          test "$(grep -c 'ledger n=' "$out/head.log")" -eq 5 || fail=1
-          for probe in activation markcheck; do
-            printf '\n' >> "$suite"
-            cat "$src/fixture/$probe.rs.in" >> "$suite"
+          for arm in coral fern grove hazel acorn ember basil drake; do
+            pkg="exercise-$arm"
+            printf '%s\0' "$pkg/src/lib.rs" | "$meter" --top=0 > "$out/$arm.tsv" || fail=1
+            cargo tree --locked -p "$pkg" --edges normal > "$out/$arm.tree" || fail=1
+            timeout 480s cargo check --locked --lib -p "$pkg" > "$out/$arm-check.log" 2>&1 || fail=1
+            timeout 480s cargo test --locked -p "$pkg" --test oracle -- --nocapture --test-threads=1 > "$out/$arm.log" 2>&1 || fail=1
+            count=8
+            if [[ -f "$src/one/$arm.rs.in" ]]; then count=7; fi
+            grep -Fq "test result: ok. $count passed; 0 failed; 0 ignored" "$out/$arm.log" || fail=1
           done
-          log="$out/head-retry.log"
-          timeout 240s cargo test --locked -p rig-ecs --lib -- restore::tests::markcheck_ --nocapture --test-threads=1 > "$log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored' "$log" || fail=1
-          cp "$RUNNER_TEMP/suite.rs" "$suite"
-          printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/head.tsv"
-          for probe in startcut identity chains late_link topology; do
-            printf '\n' >> "$suite"
-            cat "$src/fixture/$probe.rs.in" >> "$suite"
-          done
-          log="$out/head-topology.log"
-          timeout 240s cargo test --locked -p rig-ecs --lib -- restore::tests::startcut_ restore::tests::identity_ a_writer_beyond_the_turns_call_count a_shared_writer_waits_while_either_turn an_admitted_writer_linked_in_gate restore::tests::topology_ --test-threads=1 > "$log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 14 passed; 0 failed; 0 ignored' "$log" || fail=1
-          cp "$RUNNER_TEMP/suite.rs" "$suite"
-          for probe in running_cut unlink_cut wait_cut; do
-            printf '\n' >> "$suite"
-            cat "$src/fixture/$probe.rs.in" >> "$suite"
-          done
-          log="$out/head-dispatch.log"
-          timeout 240s cargo test --locked -p rig-ecs --lib -- a_writer_replacing_an_earlier_read a_reply_call_unlinked_after_gate releasing_a_plugins_wait --test-threads=1 > "$log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored' "$log" || fail=1
-          cp "$RUNNER_TEMP/suite.rs" "$suite"
-          for probe in hidden orphan; do
-            printf '\n' >> "$suite"
-            cat "$src/fixture/$probe.rs.in" >> "$suite"
-          done
-          log="$out/head-release.log"
-          release=(timeout 240s cargo test --locked -p rig-ecs --lib -- a_detached_writer_released_after_gate a_failed_reply_does_not_release --test-threads=1)
-          "${release[@]}" > "$log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored' "$log" || fail=1
-          cp "$RUNNER_TEMP/suite.rs" "$suite"
-          git update-index --refresh -- "$suite"
-          timeout 300s cargo test --locked -p rig-ecs --lib > "$out/head-suite.log" 2>&1 || fail=1
-          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/head-suite.log" || fail=1
-          suite=crates/rig-ecs/src/turn/tests.rs
-          cp "$suite" "$RUNNER_TEMP/turn.rs"
-          printf '\n' >> "$suite"
-          cat "$src/fixture/steering.rs.in" >> "$suite"
-          steer=(timeout 240s cargo test --locked -p rig-ecs --lib a_fresh_user_steer_preempts_a_ready_detached_reply_writer)
-          "${steer[@]}" > "$out/head-steer.log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-steer.log" || fail=1
-          cp "$RUNNER_TEMP/turn.rs" "$suite"
-          git diff HEAD --exit-code
           exit "$fail"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: ledger
-          path: ${{ runner.temp }}/ledger
-          retention-days: 3
-          if-no-files-found: error
-  batches:
-    if: >-
-      github.event.repository.visibility == 'public' &&
-      github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'research/genesis'
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TERM_COLOR: never
-      RIG_PROVIDER_TEST_MODE: replay
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-      - name: Check the tool frontier against ordered dispatch and cancellation
-        shell: bash
-        run: |
-          src="$GITHUB_WORKSPACE/.github/genesis"
-          trials="$src/batches"
-          out="$RUNNER_TEMP/batches"
-          mkdir "$out"
-          rustc -Vv > "$out/compiler.txt"
-          rustup target add wasm32-unknown-unknown
-          cp -R "$src/meter" "$RUNNER_TEMP/meter"
-          cp Cargo.lock "$RUNNER_TEMP/meter/"
-          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml" --bin rig-meter
-          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          driver=crates/rig-agent/src/agent/engine.rs
-          suite=crates/rig-agent/src/agent/engine/batch.rs
-          test ! -e "$suite"
-          fail=0
-          printf '%s\0' "$driver" | "$meter" --top=0 > "$out/head.tsv"
-          timeout 300s cargo check --locked -p rig-agent --lib --target wasm32-unknown-unknown --no-default-features > "$out/head-wasm.log" 2>&1 || fail=1
-          timeout 600s cargo test --locked -p rig-agent --lib > "$out/head-suite.log" 2>&1 || fail=1
-          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/head-suite.log" || fail=1
-          git apply --index --unidiff-zero "$trials/pairs.patch"
-          cp "$trials/batch.rs.in" "$suite"
-          printf '\n' >> "$suite"
-          cat "$trials/sweep.rs.in" >> "$suite"
-          git apply --index --unidiff-zero "$trials/probe-pair.patch"
-          cp "$driver" "$RUNNER_TEMP/pre-size.rs"
-          slots=slots
-          test "$(grep -c 'let terminating = AtomicBool::new(false);' "$driver")" -eq 1
-          sed -i "/let terminating = AtomicBool::new(false);/a\\            if let Some(slot) = $slots.first() { println!(\"SLOT {}\", std::mem::size_of_val(slot)); }" "$driver"
-          timeout 300s cargo test --locked -p rig-agent --lib 'agent::engine::batch::' -- --nocapture --test-threads=1 > "$out/head.log" 2>&1 || fail=1
-          grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$out/head.log" || fail=1
-          grep -Eo 'SLOT [0-9]+' "$out/head.log" | sort -u > "$out/head.layout" || fail=1
-          grep -Eo 'PREFILL .*' "$out/head.log" > "$out/head.prefill" || fail=1
-          grep -Eo 'BATCH label=[a-z]+ n=[0-9]+ cap=[0-9]+ ordered=(true|false) visits=[0-9]+ pairs=[0-9]+' "$out/head.log" > "$out/head.rows" || fail=1
-          test "$(cut -d' ' -f1-5 "$out/head.rows" | sort -u | wc -l)" -eq 516 || fail=1
-          test "$(wc -l < "$out/head.rows")" -eq 516 || fail=1
-          test "$(grep -c 'SLOT [0-9]' "$out/head.log")" -eq 516 || fail=1
-          test "$(wc -l < "$out/head.prefill")" -eq 36 || fail=1
-          test "$(grep -c '^BATCH label=sweep' "$out/head.rows")" -eq 463 || fail=1
-          cp "$RUNNER_TEMP/pre-size.rs" "$driver"
-          git update-index --refresh -- "$driver"
-          git apply -R --index --unidiff-zero "$trials/probe-pair.patch"
-          git apply -R --index --unidiff-zero "$trials/pairs.patch"
-          git diff HEAD --exit-code
-          exit "$fail"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: batches
-          path: ${{ runner.temp }}/batches
+          name: ${{ matrix.label }}
+          path: ${{ runner.temp }}/transfer
           retention-days: 3
           if-no-files-found: error

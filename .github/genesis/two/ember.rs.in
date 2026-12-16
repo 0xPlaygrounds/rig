@@ -1,0 +1,82 @@
+//! Weave one motif with a run-local allowance for indigo picks.
+
+use rig_core::{
+    DynModel,
+    completion::{CompletionRequest, Message, ToolDefinition},
+    message::{StopReason, ToolName},
+    operation::Completion,
+    serde_json::{Value, json},
+    tool::{ToolOutput, ToolResult},
+};
+use std::{error::Error, future::Future, pin::Pin};
+
+pub trait Loom {
+    /// Append one thread and return the new cloth length.
+    fn pick<'a>(&'a mut self, color: &'a str) -> Pin<Box<dyn Future<Output = usize> + 'a>>;
+}
+
+pub struct Cloth {
+    pub description: String,
+    pub length: usize,
+}
+
+/// Start with an empty loom and allow at most `grant` indigo picks.
+/// Model errors end the visit without undoing completed picks.
+pub async fn weave(
+    model: DynModel<Completion>,
+    motif: String,
+    grant: usize,
+    loom: &mut dyn Loom,
+) -> Result<Cloth, Box<dyn Error + Send + Sync>> {
+    let pick = ToolName::new("pick")?;
+    let mut request = CompletionRequest::new(Message::user(motif)).tool(ToolDefinition::new(
+        pick.clone(),
+        "Append one thread of the specified color to the cloth and return its new length.",
+        json!({
+            "type": "object",
+            "properties": {"color": {"type": "string"}},
+            "required": ["color"],
+            "additionalProperties": false
+        }),
+    ));
+    let mut remaining = grant;
+    let mut length = 0;
+
+    loop {
+        let reply = model.call(request.clone()).await?;
+        if let StopReason::Error(reason) | StopReason::Aborted(reason) = reply.stop() {
+            return Err(reason.into());
+        }
+        let mut calls = reply.tool_calls();
+        let Some(call) = calls.next() else {
+            return Ok(Cloth {
+                description: reply.text(),
+                length,
+            });
+        };
+        if calls.next().is_some()
+            || reply.unfinished_calls().next().is_some()
+            || call.function.name != pick
+            || call.function.invalid_arguments.is_some()
+        {
+            return Err("Expected one complete pick call".into());
+        }
+        let color = call
+            .function
+            .arguments
+            .get("color")
+            .and_then(Value::as_str)
+            .ok_or("Expected a string color")?;
+        let assistant = reply.message().ok_or("Missing assistant turn")?;
+        let result = if color == "indigo" && remaining > 0 {
+            remaining -= 1;
+            length = loom.pick(color).await;
+            ToolResult::success(ToolOutput::text(length.to_string()))
+        } else {
+            ToolResult::skipped("Not authorized")
+        };
+        let answer = Message::tool_results(vec![call.answer(&result)]);
+        request.chat_history.push(assistant.into());
+        request.chat_history.push(answer.into());
+    }
+}

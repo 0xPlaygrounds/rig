@@ -1,0 +1,445 @@
+use client::{Display, Input, listen};
+use futures::{
+    StreamExt,
+    channel::mpsc::{UnboundedSender, unbounded},
+};
+use rig_core::{
+    DynModel, Model, ProviderError,
+    completion::{
+        Accepts, CompletionRequest, Message, ReplayTarget,
+        options::{OptionFields, OptionMap},
+    },
+    driver::{Exchange, Opened, Opening, Transport},
+    error::EncodeError,
+    message::Api,
+    operation::Completion,
+    streaming::{Item, StreamEvent},
+    test_utils::{MockDecoder, MockDocument, MockFrame, MockScript, MockStreamEvent as Chunk},
+    wire::{Descriptor, Mode, Wire},
+};
+use std::{
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+};
+
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Request(Vec<Message>, Vec<Message>),
+    Provisional(String),
+    Commit(String),
+}
+
+fn body(request: &CompletionRequest) -> Vec<Message> {
+    assert!(request.tools.is_empty() && request.documents.is_empty());
+    assert!(request.provider_options.is_empty());
+    assert!(
+        request
+            .additional_params
+            .as_ref()
+            .is_none_or(|p| p.is_null() || p.as_object().is_some_and(|o| o.is_empty()))
+    );
+    request
+        .chat_history
+        .iter()
+        .map(|message| match message.as_ref() {
+            // The contract specifies one assistant message, not its origin or block boundaries.
+            Message::Assistant(turn) => {
+                assert!(turn.content.iter().all(|part| part.as_text().is_some()));
+                Message::assistant(turn.text())
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
+type Frame = Result<MockFrame, ProviderError>;
+
+#[derive(Default, Debug)]
+struct Record {
+    before: Option<CompletionRequest>,
+    events: Vec<Seen>,
+    reply: Option<UnboundedSender<Frame>>,
+    fail_open: bool,
+}
+
+#[derive(Clone, Default, Debug)]
+struct Tap {
+    script: MockScript,
+    record: Arc<Mutex<Record>>,
+}
+
+impl Tap {
+    fn log(&self) -> std::sync::MutexGuard<'_, Record> {
+        self.record.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn instrumented(&self) -> DynModel<Completion> {
+        Model::new(self.clone(), self.clone())
+            .with_idle_timeout(None)
+            .erase()
+    }
+
+    fn send_frame(&self, frame: Frame) {
+        let Some(tx) = self.log().reply.clone() else {
+            panic!("no request")
+        };
+        assert!(tx.unbounded_send(frame).is_ok(), "reply dropped early");
+    }
+
+    fn chunk(&self, chunk: Chunk) {
+        self.send_frame(Ok(MockFrame::Event(chunk)));
+    }
+
+    fn check(&self, expected: &[Seen], gate: &str) {
+        assert_eq!(
+            std::mem::take(&mut self.log().events),
+            expected,
+            "at {gate}"
+        );
+    }
+}
+
+impl ReplayTarget for Tap {
+    fn api(&self) -> Api {
+        self.script.api()
+    }
+    fn provider(&self) -> &str {
+        self.script.provider()
+    }
+    fn model(&self) -> &str {
+        self.script.model()
+    }
+    fn accepts(&self, model: &str) -> Accepts {
+        self.script.accepts(model)
+    }
+    fn states_finish_reason(&self) -> bool {
+        self.script.states_finish_reason()
+    }
+    fn map_options(&self, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
+        self.script.map_options(request, fields)
+    }
+    // Completion asks this before adapting the history. A blank message could otherwise disappear.
+    fn continues_stored(&self, request: &CompletionRequest) -> bool {
+        self.log().before = Some(request.clone());
+        self.script.continues_stored(request)
+    }
+}
+
+impl Wire for Tap {
+    type Op = Completion;
+    type Payload = CompletionRequest;
+    type Frame = MockFrame;
+    type Decoder = MockDecoder;
+    type Reassembler = MockDocument;
+    fn describe(&self) -> Descriptor<'_> {
+        self.script.describe().replay(self)
+    }
+    fn encode(
+        &self,
+        request: CompletionRequest,
+        mode: Mode,
+    ) -> Result<CompletionRequest, EncodeError> {
+        self.script.encode(request, mode)
+    }
+    fn decoder(&self) -> MockDecoder {
+        self.script.decoder()
+    }
+}
+
+impl Transport<Tap> for Tap {
+    fn send(&self, request: CompletionRequest, exchange: Exchange) -> Opening<MockFrame> {
+        assert_eq!(exchange.mode, Mode::Streaming);
+        let mut log = self.log();
+        let Some(before) = log.before.take() else {
+            panic!("send without preparation")
+        };
+        log.events
+            .push(Seen::Request(body(&before), body(&request)));
+        if std::mem::take(&mut log.fail_open) {
+            return Opening::failed(ProviderError::Truncated);
+        }
+        let (tx, rx) = unbounded();
+        log.reply = Some(tx);
+        Opening::ready(Opened::new(rx))
+    }
+}
+
+impl Display for Tap {
+    fn provisional(&mut self, fragment: &str) {
+        self.log().events.push(Seen::Provisional(fragment.into()));
+    }
+    fn commit(&mut self, verdict: &str) {
+        self.log().events.push(Seen::Commit(verdict.into()));
+    }
+}
+
+// Drain self-wakes without introducing a clock, a runtime or another task.
+struct Ready(AtomicBool);
+impl Wake for Ready {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn settle<F: Future>(mut task: Pin<&mut F>, ready: &Arc<Ready>) -> Poll<F::Output> {
+    let waker = Waker::from(ready.clone());
+    let mut cx = Context::from_waker(&waker);
+    for _ in 0..1024 {
+        if !ready.0.swap(false, Ordering::SeqCst) {
+            return Poll::Pending;
+        }
+        if let Poll::Ready(output) = task.as_mut().poll(&mut cx) {
+            return Poll::Ready(output);
+        }
+    }
+    panic!("task did not yield at a gate")
+}
+
+#[derive(Debug)]
+enum Gate {
+    Read(&'static str),
+    Close,
+    QueueWindow(&'static str),
+    Text(&'static str),
+    Burst(&'static [&'static str]),
+    Success,
+    Refused,
+    Reset,
+    Eof,
+    SealInput,
+    LastSuccess,
+    End,
+}
+use Gate::*;
+
+fn run(steps: &[(Gate, Vec<Seen>)]) {
+    let host = Tap::default();
+    let mut display = host.clone();
+    let (tx, rx) = unbounded();
+    let mut task = Box::pin(listen(host.instrumented(), Box::pin(rx), &mut display));
+    let ready = Arc::new(Ready(AtomicBool::new(true)));
+    assert!(settle(task.as_mut(), &ready).is_pending());
+    host.check(&[], "start");
+    let input = |item| assert!(tx.unbounded_send(item).is_ok(), "input dropped early");
+    for (i, (gate, expected)) in steps.iter().enumerate() {
+        match gate {
+            Read(s) => input(Input::Reading((*s).into())),
+            Close => input(Input::Close),
+            QueueWindow(s) => {
+                input(Input::Reading((*s).into()));
+                input(Input::Close);
+            }
+            Text(s) => host.chunk(Chunk::text(*s)),
+            Burst(parts) => {
+                for &part in *parts {
+                    host.chunk(Chunk::text(part));
+                }
+            }
+            Success | LastSuccess => host.chunk(Chunk::final_response_with_default_usage()),
+            Refused => {
+                host.log().fail_open = true;
+                input(Input::Close);
+            }
+            Reset => host.send_frame(Err(ProviderError::Truncated)),
+            Eof => drop(host.log().reply.take()),
+            SealInput | End => tx.close_channel(),
+        }
+        let status = settle(task.as_mut(), &ready);
+        host.check(expected, &format!("{i}: {gate:?}"));
+        match gate {
+            End | LastSuccess => assert!(matches!(status, Poll::Ready(Ok(()))), "{status:?}"),
+            Refused | Reset | Eof => assert!(matches!(status, Poll::Ready(Err(_))), "{status:?}"),
+            _ => {
+                assert!(status.is_pending(), "at {gate:?}: {status:?}");
+                continue;
+            }
+        }
+        assert_eq!(i + 1, steps.len());
+        drop(task);
+        host.check(&[], "drop");
+        return;
+    }
+    panic!("missing terminal gate")
+}
+
+fn request(messages: impl IntoIterator<Item = Message>) -> Seen {
+    let messages: Vec<_> = messages.into_iter().collect();
+    // Rig sends adjacent user messages as one turn, retaining each text block.
+    let mut sent = Vec::new();
+    for message in &messages {
+        match (sent.last_mut(), message) {
+            (Some(Message::User { content }), Message::User { content: more }) => {
+                content.extend_from_slice(more);
+            }
+            _ => sent.push(message.clone()),
+        }
+    }
+    Seen::Request(messages, sent)
+}
+fn u(s: &str) -> Message {
+    Message::user(s)
+}
+fn a(s: &str) -> Message {
+    Message::assistant(s)
+}
+fn p(s: &str) -> Seen {
+    Seen::Provisional(s.into())
+}
+fn c(s: &str) -> Seen {
+    Seen::Commit(s.into())
+}
+
+#[test]
+fn bell_close_fragments_success_then_replay() {
+    let ridge = "ridge: sharp attack";
+    let quay = "quay: low echo";
+    run(&[
+        (Read(ridge), vec![]),
+        (Read(quay), vec![]),
+        (Close, vec![request([u(ridge), u(quay)])]),
+        (Text("ea"), vec![p("ea")]),
+        (Text("st"), vec![p("st")]),
+        (Success, vec![c("east")]),
+        (Read("ridge: silence"), vec![]),
+        (
+            Close,
+            vec![request([u(ridge), u(quay), a("east"), u("ridge: silence")])],
+        ),
+        (Text("west"), vec![p("west")]),
+        (Success, vec![c("west")]),
+        (End, vec![]),
+    ]);
+}
+
+#[test]
+fn bell_verbatim_repetition_queued_and_full_history() {
+    let s = " \t港: 🔔\n echo  ";
+    run(&[
+        (Read(""), vec![]),
+        (Read(s), vec![]),
+        (Read("\n\t\u{2003}"), vec![]),
+        (Read(s), vec![]),
+        (Close, vec![request([u(s), u(s)])]),
+        (Text(""), vec![]),
+        (Text(" 北"), vec![p(" 北")]),
+        (QueueWindow("wharf"), vec![]),
+        (
+            Burst(&[" ", "a", "a", "\n"]),
+            vec![p(" "), p("a"), p("a"), p("\n")],
+        ),
+        (
+            Success,
+            vec![
+                c(" 北 aa\n"),
+                request([u(s), u(s), a(" 北 aa\n"), u("wharf")]),
+            ],
+        ),
+        (Text("fog"), vec![p("fog")]),
+        (Success, vec![c("fog")]),
+        (Read("wharf"), vec![]),
+        (Read("hill"), vec![]),
+        (
+            Close,
+            vec![request([
+                u(s),
+                u(s),
+                a(" 北 aa\n"),
+                u("wharf"),
+                a("fog"),
+                u("wharf"),
+                u("hill"),
+            ])],
+        ),
+        (SealInput, vec![]),
+        (Text("?"), vec![p("?")]),
+        (LastSuccess, vec![c("?")]),
+    ]);
+}
+
+#[test]
+fn bell_empty_input() {
+    run(&[(End, vec![])]);
+}
+
+#[test]
+fn bell_open_failure() {
+    run(&[
+        (Read("wind"), vec![]),
+        (Refused, vec![request([u("wind")])]),
+    ]);
+}
+
+#[test]
+fn bell_reset_after_partial_answer_stops_queued_work() {
+    run(&[
+        (QueueWindow("a"), vec![request([u("a")])]),
+        (Text("ok"), vec![p("ok")]),
+        (Success, vec![c("ok")]),
+        (QueueWindow("b"), vec![request([u("a"), a("ok"), u("b")])]),
+        (Text("almost"), vec![p("almost")]),
+        (QueueWindow("c"), vec![]),
+        (Reset, vec![]),
+    ]);
+}
+
+#[test]
+fn bell_transport_eof_is_not_success() {
+    run(&[
+        (QueueWindow("ridge"), vec![request([u("ridge")])]),
+        (Text("ea"), vec![p("ea")]),
+        (Text("st"), vec![p("st")]),
+        (Eof, vec![]),
+    ]);
+}
+
+#[test]
+fn calibration_sees_removed_blank_and_decoded_deltas() {
+    let host = Tap::default();
+    let mut stream = host
+        .instrumented()
+        .stream(CompletionRequest::from(vec![
+            Message::system(" "),
+            u("a"),
+            u("ping"),
+        ]))
+        .unwrap_or_else(|err| panic!("{err}"));
+    let mut task = Box::pin(async move {
+        let mut deltas = Vec::new();
+        while let Some(item) = stream.next().await {
+            if let Item::Event(StreamEvent::Text { text, .. }) = item? {
+                deltas.push(text);
+            }
+        }
+        let response = stream.finish().await?;
+        Ok::<_, ProviderError>((deltas, response.text()))
+    });
+    let ready = Arc::new(Ready(AtomicBool::new(true)));
+    assert!(settle(task.as_mut(), &ready).is_pending());
+    host.check(
+        &[Seen::Request(
+            vec![Message::system(" "), u("a"), u("ping")],
+            vec![Message::User {
+                content: vec![
+                    rig_core::message::UserContent::text("a"),
+                    rig_core::message::UserContent::text("ping"),
+                ],
+            }],
+        )],
+        "calibration",
+    );
+    for s in ["po", " ", "ng"] {
+        host.chunk(Chunk::text(s));
+        assert!(settle(task.as_mut(), &ready).is_pending());
+    }
+    host.chunk(Chunk::final_response_with_default_usage());
+    let Poll::Ready(Ok((deltas, verdict))) = settle(task.as_mut(), &ready) else {
+        panic!("missing reply")
+    };
+    assert_eq!(deltas, ["po", " ", "ng"]);
+    assert_eq!(verdict, "po ng");
+    host.check(&[], "calibration finish");
+}

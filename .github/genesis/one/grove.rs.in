@@ -1,0 +1,63 @@
+use futures::{Stream, StreamExt};
+use rig_core::{
+    DynModel,
+    completion::CompletionRequest,
+    message::Message,
+    operation::Completion,
+    streaming::{Item, StreamEvent},
+};
+use std::{error::Error, pin::Pin, sync::Arc};
+
+pub enum Input {
+    Reading(String),
+    Close,
+}
+
+pub trait Display {
+    fn provisional(&mut self, fragment: &str);
+    fn commit(&mut self, verdict: &str);
+}
+
+/// Stream one plain-text verdict per nonempty closed window, retaining history
+/// for this call. The first provider error stops listening without committing
+/// the failed window. End the input between windows.
+pub async fn listen(
+    model: DynModel<Completion>,
+    mut input: Pin<Box<dyn Stream<Item = Input> + '_>>,
+    display: &mut dyn Display,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut request = CompletionRequest::from(Vec::<Message>::new());
+    while let Some(event) = input.next().await {
+        match event {
+            Input::Reading(text) => {
+                if !text.trim().is_empty() {
+                    request.chat_history.push(Arc::new(Message::user(text)));
+                }
+                continue;
+            }
+            Input::Close => {
+                if !matches!(
+                    request.chat_history.last().map(Arc::as_ref),
+                    Some(Message::User { .. })
+                ) {
+                    continue;
+                }
+            }
+        }
+
+        let mut reply = model.stream(request.clone())?;
+        while let Some(item) = reply.next().await {
+            if let Item::Event(StreamEvent::Text { text, .. }) = item?
+                && !text.is_empty()
+            {
+                display.provisional(&text);
+            }
+        }
+        let verdict = reply.finish().await?.text();
+        display.commit(&verdict);
+        request
+            .chat_history
+            .push(Arc::new(Message::assistant(verdict)));
+    }
+    Ok(())
+}
