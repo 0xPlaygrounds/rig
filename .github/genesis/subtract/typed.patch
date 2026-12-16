@@ -1,0 +1,353 @@
+diff --git a/crates/rig-core/src/driver/policy.rs b/crates/rig-core/src/driver/policy.rs
+index ed2621ce9..61bbe6652 100644
+--- a/crates/rig-core/src/driver/policy.rs
++++ b/crates/rig-core/src/driver/policy.rs
+@@ -26 +26 @@ use crate::session::{Clock as SessionClock, LinkSession};
+-use crate::streaming::{Reading, Streamed, Taken};
++use crate::streaming::{Item, Reading, Streamed};
+@@ -29 +29 @@ use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
+-use crate::wire::{Call, Mode, Operation, State, Wire, reply::Disposition};
++use crate::wire::{Call, Mode, Operation, State, Wire};
+@@ -1374 +1374 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
+-    fn take(&mut self, how: Disposition) -> Option<Taken<<W::Op as Operation>::Event>> {
++    fn pop(&mut self) -> Option<Result<Item<<W::Op as Operation>::Event>, ProviderError>> {
+@@ -1376,8 +1376,9 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
+-            Stage::Committed(attempt) => {
+-                let session = &mut attempt.session;
+-                session
+-                    .machine
+-                    .state
+-                    .take_next(how, || session.tx.events.pop_front())
+-            }
+-            _ => self.output.take_next(how, || None),
++            Stage::Committed(attempt) => attempt.session.tx.events.pop_front(),
++            _ => None,
++        }
++    }
++
++    fn state_mut(&mut self) -> &mut State<W::Op> {
++        match &mut self.stage {
++            Stage::Committed(attempt) => &mut attempt.session.machine.state,
++            _ => &mut self.output,
+diff --git a/crates/rig-core/src/operation/completion/tests.rs b/crates/rig-core/src/operation/completion/tests.rs
+index ba54c63d8..69248c8db 100644
+--- a/crates/rig-core/src/operation/completion/tests.rs
++++ b/crates/rig-core/src/operation/completion/tests.rs
+@@ -10,2 +10 @@ use crate::message::{
+-use crate::streaming::{Item, StreamEvent, StreamRecord, Taken};
+-use crate::wire::reply::Disposition;
++use crate::streaming::{Item, StreamEvent, StreamRecord};
+@@ -191,2 +190,2 @@ fn observe_all(
+-    while let Some(taken) = state.take_next(Disposition::Observe, || items.pop_front()) {
+-        assert!(matches!(taken, Taken::Item(Ok(_))));
++    while let Some(taken) = state.observe(items.pop_front()) {
++        assert!(taken.is_ok());
+diff --git a/crates/rig-core/src/operation/completion.rs b/crates/rig-core/src/operation/completion.rs
+index 00b928325..3928456d8 100644
+--- a/crates/rig-core/src/operation/completion.rs
++++ b/crates/rig-core/src/operation/completion.rs
+@@ -33 +33 @@ use crate::telemetry::{GenAiOperation, SpanCombinator};
+-use crate::wire::reply::{Disposition, Note};
++use crate::wire::reply::Note;
+@@ -218 +218,6 @@ impl crate::wire::reply::Closing<Completion> for Assembled {
+-    fn take(
++    fn forward(fold: &mut ReplyFold, event: &StreamEvent) -> Result<(), ProviderError> {
++        fold.retain_end(event);
++        Ok(())
++    }
++
++    fn consume(
+@@ -220,12 +225,5 @@ impl crate::wire::reply::Closing<Completion> for Assembled {
+-        how: Disposition,
+-        event: StreamEvent,
+-    ) -> Result<Option<StreamEvent>, ProviderError> {
+-        match how {
+-            Disposition::Observe => fold.absorb(&event)?,
+-            Disposition::Forward => fold.retain_end(&event),
+-            Disposition::Consume => {
+-                if let StreamEvent::End { part, content } = event {
+-                    fold.delivery.end(part.index(), content);
+-                    return Ok(None);
+-                }
+-            }
++        item: Item<StreamEvent>,
++    ) -> Result<Option<Item<StreamEvent>>, ProviderError> {
++        if let Item::Event(StreamEvent::End { part, content }) = item {
++            fold.delivery.end(part.index(), content);
++            return Ok(None);
+@@ -233 +231 @@ impl crate::wire::reply::Closing<Completion> for Assembled {
+-        Ok(Some(event))
++        Ok(Some(item))
+diff --git a/crates/rig-core/src/providers/ollama/streaming/tests.rs b/crates/rig-core/src/providers/ollama/streaming/tests.rs
+index cb556a14e..827a8f0ff 100644
+--- a/crates/rig-core/src/providers/ollama/streaming/tests.rs
++++ b/crates/rig-core/src/providers/ollama/streaming/tests.rs
+@@ -95,6 +95 @@ fn stepped(model: &str, seed: u128, records: &[Value]) -> Vec<Vec<StreamEvent>>
+-        while let Some(crate::streaming::Taken::Item(item)) = reply
+-            .state
+-            .take_next(crate::wire::reply::Disposition::Observe, || {
+-                out.events.pop_front()
+-            })
+-        {
++        while let Some(item) = reply.state.observe(out.events.pop_front()) {
+diff --git a/crates/rig-core/src/streaming/mod.rs b/crates/rig-core/src/streaming/mod.rs
+index 914c545cf..3ca8f4876 100644
+--- a/crates/rig-core/src/streaming/mod.rs
++++ b/crates/rig-core/src/streaming/mod.rs
+@@ -34 +34 @@ use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+-use crate::wire::reply::{Disposition, Note};
++use crate::wire::reply::Closing;
+@@ -124,0 +125,6 @@ impl Progress {
++/// A queued item and the fold owed its final value, if this reader is the origin.
++type Handoff<'a, Op> = (
++    Option<&'a mut <Op as Operation>::Fold>,
++    Result<Item<<Op as Operation>::Event>, ProviderError>,
++);
++
+@@ -130,2 +136,8 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
+-    /// Take one report or item without advancing the transport.
+-    fn take(&mut self, how: Disposition) -> Option<Taken<Op::Event>>;
++    fn pop(&mut self) -> Option<Result<Item<Op::Event>, ProviderError>>;
++    fn state_mut(&mut self) -> &mut State<Op>;
++    fn handoff(&mut self) -> Option<Handoff<'_, Op>> {
++        let item = self.pop();
++        let state = self.state_mut();
++        let item = state.queued(item)?;
++        Some((Some(&mut state.fold), item))
++    }
+@@ -143,29 +154,0 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
+-/// What [`Streamed`] takes next: an item, or the usage the provider
+-/// reported since the last one.
+-pub(crate) enum Taken<E> {
+-    Item(Result<Item<E>, ProviderError>),
+-    /// The fold kept this item. Its poll still ends here.
+-    Consumed,
+-    Usage(crate::completion::Usage),
+-}
+-
+-impl<Op: Operation> State<Op> {
+-    pub(crate) fn take_next(
+-        &mut self,
+-        how: Disposition,
+-        next: impl FnOnce() -> Option<Result<Item<Op::Event>, ProviderError>>,
+-    ) -> Option<Taken<Op::Event>> {
+-        if how == Disposition::Forward
+-            && let Some(reported) = self.usage.take()
+-        {
+-            return Some(Taken::Usage(reported));
+-        }
+-        self.notes.drain(..).for_each(Note::log);
+-        Some(
+-            self.deliver(how, next()?)
+-                .transpose()
+-                .map_or(Taken::Consumed, Taken::Item),
+-        )
+-    }
+-}
+-
+@@ -193,5 +176,4 @@ impl<Op: Operation> Streamed<Op> {
+-        self.poll_taken(cx, Disposition::Observe)
+-            .map(|taken| match taken? {
+-                Taken::Item(item) => Some(item),
+-                Taken::Usage(_) | Taken::Consumed => None,
+-            })
++        self.poll_with(cx, |reader| {
++            let item = reader.pop();
++            reader.state_mut().observe(item)
++        })
+@@ -200,2 +182,2 @@ impl<Op: Operation> Streamed<Op> {
+-    /// Forwarding consumes the stream and also publishes usage before items.
+-    fn poll_taken(
++    /// Each successful take ends one poll, even when the fold kept the event.
++    fn poll_with<T>(
+@@ -204,2 +186,2 @@ impl<Op: Operation> Streamed<Op> {
+-        how: Disposition,
+-    ) -> Poll<Option<Taken<Op::Event>>> {
++        take: impl Fn(&mut dyn Reading<Op>) -> Option<Result<T, ProviderError>>,
++    ) -> Poll<Option<Result<T, ProviderError>>> {
+@@ -211,2 +193,2 @@ impl<Op: Operation> Streamed<Op> {
+-            match self.reading.take(how) {
+-                Some(Taken::Item(Err(error))) => break Some(error),
++            match take(&mut *self.reading) {
++                Some(Err(error)) => break Some(error),
+@@ -235 +217 @@ impl<Op: Operation> Streamed<Op> {
+-        Poll::Ready(error.map(|error| Taken::Item(Err(error))))
++        Poll::Ready(error.map(Err))
+@@ -269 +251,9 @@ impl<Op: Operation> Streamed<Op> {
+-        while std::future::poll_fn(|cx| self.poll_taken(cx, Disposition::Consume))
++        // Drop free events outside the span, exactly as a caller of next would.
++        let consume = |reader: &mut dyn Reading<Op>| {
++            let (local, item) = reader.handoff()?;
++            Some(match local {
++                Some(fold) => item.and_then(|item| <Op::Emit as Closing<Op>>::consume(fold, item)),
++                None => item.map(Some),
++            })
++        };
++        while std::future::poll_fn(|cx| self.poll_with(cx, consume))
+@@ -309,0 +300,15 @@ impl Streamed<Completion> {
++    fn poll_relay(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Relayed, ProviderError>>> {
++        self.poll_with(cx, |reader| {
++            if let Some(usage) = reader.state_mut().usage.take() {
++                return Some(Ok(Relayed::Usage(usage)));
++            }
++            let (local, item) = reader.handoff()?;
++            Some(item.map(|item| {
++                if let (Some(fold), Item::Event(event)) = (local, &item) {
++                    fold.retain_end(event);
++                }
++                Relayed::Item(item)
++            }))
++        })
++    }
++
+@@ -338,5 +343,2 @@ impl Streamed<Completion> {
+-            match ready!(stream.poll_taken(cx, Disposition::Forward)) {
+-                Some(Taken::Usage(usage)) => return Poll::Ready(Some(Ok(Relayed::Usage(usage)))),
+-                Some(Taken::Item(Ok(item))) => return Poll::Ready(Some(Ok(Relayed::Item(item)))),
+-                // A yielded error is already the stream's terminal result.
+-                Some(Taken::Item(Err(_)) | Taken::Consumed) | None => {}
++            if let Some(Ok(frame)) = ready!(stream.poll_relay(cx)) {
++                return Poll::Ready(Some(Ok(frame)));
+@@ -425,11 +427,10 @@ impl Reading<Completion> for RelayedReading {
+-    fn take(&mut self, how: Disposition) -> Option<Taken<StreamEvent>> {
+-        if how == Disposition::Observe {
+-            return self.state.take_next(how, || self.item.take().map(Ok));
+-        }
+-        // The origin supplies Done. No local response needs these items.
+-        if how == Disposition::Forward
+-            && let Some(usage) = self.state.usage.take()
+-        {
+-            return Some(Taken::Usage(usage));
+-        }
+-        self.item.take().map(|item| Taken::Item(Ok(item)))
++    fn pop(&mut self) -> Option<Result<Item<StreamEvent>, ProviderError>> {
++        self.item.take().map(Ok)
++    }
++
++    fn state_mut(&mut self) -> &mut State<Completion> {
++        &mut self.state
++    }
++
++    fn handoff(&mut self) -> Option<Handoff<'_, Completion>> {
++        Some((None, self.pop()?))
+diff --git a/crates/rig-core/src/streaming/tests.rs b/crates/rig-core/src/streaming/tests.rs
+index 52ed02120..b9737b99c 100644
+--- a/crates/rig-core/src/streaming/tests.rs
++++ b/crates/rig-core/src/streaming/tests.rs
+@@ -23,5 +23,6 @@ where
+-    fn take(&mut self, how: Disposition) -> Option<Taken<Op::Event>> {
+-        self.0
+-            .machine
+-            .state
+-            .take_next(how, || self.0.tx.events.pop_front())
++    fn pop(&mut self) -> Option<Result<Item<Op::Event>, ProviderError>> {
++        self.0.tx.events.pop_front()
++    }
++
++    fn state_mut(&mut self) -> &mut State<Op> {
++        &mut self.0.machine.state
+@@ -100 +101 @@ fn items_behind_an_error_are_dropped_with_it() {
+-    assert!(stream.reading.take(Disposition::Observe).is_none());
++    assert!(stream.reading.pop().is_none());
+@@ -128,2 +129,6 @@ impl Reading<Completion> for LastTurn {
+-    fn take(&mut self, how: Disposition) -> Option<Taken<StreamEvent>> {
+-        self.state.take_next(how, || self.items.pop_front())
++    fn pop(&mut self) -> Option<Result<Item<StreamEvent>, ProviderError>> {
++        self.items.pop_front()
++    }
++
++    fn state_mut(&mut self) -> &mut State<Completion> {
++        &mut self.state
+@@ -159,2 +164,2 @@ fn a_failed_turn_drains_before_exposing_the_first_error() {
+-            stream.poll_taken(&mut cx, Disposition::Forward),
+-            Poll::Ready(Some(Taken::Usage(usage))) if usage.input_tokens == Some(7)
++            stream.poll_relay(&mut cx),
++            Poll::Ready(Some(Ok(Relayed::Usage(usage)))) if usage.input_tokens == Some(7)
+diff --git a/crates/rig-core/src/test_utils/history_conformance.rs b/crates/rig-core/src/test_utils/history_conformance.rs
+index 548e3d353..f911a0071 100644
+--- a/crates/rig-core/src/test_utils/history_conformance.rs
++++ b/crates/rig-core/src/test_utils/history_conformance.rs
+@@ -12,2 +12 @@ use crate::session::{Input, Machine};
+-use crate::streaming::{Item, StreamEvent, Taken};
+-use crate::wire::reply::Disposition;
++use crate::streaming::{Item, StreamEvent};
+@@ -53,3 +52 @@ pub fn cut<W: Wire<Op = Completion>>(
+-    while let Some(Taken::Item(item)) =
+-        shared.take_next(Disposition::Observe, || emitted.events.pop_front())
+-    {
++    while let Some(item) = shared.observe(emitted.events.pop_front()) {
+diff --git a/crates/rig-core/src/wire.rs b/crates/rig-core/src/wire.rs
+index 041b50787..7f02d6cfd 100644
+--- a/crates/rig-core/src/wire.rs
++++ b/crates/rig-core/src/wire.rs
+@@ -480 +480 @@ pub(crate) mod reply {
+-        pub(crate) fn deliver(
++        pub(crate) fn queued(
+@@ -482,10 +482,14 @@ pub(crate) mod reply {
+-            how: Disposition,
+-            item: Result<Item<Op::Event>, ProviderError>,
+-        ) -> Result<Option<Item<Op::Event>>, ProviderError> {
+-            match item {
+-                Ok(Item::Event(event)) => {
+-                    <Op::Emit as Closing<Op>>::take(&mut self.fold, how, event)
+-                        .map(|event| event.map(Item::Event))
+-                }
+-                Ok(unknown) => Ok(Some(unknown)),
+-                Err(error) => Err(self.stamp(error)),
++            item: Option<Result<Item<Op::Event>, ProviderError>>,
++        ) -> Option<Result<Item<Op::Event>, ProviderError>> {
++            self.notes.drain(..).for_each(Note::log);
++            Some(item?.map_err(|error| self.stamp(error)))
++        }
++
++        /// A reader that can still ask for a prefix must absorb every event.
++        pub(crate) fn observe(
++            &mut self,
++            item: Option<Result<Item<Op::Event>, ProviderError>>,
++        ) -> Option<Result<Item<Op::Event>, ProviderError>> {
++            let item = self.queued(item)?;
++            if let Ok(Item::Event(event)) = &item {
++                return Some(self.fold.absorb(event).and(item));
+@@ -492,0 +497 @@ pub(crate) mod reply {
++            Some(item)
+@@ -510,0 +516 @@ pub(crate) mod reply {
++                let item = item.map_err(|error| self.stamp(error))?;
+@@ -512 +518,4 @@ pub(crate) mod reply {
+-                    record.extend(self.deliver(Disposition::Forward, item)?.map(Ok));
++                    if let Item::Event(event) = &item {
++                        <Op::Emit as Closing<Op>>::forward(&mut self.fold, event)?;
++                    }
++                    record.push(Ok(item));
+@@ -514 +523 @@ pub(crate) mod reply {
+-                    drop(self.deliver(Disposition::Consume, item)?);
++                    drop(<Op::Emit as Closing<Op>>::consume(&mut self.fold, item)?);
+@@ -554,9 +563 @@ pub(crate) mod reply {
+-    /// Who still needs a queued event after the fold takes it.
+-    #[derive(Clone, Copy, PartialEq, Eq)]
+-    pub enum Disposition {
+-        Observe,
+-        Forward,
+-        Consume,
+-    }
+-
+-    /// How a reply takes events and closes. Only Consume may keep the event.
++    /// Collect a response from borrowed or owned events, and close the writer.
+@@ -564 +565,5 @@ pub(crate) mod reply {
+-        fn take(
++        fn forward(fold: &mut Op::Fold, event: &Op::Event) -> Result<(), ProviderError> {
++            fold.absorb(event)
++        }
++
++        fn consume(
+@@ -566,5 +571,6 @@ pub(crate) mod reply {
+-            _how: Disposition,
+-            event: Op::Event,
+-        ) -> Result<Option<Op::Event>, ProviderError> {
+-            fold.absorb(&event)?;
+-            Ok(Some(event))
++            item: Item<Op::Event>,
++        ) -> Result<Option<Item<Op::Event>>, ProviderError> {
++            if let Item::Event(event) = &item {
++                fold.absorb(event)?;
++            }
++            Ok(Some(item))

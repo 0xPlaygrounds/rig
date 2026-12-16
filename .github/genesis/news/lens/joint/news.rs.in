@@ -1,0 +1,161 @@
+//! Stream an announcement and collect decisions on individual posts.
+//!
+//! ```no_run
+//! # async fn start(model: rig_core::DynModel<rig_core::operation::Completion>, desk: &mut dyn news::Desk) -> Result<(), news::queue::Error> {
+//! let update = news::advance(model, desk, news::Action::Draft("Announce 2.0".into())).await?;
+//! # Ok(()) }
+//! ```
+
+pub mod intake;
+pub mod queue;
+
+use kernel::Turn;
+use queue::{Error, Job};
+use rig_core::{
+    DynModel,
+    completion::{Message, Usage},
+    message::ToolCall,
+    operation::Completion,
+    tool::{ToolOutput, ToolResult},
+};
+
+pub trait Desk {
+    fn show(&mut self, fragment: &str);
+    fn publish(&mut self, call_id: &str, text: &str) -> String;
+}
+
+pub enum Action {
+    Draft(String),
+    Decide {
+        checkpoint: Vec<u8>,
+        call_id: String,
+        approve: bool,
+    },
+}
+
+pub struct Proposal {
+    pub call_id: String,
+    pub text: String,
+}
+
+pub enum Page {
+    Review {
+        pending: Vec<Proposal>,
+        checkpoint: Vec<u8>,
+    },
+    Finished {
+        answer: String,
+    },
+}
+
+pub struct Update {
+    pub page: Page,
+    pub bills: Vec<Usage>,
+    pub total: Usage,
+}
+
+const PUBLISH: &str = "publish";
+
+fn proposal(call: &ToolCall) -> Result<Proposal, Error> {
+    let input = &call.function;
+    if input.name != PUBLISH || input.invalid_arguments.is_some() || input.arguments.len() != 1 {
+        return Err("invalid publish call".into());
+    }
+    let text = input
+        .arguments
+        .get("text")
+        .and_then(|value| value.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("missing or blank release note")?;
+    Ok(Proposal {
+        call_id: call.id.to_string(),
+        text: text.to_owned(),
+    })
+}
+
+fn decide(mut turn: Turn, id: &str, approve: bool, desk: &mut dyn Desk) -> Result<Turn, Error> {
+    turn.resolve(id, |call| {
+        if !approve {
+            return Ok(ToolResult::skipped("Declined by editor"));
+        }
+        let receipt = desk.publish(id, &proposal(call)?.text);
+        if receipt.trim().is_empty() {
+            return Err("blank publication receipt".into());
+        }
+        Ok(ToolResult::success(ToolOutput::text(receipt)))
+    })?;
+    Ok(turn)
+}
+
+fn update(turn: Turn) -> Result<Update, Error> {
+    let page = if let Some(answer) = turn.answer() {
+        Page::Finished { answer }
+    } else {
+        let pending = turn
+            .pending()
+            .map(proposal)
+            .collect::<Result<Vec<_>, _>>()?;
+        if pending.is_empty() {
+            return Err("no complete calls to review".into());
+        }
+        Page::Review {
+            pending,
+            checkpoint: serde_json::to_vec(&turn)?,
+        }
+    };
+    let bills = turn.bills().to_vec();
+    let total = bills
+        .iter()
+        .copied()
+        .fold(Usage::default(), std::ops::Add::add);
+    Ok(Update { page, bills, total })
+}
+
+fn start(prompt: String) -> Result<Job, Error> {
+    if prompt.trim().is_empty() {
+        return Err("blank announcement prompt".into());
+    }
+    Ok(Job {
+        messages: vec![Message::user(prompt)],
+        bills: vec![],
+    })
+}
+
+async fn submit(
+    job: Job,
+    model: DynModel<Completion>,
+    desk: &mut dyn Desk,
+) -> Result<(Turn, Vec<String>), Error> {
+    let stream = model.stream(queue::request(&job)?)?;
+    job.receive(stream, |text| desk.show(text)).await
+}
+
+/// Start a draft or decide one pending ID in a trusted single-use checkpoint.
+/// A subsequent stream failure cannot undo publication.
+pub async fn advance(
+    model: DynModel<Completion>,
+    desk: &mut dyn Desk,
+    action: Action,
+) -> Result<Update, Error> {
+    let job = match action {
+        Action::Draft(prompt) => start(prompt)?,
+        Action::Decide {
+            checkpoint,
+            call_id,
+            approve,
+        } => {
+            let turn = decide(
+                serde_json::from_slice(&checkpoint)?,
+                &call_id,
+                approve,
+                desk,
+            )?;
+            if turn.pending().next().is_some() {
+                return update(turn);
+            }
+            turn.close()?
+        }
+    };
+    let (turn, _) = submit(job, model, desk).await?;
+    update(turn)
+}

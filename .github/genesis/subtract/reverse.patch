@@ -1,0 +1,293 @@
+diff --git a/crates/rig-ecs/src/stage.rs b/crates/rig-ecs/src/stage.rs
+index 2e1962e5a..e54659e9d 100644
+--- a/crates/rig-ecs/src/stage.rs
++++ b/crates/rig-ecs/src/stage.rs
+@@ -42 +42 @@ use std::cell::{Cell, RefCell};
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+@@ -78 +78 @@ use super::tools::{
+-    CallHandler, Footprint, InReply, OriginalCall, Serves, ToolRequest, ToolStarts, complete_calls,
++    CallHandler, Footprint, InReply, Serves, ToolRequest, ToolStarts, complete_calls,
+@@ -82,2 +82,2 @@ use super::turn::{
+-    Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall, back_off,
+-    build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
++    Adapted, ModelRequest, NO_MODEL, ReplyCall, ReplySource, SentTo, StreamDelta, WaitingCall,
++    back_off, build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
+@@ -85 +85 @@ use super::turn::{
+-    stream_partials, stream_reply, wait_in_order, write_unstreamed,
++    stream_partials, stream_reply, unsteered, wait_in_order, write_unstreamed,
+@@ -1328 +1328 @@ fn start(
+-            (Entity, &Decision, Option<&CallOf>),
++            (Entity, &Decision, ReplySource),
+@@ -1331,2 +1331 @@ fn start(
+-                With<Admitted>,
+-                Without<Holds>,
++                PendingDecision,
+@@ -1354,4 +1352,0 @@ fn start(
+-    let stopping = |of: Option<&CallOf>| {
+-        of.and_then(|of| turns.get(of.0).ok())
+-            .is_some_and(|(_, _, _, ending)| ending.is_some_and(TurnOutcome::is_stopping))
+-    };
+@@ -1362,0 +1358,4 @@ fn start(
++    let stopping = |of: Option<&CallOf>| {
++        of.and_then(|of| turns.get(of.0).ok())
++            .is_some_and(|(_, _, _, ending)| ending.is_some_and(TurnOutcome::is_stopping))
++    };
+@@ -1365 +1364 @@ fn start(
+-        .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item.of))
++        .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item.source.of))
+@@ -1367,2 +1366 @@ fn start(
+-    // A call hidden by a link may have missed every gate. After unlinking,
+-    // give it a new gate pass before it can dispatch.
++    ready.sort_unstable_by_key(|item| item.source.effect.id());
+@@ -1370 +1368,20 @@ fn start(
+-    if !unlinked.is_empty() {
++    let recheck = released.read().count() != 0 || !unlinked.is_empty() || !changed.is_empty();
++    let mut steering = HashMap::new();
++    let mut steered = |agent| {
++        *steering
++            .entry(agent)
++            .or_insert_with(|| inboxes.user_steering(agent))
++    };
++    let mut owners = Vec::new();
++    let mut marks = Vec::new();
++    // Start can add exclusions, but a stale kernel wait needs Gate to release it.
++    if recheck {
++        let blocked = reply_order(&turns, &replies, &mut commands);
++        if let Some((entity, ..)) = waiting.iter().find(|(entity, decision, source)| {
++            !decision.is_decided()
++                && !stopping(source.of)
++                && !blocked.contains(entity)
++                && unsteered(source, &turns, &replies, &mut steered, &mut owners)
++        }) {
++            passes.moved::<Waiting>(entity);
++        }
+@@ -1371,0 +1389 @@ fn start(
++            // A call hidden by a link may have missed every gate.
+@@ -1376 +1394 @@ fn start(
+-            true
++            !blocked.contains(&item.entity)
+@@ -1379,31 +1397,12 @@ fn start(
+-    // Changing an earlier slot or releasing a plugin's wait can expose a
+-    // conflict. Filter before writing any start marks, not via deferred commands.
+-    let recheck = released.read().count() != 0 || !unlinked.is_empty() || !changed.is_empty();
+-    let order = if recheck || ready.iter().any(|item| item.tool.is_some()) {
+-        let replacements = ready
+-            .iter()
+-            .filter(|item| item.supersedes && item.tool.is_some() && changes(true, item.footprint))
+-            .map(|item| item.entity);
+-        let order = reply_order(
+-            &turns,
+-            &replies,
+-            recheck,
+-            Some(&inboxes),
+-            replacements,
+-            &mut commands,
+-        );
+-        ready.retain(|item| !order.defers(item.entity));
+-        order
+-    } else {
+-        Default::default()
+-    };
+-    // Replacing a link need not fire its add hook. Give a newly free
+-    // call a Gate pass instead of starting it unseen.
+-    if recheck
+-        && let Some((entity, ..)) = waiting.iter().find(|(entity, decision, of)| {
+-            !decision.is_decided() && !stopping(*of) && !order.defers(*entity)
+-        })
+-    {
+-        passes.moved::<Waiting>(entity);
+-    }
+-    ready.sort_unstable_by_key(|item| item.effect.id());
++    ready.retain(|item| {
++        if item.tool.is_none() {
++            return true;
++        }
++        if !unsteered(&item.source, &turns, &replies, &mut steered, &mut owners) {
++            return false;
++        }
++        if changes(true, item.footprint) {
++            marks.append(&mut owners);
++        }
++        true
++    });
+@@ -1416,4 +1414,0 @@ fn start(
+-    let mut changing = ready
+-        .iter()
+-        .filter(|item| changes(item.tool.is_some(), item.footprint))
+-        .peekable();
+@@ -1421 +1416,4 @@ fn start(
+-    if changing.peek().is_some() {
++    if ready
++        .iter()
++        .any(|item| changes(item.tool.is_some(), item.footprint))
++    {
+@@ -1423 +1421 @@ fn start(
+-        let mut mark = |agent, original: &OriginalCall| {
++        for (agent, original) in marks {
+@@ -1427,15 +1424,0 @@ fn start(
+-        };
+-        // Keep effect order even when one winner answers several slots.
+-        for item in changing.filter(|item| item.tool.is_some()) {
+-            if let Some(slots) = order.replacements.get(&item.entity) {
+-                for &(agent, original) in slots {
+-                    mark(agent, original);
+-                }
+-            } else if let Some(original) = item.original
+-                && let Some((&TurnOf(agent), state, _, _)) =
+-                    item.of.and_then(|of| turns.get(of.0).ok())
+-                && state.reply.is_some()
+-                && state.reply == item.effect.parent
+-            {
+-                mark(agent, original);
+-            }
+@@ -1454 +1437 @@ fn start(
+-        let (entity, effect) = (item.entity, item.effect);
++        let (entity, effect) = (item.entity, item.source.effect);
+@@ -1583 +1566 @@ struct StartItem {
+-    effect: &'static Effect,
++    source: ReplySource,
+@@ -1587,2 +1569,0 @@ struct StartItem {
+-    original: Option<&'static OriginalCall>,
+-    supersedes: Has<Supersedes>,
+@@ -1595 +1575,0 @@ struct StartItem {
+-    of: Option<&'static CallOf>,
+diff --git a/crates/rig-ecs/src/turn.rs b/crates/rig-ecs/src/turn.rs
+index 550aded8f..51e648283 100644
+--- a/crates/rig-ecs/src/turn.rs
++++ b/crates/rig-ecs/src/turn.rs
+@@ -18 +18 @@ use std::borrow::Cow;
+-use std::collections::{HashMap, HashSet};
++use std::collections::HashSet;
+@@ -1933,0 +1934,9 @@ fn spawn_reply(
++/// Provenance shared by the dispatch candidate and each predecessor.
++#[derive(QueryData)]
++pub(crate) struct ReplySource {
++    pub(crate) effect: &'static Effect,
++    pub(crate) of: Option<&'static CallOf>,
++    original: Option<&'static OriginalCall>,
++    predecessors: Option<&'static Supersedes>,
++}
++
+@@ -1937 +1946 @@ pub(crate) struct ReplyCall {
+-    effect: &'static Effect,
++    source: ReplySource,
+@@ -1939 +1947,0 @@ pub(crate) struct ReplyCall {
+-    original: Option<&'static OriginalCall>,
+@@ -1952,0 +1961,6 @@ pub(crate) struct ReplyCall {
++impl<'a> ReplySourceItem<'a, '_> {
++    fn original_for(&self, reply: EffectId) -> Option<&'a OriginalCall> {
++        self.original.filter(|_| self.effect.parent == Some(reply))
++    }
++}
++
+@@ -1976,4 +1990 @@ fn reply_slots<'a>(
+-        let original = call.original?;
+-        if call.effect.parent != Some(reply) {
+-            return None;
+-        }
++        let original = call.source.original_for(reply)?;
+@@ -2000,12 +2011,29 @@ fn reply_slots<'a>(
+-/// The calls blocked by any reply, and the original positions a changing
+-/// replacement must mark. A winner can answer replies across agents.
+-#[derive(Default)]
+-pub(crate) struct ReplyOrder<'a> {
+-    blocked: EntityHashSet,
+-    steered: EntityHashSet,
+-    pub(crate) replacements: HashMap<Entity, Vec<(Entity, &'a OriginalCall)>>,
+-}
+-
+-impl ReplyOrder<'_> {
+-    pub(crate) fn defers(&self, entity: Entity) -> bool {
+-        self.blocked.contains(&entity) || self.steered.contains(&entity)
++/// Collects a terminal tool's original positions and checks all owners for steering.
++/// Each predecessor has one successor, so no cycle can lead to a terminal.
++pub(crate) fn unsteered<'a>(
++    terminal: &ReplySourceItem<'a, '_>,
++    turns: &Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
++    replies: &'a Query<ReplyCall, With<Decision>>,
++    steered: &mut impl FnMut(Entity) -> bool,
++    owners: &mut Vec<(Entity, &'a OriginalCall)>,
++) -> bool {
++    owners.clear();
++    let mut allowed = true;
++    let mut pending = Vec::new();
++    let mut visit = |call: &ReplySourceItem<'a, '_>, pending: &mut Vec<Entity>| {
++        if let Some(earlier) = call.predecessors {
++            pending.extend(earlier.iter());
++        }
++        if let Some((&TurnOf(agent), state, _, ending)) =
++            call.of.and_then(|of| turns.get(of.0).ok())
++            && let Some(original) = state.reply.and_then(|reply| call.original_for(reply))
++        {
++            allowed &= ending.is_some_and(TurnOutcome::is_stopping) || !steered(agent);
++            owners.push((agent, original));
++        }
++    };
++    visit(terminal, &mut pending);
++    while let Some(entity) = pending.pop() {
++        if let Ok(call) = replies.get(entity) {
++            visit(&call.source, &mut pending);
++        }
+@@ -2012,0 +2041,2 @@ impl ReplyOrder<'_> {
++    owners.sort_unstable_by_key(|(agent, original)| (*agent, original.at.index));
++    allowed
+@@ -2015,3 +2045,2 @@ impl ReplyOrder<'_> {
+-/// Resolves the replies needed for this boundary. Each winner contributes its
+-/// footprint at its first position per reply, but owes every original a mark.
+-pub(crate) fn reply_order<'a>(
++/// A winner contributes its footprint at its first position in each reply.
++pub(crate) fn reply_order(
+@@ -2019,4 +2048 @@ pub(crate) fn reply_order<'a>(
+-    replies: &'a Query<ReplyCall, With<Decision>>,
+-    conflicts: bool,
+-    inboxes: Option<&Inboxes>,
+-    replacements: impl Iterator<Item = Entity>,
++    replies: &Query<ReplyCall, With<Decision>>,
+@@ -2024 +2050 @@ pub(crate) fn reply_order<'a>(
+-) -> ReplyOrder<'a> {
++) -> EntityHashSet {
+@@ -2026,5 +2052,2 @@ pub(crate) fn reply_order<'a>(
+-    let mut order = ReplyOrder {
+-        replacements: replacements.map(|entity| (entity, Vec::new())).collect(),
+-        ..Default::default()
+-    };
+-    for (&TurnOf(agent), state, calls, ending) in turns {
++    let mut blocked = EntityHashSet::new();
++    for (_, state, calls, _) in turns {
+@@ -2032,5 +2054,0 @@ pub(crate) fn reply_order<'a>(
+-        let steered = !ending.is_some_and(TurnOutcome::is_stopping)
+-            && inboxes.is_some_and(|inboxes| inboxes.user_steering(agent));
+-        if !conflicts && !steered && order.replacements.is_empty() {
+-            continue;
+-        }
+@@ -2040,8 +2058,2 @@ pub(crate) fn reply_order<'a>(
+-        for ReplySlot { call, original, .. } in reply_slots(reply, calls, replies) {
+-            if let Some(slots) = order.replacements.get_mut(&call.entity) {
+-                slots.push((agent, original));
+-            }
+-            if steered {
+-                order.steered.insert(call.entity);
+-            }
+-            if !conflicts || call.settled || !seen.insert(call.entity) {
++        for ReplySlot { call, .. } in reply_slots(reply, calls, replies) {
++            if call.settled || !seen.insert(call.entity) {
+@@ -2063 +2075 @@ pub(crate) fn reply_order<'a>(
+-                && order.blocked.insert(entity)
++                && blocked.insert(entity)
+@@ -2070 +2082 @@ pub(crate) fn reply_order<'a>(
+-    order
++    blocked
+@@ -2096,8 +2108 @@ pub(crate) fn wait_in_order(
+-    let order = reply_order(
+-        &turns,
+-        &replies,
+-        true,
+-        None,
+-        std::iter::empty(),
+-        &mut commands,
+-    );
++    let blocked = reply_order(&turns, &replies, &mut commands);
+@@ -2105 +2110 @@ pub(crate) fn wait_in_order(
+-        if !order.blocked.contains(&entity) {
++        if !blocked.contains(&entity) {

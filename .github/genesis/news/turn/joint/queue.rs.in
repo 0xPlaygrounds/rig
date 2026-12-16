@@ -1,0 +1,52 @@
+//! Hand settled conversations to an external dispatcher and consume its replies.
+
+use crate::{Desk, PUBLISH, Page, Update, decision, review, update};
+use kernel::{Batch, Turn};
+pub use kernel::{Error, History as Job};
+use rig_core::{
+    completion::{CompletionRequest, Effort, ToolDefinition},
+    message::ToolName,
+    operation::Completion,
+    streaming::Streamed,
+};
+use serde_json::json;
+
+/// Settle the only outstanding call without dispatching a request.
+pub fn enqueue(
+    checkpoint: Vec<u8>,
+    call_id: String,
+    approve: bool,
+    desk: &mut dyn Desk,
+) -> Result<Job, Error> {
+    let batch: Batch = serde_json::from_slice(&checkpoint)?;
+    batch.resolve_last(&call_id, decision(desk, approve))
+}
+
+/// Prepare a fresh request from the conversation exactly as supplied.
+pub fn request(job: &Job) -> Result<CompletionRequest, Error> {
+    let publish = ToolDefinition::new(
+        ToolName::new(PUBLISH)?,
+        "Post one release note.",
+        json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": false
+        }),
+    );
+    Ok(CompletionRequest::from(job.messages.clone())
+        .reasoning(Effort::Medium)
+        .tool(publish))
+}
+
+/// Consume the live reply corresponding to `job`. New calls require fresh review.
+pub async fn receive(
+    job: Job,
+    stream: Streamed<Completion>,
+    desk: &mut dyn Desk,
+) -> Result<Update, Error> {
+    match job.receive(stream, |text| desk.show(text)).await? {
+        Turn::Calls { batch, .. } => review(batch),
+        Turn::Answer(history, answer) => Ok(update(Page::Finished { answer }, history.bills)),
+    }
+}

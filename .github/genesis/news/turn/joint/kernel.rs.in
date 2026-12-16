@@ -1,0 +1,166 @@
+//! Consume a dispatched stream against a settled history. A batch owns the
+//! continuation while any calls need outcomes.
+
+use std::collections::HashSet;
+
+use futures::StreamExt;
+use rig_core::{
+    completion::{AssistantMessage, Message, Usage},
+    message::{CallId, ToolCall, ToolResult, turn_failure},
+    operation::Completion,
+    streaming::{Item, StreamEvent, Streamed},
+    tool,
+};
+use serde::{Deserialize, Serialize};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Host-supplied history must pair all prior calls and include the usage
+/// reports in request order.
+#[derive(Serialize, Deserialize)]
+pub struct History {
+    pub messages: Vec<Message>,
+    pub bills: Vec<Usage>,
+}
+
+pub enum Turn {
+    Answer(History, String),
+    /// `cut` is informational. Those calls already have error results.
+    Calls {
+        batch: Batch,
+        cut: Vec<CallId>,
+    },
+}
+
+pub enum Next {
+    Waiting(Batch),
+    Ready(History),
+}
+
+/// One private result slot per call in the assistant turn. Store only in
+/// trusted single-use checkpoints. Restoring twice duplicates authority.
+#[derive(Serialize, Deserialize)]
+pub struct Batch {
+    history: History,
+    turn: AssistantMessage,
+    slots: Vec<Option<ToolResult>>,
+}
+
+impl History {
+    /// Consume the corresponding stream, showing nonempty text deltas inline.
+    /// Failed turns, ambiguous ids and batches with no complete call fail closed.
+    pub async fn receive(
+        mut self,
+        mut stream: Streamed<Completion>,
+        mut show: impl FnMut(&str),
+    ) -> Result<Turn, Error> {
+        while let Some(item) = stream.next().await {
+            if let Item::Event(StreamEvent::Text { text, .. }) = item?
+                && !text.is_empty()
+            {
+                show(&text);
+            }
+        }
+        let response = stream.finish().await?;
+        let head = response.head();
+        if let Some(reason) = turn_failure(
+            &response.choice,
+            head.stop.as_ref(),
+            response.finish_reason().as_ref(),
+        ) {
+            return Err(reason.into());
+        }
+        let cut: Vec<_> = response
+            .cut_off_calls()
+            .map(|call| call.id.clone())
+            .collect();
+        if response.aborted.is_some()
+            || (cut.is_empty() && response.unfinished_calls().next().is_some())
+        {
+            return Err("incomplete reply without a recognized cutoff".into());
+        }
+        self.bills.push(response.usage);
+        let turn = head.with_content(response.choice);
+        let mut ids = HashSet::new();
+        let mut slots = Vec::new();
+        for call in turn.tool_calls() {
+            if !ids.insert(call.id.wire()) {
+                return Err("duplicate call id in turn".into());
+            }
+            slots.push(cut.contains(&call.id).then(|| {
+                call.answer(&tool::ToolResult::skipped(
+                    "Call cut off at the output limit",
+                ))
+            }));
+        }
+        drop(ids);
+        if slots.is_empty() {
+            let text = turn.text();
+            self.messages.push(Message::Assistant(turn));
+            return Ok(Turn::Answer(self, text));
+        }
+        if slots.iter().all(Option::is_some) {
+            return Err("no complete tool call".into());
+        }
+        Ok(Turn::Calls {
+            batch: Batch {
+                history: self,
+                turn,
+                slots,
+            },
+            cut,
+        })
+    }
+}
+
+impl Batch {
+    pub fn bills(&self) -> &[Usage] {
+        &self.history.bills
+    }
+
+    /// Complete, unanswered calls in provider order. Select by `call.id.wire()`.
+    pub fn pending(&self) -> impl Iterator<Item = &ToolCall> {
+        self.turn
+            .tool_calls()
+            .zip(&self.slots)
+            .filter_map(|(call, slot)| slot.is_none().then_some(call))
+    }
+
+    /// Invoke the handler once for an outstanding id, never for another id.
+    pub fn resolve(
+        mut self,
+        id: &str,
+        handle: impl FnOnce(&ToolCall) -> Result<tool::ToolResult, Error>,
+    ) -> Result<Next, Error> {
+        let (call, slot) = self
+            .turn
+            .tool_calls()
+            .zip(&mut self.slots)
+            .find(|(call, slot)| slot.is_none() && call.id.wire() == id)
+            .ok_or("call id is not outstanding")?;
+        *slot = Some(call.answer(&handle(call)?));
+        if self.slots.iter().any(Option::is_none) {
+            return Ok(Next::Waiting(self));
+        }
+        let results = Message::tool_results(self.slots.into_iter().flatten().collect());
+        self.history
+            .messages
+            .extend([Message::Assistant(self.turn), results]);
+        Ok(Next::Ready(self.history))
+    }
+
+    /// Reject before invoking the handler unless resolution will release the history.
+    pub fn resolve_last(
+        self,
+        id: &str,
+        handle: impl FnOnce(&ToolCall) -> Result<tool::ToolResult, Error>,
+    ) -> Result<History, Error> {
+        if self.pending().count() != 1 {
+            return Err("expected a single outstanding call".into());
+        }
+        match self.resolve(id, handle)? {
+            Next::Ready(history) => Ok(history),
+            Next::Waiting(_) => Err("inconsistent call batch".into()),
+        }
+    }
+}

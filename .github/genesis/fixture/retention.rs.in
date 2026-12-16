@@ -1,0 +1,479 @@
+use futures::{FutureExt, StreamExt, channel::mpsc, stream::BoxStream};
+use rig_core::{
+    ErrorReport, ProviderError,
+    completion::{CompletionResponse, FinishReason, Usage},
+    message::{AssistantContent as Content, Origin},
+    operation::Completion,
+    streaming::{Item, Part, PartKind, Relayed, StreamEvent as Event, Streamed},
+};
+use serde_json::{Value, json};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    hint::black_box,
+    sync::Arc,
+};
+
+type Frame = Result<Relayed, ErrorReport>;
+type Sender = mpsc::UnboundedSender<Frame>;
+type Reply = Streamed<Completion>;
+type Frames = BoxStream<'static, Frame>;
+type Label = &'static str;
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Bin {
+    size: usize,
+    requests: usize,
+    live: isize,
+}
+impl Bin {
+    fn update(&mut self, old: usize, new: usize) {
+        if old == self.size {
+            self.live = self.live.wrapping_sub(1);
+        }
+        if new == self.size {
+            self.requests = self.requests.wrapping_add(1);
+            self.live = self.live.wrapping_add(1);
+        }
+    }
+}
+#[derive(Clone, Copy, Default, Debug)]
+struct Stats {
+    calls: usize,
+    gross: usize,
+    live: isize,
+    peak: isize,
+    text: Bin,
+    native: Bin,
+}
+thread_local! {
+    static TRACK: Cell<Option<Stats>> = const { Cell::new(None) };
+}
+fn change(old: usize, new: usize) {
+    let _ = TRACK.try_with(|slot| {
+        if let Some(mut s) = slot.get() {
+            if new != 0 {
+                s.calls = s.calls.wrapping_add(1);
+                s.gross = s.gross.wrapping_add(new);
+            }
+            s.live = s.live.wrapping_sub(old as isize).wrapping_add(new as isize);
+            s.peak = s.peak.max(s.live);
+            s.text.update(old, new);
+            s.native.update(old, new);
+            slot.set(Some(s));
+        }
+    });
+}
+struct Counting;
+#[global_allocator]
+static ALLOC: Counting = Counting;
+// SAFETY: forward all System operations with their original layouts and pointers.
+// Counters use only nonallocating constant TLS and non-panicking arithmetic.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(l) };
+        if !p.is_null() {
+            change(0, l.size());
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc_zeroed(l) };
+        if !p.is_null() {
+            change(0, l.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        change(l.size(), 0);
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        let out = unsafe { System.realloc(p, l, n) };
+        if !out.is_null() {
+            change(l.size(), n);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Shape {
+    label: Label,
+    text: usize,
+    native: usize,
+}
+const SHAPES: [Shape; 3] = [
+    Shape {
+        label: "small",
+        text: 241,
+        native: 367,
+    },
+    Shape {
+        label: "text",
+        text: 65521,
+        native: 367,
+    },
+    Shape {
+        label: "native",
+        text: 241,
+        native: 65557,
+    },
+];
+struct Trace {
+    rows: [(Label, Stats); 10],
+    n: usize,
+    identity: Option<bool>,
+}
+impl Trace {
+    fn begin(shape: Shape) -> Self {
+        let s = Stats {
+            text: Bin {
+                size: shape.text,
+                ..Bin::default()
+            },
+            native: Bin {
+                size: shape.native,
+                ..Bin::default()
+            },
+            ..Stats::default()
+        };
+        assert!(TRACK.with(|slot| slot.replace(Some(s))).is_none());
+        Self {
+            rows: [("", Stats::default()); 10],
+            n: 0,
+            identity: None,
+        }
+    }
+    fn mark(&mut self, cut: Label) {
+        self.rows[self.n] = (cut, TRACK.with(Cell::get).unwrap());
+        self.n += 1;
+    }
+    fn report(mut self, shape: Shape, path: Label, run: usize) {
+        self.mark("released");
+        TRACK.with(|slot| slot.set(None));
+        if run == 0 {
+            return;
+        }
+        let same = match self.identity {
+            None => "-",
+            Some(true) => "1",
+            Some(false) => "0",
+        };
+        for &(cut, s) in &self.rows[..self.n] {
+            println!(
+                "RETENTION\t{}\t{path}\t{run}\t{cut}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{same}",
+                shape.label,
+                s.calls,
+                s.gross,
+                s.live,
+                s.peak,
+                s.text.requests,
+                s.text.live,
+                s.native.requests,
+                s.native.live
+            );
+        }
+    }
+}
+fn payload(byte: u8, n: usize) -> String {
+    String::from_utf8(vec![byte; n]).unwrap()
+}
+fn calibrate(shape: Shape) {
+    let mut trace = Trace::begin(shape);
+    let a = black_box(payload(b'x', shape.text));
+    let b = black_box(payload(b'n', shape.native));
+    trace.mark("both");
+    drop(black_box((a, b)));
+    let s = TRACK.with(Cell::get).unwrap();
+    trace.report(shape, "control", 1);
+    assert_eq!(
+        (s.calls, s.gross, s.peak, s.live),
+        (
+            2,
+            shape.text + shape.native,
+            (shape.text + shape.native) as isize,
+            0
+        )
+    );
+    assert_eq!(
+        (
+            s.text.requests,
+            s.text.live,
+            s.native.requests,
+            s.native.live
+        ),
+        (1, 0, 1, 0)
+    );
+}
+
+fn header() -> Origin {
+    Origin::new("provisional.api", "relay-source", "initial")
+}
+fn progress() -> Usage {
+    Usage::new()
+        .input_tokens(9)
+        .output_tokens(3)
+        .total_tokens(12)
+}
+fn authority() -> Arc<CompletionResponse> {
+    let mut origin = Origin::new("final.api", "authority", "selected");
+    origin.response_id = Some("response-7".into());
+    origin.response_model = Some("served".into());
+    Arc::new(
+        CompletionResponse::new(
+            vec![Content::text("ok")],
+            Usage::new()
+                .input_tokens(9)
+                .output_tokens(7)
+                .total_tokens(16),
+            origin,
+            json!({"terminal":true}),
+        )
+        .with_finish_reason(FinishReason::Stop),
+    )
+}
+fn check_string(s: &str, n: usize, byte: u8) {
+    assert_eq!(s.len(), n);
+    assert!(s.bytes().all(|b| b == byte));
+}
+fn provisional(reply: &Reply, shape: Shape, error: Option<&ErrorReport>) {
+    let snap = reply.partial();
+    assert_eq!(snap.origin, header());
+    assert_eq!(snap.usage, progress());
+    assert!(snap.finish_reason().is_none() && snap.raw.is_null());
+    assert_eq!(snap.error.as_deref(), error.map(|r| r.message.as_str()));
+    assert_eq!(snap.aborted.is_some(), error.is_none());
+    let [block] = snap.choice.as_slice() else {
+        panic!("missing observed prefix")
+    };
+    check_string(block.as_text().unwrap(), shape.text, b'x');
+    assert!(block.native_item().is_none());
+}
+fn event(i: usize, shape: Shape) -> Event {
+    let part = Part::new(0);
+    match i {
+        0 => Event::Start {
+            part,
+            kind: PartKind::Text,
+            name: None,
+        },
+        1 => Event::Text {
+            part,
+            text: payload(b'x', shape.text),
+        },
+        2 => {
+            let value = Value::String(payload(b'n', shape.native));
+            let item = Value::Object(std::iter::once(("opaque".to_owned(), value)).collect());
+            Event::End {
+                part,
+                content: Content::text(payload(b'x', shape.text)).with_native(item),
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+fn check_event(i: usize, shape: Shape, event: Event) {
+    assert_eq!(event.part().index(), 0);
+    match (i, event) {
+        (
+            0,
+            Event::Start {
+                kind: PartKind::Text,
+                name: None,
+                ..
+            },
+        ) => {}
+        (1, Event::Text { text, .. }) => check_string(&text, shape.text, b'x'),
+        (2, Event::End { content, .. }) => {
+            check_string(content.as_text().unwrap(), shape.text, b'x');
+            check_string(
+                content.native_item().unwrap()["opaque"].as_str().unwrap(),
+                shape.native,
+                b'n',
+            );
+        }
+        _ => panic!("wrong event at {i}"),
+    }
+}
+fn send(tx: &Sender, frame: Relayed) {
+    tx.unbounded_send(Ok(frame)).unwrap();
+}
+fn take(tx: &Sender, reply: &mut Reply, i: usize, shape: Shape) {
+    send(tx, Relayed::Item(Item::Event(event(i, shape))));
+    let Some(Some(Ok(Item::Event(e)))) = reply.next().now_or_never() else {
+        panic!("missing direct event")
+    };
+    check_event(i, shape, e);
+}
+fn forward(tx: &Sender, frames: &mut Frames, i: usize, shape: Shape) {
+    send(tx, Relayed::Item(Item::Event(event(i, shape))));
+    let Some(Some(Ok(Relayed::Item(Item::Event(e))))) = frames.next().now_or_never() else {
+        panic!("missing forwarded event")
+    };
+    check_event(i, shape, e);
+}
+fn read_header(frames: &mut Frames, origin: Origin) {
+    assert_eq!(
+        frames.next().now_or_never(),
+        Some(Some(Ok(Relayed::Origin(origin))))
+    );
+    assert_eq!(
+        frames.next().now_or_never(),
+        Some(Some(Ok(Relayed::Usage(progress()))))
+    );
+}
+fn read_done(frames: &mut Frames, expected: &Arc<CompletionResponse>, trace: &mut Trace) {
+    let Some(Some(Ok(Relayed::Done(actual)))) = frames.next().now_or_never() else {
+        panic!("missing authority")
+    };
+    assert_eq!(actual.as_ref(), expected.as_ref());
+    trace.identity = Some(Arc::ptr_eq(&actual, expected));
+    assert!(matches!(frames.next().now_or_never(), Some(None)));
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Route {
+    Finish,
+    Reforward,
+    Failure,
+    Eof,
+    SwitchOpen,
+    SwitchEnd,
+    Fresh,
+}
+fn observe(path: Route, shape: Shape, run: usize) {
+    let shared = authority();
+    let error = ProviderError::from_provider_body("relay failed")
+        .with_provider_request_id(Some("req-12".into()))
+        .report();
+    let mut trace = Trace::begin(shape);
+    {
+        let (tx, rx) = mpsc::unbounded::<Frame>();
+        let mut reply = Reply::relay("hop", Box::pin(rx));
+        send(&tx, Relayed::Origin(header()));
+        send(&tx, Relayed::Usage(Usage::new().input_tokens(9)));
+        send(&tx, Relayed::Usage(progress()));
+        if path != Route::Fresh {
+            take(&tx, &mut reply, 0, shape);
+            take(&tx, &mut reply, 1, shape);
+            trace.mark("text");
+            if path != Route::SwitchOpen {
+                take(&tx, &mut reply, 2, shape);
+                trace.mark("end");
+            }
+            provisional(&reply, shape, None);
+            trace.mark("projected");
+        }
+        if matches!(path, Route::Fresh | Route::SwitchOpen | Route::SwitchEnd) {
+            let mut frames = reply.into_relay();
+            trace.mark("switch");
+            if path == Route::Fresh {
+                assert_eq!(
+                    frames.next().now_or_never(),
+                    Some(Some(Ok(Relayed::Origin(header()))))
+                );
+                for u in [Usage::new().input_tokens(9), progress()] {
+                    assert_eq!(
+                        frames.next().now_or_never(),
+                        Some(Some(Ok(Relayed::Usage(u))))
+                    );
+                }
+                forward(&tx, &mut frames, 0, shape);
+                forward(&tx, &mut frames, 1, shape);
+                trace.mark("text");
+            } else {
+                read_header(&mut frames, header());
+            }
+            if path == Route::SwitchOpen {
+                assert!(frames.next().now_or_never().is_none());
+                trace.mark("open_pending");
+            }
+            if path != Route::SwitchEnd {
+                forward(&tx, &mut frames, 2, shape);
+            }
+            assert!(frames.next().now_or_never().is_none());
+            trace.mark("stalled");
+            send(&tx, Relayed::Done(shared.clone()));
+            read_done(&mut frames, &shared, &mut trace);
+            assert!(tx.is_closed());
+            drop(tx);
+            trace.mark("done");
+            black_box(&frames);
+        } else {
+            if path == Route::Eof {
+                drop(tx);
+            } else {
+                if path == Route::Failure {
+                    tx.unbounded_send(Err(error.clone())).unwrap();
+                    let Some(Some(Err(e))) = reply.next().now_or_never() else {
+                        panic!("missing failure")
+                    };
+                    assert_eq!(e.report(), error);
+                } else {
+                    send(&tx, Relayed::Done(shared.clone()));
+                }
+                assert!(matches!(reply.next().now_or_never(), Some(None)));
+                assert!(tx.is_closed());
+                drop(tx);
+            }
+            if path == Route::Eof {
+                assert!(matches!(reply.next().now_or_never(), Some(None)));
+            }
+            trace.mark("held");
+            match path {
+                Route::Failure => provisional(&reply, shape, Some(&error)),
+                Route::Eof => provisional(&reply, shape, None),
+                _ => assert_eq!(reply.partial(), *shared),
+            }
+            trace.mark("checked");
+            black_box(&reply);
+            if path == Route::Reforward {
+                let mut frames = reply.into_relay();
+                read_header(&mut frames, shared.origin.clone());
+                read_done(&mut frames, &shared, &mut trace);
+            } else {
+                let result = reply.finish().now_or_never().expect("already drained");
+                match path {
+                    Route::Failure => assert_eq!(result.unwrap_err().report(), error),
+                    Route::Eof => assert!(matches!(result, Err(ProviderError::Truncated))),
+                    _ => assert_eq!(result.unwrap(), *shared),
+                }
+            }
+        }
+    }
+    black_box(&shared);
+    trace.report(
+        shape,
+        match path {
+            Route::Finish => "finish",
+            Route::Reforward => "reforward",
+            Route::Failure => "failure",
+            Route::Eof => "eof",
+            Route::SwitchOpen => "switch_open",
+            Route::SwitchEnd => "switch_end",
+            Route::Fresh => "fresh",
+        },
+        run,
+    );
+}
+
+#[test]
+fn retention() {
+    for shape in SHAPES {
+        calibrate(shape);
+        for path in [
+            Route::Finish,
+            Route::Reforward,
+            Route::Failure,
+            Route::Eof,
+            Route::SwitchOpen,
+            Route::SwitchEnd,
+            Route::Fresh,
+        ] {
+            for run in 0..=2 {
+                observe(path, shape, run);
+            }
+        }
+    }
+}

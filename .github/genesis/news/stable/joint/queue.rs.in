@@ -1,0 +1,65 @@
+use std::sync::Arc;
+
+use crate::{Desk, Session, Source, Update, configure};
+use rig_agent::run::{AgentRun, AgentRunStep};
+use rig_core::{
+    completion::{CompletionRequest, Message, Usage},
+    operation::Completion,
+    streaming::Streamed,
+};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+pub struct Job {
+    pub messages: Vec<Message>,
+    pub bills: Vec<Usage>,
+}
+
+impl Session {
+    // Only a real request boundary proves the batch is closed. full_history can add placeholders.
+    pub(super) fn into_job(mut self) -> Result<Job, Error> {
+        let AgentRunStep::CallModel {
+            prompt,
+            mut history,
+            ..
+        } = self.run.next_step()?
+        else {
+            return Err("conversation is not ready for dispatch".into());
+        };
+        history.push(prompt);
+        let bills = self.into_bills();
+        Ok(Job {
+            messages: history.into_iter().map(Arc::unwrap_or_clone).collect(),
+            bills,
+        })
+    }
+}
+
+pub fn enqueue(
+    checkpoint: Vec<u8>,
+    call_id: String,
+    approve: bool,
+    desk: &mut dyn Desk,
+) -> Result<Job, Error> {
+    Session::decide(&checkpoint, &call_id, approve, desk, true)?.into_job()
+}
+
+pub fn request(job: &Job) -> Result<CompletionRequest, Error> {
+    configure(job.messages.clone().into())
+}
+
+pub async fn receive(
+    mut job: Job,
+    stream: Streamed<Completion>,
+    desk: &mut dyn Desk,
+) -> Result<Update, Error> {
+    let prompt = job.messages.pop().ok_or("empty conversation")?;
+    let mut session = Session {
+        run: AgentRun::new(prompt)
+            .with_history(job.messages)
+            .max_turns(2),
+        prior: job.bills,
+    };
+    session.step(Source::Submitted(stream), desk).await?;
+    session.update()
+}

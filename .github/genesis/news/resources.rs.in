@@ -1,0 +1,454 @@
+mod resources {
+    use super::*;
+    use news::queue::{self, Job};
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::hint::black_box;
+    use std::sync::atomic::{
+        AtomicBool, AtomicIsize, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    };
+
+    #[derive(Clone, Copy, Default, Debug, PartialEq)]
+    struct Stats {
+        calls: usize,
+        gross: usize,
+        peak: isize,
+        net: isize,
+        other: usize,
+    }
+    impl Stats {
+        fn append(&mut self, s: Self) {
+            self.calls += s.calls;
+            self.gross += s.gross;
+            self.peak = self.peak.max(self.net + s.peak);
+            self.net += s.net;
+            self.other += s.other;
+        }
+    }
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static GROSS: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicIsize = AtomicIsize::new(0);
+    static NET: AtomicIsize = AtomicIsize::new(0);
+    static OTHER: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static OWNER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    // Only non-panicking integer bookkeeping runs while held, never System or TLS.
+    fn enter() {
+        while BUSY
+            .compare_exchange_weak(false, true, Acquire, Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+    }
+    fn leave() {
+        BUSY.store(false, Release);
+    }
+    fn record(old: usize, new: usize) {
+        if !ACTIVE.load(Acquire) {
+            return;
+        }
+        let owner = OWNER.try_with(Cell::get).unwrap_or(false);
+        enter();
+        if ACTIVE.load(Relaxed) {
+            if !owner {
+                OTHER.fetch_add(1, Relaxed);
+            }
+            if new != 0 {
+                CALLS.fetch_add(1, Relaxed);
+                GROSS.fetch_add(new, Relaxed);
+            }
+            let next = NET
+                .load(Relaxed)
+                .wrapping_sub(old as isize)
+                .wrapping_add(new as isize);
+            NET.store(next, Relaxed);
+            PEAK.fetch_max(next, Relaxed);
+        }
+        leave();
+    }
+    fn cut(last: bool) -> Stats {
+        enter();
+        if last {
+            ACTIVE.store(false, Release);
+        }
+        let delta = Stats {
+            calls: CALLS.swap(0, Relaxed),
+            gross: GROSS.swap(0, Relaxed),
+            peak: PEAK.swap(0, Relaxed),
+            net: NET.swap(0, Relaxed),
+            other: OTHER.swap(0, Relaxed),
+        };
+        leave();
+        delta
+    }
+    struct Counting;
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+    // SAFETY: preserve System's pointers and layouts, forwarding each operation exactly once.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc(layout) };
+            if !p.is_null() {
+                record(0, layout.size());
+            }
+            p
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc_zeroed(layout) };
+            if !p.is_null() {
+                record(0, layout.size());
+            }
+            p
+        }
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            record(layout.size(), 0);
+            unsafe { System.dealloc(p, layout) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let out = unsafe { System.realloc(p, layout, size) };
+            if !out.is_null() {
+                record(layout.size(), size);
+            }
+            out
+        }
+    }
+
+    struct Sample {
+        rows: [(S, Stats, usize); 8],
+        n: usize,
+        total: Stats,
+    }
+    impl Sample {
+        fn start() -> Self {
+            let sample = Self {
+                rows: [("", Stats::default(), 0); 8],
+                n: 0,
+                total: Stats::default(),
+            };
+            assert!(!ACTIVE.swap(true, Release));
+            sample
+        }
+        fn mark(&mut self, label: S, carry: usize, last: bool) {
+            let s = cut(last);
+            self.total.append(s);
+            self.rows[self.n] = (label, s, carry);
+            self.n += 1;
+        }
+        fn report(self, route: S, shape: S, trial: S) {
+            assert!(!ACTIVE.load(Acquire));
+            for (phase, s, carry) in self.rows[..self.n]
+                .iter()
+                .copied()
+                .chain(std::iter::once(("total", self.total, 0)))
+            {
+                println!(
+                    "W12\t{route}\t{shape}\t{trial}\t{phase}\t{}\t{}\t{}\t{}\t{}\t{carry}",
+                    s.calls, s.gross, s.peak, s.net, s.other
+                );
+            }
+        }
+    }
+    fn calibrate() {
+        let mut sample = Sample::start();
+        let mut v = black_box(vec![0u8; black_box(4096)]);
+        sample.mark("alloc", 0, false);
+        black_box(&mut v).reserve_exact(4096);
+        sample.mark("grow", 0, false);
+        v.truncate(1024);
+        black_box(&mut v).shrink_to_fit();
+        sample.mark("shrink", 0, false);
+        drop(black_box(v));
+        sample.mark("free", 0, true);
+        for ((_, actual, _), (calls, gross, peak, net)) in sample.rows.iter().zip([
+            (1, 4096, 4096, 4096),
+            (1, 8192, 4096, 4096),
+            (1, 1024, 0, -7168),
+            (0, 0, 0, -1024),
+        ]) {
+            assert_eq!(
+                *actual,
+                Stats {
+                    calls,
+                    gross,
+                    peak,
+                    net,
+                    other: 0
+                },
+                "allocator calibration"
+            );
+        }
+        assert_eq!(
+            sample.total,
+            Stats {
+                calls: 3,
+                gross: 13312,
+                peak: 8192,
+                net: 0,
+                other: 0
+            }
+        );
+        sample.report("control", "vec", "once");
+    }
+    fn wide() -> Case {
+        fn grow(base: S, mut x: u32) -> S {
+            let mut out = base.to_owned();
+            for _ in 0..8192 {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                out.push(char::from(b'A' + (x % 26) as u8));
+            }
+            out.leak()
+        }
+        let mut posts = BATCH.posts.to_vec();
+        for (i, p) in posts.iter_mut().enumerate() {
+            p.text = grow(p.text, 3 + i as u32);
+        }
+        Case {
+            prompt: grow(BATCH.prompt, 1),
+            intro: Box::leak(Box::new([BATCH.intro[0], grow(BATCH.intro[1], 2)])),
+            posts: posts.leak(),
+            answer: Box::leak(Box::new([BATCH.answer[0], grow(BATCH.answer[1], 5)])),
+            ..BATCH
+        }
+    }
+
+    async fn batch(h: &mut Host, s: &mut Sample) {
+        let cp = h.draft(Expect::Pending(&[0, 1]), Fault::None).await;
+        s.mark("draft", cp.len(), false);
+        let cp = h.decide(cp, 1, Expect::Pending(&[0]), Fault::None).await;
+        s.mark("approve_b", cp.len(), false);
+        h.decide(cp, 0, Expect::Done, Fault::None).await;
+        s.mark("deny_a", 0, false);
+    }
+
+    // This independent client may describe the same tool differently from news.
+    // Check the actual second request without requiring matching schema syntax.
+    fn check_followup(c: Case, body: &Value) {
+        assert_eq!(body["model"], MODEL);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"]["effort"], "medium");
+        assert!(body.get("system").is_none());
+        let [tool] = body["tools"].as_array().unwrap().as_slice() else {
+            panic!("publish only")
+        };
+        assert_eq!(tool["name"], "publish");
+        assert!(!tool["description"].as_str().unwrap().trim().is_empty());
+        let schema = &tool["input_schema"];
+        for p in c.posts {
+            assert!(validate(schema, &json!({"text":p.text})).is_ok());
+        }
+        for bad in [json!({}), json!("x"), json!({"text":42})] {
+            assert!(validate(schema, &bad).is_err());
+        }
+        let [prompt, assistant, user] = body["messages"].as_array().unwrap().as_slice() else {
+            panic!("wrong history")
+        };
+        assert_eq!(prompt["role"], "user");
+        assert_eq!(text(&prompt["content"]), c.prompt);
+        assert_eq!(assistant["role"], "assistant");
+        let expected = c.blocks(0);
+        let blocks = assistant["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), expected.len());
+        for (block, want) in blocks.iter().zip(expected) {
+            for (key, value) in want.as_object().unwrap() {
+                assert_eq!(block.get(key), Some(value));
+            }
+        }
+        assert_eq!(user["role"], "user");
+        let results = user["content"].as_array().unwrap();
+        assert_eq!(results.len(), c.posts.len());
+        for (r, p) in results.iter().zip(c.posts) {
+            assert_eq!(r["type"], "tool_result");
+            assert_eq!(r["tool_use_id"], p.id);
+            assert_eq!(text(&r["content"]), p.result());
+            assert_eq!(
+                r.get("is_error").is_some_and(|v| v.as_bool().unwrap()),
+                p.receipt.is_none()
+            );
+        }
+    }
+    #[derive(Clone)]
+    struct Follow(Host);
+    impl HttpClientExt for Follow {
+        fn send(
+            &self,
+            req: Request<RequestBody>,
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+        {
+            let log = self.0.log.clone();
+            assert_eq!(req.method(), &http::Method::POST);
+            assert!(req.uri().path().ends_with("/messages"));
+            let RequestBody::Bytes(bytes) = req.into_body() else {
+                panic!("not JSON")
+            };
+            let body = serde_json::from_slice(&bytes).unwrap();
+            {
+                let mut l = log.lock().unwrap();
+                l.events.push(json!(["request", 1]));
+                assert_eq!(l.bodies.len(), 1);
+                check_followup(self.0.case, &body);
+                l.bodies.push(body);
+            }
+            let mut frames = self.0.case.frames(1);
+            let chunks = stream::poll_fn(move |cx| {
+                let Some(next) = frames.front() else {
+                    return Poll::Ready(None);
+                };
+                let mut l = log.lock().unwrap();
+                if next["delta"]["type"] == "text_delta" {
+                    let part = next["delta"]["text"].as_str().unwrap();
+                    if !part.is_empty() {
+                        if l.released > l.shown {
+                            l.waiter = Some(cx.waker().clone());
+                            return Poll::Pending;
+                        }
+                        l.released += 1;
+                        l.events.push(json!(["release", part]));
+                    }
+                }
+                if next["type"] == "message_delta" {
+                    l.ended = true;
+                }
+                let event = frames.pop_front().unwrap();
+                Poll::Ready(Some(Ok(Bytes::from(format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )))))
+            });
+            std::future::ready(Ok(Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(ResponseBody::Streaming(chunks.boxed()))
+                .unwrap()))
+        }
+    }
+    async fn foreign_job(h: &mut Host) -> Job {
+        let at = h.begin(Some(0), Fault::None);
+        let c = h.case;
+        let schema =
+            json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]});
+        let tool = ToolDefinition::new(
+            ToolName::new("publish").unwrap(),
+            "Post one release note",
+            schema,
+        );
+        let req = CompletionRequest::new(c.prompt)
+            .reasoning(Effort::Medium)
+            .tool(tool);
+        let mut stream = h.model().stream(req).unwrap();
+        let reply = tokio::time::timeout(LIMIT, async {
+            while let Some(item) = stream.next().await {
+                if let Item::Event(StreamEvent::Text { text, .. }) = item.unwrap()
+                    && !text.is_empty()
+                {
+                    h.show(&text);
+                }
+            }
+            stream.finish().await.unwrap()
+        })
+        .await
+        .unwrap_or_else(|_| h.stuck());
+        h.verify(at, None);
+        check_bill(reply.usage, c.meters[0].bill());
+        assert_eq!(reply.finish_reason(), Some(FinishReason::ToolCalls));
+        let results = reply
+            .tool_calls()
+            .zip(c.posts)
+            .map(|(call, p)| {
+                assert_eq!(call.id.provider().unwrap().as_str(), p.id);
+                let mut r = call.result(vec![ToolResultContent::text(p.result())]);
+                r.is_error = p.receipt.is_none();
+                r
+            })
+            .collect();
+        Job {
+            messages: vec![
+                Message::user(c.prompt),
+                reply.message().unwrap(),
+                Message::tool_results(results),
+            ],
+            bills: vec![reply.usage],
+        }
+    }
+    async fn foreign(h: &mut Host, s: &mut Sample) {
+        let Job { messages, bills } = foreign_job(h).await;
+        s.mark("origin", 0, false);
+        let encoded = serde_json::to_vec(&(messages, bills)).unwrap();
+        let len = encoded.len();
+        let (messages, bills) = serde_json::from_slice(&encoded).unwrap();
+        drop(encoded);
+        let job = Job { messages, bills };
+        s.mark("handoff", len, false);
+        let at = h.begin(Some(1), Fault::None);
+        let req = queue::request(&job).unwrap();
+        assert!(
+            req.chat_history
+                .iter()
+                .map(|m| m.as_ref())
+                .eq(job.messages.iter())
+        );
+        let stream = Catalog::builtin()
+            .connect_with(
+                "anthropic/claude-sonnet-4-6",
+                ConnectOptions::new()
+                    .api_key("fixture")
+                    .http(Follow(h.clone())),
+            )
+            .unwrap()
+            .stream(req)
+            .unwrap();
+        s.mark("prepare", 0, false);
+        {
+            let result = tokio::time::timeout(LIMIT, queue::receive(job, stream, h))
+                .await
+                .unwrap_or_else(|_| h.stuck())
+                .unwrap();
+            h.verify(at, None);
+            let Page::Finished { answer } = result.page else {
+                panic!("missing answer")
+            };
+            assert_eq!(answer, h.case.answer.concat());
+            assert_eq!(result.bills.len(), 2);
+            let [a, b] = h.case.meters.map(Meter::bill);
+            check_bill(result.bills[0], a);
+            check_bill(result.bills[1], b);
+            check_bill(result.total, a + b);
+        }
+        s.mark("receive", 0, false);
+    }
+    #[test]
+    fn pressure() {
+        OWNER.with(|flag| flag.set(true));
+        calibrate();
+        let cases = [("small", BATCH), ("large", wide())];
+        run(async {
+            for (shape, case) in cases {
+                for route in ["batch", "foreign"] {
+                    for trial in ["first", "warm", "1", "2"] {
+                        let mut s = Sample::start();
+                        black_box(Catalog::builtin());
+                        let mut h = Host::new(case);
+                        s.mark("setup", 0, false);
+                        if route == "batch" {
+                            batch(&mut h, &mut s).await;
+                        } else {
+                            foreign(&mut h, &mut s).await;
+                        }
+                        drop(h);
+                        s.mark("release", 0, true);
+                        s.report(route, shape, trial);
+                    }
+                }
+            }
+        });
+        OWNER.with(|flag| flag.set(false));
+    }
+}
