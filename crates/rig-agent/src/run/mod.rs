@@ -849,11 +849,16 @@ impl AgentRun {
 
     /// Canonical content for the accepted model turn awaiting advancement.
     pub fn accepted_turn_choice(&self) -> Option<Vec<AssistantContent>> {
-        let RunState::AwaitingAdvance(turn) = &self.state else {
-            return None;
-        };
+        self.accepted_content()
+            .filter(|items| !items.is_empty())
+            .cloned()
+    }
 
-        (!turn.items.is_empty()).then(|| turn.items.clone())
+    pub(crate) fn accepted_content(&self) -> Option<&Vec<AssistantContent>> {
+        match &self.state {
+            RunState::AwaitingAdvance(turn) => Some(&turn.items),
+            _ => None,
+        }
     }
 
     /// Replace accepted content before it enters history. Returns a cancellation
@@ -862,6 +867,14 @@ impl AgentRun {
         &mut self,
         choice: Vec<AssistantContent>,
     ) -> Result<(), PromptError> {
+        self.exchange_choice(choice).map(drop)
+    }
+
+    /// A streaming driver still reports the original, visible output to telemetry.
+    pub(crate) fn exchange_choice(
+        &mut self,
+        choice: Vec<AssistantContent>,
+    ) -> Result<Vec<AssistantContent>, PromptError> {
         let RunState::AwaitingAdvance(turn) = &mut self.state else {
             return Err(self.protocol_violation(
                 "replace_accepted_turn_choice called without an accepted turn awaiting advancement",
@@ -872,8 +885,7 @@ impl AgentRun {
                 "a completion outcome replacement does not support tool-bearing model turns; patch or deny the tool dispatches instead",
             ));
         }
-        turn.items = choice;
-        Ok(())
+        Ok(std::mem::replace(&mut turn.items, choice))
     }
 
     /// Reject the accepted model turn and prepare another model call.
@@ -916,7 +928,9 @@ impl AgentRun {
     /// result stands), so it resumes as a canonical transcript.
     pub fn full_history(&self) -> Vec<Message> {
         let closure = match &self.state {
-            RunState::ExecutingTools(batch, _) => Some(batch.close()),
+            RunState::ExecutingTools(batch, _) => {
+                Some(ToolBatch::close(batch.slots.iter().cloned()))
+            }
             _ => None,
         };
         self.owned_history(closure)
@@ -1408,7 +1422,8 @@ impl AgentRun {
         let turn = self.current_turn;
         // Stage only this submission. Call order decides which stop wins,
         // but submission order decides which protocol violation to report.
-        let mut staged = BTreeMap::new();
+        let mut first = None;
+        let mut rest = BTreeMap::new();
         let mut any_executed = false;
         for ToolAnswer { ticket, kind } in answers {
             let issued = ticket.turn;
@@ -1422,7 +1437,8 @@ impl AgentRun {
                 }
                 (slot, _)
                     if matches!(slot, Some(ToolSlot::Answered(_)))
-                        || staged.contains_key(&index) =>
+                        || matches!(first, Some((i, _)) if i == index)
+                        || rest.contains_key(&index) =>
                 {
                     return Err(self.protocol_violation(format_args!(
                         "answer for tool call id `{call}` that is already answered"
@@ -1432,7 +1448,14 @@ impl AgentRun {
                     if ticket.matches(tool_call) =>
                 {
                     any_executed |= !result.is_skipped();
-                    Ok(UserContent::ToolResult(tool_call.answer(&result)))
+                    // Success and skip both yield owned blocks, but only success clears the error bit.
+                    let is_error = !result.is_success();
+                    let output = result
+                        .into_result()
+                        .unwrap_or_else(|e| e.model_output().clone());
+                    let mut answer = tool_call.result(output.into_content());
+                    answer.is_error = is_error;
+                    Ok(UserContent::ToolResult(answer))
                 }
                 (Some(ToolSlot::Malformed(tool_call)), AnswerKind::Malformed(action))
                     if ticket.matches(tool_call) =>
@@ -1445,27 +1468,30 @@ impl AgentRun {
                     )));
                 }
             };
-            staged.insert(index, content);
-        }
-        self.effect_committed |= any_executed;
-        let mut first_end = None;
-        for (index, answer) in staged {
-            match answer {
-                Ok(content) => {
-                    if let Some(slot) = batch.slots.get_mut(index) {
-                        *slot = ToolSlot::Answered(content);
-                    }
-                }
-                Err(end) => {
-                    first_end.get_or_insert(end);
-                }
+            if first.is_none() {
+                first = Some((index, content));
+            } else {
+                rest.insert(index, content);
             }
         }
+        self.effect_committed |= any_executed;
+        let first_end = first
+            .into_iter()
+            .chain(rest)
+            .filter_map(|(index, answer)| match answer {
+                Ok(content) => {
+                    *batch.slots.get_mut(index)? = ToolSlot::Answered(content);
+                    None
+                }
+                Err(end) => Some((index, end)),
+            })
+            .min_by_key(|(index, _)| *index);
         if first_end.is_none() && !batch.complete() {
             return Ok(());
         }
-        self.history.commit([batch.take_results()]);
-        if let Some(end) = first_end {
+        self.history
+            .commit([ToolBatch::close(batch.slots.drain(..))]);
+        if let Some((_, end)) = first_end {
             self.state = RunState::Failed;
             return Err(match end {
                 Ok(reason) => self.cancel_error(reason),
@@ -1684,10 +1710,7 @@ fn malformed_answer(
     let feedback = match action {
         None => invalid_arguments_feedback(name.as_str(), raw),
         Some(InvalidToolCallAction::Retry { feedback }) => feedback,
-        Some(InvalidToolCallAction::Skip { reason }) => {
-            let skipped = rig_core::tool::ToolResult::skipped(reason);
-            return Ok(UserContent::ToolResult(tool_call.answer(&skipped)));
-        }
+        Some(InvalidToolCallAction::Skip { reason }) => reason,
         Some(InvalidToolCallAction::Stop { reason }) => return Err(Ok(reason)),
         Some(InvalidToolCallAction::Fail | InvalidToolCallAction::Repair { .. }) => {
             return Err(Err(ProviderError::Response(format!(

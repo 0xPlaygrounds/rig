@@ -1423,3 +1423,20 @@ async fn a_streamed_reply_with_another_2xx_status_is_read() {
         );
     }
 }
+
+#[test]
+fn a_rejected_unary_batch_leaves_no_visible_suffix() {
+    use crate::operation::ModelListing;
+    use crate::streaming::Item;
+    use crate::wire::State;
+
+    let mut state = State::<ModelListing>::new(Default::default());
+    let mut items = [
+        Err(ProviderError::from_provider_body("first")),
+        Ok(Item::Unknown(json!("later").into())),
+    ]
+    .into();
+    let error = state.drain(&mut items, None).expect_err("queued failure");
+    assert_eq!(error.provider_response_body(), Some("first"));
+    assert!(items.is_empty(), "a failed attempt exposed its suffix");
+}

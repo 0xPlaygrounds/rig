@@ -507,7 +507,8 @@ pub(crate) mod reply {
             mut record: Option<&mut Vec<Result<Item<Op::Event>, ProviderError>>>,
         ) -> Result<(), ProviderError> {
             self.notes.drain(..).for_each(Note::log);
-            while let Some(item) = items.pop_front() {
+            // A rejected unary fold must not leave a visible suffix for attempt selection.
+            for item in items.drain(..) {
                 if let Some(record) = &mut record {
                     record.extend(self.deliver(Disposition::Forward, item)?.map(Ok));
                 } else {

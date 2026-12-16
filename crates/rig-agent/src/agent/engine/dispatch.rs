@@ -52,6 +52,10 @@ impl DispatchScope {
         &self.kind
     }
 
+    pub(super) fn into_kind(self) -> EffectKind {
+        self.kind
+    }
+
     /// The dispatch's id.
     pub(crate) fn id(&self) -> EffectId {
         self.id
@@ -146,31 +150,12 @@ impl CompletionScope {
         Ok((attempt, reply))
     }
 
-    pub(super) fn choice(&self) -> &[AssistantContent] {
-        self.response.as_ref().map_or(&[], |r| &r.choice)
-    }
-
-    /// Settle an accepted turn: fire `on_outcome` with the recorded response
-    /// and return the hook's action with that response.
-    pub(super) async fn close(
-        &mut self,
-        runner: &AgentBuilder<RunTools>,
-        ctx: &HookContext,
-    ) -> Result<(OutcomeAction, &CompletionResponse), PromptError> {
-        let action = self.fire(runner, ctx, None).await;
-        match &self.response {
-            Some(response) => Ok((action, response)),
-            None => Err(PromptError::Report(no_answer())),
-        }
-    }
-
-    /// Fire the outcome once: the recorded answer, else `error`. No-op once
-    /// settled. Outside [`Self::close`] it is observe-only, so a replacement
-    /// is ignored.
+    /// Close the dispatch once, even on a rejected or abandoned turn.
     pub(super) async fn fire(
         &mut self,
         runner: &AgentBuilder<RunTools>,
         ctx: &HookContext,
+        run: &AgentRun,
         error: Option<&PromptError>,
     ) -> OutcomeAction {
         let Some(scope) = self.pending.take() else {
@@ -181,47 +166,43 @@ impl CompletionScope {
         if !runner.config.hooks.observes(observed) {
             return OutcomeAction::Proceed;
         }
-        let outcome = match &self.response {
-            // The hook sees the turn's normalized fields, not the abort marker.
-            Some(response) => {
-                let mut folded = response
-                    .clone()
-                    .with_optional_finish_reason(response.finish_reason());
+        let outcome = match self.response.take() {
+            Some(mut folded) => {
+                let reason = folded.finish_reason();
+                if ctx.is_streaming()
+                    && let Some(call) = run.completion_calls().last()
+                {
+                    folded.raw = call.raw.clone();
+                }
                 folded.aborted = None;
-                Ok(Answered::Completion(folded.into()))
+                Ok(Answered::Completion(
+                    folded.with_optional_finish_reason(reason).into(),
+                ))
             }
             None => Err(error.map_or_else(no_answer, report_of)),
         };
         scope.close(runner, ctx, &outcome, None, None).await
     }
 
-    pub(super) fn record_unary(
-        &mut self,
-        answer: Result<Answered, ErrorReport>,
-    ) -> Result<&CompletionResponse, PromptError> {
-        Ok(self.response.insert(CompletionRequest::unwrap(answer?)?))
+    pub(super) fn retain(&mut self, response: CompletionResponse) -> &CompletionResponse {
+        self.response.insert(response)
     }
 
     /// Drain `stream` and record its response and usage. The turn can amend
-    /// the choice hooks see. Move the raw payload if no hook needs it.
+    /// the choice hooks see. Keep the provider document on its receipt.
     pub(super) async fn finish_stream(
         &mut self,
         stream: Streamed<Completion>,
         run: &mut AgentRun,
         span: &tracing::Span,
-        observe_outcome: bool,
     ) -> Result<(&mut CompletionResponse, CompletionCall), PromptError> {
-        let response = self.response.insert(stream.finish().await?);
+        let mut response = stream.finish().await?;
         span.record_token_usage(&response.usage);
-        let raw = if observe_outcome {
-            response.raw.clone()
-        } else {
-            std::mem::take(&mut response.raw)
-        };
+        let raw = std::mem::take(&mut response.raw);
         let (usage, identity) = (response.usage, response.identity());
         let call =
             run.record_streamed_completion_call(usage, identity, response.finish_reason(), raw)?;
-        Ok((response, call))
+        Ok((self.response.insert(response), call))
     }
 }
 

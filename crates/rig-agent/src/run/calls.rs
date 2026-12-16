@@ -24,7 +24,7 @@ pub enum PendingToolCall {
 pub(crate) struct Ticket {
     pub(super) turn: usize,
     pub(crate) index: usize,
-    pub(super) tool_call: Arc<ToolCall>,
+    pub(crate) tool_call: Arc<ToolCall>,
 }
 
 impl Ticket {

@@ -237,15 +237,9 @@ impl crate::wire::reply::Closing<Completion> for Assembled {
         state: &mut State<Completion>,
         items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
     ) {
-        let State {
-            fold, end, notes, ..
-        } = state;
-        notes.extend(end.as_ref().and_then(|end| fold.unknown_finish(end)));
-        let cut = end
-            .as_ref()
-            .and_then(|end| end.reason.as_ref())
-            .is_some_and(crate::completion::FinishReason::truncated_output);
-        fold.close_open(items, notes, cut);
+        if let Some(end) = &state.end {
+            state.fold.close_open(items, &mut state.notes, end);
+        }
     }
 }
 
@@ -997,15 +991,26 @@ impl ReplyFold {
     /// boundary-less wire was streaming is complete; any other item was
     /// never stated complete, so its block has no native. Calls keep what
     /// their arguments state. A call still open is unfinished; a held call
-    /// is unfinished only when the reply was `cut` (its finish truncated
+    /// is unfinished only when the reply was cut (its finish truncated
     /// the output), since a finish that did not cut it leaves it a call
     /// the provider sent as it is.
     pub(crate) fn close_open(
         &mut self,
         items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         notes: &mut Vec<Note>,
-        cut: bool,
+        end: &Finish,
     ) {
+        if let Some(FinishReason::Other(reason)) = &end.reason {
+            notes.push(Note::UnknownFinish(
+                self.origin.provider.clone(),
+                reason.clone(),
+                self.accept_unknown_finish,
+            ));
+        }
+        let cut = end
+            .reason
+            .as_ref()
+            .is_some_and(FinishReason::truncated_output);
         let mut closing = std::mem::take(&mut self.held);
         let run = self.run.take();
         for (index, draft) in std::mem::take(&mut self.open) {
@@ -1024,19 +1029,6 @@ impl ReplyFold {
             };
             self.settle(items, notes, index, draft, disposition);
         }
-    }
-
-    /// What the log is told of an end whose finish reason rig does not know.
-    pub(crate) fn unknown_finish(&self, end: &Finish) -> Option<Note> {
-        let Some(FinishReason::Other(reason)) = &end.reason else {
-            return None;
-        };
-        let provider = self.origin.provider.clone();
-        Some(Note::UnknownFinish(
-            provider,
-            reason.clone(),
-            self.accept_unknown_finish,
-        ))
     }
 
     /// A writer also sending the event needs only its finalized block.

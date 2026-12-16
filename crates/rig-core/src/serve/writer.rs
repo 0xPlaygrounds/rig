@@ -151,12 +151,8 @@ impl StreamWriter {
     /// the reply folds into, under the writer's origin. The returned stream
     /// ends when the writing future also finishes.
     pub async fn finish(mut self, finish: Finish) -> Result<(), SinkClosed> {
-        let cut = finish
-            .reason
-            .as_ref()
-            .is_some_and(crate::completion::FinishReason::truncated_output);
-        self.notes.extend(self.turn.unknown_finish(&finish));
-        self.turn.close_open(&mut self.items, &mut self.notes, cut);
+        self.turn
+            .close_open(&mut self.items, &mut self.notes, &finish);
         self.flush().await?;
         let reply = WireReply {
             provider: self.turn.origin().provider.clone(),
