@@ -34,21 +34,18 @@ rig-core = {{ path = "{core}", default-features = false }}
 serde = 'serde = { version = "=1.0.229", features = ["derive", "rc"] }\n'
 futures = 'futures = "=0.3.34"\n'
 json = 'serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }\n'
+
+
 def app(arm, generation):
-    client = src / arm
-    files = client / 'next' if generation == 'next' else client
+    files = src / arm / generation
     dependencies = json
-    if arm == 'core' or generation == 'changed':
+    if arm in ('stable', 'core') or generation == 'intake':
         dependencies += futures + serde
-    elif arm == 'stable':
-        dependencies += futures
-        if generation == 'next':
-            dependencies += serde
     if arm == 'stable':
         dependencies += f'rig-agent = {{ path = "{agent}", default-features = false }}\n'
     elif arm in ('lens', 'turn'):
-        key = f'kernel-{arm}' + ('-next' if generation == 'next' else '')
-        if generation != 'changed':
+        key = f'kernel-{arm}-next'
+        if generation == 'next':
             crate(key, 'kernel', files / 'kernel.rs.in', futures + serde)
         dependencies += f'kernel = {{ path = "../{key}", package = "{key}" }}\n'
     dependencies += f'''[dev-dependencies]
@@ -56,18 +53,19 @@ rig-core = {{ path = "{core}", default-features = false, features = ["test-utils
 futures = "=0.3.34"
 http = "1"
 tokio = {{ version = "1", features = ["rt", "time"] }}'''
-    source = files / ('first.rs.in' if generation == 'first' else 'news.rs.in')
-    package = crate(f'news-{arm}-{generation}', 'news', source, dependencies)
-    probes = ['review', 'footprint']
-    if generation != 'first':
-        shutil.copyfile(files / 'queue.rs.in', package / 'src/queue.rs')
-        probes.append('queue-oracle')
+    package = crate(f'news-{arm}-{generation}', 'news', files / 'news.rs.in', dependencies)
+    probes = ['review', 'footprint', 'queue-oracle']
+    shutil.copyfile(files / 'queue.rs.in', package / 'src/queue.rs')
+    if generation == 'intake':
+        shutil.copyfile(files / 'intake.rs.in', package / 'src/intake.rs')
+        probes.append('intake-oracle')
     (package / 'tests').mkdir()
     (package / 'tests/review.rs').write_text('\n'.join(
         (src / f'{probe}.rs.in').read_text() for probe in probes))
 
 
 for arm in ['stable', 'core', 'turn', 'lens']:
-    for generation in ['first', 'changed', 'next']:
-        app(arm, generation)
+    app(arm, 'next')
+    app(arm, 'intake')
+app('stable', 'early')
 (work / 'Cargo.toml').write_text('[workspace]\nresolver = "3"\nmembers = ["news-*", "kernel-*"]\n')

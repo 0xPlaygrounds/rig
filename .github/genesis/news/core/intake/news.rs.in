@@ -1,15 +1,14 @@
-use futures::StreamExt;
+pub mod intake;
+pub mod queue;
+
 use queue::{Error, Job};
 use rig_core::{
     DynModel,
-    completion::Usage,
-    message::{AssistantMessage, Message, ToolCall, ToolResult, ToolResultContent},
+    completion::{AssistantMessage, CompletionResponse, Message, Usage},
+    message::{ToolCall, ToolResult, ToolResultContent},
     operation::Completion,
-    streaming::{Item, StreamEvent, Streamed},
 };
 use serde::{Deserialize, Serialize};
-
-pub mod queue;
 
 pub trait Desk {
     fn show(&mut self, fragment: &str);
@@ -28,6 +27,15 @@ pub enum Action {
 pub struct Proposal {
     pub call_id: String,
     pub text: String,
+}
+
+impl Proposal {
+    fn from_call(call: &ToolCall) -> Result<Self, Error> {
+        Ok(Self {
+            call_id: call.id.wire().into_owned(),
+            text: proposed_text(call)?.to_owned(),
+        })
+    }
 }
 
 pub enum Page {
@@ -58,43 +66,6 @@ impl Update {
 
 const PUBLISH: &str = "publish";
 
-async fn receive_turn(
-    mut job: Job,
-    mut stream: Streamed<Completion>,
-    desk: &mut dyn Desk,
-    max_proposals: usize,
-) -> Result<Update, Error> {
-    let mut answer = String::new();
-    while let Some(item) = stream.next().await {
-        if let Item::Event(StreamEvent::Text { text, .. }) = item?
-            && !text.is_empty()
-        {
-            desk.show(&text);
-            answer.push_str(&text);
-        }
-    }
-    let reply = stream.finish().await?;
-    if reply.stop().is_failure() || reply.cut_off_calls().next().is_some() {
-        return Err("incomplete or failed reply".into());
-    }
-    let turn = reply.head().with_content(reply.choice);
-    job.bills.push(reply.usage);
-    let count = turn.tool_calls().count();
-    if count == 0 {
-        return Ok(Update::new(Page::Finished { answer }, job.bills));
-    }
-    if count > max_proposals {
-        return Err("too many proposals".into());
-    }
-    Review {
-        messages: job.messages,
-        turn,
-        bills: job.bills,
-        results: vec![None; count],
-    }
-    .update()
-}
-
 fn proposed_text(call: &ToolCall) -> Result<&str, Error> {
     let f = &call.function;
     if f.name.as_str() == PUBLISH
@@ -110,14 +81,24 @@ fn proposed_text(call: &ToolCall) -> Result<&str, Error> {
 
 #[derive(Serialize, Deserialize)]
 struct Review {
-    messages: Vec<Message>,
+    history: Vec<Message>,
     turn: AssistantMessage,
     bills: Vec<Usage>,
-    // One fixed slot per tool call, not per content block or per decision.
+    // Only this turn has slots. Earlier batches are already paired in history.
     results: Vec<Option<ToolResult>>,
 }
 
 impl Review {
+    fn new(job: Job, reply: CompletionResponse) -> Self {
+        let count = reply.tool_calls().count();
+        Self {
+            history: job.messages,
+            turn: reply.head().with_content(reply.choice),
+            bills: job.bills,
+            results: vec![None; count],
+        }
+    }
+
     fn pending(&mut self) -> impl Iterator<Item = (&ToolCall, &mut Option<ToolResult>)> {
         self.turn
             .tool_calls()
@@ -142,17 +123,13 @@ impl Review {
     }
 
     fn update(mut self) -> Result<Update, Error> {
-        let mut pending = Vec::new();
+        let mut pending: Vec<Proposal> = Vec::new();
         for (call, _) in self.pending() {
-            pending.push(Proposal {
-                call_id: call.id.wire().into_owned(),
-                text: proposed_text(call)?.to_owned(),
-            });
-        }
-        if let [a, b] = pending.as_slice()
-            && a.call_id == b.call_id
-        {
-            return Err("duplicate proposal ID".into());
+            let proposal = Proposal::from_call(call)?;
+            if pending.iter().any(|p| p.call_id == proposal.call_id) {
+                return Err("duplicate proposal ID".into());
+            }
+            pending.push(proposal);
         }
         let checkpoint = serde_json::to_vec(&self)?;
         Ok(Update::new(
@@ -169,38 +146,28 @@ impl Review {
             .results
             .into_iter()
             .collect::<Option<Vec<_>>>()
-            .ok_or("unanswered proposals")?;
-        self.messages.push(Message::Assistant(self.turn));
-        self.messages.push(Message::tool_results(results));
+            .ok_or("unsettled proposals")?;
+        self.history.extend([
+            Message::Assistant(self.turn),
+            Message::tool_results(results),
+        ]);
         Ok(Job {
-            messages: self.messages,
+            messages: self.history,
             bills: self.bills,
         })
     }
 }
 
-/// Stream a draft or settle one outstanding proposal from a trusted checkpoint.
-/// Decisions are serial. A successful decision consumes its checkpoint.
-/// Unknown and settled IDs fail before callbacks. A stream error can follow
-/// visible text or a publication, so it does not imply that retrying is safe.
+/// Start a draft or settle one proposal. Dispatch immediately if nothing remains pending.
+/// Checkpoints are trusted, same-version and single-use after success.
+/// A stream error can follow a publication, so retry is not safe in general.
 pub async fn advance(
     model: DynModel<Completion>,
     desk: &mut dyn Desk,
     action: Action,
 ) -> Result<Update, Box<dyn std::error::Error + Send + Sync>> {
-    let (job, max_proposals) = match action {
-        Action::Draft(prompt) => {
-            if prompt.trim().is_empty() {
-                return Err("blank prompt".into());
-            }
-            (
-                Job {
-                    messages: vec![Message::user(prompt)],
-                    bills: Vec::new(),
-                },
-                2,
-            )
-        }
+    let job = match action {
+        Action::Draft(prompt) => Job::draft(prompt)?,
         Action::Decide {
             checkpoint,
             call_id,
@@ -211,9 +178,9 @@ pub async fn advance(
             if review.pending().next().is_some() {
                 return review.update();
             }
-            (review.close()?, 0)
+            review.close()?
         }
     };
     let stream = model.stream(queue::request(&job)?)?;
-    receive_turn(job, stream, desk, max_proposals).await
+    queue::receive(job, stream, desk).await
 }

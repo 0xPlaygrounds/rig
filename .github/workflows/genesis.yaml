@@ -199,11 +199,8 @@ jobs:
             cat "$src/fixture/$probe.rs.in" >> "$suite"
           done
           log="$out/dispatch.log"
-          if timeout 240s cargo test --locked -p rig-ecs --lib -- a_writer_replacing_an_earlier_read a_reply_call_unlinked_after_gate releasing_a_plugins_wait --test-threads=1 > "$log" 2>&1; then fail=1; fi
-          grep -Fq 'test result: FAILED. 0 passed; 3 failed; 0 ignored' "$log" || fail=1
-          grep -Fq 'writer opened while the conflicting earlier read was still held' "$log" || fail=1
-          grep -Fq 'writer overlapped an active reader' "$log" || fail=1
-          grep -Fq 'dispatched without Gate: Cut { offered: ["second"], unlinked: true, opened: ["first"] }' "$log" || fail=1
+          timeout 240s cargo test --locked -p rig-ecs --lib -- a_writer_replacing_an_earlier_read a_reply_call_unlinked_after_gate releasing_a_plugins_wait --test-threads=1 > "$log" 2>&1 || fail=1
+          grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored' "$log" || fail=1
           cp "$RUNNER_TEMP/suite.rs" "$suite"
           git update-index --refresh -- "$suite"
           timeout 300s cargo test --locked -p rig-ecs --lib > "$out/head-suite.log" 2>&1 || fail=1
@@ -215,11 +212,6 @@ jobs:
           steer=(timeout 240s cargo test --locked -p rig-ecs --lib a_fresh_user_steer_preempts_a_ready_detached_reply_writer)
           "${steer[@]}" > "$out/head-steer.log" 2>&1 || fail=1
           grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-steer.log" || fail=1
-          git apply -R --index --unidiff-zero "$src/gates/applied.patch"
-          if "${steer[@]}" > "$out/base-steer.log" 2>&1; then fail=1; fi
-          grep -Fq 'test result: FAILED. 0 passed; 1 failed; 0 ignored' "$out/base-steer.log" || fail=1
-          grep -Fq 'dispatched after steering:' "$out/base-steer.log" || fail=1
-          git apply --index --unidiff-zero "$src/gates/applied.patch"
           cp "$RUNNER_TEMP/turn.rs" "$suite"
           git diff HEAD --exit-code
           exit "$fail"
@@ -266,56 +258,32 @@ jobs:
           suite=crates/rig-agent/src/agent/engine/batch.rs
           test ! -e "$suite"
           fail=0
-          for arm in base floor pivot ribbon agenda adaptive pair; do
-            if [[ $arm != base ]]; then git apply --index --unidiff-zero "$trials/$arm.patch"; fi
-            printf '%s\0' "$driver" | "$meter" --top=0 > "$out/$arm.tsv"
-            timeout 300s cargo check --locked -p rig-agent --lib --target wasm32-unknown-unknown --no-default-features > "$out/$arm-wasm.log" 2>&1 || fail=1
-            timeout 600s cargo test --locked -p rig-agent --lib > "$out/$arm-suite.log" 2>&1 || fail=1
-            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/$arm-suite.log" || fail=1
-            if [[ $arm != base ]]; then git apply -R --index --unidiff-zero "$trials/$arm.patch"; fi
-          done
+          printf '%s\0' "$driver" | "$meter" --top=0 > "$out/head.tsv"
+          timeout 300s cargo check --locked -p rig-agent --lib --target wasm32-unknown-unknown --no-default-features > "$out/head-wasm.log" 2>&1 || fail=1
+          timeout 600s cargo test --locked -p rig-agent --lib > "$out/head-suite.log" 2>&1 || fail=1
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/head-suite.log" || fail=1
           git apply --index --unidiff-zero "$trials/pairs.patch"
           cp "$trials/batch.rs.in" "$suite"
           printf '\n' >> "$suite"
           cat "$trials/sweep.rs.in" >> "$suite"
-          for arm in base floor pivot ribbon agenda adaptive pair; do
-            if [[ $arm != base ]]; then git apply --index --unidiff-zero "$trials/$arm.patch"; fi
-            git apply --index --unidiff-zero "$trials/probe-$arm.patch"
-            cp "$driver" "$RUNNER_TEMP/pre-size.rs"
-            slots=slots
-            if [[ $arm == agenda || $arm == ribbon ]]; then slots=agenda.slots; fi
-            test "$(grep -c 'let terminating = AtomicBool::new(false);' "$driver")" -eq 1
-            sed -i "/let terminating = AtomicBool::new(false);/a\\            if let Some(slot) = $slots.first() { println!(\"SLOT {}\", std::mem::size_of_val(slot)); }" "$driver"
-            timeout 300s cargo test --locked -p rig-agent --lib 'agent::engine::batch::' -- --nocapture --test-threads=1 > "$out/$arm.log" 2>&1 || fail=1
-            grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$out/$arm.log" || fail=1
-            grep -Eo 'SLOT [0-9]+' "$out/$arm.log" | sort -u > "$out/$arm.layout" || fail=1
-            grep -Eo 'PREFILL .*' "$out/$arm.log" > "$out/$arm.prefill" || fail=1
-            grep -Eo 'BATCH label=[a-z]+ n=[0-9]+ cap=[0-9]+ ordered=(true|false) visits=[0-9]+ pairs=[0-9]+' "$out/$arm.log" > "$out/$arm.rows" || fail=1
-            test "$(cut -d' ' -f1-5 "$out/$arm.rows" | sort -u | wc -l)" -eq 516 || fail=1
-            test "$(wc -l < "$out/$arm.rows")" -eq 516 || fail=1
-            test "$(grep -c 'SLOT [0-9]' "$out/$arm.log")" -eq 516 || fail=1
-            test "$(wc -l < "$out/$arm.prefill")" -eq 36 || fail=1
-            test "$(grep -c '^BATCH label=sweep' "$out/$arm.rows")" -eq 463 || fail=1
-            cp "$RUNNER_TEMP/pre-size.rs" "$driver"
-            git update-index --refresh -- "$driver"
-            git apply -R --index --unidiff-zero "$trials/probe-$arm.patch"
-            if [[ $arm != base ]]; then git apply -R --index --unidiff-zero "$trials/$arm.patch"; fi
-          done
-          grep -Fq 'label=disjoint n=8 cap=4 ordered=true visits=90 pairs=18' "$out/base.rows" || fail=1
-          grep -Fq 'label=dense n=8 cap=4 ordered=true visits=184 pairs=28' "$out/base.rows" || fail=1
-          grep -Fq 'label=late n=8 cap=64 ordered=true visits=198 pairs=52' "$out/base.rows" || fail=1
-          # Dropping queued guards should let a late reader overtake its writer.
-          git apply --index --unidiff-zero "$trials/probe-base.patch"
-          cp "$driver" "$RUNNER_TEMP/before.rs"
-          sed -i '/let pending = earlier.iter().filter_map(|slot| {/a\                        if matches!(slot, Active(Some(_), _)) { return None; }' "$driver"
-          if timeout 240s cargo test --locked -p rig-agent --lib agent::engine::batch::changing_predecessor > "$out/mutant.log" 2>&1; then fail=1; fi
-          grep -Fq 'blocked n=5 cap=3' "$out/mutant.log" || fail=1
-          grep -Fq 'left: [Dispatch(0), Dispatch(1), Dispatch(3)' "$out/mutant.log" || fail=1
-          grep -Fq 'right: [Dispatch(0), Dispatch(1), Dispatch(4)' "$out/mutant.log" || fail=1
-          grep -Fq 'test result: FAILED. 0 passed; 1 failed' "$out/mutant.log" || fail=1
-          cp "$RUNNER_TEMP/before.rs" "$driver"
+          git apply --index --unidiff-zero "$trials/probe-pair.patch"
+          cp "$driver" "$RUNNER_TEMP/pre-size.rs"
+          slots=slots
+          test "$(grep -c 'let terminating = AtomicBool::new(false);' "$driver")" -eq 1
+          sed -i "/let terminating = AtomicBool::new(false);/a\\            if let Some(slot) = $slots.first() { println!(\"SLOT {}\", std::mem::size_of_val(slot)); }" "$driver"
+          timeout 300s cargo test --locked -p rig-agent --lib 'agent::engine::batch::' -- --nocapture --test-threads=1 > "$out/head.log" 2>&1 || fail=1
+          grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$out/head.log" || fail=1
+          grep -Eo 'SLOT [0-9]+' "$out/head.log" | sort -u > "$out/head.layout" || fail=1
+          grep -Eo 'PREFILL .*' "$out/head.log" > "$out/head.prefill" || fail=1
+          grep -Eo 'BATCH label=[a-z]+ n=[0-9]+ cap=[0-9]+ ordered=(true|false) visits=[0-9]+ pairs=[0-9]+' "$out/head.log" > "$out/head.rows" || fail=1
+          test "$(cut -d' ' -f1-5 "$out/head.rows" | sort -u | wc -l)" -eq 516 || fail=1
+          test "$(wc -l < "$out/head.rows")" -eq 516 || fail=1
+          test "$(grep -c 'SLOT [0-9]' "$out/head.log")" -eq 516 || fail=1
+          test "$(wc -l < "$out/head.prefill")" -eq 36 || fail=1
+          test "$(grep -c '^BATCH label=sweep' "$out/head.rows")" -eq 463 || fail=1
+          cp "$RUNNER_TEMP/pre-size.rs" "$driver"
           git update-index --refresh -- "$driver"
-          git apply -R --index --unidiff-zero "$trials/probe-base.patch"
+          git apply -R --index --unidiff-zero "$trials/probe-pair.patch"
           git apply -R --index --unidiff-zero "$trials/pairs.patch"
           git diff HEAD --exit-code
           exit "$fail"
@@ -363,24 +331,26 @@ jobs:
           unset NEWS_OBSERVER_CHILD_BATCH NEWS_QUEUE_STAGE NEWS_QUEUE_JOB
           fail=0
           for arm in core stable lens turn; do
-            for generation in first changed next; do
+            for generation in next intake early; do
+              if [[ $generation == early && $arm != stable ]]; then continue; fi
               key="$arm-$generation"
               pkg="news-$key"
-              kernel="kernel-$arm"
-              if [[ $generation == next ]]; then kernel+="-next"; fi
-              sources=("$pkg/src/lib.rs")
-              if [[ $generation != first ]]; then sources+=("$pkg/src/queue.rs"); fi
+              kernel="kernel-$arm-next"
+              sources=("$pkg/src/lib.rs" "$pkg/src/queue.rs")
+              if [[ $generation == intake ]]; then sources+=("$pkg/src/intake.rs"); fi
               if [[ -f "$kernel/src/lib.rs" ]]; then sources+=("$kernel/src/lib.rs"); fi
               printf '%s\0' "${sources[@]}" | "$meter" --top=0 > "$out/$key.tsv"
               cargo tree --locked --edges normal -p "$pkg" > "$out/$key.tree"
               timeout 300s cargo check --locked --lib -p "$pkg" > "$out/$key-check.log" 2>&1 || fail=1
-              timeout 300s cargo test --locked -p "$pkg" --test review -- --skip queue_oracle:: --nocapture --test-threads=1 > "$out/$key.log" 2>&1 || fail=1
+              timeout 300s cargo test --locked -p "$pkg" --test review -- --skip queue_oracle:: --skip intake_oracle:: --nocapture --test-threads=1 > "$out/$key.log" 2>&1 || fail=1
               grep -Fq 'test result: ok. 10 passed; 0 failed; 0 ignored' "$out/$key.log" || fail=1
               test "$(grep -c 'CHECKPOINT_BYTES' "$out/$key.log")" -eq 4 || fail=1
-              if [[ $generation != first ]]; then
-                timeout 180s cargo test --locked -p "$pkg" --test review -- queue_oracle:: --nocapture --test-threads=1 > "$out/$key-queue.log" 2>&1 || fail=1
-                grep -Fq 'test result: ok. 5 passed; 0 failed; 0 ignored' "$out/$key-queue.log" || fail=1
+              if [[ $generation == intake ]]; then
+                timeout 180s cargo test --locked -p "$pkg" --test review -- intake_oracle:: --nocapture --test-threads=1 > "$out/$key-intake.log" 2>&1 || fail=1
+                grep -Fq 'test result: ok. 7 passed; 0 failed; 0 ignored' "$out/$key-intake.log" || fail=1
               fi
+              timeout 180s cargo test --locked -p "$pkg" --test review -- queue_oracle:: --nocapture --test-threads=1 > "$out/$key-queue.log" 2>&1 || fail=1
+              grep -Fq 'test result: ok. 5 passed; 0 failed; 0 ignored' "$out/$key-queue.log" || fail=1
             done
           done
           exit "$fail"

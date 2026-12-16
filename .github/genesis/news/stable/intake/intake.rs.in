@@ -1,0 +1,44 @@
+use crate::{
+    Desk, Proposal, Session, Update, proposal,
+    queue::{Error, Job},
+};
+use rig_agent::run::{AgentRunStep, PendingToolCall};
+use rig_core::{DynModel, operation::Completion, tool::ToolResult};
+
+pub enum Choice {
+    ReviewSurvivor,
+    RewriteTogether { instruction: String },
+}
+
+pub enum Outcome {
+    Inbox(Update),
+    Rewrite(Job),
+}
+
+pub async fn draft(
+    model: DynModel<Completion>,
+    desk: &mut dyn Desk,
+    prompt: String,
+    decide: &mut dyn FnMut(&Proposal, &str) -> Choice,
+) -> Result<Outcome, Error> {
+    let mut session = Session::draft(prompt);
+    let (step, cut_off) = session.dispatch(model, desk).await?;
+    let AgentRunStep::CallTools { calls } = &step else {
+        return Err("expected release note proposals".into());
+    };
+    match (calls.as_slice(), cut_off.as_slice()) {
+        ([_, _], []) => {}
+        ([survivor @ PendingToolCall::Execute(call)], [cut]) if call.id() != cut => {
+            if let Choice::RewriteTogether { instruction } =
+                decide(&proposal(survivor)?, &cut.wire())
+            {
+                session
+                    .run
+                    .answer(call.clone().answer(ToolResult::skipped(instruction)))?;
+                return Ok(Outcome::Rewrite(session.into_job()));
+            }
+        }
+        _ => return Err("expected a pair with at least one finished post".into()),
+    }
+    Ok(Outcome::Inbox(session.update(step)?))
+}
