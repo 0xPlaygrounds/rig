@@ -1,9 +1,6 @@
-//! Rust code mode for Rig agents. [`RustCodeModePlugin`] registers
-//! `run_rust`, which runs native Rust programs or Cargo commands. Neither
-//! mode is sandboxed. Inline programs can call the agent's Rig tools through
-//! `rig_host::call_tool`, subject to the usual gates.
-//!
-//! Enable the plugin in `settings.toml`:
+//! The `cargo` tool for ordinary projects and persistent home utilities.
+//! Only home binaries run with a connection to the agent's gated tools.
+//! Both modes run native code without a sandbox.
 //!
 //! ```toml
 //! [plugins]
@@ -16,10 +13,13 @@ mod bridge;
 mod private_dir;
 mod project;
 
-use std::collections::BTreeMap;
+#[cfg(feature = "tui")]
+mod looks;
+
 use std::ffi::OsString;
 use std::num::NonZeroUsize;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -29,38 +29,28 @@ use rig_ecs::agent::AgentId;
 use rig_ecs::caller::AgentCaller;
 use rig_ecs::tasks::{Running, Wake};
 use rig_ecs::tools::{AppToolsExt, ToolCalled, ToolOptions};
+use rig_harness::prelude::CallOutput;
 use rig_harness::prelude::{Processes, ProjectRoot, RigHome, Scratch, ShellOutput, WorkDir};
 use rig_tools::{OutputLimit, Shell};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::bridge::{Bridge, SOCKET_ENV};
 use crate::private_dir::PrivateDir;
 use crate::project::Project;
 
-const RUN_RUST: &str = "run_rust";
+const CARGO: &str = "cargo";
 
-const DESCRIPTION: &str = "Run native Rust or Cargo without a shell. Unsandboxed. Supply exactly one \
-     of `cargo` (literal argv after cargo, e.g. [\"test\",\"--workspace\"] or [\"run\",\"--\",\"arg\"]) \
-     or `code` (complete src/main.rs, compiled unchanged). Use `cwd` for project configuration. \
-     For inline code only, `args` passes literal program arguments and `dependencies` adds \
-     Cargo dependencies (relative paths start at `cwd`). Inline programs can call Rig tools with \
-     `rig_host::call_tool(name, rig_host::json!({...}))`, which blocks and returns its text or a \
-     `rig_host::ToolError`. With task access, `rig_host::delegate(description, prompt)` blocks \
-     for a new subagent's final report. Use `rig_host::delegate_on(model, description, prompt)` \
-     for a specific vendor/model. `let [a, b] = rig_host::delegate_all([(title1, prompt1), \
-     (title2, prompt2)]);` runs tasks in parallel. Each result is a `Result<String, rig_host::ToolError>`. \
-     For mixed tools or models, `rig_host::parallel(array, |item| ...)` preserves each result in input order. \
-     `rig_host::Worker { model: Some(model), tools: Some(&[]), ..Default::default() }` can \
-     `.delegate(title, prompt)` or `.report(title, prompt, &[&prior])` for declared links. \
-     Workers started here cannot run code mode. Supply evidence in the prompt. \
-     Empty tools retain only available messaging tools. \
-     Give full instructions in each prompt, not the title. Returns build errors or the program's \
-     interleaved stdout and stderr and its exit code. When a preview names a full output file, \
-     inspect it with `std::fs` instead of repeating the command.";
+const DESCRIPTION: &str = "Run native Cargo, unsandboxed. Default project=current uses cwd. \
+    For persistent utilities use project=home with the subcommand first. Discover or initialize \
+    with [\"metadata\",\"--no-deps\",\"--format-version\",\"1\"]. Inspect README.md and existing \
+    targets before creating another. Use read/write/edit on src/bin/NAME.rs. Parameterize and \
+    reuse across sessions. [\"run\",\"-q\",\"--bin\",\"NAME\",\"--\",\"ARG\"] builds at home and \
+    runs in caller cwd. Only home runs receive rig_host for gated call_tool, delegate, \
+    delegate_all and Worker::report. Give joined workers self-contained briefs; they cannot \
+    run program tools. Check effects before retrying.";
 
-/// The plugin that adds the `run_rust` tool.
+/// The plugin that adds the `cargo` tool.
 #[derive(Default)]
 pub struct RustCodeModePlugin;
 
@@ -69,43 +59,50 @@ impl Plugin for RustCodeModePlugin {
         app.init_resource::<RigHome>()
             .init_resource::<ProjectRoot>()
             .init_resource::<Processes>()
-            .init_resource::<ShellOutput>()
-            .add_program_tool(
-                RUN_RUST,
-                DESCRIPTION,
-                ToolOptions {
-                    footprint: Some(Touches::Writes(Scope::Anything)),
-                },
-                on_call,
-            );
+            .init_resource::<ShellOutput>();
+        let root = app.world().resource::<RigHome>().0.root().join("rust");
+        let description = format!("{DESCRIPTION} Home workspace: {}", root.display());
+        app.add_program_tool(
+            CARGO,
+            &description,
+            ToolOptions {
+                footprint: Some(Touches::Writes(Scope::Anything)),
+            },
+            on_call,
+        );
+        #[cfg(feature = "tui")]
+        looks::add(app);
     }
+}
+
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Location {
+    #[default]
+    Current,
+    Home,
 }
 
 #[derive(Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct RustArgs {
-    /// Complete Rust source for `src/main.rs`, including the entry point.
-    code: Option<String>,
-    /// Cargo arguments including the subcommand, instead of `code`. Pass program arguments after `--`.
-    cargo: Option<Vec<String>>,
-    /// Arguments for the compiled inline program only.
+struct CargoArgs {
     #[serde(default)]
+    project: Location,
+    /// Literal Cargo arguments. Put program arguments after `--`.
+    #[schemars(length(min = 1))]
     args: Vec<String>,
-    /// Text to send to the inline executable or Cargo command on standard input.
+    /// Standard input for the command or home executable.
     stdin: Option<String>,
-    /// Working directory relative to the agent's directory. Defaults to that directory.
+    /// Runtime directory relative to the agent. Home builds always run in the home workspace.
     cwd: Option<String>,
-    /// Cargo dependencies for inline code. Relative `path` entries resolve from `cwd`.
-    #[serde(default)]
-    dependencies: BTreeMap<String, Value>,
-    /// Lower the byte budget for each output preview (build and execution). Excess spills when available.
+    /// Lower the byte budget for each output preview.
     max_output_bytes: Option<NonZeroUsize>,
-    /// Timeout for the Cargo command or the inline executable (excluding its build).
+    /// Limit the whole command including compilation.
     timeout_secs: Option<u64>,
 }
 
 fn on_call(
-    called: On<ToolCalled<RustArgs>>,
+    called: On<ToolCalled<CargoArgs>>,
     caller: Res<AgentCaller>,
     (home, root, processes, output, scratch): (
         Res<RigHome>,
@@ -128,19 +125,23 @@ fn on_call(
         limit.bytes = limit.bytes.min(bytes.get());
     }
     let cwd = base.join(called.args.cwd.as_deref().unwrap_or(""));
+    let (progress, live) = CallOutput::new(&wake);
+    let mut launcher = processes.launcher().in_dir(cwd).without_env([SOCKET_ENV]);
+    launcher.env.retain(|(name, _)| name != SOCKET_ENV);
     let shell = Shell {
-        launcher: processes.launcher().in_dir(cwd),
+        launcher,
+        live: Some(live),
         spill: scratch.and_then(|scratch| scratch.spill()),
         cut,
         ..Shell::default()
     };
-    let project = Project::new(home.0.root().join("cache/rust-codemode"));
+    commands.entity(called.call).insert(progress);
     commands.entity(called.call).insert(Running::answering(
         AsyncComputeTaskPool::get_or_init(TaskPool::default),
         &wake,
         run(
             called.args.clone(),
-            project,
+            home.0.root().to_owned(),
             shell,
             caller.within(called.call),
             called.agent_id.clone(),
@@ -148,11 +149,90 @@ fn on_call(
     ));
 }
 
+enum HomeCommand {
+    Cargo(Vec<String>),
+    Run {
+        name: String,
+        flags: Vec<String>,
+        args: Vec<String>,
+    },
+}
+
+fn home_command(mut argv: Vec<String>) -> Result<HomeCommand, &'static str> {
+    let Some(command) = argv.first() else {
+        return Err("expected Cargo arguments");
+    };
+    let flags = argv.iter().take_while(|arg| arg.as_str() != "--");
+    if command.starts_with(['-', '+'])
+        || flags.clone().any(|arg| {
+            [
+                "--manifest-path",
+                "--directory",
+                "-C",
+                "--target-dir",
+                "--config",
+            ]
+            .iter()
+            .any(|key| arg.starts_with(key))
+        })
+    {
+        return Err(
+            "home requires a subcommand first and selects its own manifest, configuration and directories",
+        );
+    }
+    if !matches!(command.as_str(), "run" | "r") {
+        return Ok(HomeCommand::Cargo(argv));
+    }
+    let split = flags.count();
+    let args = argv.drain(split..).skip(1).collect();
+    let mut name = None;
+    let mut flags = argv.iter().skip(1);
+    while let Some(flag) = flags.next() {
+        let option = flag.split_once('=').map_or(flag.as_str(), |(key, _)| key);
+        if matches!(
+            option,
+            "--message-format"
+                | "--lib"
+                | "--test"
+                | "--tests"
+                | "--example"
+                | "--examples"
+                | "--bench"
+                | "--benches"
+                | "--all-targets"
+                | "--bins"
+                | "--workspace"
+                | "--all"
+        ) {
+            return Err("home run builds one binary with Cargo JSON diagnostics");
+        }
+        let bin = if flag == "--bin" {
+            flags.next().map(String::as_str)
+        } else {
+            flag.strip_prefix("--bin=")
+        };
+        if let Some(bin) = bin
+            && name.replace(bin.to_owned()).is_some()
+        {
+            return Err("specify only one --bin");
+        }
+    }
+    let Some(name) = name else {
+        return Err("use run --bin NAME -- ARGS for a home utility");
+    };
+    let flags = ["build", "--message-format=json-render-diagnostics"]
+        .map(String::from)
+        .into_iter()
+        .chain(argv.into_iter().skip(1))
+        .collect();
+    Ok(HomeCommand::Run { name, flags, args })
+}
+
 /// Builds the program and runs it. Dropping the future, as a stop
 /// does, stops whichever of the two runs, with its process group.
 async fn run(
-    args: RustArgs,
-    project: Project,
+    args: CargoArgs,
+    home: PathBuf,
     mut shell: Shell,
     caller: AgentCaller,
     agent: AgentId,
@@ -167,39 +247,67 @@ async fn run(
     let launched;
     let mut bridge = None;
     let mut output = String::new();
-    let (program, argv) = match (args.code, args.cargo) {
-        (Some(code), None) => {
-            (launched, output) = match project
-                .compile(shell.clone(), code, args.dependencies)
-                .await
-            {
-                Ok(built) => built,
-                Err(error) => return ToolResult::failed(error),
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+    let lease;
+    let (program, argv) = match args.project {
+        Location::Current if args.args.is_empty() => return invalid("expected Cargo arguments"),
+        Location::Current => (OsString::from(CARGO), args.args),
+        Location::Home => {
+            let home_call = match home_command(args.args) {
+                Ok(call) => call,
+                Err(why) => return invalid(why),
             };
-            let host = match Bridge::serve(caller, agent) {
-                Ok(host) => host,
+            let root = home.join("rust");
+            lease = match project::acquire(&root, deadline).await {
+                Ok(file) => file,
                 Err(error) => {
-                    return failure(format!("{output}Could not open the tool socket: {error}"));
+                    return failure(format!("Cannot prepare {}: {error}", root.display()));
                 }
             };
-            shell.launcher = shell.launcher.with_env(SOCKET_ENV, host.socket());
-            bridge = Some(host);
-            (launched.program().into_os_string(), args.args)
-        }
-        (None, Some(argv)) if !argv.is_empty() => {
-            if !args.args.is_empty() || !args.dependencies.is_empty() {
-                return ToolResult::failed(ToolExecutionError::invalid_args(
-                    "`args` and `dependencies` only apply to `code`; use `cargo` with `--` for program arguments",
-                ));
+            let mut build = shell.clone();
+            build.launcher = build
+                .launcher
+                .with_env("CARGO_TARGET_DIR", root.join("target"))
+                .in_dir(root);
+            match home_call {
+                HomeCommand::Run { name, flags, args } => {
+                    if let Some(live) = &shell.live {
+                        live.line(&format!("Building {name}\n"));
+                    }
+                    let project = Project::new(home.join("cache/rust-codemode"));
+                    (launched, output) = match project
+                        .compile(build, name.clone(), flags, deadline, lease)
+                        .await
+                    {
+                        Ok(built) => built,
+                        Err(error) => return ToolResult::failed(error),
+                    };
+                    let host = match Bridge::serve(caller, agent) {
+                        Ok(host) => host,
+                        Err(error) => {
+                            return failure(format!(
+                                "{output}Could not open the tool socket: {error}"
+                            ));
+                        }
+                    };
+                    shell.launcher = shell.launcher.with_env(SOCKET_ENV, host.socket());
+                    bridge = Some(host);
+                    if let Some(live) = &shell.live {
+                        live.line(&format!("Running {name}\n"));
+                    }
+                    (launched.program().into_os_string(), args)
+                }
+                HomeCommand::Cargo(argv) => {
+                    shell = build;
+                    (OsString::from(CARGO), argv)
+                }
             }
-            ("cargo".into(), argv)
-        }
-        _ => {
-            return ToolResult::failed(ToolExecutionError::invalid_args(
-                "supply exactly one of `code` or a nonempty `cargo` argument list",
-            ));
         }
     };
+    let timeout = deadline.map(|when| when.saturating_duration_since(Instant::now()));
+    if timeout == Some(Duration::ZERO) {
+        return failure(format!("{output}Cargo timed out before execution"));
+    }
     let argv = argv.into_iter().map(OsString::from).collect();
     let ran = shell.run_program(program, argv, stdin, timeout).await;
     let attempts = bridge.as_ref().map(Bridge::close);
@@ -216,6 +324,10 @@ async fn run(
         output.insert_str(0, &attempts.failure_note());
     }
     failure(output)
+}
+
+fn invalid(message: &str) -> ToolResult {
+    ToolResult::failed(ToolExecutionError::invalid_args(message.to_owned()))
 }
 
 fn failure(error: String) -> ToolResult {

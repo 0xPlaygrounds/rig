@@ -1,5 +1,5 @@
 //! Calls the Rig tools of the agent running this program, through the
-//! socket `run_rust` names in `RIG_TOOL_SOCKET`: one JSON line out
+//! socket `cargo` names in `RIG_TOOL_SOCKET`: one JSON line out
 //! (`{"name": ..., "args": ...}`), one back (`{"ok": ..., "text": ...}`).
 
 use std::fmt;
@@ -44,7 +44,7 @@ pub fn call_tool(name: &str, args: impl serde::Serialize) -> Result<String, Tool
         ));
     }
     let socket = std::env::var_os("RIG_TOOL_SOCKET").ok_or_else(|| {
-        ToolError::Unreachable("this program was not started by Rig's run_rust".to_owned())
+        ToolError::Unreachable("this program was not started by Rig's cargo".to_owned())
     })?;
     let mut stream =
         UnixStream::connect(socket).map_err(|error| unreachable("cannot reach Rig", &error))?;
@@ -59,7 +59,7 @@ pub fn call_tool(name: &str, args: impl serde::Serialize) -> Result<String, Tool
         .map_err(|error| unreachable("lost Rig", &error))?;
     if read == 0 {
         return Err(ToolError::Unreachable(
-            "Rig closed the call without an answer: the run_rust call ended".to_owned(),
+            "Rig closed the call without an answer: the cargo call ended".to_owned(),
         ));
     }
     let reply: serde_json::Value = serde_json::from_str(&reply)

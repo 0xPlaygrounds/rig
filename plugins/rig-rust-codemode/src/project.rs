@@ -1,36 +1,94 @@
-//! Where programs build: one cargo cache directory holding a target
-//! directory shared for artifact reuse across compatible builds; the
-//! `rig_host` crate programs call tools with, one directory per version of
-//! it; a few slots, each a package that one build holds at a time, across
-//! processes; and each running program's own copy, so its slot is free
-//! while it runs.
+//! Persistent home workspace and private per-invocation executable copies.
 
 mod build;
 
-use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use crate::PrivateDir;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rig_core::tool::ToolExecutionError;
-use serde_json::Value;
-use toml::{Table, Value as Toml};
+const MANIFEST: &str = r#"[workspace]
+resolver = "3"
 
-use crate::PrivateDir;
+[package]
+name = "rig-utilities"
+version = "0.1.0"
+edition = "2024"
+publish = false
 
-/// The crate every program depends on to call Rig tools.
-const GUEST: &str = "rig_host";
-/// Its manifest and source.
+[dependencies]
+rig_host = { path = "rig_host" }
+"#;
+
 const GUEST_MANIFEST: &str = concat!(
     "[package]\nname = \"rig_host\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n",
     "[lib]\npath = \"src/lib.rs\"\n\n[dependencies]\n",
     "serde = \"1\"\nserde_json = \"1\"\n"
 );
 const GUEST_SOURCE: &str = include_str!("../guest/lib.rs");
-/// Concurrent builds. Running executables release their build slots.
-const SLOTS: usize = 4;
 
-/// A cache directory programs build in.
+/// Publish each file whole without replacing existing work. The manifest
+/// commits initialization last so an interrupted start can be retried.
+pub(crate) fn initialize(root: &Path) -> io::Result<()> {
+    if root.join("Cargo.toml").try_exists()? {
+        return Ok(());
+    }
+    fs::create_dir_all(root.join("src/bin"))?;
+    fs::create_dir_all(root.join("rig_host/src"))?;
+    let temp = PrivateDir::new(root)?;
+    for (path, contents) in [
+        ("rig_host/src/lib.rs", GUEST_SOURCE),
+        ("rig_host/Cargo.toml", GUEST_MANIFEST),
+        (
+            "src/lib.rs",
+            "//! Shared code for the binaries in src/bin.\n",
+        ),
+        (
+            "README.md",
+            "# Persistent Rust utilities\n\nUse `cargo metadata --no-deps --format-version 1` to find targets. Keep reusable programs in `src/bin/`, shared code in `src/lib.rs`, and document them here. `rig_host/` is Rig's bundled support library.\n",
+        ),
+        ("Cargo.toml", MANIFEST),
+    ] {
+        let staged = temp.0.join("file");
+        fs::write(&staged, contents)?;
+        let dest = root.join(path);
+        if let Err(error) = fs::hard_link(&staged, &dest)
+            && (error.kind() != io::ErrorKind::AlreadyExists || !dest.is_file())
+        {
+            return Err(error);
+        }
+        fs::remove_file(staged)?;
+    }
+    Ok(())
+}
+
+/// Cargo releases its target lock before Rig can copy the chosen executable.
+/// Serialize home commands through that copy, not through the guest lifetime.
+pub(crate) async fn acquire(root: &Path, deadline: Option<std::time::Instant>) -> io::Result<File> {
+    initialize(root)?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".rig-cargo.lock"))?;
+    loop {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Cargo timed out waiting for the workspace",
+            ));
+        }
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                futures_timer::Delay::new(std::time::Duration::from_millis(30)).await
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// The cache for private run copies.
 pub(crate) struct Project {
     root: PathBuf,
 }
@@ -42,45 +100,9 @@ pub(crate) struct Launched {
     _lock: File,
 }
 
-/// A slot's package, held until this drops.
-struct Slot {
-    dir: PathBuf,
-    name: String,
-    /// The `rig_host` directory, as the slot's manifest names it.
-    guest: String,
-    _lock: File,
-}
-
 impl Project {
     pub(crate) fn new(root: PathBuf) -> Self {
         Self { root }
-    }
-
-    /// A free slot, with this version of `rig_host` published; `None`
-    /// while every slot is held.
-    fn try_slot(&self) -> io::Result<Option<Slot>> {
-        for index in 0..SLOTS {
-            let dir = self.root.join("slots").join(index.to_string());
-            fs::create_dir_all(dir.join("src"))?;
-            let lock = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dir.join("lock"))?;
-            match lock.try_lock() {
-                Ok(()) => {
-                    return Ok(Some(Slot {
-                        dir,
-                        name: format!("program-{index}"),
-                        guest: format!("../../{}", self.guest()?),
-                        _lock: lock,
-                    }));
-                }
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(error)) => return Err(error),
-            }
-        }
-        Ok(None)
     }
 
     /// A copy of the program `built`, for one run: a copy, not a link, so
@@ -108,31 +130,7 @@ impl Project {
         fs::copy(built, launched.program())?;
         Ok(launched)
     }
-
-    /// Publishes this version of `rig_host` whole, under a name its
-    /// contents choose, so no build reads it half written and processes
-    /// of other versions keep theirs; returns that name.
-    fn guest(&self) -> io::Result<String> {
-        let name = format!("{GUEST}-{:016x}", fnv1a(&[GUEST_MANIFEST, GUEST_SOURCE]));
-        let published = self.root.join(&name);
-        if published.is_dir() {
-            return Ok(name);
-        }
-        let temp = PrivateDir::new(&self.root)?;
-        let staging = temp.0.join("guest");
-        fs::create_dir_all(staging.join("src"))?;
-        fs::write(staging.join("Cargo.toml"), GUEST_MANIFEST)?;
-        fs::write(staging.join("src/lib.rs"), GUEST_SOURCE)?;
-        let staged = fs::rename(staging, &published);
-        // Another process may have published it first.
-        match staged {
-            Err(_) if published.is_dir() => Ok(name),
-            Err(error) => Err(error),
-            Ok(()) => Ok(name),
-        }
-    }
 }
-
 impl Launched {
     /// The program to run.
     pub(crate) fn program(&self) -> PathBuf {
@@ -159,101 +157,6 @@ fn reap(runs: &Path) {
         if free {
             let _ = fs::remove_dir_all(&dir);
         }
-    }
-}
-
-impl Slot {
-    /// Prepare this package and return the manifest Cargo must build and report.
-    fn write(
-        &self,
-        code: &str,
-        dependencies: &BTreeMap<String, Value>,
-        cwd: &Path,
-    ) -> Result<PathBuf, ToolExecutionError> {
-        let manifest = manifest(&self.name, &self.guest, dependencies, cwd)
-            .map_err(ToolExecutionError::invalid_args)?;
-        let path = self.dir.join("Cargo.toml");
-        if !has_contents(&path, &manifest)? {
-            // A different program may have pinned a still-compatible version.
-            // Invalidate before publishing the new manifest, even across a stop.
-            if let Err(error) = fs::remove_file(self.dir.join("Cargo.lock"))
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                return Err(prepare_error(error));
-            }
-            fs::write(&path, manifest).map_err(prepare_error)?;
-        }
-        let source = self.dir.join("src/main.rs");
-        if !has_contents(&source, code)? {
-            fs::write(source, code).map_err(prepare_error)?;
-        }
-        path.canonicalize().map_err(prepare_error)
-    }
-}
-
-fn prepare_error(error: io::Error) -> ToolExecutionError {
-    ToolExecutionError::other(format!("Could not prepare the build: {error}"))
-}
-
-fn manifest(
-    name: &str,
-    guest: &str,
-    dependencies: &BTreeMap<String, Value>,
-    cwd: &Path,
-) -> Result<String, String> {
-    let mut table = Table::new();
-    for (krate, spec) in dependencies {
-        if krate.replace('-', "_") == GUEST {
-            return Err(format!(
-                "`{GUEST}` is the crate programs call Rig tools with; it is always there"
-            ));
-        }
-        let mut spec = Toml::try_from(spec)
-            .map_err(|error| format!("dependency `{krate}` is not a Cargo.toml value: {error}"))?;
-        // Cargo interprets dependency paths relative to the generated manifest.
-        if let Some(Toml::String(path)) = spec.get_mut("path")
-            && Path::new(&*path).is_relative()
-        {
-            let absolute = cwd.canonicalize().map_err(|e| e.to_string())?.join(&*path);
-            *path = absolute
-                .into_os_string()
-                .into_string()
-                .map_err(|_| format!("dependency `{krate}` needs a UTF-8 path"))?;
-        }
-        table.insert(krate.clone(), spec);
-    }
-    table.insert(
-        GUEST.to_owned(),
-        Toml::Table(Table::from_iter([("path".to_owned(), Toml::from(guest))])),
-    );
-    let mut manifest = toml::toml! {
-        [package]
-        name = name
-        version = "0.0.0"
-        edition = "2024"
-        publish = false
-        [workspace]
-    };
-    manifest.insert("dependencies".to_owned(), Toml::Table(table));
-    toml::to_string(&manifest).map_err(|error| error.to_string())
-}
-
-/// The 64-bit FNV-1a hash of `parts`, the same in every build of rig.
-fn fnv1a(parts: &[&str]) -> u64 {
-    parts
-        .iter()
-        .flat_map(|part| part.bytes())
-        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        })
-}
-
-/// Rewriting an unchanged file would invalidate Cargo's freshness check.
-fn has_contents(path: &Path, contents: &str) -> Result<bool, ToolExecutionError> {
-    match fs::read(path) {
-        Ok(held) => Ok(held == contents.as_bytes()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(prepare_error(error)),
     }
 }
 

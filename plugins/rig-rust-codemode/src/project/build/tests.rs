@@ -1,5 +1,5 @@
 use super::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 const MANIFEST: &str = "/slot/Cargo.toml";
 

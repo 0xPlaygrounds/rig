@@ -1,65 +1,57 @@
-//! Cargo's build event stream for an inline program. Direct Cargo calls
-//! return the command's own output without interpreting it.
-
-use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+//! Select the requested home binary from Cargo's build stream.
 
 use rig_core::tool::ToolExecutionError;
 use rig_tools::Shell;
 use rig_tools::process::{Ended, OutputLine, Spawn};
 use serde::Deserialize;
-use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use super::{Launched, Project, prepare_error};
+use super::{Launched, Project};
 
 impl Project {
-    /// Keep the lease through the copy, even when the caller drops the build future.
     pub(crate) async fn compile(
         self,
         shell: Shell,
-        code: String,
-        dependencies: BTreeMap<String, Value>,
+        name: String,
+        args: Vec<String>,
+        deadline: Option<Instant>,
+        lease: std::fs::File,
     ) -> Result<(Launched, String), ToolExecutionError> {
-        let slot = loop {
-            match self.try_slot().map_err(prepare_error)? {
-                Some(slot) => break slot,
-                None => futures_timer::Delay::new(Duration::from_millis(50)).await,
-            }
-        };
         rig_tools::blocking(move || {
-            let cwd = shell.launcher.cwd.as_deref().unwrap_or(Path::new("."));
-            let manifest = slot.write(&code, &dependencies, cwd)?;
-            let args = [
-                OsStr::new("build"),
-                OsStr::new("--quiet"),
-                OsStr::new("--message-format=json-render-diagnostics"),
-                OsStr::new("--manifest-path"),
-                manifest.as_os_str(),
-            ];
+            let _lease = lease;
+            let root = shell.launcher.cwd.as_deref().unwrap_or(Path::new("."));
+            let manifest = root
+                .join("Cargo.toml")
+                .canonicalize()
+                .map_err(|e| ToolExecutionError::other(e.to_string()))?;
             let mut cargo = shell
                 .launcher
                 .clone()
-                .with_env("CARGO_TARGET_DIR", self.root.join("target"))
                 .with_env("CARGO_TERM_COLOR", "never")
                 .spawn("cargo", args, Spawn::default())
                 .map_err(|error| {
                     ToolExecutionError::other(format!("Could not run cargo: {error}"))
                 })?;
-            let ((ended, binary), diagnostics) = shell.capture(|emit| {
-                let mut artifacts = Artifacts::new(&manifest, &slot.name);
-                let end = cargo.run(None, |line| {
+            let ((ended, binary, source), mut diagnostics) = shell.capture(|emit| {
+                let mut artifacts = Artifacts::new(&manifest, &name);
+                let end = cargo.run(deadline, |line| {
                     artifacts.push(line, emit);
                     true
                 });
-                (end, artifacts.finish(emit))
+                let binary = artifacts.finish(emit);
+                (end, binary, artifacts.source)
             });
             let ended = ended.map_err(|error| {
                 ToolExecutionError::other(format!(
                     "Waiting for cargo failed: {error}\n{diagnostics}"
                 ))
             })?;
+            if matches!(ended, Ended::TimedOut) {
+                return Err(ToolExecutionError::other(format!(
+                    "Cargo build timed out.\n{diagnostics}"
+                )));
+            }
             let ok = matches!(ended, Ended::Exited(s) | Ended::EndedJobs(s) if s.success());
             if !ok {
                 return Err(ToolExecutionError::other(format!(
@@ -73,6 +65,22 @@ impl Project {
                     "Could not copy the program to run: {error}\n{diagnostics}"
                 ))
             })?;
+            if let Some(source) = source {
+                let stamp = std::fs::metadata(&source)
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() <= 4 * 1024 * 1024)
+                    .and_then(|_| std::fs::read(&source).ok())
+                    .map(|bytes| rig_core::tool::content_hash(&bytes).0);
+                let label = source.strip_prefix(root).unwrap_or(&source);
+                diagnostics.push_str(&format!(
+                    "[entry at launch: {} · {}]\n",
+                    label.display(),
+                    stamp
+                        .as_deref()
+                        .and_then(|h| h.get(..12))
+                        .unwrap_or("not hashed")
+                ));
+            }
             Ok((launched, diagnostics))
         })
         .await
@@ -93,6 +101,7 @@ struct Event {
 struct Target {
     name: String,
     kind: Vec<String>,
+    src_path: Option<PathBuf>,
 }
 
 /// Cargo records can span several process output pieces. Only stdout carries
@@ -101,6 +110,7 @@ struct Artifacts<'a> {
     manifest: &'a Path,
     name: &'a str,
     partial: Vec<u8>,
+    source: Option<PathBuf>,
     program: Result<Option<PathBuf>, &'static str>,
 }
 
@@ -110,6 +120,7 @@ impl<'a> Artifacts<'a> {
             manifest,
             name,
             partial: Vec::new(),
+            source: None,
             program: Ok(None),
         }
     }
@@ -142,26 +153,32 @@ impl<'a> Artifacts<'a> {
         let (Some(manifest), Some(target)) = (event.manifest_path, event.target) else {
             return emit(OutputLine::Out(bytes));
         };
-        if manifest != self.manifest
+        if !self
+            .manifest
+            .parent()
+            .is_some_and(|root| manifest.starts_with(root))
             || target.name != self.name
             || !target.kind.iter().any(|k| k == "bin")
         {
             return;
         }
         match (&self.program, event.executable) {
-            (Ok(None), Some(path)) => self.program = Ok(Some(path)),
+            (Ok(None), Some(path)) => {
+                self.source = target.src_path;
+                self.program = Ok(Some(path));
+            }
             (Ok(Some(first)), Some(path)) if *first != path => {
                 self.program = Err(
-                    "cargo reported multiple executables for the inline program; select a single build target or use `cargo` with `--target`",
+                    "cargo reported multiple executables for the home binary; select one build target",
                 );
             }
             _ => {}
         }
     }
 
-    fn finish(mut self, emit: &mut dyn FnMut(OutputLine)) -> Result<PathBuf, &'static str> {
+    fn finish(&mut self, emit: &mut dyn FnMut(OutputLine)) -> Result<PathBuf, &'static str> {
         self.flush(emit);
-        self.program?.ok_or("cargo reported no program")
+        self.program.clone()?.ok_or("cargo reported no program")
     }
 }
 

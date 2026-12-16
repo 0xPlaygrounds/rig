@@ -45,16 +45,10 @@ fn answer(
     }
 }
 
-fn review(root: &Path, plan: &str, dependencies: Value, blind: bool) {
+fn review(root: &Path, plan: &str, blind: bool) {
     let code = format!("{plan}\n{}", include_str!("../../examples/teams/run.rs"));
-    let model = Model::from_stream_turns([
-        calls(
-            "rust",
-            RUN_RUST,
-            json!({"code":code,"dependencies":dependencies}),
-        ),
-        reply("Reviewed."),
-    ]);
+    let request = utility(root, &code);
+    let model = Model::from_stream_turns([calls("rust", CARGO, request), reply("Reviewed.")]);
     let (mut app, wake, parent) = app(root, &model);
     rig_harness::load::<SubagentsPlugin>(&mut app, "rig-basics", "path plugins/rig-basics");
     app.init_resource::<Briefs>()
@@ -119,9 +113,9 @@ fn review(root: &Path, plan: &str, dependencies: Value, blind: bool) {
 fn a_program_collects_native_reports_by_role() {
     let root = scratch_dir("rust-codemode-team");
     let plan = include_str!("../../examples/teams/typed.rs");
-    review(&root, plan, json!({}), false);
+    review(&root, plan, false);
     let blind = plan.replace("\"right\", Input::Shared", "\"right\", Input::Blind");
-    review(&root, &blind, json!({}), true);
+    review(&root, &blind, true);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -130,10 +124,17 @@ fn a_program_collects_native_reports_by_role() {
 fn scene_references_control_which_workers_see_the_baseline() {
     let root = scratch_dir("rust-codemode-scene");
     let plan = include_str!("../../examples/teams/bsn.rs");
-    let deps = json!({"bevy_app":"=0.20.1","bevy_asset":"=0.20.1","bevy_ecs":"=0.20.1","bevy_scene":"=0.20.1"});
-    review(&root, plan, deps.clone(), false);
+    let workspace = root.join("rust");
+    assert!(project::initialize(&workspace).is_ok());
+    let path = workspace.join("Cargo.toml");
+    let mut manifest = std::fs::read_to_string(&path).unwrap_or_default();
+    for name in ["bevy_app", "bevy_asset", "bevy_ecs", "bevy_scene"] {
+        manifest.push_str(&format!("{name} = '=0.20.1'\n"));
+    }
+    assert!(std::fs::write(path, manifest).is_ok());
+    review(&root, plan, false);
     let blind = plan.replace("\"right\", #Shared", "\"right\", #Blind");
-    review(&root, &blind, deps, true);
+    review(&root, &blind, true);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -141,7 +142,7 @@ fn scene_references_control_which_workers_see_the_baseline() {
 fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches() {
     let root = scratch_dir("rust-codemode-routes");
     check_routes(&root, None, &["echo"]);
-    check_routes(&root, Some(RunTools::new([RUN_RUST, "task"])), &[]);
+    check_routes(&root, Some(RunTools::new([CARGO, "task"])), &[]);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -166,10 +167,8 @@ fn check_routes(root: &Path, run: Option<RunTools>, sibling_tools: &[&str]) {
         println!("{} / {}", left?.text, right?.text);
         Ok(())
     }"#;
-    let parent = Model::from_stream_turns([
-        calls("rust", RUN_RUST, json!({"code":code})),
-        reply("Done."),
-    ]);
+    let parent =
+        Model::from_stream_turns([calls("rust", CARGO, utility(root, code)), reply("Done.")]);
     let quota = rig_core::ProviderResponseError::without_status("spent")
         .with_code(Some("quota_exceeded".into()));
     let primary = Model::from_stream_turns([vec![MockStreamEvent::Error(
@@ -189,7 +188,7 @@ fn check_routes(root: &Path, run: Option<RunTools>, sibling_tools: &[&str]) {
             ("muse/other", &other),
         ]))
         .insert_resource(Settings::from_toml(
-            "[subagents]\ntools = [\"echo\", \"run_rust\"]\n[subagent_fallback]\n\"claude-code/primary\" = [\"grok-build/next\"]",
+            "[subagents]\ntools = [\"echo\", \"cargo\"]\n[subagent_fallback]\n\"claude-code/primary\" = [\"grok-build/next\"]",
         ))
         .add_plugins((AgentPlugin, SessionLogPlugin, RustCodeModePlugin))
         .add_open_tool("echo", "Echo text.", ToolOptions::default(), echo)
@@ -197,7 +196,7 @@ fn check_routes(root: &Path, run: Option<RunTools>, sibling_tools: &[&str]) {
         .init_resource::<ToolOutputs>()
         .add_observer(log_tool_outputs);
     rig_harness::load::<SubagentsPlugin>(&mut app, "rig-basics", "path plugins/rig-basics");
-    let access = ToolAccess::only([RUN_RUST, "task", "echo"]);
+    let access = ToolAccess::only([CARGO, "task", "echo"]);
     let agent = spawn_root(
         app.world_mut(),
         (ModelChoice("codex/parent".into()), access),
@@ -215,11 +214,11 @@ fn check_routes(root: &Path, run: Option<RunTools>, sibling_tools: &[&str]) {
         text.is_some_and(|t| t.contains("replacement / original") && t.contains("exit code 0")),
         "{text:?}"
     );
-    let mut parent_tools = vec![RUN_RUST, "task"];
+    let mut parent_tools = vec![CARGO, "task"];
     parent_tools.extend_from_slice(sibling_tools);
     parent_tools.sort_unstable();
     assert_eq!(first_tools(&parent), parent_tools);
-    // No worker can inherit run_rust from the program. Explicit empty tools
+    // No worker can inherit cargo from the program. Explicit empty tools
     // survive fallback. The sibling's default echo is subject to the run grant.
     for worker in [&primary, &fallback, &other] {
         assert_eq!(worker.request_count(), 1);

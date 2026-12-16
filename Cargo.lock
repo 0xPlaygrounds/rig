@@ -14966,10 +14966,10 @@ dependencies = [
  "rig-harness",
  "rig-harness-test-support",
  "rig-tools",
+ "rig-tui",
  "schemars 1.2.1",
  "serde",
  "serde_json",
- "toml",
 ]
 
 [[package]]

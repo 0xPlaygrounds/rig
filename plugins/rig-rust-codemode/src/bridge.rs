@@ -1,7 +1,7 @@
 //! The Rig tool calls of a running program: it connects to the socket
 //! named in [`SOCKET_ENV`] once per call, sends one JSON line
 //! (`{"name": ..., "args": ...}`) and reads one back
-//! (`{"ok": ..., "text": ...}`). Each call goes through the `run_rust`
+//! (`{"ok": ..., "text": ...}`). Each call goes through the `cargo`
 //! call's [`AgentCaller`], so it is gated, recorded and ended with it.
 
 use std::collections::HashMap;
@@ -32,7 +32,7 @@ pub(crate) const SOCKET_ENV: &str = "RIG_TOOL_SOCKET";
 const ACCEPT_POLL: Duration = Duration::from_millis(5);
 
 /// What a call answers once its run has ended.
-const ENDED: &str = "the run_rust call has ended";
+const ENDED: &str = "the cargo call has ended";
 
 /// A socket serving one run's tool calls until this drops.
 pub(crate) struct Bridge {
