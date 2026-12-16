@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bevy_app::prelude::*;
+use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::error::{BevyError, ErrorContext, ErrorHandler, FallbackErrorHandler};
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
@@ -70,18 +71,18 @@ use super::effects::{Effects, Handler, HandlerOutput};
 use super::fork::{Forking, make_forks};
 use super::inbox::{Inboxes, Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
 use super::requests::RequestOf;
-use super::restore::{Interrupted, answer_interrupted, mark_call, stop_restored};
+use super::restore::{Interrupted, answer_interrupted, mark_calls, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
 use super::tasks::{Running, Wake, drain_or_drop, finish};
 use super::tools::{
-    CallHandler, Footprint, InReply, Serves, ToolRequest, ToolStarts, complete_calls,
+    CallHandler, Footprint, InReply, OriginalCall, Serves, ToolRequest, ToolStarts, complete_calls,
     compute_footprints, refuse_calls,
 };
 use super::turn::{
-    Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, back_off, build_requests,
-    carry_on_called, commit_replies, commit_turn_calls, end_turns, feed, is_reply_call,
-    judge_failures, keeps_settled, model_pool, route_calls, skip_steered, stop_calls,
-    stream_partials, stream_reply, wait_in_order, write_unstreamed,
+    Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall, back_off,
+    build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
+    judge_failures, keeps_settled, model_pool, reply_calls_if, reply_order, route_calls,
+    skip_steered, stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
 };
 
 /// One pass over the stages. Plugins add their systems to it in a
@@ -528,8 +529,10 @@ pub struct Holds(Vec<Entity>);
 /// effects may name one successor: a retry is
 /// `commands.spawn(retry).add_related::<SupersededBy>(&[call])`, and each
 /// loser of a race gets `insert(SupersededBy(winner))`. A successor without
-/// an [`InReply`] takes that of the call it supersedes, so it answers in
-/// the call's place. With several, it takes the first one's.
+/// an [`InReply`] inherits the first predecessor's position for attribution.
+/// A tool that may make changes marks each original reply position it
+/// answers at Start. Link replacements before dispatch and keep their
+/// ordering constraints acyclic. An unlinked tool can need another Gate pass.
 #[derive(Component, Reflect, Debug)]
 #[component(on_add = superseded)]
 #[reflect(Component)]
@@ -660,12 +663,35 @@ pub struct EffectRecorded(pub EffectRecord);
 
 /// On a call of a model's reply that waits for an earlier call of that
 /// reply it must not run beside ([`Footprint`]) to settle. The kernel sets
-/// and clears it when [`Stage::Gate`] opens, from the calls as they stand
-/// then, so Gate sees each call when it is about to run.
+/// and clears its waits when [`Stage::Gate`] opens. Link changes can add
+/// waits at [`Stage::Start`]. Removing a tool's wait after Gate opens
+/// gives it another Gate pass before it can start.
 #[derive(Component, Reflect, Debug, Default)]
-#[component(storage = "SparseSet", on_remove = moved::<Waiting>)]
+#[component(storage = "SparseSet", on_discard = released_wait, on_remove = wait_removed)]
 #[reflect(Component, Default)]
 pub struct Waiting;
+
+/// Identifies waits the kernel can release even after a replacement loses
+/// its last reply position. A plugin can put `Waiting` on its own effect.
+#[derive(Component)]
+#[component(storage = "SparseSet")]
+pub(crate) struct ReplyWait;
+
+fn released_wait(mut world: DeferredWorld, context: HookContext) {
+    if world.get::<ReplyWait>(context.entity).is_some() {
+        world
+            .commands()
+            .entity(context.entity)
+            .try_remove::<ReplyWait>();
+    }
+}
+
+fn wait_removed(mut world: DeferredWorld, context: HookContext) {
+    if let Some(mut passes) = world.get_resource_mut::<Passes>() {
+        passes.released.insert(context.entity);
+        passes.moved::<Waiting>(context.entity);
+    }
+}
 
 /// Calls eligible for a gate decision, including the kernel's fallbacks
 /// for interrupted and waiting calls.
@@ -776,6 +802,8 @@ struct Passes {
     blocked: bool,
     /// What moved last, for the warning when the loop does not settle.
     last: Option<(&'static str, Entity)>,
+    /// Waits removed since the gates could first see this pass's candidates.
+    released: EntityHashSet,
     /// The failed systems already named in a notice.
     noticed: HashSet<String>,
 }
@@ -904,6 +932,7 @@ pub(crate) fn build(app: &mut App) {
                     answer_unprepared,
                     compute_footprints.run_if(moved_since_quiet),
                     wait_in_order.run_if(moved_since_quiet),
+                    |mut passes: ResMut<Passes>| passes.released.clear(),
                 )
                     .chain()
                     .in_set(Enter(Stage::Gate)),
@@ -1302,6 +1331,20 @@ fn start(
         Query<ReplyCall, With<Decision>>,
         Inboxes,
     ),
+    (changed, mut removed, waiting): (
+        Query<(), Changed<SupersededBy>>,
+        RemovedComponents<SupersededBy>,
+        Query<
+            (Entity, &Decision, Option<&CallOf>),
+            (
+                WaitingCall,
+                With<Admitted>,
+                Without<Holds>,
+                Without<Interrupted>,
+                Without<Incoming>,
+            ),
+        >,
+    ),
     tools: ToolStarts,
     effects: Res<Effects>,
     wake: Res<Wake>,
@@ -1318,33 +1361,57 @@ fn start(
         }
         return;
     }
+    let stopping = |of: Option<&CallOf>| {
+        of.and_then(|of| turns.get(of.0).ok())
+            .is_some_and(|(_, _, _, ending)| ending.is_some_and(TurnOutcome::is_stopping))
+    };
     let at = SystemTime::now();
     // In the order they were spawned, such as a reply's calls in call order.
     // Messages are accepted before. An effect decided since the decisions
     // were applied, such as by an observer of an answer they applied, is
     // answered by the next pass's.
+    let unlinked: EntityHashSet = removed.read().collect();
     let mut ready: Vec<_> = ready
         .iter_mut()
+        .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item.of))
         .filter(|item| {
-            if item.message || item.decision.is_decided() {
+            // A link or wait can hide a call from every gate. Releasing a
+            // hold, by contrast, can be a coordinator's approval.
+            if item.tool.is_some() && unlinked.contains(&item.entity) {
+                passes.moved::<SupersededBy>(item.entity);
                 return false;
             }
-            let Some((&TurnOf(agent), state, calls, ending)) =
-                item.of.and_then(|of| turns.get(of.0).ok())
-            else {
-                return true;
-            };
-            let steered = item.tool.is_some()
-                && state.reply.is_some_and(|reply| {
-                    inboxes.user_steering(agent)
-                        && is_reply_call(item.entity, reply, calls, &replies)
-                });
-            !steered && !ending.is_some_and(TurnOutcome::is_stopping)
+            item.tool.is_none() || !passes.released.contains(&item.entity)
         })
         .collect();
+    // Changing an earlier slot or releasing a plugin's wait can expose a
+    // conflict. Filter before writing any start marks, not via deferred commands.
+    let recheck = !passes.released.is_empty() || !unlinked.is_empty() || !changed.is_empty();
+    let replacements = ready
+        .iter()
+        .filter(|item| item.supersedes && item.tool.is_some() && changes(true, item.footprint))
+        .map(|item| item.entity);
+    let mut order = reply_order(&turns, &replies, recheck, replacements, &mut commands);
+    if recheck || ready.iter().any(|item| item.tool.is_some()) {
+        order
+            .blocked
+            .extend(reply_calls_if(&turns, &replies, |agent, ending| {
+                ending.is_some_and(TurnOutcome::is_stopping) || inboxes.user_steering(agent)
+            }));
+        ready.retain(|item| !order.blocked.contains(&item.entity));
+    }
+    // Replacing a link need not fire its add hook. Give a newly free
+    // call a Gate pass instead of starting it unseen.
+    if recheck
+        && let Some((entity, ..)) = waiting.iter().find(|(entity, decision, of)| {
+            !decision.is_decided() && !stopping(*of) && !order.blocked.contains(entity)
+        })
+    {
+        passes.moved::<Waiting>(entity);
+    }
     ready.sort_unstable_by_key(|item| item.effect.id());
-    // Before an effect that may change something starts, the reply that
-    // asked for it and, for a call of a reply, the call's mark are written
+    // Before an effect that may change something starts, the reply and
+    // a mark for each original call this effect answers are written
     // to the store (not yet synced to disk). When they cannot be, no such
     // effect starts: a restart could not tell that it may have run. An
     // effect of no reply has no place to mark, but it too waits for that
@@ -1355,14 +1422,23 @@ fn start(
         .peekable();
     let mut unsaved = None;
     if changing.peek().is_some() {
-        let mut conversations = saving.p1();
-        for item in changing {
-            if let (Some(agent), Some(tool), Some(at)) = (item.agent, item.tool, item.in_reply)
-                && let Ok(mut conversation) = conversations.get_mut(agent.0)
-            {
-                mark_call(&mut conversation, (&tool.call.id, at.at()), None);
-            }
-        }
+        // Keep effect order even when one winner answers several slots.
+        let starts = changing
+            .filter(|item| item.tool.is_some())
+            .flat_map(|item| {
+                let slots = order.replacements.get(&item.entity);
+                let direct = item
+                    .original
+                    .filter(|_| slots.is_none())
+                    .and_then(|original| {
+                        let (&TurnOf(agent), state, ..) = turns.get(item.of?.0).ok()?;
+                        (state.reply.is_some() && state.reply == item.effect.parent)
+                            .then_some((agent, original))
+                    });
+                slots.into_iter().flatten().copied().chain(direct)
+            })
+            .map(|(agent, original)| (agent, original, None));
+        mark_calls::<fn() -> (ToolResult, ToolResultContext)>(&mut saving.p1(), starts);
         if let Some(agent) = saving.p0().save() {
             passes.moved::<Conversation>(agent);
         }
@@ -1507,7 +1583,8 @@ struct StartItem {
     decision: &'static Decision,
     request: Option<&'static EffectRequest>,
     tool: Option<&'static ToolRequest>,
-    in_reply: Option<&'static InReply>,
+    original: Option<&'static OriginalCall>,
+    supersedes: Has<Supersedes>,
     model: Option<&'static mut ModelRequest>,
     adapted: Option<&'static Adapted>,
     message: Has<Incoming>,

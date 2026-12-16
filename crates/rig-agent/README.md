@@ -147,6 +147,11 @@ so its sensitivity and size grow with the run. Hosts must apply their persistenc
 and redaction policy before storing it. Constructing a run directly does not
 execute an agent's configured hooks, tools, or retrieval.
 
+If a restored run can finish without another model request,
+`agent.resume(run).stream()` returns the accepted answer in `FinalResponse`.
+It does not replay earlier deltas. Read the response's `content` for the
+structured answer and `messages` for the committed conversation.
+
 `rig_agent::run` provides request preparation, output policy, `RequestPatch`,
 invalid-call decisions and streamed-turn assembly. `ModelExt::drive` uses
 `prepare_request`, which keeps the host's forced tool choices. A configured

@@ -15,14 +15,15 @@
 //! a [`TurnOutcome`] proposed on the turn; [`StopTurn`] ends it at once.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_channel::{Receiver, Sender};
+use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
-use bevy_ecs::query::QueryData;
+use bevy_ecs::query::{QueryData, QueryFilter};
 use bevy_ecs::system::SystemParam;
 use bevy_ecs::world::DeferredWorld;
 use bevy_log::{info, warn};
@@ -61,19 +62,20 @@ use super::inbox::{DeliveryMode, Inboxes, Incoming, Unanswered, deliver, keep_on
 use super::model::{Connection, ReasoningSetting};
 use super::prompt::{PromptSection, SectionOf};
 use super::requests::Requests;
-use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_call};
+use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_calls};
 use super::retry::{RetryPolicy, Verdict};
 use super::session_log::{SessionLog, save_conversation};
 #[cfg(doc)]
 use super::stage::Stage;
 use super::stage::{
     Admitted, CallCancel, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome,
-    PendingDecision, Published, ReadyToSettle, Settled, Started, SupersededBy, Supersedes, Waiting,
-    apply_decision, cancel, release, stop_running,
+    PendingDecision, Published, ReadyToSettle, ReplyWait, Settled, Started, SupersededBy,
+    Supersedes, Waiting, apply_decision, cancel, release, stop_running,
 };
 use super::tasks::{Draining, Leaving, Running, Wake, arrived};
 use super::tools::{
-    Footprint, HostsProgram, InReply, NoProgramTools, ResultFilter, ToolDef, ToolRequest, offered,
+    Footprint, HostsProgram, NoProgramTools, OriginalCall, ResultFilter, ToolDef, ToolRequest,
+    offered,
 };
 
 #[cfg(test)]
@@ -760,7 +762,8 @@ impl Stopper<'_, '_> {
         let mut slots = Vec::new();
         let mut stopping: Vec<Entity> = of_turn().collect();
         if let Some((reply, calls)) = reply.zip(calls) {
-            for ReplySlot { at, asked, call } in reply_slots(reply, calls, &self.replies) {
+            for slot in reply_slots(reply, calls, &self.replies) {
+                let call = slot.call;
                 // Neither a gate decision nor a restored result was cut short.
                 if call.outcome.is_none()
                     && !self
@@ -769,9 +772,9 @@ impl Stopper<'_, '_> {
                         .is_ok_and(Decision::is_decided)
                     && !matches!(call.interrupted, Some(Interrupted::Settled(_)))
                 {
-                    cut.push(at.at());
+                    cut.push(slot.original.at);
                 }
-                slots.push((at, asked.clone(), call.entity));
+                slots.push((slot.original.clone(), slot.asked.clone(), call.entity));
                 if !stopping.contains(&call.entity) {
                     stopping.push(call.entity);
                 }
@@ -822,11 +825,12 @@ impl Stopper<'_, '_> {
             }
             // 3. Project that single frozen Outcome into the conversation,
             //    save it, and notify views before calls settle.
-            let results = tool_results_entry(slots.iter().map(|&(at, ref asked, entity)| {
-                let kept = facts(world.get(entity), world.get(entity));
-                let outcome = world.get::<Outcome>(entity).map(Cow::Borrowed);
-                (at, asked, kept, outcome)
-            }));
+            let results =
+                tool_results_entry(slots.iter().map(|&(ref original, ref asked, entity)| {
+                    let kept = facts(world.get(entity), world.get(entity));
+                    let outcome = world.get::<Outcome>(entity).map(Cow::Borrowed);
+                    (original, asked, kept, outcome)
+                }));
             let log = world.get_resource::<SessionLog>().cloned();
             if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
                 if let Some(results) = results {
@@ -919,7 +923,10 @@ fn answer_stopped(world: &mut World, call: Entity, why: &str) {
         result.clone().into()
     } else {
         let said = if entity.contains::<ToolRequest>() {
-            let footprint = entity.get::<Footprint>();
+            // A start mark may be for a writer that replaced the restored request.
+            let footprint = entity
+                .get::<Footprint>()
+                .filter(|_| !entity.contains::<Interrupted>());
             // Reads have no start mark, so even an unmarked restored read may have run.
             let ran = entity.contains::<Started>()
                 || entity.contains::<Interrupted>()
@@ -953,7 +960,7 @@ pub(crate) fn not_finished(why: &str, started: bool, footprint: Option<&Footprin
 fn tool_results_entry<'a, 'o>(
     slots: impl IntoIterator<
         Item = (
-            InReply,
+            &'a OriginalCall,
             &'a ToolRequest,
             Option<ToolResultContext>,
             Option<Cow<'o, Outcome>>,
@@ -962,16 +969,20 @@ fn tool_results_entry<'a, 'o>(
 ) -> Option<Entry> {
     let mut facts = Vec::new();
     let mut results = Vec::new();
-    for (at, asked, published, result) in slots {
+    for (original, asked, published, result) in slots {
         if let Some(published) = published.filter(|facts| !facts.is_empty()) {
-            facts.push((asked.call.id.clone(), published.with_at(at.at())));
+            facts.push((original.id.clone(), published.with_at(original.at)));
         }
         if let Some(outcome) = result {
             // Only the model-visible output needs a copy, not the whole execution result.
-            results.push(match &outcome.0 {
+            let mut answer = match &outcome.0 {
                 Ok(effect::Answered::ToolResult { result }) => asked.call.answer(result),
                 _ => asked.call.answer(&outcome.tool_result()),
-            });
+            };
+            if answer.call != original.id {
+                answer.call.clone_from(&original.id);
+            }
+            results.push(answer);
         }
     }
     (!results.is_empty())
@@ -985,7 +996,8 @@ fn reply_results<'a>(
     missing: Option<&Outcome>,
     filter: Option<&ResultFilter>,
 ) -> Option<Entry> {
-    tool_results_entry(slots.into_iter().map(|ReplySlot { at, asked, call }| {
+    tool_results_entry(slots.into_iter().map(|slot| {
+        let call = slot.call;
         let outcome = call
             .outcome
             .or_else(|| call.if_stopped.map(|stopped| &stopped.0))
@@ -996,7 +1008,12 @@ fn reply_results<'a>(
         let result = reviewed
             .map(Cow::Owned)
             .or_else(|| outcome.map(Cow::Borrowed));
-        (at, asked, facts(call.published, call.kept), result)
+        (
+            slot.original,
+            slot.asked,
+            facts(call.published, call.kept),
+            result,
+        )
     }))
 }
 
@@ -1683,9 +1700,9 @@ pub(crate) fn back_off(
     }
 }
 
-/// Answers every admitted call of a failed or stopped turn that has not
-/// settled, in [`Stage::Commit`] before the kernel settles, with its
-/// [`answer_stopped`] fallback.
+/// Answers every unsettled, admitted call of a failed or stopped turn,
+/// including the active winners of its reply, in [`Stage::Commit`] before
+/// the kernel settles, with its [`answer_stopped`] fallback.
 /// The work of a call it answers is stopped ([`stop_running`]) for the
 /// stop's [`CancelReason`], or [`CancelReason::ParentEnded`] if the turn
 /// failed, so work holding a cleanup guard drains. It applies no
@@ -1695,11 +1712,13 @@ pub(crate) fn back_off(
 /// the last pass is left for Admit, where a new [`TurnCall`] carries the
 /// turn on.
 pub(crate) fn stop_calls(
-    turns: Query<(&TurnOutcome, &Calls), With<TurnOf>>,
+    turns: Query<(&TurnOutcome, &Turn, &Calls), With<TurnOf>>,
     calls: Query<Option<&Holds>, (With<Admitted>, Without<Settled>)>,
+    replies: Query<ReplyCall, With<Decision>>,
     mut commands: Commands,
 ) {
-    for (ending, of) in &turns {
+    let mut stopping = EntityHashSet::new();
+    for (ending, state, of) in &turns {
         let Some(why) = ending.stops() else {
             continue;
         };
@@ -1707,8 +1726,14 @@ pub(crate) fn stop_calls(
             TurnOutcome::Stopped(stop) => CancelReason::from(stop.cause().clone()),
             _ => CancelReason::ParentEnded,
         };
-        for call in of.iter() {
-            if let Ok(holds) = calls.get(call) {
+        let winners = state
+            .reply
+            .into_iter()
+            .flat_map(|reply| reply_slots(reply, of, &replies).map(|slot| slot.call.entity));
+        for call in of.iter().chain(winners) {
+            if let Ok(holds) = calls.get(call)
+                && stopping.insert(call)
+            {
                 release(&mut commands, holds);
                 let (why, reason) = (why.clone(), reason.clone());
                 commands.queue(move |world: &mut World| {
@@ -1883,7 +1908,7 @@ pub(crate) struct Answered {
 
 /// Spawns a call of `turn`, for `agent`, for each tool call in `response`, in order,
 /// asked for by the model call `reply`, whose reply is the entry `asked`:
-/// each call is [`InReply`] at its place. Every call exists before any is
+/// each call is [`InReply`](super::tools::InReply) at its place. Every call exists before any is
 /// gated. A call `response` [cut off](CompletionResponse::cut_off_calls)
 /// is answered as such, never run, so the model sends less rather than the
 /// same call again.
@@ -1919,7 +1944,7 @@ fn spawn_reply(
 pub(crate) struct ReplyCall {
     effect: &'static Effect,
     request: &'static ToolRequest,
-    in_reply: Option<&'static InReply>,
+    original: Option<&'static OriginalCall>,
     outcome: Option<&'static Outcome>,
     if_stopped: Option<&'static IfStopped>,
     published: Option<&'static Published>,
@@ -1933,11 +1958,9 @@ pub(crate) struct ReplyCall {
     entity: Entity,
 }
 
-/// One slot of a model's reply: the original slot's position ([`InReply`])
-/// and [`ToolRequest`], paired with the resolved active call item after
-/// following [`SupersededBy`].
+/// The identity and editable request of one original, paired with its active call.
 struct ReplySlot<'a> {
-    at: InReply,
+    original: &'a OriginalCall,
     asked: &'a ToolRequest,
     call: ReplyCallItem<'a, 'a>,
 }
@@ -1950,84 +1973,143 @@ fn facts(published: Option<&Published>, kept: Option<&KeptFacts>) -> Option<Tool
 }
 
 /// The calls of the reply `reply` among `calls`, in the reply's order:
-/// for each call the model asked for ([`InReply`]), the original slot's
-/// position and [`ToolRequest`] paired with the last effect that superseded it.
+/// for each original, follow [`SupersededBy`] to the call that answers it.
 fn reply_slots<'a>(
     reply: EffectId,
     calls: &Calls,
     replies: &'a Query<ReplyCall, With<Decision>>,
 ) -> impl Iterator<Item = ReplySlot<'a>> {
-    let mut seen = HashSet::new();
     calls.iter().filter_map(move |entity| {
         let mut call = replies.get(entity).ok()?;
-        let at = *call.in_reply?;
-        if call.effect.parent != Some(reply) || !seen.insert(at.at()) {
+        let original = call.original?;
+        if call.effect.parent != Some(reply) {
             return None;
         }
         let asked = call.request;
-        for _ in 0..calls.len() {
-            let Some(by) = call.successor else { break };
+        // A replacement can be outside the turn. Only a repeated link is a cycle.
+        let mut path = EntityHashSet::new();
+        while let Some(by) = call.successor {
             let Ok(next) = replies.get(by.successor()) else {
                 break;
             };
+            if next.successor.is_some() && !path.insert(next.entity) {
+                break;
+            }
             call = next;
         }
-        Some(ReplySlot { at, asked, call })
+        Some(ReplySlot {
+            original,
+            asked,
+            call,
+        })
     })
 }
 
-/// Whether `entity` is an active call of `reply` (following [`SupersededBy`])
-/// among `calls`.
-pub(crate) fn is_reply_call(
-    entity: Entity,
-    reply: EffectId,
-    calls: &Calls,
-    replies: &Query<ReplyCall, With<Decision>>,
-) -> bool {
-    reply_slots(reply, calls, replies).any(|slot| slot.call.entity == entity)
+/// The calls blocked by any reply, and the original positions a changing
+/// replacement must mark. A winner can answer replies across agents.
+pub(crate) struct ReplyOrder<'a> {
+    pub(crate) blocked: EntityHashSet,
+    pub(crate) replacements: HashMap<Entity, Vec<(Entity, &'a OriginalCall)>>,
+}
+
+/// Resolves the replies needed for this boundary. Each winner contributes its
+/// footprint at its first position per reply, but owes every original a mark.
+pub(crate) fn reply_order<'a>(
+    turns: &Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
+    replies: &'a Query<ReplyCall, With<Decision>>,
+    conflicts: bool,
+    replacements: impl Iterator<Item = Entity>,
+    commands: &mut Commands,
+) -> ReplyOrder<'a> {
+    let mut order = ReplyOrder {
+        blocked: EntityHashSet::new(),
+        replacements: replacements.map(|entity| (entity, Vec::new())).collect(),
+    };
+    if !conflicts && order.replacements.is_empty() {
+        return order;
+    }
+    let anything = Touches::default();
+    for (&TurnOf(agent), state, calls, _) in turns {
+        let Some(reply) = state.reply else { continue };
+        let mut running = Vec::new();
+        let mut queued = Vec::new();
+        let mut seen = EntityHashSet::new();
+        for ReplySlot { call, original, .. } in reply_slots(reply, calls, replies) {
+            if let Some(slots) = order.replacements.get_mut(&call.entity) {
+                slots.push((agent, original));
+            }
+            if !conflicts || call.settled || !seen.insert(call.entity) {
+                continue;
+            }
+            let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
+            if call.started {
+                running.push(footprint);
+            } else {
+                queued.push((call.entity, footprint, call.outcome.is_none(), call.waiting));
+            }
+        }
+        // A replacement at an earlier position can conflict with work that
+        // already started farther down the reply. Running work goes first.
+        for (i, &(entity, footprint, open, waiting)) in queued.iter().enumerate() {
+            let earlier = queued.iter().take(i).map(|(_, touches, ..)| *touches);
+            if open
+                && footprint.must_wait(running.iter().copied().chain(earlier))
+                && order.blocked.insert(entity)
+                && !waiting
+            {
+                commands.entity(entity).try_insert((Waiting, ReplyWait));
+            }
+        }
+    }
+    order
 }
 
 /// Why an unstarted tool call is skipped when a user steering message arrives.
 const STEERED_SKIP: &str = "Skipped because a steering message arrived before this call started.";
 
-/// Marks each call of a running reply [`Waiting`] while an earlier call
-/// whose [`Footprint`] conflicts with its own is not settled, and takes
-/// the mark off once none is, when [`Stage::Gate`](super::stage::Stage::Gate)
-/// opens. A held call holds back the calls after it that conflict with it;
-/// a refused one, once it settled, does not. A call not yet admitted may
-/// change anything.
+/// Includes previous winners no longer answering any reply. A `Waiting`
+/// inserted by a plugin alone is not a kernel wait.
+#[derive(QueryFilter)]
+pub(crate) struct WaitingCall {
+    _waiting: With<Waiting>,
+    _owned: With<ReplyWait>,
+    _tool: With<ToolRequest>,
+    _unstarted: Without<Started>,
+    _unsettled: Without<Settled>,
+    _unanswered: Without<Outcome>,
+    _active: Without<SupersededBy>,
+}
+
+/// Only Gate can release a waiting call, so gates see it before dispatch.
 pub(crate) fn wait_in_order(
-    turns: Query<(&Turn, &Calls)>,
+    turns: Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
     replies: Query<ReplyCall, With<Decision>>,
+    waiting: Query<Entity, WaitingCall>,
     mut commands: Commands,
 ) {
-    let anything = Touches::default();
-    for (state, calls) in &turns {
-        let Some(reply) = state.reply else {
-            continue;
-        };
-        let mut earlier = Vec::new();
-        let mut seen = HashSet::new();
-        for ReplySlot { call, .. } in reply_slots(reply, calls, &replies) {
-            // A winner answering multiple positions must never conflict with itself.
-            if call.settled || !seen.insert(call.entity) {
-                continue;
-            }
-            let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
-            if !call.started
-                && call.outcome.is_none()
-                && footprint.must_wait(earlier.iter().copied()) != call.waiting
-            {
-                let mut entity = commands.entity(call.entity);
-                if call.waiting {
-                    entity.try_remove::<Waiting>();
-                } else {
-                    entity.try_insert(Waiting);
-                }
-            }
-            earlier.push(footprint);
+    let order = reply_order(&turns, &replies, true, std::iter::empty(), &mut commands);
+    for entity in &waiting {
+        if !order.blocked.contains(&entity) {
+            commands.entity(entity).try_remove::<Waiting>();
         }
     }
+}
+
+/// Winners answering any selected turn's reply, regardless of their own agent.
+pub(crate) fn reply_calls_if(
+    turns: &Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
+    replies: &Query<ReplyCall, With<Decision>>,
+    select: impl Fn(Entity, Option<&TurnOutcome>) -> bool,
+) -> impl Iterator<Item = Entity> {
+    turns
+        .iter()
+        .filter_map(move |(&TurnOf(agent), state, calls, ending)| {
+            let reply = state.reply?;
+            select(agent, ending).then_some((reply, calls))
+        })
+        .flat_map(move |(reply, calls)| {
+            reply_slots(reply, calls, replies).map(|slot| slot.call.entity)
+        })
 }
 
 /// Skips each unstarted, undecided, unheld tool call of a turn's running
@@ -2050,23 +2132,16 @@ pub(crate) fn skip_steered(
     >,
     inboxes: Inboxes,
 ) {
-    for (&TurnOf(agent), state, calls, ending) in &turns {
-        let Some(reply) = state.reply else {
-            continue;
-        };
-        if ending.is_some_and(TurnOutcome::is_stopping) || !inboxes.user_steering(agent) {
-            continue;
-        }
-        // A shared winner is already decided by its first eligible slot.
-        for ReplySlot { call, .. } in reply_slots(reply, calls, &replies) {
-            if let Ok(mut decision) = open.get_mut(call.entity)
-                && !decision.is_decided()
-            {
-                decision.decide(
-                    Decider::plugin("rig-ecs"),
-                    ToolResult::skipped(STEERED_SKIP),
-                );
-            }
+    for entity in reply_calls_if(&turns, &replies, |agent, ending| {
+        !ending.is_some_and(TurnOutcome::is_stopping) && inboxes.user_steering(agent)
+    }) {
+        if let Ok(mut decision) = open.get_mut(entity)
+            && !decision.is_decided()
+        {
+            decision.decide(
+                Decider::plugin("rig-ecs"),
+                ToolResult::skipped(STEERED_SKIP),
+            );
         }
     }
 }
@@ -2087,22 +2162,24 @@ pub(crate) fn commit_replies(
             continue;
         };
         let calls: Vec<_> = reply_slots(reply, calls, &replies).collect();
-        let Ok(mut conversation) = agents.get_mut(agent) else {
-            continue;
-        };
         if calls.iter().any(|slot| !slot.call.settled) {
-            for slot in calls.iter().filter(|slot| slot.call.settled) {
-                if let Some(outcome) = slot.call.outcome {
-                    let at = (&slot.asked.call.id, slot.at.at());
-                    let answer = || {
+            let settled = calls
+                .iter()
+                .filter(|slot| slot.call.settled)
+                .filter_map(|slot| {
+                    let outcome = slot.call.outcome?;
+                    let answer = move || {
                         let kept = facts(slot.call.published, slot.call.kept);
                         (outcome.tool_result(), kept.unwrap_or_default())
                     };
-                    mark_call(&mut conversation, at, Some(&answer));
-                }
-            }
+                    Some((agent, slot.original, Some(answer)))
+                });
+            mark_calls(&mut agents, settled);
             continue;
         }
+        let Ok(mut conversation) = agents.get_mut(agent) else {
+            continue;
+        };
         state.reply = None;
         let unanswered = Outcome::from(ToolResult::failed(ToolExecutionError::other(
             "the call had no result",
@@ -2127,7 +2204,7 @@ pub(crate) fn commit_replies(
 /// settled in this one, so [`commit_turn_calls`] takes in a reply that came
 /// as a plugin failed the turn. Not when a Review system failed.
 pub(crate) fn end_turns(
-    turns: Query<(Entity, &TurnOf, &TurnOutcome, Option<&Calls>), Without<Holds>>,
+    turns: Query<(Entity, &TurnOf, &Turn, &TurnOutcome, Option<&Calls>), Without<Holds>>,
     open: Query<(), (With<Effect>, Without<Settled>)>,
     arrived: Query<(), (With<TurnCall>, Added<Settled>)>,
     mut agents: Query<(&AgentId, &mut Conversation)>,
@@ -2135,7 +2212,12 @@ pub(crate) fn end_turns(
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    for (turn, &TurnOf(agent), outcome, calls) in &turns {
+    for (turn, &TurnOf(agent), state, outcome, calls) in &turns {
+        // While commit_replies still has a reply to discharge, a detached
+        // winner may not even be admitted, despite every direct call settling.
+        if state.reply.is_some() && calls.is_some() {
+            continue;
+        }
         let Ok((id, mut conversation)) = agents.get_mut(agent) else {
             continue;
         };

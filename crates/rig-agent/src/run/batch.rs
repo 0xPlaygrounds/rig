@@ -82,38 +82,18 @@ impl ToolBatch {
             .all(|slot| matches!(slot, ToolSlot::Answered(_)))
     }
 
-    /// Preview an interruption without consuming the batch.
-    pub(super) fn close(&self) -> Message {
-        Message::User {
-            content: self.slots.iter().map(ToolSlot::closed).collect(),
-        }
-    }
-
-    /// Move settled results into history once the batch ends.
-    pub(super) fn take_results(&mut self) -> Message {
-        let content = self
-            .slots
-            .drain(..)
+    /// Preview and commit use the same closure for interrupted slots.
+    pub(super) fn close(slots: impl Iterator<Item = ToolSlot>) -> Message {
+        let content = slots
             .map(|slot| match slot {
                 ToolSlot::Answered(content) => content,
-                pending => pending.closed(),
+                ToolSlot::Execute(call) | ToolSlot::Malformed(call) => tool_result_message(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    rig_core::conversation::pairing::NO_RESULT_PROVIDED.to_owned(),
+                ),
             })
             .collect();
         Message::User { content }
-    }
-}
-
-impl ToolSlot {
-    /// An interrupted slot gets the same error as
-    /// [`close_pending`](rig_core::conversation::pairing::close_pending).
-    fn closed(&self) -> UserContent {
-        match self {
-            Self::Answered(content) => content.clone(),
-            Self::Execute(call) | Self::Malformed(call) => tool_result_message(
-                call.id.clone(),
-                call.function.name.clone(),
-                rig_core::conversation::pairing::NO_RESULT_PROVIDED.to_owned(),
-            ),
-        }
     }
 }

@@ -30,6 +30,78 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[tokio::test]
+async fn resuming_before_or_after_done_streams_the_accepted_blocks_without_inference() {
+    let model = Model::from_stream_turns([[MockStreamEvent::text("unexpected")]]);
+    let agent = AgentBuilder::new(model.clone()).build();
+    let mut run = AgentRun::new("go");
+    assert!(matches!(
+        run.next_step(),
+        Ok(AgentRunStep::CallModel { .. })
+    ));
+    let usage = Usage::new().total_tokens(7);
+    let choice = vec![
+        AssistantContent::text("one"),
+        AssistantContent::reasoning("check"),
+        AssistantContent::text(" two"),
+    ];
+    run.record_streamed_completion_call(
+        usage,
+        Default::default(),
+        Some(FinishReason::Stop),
+        serde_json::Value::Null,
+    )
+    .expect("record");
+    run.streamed_turn(crate::run::streamed::StreamedTurn {
+        head: Default::default(),
+        choice: choice.clone(),
+        policy: Default::default(),
+        cut_off: Vec::new(),
+    })
+    .expect("accept");
+    let accepted = run.clone();
+    assert!(matches!(run.next_step(), Ok(AgentRunStep::Done(_))));
+    for checkpoint in [accepted, run] {
+        let bytes = serde_json::to_vec(&checkpoint).expect("checkpoint");
+        let restored = serde_json::from_slice(&bytes).expect("restore");
+        let mut stream = agent.resume(restored).stream();
+        let Some(Ok(MultiTurnStreamItem::FinalResponse(answer))) = stream.next().await else {
+            panic!("a finished turn should only yield its receipt");
+        };
+        assert!(stream.next().await.is_none());
+        assert_eq!(answer.content(), choice);
+        assert_eq!(answer.usage(), usage);
+        assert_eq!(answer.requests(), 1);
+    }
+    assert_eq!(model.request_count(), 0);
+}
+
+#[tokio::test]
+async fn a_live_ignored_call_collapses_prose_only_in_the_stream_receipt() {
+    let model = Model::from_stream_turns([[
+        MockStreamEvent::text("one"),
+        MockStreamEvent::reasoning("check").with_reasoning_id("r"),
+        MockStreamEvent::tool_call("id", "missing", serde_json::json!({})),
+        MockStreamEvent::text(" two"),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let stream = AgentBuilder::new(model)
+        .prompt("go")
+        .unhandled_invalid_tool_call(crate::run::UnhandledInvalidToolCall::Ignore)
+        .stream();
+    let answer = drive_to_final_response(stream).await;
+    let Some(Message::Assistant(turn)) = answer.messages().last() else {
+        panic!("missing assistant turn");
+    };
+    let [_, reasoning @ AssistantContent::Reasoning(_), _] = turn.content.as_slice() else {
+        panic!("expected separate prose around reasoning");
+    };
+    assert_eq!(
+        answer.content(),
+        [reasoning.clone(), AssistantContent::text("one two")]
+    );
+}
+
+#[tokio::test]
 async fn text_observation_is_lazy_and_a_visible_prefix_is_not_success() {
     let model = Model::from_stream_turns([
         vec![

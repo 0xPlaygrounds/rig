@@ -9,7 +9,8 @@ use serde_json::Value;
 use crate::completion::{CompletionRequest, CompletionResponse};
 use crate::operation::Completion;
 use crate::session::{Input, Machine};
-use crate::streaming::{Item, StreamEvent};
+use crate::streaming::{Item, StreamEvent, Taken};
+use crate::wire::reply::Disposition;
 use crate::wire::{Call, Mode, Operation, Reply, Wire};
 
 /// What a reply cut off after `frames` leaves: the partial response a
@@ -49,7 +50,9 @@ pub fn cut<W: Wire<Op = Completion>>(
     }
     let mut shared = reply.state;
     let mut items = Vec::new();
-    while let Some(item) = shared.deliver(emitted.events.pop_front()) {
+    while let Some(Taken::Item(item)) =
+        shared.take_next(Disposition::Observe, || emitted.events.pop_front())
+    {
         match item {
             Ok(item) => items.push(item),
             Err(error) => {

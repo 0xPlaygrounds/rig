@@ -26,7 +26,7 @@ use crate::session::{Clock as SessionClock, LinkSession};
 use crate::streaming::{Reading, Streamed, Taken};
 use crate::telemetry::{ProviderRequestSpan, RequestTelemetry, ResponseTelemetry};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
-use crate::wire::{Call, Mode, Operation, State, Wire};
+use crate::wire::{Call, Mode, Operation, State, Wire, reply::Disposition};
 
 /// Monotonic time source driving [`Deadline`], [`RetryPolicy`] backoff, [`Hedge`],
 /// and [`StallPolicy`] timers on native and WASM targets.
@@ -773,7 +773,7 @@ impl<W: Wire> ActiveAttempt<W> {
             let items = &mut self.session.tx.events;
             if mode == Mode::Unary {
                 // Unary events are private to this fold, not published output.
-                self.session.machine.state.drain(items, drop)?;
+                self.session.machine.state.drain(items, None)?;
             }
             if !items.is_empty() || !matches!(turn, Ok(ControlFlow::Continue(()))) {
                 return Poll::Ready(turn);
@@ -859,7 +859,7 @@ enum Stage<W: Wire> {
     WaitingPermit(AcquirePermit),
     Racing {
         primary: Option<ActiveAttempt<W>>,
-        hedge: Option<ActiveAttempt<W>>,
+        hedge: Option<Box<ActiveAttempt<W>>>,
         launch: Option<Timer>,
         // The stream stamps errors with the selected attempt's request ID.
         refusal: Option<Box<(ProviderError, State<W::Op>)>>,
@@ -895,7 +895,7 @@ struct Dispatch<W: Wire, T: Transport<W>> {
     exchange: Exchange,
     call_span: tracing::Span,
     next: AttemptMeta,
-    first: Option<(W::Payload, State<W::Op>)>,
+    first: Option<(W::Payload, <W::Op as Operation>::Fold)>,
     raw_request: Option<<W::Op as Operation>::Request>,
     prepared_request: Option<<W::Op as Operation>::Request>,
     request_telemetry: RequestTelemetry,
@@ -986,7 +986,7 @@ impl<W: Wire, T: Transport<W>> super::ErasedModel<W::Op> for Model<W, T> {
                 call: CallId::next(),
                 attempt: 1,
             },
-            first: Some((payload, State::new(fold))),
+            first: Some((payload, fold)),
             raw_request,
             prepared_request,
             request_telemetry,
@@ -1031,8 +1031,8 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
             .as_ref()
             .and_then(|plan| plan.models.get(self.model_index.checked_sub(1)?));
         let model_name = fallback.unwrap_or(&self.primary_model);
-        let (wire, payload, state) = if let Some((payload, state)) = self.first.take() {
-            (self.model.wire.clone(), payload, state)
+        let (wire, payload, fold) = if let Some((payload, fold)) = self.first.take() {
+            (self.model.wire.clone(), payload, fold)
         } else {
             let raw = fallback.and(self.raw_request.as_ref());
             // Both a replay and a hedge require a saved request. Fallback
@@ -1070,7 +1070,7 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
             let mut call = Call::with_span(&describe, self.exchange.mode, self.call_span.clone());
             let fold = W::Op::fold(&request, &mut call);
             let payload = wire.encode(request, self.exchange.mode)?;
-            (wire, payload, State::new(fold))
+            (wire, payload, fold)
         };
 
         let mut exchange = self.exchange.clone();
@@ -1098,7 +1098,10 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
         telemetry.span().record("attempt", self.next.attempt);
         self.next.attempt = self.next.attempt.saturating_add(1);
         let mut reply = Reply::<W::Op, W::Frame, W::Decoder, W::Reassembler>::with_state(
-            state, None, None, now,
+            State::new(fold),
+            None,
+            None,
+            now,
         );
         reply.make = Some(Box::new(move |whole| {
             ((!whole).then(|| wire.reassembler()), Some(wire.decoder()))
@@ -1117,23 +1120,15 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
         })
     }
 
-    // A pending slot may be absent, blocked, or retired in favor of its sibling.
-    // Only a winner or the last failure decides the round.
-    fn poll_slot(
+    // None retires this attempt in favor of its sibling.
+    fn resolve(
         &mut self,
-        cx: &mut Context<'_>,
-        slot: &mut Option<ActiveAttempt<W>>,
-        sibling: &mut Option<ActiveAttempt<W>>,
+        mut attempt: ActiveAttempt<W>,
+        turn: Result<ControlFlow<()>, ProviderError>,
+        sibling: Option<&mut ActiveAttempt<W>>,
         refusal: &mut Option<Box<(ProviderError, State<W::Op>)>>,
         output: &mut State<W::Op>,
-    ) -> Poll<Decision<W>> {
-        let Some(attempt) = slot.as_mut() else {
-            return Poll::Pending;
-        };
-        let turn = ready!(attempt.poll_candidate(cx, self.exchange.mode));
-        let Some(mut attempt) = slot.take() else {
-            return Poll::Pending;
-        };
+    ) -> Option<Decision<W>> {
         let now = self.model.clock.now();
         // The first queued item precedes even a failure in the same turn.
         let items = &mut attempt.session.tx.events;
@@ -1155,7 +1150,7 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
                     {
                         *refusal = Some(Box::new((error, state)));
                     }
-                    return Poll::Pending;
+                    return None;
                 }
                 let (error, state) = match (error, refusal.take()) {
                     (ProviderError::Stalled(_), Some(saved)) => *saved,
@@ -1194,7 +1189,7 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
         if let Some(loser) = sibling {
             loser.finish(now, Ok(FailureClass::Cancelled.as_str()));
         }
-        Poll::Ready(Decision::Publish(winner, turn))
+        Some(Decision::Publish(winner, turn))
     }
 
     fn launch(&mut self, now: Duration, wait: Duration) -> Result<Stage<W>, ProviderError> {
@@ -1222,11 +1217,11 @@ impl<W: Wire, T: Transport<W>> Dispatch<W, T> {
         error: ProviderError,
         racing: bool,
         publish: impl FnOnce(),
-    ) -> Poll<Decision<W>> {
+    ) -> Option<Decision<W>> {
         if racing {
-            return Poll::Pending;
+            return None;
         }
-        Poll::Ready(self.replay(&error).unwrap_or_else(|| {
+        Some(self.replay(&error).unwrap_or_else(|| {
             publish();
             Decision::Publish(None, Err(error))
         }))
@@ -1280,7 +1275,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Racing { primary, hedge, .. } => {
                 let now = self.dispatch.model.clock.now();
-                for mut attempt in primary.into_iter().chain(hedge) {
+                for mut attempt in primary.into_iter().chain(hedge.map(|attempt| *attempt)) {
                     attempt.finish(now, outcome);
                 }
             }
@@ -1305,7 +1300,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                 self.stage = Stage::WaitingPermit(pool.acquire());
             }
         }
-        loop {
+        'drive: loop {
             if let Some(deadline) = &mut call.deadline
                 && deadline.poll(cx, &call.model.clock).is_ready()
                 && let Some(total) = call.model.plan.deadline
@@ -1328,34 +1323,52 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                     launch,
                     refusal,
                 } => {
-                    // Poll the primary first. A hedge that has not started yet
-                    // cannot rescue an already failed primary.
-                    let mut decision =
-                        call.poll_slot(cx, primary, hedge, refusal, &mut self.output);
-                    if decision.is_pending() {
-                        if let Some(timer) = launch
+                    // A hedge cannot rescue a primary that failed before launch.
+                    for backup in [false, true] {
+                        if backup
+                            && let Some(timer) = &mut *launch
                             && timer.poll(cx, &call.model.clock).is_ready()
                         {
                             *launch = None;
-                            *hedge = call.build_attempt(call.model.clock.now()).ok();
+                            *hedge = call
+                                .build_attempt(call.model.clock.now())
+                                .ok()
+                                .map(Box::new);
                             if hedge.is_none()
                                 && let Some(timeout) = call.expired()
                             {
                                 return Poll::Ready(Err(timeout));
                             }
                         }
-                        decision = call.poll_slot(cx, hedge, primary, refusal, &mut self.output);
-                    }
-                    match ready!(decision) {
-                        Decision::Replay { now, wait } => {
-                            self.stage = call.launch(now, wait)?;
+                        let slot = if backup {
+                            hedge.as_deref_mut()
+                        } else {
+                            primary.as_mut()
+                        };
+                        let Some(candidate) = slot else { continue };
+                        let Poll::Ready(turn) = candidate.poll_candidate(cx, call.exchange.mode)
+                        else {
                             continue;
-                        }
-                        Decision::Publish(winner, turn) => {
-                            self.stage = winner.map_or(Stage::Done, Stage::Committed);
-                            return Poll::Ready(turn);
+                        };
+                        let (attempt, sibling) = if backup {
+                            (hedge.take().map(|attempt| *attempt), primary.as_mut())
+                        } else {
+                            (primary.take(), hedge.as_deref_mut())
+                        };
+                        let Some(attempt) = attempt else { continue };
+                        match call.resolve(attempt, turn, sibling, refusal, &mut self.output) {
+                            None => continue,
+                            Some(Decision::Replay { now, wait }) => {
+                                self.stage = call.launch(now, wait)?;
+                                continue 'drive;
+                            }
+                            Some(Decision::Publish(winner, turn)) => {
+                                self.stage = winner.map_or(Stage::Done, Stage::Committed);
+                                return Poll::Ready(turn);
+                            }
                         }
                     }
+                    return Poll::Pending;
                 }
             }
             self.stage = call.launch(call.model.clock.now(), Duration::ZERO)?;
@@ -1379,16 +1392,16 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
         Poll::Ready(turn)
     }
 
-    fn take(&mut self, usage: bool) -> Option<Taken<<W::Op as Operation>::Event>> {
+    fn take(&mut self, how: Disposition) -> Option<Taken<<W::Op as Operation>::Event>> {
         match &mut self.stage {
             Stage::Committed(attempt) => {
                 let session = &mut attempt.session;
                 session
                     .machine
                     .state
-                    .take_next(usage, || session.tx.events.pop_front())
+                    .take_next(how, || session.tx.events.pop_front())
             }
-            _ => self.output.take_next(usage, || None),
+            _ => self.output.take_next(how, || None),
         }
     }
 

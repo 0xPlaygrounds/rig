@@ -7,7 +7,8 @@ use crate::error::ProviderError;
 use crate::message::{
     AssistantContent, CallId, Reasoning, Source, SourceLocation, ToolCall, ToolName,
 };
-use crate::streaming::{Item, StreamEvent, StreamRecord};
+use crate::streaming::{Item, StreamEvent, StreamRecord, Taken};
+use crate::wire::reply::Disposition;
 use crate::wire::{Out, SpanUnit, WireCitation, WireSpan};
 
 /// One reply written by `write`, then ended.
@@ -183,6 +184,45 @@ fn empty_text_survives_only_with_a_provider_item() {
     assert!(matches!(&choice[1], AssistantContent::Reasoning(reasoning) if reasoning.redacted));
 }
 
+fn observe_all(
+    state: &mut crate::wire::State<Completion>,
+    items: &mut std::collections::VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+) {
+    while let Some(taken) = state.take_next(Disposition::Observe, || items.pop_front()) {
+        assert!(matches!(taken, Taken::Item(Ok(_))));
+    }
+    assert!(items.is_empty());
+}
+
+#[test]
+fn native_replay_distinguishes_silent_holes_from_unanswered_starts() {
+    for announced in [false, true] {
+        let mut state = crate::wire::State::<Completion>::new(wire_fold());
+        let mut items = std::collections::VecDeque::new();
+        let mut out = Out::new(&mut state, &mut items);
+        out.open(0, Block::Text, Value::Null).expect("open");
+        if announced {
+            out.push(0, "draft").expect("publish");
+            out.restate(0, "").expect("retract");
+        }
+        out.finish(0).expect("suppress");
+        out.whole(1, Block::Text, json!({"signature":"s"}), "answer")
+            .expect("signed sibling");
+        let _ = out.end(Finish {
+            reason: Some(crate::completion::FinishReason::Stop),
+            ..Finish::default()
+        });
+        observe_all(&mut state, &mut items);
+        let prefix = state.fold.partial(state.end.as_ref(), reply(), None);
+        let last = prefix.choice.last().expect("answer");
+        assert_eq!(last.native_item().is_none(), announced);
+        assert_eq!(
+            prefix.text(),
+            if announced { "draftanswer" } else { "answer" }
+        );
+    }
+}
+
 #[test]
 fn only_an_emitted_empty_tail_delays_native_replay() {
     for tail in [Value::Null, json!({"signature": "signed"})] {
@@ -192,7 +232,7 @@ fn only_an_emitted_empty_tail_delays_native_replay() {
         Out::new(&mut state, &mut items)
             .whole(0, Block::Text, json!({"text": "answer"}), "answer")
             .expect("write answer");
-        state.drain(&mut items, |_| {}).expect("take answer");
+        observe_all(&mut state, &mut items);
         let mut out = Out::new(&mut state, &mut items);
         out.whole(0, Block::Text, tail, "").expect("reuse index");
         let _ = out.end(Finish {
@@ -205,7 +245,7 @@ fn only_an_emitted_empty_tail_delays_native_replay() {
             panic!("only the answer was delivered");
         };
         assert_eq!(answer.native_item().is_none(), emitted);
-        state.drain(&mut items, |_| {}).expect("take tail");
+        observe_all(&mut state, &mut items);
         let complete = state.fold.partial(state.end.as_ref(), reply(), None);
         assert_eq!(complete.choice.len(), 1 + usize::from(emitted));
         assert!(

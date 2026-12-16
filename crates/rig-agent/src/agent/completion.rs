@@ -496,7 +496,8 @@ impl Agent {
     /// answered calls keep their results. Drive it like any runner: `.await`,
     /// [`stream`](AgentBuilder::stream) or
     /// [`run_channel`](AgentBuilder::run_channel). The run must have been
-    /// suspended by the same rig version.
+    /// suspended by the same rig version. A stream that finishes without
+    /// another model call returns the saved answer without replaying deltas.
     ///
     /// ```rust,no_run
     /// # use rig_agent::{Agent, AgentRun};

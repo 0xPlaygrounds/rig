@@ -1618,6 +1618,433 @@ fn each_write_sharing_an_id_that_a_crash_cut_short_is_answered_as_interrupted() 
     assert!(!said.contains("Not run"), "{said}");
 }
 
+#[test]
+fn a_shared_writer_waits_for_every_turn_even_through_detached_replacements() {
+    use crate::stage::{Admitted, Waiting};
+    use rig_core::effect::EffectId;
+
+    let mut world = World::new();
+    let name = ToolName::new("touch");
+    assert!(name.is_ok());
+    let Ok(name) = name else { return };
+    let request = |id: &str| ToolRequest {
+        call: ToolCall::from_wire(id, ToolFunction::new(name.clone(), serde_json::json!({}))),
+    };
+    let mut reply = |id| {
+        let agent = world.spawn(Agent::new()).id();
+        let reply = EffectId::from_raw(id);
+        let state = Turn {
+            reply: Some(reply),
+            ..Turn::default()
+        };
+        let turn = world.spawn((TurnOf(agent), state)).id();
+        (reply, turn, agent)
+    };
+    let first = reply(1);
+    let second = reply(2);
+    let mut slot = |(reply, turn, agent), index, id| {
+        let at = CallRef {
+            reply: MessageId::default(),
+            index,
+        };
+        world
+            .spawn((
+                request(id).in_reply(at, reply, turn, agent),
+                Admitted,
+                Footprint::default(),
+            ))
+            .id()
+    };
+    let blocker = slot(first, 0, "blocker");
+    let original = slot(first, 1, "original");
+    let writer = slot(second, 0, "writer");
+    let mut next = writer;
+    for _ in 0..3 {
+        next = world.spawn((request("retry"), SupersededBy(next))).id();
+    }
+    world.entity_mut(original).insert(SupersededBy(next));
+
+    let mut gate = Schedule::default();
+    gate.add_systems(crate::turn::wait_in_order);
+    for _ in 0..2 {
+        gate.run(&mut world);
+        assert!(world.get::<Waiting>(writer).is_some());
+    }
+    world.entity_mut(blocker).insert(Settled);
+    gate.run(&mut world);
+    assert!(world.get::<Waiting>(writer).is_none());
+}
+
+#[test]
+fn a_writer_linked_in_gate_waits_while_an_earlier_read_is_held() {
+    #[derive(Resource, Default)]
+    struct ReadHolds(Option<(Entity, Entity)>);
+
+    fn link(
+        ready: Query<(Entity, &ToolRequest), ReadyToStart>,
+        mut holds: ResMut<ReadHolds>,
+        mut commands: Commands,
+    ) {
+        let find = |name: &str| {
+            ready
+                .iter()
+                .find_map(|(id, tool)| (tool.call.function.name.as_str() == name).then_some(id))
+        };
+        let Some(peek) = find("peek") else { return };
+        if let Some(look) = find("look") {
+            holds.0 = Some((
+                commands.spawn(HoldOf(look)).id(),
+                commands.spawn(HoldOf(peek)).id(),
+            ));
+        } else if let Some(writer) = find("wait") {
+            commands.entity(peek).insert(SupersededBy(writer));
+        }
+    }
+
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::tool_call("first", "look", serde_json::json!({})),
+        MockStreamEvent::tool_call("second", "peek", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let mut app = tools_app(&MemoryStore::default(), &model, |app| {
+        app.add_tool(Peek)
+            .add_tool(Wait)
+            .init_resource::<ReadHolds>()
+            .add_systems(AgentPass, link.in_set(Stage::Gate));
+    });
+    let agent = first_agent(&mut app);
+    assert!(agent.is_some());
+    let Some(agent) = agent else { return };
+    app.world_mut()
+        .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    let held = |world: &World| world.resource::<ReadHolds>().0.is_some();
+    assert!(run_until(&mut app, held));
+    let Some((first, second)) = app.world().resource::<ReadHolds>().0 else {
+        return;
+    };
+
+    // Both calls are eligible when Gate opens. The new link must block
+    // the writer before Start in the same pass.
+    let name = ToolName::new("wait");
+    assert!(name.is_ok());
+    let Ok(name) = name else { return };
+    let call = ToolCall::from_wire("writer", ToolFunction::new(name, serde_json::json!({})));
+    let writer = app
+        .world_mut()
+        .spawn((ToolRequest { call }, ForAgent(agent)))
+        .id();
+    app.world_mut().despawn(second);
+    app.update();
+    let started = |world: &World| world.get::<Started>(writer).is_some();
+    assert!(app.world().get::<Supersedes>(writer).is_some());
+    assert!(!started(app.world()));
+    assert!(!aside_kinds(&mut app).iter().any(|kind| kind == "rig.call"));
+    app.world_mut().despawn(first);
+    assert!(run_until(&mut app, started));
+}
+
+#[derive(Resource)]
+struct ReleasedCall(Entity);
+
+fn two_reads(configure: impl FnOnce(&mut App)) -> App {
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::tool_call("first", "look", serde_json::json!({})),
+        MockStreamEvent::tool_call("second", "peek", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let mut app = tools_app(&MemoryStore::default(), &model, |app| {
+        app.add_tool(Peek).add_tool(Wait);
+        configure(app);
+    });
+    if let Some(agent) = first_agent(&mut app) {
+        app.world_mut()
+            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    }
+    let released = World::contains_resource::<ReleasedCall>;
+    assert!(run_until(&mut app, released));
+    app
+}
+
+#[test]
+fn an_unlinked_call_reaches_gate_before_it_starts() {
+    use crate::stage::{Admitted, GateSystems};
+
+    fn combine(calls: Query<(Entity, &ToolRequest), Added<Admitted>>, mut commands: Commands) {
+        let find = |name: &str| {
+            calls
+                .iter()
+                .find(|(_, tool)| tool.call.function.name == name)
+        };
+        if let (Some((look, _)), Some((peek, _))) = (find("look"), find("peek")) {
+            commands.entity(peek).insert(SupersededBy(look));
+        }
+    }
+
+    // Unlike releasing a hold after approval, this exposes a call Gate never saw.
+    fn unlink(links: Query<Entity, With<SupersededBy>>, mut commands: Commands) {
+        for entity in &links {
+            commands.entity(entity).remove::<SupersededBy>();
+            commands.insert_resource(ReleasedCall(entity));
+        }
+    }
+
+    let mut app = two_reads(|app| {
+        app.add_systems(AgentPass, combine.in_set(PrepareSystems::Edit))
+            .add_systems(AgentPass, unlink.in_set(GateSystems::After));
+    });
+    let peek = app.world().resource::<ReleasedCall>().0;
+    let started = |world: &World| world.get::<Started>(peek).is_some();
+    assert!(run_until(&mut app, started));
+    let gated = &app.world().resource::<Gated>().0;
+    assert!(gated.iter().any(|(name, _)| name == "peek"), "{gated:?}");
+}
+
+#[test]
+fn a_plugin_releasing_its_wait_cannot_overtake_an_earlier_read() {
+    use crate::stage::{Admitted, GateSystems, Waiting};
+
+    #[derive(Resource)]
+    struct ReadHold(Entity);
+
+    fn replace(
+        reads: Query<(Entity, &ToolRequest, &ForAgent), (ReadyToStart, Added<Admitted>)>,
+        mut commands: Commands,
+    ) {
+        for (entity, request, &ForAgent(agent)) in &reads {
+            if request.call.function.name.as_str() == "look" {
+                let hold = commands.spawn(HoldOf(entity)).id();
+                commands.insert_resource(ReadHold(hold));
+            } else if let Ok(name) = ToolName::new("wait") {
+                let mut writer = request.clone();
+                writer.call.function.name = name;
+                commands
+                    .spawn((writer, ForAgent(agent), Waiting))
+                    .add_related::<SupersededBy>(&[entity]);
+            }
+        }
+    }
+
+    // A later pass admits the writer. The link stays; only the plugin's wait goes.
+    fn release(
+        writers: Query<Entity, (Added<Admitted>, With<Supersedes>, With<Waiting>)>,
+        mut commands: Commands,
+    ) {
+        for writer in &writers {
+            commands.insert_resource(ReleasedCall(writer));
+            commands.entity(writer).remove::<Waiting>();
+        }
+    }
+
+    let mut app = two_reads(|app| {
+        app.add_systems(AgentPass, replace.in_set(Stage::Gate))
+            .add_systems(AgentPass, release.in_set(GateSystems::After));
+    });
+    let writer = app.world().resource::<ReleasedCall>().0;
+    let hold = app.world().resource::<ReadHold>().0;
+    let started = |world: &World| world.get::<Started>(writer).is_some();
+    assert!(!started(app.world()));
+    app.world_mut().despawn(hold);
+    assert!(run_until(&mut app, started));
+}
+
+#[test]
+fn releasing_a_plugin_wait_after_gate_is_not_an_approval() {
+    use crate::stage::{Admitted, GateSystems, Waiting};
+
+    fn hide(calls: Query<(Entity, &ToolRequest), Added<Admitted>>, mut commands: Commands) {
+        for (entity, request) in &calls {
+            if request.call.function.name.as_str() == "peek" {
+                commands.entity(entity).insert(Waiting);
+            }
+        }
+    }
+
+    fn release(hidden: Query<Entity, With<Waiting>>, mut commands: Commands) {
+        for entity in &hidden {
+            commands.entity(entity).remove::<Waiting>();
+            commands.insert_resource(ReleasedCall(entity));
+        }
+    }
+
+    let mut app = two_reads(|app| {
+        app.add_systems(AgentPass, hide.in_set(PrepareSystems::Edit))
+            .add_systems(AgentPass, release.in_set(GateSystems::After));
+    });
+    let peek = app.world().resource::<ReleasedCall>().0;
+    let started = |world: &World| world.get::<Started>(peek).is_some();
+    assert!(run_until(&mut app, started));
+    let gated = &app.world().resource::<Gated>().0;
+    assert!(gated.iter().any(|(name, _)| name == "peek"), "{gated:?}");
+}
+
+#[test]
+fn a_failed_turn_retires_its_detached_writer_before_ending() {
+    use crate::stage::Admitted;
+    use crate::tools::UnavailableCalls;
+
+    #[derive(Resource)]
+    struct Writer(Entity);
+
+    fn replace(
+        calls: Query<(Entity, &ToolRequest, &ForAgent), (Added<Admitted>, With<CallOf>)>,
+        mut commands: Commands,
+    ) {
+        for (entity, request, &ForAgent(agent)) in &calls {
+            if request.call.function.name.as_str() == "look"
+                && let Ok(name) = ToolName::new("wait")
+            {
+                let mut writer = request.clone();
+                writer.call.function.name = name;
+                let id = commands.spawn((writer, ForAgent(agent))).id();
+                commands.entity(entity).insert(SupersededBy(id));
+                commands.insert_resource(Writer(id));
+            }
+        }
+    }
+
+    // The missing tool fails the turn before the replacement is admitted.
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::tool_call("first", "missing", serde_json::json!({})),
+        MockStreamEvent::tool_call("second", "look", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let mut app = tools_app(&MemoryStore::default(), &model, |app| {
+        app.add_tool(Wait)
+            .insert_resource(UnavailableCalls(std::num::NonZeroU32::MIN))
+            .add_systems(AgentPass, replace.in_set(PrepareSystems::Edit));
+    });
+    if let Some(agent) = first_agent(&mut app) {
+        app.world_mut()
+            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    }
+    assert!(run_until(&mut app, |world| matches!(
+        world.resource::<Ended>().0.as_slice(),
+        [TurnOutcome::Failed(_)]
+    )));
+    let writer = app.world().resource::<Writer>().0;
+    assert!(app.world().get::<Started>(writer).is_none());
+    assert!(app.world().get::<Settled>(writer).is_some());
+}
+
+/// Restarts from just the log visible to the writer when it was invoked.
+fn check_writer_restart(asked: &[(&str, &str)], resume: bool, configure: impl FnOnce(&mut App)) {
+    use crate::stage::Admitted;
+    use crate::tools::{InReply, ToolCalled, ToolOptions};
+
+    let mut events: Vec<_> = asked
+        .iter()
+        .map(|&(id, name)| MockStreamEvent::tool_call(id, name, serde_json::json!({})))
+        .collect();
+    events.push(MockStreamEvent::final_response_with_default_usage());
+    let model = Model::from_stream_turns([events]);
+    let cut = MemoryStore::default();
+    let snapshot = cut.clone();
+    let write = move |called: On<ToolCalled<Value>>, store: Res<SessionStore>| {
+        assert_eq!(called.tool_call.id, CallId::from_wire("writer"));
+        let id = &called.agent_id.0;
+        let log = store.0.read_log(id);
+        assert!(log.is_ok_and(|bytes| snapshot.append_log(id, 0, &bytes).is_ok()));
+    };
+    let mut live = tools_app(&MemoryStore::default(), &model, |app| {
+        let options = ToolOptions {
+            footprint: Some(Touches::Writes(Scope::Anything)),
+        };
+        app.add_tool(Peek)
+            .add_open_tool("wait", "Write and wait.", options, write);
+        configure(app);
+    });
+    if let Some(agent) = first_agent(&mut live) {
+        live.world_mut()
+            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    }
+    let invoked = |_: &World| cut.logs().is_ok_and(|logs| !logs.is_empty());
+    assert!(run_until(&mut live, invoked));
+    drop(live);
+
+    #[derive(Resource, Default)]
+    struct Resumed(Vec<(CallRef, CallId)>);
+
+    let note = |calls: Query<(&InReply, &ToolRequest, Option<&Interrupted>), Added<Admitted>>,
+                mut resumed: ResMut<Resumed>| {
+        for (at, request, interrupted) in &calls {
+            assert!(matches!(interrupted, Some(Interrupted::Started)));
+            resumed.0.push((at.at(), request.call.id.clone()));
+        }
+    };
+    let session = rig_memory::Session::read(&cut).ok();
+    let marked: Vec<_> = session
+        .iter()
+        .flat_map(|s| &s.agents)
+        .flat_map(|agent| super::marks(&agent.conversation))
+        .filter_map(|(_, mark)| match mark {
+            super::CallMark::Started { at: Some(at), call } => Some((at, call)),
+            _ => None,
+        })
+        .collect();
+    let (mut app, said, _) = restart_after(cut, |app| {
+        app.add_tool(Peek)
+            .init_resource::<Resumed>()
+            .add_systems(AgentPass, note.in_set(Stage::Prepare));
+        if resume {
+            app.add_systems(AgentPass, carry_on.in_set(Stage::Gate));
+        }
+    });
+    assert!(app.world().resource::<Gated>().0.is_empty());
+    let ended = app.world().resource::<Ended>().0.as_slice();
+    assert!(matches!(
+        (resume, ended),
+        (true, [TurnOutcome::Answered(_)]) | (false, [TurnOutcome::Stopped(_)])
+    ));
+    let mut resumed = app.world_mut().resource_mut::<Resumed>();
+    resumed.0.sort_by_key(|(at, _)| *at);
+    assert_eq!(resumed.0, marked);
+    assert_eq!(marked.len(), asked.len());
+    for (index, ((at, id), &(expected, _))) in marked.iter().zip(asked).enumerate() {
+        assert_eq!(usize::try_from(at.index).ok(), Some(index));
+        assert_eq!(id, &CallId::from_wire(expected));
+    }
+    assert_eq!(said.matches(&interrupted()).count(), asked.len(), "{said}");
+}
+
+#[test]
+fn one_writer_replacing_two_reads_marks_both_original_calls_before_dispatch() {
+    fn replace(
+        calls: Query<(Entity, &CallOf, &ForAgent), (ReadyToStart, With<ToolRequest>)>,
+        mut commands: Commands,
+    ) {
+        let mut calls = calls.iter();
+        let (Some((a, &CallOf(turn), &ForAgent(agent))), Some((b, ..))) =
+            (calls.next(), calls.next())
+        else {
+            return;
+        };
+        let Ok(name) = ToolName::new("wait") else {
+            return;
+        };
+        let call = ToolCall::from_wire("writer", ToolFunction::new(name, serde_json::json!({})));
+        commands
+            .spawn((ToolRequest { call }, CallOf(turn), ForAgent(agent)))
+            .add_related::<SupersededBy>(&[a, b]);
+    }
+    for resume in [false, true] {
+        check_writer_restart(&[("first", "look"), ("second", "peek")], resume, |app| {
+            app.add_systems(AgentPass, replace.in_set(Stage::Gate));
+        });
+    }
+}
+
+#[test]
+fn a_writer_renamed_in_prepare_marks_the_original_call_before_dispatch() {
+    fn rename(mut calls: Query<&mut ToolRequest, Added<crate::stage::Admitted>>) {
+        for mut request in &mut calls {
+            request.call.id = CallId::from_wire("writer");
+        }
+    }
+    check_writer_restart(&[("original", "wait")], false, |app| {
+        app.add_systems(AgentPass, rename.in_set(PrepareSystems::Edit));
+    });
+}
+
 /// Keeps every message a turn did not send in the inbox.
 fn keep_unsent(unsent: Query<Entity, Added<Unsent>>, mut commands: Commands) {
     for message in &unsent {

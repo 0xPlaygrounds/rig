@@ -1927,6 +1927,18 @@ async fn a_waiting_directory_write_reserves_the_whole_directory() {
     }
 }
 
+/// One settlement can release more siblings than fit in the next wave.
+#[tokio::test]
+async fn a_directory_write_wakes_every_child_in_proposal_order() {
+    let log = touch_log(&["/work", "/work/a", "/work/b", "/work/c", "/work/d"], true).await;
+    let starts: Vec<_> = log
+        .iter()
+        .filter_map(|line| line.strip_prefix("start "))
+        .collect();
+    assert_eq!(starts, ["1", "2", "3", "4", "5"]);
+    assert!(log.starts_with(&["start 1", "end 1", "start 2", "start 3"].map(String::from)));
+}
+
 /// With ordering off, as by default, calls on one file run side by side as
 /// before.
 #[tokio::test]
@@ -6046,4 +6058,64 @@ async fn streaming_output_tool_feedback_retry_emits_retried_and_recovers() {
         json!({"answer": "revised"})
     );
     assert_eq!(response.completion_calls.len(), 2);
+}
+
+#[tokio::test]
+async fn turn_hook_sees_the_streamed_document_without_observing_dispatch() {
+    #[derive(Clone, Default)]
+    struct TurnOnly(Arc<Mutex<Vec<serde_json::Value>>>);
+
+    impl AgentHook for TurnOnly {
+        fn observes(&self, _: crate::agent::StepEventKind) -> bool {
+            false
+        }
+
+        async fn on_model_turn_finished(
+            &self,
+            _: &HookContext,
+            event: ModelTurnFinished<'_>,
+        ) -> HookAction<RetryRequest> {
+            self.0.lock().expect("turns").push(event.raw.clone());
+            HookAction::Continue
+        }
+    }
+
+    let hook = TurnOnly::default();
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::text("ok"),
+        stream_final_with_id("receipt"),
+    ]]);
+    let response = drive_to_final_response(
+        AgentBuilder::new(model)
+            .add_hook(hook.clone())
+            .build()
+            .prompt("go")
+            .stream(),
+    )
+    .await;
+    let call = response.completion_calls.first().expect("billed turn");
+    assert!(!call.raw.is_null());
+    assert_eq!(
+        hook.0.lock().expect("turns").as_slice(),
+        std::slice::from_ref(&call.raw)
+    );
+}
+
+#[tokio::test]
+async fn an_ignored_call_leaves_an_empty_turn_for_the_retry_hook() {
+    let model = Model::from_turns([
+        MockTurn::tool_call("hidden", "missing", json!({})),
+        MockTurn::text("accepted"),
+    ]);
+    let response = AgentBuilder::new(model)
+        .add_hook(BoundedResponseRetry::new("", 1, TestRetryMode::Repeat))
+        .build()
+        .prompt("question")
+        .unhandled_invalid_tool_call(crate::run::UnhandledInvalidToolCall::Ignore)
+        .max_turns(2)
+        .run()
+        .await
+        .expect("retry the empty accepted turn");
+    assert_eq!(response.requests(), 2);
+    assert_eq!(response.output(), "accepted");
 }

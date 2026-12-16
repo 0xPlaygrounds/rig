@@ -20,11 +20,11 @@ where
             .poll_turn(cx, self.1.get_or_insert_with(Instant::now))
     }
 
-    fn take(&mut self, usage: bool) -> Option<Taken<Op::Event>> {
+    fn take(&mut self, how: Disposition) -> Option<Taken<Op::Event>> {
         self.0
             .machine
             .state
-            .take_next(usage, || self.0.tx.events.pop_front())
+            .take_next(how, || self.0.tx.events.pop_front())
     }
 
     fn state(&self) -> &State<Op> {
@@ -97,7 +97,7 @@ fn items_behind_an_error_are_dropped_with_it() {
     let mut stream =
         Streamed::<Completion>::new(Box::new((reading, None)), tracing::Span::none(), "test");
     assert!(matches!(stream.next().now_or_never(), Some(Some(Err(_)))));
-    assert!(stream.reading.take(false).is_none());
+    assert!(stream.reading.take(Disposition::Observe).is_none());
 }
 
 /// A turn can fail after writing both usage and items, including an earlier error.
@@ -125,8 +125,8 @@ impl Reading<Completion> for LastTurn {
         Poll::Ready(Err(ProviderError::from_provider_body("tail")))
     }
 
-    fn take(&mut self, usage: bool) -> Option<Taken<StreamEvent>> {
-        self.state.take_next(usage, || self.items.pop_front())
+    fn take(&mut self, how: Disposition) -> Option<Taken<StreamEvent>> {
+        self.state.take_next(how, || self.items.pop_front())
     }
 
     fn state(&self) -> &State<Completion> {
@@ -156,7 +156,7 @@ fn a_failed_turn_drains_before_exposing_the_first_error() {
         let mut stream = Streamed::new(Box::new(reading), tracing::Span::none(), "test");
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
-            stream.poll_taken(&mut cx, true),
+            stream.poll_taken(&mut cx, Disposition::Forward),
             Poll::Ready(Some(Taken::Usage(usage))) if usage.input_tokens == Some(7)
         ));
         assert!(stream.partial().choice.is_empty());
@@ -282,20 +282,28 @@ fn forwarding_after_drain_still_has_the_unforwarded_usage_and_origin_response() 
         origin.clone(),
         serde_json::json!({"final": true}),
     ));
+    let draft = Item::Event(StreamEvent::End {
+        part: Part::new(0),
+        content: crate::message::AssistantContent::text("draft"),
+    });
     let events = futures::stream::iter([
         Ok(Relayed::Usage(usage)),
+        Ok(Relayed::Item(draft.clone())),
         Ok(Relayed::Done(response.clone())),
     ]);
     let mut stream = Streamed::relay("local", Box::pin(events));
+    assert!(matches!(stream.next().now_or_never(), Some(Some(Ok(item))) if item == draft));
+    assert_eq!(stream.partial().text(), "draft");
     assert!(matches!(stream.next().now_or_never(), Some(None)));
+    assert_eq!(&stream.partial(), response.as_ref());
     let mut relay = stream.into_relay();
-    for frame in [
-        Relayed::Origin(origin),
-        Relayed::Usage(usage),
-        Relayed::Done(response),
-    ] {
+    for frame in [Relayed::Origin(origin), Relayed::Usage(usage)] {
         assert_eq!(relay.next().now_or_never(), Some(Some(Ok(frame))));
     }
+    assert!(matches!(
+        relay.next().now_or_never(),
+        Some(Some(Ok(Relayed::Done(done)))) if Arc::ptr_eq(&done, &response)
+    ));
     assert_eq!(relay.next().now_or_never(), Some(None));
 }
 

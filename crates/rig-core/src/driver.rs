@@ -741,12 +741,13 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
     /// Step with `frames` already in hand, then with the link's end, up to
     /// the step that ends the reply, and fold it as a stream does. `raw` is the reply's whole document
     /// as a transport reports it; `Null` lets the reassembler's stand.
-    pub(crate) fn decode(
+    fn feed(
         mut self,
         frames: impl IntoIterator<Item = F>,
         provider: &str,
         raw: serde_json::Value,
-    ) -> Decoded<Op> {
+        record: Option<&mut Vec<Result<Item<Op::Event>, ProviderError>>>,
+    ) -> Result<Op::Response, ProviderError> {
         let mut out = Tx::default();
         let inputs = frames.into_iter().map(|frame| Input::Frame(Sole, frame));
         let mut inputs = inputs.chain([Input::Closed(None)]);
@@ -754,7 +755,28 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
             Ok(ControlFlow::Continue(())) => None,
             ended => Some(ended.map(drop)),
         });
-        settle(self.state, out.events, fed.unwrap_or(Ok(())), provider, raw)
+        if !raw.is_null() {
+            self.state.set_whole(raw);
+        }
+        settle(
+            self.state,
+            out.events,
+            fed.unwrap_or(Ok(())),
+            provider,
+            record,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn decode(
+        self,
+        frames: impl IntoIterator<Item = F>,
+        provider: &str,
+        raw: serde_json::Value,
+    ) -> Decoded<Op> {
+        let mut items = Vec::new();
+        let outcome = self.feed(frames, provider, raw, Some(&mut items));
+        Decoded { items, outcome }
     }
 }
 
@@ -861,10 +883,9 @@ pub(crate) const LONGEST_TIMER: Duration = Duration::from_millis(2_147_483_647);
 
 /// A reply decoded from frames already in hand: its items, then its
 /// response or the error that ended it.
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) struct Decoded<Op: Operation> {
-    /// Read only by relays and tests; a websocket session needs the outcome.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) items: Vec<Result<crate::streaming::Item<Op::Event>, ProviderError>>,
+    pub(crate) items: Vec<Result<Item<Op::Event>, ProviderError>>,
     pub(crate) outcome: Result<Op::Response, ProviderError>,
 }
 
@@ -882,38 +903,21 @@ pub(crate) fn triage<E, T>(
     Ok((view(item), frame))
 }
 
-/// Fold a fed reply as a stream does: its items, then its response, or the
-/// error that ended it. `raw` stands unless it is null, when the decoder's
-/// record does.
+/// Fold a fed reply, optionally recording its items and terminal failure.
 pub(crate) fn settle<Op: Operation>(
     mut state: State<Op>,
     mut emitted: VecDeque<Result<Item<Op::Event>, ProviderError>>,
     fed: Result<(), ProviderError>,
     provider: &str,
-    raw: serde_json::Value,
-) -> Decoded<Op> {
-    if !raw.is_null() {
-        state.set_whole(raw);
-    }
-    #[cfg(any(test, feature = "test-utils"))]
-    let mut items = Vec::new();
-    let drained = state.drain(&mut emitted, |item| {
-        #[cfg(any(test, feature = "test-utils"))]
-        items.push(Ok(item));
-        #[cfg(not(any(test, feature = "test-utils")))]
-        drop(item);
-    });
+    mut record: Option<&mut Vec<Result<Item<Op::Event>, ProviderError>>>,
+) -> Result<Op::Response, ProviderError> {
+    let drained = state.drain(&mut emitted, record.as_deref_mut());
     let drained = drained.and_then(|()| fed.map_err(|error| state.stamp(error)));
     let outcome = state.conclude(provider, drained);
-    #[cfg(any(test, feature = "test-utils"))]
-    if let Err(error) = &outcome {
+    if let (Some(items), Err(error)) = (record, &outcome) {
         items.push(Err(error.clone()));
     }
-    Decoded {
-        #[cfg(any(test, feature = "test-utils"))]
-        items,
-        outcome,
-    }
+    outcome
 }
 
 /// [`decode_reply`](crate::wire::decode_reply), with `raw` the reply's
@@ -928,9 +932,8 @@ pub(crate) fn decode_reply<W: Wire>(
 ) -> Result<<W::Op as Operation>::Response, ProviderError> {
     let describe = wire.describe();
     let fold = <W::Op as Operation>::fold(request, &mut Call::new(&describe, mode));
-    Reply::new(fold, wire.decoder(), Some(wire.reassembler()))
-        .decode(frames, describe.name, raw)
-        .outcome
+    let reply = Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
+    reply.feed(frames, describe.name, raw, None)
 }
 
 /// A completion reply decoded from frames already in hand, as a handler
@@ -1075,7 +1078,19 @@ pub(crate) fn decode_with<Op: Operation>(
 ) -> Decoded<Op> {
     let (mut state, mut items) = (State::new(fold), VecDeque::new());
     let fed = run(Replying(&mut state, &mut items));
-    settle(state, items, fed, provider, serde_json::Value::Null)
+    recorded(state, items, fed, provider)
+}
+
+#[cfg(test)]
+fn recorded<Op: Operation>(
+    state: State<Op>,
+    emitted: VecDeque<Result<Item<Op::Event>, ProviderError>>,
+    fed: Result<(), ProviderError>,
+    provider: &str,
+) -> Decoded<Op> {
+    let mut items = Vec::new();
+    let outcome = settle(state, emitted, fed, provider, Some(&mut items));
+    Decoded { items, outcome }
 }
 
 /// Read pages until one names no cursor, names the cursor it was asked

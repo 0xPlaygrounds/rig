@@ -30,7 +30,7 @@ use crate::message::{
 use crate::provider_response::reported;
 use crate::streaming::{Item, Part, PartKind, StreamEvent};
 use crate::telemetry::{GenAiOperation, SpanCombinator};
-use crate::wire::reply::Note;
+use crate::wire::reply::{Disposition, Note};
 use crate::wire::{
     Assembled, Call, Descriptor, Emit, Fold, Mode, Operation, Out, Reply, State, WireCitation,
 };
@@ -215,19 +215,31 @@ impl Operation for Completion {
 }
 
 impl crate::wire::reply::Closing<Completion> for Assembled {
+    fn take(
+        fold: &mut ReplyFold,
+        how: Disposition,
+        event: StreamEvent,
+    ) -> Result<Option<StreamEvent>, ProviderError> {
+        match how {
+            Disposition::Observe => fold.absorb(&event)?,
+            Disposition::Forward => fold.retain_end(&event),
+            Disposition::Consume => {
+                if let StreamEvent::End { part, content } = event {
+                    fold.delivery.end(part.index(), content);
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(event))
+    }
+
     fn close(
         state: &mut State<Completion>,
         items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
     ) {
-        let State {
-            fold, end, notes, ..
-        } = state;
-        notes.extend(end.as_ref().and_then(|end| fold.unknown_finish(end)));
-        let cut = end
-            .as_ref()
-            .and_then(|end| end.reason.as_ref())
-            .is_some_and(crate::completion::FinishReason::truncated_output);
-        fold.close_open(items, notes, cut);
+        if let Some(end) = &state.end {
+            state.fold.close_open(items, &mut state.notes, end);
+        }
     }
 }
 
@@ -305,8 +317,8 @@ pub struct ReplyFold {
     /// [`Out::edit`] may still amend until the reply ends.
     ended: HashMap<usize, usize>,
     next_part: u32,
-    /// Ends written, excluding drafts suppressed at close.
-    emitted: usize,
+    /// Reserved positions closed without emitting any event.
+    silent: usize,
     call_ids: HashSet<CallId>,
     /// Where the ids rig issues for this reply's calls come from.
     ids: CallIds,
@@ -544,7 +556,7 @@ impl ReplyFold {
             held: Vec::new(),
             ended: HashMap::new(),
             next_part: 0,
-            emitted: 0,
+            silent: 0,
             call_ids: HashSet::new(),
             ids: CallIds::random(),
             wire: false,
@@ -574,6 +586,13 @@ impl ReplyFold {
     /// Who the reply is from, as the relay or the writer's owner states it.
     pub(crate) fn set_origin(&mut self, origin: Origin) {
         self.origin = origin;
+    }
+
+    /// Release observations superseded by a relay's answer or a consuming handoff.
+    pub(crate) fn discard_delivery(&mut self) {
+        if !self.delivery.choice.is_empty() || !self.delivery.open_text.is_empty() {
+            self.delivery = Delivery::new();
+        }
     }
 
     /// Price the requested model, or the `reported` one if none was requested.
@@ -669,32 +688,32 @@ impl ReplyFold {
         items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         notes: &mut Vec<Note>,
         index: usize,
-        fragment: &str,
+        fragment: impl AsRef<str> + Into<String>,
     ) -> Result<(), ProviderError> {
-        if fragment.is_empty() {
+        if fragment.as_ref().is_empty() {
             return Ok(());
         }
         let draft = self.draft(index)?;
         let part = draft.part;
         let event = match &mut draft.body {
             Body::Text(body, _) => {
-                body.push_str(fragment);
-                let text = fragment.to_owned();
+                body.push_str(fragment.as_ref());
+                let text = fragment.into();
                 StreamEvent::Text { part, text }
             }
             Body::Reasoning(body) => {
-                body.text.push_str(fragment);
-                let text = fragment.to_owned();
+                body.text.push_str(fragment.as_ref());
+                let text = fragment.into();
                 StreamEvent::Reasoning { part, text }
             }
             Body::Call(call) => {
-                call.push(fragment, notes);
+                call.push(fragment.as_ref(), notes);
                 stream_call(items, draft);
                 return Ok(());
             }
             Body::Image(image) => {
                 if let crate::message::DocumentSourceKind::Base64(data) = &mut image.data {
-                    data.push_str(fragment);
+                    data.push_str(fragment.as_ref());
                     return Ok(());
                 }
                 return Err(ProviderError::Response(format!(
@@ -782,6 +801,8 @@ impl ReplyFold {
             item,
             body,
         } = draft;
+        // Text restated to empty can leave a visible prefix without an end.
+        let mut suppress = || self.silent += usize::from(!started);
         let item = match (closing, &body) {
             (Closing::Complete, _) | (_, Body::Opaque { .. }) => item,
             _ => {
@@ -793,7 +814,7 @@ impl ReplyFold {
         let content = match body {
             Body::Text(text, citations) => {
                 if text.is_empty() && item.is_null() {
-                    return;
+                    return suppress();
                 }
                 // Resolved at close: a provider may cite a text before its
                 // last fragment arrives.
@@ -807,7 +828,7 @@ impl ReplyFold {
             }
             Body::Reasoning(reasoning) => {
                 if reasoning.text.is_empty() && !reasoning.redacted && item.is_null() {
-                    return;
+                    return suppress();
                 }
                 self.with_item(AssistantContent::Reasoning(reasoning), item)
             }
@@ -824,7 +845,7 @@ impl ReplyFold {
                         "the provider closed a tool call without a name; nothing can answer it",
                         index,
                     ));
-                    return;
+                    return suppress();
                 };
                 let (id, item) = self.distinct_call_id(notes, id, item);
                 if closing == Closing::Unfinished {
@@ -847,7 +868,6 @@ impl ReplyFold {
             start(items, part, PartKind::of(&content), None);
         }
         emit(items, StreamEvent::End { part, content });
-        self.emitted += 1;
     }
 
     /// `block` holding `item` as its native, with where it keeps its blob,
@@ -912,7 +932,7 @@ impl ReplyFold {
         items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         notes: &mut Vec<Note>,
         block: Block,
-        fragment: &str,
+        fragment: impl AsRef<str> + Into<String>,
     ) -> Result<usize, ProviderError> {
         let index = if let Some(index) = self.run
             && let Some(draft) = self.open.get(&index)
@@ -963,7 +983,6 @@ impl ReplyFold {
         for event in StreamEvent::whole_owned(part, content) {
             emit(items, event);
         }
-        self.emitted += 1;
         Ok(())
     }
 
@@ -972,15 +991,26 @@ impl ReplyFold {
     /// boundary-less wire was streaming is complete; any other item was
     /// never stated complete, so its block has no native. Calls keep what
     /// their arguments state. A call still open is unfinished; a held call
-    /// is unfinished only when the reply was `cut` (its finish truncated
+    /// is unfinished only when the reply was cut (its finish truncated
     /// the output), since a finish that did not cut it leaves it a call
     /// the provider sent as it is.
     pub(crate) fn close_open(
         &mut self,
         items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         notes: &mut Vec<Note>,
-        cut: bool,
+        end: &Finish,
     ) {
+        if let Some(FinishReason::Other(reason)) = &end.reason {
+            notes.push(Note::UnknownFinish(
+                self.origin.provider.clone(),
+                reason.clone(),
+                self.accept_unknown_finish,
+            ));
+        }
+        let cut = end
+            .reason
+            .as_ref()
+            .is_some_and(FinishReason::truncated_output);
         let mut closing = std::mem::take(&mut self.held);
         let run = self.run.take();
         for (index, draft) in std::mem::take(&mut self.open) {
@@ -1001,17 +1031,11 @@ impl ReplyFold {
         }
     }
 
-    /// What the log is told of an end whose finish reason rig does not know.
-    pub(crate) fn unknown_finish(&self, end: &Finish) -> Option<Note> {
-        let Some(FinishReason::Other(reason)) = &end.reason else {
-            return None;
-        };
-        let provider = self.origin.provider.clone();
-        Some(Note::UnknownFinish(
-            provider,
-            reason.clone(),
-            self.accept_unknown_finish,
-        ))
+    /// A writer also sending the event needs only its finalized block.
+    pub(crate) fn retain_end(&mut self, event: &StreamEvent) {
+        if let StreamEvent::End { part, content } = event {
+            self.delivery.end(part.index(), content.clone());
+        }
     }
 
     /// Who the reply is from.
@@ -1035,8 +1059,8 @@ impl ReplyFold {
         // A missing partner makes the entire unfinished turn canonical.
         let cut = if end.is_none()
             || !self.open.is_empty()
-            || self.delivery.choice.len() < self.emitted
-            || self.delivery.choice.iter().any(Option::is_none)
+            || self.delivery.choice.iter().flatten().count() + self.silent
+                != self.next_part as usize
         {
             0
         } else {
@@ -1207,20 +1231,25 @@ impl<T: Borrow<AssistantContent>> Delivery<T> {
         }
     }
 
+    fn reserve_part(&mut self, index: usize) {
+        if self.choice.len() <= index {
+            self.choice.resize_with(index + 1, || None);
+        }
+    }
+
+    fn end(&mut self, index: usize, content: T) {
+        self.reserve_part(index);
+        if let Some(slot) = self.choice.get_mut(index) {
+            *slot = Some(content);
+        }
+        self.open_text.remove(&index);
+    }
+
     fn take<'a>(&mut self, event: &'a StreamEvent, keep: impl FnOnce(&'a AssistantContent) -> T) {
         let index = event.part().index();
         match event {
-            StreamEvent::Start { .. } | StreamEvent::End { .. } => {
-                if self.choice.len() <= index {
-                    self.choice.resize_with(index + 1, || None);
-                }
-                if let StreamEvent::End { content, .. } = event {
-                    if let Some(slot) = self.choice.get_mut(index) {
-                        *slot = Some(keep(content));
-                    }
-                    self.open_text.remove(&index);
-                }
-            }
+            StreamEvent::Start { .. } => self.reserve_part(index),
+            StreamEvent::End { content, .. } => self.end(index, keep(content)),
             StreamEvent::Text { text, .. } | StreamEvent::Reasoning { text, .. } => {
                 let kind = event.kind();
                 let (open, body) = self.open_text.entry(index).or_insert((kind, String::new()));

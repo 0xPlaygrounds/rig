@@ -128,6 +128,32 @@ async fn a_recorded_run_replays_forks_and_refuses_from_its_files()
     check_eq!(replay(&observed, &original, 2).await?, Verdict::Identical);
     check!(observer.0.load(Ordering::SeqCst) > 0, "the observer ran");
 
+    // The last checkpoint has already accepted the answer. The stepper and
+    // streamed replay must agree without another dispatch to supply the text.
+    let mut terminal = load(&original, 4)?;
+    check_eq!(terminal.checkpoint.at, terminal.log.records.len());
+    check!(terminal.tail.records.is_empty());
+    let last = terminal.log.records.last().ok_or("missing last request")?;
+    let Ok(Answered::Completion(reply)) = &last.outcome else {
+        return Err("expected the final model reply".into());
+    };
+    let AgentRunStep::Done(done) = terminal.checkpoint.state.next_step()? else {
+        return Err("the final checkpoint still requested work".into());
+    };
+    check_eq!(done.content, reply.choice);
+    check_eq!(done.usage.total_tokens, Some(100));
+    check_eq!(
+        ending,
+        Ending::Answer {
+            output: done.output(),
+            usage: done.usage,
+        }
+    );
+    let dispatches = observer.0.load(Ordering::SeqCst);
+    let verdict = replay(&observed, &original, 4).await?;
+    check_eq!(observer.0.load(Ordering::SeqCst), dispatches);
+    check_eq!(verdict, Verdict::Identical, "{verdict}");
+
     // Fork from turn 2 against another model: new turns, a new directory,
     // the original untouched.
     let before = files(&original)?;
