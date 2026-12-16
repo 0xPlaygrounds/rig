@@ -35,39 +35,42 @@ serde = 'serde = { version = "=1.0.229", features = ["derive", "rc"] }\n'
 futures = 'futures = "=0.3.34"\n'
 json = 'serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }\n'
 
+checks = f'''[dev-dependencies]
+rig-core = {{ path = "{core}", default-features = false, features = ["test-utils"] }}
+http = "1"
+tokio = {{ version = "1", features = ["rt", "time"] }}
+'''
 
-def app(arm, generation):
-    files = src / arm / generation
-    dependencies = json
-    if arm in ('stable', 'core') or generation in ('intake', 'joint'):
-        dependencies += futures + serde
+for arm in ['stable', 'core', 'turn', 'lens']:
+    files = src / arm / 'joint'
+    dependencies = json + futures + serde
     if arm == 'stable':
         dependencies += f'rig-agent = {{ path = "{agent}", default-features = false }}\n'
     elif arm in ('lens', 'turn'):
-        version = 'next' if generation == 'intake' else generation
-        key = f'kernel-{arm}-{version}'
-        if generation == version:
-            crate(key, 'kernel', files / 'kernel.rs.in', futures + serde + (json if version == 'joint' else ''))
+        key = f'kernel-{arm}-joint'
+        crate(key, 'kernel', files / 'kernel.rs.in', dependencies)
         dependencies += f'kernel = {{ path = "../{key}", package = "{key}" }}\n'
-    dependencies += f'''[dev-dependencies]
-rig-core = {{ path = "{core}", default-features = false, features = ["test-utils"] }}
-futures = "=0.3.34"
-http = "1"
-tokio = {{ version = "1", features = ["rt", "time"] }}'''
-    package = crate(f'news-{arm}-{generation}', 'news', files / 'news.rs.in', dependencies)
-    probes = ['review', 'footprint', 'queue-oracle', 'resources']
-    shutil.copyfile(files / 'queue.rs.in', package / 'src/queue.rs')
-    if generation in ('intake', 'joint'):
-        shutil.copyfile(files / 'intake.rs.in', package / 'src/intake.rs')
-        probes.append('intake-oracle')
+    visitor = crate(f'booth-{arm}', 'booth', src / arm / 'booth.rs.in', dependencies + checks)
+    (visitor / 'tests').mkdir()
+    shutil.copyfile(src / 'booth-oracle.rs.in', visitor / 'tests/booth.rs')
+    package = crate(f'news-{arm}-joint', 'news', files / 'news.rs.in', dependencies + checks)
+    for component in ['queue', 'intake']:
+        shutil.copyfile(files / f'{component}.rs.in', package / f'src/{component}.rs')
     (package / 'tests').mkdir()
-    (package / 'tests/review.rs').write_text('\n'.join(
-        (src / f'{probe}.rs.in').read_text() for probe in probes))
-
-
-for arm in ['stable', 'core', 'turn', 'lens']:
-    app(arm, 'next')
-    app(arm, 'intake')
-    app(arm, 'joint')
-app('stable', 'early')
-(work / 'Cargo.toml').write_text('[workspace]\nresolver = "3"\nmembers = ["news-*", "kernel-*"]\n')
+    reference = '\n'.join((src / f'{probe}.rs.in').read_text()
+                          for probe in ['review', 'footprint', 'queue-oracle', 'intake-oracle'])
+    (package / 'tests/review.rs').write_text(reference)
+    # A broken second customer must not prevent measuring the first.
+    pair = work / f'joined-{arm}'
+    (pair / 'tests').mkdir(parents=True)
+    (pair / 'Cargo.toml').write_text(f'''[package]
+name = "joined-{arm}"
+version = "0.0.0"
+edition = "2024"
+publish = false
+{checks}news = {{ path = "../news-{arm}-joint", package = "news-{arm}-joint" }}
+booth = {{ path = "../booth-{arm}", package = "booth-{arm}" }}
+{futures}{json}''')
+    (pair / 'tests/joined.rs').write_text(reference + '\nmod archive {\n' +
+                                         (src / 'booth-oracle.rs.in').read_text() + '\n}\n')
+(work / 'Cargo.toml').write_text('[workspace]\nresolver = "3"\nmembers = ["news-*", "booth-*", "kernel-*", "joined-*"]\n')

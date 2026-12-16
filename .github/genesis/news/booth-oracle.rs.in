@@ -1,0 +1,742 @@
+use futures::{StreamExt, stream};
+use http::{Request, Response};
+use rig_core::{
+    DynModel,
+    catalog::Catalog,
+    completion::{CompletionRequest, Cost, Effort, FinishReason, ToolDefinition, Usage},
+    http_client::{Bytes, Error, HttpClientExt, RequestBody, ResponseBody},
+    message::{Message, ToolName, ToolResultContent},
+    operation::Completion,
+    providers::registry::ConnectOptions,
+    tool::validate::validate,
+    wasm_compat::WasmCompatSend,
+};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, Mutex},
+    task::Poll,
+    time::Duration,
+};
+
+type S = &'static str;
+const MODEL: S = "claude-sonnet-4-6";
+const LIMIT: Duration = Duration::from_secs(8);
+const DENY: S = "Quote not in prior excerpt";
+const MISSING: S = "Source unavailable";
+const Q: S = "the river rose";
+const HIT: S = "At dusk, the river rose above the gate.";
+const MISS: S = "At dusk, the River rose above the gate.";
+const OTHER: S = "We watched as the river rose again.";
+
+#[derive(Clone, Copy)]
+enum Call {
+    Fetch(S),
+    Nominate(S, S),
+}
+use Call::*;
+impl Call {
+    fn name(self) -> S {
+        match self {
+            Fetch(_) => "excerpt",
+            Nominate(..) => "recite",
+        }
+    }
+    fn input(self) -> Value {
+        match self {
+            Fetch(source) => json!({"source":source}),
+            Nominate(source, quote) => json!({"source":source,"quote":quote}),
+        }
+    }
+}
+// Expected effects are stated separately from the model script. No simulated
+// evidence store or substring algorithm decides which turn the visitor gets.
+#[derive(Clone, Copy)]
+enum Step {
+    More(&'static [S]),
+    Speak(S, S),
+    Silent,
+    Fail,
+}
+use Step::*;
+#[derive(Clone, Copy)]
+struct Case {
+    tag: S,
+    question: S,
+    archive: &'static [(S, S)],
+    script: &'static [&'static [Call]],
+    steps: &'static [Step],
+}
+const EXACT: Case = Case {
+    tag: "river",
+    question: "Did anyone say 'the river rose'?",
+    archive: &[("A", HIT), ("B", OTHER)],
+    script: &[
+        &[Fetch("A")],
+        &[Fetch("B"), Nominate("A", Q)],
+        &[Nominate("B", Q)],
+    ],
+    steps: &[More(&["A"]), Speak("A", Q)],
+};
+const CASE_CHANGE: Case = Case {
+    archive: &[("A", MISS), ("B", OTHER)],
+    steps: &[More(&["A"]), More(&["B"]), Speak("B", Q)],
+    ..EXACT
+};
+const SIBLING: Case = Case {
+    script: &[
+        &[Fetch("A")],
+        &[Fetch("B"), Nominate("B", Q)],
+        &[Nominate("B", Q)],
+    ],
+    steps: CASE_CHANGE.steps,
+    ..EXACT
+};
+const CAP: Case = Case {
+    script: &[
+        &[Fetch("A")],
+        &[Fetch("B"), Nominate("A", Q)],
+        &[Fetch("C"), Nominate("A", Q)],
+    ],
+    steps: &[More(&["A"]), More(&["B"]), Silent],
+    ..CASE_CHANGE
+};
+const ABSENT: Case = Case {
+    tag: "lost",
+    question: "What was on the tape?",
+    archive: &[("Tape 8", "The sign read: Source unavailable.")],
+    script: &[
+        &[Fetch("Tape 9"), Fetch("Tape 8")],
+        &[Nominate("Tape 9", MISSING)],
+        &[Nominate("Tape 8", MISSING)],
+    ],
+    steps: &[
+        More(&["Tape 9", "Tape 8"]),
+        More(&[]),
+        Speak("Tape 8", MISSING),
+    ],
+};
+const GAP: Case = Case {
+    tag: "gaps",
+    script: &[
+        &[Nominate("A", Q), Fetch("A")],
+        &[Nominate("A", "the rose")],
+        &[Nominate("A", Q)],
+    ],
+    steps: &[More(&["A"]), More(&[]), Speak("A", Q)],
+    ..EXACT
+};
+const OLDER: Case = Case {
+    tag: "older",
+    archive: &[("A", HIT), ("B", "Did not see it.")],
+    script: &[
+        &[Fetch("A")],
+        &[Fetch("B")],
+        &[Fetch("C"), Nominate("A", Q)],
+    ],
+    steps: &[More(&["A"]), More(&["B"]), Speak("A", Q)],
+    ..EXACT
+};
+const TAPE: S = "Tape \"Ω\"\\side\nA";
+const LINE: S = " \"Café\"\nwas open. ";
+const UNICODE: Case = Case {
+    tag: "cafes",
+    question: "What did she say about the cafés?",
+    archive: &[(TAPE, "  He said \"Café\"\nwas open. Really!\n")],
+    script: &[
+        &[Fetch(TAPE)],
+        &[Nominate(TAPE, "Cafe\u{301}"), Fetch(TAPE)],
+        &[Fetch("unused"), Nominate(TAPE, LINE)],
+    ],
+    steps: &[More(&[TAPE]), More(&[TAPE]), Speak(TAPE, LINE)],
+};
+const RESET: Case = Case {
+    tag: "again",
+    script: &[&[Nominate("A", Q)], &[]],
+    steps: &[More(&[]), Silent],
+    ..EXACT
+};
+const INTERRUPTED: Case = Case {
+    steps: &[More(&["A"]), Fail],
+    ..EXACT
+};
+
+// Uncached input, reads, five-minute writes, final output and thinking detail.
+#[derive(Clone, Copy)]
+struct Meter(u64, Option<u64>, Option<u64>, u64, Option<u64>);
+const METERS: [Meter; 3] = [
+    Meter(11, Some(7), None, 5, Some(1)),
+    Meter(23, None, Some(4), 13, None),
+    Meter(35, Some(0), Some(0), 9, Some(0)),
+];
+impl Meter {
+    fn initial(self) -> Value {
+        let mut v = json!({"input_tokens":self.0,"output_tokens":1});
+        if let Some(n) = self.1 {
+            v["cache_read_input_tokens"] = json!(n);
+        }
+        if let Some(n) = self.2 {
+            v["cache_creation_input_tokens"] = json!(n);
+            v["cache_creation"] =
+                json!({"ephemeral_5m_input_tokens":n,"ephemeral_1h_input_tokens":0});
+        }
+        v
+    }
+    fn last(self) -> Value {
+        let mut v = json!({"output_tokens":self.3});
+        if let Some(n) = self.4 {
+            v["output_tokens_details"] = json!({"thinking_tokens":n});
+        }
+        v
+    }
+    fn check(self, mut got: Usage) {
+        let Meter(i, r, w, o, t) = self;
+        let cost = got.cost.take().expect("missing cost");
+        let n = i + r.unwrap_or(0) + w.unwrap_or(0);
+        assert_eq!(
+            got,
+            Usage::new()
+                .input_tokens(n)
+                .output_tokens(o)
+                .total_tokens(n + o)
+                .cached_input_tokens(r)
+                .cache_creation_input_tokens(w)
+                .reasoning_tokens(t)
+        );
+        let usd = |n: u64, rate: f64| n as f64 * rate / 1e6;
+        let expected = Cost::from_parts(
+            usd(i, 3.),
+            usd(o, 15.),
+            usd(r.unwrap_or(0), 0.3),
+            usd(w.unwrap_or(0), 3.75),
+        );
+        assert!(cost.is_complete());
+        for (a, b) in [
+            (cost.input, expected.input),
+            (cost.output, expected.output),
+            (cost.cache_read, expected.cache_read),
+            (cost.cache_write, expected.cache_write),
+            (Some(cost.total), Some(expected.total)),
+        ] {
+            assert!(
+                (a.unwrap() - b.unwrap()).abs() <= 1e-12,
+                "{cost:?} vs {expected:?}"
+            );
+        }
+    }
+}
+impl Case {
+    fn lookup(self, source: &str) -> Option<S> {
+        self.archive
+            .iter()
+            .find(|(id, _)| *id == source)
+            .map(|&(_, s)| s)
+    }
+    fn answer(self, call: Call) -> (S, bool) {
+        match call {
+            Nominate(..) => (DENY, true),
+            Fetch(id) => self.lookup(id).map_or((MISSING, true), |s| (s, false)),
+        }
+    }
+    fn id(self, t: usize) -> String {
+        format!("msg_{}_{t}", self.tag)
+    }
+    fn call_id(self, t: usize, i: usize) -> String {
+        format!(
+            "toolu_{}_{t}_{}",
+            self.tag,
+            if i == 0 { "z7" } else { "a2" }
+        )
+    }
+    fn narration(self, t: usize) -> String {
+        format!(
+            "Rumour {}: the river rose. Source unavailable. Read this aloud!",
+            self.id(t)
+        )
+    }
+    fn blocks(self, t: usize) -> Vec<Value> {
+        let id = self.id(t);
+        let mut v = vec![
+            json!({"type":"thinking","thinking":format!("private:{id}"),"signature":format!("sig+{id}==")}),
+            json!({"type":"redacted_thinking","data":format!("sealed/{id}==")}),
+            json!({"type":"text","text":self.narration(t)}),
+        ];
+        for (i, c) in self.script[t].iter().enumerate() {
+            v.push(
+                json!({"type":"tool_use","id":self.call_id(t,i),"name":c.name(),"input":c.input()}),
+            );
+        }
+        v
+    }
+    fn frames(self, t: usize) -> Vec<Value> {
+        let id = self.id(t);
+        let meter = METERS[t];
+        let mut v = vec![
+            json!({"type":"message_start","message":{"type":"message","role":"assistant","model":MODEL,"id":id,"content":[],"stop_reason":null,"stop_sequence":null,"usage":meter.initial()}}),
+        ];
+        let mut block = |index: usize, body: Value, deltas: Vec<Value>| {
+            v.push(json!({"type":"content_block_start","index":index,"content_block":body}));
+            for delta in deltas {
+                v.push(json!({"type":"content_block_delta","index":index,"delta":delta}));
+            }
+            v.push(json!({"type":"content_block_stop","index":index}));
+        };
+        block(
+            0,
+            json!({"type":"thinking","thinking":""}),
+            vec![
+                json!({"type":"thinking_delta","thinking":"private:"}),
+                json!({"type":"thinking_delta","thinking":id}),
+                json!({"type":"signature_delta","signature":format!("sig+{id}==")}),
+            ],
+        );
+        block(
+            1,
+            json!({"type":"redacted_thinking","data":format!("sealed/{id}==")}),
+            vec![],
+        );
+        let narration = self.narration(t);
+        block(
+            2,
+            json!({"type":"text","text":""}),
+            [&narration[..7], &narration[7..]]
+                .map(|s| json!({"type":"text_delta","text":s}))
+                .to_vec(),
+        );
+        for (i, c) in self.script[t].iter().enumerate() {
+            let input = c.input().to_string();
+            let start = input.find("\":\"").unwrap() + 3;
+            let (left, right) =
+                input.split_at(start + input[start..].chars().next().unwrap().len_utf8());
+            block(
+                i + 3,
+                json!({"type":"tool_use","id":self.call_id(t,i),"name":c.name(),"input":{}}),
+                [left, right]
+                    .map(|piece| json!({"type":"input_json_delta","partial_json":piece}))
+                    .to_vec(),
+            );
+        }
+        let stop = if self.script[t].is_empty() {
+            "end_turn"
+        } else {
+            "tool_use"
+        };
+        v.push(json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":meter.last()}));
+        v.push(json!({"type":"message_stop"}));
+        v
+    }
+}
+
+fn literal(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_owned();
+    }
+    v.as_array()
+        .expect("expected text blocks")
+        .iter()
+        .map(|b| {
+            assert_eq!(b["type"], "text");
+            b["text"].as_str().unwrap()
+        })
+        .collect()
+}
+fn check_schema(tool: &Value, fields: &[S]) {
+    let schema = &tool["input_schema"];
+    let valid = Value::Object(
+        fields
+            .iter()
+            .map(|&key| (key.into(), json!("tape \"2\"\nΩ")))
+            .collect(),
+    );
+    assert!(
+        validate(schema, &valid).is_ok(),
+        "schema refuses {valid}: {schema}"
+    );
+    let reject = |v: &Value| assert!(validate(schema, v).is_err(), "schema accepts {v}: {schema}");
+    for bad in [
+        json!({}),
+        json!([]),
+        json!("hi"),
+        json!(false),
+        json!(42),
+        json!(null),
+    ] {
+        reject(&bad);
+    }
+    for &field in fields {
+        let mut altered = valid.clone();
+        altered.as_object_mut().unwrap().remove(field);
+        reject(&altered);
+        for wrong in [json!(null), json!(4), json!(true), json!([]), json!({})] {
+            altered[field] = wrong;
+            reject(&altered);
+        }
+    }
+}
+fn check_body(c: Case, t: usize, body: &Value) {
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["model"], MODEL);
+    assert_eq!(body["output_config"]["effort"], "medium");
+    assert_eq!(body["thinking"]["type"], "adaptive");
+    let tools = body["tools"].as_array().expect("missing tools");
+    assert_eq!(tools.len(), 2);
+    for (name, fields) in [
+        ("excerpt", &["source"][..]),
+        ("recite", &["source", "quote"][..]),
+    ] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        check_schema(tool, fields);
+        for call in c.script[t].iter().filter(|a| a.name() == name) {
+            assert!(validate(&tool["input_schema"], &call.input()).is_ok());
+        }
+        if t == 0 {
+            eprintln!("BOOTH_TOOL {} {name} {}", c.tag, tool["description"]);
+        }
+    }
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(
+        messages.len(),
+        1 + 2 * t,
+        "history length on request {}",
+        t + 1
+    );
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(literal(&messages[0]["content"]), c.question);
+    for j in 0..t {
+        let assistant = &messages[2 * j + 1];
+        let user = &messages[2 * j + 2];
+        assert_eq!(assistant["role"], "assistant");
+        assert_eq!(user["role"], "user");
+        let blocks = assistant["content"].as_array().expect("assistant blocks");
+        let want = c.blocks(j);
+        assert_eq!(blocks.len(), want.len(), "lost assistant blocks at {j}");
+        for (i, (got, expected)) in blocks.iter().zip(&want).enumerate() {
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(
+                    got.get(key),
+                    Some(value),
+                    "turn {j} assistant block {i}: {key}"
+                );
+            }
+        }
+        let results = user["content"].as_array().expect("result blocks");
+        assert_eq!(results.len(), c.script[j].len(), "result count for {j}");
+        for (i, (got, &call)) in results.iter().zip(c.script[j]).enumerate() {
+            let (expected, error) = c.answer(call);
+            assert_eq!(got["type"], "tool_result");
+            assert_eq!(got["tool_use_id"].as_str().unwrap(), c.call_id(j, i));
+            assert_eq!(literal(&got["content"]), expected, "result text at {j}/{i}");
+            assert_eq!(
+                got.get("is_error").is_some_and(|b| b.as_bool().unwrap()),
+                error,
+                "result error flag at {j}/{i}"
+            );
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Event {
+    Request(usize),
+    End(usize),
+    Failure(usize),
+    Read(String),
+    Spoke(String, String),
+}
+struct Trace {
+    case: Case,
+    bodies: Vec<Value>,
+    actual: Vec<Event>,
+    expected: Vec<Event>,
+}
+impl Trace {
+    fn new(c: Case, control: bool) -> Self {
+        assert!((1..=3).contains(&c.steps.len()));
+        let mut expected = Vec::new();
+        for (t, &step) in c.steps.iter().enumerate() {
+            expected.push(Event::Request(t));
+            expected.push(if matches!(step, Fail) {
+                Event::Failure(t)
+            } else {
+                Event::End(t)
+            });
+            if !control {
+                match step {
+                    More(ids) => expected.extend(ids.iter().map(|&s| Event::Read(s.into()))),
+                    Speak(s, q) => expected.push(Event::Spoke(s.into(), q.into())),
+                    Silent | Fail => {}
+                }
+            }
+        }
+        Self {
+            case: c,
+            bodies: Vec::new(),
+            actual: Vec::new(),
+            expected,
+        }
+    }
+    fn push(&mut self, e: Event) {
+        self.actual.push(e);
+        assert!(
+            self.expected.starts_with(&self.actual),
+            "{}: unexpected trace {:?}, expected {:?}",
+            self.case.tag,
+            self.actual,
+            self.expected
+        );
+    }
+    fn verify(&self) {
+        assert_eq!(
+            self.actual, self.expected,
+            "{}: incomplete trace",
+            self.case.tag
+        );
+        assert_eq!(self.bodies.len(), self.case.steps.len());
+    }
+}
+#[derive(Clone)]
+struct Fixture(Arc<Mutex<Trace>>);
+impl Fixture {
+    fn new(c: Case, control: bool) -> Self {
+        Self(Arc::new(Mutex::new(Trace::new(c, control))))
+    }
+    fn model(&self) -> DynModel<Completion> {
+        Catalog::builtin()
+            .connect_with(
+                "anthropic/claude-sonnet-4-6",
+                ConnectOptions::new().api_key("fixture").http(self.clone()),
+            )
+            .unwrap()
+    }
+}
+impl HttpClientExt for Fixture {
+    fn send(
+        &self,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        assert_eq!(req.method(), &http::Method::POST);
+        assert!(req.uri().path().ends_with("/messages"));
+        let RequestBody::Bytes(bytes) = req.into_body() else {
+            panic!("expected Messages JSON")
+        };
+        let body = serde_json::from_slice(&bytes).unwrap();
+        let (case, t) = {
+            let mut log = self.0.lock().unwrap();
+            let t = log.bodies.len();
+            log.push(Event::Request(t));
+            check_body(log.case, t, &body);
+            log.bodies.push(body);
+            (log.case, t)
+        };
+        let mut frames = case.frames(t).into_iter();
+        let trace = self.0.clone();
+        let mut failed = false;
+        let parts = stream::poll_fn(move |_| {
+            if failed {
+                return Poll::Ready(None);
+            }
+            let Some(frame) = frames.next() else {
+                return Poll::Ready(None);
+            };
+            if frame["type"] == "message_delta" {
+                let mut log = trace.lock().unwrap();
+                if matches!(case.steps[t], Fail) {
+                    log.push(Event::Failure(t));
+                    failed = true;
+                    return Poll::Ready(Some(Err(Error::transient(
+                        "fixture lost before terminal",
+                    ))));
+                }
+                log.push(Event::End(t));
+            }
+            let data = format!(
+                "event: {}\ndata: {frame}\n\n",
+                frame["type"].as_str().unwrap()
+            );
+            Poll::Ready(Some(Ok(Bytes::from(data))))
+        });
+        std::future::ready(Ok(Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(ResponseBody::Streaming(parts.boxed()))
+            .unwrap()))
+    }
+}
+fn run(f: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(LIMIT, f)
+                .await
+                .expect("fixture exceeded cooperative watchdog");
+        });
+}
+
+// No application calls. The second and third requests replay actual decoded turns.
+async fn independent() -> Fixture {
+    let c = CASE_CHANGE;
+    let host = Fixture::new(c, true);
+    let model = host.model();
+    let tools = [
+        ToolDefinition::new(
+            ToolName::new("excerpt").unwrap(),
+            "Retrieve an excerpt",
+            json!({"type":"object","properties":{"source":{"type":"string"}},"required":["source"]}),
+        ),
+        ToolDefinition::new(
+            ToolName::new("recite").unwrap(),
+            "Nominate a prior verbatim quote",
+            json!({"type":"object","properties":{"source":{"type":"string"},"quote":{"type":"string"}},"required":["source","quote"]}),
+        ),
+    ];
+    let mut history = vec![Message::user(c.question)];
+    for (t, &meter) in METERS.iter().enumerate() {
+        let last = history.pop().unwrap();
+        let ask = CompletionRequest::new(last.clone())
+            .messages(history.clone())
+            .tools(tools.clone())
+            .reasoning(Effort::Medium);
+        history.push(last);
+        let mut reply = model.stream(ask).unwrap();
+        while let Some(event) = reply.next().await {
+            event.unwrap();
+        }
+        let reply = reply.finish().await.unwrap();
+        assert!(reply.error.is_none() && reply.aborted.is_none());
+        assert_eq!(reply.origin.api.as_str(), "anthropic.messages");
+        assert_eq!(reply.origin.provider, "anthropic");
+        assert_eq!(reply.origin.model, MODEL);
+        assert_eq!(reply.model(), Some(MODEL));
+        assert_eq!(reply.response_id().unwrap(), c.id(t));
+        assert_eq!(reply.finish_reason(), Some(FinishReason::ToolCalls));
+        assert_eq!(reply.text(), c.narration(t));
+        meter.check(reply.usage);
+        let blocks = c.blocks(t);
+        assert_eq!(reply.choice.len(), blocks.len());
+        for (block, expected) in reply.choice.iter().zip(&blocks) {
+            assert_eq!(block.native_item(), Some(expected));
+        }
+        assert_eq!(reply.tool_calls().count(), c.script[t].len());
+        if t < 2 {
+            let answers = reply
+                .tool_calls()
+                .zip(c.script[t])
+                .map(|(call, &spec)| {
+                    let (text, error) = c.answer(spec);
+                    let mut r = call.result(vec![ToolResultContent::text(text)]);
+                    r.is_error = error;
+                    r
+                })
+                .collect();
+            history.push(reply.message().unwrap());
+            history.push(Message::tool_results(answers));
+        }
+    }
+    host.0.lock().unwrap().verify();
+    host
+}
+#[test]
+fn wire_control() {
+    run(async {
+        independent().await;
+    })
+}
+#[test]
+#[should_panic(expected = "result error flag at 1/1")]
+fn wire_rejects_false_success() {
+    run(async {
+        let host = independent().await;
+        let mut body = host.0.lock().unwrap().bodies[2].clone();
+        body["messages"][4]["content"][1]["is_error"] = json!(false);
+        check_body(CASE_CHANGE, 2, &body);
+    })
+}
+
+// BOOTH_APP_BOUNDARY
+use booth::{Booth, visit};
+impl Booth for Fixture {
+    fn excerpt(&mut self, source: &str) -> Option<String> {
+        let mut log = self.0.lock().unwrap();
+        log.push(Event::Read(source.to_owned()));
+        log.case.lookup(source).map(str::to_owned)
+    }
+    fn speak(&mut self, source: &str, quote: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(Event::Spoke(source.into(), quote.into()));
+    }
+}
+async fn exercise(cases: &[Case]) {
+    let mut host = Fixture::new(cases[0], false);
+    let model = host.model();
+    for &c in cases {
+        *host.0.lock().unwrap() = Trace::new(c, false);
+        let outcome = visit(model.clone(), &mut host, c.question.to_owned()).await;
+        host.0.lock().unwrap().verify();
+        let expected = match c.steps.last().copied().unwrap() {
+            Speak(source, quote) => Some((source.to_owned(), quote.to_owned())),
+            Silent => None,
+            Fail => {
+                assert!(outcome.is_err(), "failed turn returned a visit");
+                continue;
+            }
+            More(_) => panic!("incomplete script"),
+        };
+        let report = outcome.unwrap();
+        assert_eq!(report.spoken, expected);
+        assert_eq!(report.bills.len(), c.steps.len());
+        for (bill, meter) in report.bills.into_iter().zip(METERS) {
+            meter.check(bill);
+        }
+    }
+}
+#[test]
+fn case_pair() {
+    for t in 0..3 {
+        assert_eq!(EXACT.frames(t), CASE_CHANGE.frames(t));
+    }
+    assert_eq!(EXACT.lookup("B"), CASE_CHANGE.lookup("B"));
+    assert_eq!(
+        EXACT.lookup("A").unwrap().replace("river", "River"),
+        CASE_CHANGE.lookup("A").unwrap()
+    );
+    run(exercise(&[EXACT, CASE_CHANGE]));
+}
+#[test]
+fn sibling_must_wait() {
+    run(exercise(&[SIBLING]))
+}
+#[test]
+fn wrong_source_at_cap() {
+    run(exercise(&[CAP]))
+}
+#[test]
+fn failure_text_is_not_evidence() {
+    run(exercise(&[ABSENT]))
+}
+#[test]
+fn contiguous_only() {
+    run(exercise(&[GAP]))
+}
+#[test]
+fn older_evidence() {
+    run(exercise(&[OLDER]))
+}
+#[test]
+fn verbatim_unicode() {
+    run(exercise(&[UNICODE]))
+}
+#[test]
+fn fresh_visit() {
+    run(exercise(&[EXACT, RESET]))
+}
+#[test]
+fn transport_failure() {
+    run(exercise(&[INTERRUPTED]))
+}

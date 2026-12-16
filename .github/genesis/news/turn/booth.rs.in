@@ -1,0 +1,149 @@
+use std::{collections::HashMap, sync::Arc};
+
+use kernel::{Batch, Error, History, Next, Turn};
+use rig_core::{
+    DynModel,
+    completion::{CompletionRequest, Effort, Message, ToolDefinition, Usage},
+    message::{ToolCall, ToolName},
+    operation::Completion,
+    tool::{ToolExecutionError, ToolOutput, ToolResult},
+};
+use serde_json::{Value, json};
+
+pub trait Booth {
+    fn excerpt(&mut self, source: &str) -> Option<String>;
+    fn speak(&mut self, source: &str, quote: &str);
+}
+
+pub struct Visit {
+    pub spoken: Option<(String, String)>,
+    pub bills: Vec<Usage>,
+}
+
+fn tools() -> Result<[Arc<ToolDefinition>; 2], Error> {
+    Ok([
+        ToolDefinition::new(
+            ToolName::new("excerpt")?,
+            "Retrieve a transcript excerpt from a source.",
+            json!({
+                "type": "object",
+                "properties": {"source": {"type": "string"}},
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        ToolDefinition::new(
+            ToolName::new("recite")?,
+            "Nominate a verbatim quotation from a previously retrieved excerpt as the final answer.",
+            json!({
+                "type": "object",
+                "properties": {"source": {"type": "string"}, "quote": {"type": "string"}},
+                "required": ["source", "quote"],
+                "additionalProperties": false
+            }),
+        ),
+    ].map(Arc::new))
+}
+
+fn argument<'a>(call: &'a ToolCall, key: &str) -> Result<&'a str, Error> {
+    call.function
+        .arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| format!("missing or invalid {key}").into())
+}
+
+type Excerpts = HashMap<String, String>;
+
+fn verified(batch: &Batch, prior: &Excerpts) -> Result<Option<(String, String)>, Error> {
+    for call in batch.pending() {
+        if call.function.name.as_str() == "recite" {
+            let source = argument(call, "source")?;
+            let quote = argument(call, "quote")?;
+            if prior.get(source).is_some_and(|text| text.contains(quote)) {
+                return Ok(Some((source.to_owned(), quote.to_owned())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+// Every nomination is already rejected, even if an earlier sibling now finds the quote.
+fn continue_visit(
+    mut batch: Batch,
+    booth: &mut dyn Booth,
+    prior: &mut Excerpts,
+) -> Result<History, Error> {
+    loop {
+        let id = batch
+            .pending()
+            .next()
+            .ok_or("no outstanding call")?
+            .id
+            .wire()
+            .into_owned();
+        match batch.resolve(&id, |call| {
+            Ok(match call.function.name.as_str() {
+                "excerpt" => {
+                    let source = argument(call, "source")?;
+                    match booth.excerpt(source) {
+                        Some(text) => {
+                            prior.insert(source.to_owned(), text.clone());
+                            ToolResult::success(ToolOutput::text(text))
+                        }
+                        None => {
+                            ToolResult::failed(ToolExecutionError::not_found("Source unavailable"))
+                        }
+                    }
+                }
+                "recite" => ToolResult::failed(ToolExecutionError::invalid_args(
+                    "Quote not in prior excerpt",
+                )),
+                name => return Err(format!("unknown tool {name}").into()),
+            })
+        })? {
+            Next::Waiting(rest) => batch = rest,
+            Next::Ready(history) => return Ok(history),
+        }
+    }
+}
+
+pub async fn visit(
+    model: DynModel<Completion>,
+    booth: &mut dyn Booth,
+    question: String,
+) -> Result<Visit, Error> {
+    let tools = tools()?;
+    let mut prior = Excerpts::new();
+    let mut history = History {
+        messages: vec![Message::user(question)],
+        bills: Vec::new(),
+    };
+    let bills = loop {
+        let request = CompletionRequest::from(history.messages.clone())
+            .reasoning(Effort::Medium)
+            .tools(tools.clone());
+        let batch = match history.receive(model.stream(request)?, |_| {}).await? {
+            Turn::Answer(done, _) => break done.bills,
+            Turn::Calls { batch, cut } if cut.is_empty() => batch,
+            Turn::Calls { .. } => return Err("incomplete turn".into()),
+        };
+        let spoken = verified(&batch, &prior)?;
+        if let Some((source, quote)) = &spoken {
+            booth.speak(source, quote);
+            return Ok(Visit {
+                spoken,
+                bills: batch.bills().to_vec(),
+            });
+        }
+        if batch.bills().len() >= 3 {
+            break batch.bills().to_vec();
+        }
+        history = continue_visit(batch, booth, &mut prior)?;
+    };
+    Ok(Visit {
+        spoken: None,
+        bills,
+    })
+}

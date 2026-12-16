@@ -123,28 +123,23 @@ jobs:
           meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
           files=(crates/rig-core/src/{driver.rs,driver/policy.rs,operation/completion.rs,serve/writer.rs,streaming/mod.rs,wire.rs,providers/openai/responses_api/websocket.rs,test_utils/history_conformance.rs})
           fail=0
-          for arm in head end typed relieve; do
-            patch="$src/subtract/$arm.patch"
-            if [[ $arm != head ]]; then git apply --index --unidiff-zero "$patch"; fi
-            printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/${arm}.tsv"
-            cargo check --locked --target wasm32-unknown-unknown -p rig-core --lib --no-default-features > "$out/${arm}-wasm.log" 2>&1 || fail=1
-            check=(cargo test --locked --manifest-path "$study/Cargo.toml")
-            timeout 240s "${check[@]}" --test cuts -- --skip baseline_gap > "$out/${arm}-cuts.log" 2>&1 || fail=1
-            grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$out/${arm}-cuts.log" || fail=1
-            gap=(timeout 60s "${check[@]}" --test cuts -- --exact baseline_gap_drained_native_matches_finish)
-            "${gap[@]}" > "$out/${arm}-gap.log" 2>&1 || fail=1
-            grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/${arm}-gap.log" || fail=1
-            timeout 600s cargo test --locked -p rig-core --lib > "$out/${arm}-suite.log" 2>&1 || fail=1
-            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/${arm}-suite.log" || fail=1
-            timeout 120s "${check[@]}" --test retention -- --exact retention --test-threads=1 --nocapture > "$out/${arm}-retention.log" 2>&1 || fail=1
-            grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/${arm}-retention.log" || fail=1
-            grep -o $'RETENTION\t.*' "$out/${arm}-retention.log" > "$out/${arm}-retention.tsv" || fail=1
-            awk -F '\t' 'NF!=14 || seen[$2,$3,$4,$5]++ {bad=1} $5=="held" {h++} $5=="stalled" {s++} $5=="open_pending" {p++} END {exit (bad || NR!=264 || h!=24 || s!=18 || p!=6)}' "$out/${arm}-retention.tsv" || fail=1
-            timeout 180s "${check[@]}" --test measure -- --exact measure --nocapture --test-threads=1 > "$out/${arm}-measure.log" 2>&1 || fail=1
-            grep -o $'RIGPROBE\t.*' "$out/${arm}-measure.log" > "$out/${arm}-measure.tsv" || fail=1
-            awk -F '\t' 'NF!=12 {bad=1} $8=="total" {n++} END {exit (bad || NR!=4220 || n!=690)}' "$out/${arm}-measure.tsv" || fail=1
-            if [[ $arm != head ]]; then git apply -R --index --unidiff-zero "$patch"; fi
-          done
+          printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/head.tsv"
+          cargo check --locked --target wasm32-unknown-unknown -p rig-core --lib --no-default-features > "$out/head-wasm.log" 2>&1 || fail=1
+          check=(cargo test --locked --manifest-path "$study/Cargo.toml")
+          timeout 240s "${check[@]}" --test cuts -- --skip baseline_gap > "$out/head-cuts.log" 2>&1 || fail=1
+          grep -Fq 'test result: ok. 8 passed; 0 failed; 0 ignored' "$out/head-cuts.log" || fail=1
+          gap=(timeout 60s "${check[@]}" --test cuts -- --exact baseline_gap_drained_native_matches_finish)
+          "${gap[@]}" > "$out/head-gap.log" 2>&1 || fail=1
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-gap.log" || fail=1
+          timeout 600s cargo test --locked -p rig-core --lib > "$out/head-suite.log" 2>&1 || fail=1
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$out/head-suite.log" || fail=1
+          timeout 120s "${check[@]}" --test retention -- --exact retention --test-threads=1 --nocapture > "$out/head-retention.log" 2>&1 || fail=1
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/head-retention.log" || fail=1
+          grep -o $'RETENTION\t.*' "$out/head-retention.log" > "$out/head-retention.tsv" || fail=1
+          awk -F '\t' 'NF!=14 || seen[$2,$3,$4,$5]++ {bad=1} $5=="held" {h++} $5=="stalled" {s++} $5=="open_pending" {p++} END {exit (bad || NR!=264 || h!=24 || s!=18 || p!=6)}' "$out/head-retention.tsv" || fail=1
+          timeout 180s "${check[@]}" --test measure -- --exact measure --nocapture --test-threads=1 > "$out/head-measure.log" 2>&1 || fail=1
+          grep -o $'RIGPROBE\t.*' "$out/head-measure.log" > "$out/head-measure.tsv" || fail=1
+          awk -F '\t' 'NF!=12 {bad=1} $8=="total" {n++} END {exit (bad || NR!=4220 || n!=690)}' "$out/head-measure.tsv" || fail=1
           git diff HEAD --exit-code
           exit "$fail"
       - uses: actions/upload-artifact@v4
@@ -173,11 +168,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          ref: 459bd473986ce40b81932a8149db78eaebfc040d
-          path: incumbent
-          persist-credentials: false
       - name: Drive the real ECS against staggered settlements and restore its saved changes
         shell: bash
         run: |
@@ -197,13 +187,11 @@ jobs:
               "$src/fixture/ledger.rs.in" > "$RUNNER_TEMP/activation.rs"
           printf '\n' >> "$RUNNER_TEMP/activation.rs"
           cat "$src/fixture/activation.rs.in" >> "$RUNNER_TEMP/activation.rs"
-          for arm in base head selector reverse; do
-            cd "$GITHUB_WORKSPACE"
-            if [[ $arm == base || $arm == head ]]; then
-              if [[ $arm == base ]]; then cd incumbent; fi
+          for arm in head prefix group; do
+            if [[ $arm == head ]]; then
               git ls-files -z 'crates/rig-agent/src/*.rs' 'crates/rig-core/src/*.rs' 'crates/rig-ecs/src/*.rs' | "$meter" --files-only --top=0 > "$out/$arm-stack.tsv"
             else
-              git apply --index --unidiff-zero "$src/subtract/$arm.patch"
+              git apply --index --unidiff-zero "$src/publication/$arm.patch"
             fi
             suite=crates/rig-ecs/src/restore/tests.rs
             cp "$suite" "$RUNNER_TEMP/suite.rs"
@@ -214,13 +202,18 @@ jobs:
             grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$log" || fail=1
             test "$(grep -c 'activation rep=.*bytes: .*allocs:' "$log")" -eq 60 || fail=1
             cp "$RUNNER_TEMP/suite.rs" "$suite"
-            if [[ $arm == base ]]; then git diff HEAD --exit-code; continue; fi
-            cp "$suite" "$RUNNER_TEMP/suite.rs"
             printf '\n' >> "$suite"
             cat "$src/fixture/ledger.rs.in" >> "$suite"
             timeout 600s cargo test --locked -p rig-ecs --lib -- restore::tests::ledger_staggered_open_reply --exact --nocapture --test-threads=1 > "$out/${arm}.log" 2>&1 || fail=1
             grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/${arm}.log" || fail=1
             test "$(grep -c 'ledger n=' "$out/${arm}.log")" -eq 5 || fail=1
+            for probe in activation markcheck; do
+              printf '\n' >> "$suite"
+              cat "$src/fixture/$probe.rs.in" >> "$suite"
+            done
+            log="$out/${arm}-retry.log"
+            timeout 240s cargo test --locked -p rig-ecs --lib -- restore::tests::markcheck_ --nocapture --test-threads=1 > "$log" 2>&1 || fail=1
+            grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored' "$log" || fail=1
             cp "$RUNNER_TEMP/suite.rs" "$suite"
             printf '%s\0' "${files[@]}" | "$meter" --top=0 > "$out/${arm}.tsv"
             for probe in startcut identity chains late_link topology; do
@@ -250,7 +243,7 @@ jobs:
             "${steer[@]}" > "$out/${arm}-steer.log" 2>&1 || fail=1
             grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/${arm}-steer.log" || fail=1
             cp "$RUNNER_TEMP/turn.rs" "$suite"
-            if [[ $arm != head ]]; then git apply -R --index --unidiff-zero "$src/subtract/$arm.patch"; fi
+            if [[ $arm != head ]]; then git apply -R --index --unidiff-zero "$src/publication/$arm.patch"; fi
           done
           git diff HEAD --exit-code
           exit "$fail"
@@ -340,7 +333,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'research/genesis'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -352,7 +345,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - name: Compare news desks with real Messages encoding and streamed decoding
+      - name: Run the second customer independently and measure paired release links
         shell: bash
         run: |
           src="$GITHUB_WORKSPACE/.github/genesis"
@@ -369,32 +362,31 @@ jobs:
           cp Cargo.lock "$out/"
           unset NEWS_OBSERVER_CHILD_BATCH NEWS_QUEUE_STAGE NEWS_QUEUE_JOB
           fail=0
+          export RUST_MIN_STACK=16777216
           for arm in core stable lens turn; do
-            for generation in next intake early joint; do
-              if [[ $generation == early && $arm != stable ]]; then continue; fi
-              key="$arm-$generation"
-              pkg="news-$key"
-              kernel="kernel-$arm-next"
-              if [[ $generation == joint ]]; then kernel="kernel-$arm-joint"; fi
-              sources=("$pkg/src/lib.rs" "$pkg/src/queue.rs")
-              if [[ $generation == intake || $generation == joint ]]; then sources+=("$pkg/src/intake.rs"); fi
-              if [[ -f "$kernel/src/lib.rs" ]]; then sources+=("$kernel/src/lib.rs"); fi
-              printf '%s\0' "${sources[@]}" | "$meter" --top=0 > "$out/$key.tsv"
-              cargo tree --locked --edges normal -p "$pkg" > "$out/$key.tree"
-              timeout 300s cargo check --locked --lib -p "$pkg" > "$out/$key-check.log" 2>&1 || fail=1
-              timeout 300s cargo test --locked -p "$pkg" --test review -- --skip queue_oracle:: --skip intake_oracle:: --skip resources:: --nocapture --test-threads=1 > "$out/$key.log" 2>&1 || fail=1
-              grep -Fq 'test result: ok. 10 passed; 0 failed; 0 ignored' "$out/$key.log" || fail=1
-              test "$(grep -c 'CHECKPOINT_BYTES' "$out/$key.log")" -eq 4 || fail=1
-              RUST_MIN_STACK=16777216 timeout 180s cargo test --locked -p "$pkg" --test review -- --exact resources::pressure --test-threads=1 --nocapture > "$out/$key-resources.log" 2>&1 || fail=1
-              grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$out/$key-resources.log" || fail=1
-              grep -o $'W12\t.*' "$out/$key-resources.log" > "$out/$key-resources.tsv" || fail=1
-              awk -F '\t' 'NF!=11 || seen[$2,$3,$4,$5]++ {bad=1} $5=="total" {n++} END {exit (bad || NR!=109 || n!=17)}' "$out/$key-resources.tsv" || fail=1
-              if [[ $generation == intake || $generation == joint ]]; then
-                timeout 180s cargo test --locked -p "$pkg" --test review -- intake_oracle:: --nocapture --test-threads=1 > "$out/$key-intake.log" 2>&1 || fail=1
-                grep -Fq 'test result: ok. 7 passed; 0 failed; 0 ignored' "$out/$key-intake.log" || fail=1
+            pkg="news-$arm-joint"
+            kernel="kernel-$arm-joint"
+            sources=("$pkg/src/lib.rs" "$pkg/src/queue.rs" "$pkg/src/intake.rs" "booth-$arm/src/lib.rs")
+            if [[ -f "$kernel/src/lib.rs" ]]; then sources+=("$kernel/src/lib.rs"); fi
+            printf '%s\0' "${sources[@]}" | "$meter" --top=0 > "$out/$arm.tsv"
+            cargo tree --locked --edges normal -p "booth-$arm" -p "$pkg" > "$out/$arm.tree"
+            timeout 600s cargo check --locked --release --lib -p "booth-$arm" > "$out/$arm-check.log" 2>&1 || fail=1
+            for target in booth review joined; do
+              case "$target" in
+                booth) package="booth-$arm"; count=11 ;;
+                review) package="$pkg"; count=22 ;;
+                joined) package="joined-$arm"; count=33 ;;
+              esac
+              file="$out/$arm-$target"
+              if ! timeout 900s cargo test --release --locked -p "$package" --test "$target" --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.jsonl" 2> "$file-build.log"; then
+                fail=1
+                continue
               fi
-              timeout 180s cargo test --locked -p "$pkg" --test review -- queue_oracle:: --nocapture --test-threads=1 > "$out/$key-queue.log" 2>&1 || fail=1
-              grep -Fq 'test result: ok. 5 passed; 0 failed; 0 ignored' "$out/$key-queue.log" || fail=1
+              bin=$(jq -r --arg name "$target" 'select(.reason=="compiler-artifact" and .target.name==$name and .executable!=null) | .executable' "$RUNNER_TEMP/build.jsonl")
+              test -x "$bin"
+              size "$bin" > "$file.size"
+              timeout 180s "$bin" --test-threads=1 --nocapture > "$file.log" 2>&1 || fail=1
+              grep -Fq "test result: ok. $count passed; 0 failed; 0 ignored" "$file.log" || fail=1
             done
           done
           exit "$fail"

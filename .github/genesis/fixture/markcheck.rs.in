@@ -1,0 +1,148 @@
+// Append after ledger.rs and activation.rs in a separate correctness build.
+fn markcheck_retry(
+    calls: Query<(Entity, &InReply, &Interrupted, &CallOf), (With<Restored>, Added<Admitted>)>,
+    mut commands: Commands,
+) {
+    for (entity, at, interrupted, &CallOf(turn)) in &calls {
+        assert!(matches!(
+            (at.at().index, interrupted),
+            (0, Interrupted::Started) | (2, Interrupted::Settled(_))
+        ));
+        // This host explicitly retries its own no-op open tools.
+        commands.entity(entity).remove::<Interrupted>();
+        commands.entity(turn).insert(CarryOn);
+    }
+}
+
+fn markcheck_run(decoy: bool) -> Option<()> {
+    use rig_core::conversation::Aside;
+
+    let store = MemoryStore::default();
+    let (mut live, agent) = activation_app(Activation::Write, 3, true, &store)?;
+    let world = live.world_mut();
+    world.run_schedule(AgentPass);
+    let pending = world.get::<Conversation>(agent)?.pending_calls();
+    assert_eq!(pending.len(), 3);
+    let (first, request) = pending.first()?;
+    let noise = decoy.then(|| {
+        // Fixture data only: position, state and ID parse, but a settled
+        // record without its result is not a CallMark.
+        let value = serde_json::json!({"state": "settled", "at": first, "call": request.id});
+        Aside::new("rig.call", Author::plugin("fixture"), value)
+    });
+    if let Some(aside) = &noise {
+        world
+            .get_mut::<Conversation>(agent)?
+            .add_aside(aside.clone());
+    }
+    for index in [2, 0] {
+        let hold = world
+            .query::<(Entity, &HoldOf)>()
+            .iter(world)
+            .find_map(|(id, of)| (world.get::<InReply>(of.0)?.at().index == index).then_some(id))?;
+        world.entity_mut(hold).despawn();
+        world.run_schedule(AgentPass);
+    }
+    let entries = &world.resource::<ActivationRun>().entries;
+    assert_eq!(entries.len(), 2);
+    // Leave one old result, one old start and one slot never started.
+    let done = *entries.first()?;
+    assert_eq!(world.get::<InReply>(done)?.at().index, 2);
+    assert!(world.get_mut::<Decision>(done)?.decide(
+        Decider::plugin("operate"),
+        LedgerAnswer::success("done".into())
+    ));
+    world.run_schedule(AgentPass);
+    world.run_schedule(AgentPass);
+    assert!(world.get::<Settled>(done).is_some());
+    assert!(world.resource::<SessionLog>().flush().is_ok());
+    drop(live);
+    let before = rig_memory::Session::read(&store).ok()?;
+    let previous = &before.agents.first()?.conversation;
+    let old: Vec<_> = super::marks(previous)
+        .map(|(id, mark)| (id, mark.slot().1))
+        .collect();
+    let [(two, Some(at_two)), (zero, Some(at_zero))] = old.as_slice() else {
+        return None;
+    };
+    assert_eq!((*at_two, *at_zero), (pending.last()?.0, *first));
+
+    let mut retry = App::new();
+    retry
+        .add_plugins((TaskPoolPlugin::default(), AgentPlugin, SessionLogPlugin))
+        .insert_resource(SessionStore::new(store.clone()))
+        .insert_resource(ActivationRun {
+            case: Activation::Write,
+            held: false,
+            gates: 0,
+            entries: Vec::new(),
+        })
+        .add_open_tool(
+            "operate",
+            "Run an operation.",
+            ToolOptions::default(),
+            activation_entered,
+        )
+        .add_systems(
+            AgentPass,
+            (markcheck_retry, activation_prepare)
+                .chain()
+                .in_set(PrepareSystems::Edit),
+        );
+    retry.finish();
+    retry.update();
+    let world = retry.world();
+    let starts: Vec<_> = world
+        .resource::<ActivationRun>()
+        .entries
+        .iter()
+        .filter_map(|&entity| world.get::<InReply>(entity).map(InReply::at))
+        .collect();
+    assert_eq!(
+        starts,
+        pending.iter().map(|(at, _)| *at).collect::<Vec<_>>()
+    );
+    let events = world.resource::<Messages<ConversationChanged>>();
+    let mut cursor = events.get_cursor();
+    let writes: Vec<_> = cursor
+        .read(events)
+        .filter_map(|event| match &event.change.change {
+            Change::Aside {
+                id,
+                aside: Some(aside),
+            } if aside.kind == "rig.call" => Some((*id, aside)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes.len(), 3, "restart start writes: {writes:?}");
+    let [(a, _), (b, _), (c, _)] = writes.as_slice() else {
+        return None;
+    };
+    assert_eq!((*a, *c), (*zero, *two));
+    assert!(previous.aside(*b).is_none());
+    let after = rig_memory::Session::read(&store).ok()?;
+    let saved = &after.agents.first()?.conversation;
+    for ((id, aside), (at, call)) in writes.iter().zip(&pending) {
+        let value = serde_json::json!({"state": "started", "at": at, "call": call.id});
+        let expected = Aside::new("rig.call", Author::rig(), value).after(Some(at.reply));
+        assert_eq!(*aside, &expected);
+        assert_eq!(saved.aside(*id), Some(&expected));
+    }
+    let ids: Vec<_> = super::marks(saved).map(|(id, _)| id).collect();
+    assert_eq!(ids, [*two, *zero, *b]);
+    if let Some(noise) = noise {
+        let (id, _) = previous.asides().find(|(_, aside)| **aside == noise)?;
+        assert_eq!(saved.aside(id), Some(&noise));
+    }
+    Some(())
+}
+
+#[test]
+fn markcheck_restart_reuses_positions_in_dispatch_order() {
+    assert!(markcheck_run(false).is_some());
+}
+
+#[test]
+fn markcheck_restart_skips_invalid_result_before_real_start() {
+    assert!(markcheck_run(true).is_some());
+}

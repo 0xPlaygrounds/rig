@@ -1,0 +1,159 @@
+use std::{collections::HashMap, error::Error, sync::Arc};
+
+use rig_agent::run::{
+    AgentRun, AgentRunStep, ExecCall, ModelTurn, ModelTurnOutcome, PendingToolCall, RunSpec,
+    prepare_request,
+};
+use rig_core::{
+    DynModel,
+    completion::{Effort, GenerationOptions, ToolDefinition, Usage},
+    message::ToolName,
+    operation::Completion,
+    tool::{ToolExecutionError, ToolOutput, ToolResult},
+};
+use serde_json::json;
+
+pub trait Booth {
+    fn excerpt(&mut self, source: &str) -> Option<String>;
+    fn speak(&mut self, source: &str, quote: &str);
+}
+
+pub struct Visit {
+    pub spoken: Option<(String, String)>,
+    pub bills: Vec<Usage>,
+}
+
+fn tools() -> Result<Vec<Arc<ToolDefinition>>, rig_core::message::EmptyToolName> {
+    Ok(vec![
+        Arc::new(ToolDefinition::new(
+            ToolName::new("excerpt")?,
+            "Retrieve a transcript excerpt from a source.",
+            json!({
+                "type": "object",
+                "properties": {"source": {"type": "string"}},
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        )),
+        Arc::new(ToolDefinition::new(
+            ToolName::new("recite")?,
+            "Nominate a verbatim quotation from a previously retrieved excerpt of this source.",
+            json!({
+                "type": "object",
+                "properties": {"source": {"type": "string"}, "quote": {"type": "string"}},
+                "required": ["source", "quote"],
+                "additionalProperties": false
+            }),
+        )),
+    ])
+}
+
+enum Action {
+    Fetch(String),
+    Reject,
+}
+
+fn argument(call: &ExecCall, key: &str) -> Result<String, &'static str> {
+    call.tool_call()
+        .function
+        .arguments
+        .get(key)
+        .and_then(|value| value.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or("expected a nonblank string argument")
+}
+
+pub async fn visit(
+    model: DynModel<Completion>,
+    booth: &mut dyn Booth,
+    question: String,
+) -> Result<Visit, Box<dyn Error + Send + Sync>> {
+    let spec = RunSpec {
+        max_turns: Some(3),
+        options: GenerationOptions::new().reasoning(Effort::Medium),
+        ..RunSpec::new()
+    };
+    let tools = tools()?;
+    let mut run = AgentRun::from_spec(&spec, question, None);
+    let mut excerpts = HashMap::<String, String>::new();
+
+    let spoken = 'visit: loop {
+        let calls = match run.next_step()? {
+            AgentRunStep::Done(_) => break None,
+            AgentRunStep::CallModel {
+                prompt,
+                history,
+                turn,
+            } => {
+                let prepared = prepare_request(
+                    &spec,
+                    &model.capabilities().completion,
+                    prompt,
+                    &history,
+                    tools.clone(),
+                    None,
+                    None,
+                )?;
+                run.advertise_tools(turn, prepared.request.tools.clone());
+                let response = model.stream(prepared.request)?.finish().await?;
+                let turn = ModelTurn::from_response(response, prepared.policy);
+                if !matches!(run.model_response(turn)?, ModelTurnOutcome::Continue { .. }) {
+                    return Err("unexpected tool call".into());
+                }
+                continue;
+            }
+            AgentRunStep::CallTools { calls } => calls,
+        };
+
+        // Freeze every rejection before any sibling can change the evidence.
+        let mut plan = Vec::new();
+        for pending in calls {
+            let PendingToolCall::Execute(call) = pending else {
+                return Err("malformed tool call".into());
+            };
+            let source = argument(&call, "source")?;
+            let action = match call.name().as_str() {
+                "excerpt" => Action::Fetch(source),
+                "recite" => {
+                    let quote = argument(&call, "quote")?;
+                    if excerpts
+                        .get(&source)
+                        .is_some_and(|text| text.contains(&quote))
+                    {
+                        booth.speak(&source, &quote);
+                        break 'visit Some((source, quote));
+                    }
+                    Action::Reject
+                }
+                _ => return Err("unknown tool".into()),
+            };
+            plan.push((call, action));
+        }
+        if run.turn() == spec.effective_max_turns() {
+            break None;
+        }
+
+        for (call, action) in plan {
+            let result = match action {
+                Action::Reject => ToolResult::failed(ToolExecutionError::invalid_args(
+                    "Quote not in prior excerpt",
+                )),
+                Action::Fetch(source) => match booth.excerpt(&source) {
+                    Some(text) => {
+                        excerpts.insert(source, text.clone());
+                        ToolResult::success(ToolOutput::text(text))
+                    }
+                    None => ToolResult::failed(ToolExecutionError::not_found("Source unavailable")),
+                },
+            };
+            run.answer(call.answer(result))?;
+        }
+    };
+    let bills = run
+        .completion_calls()
+        .iter()
+        .map(|call| call.usage)
+        .collect();
+    Ok(Visit { spoken, bills })
+}

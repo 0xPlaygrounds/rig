@@ -1,0 +1,47 @@
+diff --git a/crates/rig-ecs/src/restore.rs b/crates/rig-ecs/src/restore.rs
+index 94bf338fd..9a713fed7 100644
+--- a/crates/rig-ecs/src/restore.rs
++++ b/crates/rig-ecs/src/restore.rs
+@@ -118,3 +118,5 @@ fn marks(
+-    conversation
+-        .asides()
+-        .filter_map(|(id, aside)| Some((id, aside.read(CALL_MARK)?)))
++    conversation.asides().filter_map(read_mark)
++}
++
++fn read_mark((id, aside): (AsideId, &Aside)) -> Option<(AsideId, CallMark)> {
++    Some((id, aside.read(CALL_MARK)?))
+@@ -193,0 +196,15 @@ pub(crate) fn settle_calls<'a, F: Fn() -> (ToolResult, ToolResultContext)>(
++/// Starts one of a batch of distinct positions. Only the original `prefix`
++/// of asides can contain its mark. Read it live even when aside ids saturate.
++pub(crate) fn start_call(
++    conversation: &mut rig_core::conversation::Conversation,
++    original: &OriginalCall,
++    prefix: usize,
++) {
++    let had = conversation
++        .asides()
++        .take(prefix)
++        .filter_map(read_mark)
++        .find(|(_, mark)| mark.slot().1 == Some(original.at));
++    write_mark(conversation, original, None, had.map(|(id, _)| id));
++}
++
+diff --git a/crates/rig-ecs/src/stage.rs b/crates/rig-ecs/src/stage.rs
+index c19dfcf5d..0e876b8fe 100644
+--- a/crates/rig-ecs/src/stage.rs
++++ b/crates/rig-ecs/src/stage.rs
+@@ -42 +42 @@ use std::cell::{Cell, RefCell};
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+@@ -74 +74 @@ use super::requests::RequestOf;
+-use super::restore::{Interrupted, answer_interrupted, mark_call, stop_restored};
++use super::restore::{Interrupted, answer_interrupted, start_call, stop_restored};
+@@ -1412,0 +1413 @@ fn start(
++        let mut prefixes = HashMap::new();
+@@ -1415 +1416,4 @@ fn start(
+-                mark_call(&mut conversation, original, None);
++                let prefix = prefixes
++                    .entry(agent)
++                    .or_insert_with(|| conversation.asides().count());
++                start_call(&mut conversation, original, *prefix);
