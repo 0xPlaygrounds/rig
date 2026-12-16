@@ -55,7 +55,13 @@ fn lines(call: &ToolRender) -> Vec<LookLine> {
         call.header(format!("cargo {}", parts.join(" ")), detail)
             .into(),
     ];
-    rows.extend(call.result_lines());
+    let path = args
+        .iter()
+        .filter_map(|arg| arg.as_str())
+        .skip_while(|arg| *arg != "--")
+        .skip(1)
+        .find(|arg| !arg.starts_with('-') && std::path::Path::new(arg).extension().is_some());
+    rows.extend(call.command_lines(path));
     rows
 }
 

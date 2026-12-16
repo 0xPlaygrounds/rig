@@ -1,5 +1,7 @@
 //! Looks: how the transcript draws calls, notes, content, asides and text.
 
+mod command;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -231,10 +233,25 @@ impl ToolRender {
     /// ([`rig_core::tool::OutputCut`]), naming the file with all of it, stays where the tool put it.
     /// Before the result, a running call's progress.
     pub fn result_lines(&self) -> Vec<LookLine> {
+        self.output_lines(|_| None)
+    }
+
+    /// Draw captured command output, recognizing unified diffs, JSON and numbered listings.
+    /// `path` selects a syntax for listings and is never opened.
+    pub fn command_lines(&self, path: Option<&str>) -> Vec<LookLine> {
+        self.output_lines(|text| command::render(text, path))
+    }
+
+    fn output_lines(&self, render: impl FnOnce(&str) -> Option<Vec<LookLine>>) -> Vec<LookLine> {
         let lines = if let Some(text) = self.result_text() {
             let failed = self.failed();
-            if !failed && let Some(lines) = diff::unified_lines(&text, &self.theme) {
-                return lines;
+            if !failed {
+                if let Some(lines) = diff::unified_lines(&text, &self.theme) {
+                    return lines;
+                }
+                if let Some(lines) = render(&text) {
+                    return lines;
+                }
             }
             text_rows(&text, result_style(failed && !self.stopped()))
         } else {

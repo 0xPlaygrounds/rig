@@ -60,7 +60,13 @@ fn main() -> std::io::Result<()> {
 From another session, change only the argument. Cargo owns dependency
 resolution, `Cargo.lock` and freshness. `clean` removes build artifacts,
 not source. In the terminal the file tools show highlighted source and
-diffs. The run result records the entry path and a short SHA-256 of its
+diffs. Cargo output can also show unified diffs, JSON and fenced code
+blocks. For numbered source, pass the filename after `--` and print each
+line with a number and a tab or two spaces. The first non-option argument
+with an extension after `--` supplies the language hint. No registration
+or Rig dependency is required.
+
+The run result records the entry path and a short SHA-256 of its
 contents observed at launch when available. `read` shows the current file,
 not a historical snapshot. Check earlier writes and edits in the transcript.
 The hash is not a proof of build inputs or the contents of other modules.

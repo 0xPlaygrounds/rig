@@ -131,7 +131,7 @@ pub(super) fn shell(view: &ToolRender) -> Vec<LookLine> {
     if lines.is_empty() {
         lines.push(view.header("$", "").into());
     }
-    lines.extend(view.result_lines());
+    lines.extend(view.command_lines(None));
     lines
 }
 
