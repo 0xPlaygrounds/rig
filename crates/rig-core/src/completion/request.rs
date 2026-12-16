@@ -1184,6 +1184,11 @@ impl std::fmt::Display for ContextUse {
     }
 }
 
+/// Estimated input tokens for projected text measured in UTF-16 units.
+pub fn projected_tokens(units: u64) -> u64 {
+    units.saturating_mul(2).div_ceil(7)
+}
+
 /// A token count in at most four characters plus a unit: `999`, `1.2k`,
 /// `45k`, `1.2M`.
 pub fn tokens_label(count: u64) -> String {

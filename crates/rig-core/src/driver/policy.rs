@@ -914,6 +914,14 @@ impl<W: Wire, T: Transport<W>> super::ErasedModel<W::Op> for Model<W, T> {
         self.wire.describe()
     }
 
+    fn request_fit(
+        &self,
+        request: &<W::Op as Operation>::Request,
+        projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit {
+        self.wire.request_fit(request, projection)
+    }
+
     /// `request` prepared and encoded as [`Model::call`] would, with nothing
     /// sent.
     fn dry_run(&self, request: <W::Op as Operation>::Request) -> Result<(), ProviderError> {

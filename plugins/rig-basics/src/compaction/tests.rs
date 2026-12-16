@@ -12,7 +12,7 @@ use rig_core::message::{AssistantContent, AssistantMessage, CallId, ToolName};
 use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::services::ProjectRoot;
 use rig_harness::workspace::ProjectWorkspace;
-use rig_memory::CompactionSettings;
+use rig_memory::{CompactionSettings, SummaryState};
 use rig_tools::workspace::{Contents, Stat, Workspace};
 
 use super::*;

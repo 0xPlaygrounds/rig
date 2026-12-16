@@ -19,6 +19,7 @@ use rig_harness::rig_core::catalog::ModelSpec;
 use rig_harness::rig_core::completion::ContextUse;
 use rig_harness::rig_core::http_client::{self, DynHttpClient, HttpClientExt};
 use rig_harness::rig_core::providers::registry::ProviderId;
+use rig_harness::rig_ecs::model::ReportedWindow;
 use rig_harness::rig_ecs::stage::AgentLoop;
 use rig_harness::rig_ecs::tasks::Wake;
 use serde_json::{Value, json};
@@ -142,10 +143,17 @@ pub(crate) fn drain_signals(
                         && conn.spec.id == model
                         && let Some(spec) = with_window(&conn.spec, limit)
                     {
-                        commands.entity(entity).insert(Connection {
-                            spec: Arc::new(spec),
-                            handler: conn.handler.clone(),
-                        });
+                        commands.entity(entity).insert((
+                            Connection {
+                                spec: Arc::new(spec),
+                                handler: conn.handler.clone(),
+                            },
+                            ReportedWindow {
+                                vendor: vendor.as_str().to_owned(),
+                                model: model.clone(),
+                                limit,
+                            },
+                        ));
                         inbox.pending_refresh.insert(entity);
                     }
                 }

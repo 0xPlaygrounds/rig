@@ -3,7 +3,7 @@
 //! `[compaction] reserve_tokens` of the model's input limit before each request of a turn, the
 //! request as it goes: before a prompt is sent (the prompt counted, never summarized) and after
 //! tool results. After a request refused as too long, or a reply the window cut short, it
-//! compacts and sends the request again, once.
+//! compacts and sends the request again. An opaque refusal may require a larger cut.
 //! `/compact [instructions]` compacts at once.
 //!
 //! A compaction keeps about `keep_recent_tokens` of the newest messages, never cutting between a
@@ -15,17 +15,18 @@
 //! [`prepare_compaction`] holds the cut, the prompts and the requests. A summary that failed, was
 //! cut short or is blank, or whose messages changed while it was written, replaces nothing and
 //! says why, and a model whose window leaves no room for any messages beside a summary's prompt
-//! and reply is not asked at all. A summary call's text is in [`Summarizing::summary`] in
+//! and reply is not asked at all. A summary call's text is in [`CompactionRun::summary`] in
 //! [`ReviewSystems::Act`], where a reviewer may edit it or set it to `None` to cancel.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use rig_core::catalog::ModelSpec;
-use rig_core::completion::{self, CompletionRequest, Reasoning, UnsupportedOption, tokens_label};
+use rig_core::completion::{self, CompletionRequest, Reasoning, tokens_label};
 use rig_core::conversation::Change;
 use rig_core::error::{ErrorKind, ErrorReport, FailureClass};
 use rig_core::message::StopReason;
+use rig_core::serve::{Projection, RequestFit, Serve};
 use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_ecs::prelude::*;
 use rig_ecs::retry::Verdict;
@@ -33,12 +34,11 @@ use rig_ecs::session_log::ConversationChanged;
 use rig_harness::AppKeepsExt;
 use rig_harness::settings::AppSettingsExt;
 use rig_harness::{PluginEntity, ProvidedBy};
+pub use rig_memory::CompactReason;
 use rig_memory::{
-    CompactionPreparation, CompactionSettings, SummaryFailure, SummaryState, already_compacted,
-    apply_summary, clamp_max_tokens, estimate_tokens, find_cut_point, fit_prefix, merge_split_turn,
-    no_history, prepare_compaction, prepare_compaction_at, request_tokens, serialize_bounded,
-    serialize_conversation, serialize_turn_prefix, summary_budget, summary_request, summary_text,
-    turn_prefix_budget, turn_prefix_request,
+    CompactionProgress, CompactionRun, CompactionSettings, SummaryFailure, already_compacted,
+    clamp_max_tokens, estimate_tokens, find_cut_point, prepare_compaction, request_tokens,
+    summary_text,
 };
 pub use rig_memory::{summarized_prefix, summary_author, summary_in, summary_state};
 use serde::Deserialize;
@@ -120,31 +120,6 @@ impl Plugin for CompactionPlugin {
 #[serde(transparent)]
 pub struct CompactionDefault(pub CompactionSettings);
 
-/// Why a conversation is compacted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CompactReason {
-    /// The user asked, with what to focus on, if anything.
-    Asked {
-        /// What the summary should focus on; may be empty.
-        focus: String,
-    },
-    /// The context leaves less than the reserve of the model's input limit free.
-    Threshold,
-    /// The model refused the request as too long.
-    Overflow,
-}
-
-impl CompactReason {
-    /// What the user asked the summary to focus on, trimmed; empty when they named nothing or
-    /// did not ask.
-    pub fn focus(&self) -> &str {
-        match self {
-            Self::Asked { focus } => focus.trim(),
-            Self::Threshold | Self::Overflow => "",
-        }
-    }
-}
-
 /// Compact the agent's conversation now, focused on `focus` when it is not empty. Refused while
 /// a turn runs.
 #[derive(EntityEvent, Reflect, Clone, Debug)]
@@ -175,244 +150,50 @@ struct Asked(u64);
 /// the first updating the summary so far; a turn the cut splits then takes one more call for the
 /// turn's earlier part. Nothing goes in until the last call's summary does. The kernel retries a
 /// failed one by `[retry]`, each call on a count of its own; one refused as too long is sent
-/// again with half the room, at most `MAX_SHRINK` times and only while that shortens it.
+/// again with half the room while that shortens it.
 #[derive(Component, Clone, Debug)]
-pub struct Summarizing {
-    /// Why.
-    pub reason: CompactReason,
-    /// The messages the summary replaces: the conversation before the first one kept, earlier
-    /// summaries included, as it was when planned. A summary that arrives after one of them
-    /// changed replaces nothing.
-    pub replaces: Arc<[Arc<completion::Message>]>,
-    /// The state the summary goes into: its files; the summary is written in once it is taken.
-    pub state: SummaryState,
-    /// The newest compaction's state, which the update prompt sends with its file lists; `None`
-    /// before the first compaction.
-    pub previous: Option<SummaryState>,
-    /// The messages this call summarizes.
-    pub messages: Arc<[Arc<completion::Message>]>,
-    /// The earlier part of a turn the cut splits, summarized by the next call.
-    pub turn_prefix: Option<Arc<[Arc<completion::Message>]>>,
-    /// On the call for a split turn's earlier part, the history summary it follows.
-    pub history: Option<String>,
-    /// This call's summary, read from the model's reply in [`ReviewSystems::Edit`]: `None` before,
-    /// and when the reply cannot be used. A reviewer in [`ReviewSystems::Act`] may replace it, or
-    /// set it to `None` to cancel the compaction.
-    pub summary: Option<String>,
-    /// The source of this chunk and the first message not yet sent. Keep it
-    /// separate from the public fields a reviewer can edit.
-    rest: Option<(Arc<[Arc<completion::Message>]>, usize)>,
-    /// How often this compaction was refused as too long.
-    shrink: u8,
-    /// After a refusal as too long, the most tokens of messages a request carries: half what the
-    /// refused one carried.
-    ceiling: Option<u64>,
+pub struct Summarizing(CompactionRun);
+impl std::ops::Deref for Summarizing {
+    type Target = CompactionRun;
+    fn deref(&self) -> &CompactionRun {
+        &self.0
+    }
 }
-
-/// The most times one compaction's requests are halved after a refusal as too long.
-const MAX_SHRINK: u8 = 3;
-
+impl std::ops::DerefMut for Summarizing {
+    fn deref_mut(&mut self) -> &mut CompactionRun {
+        &mut self.0
+    }
+}
 impl Summarizing {
-    /// The first summary call of a compaction of `conversation` for `reason`, keeping about
-    /// `keep_recent_tokens`; `None` when nothing would be summarized.
+    /// Choose the usual cut, or return `None` when there is nothing to summarize.
     pub fn plan(
         conversation: &rig_core::conversation::Conversation,
         keep_recent_tokens: u64,
         reason: CompactReason,
     ) -> Option<Self> {
-        let overflowed = reason == CompactReason::Overflow;
-        let prepared = prepare_compaction(conversation, keep_recent_tokens, overflowed)?;
-        Some(Self::of(prepared, reason))
+        CompactionRun::plan(conversation, keep_recent_tokens, reason).map(Self)
     }
-
-    /// The first summary call of a compaction of `conversation` for `reason` that keeps from
-    /// message `first_kept`, as a plugin that cuts its own way plans it; `None` when nothing
-    /// would be summarized or a tool result would be kept without its call
-    /// ([`prepare_compaction_at`]).
+    /// Choose an explicit cut, rejecting empty or unpaired prefixes.
     pub fn plan_at(
         conversation: &rig_core::conversation::Conversation,
         first_kept: usize,
         reason: CompactReason,
     ) -> Option<Self> {
-        let prepared = prepare_compaction_at(conversation, first_kept)?;
-        Some(Self::of(prepared, reason))
+        CompactionRun::plan_at(conversation, first_kept, reason).map(Self)
     }
-
-    /// The first summary call of the compaction `prepared` for `reason`.
-    fn of(prepared: CompactionPreparation, reason: CompactReason) -> Self {
-        let previous = prepared.previous;
-        let state = SummaryState {
-            summary: String::new(),
-            read_files: prepared.files.read_files,
-            modified_files: prepared.files.modified_files,
-        };
-        let (messages, turn_prefix, history) = match prepared.to_summarize.is_empty() {
-            // Rewrite an existing checkpoint rather than appending another split-turn
-            // block verbatim each time a single long turn crosses the window.
-            true => {
-                let first = previous.is_none() && !prepared.turn_prefix.is_empty();
-                (prepared.turn_prefix, None, first.then(|| no_history(None)))
-            }
-            false => {
-                let prefix =
-                    (!prepared.turn_prefix.is_empty()).then(|| prepared.turn_prefix.into());
-                (prepared.to_summarize, prefix, None)
-            }
-        };
-        Self {
-            reason,
-            replaces: prepared.replaces.into(),
-            state,
-            previous,
-            messages: messages.into(),
-            turn_prefix,
-            history,
-            summary: None,
-            rest: None,
-            shrink: 0,
-            ceiling: None,
-        }
-    }
-
     /// The work left after this chunk is known in messages, not in model calls.
     fn activity(&self) -> Name {
         if self.history.is_some() {
             return Name::new("compacting turn prefix");
         }
-        let Some((source, at)) = &self.rest else {
-            return Name::new("compacting history");
-        };
-        Name::new(format!(
-            "compacting history ({} messages, {} more)",
-            self.messages.len(),
-            source.len() - *at
-        ))
-    }
-
-    /// What this call's reply is called in a failure: the history summary or the turn prefix's.
-    fn label(&self) -> &'static str {
-        match self.history {
-            Some(_) => "Turn prefix summarization",
-            None => "Summarization",
+        match self.remaining() {
+            0 => Name::new("compacting history"),
+            left => Name::new(format!(
+                "compacting history ({} messages, {} more)",
+                self.messages.len(),
+                left
+            )),
         }
-    }
-
-    /// The request of this call to `spec`, with the agent's `reasoning` effort, its messages held
-    /// to the room the model leaves a summary and, after a refusal as too long, to half what the
-    /// refused request carried.
-    ///
-    /// # Errors
-    ///
-    /// When `spec` does not take the request's options.
-    pub fn request(
-        &self,
-        spec: &ModelSpec,
-        reasoning: Option<Reasoning>,
-    ) -> Result<CompletionRequest, UnsupportedOption> {
-        let focus = self.reason.focus();
-        // Both request builders already clamp to the model's own budget.
-        let budget = self.ceiling;
-        match self.history {
-            Some(_) => turn_prefix_request(&self.messages, focus, spec, reasoning, budget),
-            None => {
-                let previous = (self.previous.as_ref(), focus);
-                summary_request(&self.messages, previous, spec, reasoning, budget)
-            }
-        }
-    }
-
-    /// The most tokens of serialized messages this call's request carries to `spec`: what the
-    /// model takes beside the prompt and a summary's room, and after a refusal as too long, the
-    /// [`ceiling`](Self::ceiling) too. `None` when neither is known.
-    fn budget(&self, spec: &ModelSpec) -> Option<u64> {
-        let focus = self.reason.focus();
-        let most = match self.history {
-            Some(_) => turn_prefix_budget(focus, spec),
-            None => summary_budget((self.previous.as_ref(), focus), spec),
-        };
-        most.into_iter().chain(self.ceiling).min()
-    }
-
-    /// This call cut to the history that fits one request to `spec`, the rest of it left for the
-    /// next calls. An oversized split turn updates the history in chunks too.
-    fn fit(mut self, spec: &ModelSpec) -> Self {
-        let (source, at) = self
-            .rest
-            .take()
-            .unwrap_or_else(|| (self.messages.clone(), 0));
-        let pending = source.get(at..).unwrap_or_default();
-        let fit =
-            |budget: Option<u64>| budget.map_or(pending.len(), |limit| fit_prefix(pending, limit));
-        let mut take = fit(self.budget(spec));
-        if take < pending.len()
-            && let Some(summary) = self.history.take()
-        {
-            // The update prompt includes the previous checkpoint, so fit it anew.
-            self.previous = Some(SummaryState {
-                summary,
-                ..Default::default()
-            });
-            take = fit(self.budget(spec));
-        }
-        if at != 0 || take < pending.len() {
-            self.messages = pending.get(..take).unwrap_or(pending).into();
-        }
-        if take < pending.len() {
-            self.rest = Some((source, at + take));
-        }
-        self
-    }
-
-    /// The next call to fit, updating this checkpoint or summarizing the split turn.
-    fn next(&self, summary: &str) -> Option<Self> {
-        if self.rest.is_none() && self.turn_prefix.is_none() {
-            return None;
-        }
-        let mut next = self.clone();
-        next.summary = None;
-        if next.rest.is_some() {
-            summary.clone_into(&mut next.previous.get_or_insert_default().summary);
-        } else {
-            next.messages = next.turn_prefix.take()?;
-            next.history = Some(summary.into());
-        }
-        Some(next)
-    }
-
-    /// The tokens of the messages this call's request to `spec` carries.
-    fn sent(&self, spec: &ModelSpec) -> u64 {
-        let text = match (self.history.as_ref(), self.budget(spec)) {
-            (Some(_), budget) => serialize_turn_prefix(&self.messages, budget),
-            (None, Some(budget)) => serialize_bounded(&self.messages, budget),
-            (None, None) => serialize_conversation(&self.messages),
-        };
-        request_tokens((None, None), &[completion::Message::user(text)], None)
-    }
-
-    /// This call again after its request to `spec` was refused as too long, carrying half the
-    /// tokens of messages it carried, which [`serialize_bounded`] always holds it to; `None` after
-    /// [`MAX_SHRINK`] times, or when half is nothing.
-    fn overflowed(&self, spec: &ModelSpec) -> Option<Self> {
-        if self.shrink >= MAX_SHRINK {
-            return None;
-        }
-        let ceiling = self.sent(spec) / 2;
-        if ceiling == 0 {
-            return None;
-        }
-        let mut retry = self.clone();
-        if let Some((source, at)) = retry.rest.take() {
-            retry.messages = self
-                .messages
-                .iter()
-                .chain(source.get(at..)?)
-                .cloned()
-                .collect();
-        }
-        retry.shrink += 1;
-        retry.ceiling = Some(ceiling);
-        retry.summary = None;
-        Some(retry)
     }
 }
 
@@ -432,21 +213,27 @@ fn start(
     commands: &mut Commands,
     notices: &mut MessageWriter<Notice>,
     (agent, turn, hold): (Entity, Option<Entity>, Option<Entity>),
-    (route, spec, reasoning): (Option<&Connection>, &ModelSpec, Option<Reasoning>),
+    (route, connection, reasoning): (Option<&Connection>, &Connection, Option<Reasoning>),
     mut summarizing: Summarizing,
 ) -> bool {
     let request = if turn.is_none() && summarizing.messages.is_empty() {
         CompletionRequest::new(completion::Message::user(NOTHING))
     } else {
-        summarizing = summarizing.fit(spec);
-        if summarizing.budget(spec) == Some(0) {
-            let why = "Cannot compact: the model's window leaves no room for the conversation \
-                       beside the summary prompt and its reply.";
-            notices.write(Notice::error(agent, why));
-            return false;
-        }
-        match summarizing.request(spec, reasoning) {
-            Ok(request) => request,
+        match summarizing.0.admitted(
+            &connection.spec,
+            |request| connection.handler.0.request_fit(request, Projection::Cold),
+            reasoning,
+        ) {
+            Ok(Some((chunk, request))) => {
+                summarizing = Summarizing(chunk);
+                request
+            }
+            Ok(None) => {
+                let why = "Cannot compact: the model's window leaves no room for the conversation \
+                           beside the summary prompt and its reply.";
+                notices.write(Notice::error(agent, why));
+                return false;
+            }
             Err(why) => {
                 notices.write(Notice::error(agent, format!("Cannot compact: {why}.")));
                 return false;
@@ -522,6 +309,53 @@ fn over_threshold(
     Summarizing::plan_at(conversation, first_kept.min(end), CompactReason::Threshold)
 }
 
+fn pending_end(conversation: &Conversation, prompt: Option<&Prompt>) -> usize {
+    let messages = conversation.messages();
+    prompt
+        .and_then(|&Prompt(id)| conversation.index_of(id))
+        .filter(|&at| {
+            !messages
+                .get(at..)
+                .unwrap_or_default()
+                .iter()
+                .any(|message| matches!(&**message, completion::Message::Assistant(_)))
+        })
+        .unwrap_or(messages.len())
+}
+
+/// Fixed request framing of `model` (system prompt, tools, options) with `messages` as history.
+fn framed_request(
+    model: &ModelRequest,
+    messages: &[Arc<completion::Message>],
+) -> CompletionRequest {
+    let mut request = (*model.request).clone();
+    request
+        .chat_history
+        .retain(|message| matches!(&**message, completion::Message::System { .. }));
+    if let Some(prompt) = model.prompt.as_ref() {
+        request
+            .chat_history
+            .push(Arc::new(completion::Message::system(prompt.text())));
+    }
+    request.chat_history.extend(messages.iter().cloned());
+    request
+}
+
+/// Whether the protected pending suffix alone fits a cold request on `connection`.
+fn pending_fits(
+    model: &ModelRequest,
+    connection: &Connection,
+    conversation: &Conversation,
+    end: usize,
+) -> bool {
+    let pending = conversation.messages().get(end..).unwrap_or_default();
+    if pending.is_empty() {
+        return true;
+    }
+    let probe = framed_request(model, pending);
+    connection.handler.0.request_fit(&probe, Projection::Cold) == RequestFit::Fits
+}
+
 /// Before each turn's request, compacts when the request leaves less than the reserve of the
 /// input limit of the model it goes to free, before a prompt (which is counted and never cut) and
 /// before each request after tool results: the request is held, and built again once the summary
@@ -562,19 +396,9 @@ fn compact_near_the_window(
         };
         let (prompt, tried) = turns.get(turn).unwrap_or_default();
         let spec = &*connection.spec;
-        let messages = conversation.messages();
         // Before the turn's first reply, the message its prompt delivered is pending; whatever
         // came before it is context.
-        let end = prompt
-            .and_then(|&Prompt(id)| conversation.index_of(id))
-            .filter(|&at| {
-                !messages
-                    .get(at..)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|message| matches!(&**message, completion::Message::Assistant(_)))
-            })
-            .unwrap_or(messages.len());
+        let end = pending_end(conversation, prompt);
         let prompt = model.prompt.as_ref().map(|prompt| prompt.text());
         let tools = (spec.tools && !model.request.tools.is_empty())
             .then(|| serde_json::to_string(&model.request.tools).ok())
@@ -590,18 +414,45 @@ fn compact_near_the_window(
         };
         // A summary of the conversation shortens only a request that sends it.
         if tried.is_none()
-            && model.history.is_some()
-            && let Some(summarizing) = over_threshold(conversation, input, (&settings, spec), end)
+            && let Some(history) = &model.history
         {
-            let route = (
-                model.connection.as_ref(),
-                spec,
-                reasoning.and_then(|it| it.0),
-            );
-            let of = (agent, Some(turn), Some(call));
-            if start(&mut commands, &mut notices, of, route, summarizing) {
-                commands.entity(turn).try_insert(Tried::Threshold);
-                continue;
+            let plan = over_threshold(conversation, input, (&settings, spec), end).or_else(|| {
+                if !settings.enabled {
+                    return None;
+                }
+                let probe = framed_request(&model, history.messages());
+                if connection
+                    .handler
+                    .0
+                    .request_fit(&probe, Projection::Current)
+                    == RequestFit::Fits
+                {
+                    return None;
+                }
+                if !pending_fits(&model, connection, conversation, end) {
+                    return None;
+                }
+                let plan = Summarizing::plan(
+                    conversation,
+                    settings.keep_recent_tokens,
+                    CompactReason::Threshold,
+                );
+                match plan {
+                    Some(plan) if plan.replaces.len() <= end => Some(plan),
+                    _ => Summarizing::plan_at(conversation, end, CompactReason::Threshold),
+                }
+            });
+            if let Some(summarizing) = plan {
+                let route = (
+                    model.connection.as_ref(),
+                    connection,
+                    reasoning.and_then(|it| it.0),
+                );
+                let of = (agent, Some(turn), Some(call));
+                if start(&mut commands, &mut notices, of, route, summarizing) {
+                    commands.entity(turn).try_insert(Tried::Threshold);
+                    continue;
+                }
             }
         }
         let asked = model
@@ -713,15 +564,15 @@ fn on_compact(
     let keep = default.0.keep_recent_tokens;
     // A plugin may replan an empty `/compact` before Fit.
     let prepared = prepare_compaction(conversation, keep, false).unwrap_or_default();
-    let plan = Summarizing::of(prepared, reason);
-    let route = (None, &*connection.spec, reasoning.and_then(|it| it.0));
+    let plan = Summarizing(CompactionRun::of(prepared, reason));
+    let route = (None, connection, reasoning.and_then(|it| it.0));
     let of = (agent, None, None);
     start(&mut commands, &mut notices, of, route, plan);
 }
 
 /// After the model refused a turn's request as too long, or the window cut a reply short (it
 /// stopped at a limit having written less than its request asked for, [`Asked`]), compacts and
-/// sends the request again, once ([`Tried`]), as pi does; the reply cut short is dropped, its
+/// sends the request again ([`Tried`]); the reply cut short is dropped, its
 /// tool calls never run, and it is kept as an [`OMITTED`] aside. A second refusal or reply cut
 /// short after that fails the turn for good ([`FailureClass::Final`]), the second reply dropped
 /// and kept as the first, with a notice that recovery failed. Not when compaction is disabled.
@@ -740,7 +591,7 @@ fn recover_from_overflow(
         ),
     >,
     started: Query<&HoldOf, With<Summarizing>>,
-    turns: Query<(Option<&TurnOutcome>, Option<&Tried>)>,
+    turns: Query<(Option<&TurnOutcome>, Option<&Tried>, Option<&Prompt>)>,
     agents: Query<Compacting>,
     default: Res<CompactionDefault>,
     mut commands: Commands,
@@ -751,7 +602,7 @@ fn recover_from_overflow(
     }
     for ((call, SentTo(connection), model, outcome), (verdict, asked), of) in &replied {
         let (&CallOf(turn), &ForAgent(agent)) = of;
-        let Ok((ended, tried)) = turns.get(turn) else {
+        let Ok((ended, tried, prompt)) = turns.get(turn) else {
             continue;
         };
         let reply = outcome.completion();
@@ -775,7 +626,21 @@ fn recover_from_overflow(
         {
             continue;
         }
-        if matches!(tried, Some(Tried::Overflow)) {
+        let projected = connection
+            .handler
+            .0
+            .request_fit(&model.request, Projection::Cold);
+        // A token count identifies the model-window path. A bare refusal can instead
+        // be a smaller wire limit, where the token-based cut is only a first guess.
+        let counted = outcome.0.as_ref().err().is_some_and(|report| {
+            report
+                .message
+                .split_once(" token")
+                .is_some_and(|(before, _)| before.ends_with(|c: char| c.is_ascii_digit()))
+        });
+        let opaque = overflow && !counted && projected == RequestFit::Fits;
+        let repeat = matches!(tried, Some(Tried::Overflow));
+        if repeat && !opaque {
             // Compacting again would meet the same window: the turn fails for good.
             if cut_short {
                 let why = "Truncated response recovery failed after one compact-and-retry attempt.";
@@ -804,9 +669,31 @@ fn recover_from_overflow(
         };
         commands.entity(turn).try_insert(Tried::Overflow);
         let omitted = reply.filter(|_| cut_short).and_then(|it| it.message());
+        let end = pending_end(conversation, prompt);
+        if projected != RequestFit::Fits && !pending_fits(model, connection, conversation, end) {
+            let why = "the pending prompt exceeds the transport limit";
+            notices.write(Notice::error(
+                agent,
+                format!("Context overflow recovery failed: {why}"),
+            ));
+            commands.queue(move |world: &mut World| {
+                omit(world, agent, omitted);
+                fail_recovered(world, (call, agent), Some(why));
+            });
+            continue;
+        }
         let keep = default.0.keep_recent_tokens;
-        let Some(summarizing) = Summarizing::plan(conversation, keep, CompactReason::Overflow)
-        else {
+        let plan = Summarizing::plan(conversation, keep, CompactReason::Overflow);
+        let plan = if repeat
+            || ((opaque || projected != RequestFit::Fits)
+                && plan.as_ref().is_none_or(|plan| plan.replaces.len() > end))
+        {
+            // A second blind refusal must consume the entire remaining eligible suffix.
+            Summarizing::plan_at(conversation, end, CompactReason::Overflow)
+        } else {
+            plan
+        };
+        let Some(mut summarizing) = plan else {
             // pi omits the attempt before it compacts, so with nothing to summarize it is gone
             // all the same, and the run ends there.
             commands.queue(move |world: &mut World| {
@@ -815,21 +702,22 @@ fn recover_from_overflow(
             });
             continue;
         };
+        if opaque {
+            summarizing.refused(conversation.messages());
+        }
         // The route the request named, before adapters wrapped it, sized for where it went.
         let route = (
             model.connection.as_ref(),
-            &*connection.spec,
+            connection,
             reasoning.and_then(|it| it.0),
         );
         let of = (agent, Some(turn), Some(call));
         if !start(&mut commands, &mut notices, of, route, summarizing) {
             // A reply cut short is dropped all the same, so its tool calls never run.
-            if cut_short {
-                commands.queue(move |world: &mut World| {
-                    omit(world, agent, omitted);
-                    fail_recovered(world, (call, agent), Some("no summary request"));
-                });
-            }
+            commands.queue(move |world: &mut World| {
+                omit(world, agent, omitted);
+                fail_recovered(world, (call, agent), Some("no summary request"));
+            });
         } else {
             // As pi omits the attempt before it compacts: what streamed is not saved by a stop.
             commands.entity(call).try_remove::<Partial>();
@@ -961,7 +849,7 @@ fn taken(
 
 /// Takes a settled summary call. A chunk of the history starts the call for the next, and the
 /// history of a split turn the call for its earlier part, while the messages it replaces are as
-/// read; one refused as too long is sent again shorter ([`Summarizing::overflowed`]) while that
+/// read; one refused as too long is sent again shorter ([`CompactionRun::overflowed`]) while that
 /// shortens it. The last whole summary replaces the messages it read in the conversation as an
 /// entry of its own, a splice its log records, and the call it held is sent again, built anew. A
 /// failed summary, one a reviewer cancelled, one whose turn ended first, or one whose messages
@@ -974,8 +862,9 @@ fn take_summary(
         (&Summarizing, &ModelRequest, &Outcome, Option<&RetryVerdict>),
         Option<&HoldOf>,
     )>,
-    held: Query<&Effect>,
+    held: Query<(&Effect, &ModelRequest)>,
     ended: Query<&TurnOutcome>,
+    prompts: Query<&Prompt>,
     mut agents: Query<(
         &mut Conversation,
         Option<&Connection>,
@@ -1006,15 +895,15 @@ fn take_summary(
         false => taken((outcome, verdict), summarizing),
     };
     let changed = || NotTaken::Failed("the messages it summarized changed meanwhile".to_owned());
-    let unchanged = || still_reads(&conversation, &summarizing.replaces);
+    let unchanged = || summarizing.unchanged(&conversation);
     let hold = hold.map(|&HoldOf(call)| call);
     let route = model.connection.as_ref();
-    let spec = route.or(own).map(|it| &*it.spec);
+    let target = route.or(own);
     let of = (agent, Some(turn), hold);
-    let mut continue_with = |plan, notices: &mut MessageWriter<Notice>| {
-        spec.is_some_and(|spec| {
-            let route = (route, spec, reasoning.and_then(|it| it.0));
-            start(&mut commands, notices, of, route, plan)
+    let continue_with = |plan, commands: &mut Commands, notices: &mut MessageWriter<Notice>| {
+        target.is_some_and(|connection| {
+            let route = (route, connection, reasoning.and_then(|it| it.0));
+            start(commands, notices, of, route, Summarizing(plan))
         })
     };
     let refused = verdict.is_some_and(|RetryVerdict(it)| *it == Verdict::Overflow)
@@ -1023,11 +912,12 @@ fn take_summary(
         text = Err(changed());
     } else if refused
         && !ended
-        && let Some(retry) = spec.and_then(|spec| summarizing.overflowed(spec))
+        && let Some(retry) =
+            target.and_then(|connection| summarizing.overflowed(&connection.spec, &model.request))
     {
         let why = "The summary request outgrew the model's context window: sending less of it";
         notices.write(Notice::warn(agent, format!("{why}; {CANCEL}.")));
-        if continue_with(retry, &mut notices) {
+        if continue_with(retry, &mut commands, &mut notices) {
             return;
         }
     }
@@ -1036,7 +926,7 @@ fn take_summary(
     {
         if !unchanged() {
             text = Err(changed());
-        } else if continue_with(next, &mut notices) {
+        } else if continue_with(next, &mut commands, &mut notices) {
             return;
         } else {
             text = Err(NotTaken::Failed(
@@ -1044,41 +934,51 @@ fn take_summary(
             ));
         }
     }
+    let original = hold
+        .and_then(|call| held.get(call).ok())
+        .map(|(_, model)| model);
     let revision = conversation.revision();
     let summary = text.and_then(|text| {
         let end = summarizing.replaces.len();
         let older = (end, estimate_tokens(&summarizing.replaces));
         let kept = conversation.messages().get(end..).unwrap_or_default();
         let kept = (kept.len(), estimate_tokens(kept));
-        let summary = match &summarizing.history {
-            Some(history) => merge_split_turn(history, &text),
-            None => text,
-        };
-        let state = SummaryState {
-            summary,
-            ..summarizing.state.clone()
-        };
-        // Automatic compaction must make room. A manual checkpoint can be useful
-        // even when it summarizes only a few words.
-        if !matches!(summarizing.reason, CompactReason::Asked { .. })
-            && let Some(text) = state.message()
-            && estimate_tokens(&[completion::Message::user(text)]) >= older.1
-        {
-            return Err(NotTaken::Failed(
-                "the checkpoint would not reduce context".to_owned(),
-            ));
-        }
+        let candidate = original.map_or_else(
+            || {
+                let mut empty = CompletionRequest::new(completion::Message::user(""));
+                empty.chat_history.clear();
+                empty
+            },
+            |held| framed_request(held, &[]),
+        );
         #[cfg(feature = "tui")]
         let taken = (0..end).filter_map(|at| conversation.entry(at)).collect();
-        let spliced = apply_summary(&mut conversation, &summarizing.replaces, &state);
-        let spliced = spliced.ok_or_else(changed)?;
+        let last = pending_end(&conversation, prompts.get(turn).ok()).max(end);
+        let spliced =
+            match summarizing.finish(&mut conversation, text, last, &candidate, |request| {
+                target.map_or(RequestFit::Fits, |connection| {
+                    connection.handler.0.request_fit(request, Projection::Cold)
+                })
+            }) {
+                Ok(CompactionProgress::Continue(plan)) => {
+                    if continue_with(*plan, &mut commands, &mut notices) {
+                        return Ok(None);
+                    }
+                    return Err(NotTaken::Failed(
+                        "the rest of the conversation could not be summarized".to_owned(),
+                    ));
+                }
+                Ok(CompactionProgress::Spliced(spliced)) => spliced,
+                Err(why) => return Err(NotTaken::Failed(why.to_owned())),
+            };
         #[cfg(feature = "tui")]
         tui::keep(&mut commands, agent, &spliced, taken);
         let _ = spliced;
-        Ok((older, kept))
+        Ok(Some((older, kept)))
     });
     let failure = match summary {
-        Ok((older, kept)) => {
+        Ok(None) => return,
+        Ok(Some((older, kept))) => {
             notices.write(Notice::info(agent, compacted_text(older, kept)));
             None
         }
@@ -1113,7 +1013,7 @@ fn take_summary(
             });
         }
         (Some(call), _) => {
-            let parent = held.get(call).ok().and_then(|effect| effect.parent);
+            let parent = held.get(call).ok().and_then(|(effect, _)| effect.parent);
             supersede(&mut commands, (turn, agent, call), parent);
         }
         // The turn started for it is done, unless it ended.
@@ -1122,17 +1022,6 @@ fn take_summary(
         }
         (None, _) => {}
     }
-}
-
-/// Whether `conversation` still starts with the very messages of `replaces`, as a compaction
-/// read them.
-fn still_reads(conversation: &Conversation, replaces: &[Arc<completion::Message>]) -> bool {
-    let now = conversation.messages().get(..replaces.len());
-    now.is_some_and(|now| {
-        now.iter()
-            .zip(replaces)
-            .all(|(now, read)| Arc::ptr_eq(now, read))
-    })
 }
 
 /// Why the turn started for a `/compact` is done once its summary settled.

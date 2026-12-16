@@ -240,6 +240,7 @@ impl Plugin for AgentPlugin {
             order.labels.push(Persist.intern());
         }
         app.register_type::<fork::ForkBase>()
+            .register_type::<model::ReportedWindow>()
             .register_type::<tools::NoProgramTools>()
             .init_resource::<effects::Effects>()
             .init_resource::<SessionLog>()
@@ -297,6 +298,7 @@ impl Plugin for AgentPlugin {
             .add_observer(inbox::unmark)
             .add_observer(model::on_set_model)
             .add_observer(model::connect)
+            .add_observer(model::restore_window)
             .add_observer(model::check_effort)
             .add_observer(model::on_set_reasoning);
         stage::build(app);

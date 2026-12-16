@@ -1,5 +1,5 @@
 use rig_core::completion::CompletionRequest;
-use rig_memory::MIN_SUMMARY_OUTPUT;
+use rig_memory::{CompactionPreparation, MIN_SUMMARY_OUTPUT};
 
 use super::*;
 
@@ -38,7 +38,7 @@ fn a_repeated_split_updates_the_previous_checkpoint() {
         }),
         files: Default::default(),
     };
-    let plan = Summarizing::of(prepared, CompactReason::Threshold);
+    let plan = CompactionRun::of(prepared, CompactReason::Threshold);
     assert!(plan.history.is_none() && plan.turn_prefix.is_none());
     assert_eq!(plan.messages.len(), 1);
     assert_eq!(
@@ -66,18 +66,22 @@ fn a_large_split_turn_includes_its_middle_in_a_chunk() {
         previous: None,
         files: Default::default(),
     };
-    let mut plan = Some(Summarizing::of(prepared, CompactReason::Threshold));
+    let mut plan = Some(CompactionRun::of(prepared, CompactReason::Threshold));
     let mut sent = Vec::new();
     let mut offset = 0;
     while let Some(chunk) = plan.take() {
-        let chunk = chunk.fit(&spec);
+        let admitted = chunk.admitted(&spec, |_| RequestFit::Fits, None);
+        assert!(matches!(admitted, Ok(Some(_))));
+        let Ok(Some((chunk, request))) = admitted else {
+            return;
+        };
         let end = offset + chunk.messages.len();
         assert_eq!(
             chunk.replaces.get(offset..end),
             Some(chunk.messages.as_ref())
         );
         if sent.len() == 1 {
-            let retry = chunk.overflowed(&spec);
+            let retry = chunk.overflowed(&spec, &request);
             assert!(
                 retry.is_some_and(
                     |retry| chunk.replaces.get(offset..) == Some(retry.messages.as_ref())
@@ -234,11 +238,10 @@ fn a_chunk_refused_as_too_long_goes_again_shorter() {
     );
 }
 
-/// A summary always refused as too long is sent shorter at most three more times, and one whose
-/// half is nothing is not sent again; neither replaces anything.
+/// An opaque refusal halves each attempt until no smaller budget remains.
 #[test]
 fn a_summary_refused_as_too_long_stops_shrinking() {
-    let always = Model::from_stream_turns((0..6).map(|_| too_long()));
+    let always = Model::from_stream_turns((0..32).map(|_| too_long()));
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &always, 200_000, turns(0, 6));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -248,12 +251,7 @@ fn a_summary_refused_as_too_long_stops_shrinking() {
     let before = entries(app.world(), agent);
     compact(&mut app, &wakes, agent, "", 1);
     let sent = bodies(&always.requests());
-    assert_eq!(
-        sent.len(),
-        1 + usize::from(MAX_SHRINK),
-        "{:?}",
-        notices(&app)
-    );
+    assert!((5..32).contains(&sent.len()), "{:?}", notices(&app));
     let shrinking = sent.windows(2).all(|pair| match pair {
         [earlier, later] => later.len() < earlier.len(),
         _ => false,
@@ -520,4 +518,244 @@ fn an_overflow_on_a_trailing_giant_tool_result_summarizes_it_and_goes_again() {
     assert!(!resent.contains("TAIL-CANARY"), "{resent}");
     assert!(resent.contains("Turn Context (split turn)"), "{resent}");
     assert_eq!(summaries(&app, agent).len(), 1);
+}
+
+struct Capped {
+    inner: rig_core::serve::ErasedHandler,
+    declared: bool,
+    refusals: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Capped {
+    fn project(request: &CompletionRequest) -> RequestFit {
+        let actual = serde_json::to_vec(&request.chat_history)
+            .unwrap_or_default()
+            .len() as u64;
+        if actual > 160_000 {
+            RequestFit::Over {
+                actual,
+                limit: 160_000,
+                unit: "bytes",
+            }
+        } else {
+            RequestFit::Fits
+        }
+    }
+}
+
+impl Serve for Capped {
+    fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
+        self.inner.descriptor()
+    }
+    fn request_fit(&self, request: &CompletionRequest, _: Projection) -> RequestFit {
+        if self.declared {
+            Self::project(request)
+        } else {
+            RequestFit::Fits
+        }
+    }
+    async fn serve(
+        &self,
+        kind: rig_core::effect::EffectKind,
+        dispatch: rig_core::serve::Dispatch,
+    ) -> rig_core::serve::Reply {
+        if let rig_core::effect::EffectKind::Completion { request, .. } = &kind
+            && Self::project(request) != RequestFit::Fits
+        {
+            self.refusals
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return rig_core::serve::Reply::Outcome(Err(ErrorReport::new(
+                ErrorKind::Provider,
+                "prompt too long",
+            )));
+        }
+        self.inner.handle(kind, dispatch).await
+    }
+}
+
+fn exercise_cap(turns: usize, prompt: &str, declared: bool, irreducible: bool) -> Option<()> {
+    let model = Model::from_stream_turns((0..16).map(|_| reply("checkpoint")));
+    let (mut app, wakes) = start_with(&MemoryStore::default(), 20_000, |_| {});
+    let mut history: Vec<_> = (0..turns)
+        .flat_map(|i| {
+            [
+                Message::user(format!("q{i} {}", "a".repeat(10_000))),
+                Message::assistant("ok"),
+            ]
+        })
+        .collect();
+    if !declared {
+        history.push(Message::user("read this"));
+        history.extend(read("1", "cjk.txt", &"界".repeat(60_000)));
+        history.push(Message::assistant("read"));
+    }
+    let id = agent(&mut app, &model, 1_048_576, history.clone())?;
+    let refusals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    if let Some(mut connection) = app.world_mut().get_mut::<Connection>(id) {
+        connection.handler.0 = rig_core::serve::ErasedHandler::new(Capped {
+            inner: connection.handler.0.clone(),
+            declared,
+            refusals: refusals.clone(),
+        });
+    }
+    ask(&mut app, &wakes, id, prompt, 1);
+    let conversation = app.world().get::<Conversation>(id)?;
+    let messages = conversation.messages();
+    let count = refusals.load(std::sync::atomic::Ordering::Relaxed);
+    let expected_refusals = match (declared, irreducible) {
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, _) => 2,
+    };
+    if declared {
+        assert_eq!(count, expected_refusals, "{count}: {:?}", notices(&app));
+    } else {
+        assert!(count >= expected_refusals, "{count}: {:?}", notices(&app));
+    }
+    if !declared {
+        let commits = notices(&app)
+            .iter()
+            .filter(|notice| notice.starts_with("Compacted "))
+            .count();
+        assert_eq!(
+            commits,
+            if turns == 20 { 1 } else { 2 },
+            "{:?}",
+            notices(&app)
+        );
+    }
+    if irreducible {
+        assert!(
+            matches!(app.world().resource::<Ended>().0.as_slice(),[TurnOutcome::Failed(failure)] if failure.keeps_prompt()),
+            "{:?}",
+            notices(&app)
+        );
+        history.push(Message::user(prompt));
+        assert!(messages.iter().map(AsRef::as_ref).eq(&history));
+    } else {
+        assert_eq!(
+            answer(&app).as_deref(),
+            Some("checkpoint"),
+            "{:?}",
+            notices(&app)
+        );
+        assert!(messages.iter().any(|m| **m == Message::user(prompt)));
+        assert!(serde_json::to_vec(messages).unwrap_or_default().len() <= 160_000);
+        assert!(entries(app.world(), id).first().is_some_and(holds_summary));
+    }
+    let sent = sent(&model);
+    if declared && irreducible {
+        assert!(
+            sent.is_empty(),
+            "expected zero wasted summary calls, got {}",
+            sent.len()
+        );
+    } else {
+        let summaries = sent.len() - usize::from(!irreducible);
+        assert!(sent.iter().take(summaries).all(|s| !s.contains(prompt)));
+    }
+    Some(())
+}
+
+#[test]
+fn cx1_pending_cjk_over_half_the_cap_stays_verbatim() {
+    assert!(exercise_cap(10, &"界".repeat(27_000), true, false).is_some());
+}
+#[test]
+fn cx2_irreducible_cjk_preserves_history_and_prompt() {
+    assert!(exercise_cap(1, &"界".repeat(53_334), true, true).is_some());
+}
+#[test]
+fn cx4_opaque_byte_refusal_extends_past_a_cjk_tool_exchange() {
+    assert!(exercise_cap(20, "greetings!", false, false).is_some());
+}
+#[test]
+fn cx4_opaque_replay_refusal_extends_even_without_a_summary_refusal() {
+    assert!(exercise_cap(10, "greetings!", false, false).is_some());
+}
+
+#[test]
+fn a_serialized_run_resumes_between_chunks_and_rechecks_the_prefix() {
+    assert!(resume_between_chunks().is_some());
+}
+
+fn resume_between_chunks() -> Option<()> {
+    let model = Model::from_stream_turns([summary("done")]);
+    let connection = connect(&model)?;
+    let spec = (*connection.spec).clone().with_context_window(17_000);
+    let mut conversation = rig_core::conversation::Conversation::from_messages(turns(0, 60));
+    let run = CompactionRun::plan(&conversation, 100, CompactReason::Threshold)?;
+    let check = |request: &CompletionRequest| model.request_fit(request, Projection::Cold);
+    let (first, _) = run.admitted(&spec, check, None).ok()??;
+    let next = first.next("reviewed checkpoint")?;
+    let data = serde_json::to_vec(&next).ok()?;
+    let mut run = serde_json::from_slice::<CompactionRun>(&data).ok()?;
+    assert!(!run.unchanged(&conversation));
+    assert!(!run.rebind(&rig_core::conversation::Conversation::default()));
+    assert!(run.rebind(&conversation));
+    let mut count = first.messages.len();
+    loop {
+        let (chunk, _) = run.admitted(&spec, check, None).ok()??;
+        assert!(chunk.unchanged(&conversation));
+        count += chunk.messages.len();
+        assert!(count <= chunk.replaces.len());
+        let Some(next) = chunk.next("updated") else {
+            assert_eq!(count, chunk.replaces.len());
+            let last = conversation.messages().len();
+            let mut frame = CompletionRequest::new(Message::user(""));
+            frame.chat_history.clear();
+            assert!(matches!(
+                chunk.finish(&mut conversation, "updated".into(), last, &frame, check),
+                Ok(CompactionProgress::Spliced(_))
+            ));
+            return Some(());
+        };
+        run = next;
+    }
+}
+
+#[test]
+fn opaque_summary_ceiling_carries_across_later_chunks() {
+    assert!(carry_opaque_summary_ceiling().is_some());
+}
+
+fn carry_opaque_summary_ceiling() -> Option<()> {
+    let model = Model::from_stream_turns([summary("chunk summary")]);
+    let connection = connect(&model)?;
+    let spec = (*connection.spec).clone().with_context_window(1_048_576);
+    let mut messages = Vec::new();
+    for i in 0..24 {
+        messages.push(Message::user(format!("turn-{i} {}", "a".repeat(2_000))));
+        messages.push(Message::assistant("ok"));
+    }
+    let conversation = rig_core::conversation::Conversation::from_messages(messages);
+    let mut run = CompactionRun::plan(&conversation, 100, CompactReason::Overflow)?;
+    let check = |_: &CompletionRequest| RequestFit::Fits;
+    let mut refused = 0usize;
+    let mut accepted = Vec::new();
+    const CAP: usize = 14_000;
+    loop {
+        let (chunk, request) = run.admitted(&spec, check, None).ok()??;
+        let bytes = serde_json::to_vec(&request.chat_history).ok()?.len();
+        if bytes > CAP {
+            refused += 1;
+            run = chunk.overflowed(&spec, &request)?;
+            continue;
+        }
+        accepted.push(bytes);
+        let Some(next) = chunk.next("brief checkpoint") else {
+            break;
+        };
+        run = next;
+    }
+    assert!(
+        accepted.len() >= 4,
+        "expected multi-chunk run, got {accepted:?}"
+    );
+    // Only the initial chunk should need opaque ceiling discovery; later chunks reuse it.
+    assert!(
+        refused <= 3,
+        "expected ceiling reuse across chunks, got {refused} refusals"
+    );
+    Some(())
 }

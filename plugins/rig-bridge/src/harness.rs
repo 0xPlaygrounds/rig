@@ -453,8 +453,12 @@ pub(crate) enum Event {
     Began,
     /// The token counters of one inference.
     Usage(Usage),
+    /// One inference with a cumulative counter identifying repeated reports.
+    Metered { usage: Usage, total: u64 },
     /// Context window metrics reported at runtime by a harness.
     Context(ContextSnapshot),
+    /// A native checkpoint changed the harness's replay history.
+    Compacted,
     /// The program's own name for the session it saves, with which a
     /// later process [goes on](Launch::resume) from it.
     Saved(String),

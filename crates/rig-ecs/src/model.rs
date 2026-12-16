@@ -11,6 +11,7 @@ use rig_core::catalog::{Connector, ModelSpec};
 use rig_core::completion::{CompletionRequest, Reasoning, UnsupportedOption};
 use rig_core::effect::EffectKind;
 use rig_core::providers::registry::ConnectError;
+use rig_core::serve::Serve;
 use serde::{Deserialize, Serialize};
 
 use super::agent::{ActiveTurn, Agent, Notice};
@@ -154,6 +155,18 @@ pub struct Connection {
     pub spec: Arc<ModelSpec>,
     /// The model as an effect handler.
     pub handler: Handler,
+}
+
+/// The last runtime window observed for a specific model on this agent.
+#[derive(Component, Reflect, Clone, Serialize, Deserialize)]
+#[reflect(opaque, Component, Saved, Clone, Serialize, Deserialize)]
+pub struct ReportedWindow {
+    /// Vendor that supplied the report.
+    pub vendor: String,
+    /// Model id within that vendor.
+    pub model: String,
+    /// Reported input limit in tokens.
+    pub limit: u32,
 }
 
 /// The reasoning setting sent with each request, or `None` for the
@@ -387,6 +400,31 @@ impl Connection {
         refused
             .into_iter()
             .find(|refusal| refusal.option == "reasoning")
+    }
+}
+
+/// Restore the window before a queued turn can read the static catalog probe.
+pub(crate) fn restore_window(
+    inserted: On<Insert<(Connection, ReportedWindow)>>,
+    agents: Query<(&Connection, &ReportedWindow)>,
+    mut commands: Commands,
+) {
+    let Ok((conn, window)) = agents.get(inserted.entity) else {
+        return;
+    };
+    if conn.spec.provider.vendor() == window.vendor
+        && conn.spec.id == window.model
+        && let Some(limit) = conn.handler.0.restore_window(window.limit)
+        && conn.spec.input_limit() != Some(limit)
+    {
+        let spec = (*conn.spec)
+            .clone()
+            .with_context_window(limit)
+            .with_max_input_tokens(limit);
+        commands.entity(inserted.entity).insert(Connection {
+            spec: Arc::new(spec),
+            handler: conn.handler.clone(),
+        });
     }
 }
 

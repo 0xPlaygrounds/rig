@@ -420,9 +420,26 @@ impl RpcCodec for Codec {
                 let last = counted
                     .get("last")
                     .and_then(|last| parse_usage(last, false));
-                let events = [context.map(Event::Context), last.map(Event::Usage)];
+                let usage = last.map(|usage| {
+                    match counted
+                        .pointer("/total/totalTokens")
+                        .and_then(Value::as_u64)
+                    {
+                        Some(total) => Event::Metered { usage, total },
+                        None => Event::Usage(usage),
+                    }
+                });
+                let events = [context.map(Event::Context), usage];
                 return events.into_iter().flatten().collect();
             }
+            "thread/compacted" => Some(Event::Compacted),
+            "item/completed"
+                if params.pointer("/item/type").and_then(Value::as_str)
+                    == Some("contextCompaction") =>
+            {
+                Some(Event::Compacted)
+            }
+
             "turn/completed" => {
                 let turn = params.get("turn").unwrap_or(&Value::Null);
                 self.ended = Some(match turn.get("status").and_then(Value::as_str) {

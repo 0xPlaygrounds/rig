@@ -882,3 +882,24 @@ fn a_failed_turn_is_classified_by_its_error_info() {
         assert_eq!(report.message, "it failed");
     }
 }
+
+#[test]
+fn reports_native_checkpoints() {
+    let mut codec = without_tools();
+    assert_eq!(
+        codec.step("thread/compacted", &json!({})),
+        [Event::Compacted]
+    );
+    assert_eq!(
+        codec.step(
+            "item/completed",
+            &json!({"item":{"type":"contextCompaction"}})
+        ),
+        [Event::Compacted]
+    );
+    assert!(
+        codec
+            .step("item/completed", &json!({"item":{"type":"agentMessage"}}))
+            .is_empty()
+    );
+}

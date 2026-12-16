@@ -16,7 +16,7 @@ use futures::StreamExt;
 
 use crate::lock;
 use crate::{
-    completion::UnsupportedOption,
+    completion::{CompletionRequest, UnsupportedOption},
     effect::{Answered, EffectId, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey},
     error::{ErrorKind, ErrorReport},
     streaming::Relayed,
@@ -26,6 +26,31 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
+
+/// Which input to project before sending a completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Projection {
+    /// Continue a live session when available.
+    Current,
+    /// Require the entire request to fit a fresh session.
+    Cold,
+}
+
+/// A handler's local admission decision. Remote providers can still refuse a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestFit {
+    /// No known local constraint would reject this request.
+    Fits,
+    /// The first violated constraint in the transport's native unit.
+    Over {
+        /// Projected input size.
+        actual: u64,
+        /// Largest accepted value, inclusive.
+        limit: u64,
+        /// Measurement of both values.
+        unit: &'static str,
+    },
+}
 
 /// A registered effect handler returning an outcome or an owned stream.
 ///
@@ -85,6 +110,17 @@ pub trait Serve: WasmCompatSend + WasmCompatSync {
         dispatch: Dispatch,
     ) -> impl Future<Output = Reply> + WasmCompatSend + use<'_, Self>;
 
+    /// Projects the completion without starting a request or consuming a warm session.
+    fn request_fit(&self, _request: &CompletionRequest, _projection: Projection) -> RequestFit {
+        RequestFit::Fits
+    }
+
+    /// Seeds the transport with an earlier reported window until it learns a newer one.
+    /// Returns the effective limit, or `None` when this handler has no runtime window.
+    fn restore_window(&self, _limit: u32) -> Option<u32> {
+        None
+    }
+
     /// What dispatching `kind` may read and change, for a tool's handler
     /// ([`Tool::footprint`](crate::tool::Tool::footprint)); `None` when it
     /// cannot say, such as for arguments that do not parse.
@@ -114,6 +150,8 @@ pub trait Serve: WasmCompatSend + WasmCompatSync {
 
 /// Object-safe handler interface behind [`ErasedHandler`].
 trait Handler: WasmCompatSend + WasmCompatSync {
+    fn project(&self, request: &CompletionRequest, projection: Projection) -> RequestFit;
+    fn restore(&self, limit: u32) -> Option<u32>;
     fn describe(&self) -> HandlerDescriptor;
     fn dispatch(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply>;
     fn touches(&self, kind: &EffectKind) -> Option<Touches>;
@@ -121,6 +159,14 @@ trait Handler: WasmCompatSend + WasmCompatSync {
 }
 
 impl<T: Serve> Handler for T {
+    fn project(&self, request: &CompletionRequest, projection: Projection) -> RequestFit {
+        self.request_fit(request, projection)
+    }
+
+    fn restore(&self, limit: u32) -> Option<u32> {
+        self.restore_window(limit)
+    }
+
     fn describe(&self) -> HandlerDescriptor {
         self.descriptor()
     }
@@ -181,6 +227,14 @@ impl<H: Serve + ?Sized> Serve for Arc<H> {
 
     fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
         (**self).footprint(kind)
+    }
+
+    fn request_fit(&self, request: &CompletionRequest, projection: Projection) -> RequestFit {
+        (**self).request_fit(request, projection)
+    }
+
+    fn restore_window(&self, limit: u32) -> Option<u32> {
+        (**self).restore_window(limit)
     }
 
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
@@ -395,6 +449,14 @@ impl Serve for ErasedHandler {
 
     fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
         self.inner.handler.touches(kind)
+    }
+
+    fn request_fit(&self, request: &CompletionRequest, projection: Projection) -> RequestFit {
+        self.inner.handler.project(request, projection)
+    }
+
+    fn restore_window(&self, limit: u32) -> Option<u32> {
+        self.inner.handler.restore(limit)
     }
 
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {

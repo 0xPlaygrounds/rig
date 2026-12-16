@@ -2,6 +2,7 @@
 
 use rig_core::completion::Message;
 use rig_core::conversation::{Author, Entry, Halt};
+use rig_core::serve::{Projection, RequestFit, Serve};
 use rig_ecs::prelude::*;
 use rig_memory::{
     clamp_max_tokens, estimate_message_tokens, request_tokens, serialize_conversation,
@@ -71,7 +72,13 @@ pub(super) fn start(world: &mut World, agent: Entity, entries: &[Entry]) {
             && target.saturating_add(max).saturating_add(4096) < window
         {
             match summarization_request((SYSTEM, prompt), spec, None, Some(max)) {
-                Ok(request) => break request,
+                Ok(request)
+                    if connection.handler.0.request_fit(&request, Projection::Cold)
+                        == RequestFit::Fits =>
+                {
+                    break request;
+                }
+                Ok(_) => {}
                 Err(error) => {
                     world.write_message(Notice::warn(
                         agent,

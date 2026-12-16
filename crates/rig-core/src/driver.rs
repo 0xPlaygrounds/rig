@@ -166,6 +166,15 @@ where
     W: Wire<Op = crate::operation::Completion>,
     T: Transport<W>,
 {
+    /// Project this request against the wire's known limits without sending it.
+    pub fn request_fit(
+        &self,
+        request: &crate::completion::CompletionRequest,
+        projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit {
+        self.wire.request_fit(request, projection)
+    }
+
     /// Every option of `request` this model would refuse, found by preparing
     /// and encoding it as [`Self::call`] does, with nothing sent. It lists
     /// the refusals of the model's catalog entry
