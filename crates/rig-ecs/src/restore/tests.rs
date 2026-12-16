@@ -1847,6 +1847,85 @@ fn a_plugin_releasing_its_wait_cannot_overtake_an_earlier_read() {
     assert!(run_until(&mut app, started));
 }
 
+#[test]
+fn releasing_a_plugin_wait_after_gate_is_not_an_approval() {
+    use crate::stage::{Admitted, GateSystems, Waiting};
+
+    fn hide(calls: Query<(Entity, &ToolRequest), Added<Admitted>>, mut commands: Commands) {
+        for (entity, request) in &calls {
+            if request.call.function.name.as_str() == "peek" {
+                commands.entity(entity).insert(Waiting);
+            }
+        }
+    }
+
+    fn release(hidden: Query<Entity, With<Waiting>>, mut commands: Commands) {
+        for entity in &hidden {
+            commands.entity(entity).remove::<Waiting>();
+            commands.insert_resource(ReleasedCall(entity));
+        }
+    }
+
+    let mut app = two_reads(|app| {
+        app.add_systems(AgentPass, hide.in_set(PrepareSystems::Edit))
+            .add_systems(AgentPass, release.in_set(GateSystems::After));
+    });
+    let peek = app.world().resource::<ReleasedCall>().0;
+    let started = |world: &World| world.get::<Started>(peek).is_some();
+    assert!(run_until(&mut app, started));
+    let gated = &app.world().resource::<Gated>().0;
+    assert!(gated.iter().any(|(name, _)| name == "peek"), "{gated:?}");
+}
+
+#[test]
+fn a_failed_turn_retires_its_detached_writer_before_ending() {
+    use crate::stage::Admitted;
+    use crate::tools::UnavailableCalls;
+
+    #[derive(Resource)]
+    struct Writer(Entity);
+
+    fn replace(
+        calls: Query<(Entity, &ToolRequest, &ForAgent), (Added<Admitted>, With<CallOf>)>,
+        mut commands: Commands,
+    ) {
+        for (entity, request, &ForAgent(agent)) in &calls {
+            if request.call.function.name.as_str() == "look"
+                && let Ok(name) = ToolName::new("wait")
+            {
+                let mut writer = request.clone();
+                writer.call.function.name = name;
+                let id = commands.spawn((writer, ForAgent(agent))).id();
+                commands.entity(entity).insert(SupersededBy(id));
+                commands.insert_resource(Writer(id));
+            }
+        }
+    }
+
+    // The missing tool fails the turn before the replacement is admitted.
+    let model = Model::from_stream_turns([vec![
+        MockStreamEvent::tool_call("first", "missing", serde_json::json!({})),
+        MockStreamEvent::tool_call("second", "look", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let mut app = tools_app(&MemoryStore::default(), &model, |app| {
+        app.add_tool(Wait)
+            .insert_resource(UnavailableCalls(std::num::NonZeroU32::MIN))
+            .add_systems(AgentPass, replace.in_set(PrepareSystems::Edit));
+    });
+    if let Some(agent) = first_agent(&mut app) {
+        app.world_mut()
+            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    }
+    assert!(run_until(&mut app, |world| matches!(
+        world.resource::<Ended>().0.as_slice(),
+        [TurnOutcome::Failed(_)]
+    )));
+    let writer = app.world().resource::<Writer>().0;
+    assert!(app.world().get::<Started>(writer).is_none());
+    assert!(app.world().get::<Settled>(writer).is_some());
+}
+
 /// Restarts from just the log visible to the writer when it was invoked.
 fn check_writer_restart(asked: &[(&str, &str)], resume: bool, configure: impl FnOnce(&mut App)) {
     use crate::stage::Admitted;

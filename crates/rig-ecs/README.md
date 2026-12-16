@@ -33,6 +33,13 @@ tool that may make changes, Start records each original position and call ID
 it answers. On restart a start mark without a result means the effect may
 have happened. Reconcile it before permitting another attempt.
 
+Keep the replacement alive until every reply it answers has settled. For
+work shared across turns, do not attach it by `CallOf` to a turn that can
+end first. Despawning the turn despawns its calls. A stopping turn also
+stops work answering its reply, even if another turn shares it. Removing
+`Waiting` after Gate opens gives the tool another Gate pass before it can
+start. Use holds for approvals.
+
 For a database-backed world, await `Replica::hydrate(&store)` before running the
 app, pass the replica in an `Arc` to `session_log::open_session`, and await
 `replica.drain(&store)` from the host at persistence boundaries and after the

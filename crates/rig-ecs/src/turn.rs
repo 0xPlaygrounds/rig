@@ -1700,9 +1700,9 @@ pub(crate) fn back_off(
     }
 }
 
-/// Answers every admitted call of a failed or stopped turn that has not
-/// settled, in [`Stage::Commit`] before the kernel settles, with its
-/// [`answer_stopped`] fallback.
+/// Answers every unsettled, admitted call of a failed or stopped turn,
+/// including the active winners of its reply, in [`Stage::Commit`] before
+/// the kernel settles, with its [`answer_stopped`] fallback.
 /// The work of a call it answers is stopped ([`stop_running`]) for the
 /// stop's [`CancelReason`], or [`CancelReason::ParentEnded`] if the turn
 /// failed, so work holding a cleanup guard drains. It applies no
@@ -1712,11 +1712,13 @@ pub(crate) fn back_off(
 /// the last pass is left for Admit, where a new [`TurnCall`] carries the
 /// turn on.
 pub(crate) fn stop_calls(
-    turns: Query<(&TurnOutcome, &Calls), With<TurnOf>>,
+    turns: Query<(&TurnOutcome, &Turn, &Calls), With<TurnOf>>,
     calls: Query<Option<&Holds>, (With<Admitted>, Without<Settled>)>,
+    replies: Query<ReplyCall, With<Decision>>,
     mut commands: Commands,
 ) {
-    for (ending, of) in &turns {
+    let mut stopping = EntityHashSet::new();
+    for (ending, state, of) in &turns {
         let Some(why) = ending.stops() else {
             continue;
         };
@@ -1724,8 +1726,14 @@ pub(crate) fn stop_calls(
             TurnOutcome::Stopped(stop) => CancelReason::from(stop.cause().clone()),
             _ => CancelReason::ParentEnded,
         };
-        for call in of.iter() {
-            if let Ok(holds) = calls.get(call) {
+        let winners = state
+            .reply
+            .into_iter()
+            .flat_map(|reply| reply_slots(reply, of, &replies).map(|slot| slot.call.entity));
+        for call in of.iter().chain(winners) {
+            if let Ok(holds) = calls.get(call)
+                && stopping.insert(call)
+            {
                 release(&mut commands, holds);
                 let (why, reason) = (why.clone(), reason.clone());
                 commands.queue(move |world: &mut World| {
@@ -2087,19 +2095,17 @@ pub(crate) fn wait_in_order(
     }
 }
 
-/// Winners answering a user-steered reply, both at fallback and after
-/// Start accepts new messages. A winner need not belong to that agent.
-pub(crate) fn steered_calls(
+/// Winners answering any selected turn's reply, regardless of their own agent.
+pub(crate) fn reply_calls_if(
     turns: &Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
     replies: &Query<ReplyCall, With<Decision>>,
-    inboxes: &Inboxes,
+    select: impl Fn(Entity, Option<&TurnOutcome>) -> bool,
 ) -> impl Iterator<Item = Entity> {
     turns
         .iter()
         .filter_map(move |(&TurnOf(agent), state, calls, ending)| {
             let reply = state.reply?;
-            (!ending.is_some_and(TurnOutcome::is_stopping) && inboxes.user_steering(agent))
-                .then_some((reply, calls))
+            select(agent, ending).then_some((reply, calls))
         })
         .flat_map(move |(reply, calls)| {
             reply_slots(reply, calls, replies).map(|slot| slot.call.entity)
@@ -2126,7 +2132,9 @@ pub(crate) fn skip_steered(
     >,
     inboxes: Inboxes,
 ) {
-    for entity in steered_calls(&turns, &replies, &inboxes) {
+    for entity in reply_calls_if(&turns, &replies, |agent, ending| {
+        !ending.is_some_and(TurnOutcome::is_stopping) && inboxes.user_steering(agent)
+    }) {
         if let Ok(mut decision) = open.get_mut(entity)
             && !decision.is_decided()
         {
@@ -2196,7 +2204,7 @@ pub(crate) fn commit_replies(
 /// settled in this one, so [`commit_turn_calls`] takes in a reply that came
 /// as a plugin failed the turn. Not when a Review system failed.
 pub(crate) fn end_turns(
-    turns: Query<(Entity, &TurnOf, &TurnOutcome, Option<&Calls>), Without<Holds>>,
+    turns: Query<(Entity, &TurnOf, &Turn, &TurnOutcome, Option<&Calls>), Without<Holds>>,
     open: Query<(), (With<Effect>, Without<Settled>)>,
     arrived: Query<(), (With<TurnCall>, Added<Settled>)>,
     mut agents: Query<(&AgentId, &mut Conversation)>,
@@ -2204,7 +2212,12 @@ pub(crate) fn end_turns(
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    for (turn, &TurnOf(agent), outcome, calls) in &turns {
+    for (turn, &TurnOf(agent), state, outcome, calls) in &turns {
+        // While commit_replies still has a reply to discharge, a detached
+        // winner may not even be admitted, despite every direct call settling.
+        if state.reply.is_some() && calls.is_some() {
+            continue;
+        }
         let Ok((id, mut conversation)) = agents.get_mut(agent) else {
             continue;
         };

@@ -81,8 +81,8 @@ use super::tools::{
 use super::turn::{
     Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall, back_off,
     build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
-    judge_failures, keeps_settled, model_pool, reply_order, route_calls, skip_steered,
-    steered_calls, stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
+    judge_failures, keeps_settled, model_pool, reply_calls_if, reply_order, route_calls,
+    skip_steered, stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
 };
 
 /// One pass over the stages. Plugins add their systems to it in a
@@ -664,9 +664,10 @@ pub struct EffectRecorded(pub EffectRecord);
 /// On a call of a model's reply that waits for an earlier call of that
 /// reply it must not run beside ([`Footprint`]) to settle. The kernel sets
 /// and clears its waits when [`Stage::Gate`] opens. Link changes can add
-/// waits at [`Stage::Start`], but only Gate can release a waiting call.
+/// waits at [`Stage::Start`]. Removing a tool's wait after Gate opens
+/// gives it another Gate pass before it can start.
 #[derive(Component, Reflect, Debug, Default)]
-#[component(storage = "SparseSet", on_discard = released_wait, on_remove = moved::<Waiting>)]
+#[component(storage = "SparseSet", on_discard = released_wait, on_remove = wait_removed)]
 #[reflect(Component, Default)]
 pub struct Waiting;
 
@@ -682,6 +683,13 @@ fn released_wait(mut world: DeferredWorld, context: HookContext) {
             .commands()
             .entity(context.entity)
             .try_remove::<ReplyWait>();
+    }
+}
+
+fn wait_removed(mut world: DeferredWorld, context: HookContext) {
+    if let Some(mut passes) = world.get_resource_mut::<Passes>() {
+        passes.released.insert(context.entity);
+        passes.moved::<Waiting>(context.entity);
     }
 }
 
@@ -794,6 +802,8 @@ struct Passes {
     blocked: bool,
     /// What moved last, for the warning when the loop does not settle.
     last: Option<(&'static str, Entity)>,
+    /// Waits removed since the gates could first see this pass's candidates.
+    released: EntityHashSet,
     /// The failed systems already named in a notice.
     noticed: HashSet<String>,
 }
@@ -922,6 +932,7 @@ pub(crate) fn build(app: &mut App) {
                     answer_unprepared,
                     compute_footprints.run_if(moved_since_quiet),
                     wait_in_order.run_if(moved_since_quiet),
+                    |mut passes: ResMut<Passes>| passes.released.clear(),
                 )
                     .chain()
                     .in_set(Enter(Stage::Gate)),
@@ -1320,10 +1331,9 @@ fn start(
         Query<ReplyCall, With<Decision>>,
         Inboxes,
     ),
-    (changed, mut removed, mut released, waiting): (
+    (changed, mut removed, waiting): (
         Query<(), Changed<SupersededBy>>,
         RemovedComponents<SupersededBy>,
-        RemovedComponents<Waiting>,
         Query<
             (Entity, &Decision, Option<&CallOf>),
             (
@@ -1365,17 +1375,18 @@ fn start(
         .iter_mut()
         .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item.of))
         .filter(|item| {
-            // A call hidden by a link may have missed every gate.
+            // A link or wait can hide a call from every gate. Releasing a
+            // hold, by contrast, can be a coordinator's approval.
             if item.tool.is_some() && unlinked.contains(&item.entity) {
                 passes.moved::<SupersededBy>(item.entity);
                 return false;
             }
-            true
+            item.tool.is_none() || !passes.released.contains(&item.entity)
         })
         .collect();
     // Changing an earlier slot or releasing a plugin's wait can expose a
     // conflict. Filter before writing any start marks, not via deferred commands.
-    let recheck = released.read().count() != 0 || !unlinked.is_empty() || !changed.is_empty();
+    let recheck = !passes.released.is_empty() || !unlinked.is_empty() || !changed.is_empty();
     let replacements = ready
         .iter()
         .filter(|item| item.supersedes && item.tool.is_some() && changes(true, item.footprint))
@@ -1384,7 +1395,9 @@ fn start(
     if recheck || ready.iter().any(|item| item.tool.is_some()) {
         order
             .blocked
-            .extend(steered_calls(&turns, &replies, &inboxes));
+            .extend(reply_calls_if(&turns, &replies, |agent, ending| {
+                ending.is_some_and(TurnOutcome::is_stopping) || inboxes.user_steering(agent)
+            }));
         ready.retain(|item| !order.blocked.contains(&item.entity));
     }
     // Replacing a link need not fire its add hook. Give a newly free
