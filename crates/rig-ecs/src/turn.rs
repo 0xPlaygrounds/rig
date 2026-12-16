@@ -1159,7 +1159,7 @@ pub(crate) struct Unbuilt {
 /// sections.
 #[derive(SystemParam)]
 pub(crate) struct Parts<'w, 's> {
-    tools: Query<'w, 's, (&'static ToolDef, Has<HostsProgram>)>,
+    tools: Query<'w, 's, (&'static ToolDef, Has<HostsProgram>), Without<super::tools::CallerOnly>>,
     sections: Query<'w, 's, (&'static PromptSection, Option<&'static SectionOf>)>,
 }
 

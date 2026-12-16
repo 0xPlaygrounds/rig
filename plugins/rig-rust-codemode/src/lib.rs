@@ -24,12 +24,13 @@ use std::time::{Duration, Instant};
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_tasks::{AsyncComputeTaskPool, TaskPool};
-use rig_core::tool::{ExitStatus, Scope, ToolExecutionError, ToolResult, Touches};
+use rig_core::message::ToolResultContent;
+use rig_core::tool::{ExitStatus, Scope, ToolExecutionError, ToolOutput, ToolResult, Touches};
 use rig_ecs::agent::AgentId;
 use rig_ecs::caller::AgentCaller;
 use rig_ecs::tasks::{Running, Wake};
-use rig_ecs::tools::{AppToolsExt, ToolCalled, ToolOptions};
-use rig_harness::prelude::CallOutput;
+use rig_ecs::tools::{AppToolsExt, CallerOnly, ToolCalled, ToolDef, ToolOptions};
+use rig_harness::prelude::{AppPerCallExt, AppSettingsExt, CallOutput};
 use rig_harness::prelude::{Processes, ProjectRoot, RigHome, Scratch, ShellOutput, WorkDir};
 use rig_tools::{OutputLimit, Shell};
 use schemars::JsonSchema;
@@ -50,6 +51,12 @@ const DESCRIPTION: &str = "Run native Cargo, unsandboxed. Default project=curren
     delegate_all and Worker::report. Give joined workers self-contained briefs; they cannot \
     run program tools. Check effects before retrying.";
 
+#[derive(Resource, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Settings {
+    file_services: bool,
+}
+
 /// The plugin that adds the `cargo` tool.
 #[derive(Default)]
 pub struct RustCodeModePlugin;
@@ -59,9 +66,15 @@ impl Plugin for RustCodeModePlugin {
         app.init_resource::<RigHome>()
             .init_resource::<ProjectRoot>()
             .init_resource::<Processes>()
-            .init_resource::<ShellOutput>();
+            .init_resource::<ShellOutput>()
+            .add_setting::<Settings>("rust_codemode");
+        let mut description = DESCRIPTION.to_owned();
+        if app.world().resource::<Settings>().file_services {
+            register_services(app);
+            description.push_str(" File operations are host services, not direct tools. Use project=home for the files CLI: run -q --bin files -- read PATH, image PATH, write PATH (stdin), or edit PATH (stdin JSON pairs). Paths resolve from the agent directory. Never bypass a refusal.");
+        }
         let root = app.world().resource::<RigHome>().0.root().join("rust");
-        let description = format!("{DESCRIPTION} Home workspace: {}", root.display());
+        let description = format!("{description} Home workspace: {}", root.display());
         app.add_program_tool(
             CARGO,
             &description,
@@ -72,6 +85,34 @@ impl Plugin for RustCodeModePlugin {
         );
         #[cfg(feature = "tui")]
         looks::add(app);
+    }
+}
+
+fn register_services(app: &mut App) {
+    // Keep existing registrations and their gates. Supply the same workspace
+    // operations when the model-facing file plugins are disabled.
+    let world = app.world_mut();
+    let mut defs = world.query::<&ToolDef>();
+    let registered: Vec<_> = defs.iter(world).map(|d| d.0.name.to_string()).collect();
+    if !registered.iter().any(|n| n == "read") {
+        app.add_tool_per_call(rig_tools::Read::default(), ToolOptions::default());
+    }
+    if !registered.iter().any(|n| n == "write") {
+        app.add_tool_per_call(rig_tools::Write::default(), ToolOptions::default());
+    }
+    if !registered.iter().any(|n| n == "edit") {
+        app.add_tool_per_call(rig_tools::Edit::default(), ToolOptions::default());
+    }
+    let world = app.world_mut();
+    let tools: Vec<_> = world
+        .query::<(Entity, &ToolDef)>()
+        .iter(world)
+        .filter_map(|(entity, d)| {
+            matches!(d.0.name.as_str(), "read" | "write" | "edit").then_some(entity)
+        })
+        .collect();
+    for entity in tools {
+        world.entity_mut(entity).insert(CallerOnly);
     }
 }
 
@@ -315,6 +356,12 @@ async fn run(
         Ok(ran) => {
             output.push_str(&ran.output);
             if ran.status == ExitStatus::Exited(0) {
+                if let Some(image) = bridge.as_ref().and_then(Bridge::take_image) {
+                    return match ToolOutput::content(vec![ToolResultContent::text(output), image]) {
+                        Ok(blocks) => ToolResult::success(blocks),
+                        Err(error) => ToolResult::failed(error),
+                    };
+                }
                 return ToolResult::success(output.into());
             }
         }

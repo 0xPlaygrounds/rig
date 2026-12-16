@@ -17,6 +17,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{Either, Shared, select};
+use rig_core::message::ToolResultContent;
 use rig_core::tool::ToolResult;
 use rig_ecs::agent::AgentId;
 use rig_ecs::caller::AgentCaller;
@@ -79,6 +80,7 @@ impl Attempts {
 /// The connections of the calls not yet answered, so the end closes what
 /// one still reads or writes. A call takes its own out when it is done.
 struct Calls {
+    image: Option<ToolResultContent>,
     attempts: Attempts,
     /// Taking the sender closes admission and wakes every waiting call.
     cancel: Option<oneshot::Sender<()>>,
@@ -106,6 +108,8 @@ impl Drop for Registered {
 
 #[derive(Deserialize)]
 struct Request {
+    #[serde(default)]
+    attach_image: bool,
     name: String,
     args: Value,
 }
@@ -123,6 +127,7 @@ impl Bridge {
             agent,
             cancelled: cancelled.shared(),
             calls: Mutex::new(Calls {
+                image: None,
                 attempts: Attempts::default(),
                 cancel: Some(cancel),
                 streams: HashMap::new(),
@@ -149,6 +154,11 @@ impl Bridge {
         let mut calls = self.open.calls();
         drop(calls.cancel.take());
         calls.attempts
+    }
+
+    /// One image from a successful, settled tool result, never from program text.
+    pub(super) fn take_image(&self) -> Option<ToolResultContent> {
+        self.open.calls().image.take()
     }
 
     /// The socket the program connects to.
@@ -223,17 +233,29 @@ fn answer(registered: Registered) {
     if BufReader::new(stream).read_line(&mut line).is_err() || line.is_empty() {
         return;
     }
-    let (ok, text) = match serde_json::from_str::<Request>(&line) {
+    let request = serde_json::from_str::<Request>(&line);
+    let attach = request.as_ref().is_ok_and(|r| r.attach_image);
+    let (ok, text) = match request {
         Ok(request) => registered.open.call(request),
         Err(error) => (false, format!("a bad request: {error}")),
     };
-    let mut reply = json!({ "ok": ok, "text": text }).to_string();
+    let mut reply = json!({ "ok": ok, "text": text, "attached": attach && ok }).to_string();
     reply.push('\n');
     let _ = stream.write_all(reply.as_bytes());
 }
 
 impl Open {
-    fn call(&self, Request { name, args }: Request) -> (bool, String) {
+    fn call(
+        &self,
+        Request {
+            name,
+            args,
+            attach_image,
+        }: Request,
+    ) -> (bool, String) {
+        if attach_image && name != "read" {
+            return (false, "attach_image requires a read request".into());
+        }
         let mut call = Box::pin(self.caller.call_tool(self.agent.clone(), &name, args));
         // Only the first poll submits work. Serialize that poll with shutdown,
         // but never hold the lock while waiting for an answer.
@@ -251,10 +273,28 @@ impl Open {
                 Either::Right(_) => return (false, ENDED.to_owned()),
             },
         };
-        match answered {
-            Ok(result) => (self.record(&result), result.output().render()),
-            Err(error) => (false, error.to_string()),
+        let result = match answered {
+            Ok(result) => result,
+            Err(error) => return (false, error.to_string()),
+        };
+        let ok = self.record(&result);
+        if ok && attach_image {
+            let Some(image) = result
+                .output()
+                .as_content()
+                .iter()
+                .find(|v| matches!(v, ToolResultContent::Image(_)))
+            else {
+                return (false, "The read returned no image.".into());
+            };
+            let mut calls = self.calls();
+            if calls.cancel.is_none() || calls.image.is_some() {
+                return (false, "Only one image per active run is supported.".into());
+            }
+            calls.image = Some(image.clone());
+            return (true, "Image attached to the Cargo result.".into());
         }
+        (ok, result.output().render())
     }
 
     fn record(&self, result: &ToolResult) -> bool {
