@@ -41,6 +41,14 @@ width; exports run the same systems with no pane. A cached item enters the
 batch again when its inputs change; increment `RenderRevision.0` when anything
 else a look reads changes, or when looks are added or removed at runtime.
 
+For command output, use `ToolRender::command_lines(path)` instead of
+`result_lines()`. Like the Cargo and shell looks, this recognizes unified
+diffs, JSON and fenced code blocks. Supply a filename for syntax colors on
+numbered listings. The view uses only captured text and the filename, never
+opens the file, and leaves tool results unchanged. Unrecognized text, errors
+and progress keep their ordinary presentation. Detection beyond diffs is
+limited to successful results of at most 64 KiB.
+
 A crate that also builds without the view puts its rig-tui code behind a
 default `tui` feature. `rig_tui::ratatui` and `rig_tui::crossterm` are
 re-exported. Without rig-tui the agent answers `-p` or piped stdin only. Tests
