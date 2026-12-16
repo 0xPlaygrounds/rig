@@ -71,7 +71,7 @@ use super::effects::{Effects, Handler, HandlerOutput};
 use super::fork::{Forking, make_forks};
 use super::inbox::{Inboxes, Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
 use super::requests::RequestOf;
-use super::restore::{Interrupted, answer_interrupted, mark_call, stop_restored};
+use super::restore::{Interrupted, answer_interrupted, mark_calls, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
 use super::tasks::{Running, Wake, drain_or_drop, finish};
 use super::tools::{
@@ -1409,27 +1409,23 @@ fn start(
         .peekable();
     let mut unsaved = None;
     if changing.peek().is_some() {
-        let mut conversations = saving.p1();
-        let mut mark = |agent, original: &OriginalCall| {
-            if let Ok(mut conversation) = conversations.get_mut(agent) {
-                mark_call(&mut conversation, original, None);
-            }
-        };
         // Keep effect order even when one winner answers several slots.
-        for item in changing.filter(|item| item.tool.is_some()) {
-            if let Some(slots) = order.replacements.get(&item.entity) {
-                for &(agent, original) in slots {
-                    mark(agent, original);
-                }
-            } else if let Some(original) = item.original
-                && let Some((&TurnOf(agent), state, _, _)) =
-                    item.of.and_then(|of| turns.get(of.0).ok())
-                && state.reply.is_some()
-                && state.reply == item.effect.parent
-            {
-                mark(agent, original);
-            }
-        }
+        let starts = changing
+            .filter(|item| item.tool.is_some())
+            .flat_map(|item| {
+                let slots = order.replacements.get(&item.entity);
+                let direct = item
+                    .original
+                    .filter(|_| slots.is_none())
+                    .and_then(|original| {
+                        let (&TurnOf(agent), state, ..) = turns.get(item.of?.0).ok()?;
+                        (state.reply.is_some() && state.reply == item.effect.parent)
+                            .then_some((agent, original))
+                    });
+                slots.into_iter().flatten().copied().chain(direct)
+            })
+            .map(|(agent, original)| (agent, original, None));
+        mark_calls::<fn() -> (ToolResult, ToolResultContext)>(&mut saving.p1(), starts);
         if let Some(agent) = saving.p0().save() {
             passes.moved::<Conversation>(agent);
         }

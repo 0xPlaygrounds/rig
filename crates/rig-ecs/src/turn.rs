@@ -62,7 +62,7 @@ use super::inbox::{DeliveryMode, Inboxes, Incoming, Unanswered, deliver, keep_on
 use super::model::{Connection, ReasoningSetting};
 use super::prompt::{PromptSection, SectionOf};
 use super::requests::Requests;
-use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, settle_calls};
+use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_calls};
 use super::retry::{RetryPolicy, Verdict};
 use super::session_log::{SessionLog, save_conversation};
 #[cfg(doc)]
@@ -2154,9 +2154,6 @@ pub(crate) fn commit_replies(
             continue;
         };
         let calls: Vec<_> = reply_slots(reply, calls, &replies).collect();
-        let Ok(mut conversation) = agents.get_mut(agent) else {
-            continue;
-        };
         if calls.iter().any(|slot| !slot.call.settled) {
             let settled = calls
                 .iter()
@@ -2167,11 +2164,14 @@ pub(crate) fn commit_replies(
                         let kept = facts(slot.call.published, slot.call.kept);
                         (outcome.tool_result(), kept.unwrap_or_default())
                     };
-                    Some((slot.original, answer))
+                    Some((agent, slot.original, Some(answer)))
                 });
-            settle_calls(conversation, settled);
+            mark_calls(&mut agents, settled);
             continue;
         }
+        let Ok(mut conversation) = agents.get_mut(agent) else {
+            continue;
+        };
         state.reply = None;
         let unanswered = Outcome::from(ToolResult::failed(ToolExecutionError::other(
             "the call had no result",

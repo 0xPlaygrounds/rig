@@ -144,75 +144,75 @@ fn reconcile_marks(
         .map(move |i| Some(marks.get_mut(i?)?.take()?.1))
 }
 
-/// Settles distinct originals in reply order. Only the first valid mark at
-/// each position counts. Drop settled positions before asking for any facts.
-pub(crate) fn settle_calls<'a, F: Fn() -> (ToolResult, ToolResultContext)>(
-    conversation: Mut<'_, Conversation>,
-    calls: impl Iterator<Item = (&'a OriginalCall, F)> + Clone,
-) {
-    let mut probe = calls.clone();
-    let Some((first, answer)) = probe.next() else {
-        return;
-    };
-    let conversation = conversation.into_inner();
-    if probe.next().is_none() {
-        return mark_call(conversation, first, Some(&answer));
-    }
-    let mut owed: HashMap<_, _> = calls.clone().map(|(call, _)| (call.at, None)).collect();
-    let mut missing = owed.len();
-    for (id, mark) in marks(conversation) {
-        let Some(at) = mark.slot().1 else { continue };
-        let Some(slot) = owed.get_mut(&at).filter(|slot| slot.is_none()) else {
-            continue;
-        };
-        // At saturation an earlier addition may overwrite this id. Recheck it live.
-        if id.get() == u64::MAX || matches!(mark, CallMark::Started { .. }) {
-            *slot = Some(id);
-        } else {
-            owed.remove(&at);
-        }
-        missing -= 1;
-        if missing == 0 {
-            break;
-        }
-    }
-    if owed.is_empty() {
-        return;
-    }
-    for (call, answer) in calls {
-        let Some(had) = owed.remove(&call.at) else {
-            continue;
-        };
-        if had.is_some_and(|id| id.get() == u64::MAX) {
-            mark_call(conversation, call, Some(&answer));
-        } else {
-            write_mark(conversation, call, Some(&answer), had);
-        }
-    }
+/// Position, aside and settlement status of each valid positioned mark.
+fn positions(conversation: &Conversation) -> impl Iterator<Item = (CallRef, AsideId, bool)> {
+    marks(conversation).filter_map(|(id, mark)| {
+        Some((mark.slot().1?, id, matches!(mark, CallMark::Settled { .. })))
+    })
 }
 
-/// Writes a fresh start mark after the last entry, or settles a call in place.
-pub(crate) fn mark_call(
-    conversation: &mut rig_core::conversation::Conversation,
-    original: &OriginalCall,
-    settled: Option<&dyn Fn() -> (ToolResult, ToolResultContext)>,
+/// Writes starts or lazy settlements in caller order. For a batch, select the
+/// first valid mark per requested position before writing any new ones.
+pub(crate) fn mark_calls<'a, F: Fn() -> (ToolResult, ToolResultContext)>(
+    agents: &mut Query<&mut Conversation>,
+    calls: impl Iterator<Item = (Entity, &'a OriginalCall, Option<F>)> + Clone,
 ) {
-    let had = marks(conversation).find(|(_, mark)| mark.slot().1 == Some(original.at));
-    if settled.is_some() && matches!(had, Some((_, CallMark::Settled { .. }))) {
+    let mut probe = calls.clone();
+    if probe.next().is_none() {
         return;
     }
-    write_mark(conversation, original, settled, had.map(|(id, _)| id));
+    let mut selected = HashMap::<Entity, HashMap<CallRef, _>>::new();
+    if probe.next().is_some() {
+        for (agent, call, _) in calls.clone() {
+            selected.entry(agent).or_default().insert(call.at, None);
+        }
+        for (&agent, slots) in &mut selected {
+            let Ok(conversation) = agents.get(agent) else {
+                continue;
+            };
+            let mut missing = slots.len();
+            for (at, id, settled) in positions(conversation) {
+                if let Some(slot) = slots.get_mut(&at).filter(|slot| slot.is_none()) {
+                    *slot = Some((id, settled));
+                    missing -= 1;
+                    if missing == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (agent, original, answer) in calls {
+        let Ok(conversation) = agents.get_mut(agent) else {
+            continue;
+        };
+        let conversation = conversation.into_inner();
+        // Singles need no index. At saturation an earlier addition can
+        // overwrite the selected aside, so look it up live as well.
+        let had = selected
+            .get_mut(&agent)
+            .and_then(|slots| slots.remove(&original.at))
+            .filter(|had| had.is_none_or(|(id, _)| id.get() != u64::MAX))
+            .unwrap_or_else(|| {
+                positions(conversation)
+                    .find_map(|(at, id, done)| (at == original.at).then_some((id, done)))
+            });
+        if answer.is_some() && matches!(had, Some((_, true))) {
+            continue;
+        }
+        write_mark(conversation, original, answer, had.map(|(id, _)| id));
+    }
 }
 
 fn write_mark(
     conversation: &mut rig_core::conversation::Conversation,
     original: &OriginalCall,
-    settled: Option<&dyn Fn() -> (ToolResult, ToolResultContext)>,
+    settled: Option<impl Fn() -> (ToolResult, ToolResultContext)>,
     had: Option<AsideId>,
 ) {
     let call = original.id.clone();
     let at = Some(original.at);
-    let mark = match settled {
+    let mark = match &settled {
         Some(answer) => {
             let (result, facts) = answer();
             CallMark::Settled {
