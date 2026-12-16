@@ -282,20 +282,28 @@ fn forwarding_after_drain_still_has_the_unforwarded_usage_and_origin_response() 
         origin.clone(),
         serde_json::json!({"final": true}),
     ));
+    let draft = Item::Event(StreamEvent::End {
+        part: Part::new(0),
+        content: crate::message::AssistantContent::text("draft"),
+    });
     let events = futures::stream::iter([
         Ok(Relayed::Usage(usage)),
+        Ok(Relayed::Item(draft.clone())),
         Ok(Relayed::Done(response.clone())),
     ]);
     let mut stream = Streamed::relay("local", Box::pin(events));
+    assert!(matches!(stream.next().now_or_never(), Some(Some(Ok(item))) if item == draft));
+    assert_eq!(stream.partial().text(), "draft");
     assert!(matches!(stream.next().now_or_never(), Some(None)));
+    assert_eq!(&stream.partial(), response.as_ref());
     let mut relay = stream.into_relay();
-    for frame in [
-        Relayed::Origin(origin),
-        Relayed::Usage(usage),
-        Relayed::Done(response),
-    ] {
+    for frame in [Relayed::Origin(origin), Relayed::Usage(usage)] {
         assert_eq!(relay.next().now_or_never(), Some(Some(Ok(frame))));
     }
+    assert!(matches!(
+        relay.next().now_or_never(),
+        Some(Some(Ok(Relayed::Done(done)))) if Arc::ptr_eq(&done, &response)
+    ));
     assert_eq!(relay.next().now_or_never(), Some(None));
 }
 

@@ -423,16 +423,14 @@ impl Reading<Completion> for RelayedReading {
     }
 
     fn take(&mut self, how: Disposition) -> Option<Taken<StreamEvent>> {
-        if how == Disposition::Observe {
+        if how == Disposition::Observe && self.done.is_none() {
             return self.state.take_next(how, || self.item.take().map(Ok));
         }
-        // The origin supplies Done. No local response needs these items.
-        if how == Disposition::Forward
-            && let Some(usage) = self.state.usage.take()
-        {
-            return Some(Taken::Usage(usage));
-        }
-        self.item.take().map(|item| Taken::Item(Ok(item)))
+        // Only the origin's Done can supply the final response.
+        self.state.fold.discard_delivery();
+        self.state
+            .take_next(how, || None)
+            .or_else(|| self.item.take().map(|item| Taken::Item(Ok(item))))
     }
 
     fn done(&self) -> Option<&Arc<CompletionResponse>> {

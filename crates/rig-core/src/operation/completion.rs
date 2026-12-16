@@ -594,6 +594,13 @@ impl ReplyFold {
         self.origin = origin;
     }
 
+    /// Release observations superseded by a relay's answer or a consuming handoff.
+    pub(crate) fn discard_delivery(&mut self) {
+        if !self.delivery.choice.is_empty() || !self.delivery.open_text.is_empty() {
+            self.delivery = Delivery::new();
+        }
+    }
+
     /// Price the requested model, or the `reported` one if none was requested.
     /// The wire's bound spec takes priority over its catalog.
     fn pricing(&self, reported: Option<&str>) -> Option<&crate::catalog::Pricing> {
