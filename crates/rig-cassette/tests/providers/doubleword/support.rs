@@ -1,42 +1,30 @@
-use futures::FutureExt;
-use rig::providers::openai::wire::{DOUBLEWORD, OpenAIConfig};
-use rig_test_support::cassette_models::OpenAiModels;
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
 
-use crate::cassettes::{CassetteSpec, ProviderCassette};
+use rig::providers::openai::wire::DOUBLEWORD;
+use rig_test_support::cassette_models::OpenAiModels;
+
+use crate::cassettes::{AccountFailure, CassetteSpec};
+use crate::provider_support::{
+    finish_openai_started, run_openai_cassette, run_openai_cassette_result, start_cassette,
+};
 
 const DOUBLEWORD_BASE_URL: &str = "https://api.doubleword.ai/v1";
-
-async fn doubleword_cassette(spec: impl Into<CassetteSpec>) -> (ProviderCassette, OpenAIConfig) {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "doubleword",
-        spec,
-        DOUBLEWORD_BASE_URL,
-    )
-    .await;
-    let doubleword = OpenAIConfig::with_key(&DOUBLEWORD, cassette.api_key("DOUBLEWORD_API_KEY"))
-        .with_base_url(cassette.base_url());
-
-    (cassette, doubleword)
-}
 
 pub(super) async fn with_doubleword_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
 where
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, client) = doubleword_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    run_openai_cassette(
+        "doubleword",
+        spec,
+        DOUBLEWORD_BASE_URL,
+        &DOUBLEWORD,
+        "DOUBLEWORD_API_KEY",
+        true,
+        test_body,
+    )
     .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "doubleword", spec.scenario()).await;
-    cassette.finish_after_test(result).await;
 }
 
 pub(super) async fn with_doubleword_bogus_key_cassette<F, Fut>(
@@ -46,24 +34,15 @@ pub(super) async fn with_doubleword_bogus_key_cassette<F, Fut>(
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "doubleword",
-        spec,
-        DOUBLEWORD_BASE_URL,
+    let cassette = start_cassette("doubleword", spec, DOUBLEWORD_BASE_URL).await;
+    cassette.expect_account_failure(AccountFailure::Auth);
+    finish_openai_started(
+        cassette,
+        &DOUBLEWORD,
+        "rig-deliberately-invalid-doubleword-key",
+        test_body,
     )
     .await;
-    // The rejected credential is this wrapper's subject.
-    cassette.expect_account_failure(crate::cassettes::AccountFailure::Auth);
-    let client = OpenAIConfig::with_key(&DOUBLEWORD, "rig-deliberately-invalid-doubleword-key")
-        .with_base_url(cassette.base_url());
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test(result).await;
 }
 
 pub(super) async fn with_doubleword_cassette_result<F, Fut, E>(
@@ -74,14 +53,16 @@ where
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = Result<(), E>>,
 {
-    let (cassette, client) = doubleword_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test_result(result).await
+    run_openai_cassette_result(
+        "doubleword",
+        spec,
+        DOUBLEWORD_BASE_URL,
+        &DOUBLEWORD,
+        "DOUBLEWORD_API_KEY",
+        false,
+        test_body,
+    )
+    .await
 }
 
 /// One recorded embeddings round trip, read back out of the cassette file.

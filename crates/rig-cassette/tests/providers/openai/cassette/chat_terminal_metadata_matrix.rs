@@ -1,377 +1,86 @@
 //! OpenAI Chat Completions terminal metadata and primary-choice matrix.
-//!
-//! The provider-native blocking response and the shared raw-stream terminal
-//! must keep `service_tier`, `system_fingerprint` and other unmodeled
-//! top-level chunk fields. The matrix pins that metadata together with
-//! primary-choice selection, length and tool-call terminal mapping, response
-//! identity, and usage. Each cell proves its request and terminal premise from
-//! the fixture, then compares the native raw response or terminal metadata
-//! with those exact bytes.
-//!
-//! The `n = 2` cells also prove that the shared streaming adapter selects
-//! candidate zero without concatenating candidate one into it.
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
-use futures::StreamExt as _;
-use serde_json::{Value, json};
+use anyhow::Result;
+use rig::completion::CompletionRequest;
+use serde_json::json;
 
 use super::super::support::{OpenAiCassette, with_openai_cassette_result};
-use crate::support::assert_matches_recorded_document;
-use rig::completion::CompletionRequest;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Transport {
-    Blocking,
-    Streaming,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ModelVariant {
-    Gpt4oMini,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Limit {
-    Tiny,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shape {
-    PlainTwo,
-    Tool,
-}
+use crate::chat_matrices::{
+    MetadataExpect, MetadataObservation, MetadataShape as Shape, Transport, assert_metadata_cell,
+    run_metadata_cell,
+};
 
 #[derive(Clone, Copy, Debug)]
 struct Cell {
     transport: Transport,
-    model: ModelVariant,
-    limit: Limit,
+    model: &'static str,
     shape: Shape,
 }
 
-#[derive(Debug)]
-struct Observation {
-    raw: Value,
-}
-
-fn params(cell: Cell) -> Value {
-    match cell.shape {
-        Shape::PlainTwo => json!({ "n": 2 }),
-        Shape::Tool => json!({ "tool_choice": "required" }),
-    }
-}
-
-fn prompt(cell: Cell) -> &'static str {
-    match (cell.shape, cell.limit) {
-        (Shape::Tool, _) => {
-            "Call the add tool exactly once with x=17 and y=25. Do not answer in prose."
-        }
-        (_, Limit::Tiny) => "Write the word cobalt exactly 100 times, separated by spaces.",
-    }
-}
-
-fn max_tokens(cell: Cell) -> u64 {
-    match (cell.shape, cell.limit) {
-        (Shape::Tool, Limit::Tiny) => 16,
-        (_, Limit::Tiny) => 1,
-    }
-}
-
-fn model_name(model: ModelVariant) -> &'static str {
-    match model {
-        ModelVariant::Gpt4oMini => "gpt-4o-mini",
-    }
-}
-
-async fn run_cell(
-    client: OpenAiCassette,
-    cell: Cell,
-    observed: Arc<Mutex<Option<Observation>>>,
-) -> Result<()> {
-    let model = client.openai.chat(model_name(cell.model));
-    let mut builder = CompletionRequest::new(prompt(cell))
-        .additional_params(params(cell))
-        .max_tokens(max_tokens(cell));
-    if cell.shape == Shape::Tool {
-        builder = builder.tool(rig::tool::tool_definition(&crate::support::Adder));
-    }
-    let request = builder;
-
-    let raw = match cell.transport {
-        Transport::Blocking => {
-            // The provider's chat-completions reply is `CompletionResponse::raw`.
-            model.call(request).await?.raw
-        }
-        Transport::Streaming => {
-            let mut stream = model.stream(request)?;
-            while let Some(item) = stream.next().await {
-                item?;
-            }
-            let terminal = stream
-                .finish()
-                .await
-                .context("stream should carry a terminal record")?;
-            // The chat-completions terminal record is `CompletionResponse::raw`.
-            terminal.raw
-        }
-    };
-
-    *observed.lock().expect("observation mutex poisoned") = Some(Observation { raw });
-    Ok(())
-}
-
-fn recorded_finish_reason(scenario: &str, transport: Transport) -> Value {
-    match transport {
-        Transport::Blocking => recorded_response(scenario)["choices"][0]["finish_reason"].clone(),
-        Transport::Streaming => recorded_stream_chunks(scenario)
-            .into_iter()
-            .filter_map(|chunk| {
-                chunk["choices"]
-                    .as_array()?
-                    .iter()
-                    .find(|choice| choice["index"].as_u64() == Some(0))?
-                    .get("finish_reason")
-                    .filter(|reason| !reason.is_null())
-                    .cloned()
-            })
-            .next_back()
-            .unwrap_or(Value::Null),
-    }
-}
-
-fn recorded_request(scenario: &str) -> Value {
-    crate::cassettes::recorded_json_request("openai", scenario)
-}
-
-fn recorded_response(scenario: &str) -> Value {
-    crate::cassettes::recorded_json_response("openai", scenario)
-}
-
-fn recorded_stream_chunks(scenario: &str) -> Vec<Value> {
-    crate::cassettes::recorded_sse_json_frames("openai", scenario)
-}
-
-fn assert_usage(scenario: &str, actual: &Value, wire: &Value) {
-    for field in ["completion_tokens", "prompt_tokens", "total_tokens"] {
-        assert_eq!(actual[field], wire[field], "{scenario}: usage.{field}");
-    }
-    assert_eq!(
-        actual["prompt_tokens_details"]["cached_tokens"],
-        wire["prompt_tokens_details"]["cached_tokens"],
-        "{scenario}: cached prompt tokens"
-    );
-}
-
-fn last_chunk_field(chunks: &[Value], field: &str) -> Value {
-    chunks
-        .iter()
-        .filter_map(|chunk| chunk.get(field))
-        .next_back()
-        .cloned()
-        .unwrap_or(Value::Null)
-}
-
-/// The top-level fields of a stream's chunks as the document they rebuild
-/// states them: a later value replaces an earlier one, a `null` never
-/// erases one, stream padding is dropped and the tag is the unary one.
-fn recorded_envelope(chunks: &[Value]) -> Value {
-    let mut accumulated = serde_json::Map::new();
-    for chunk in chunks {
-        let fields = chunk
-            .as_object()
-            .expect("recorded SSE frame should be an object");
-        for (key, value) in fields {
-            if ["obfuscation", "p"].contains(&key.as_str())
-                || (value.is_null() && accumulated.contains_key(key))
-            {
-                continue;
-            }
-            let value = if key == "object" {
-                json!("chat.completion")
-            } else {
-                value.clone()
-            };
-            accumulated.insert(key.clone(), value);
-        }
-    }
-    Value::Object(accumulated)
-}
-
-fn assert_scrubbed_optional_string(scenario: &str, field: &str, actual: &Value, wire: &Value) {
-    assert_eq!(
-        actual.is_null(),
-        wire.is_null(),
-        "{scenario}: {field} nullability"
-    );
-    if !actual.is_null() {
-        assert!(
-            actual.as_str().is_some_and(|value| !value.is_empty())
-                && wire.as_str().is_some_and(|value| !value.is_empty()),
-            "{scenario}: {field} should be non-empty on both live and scrubbed sides"
-        );
-    }
-}
-
-fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
-    let request = recorded_request(scenario);
-    match cell.shape {
-        Shape::PlainTwo => {
-            assert_eq!(request["n"], 2, "{scenario}");
-            assert!(request.get("tools").is_none(), "{scenario}: no tools");
-        }
-        Shape::Tool => {
-            assert_eq!(request["tool_choice"], "required", "{scenario}");
-            assert_eq!(
-                request["tools"].as_array().map(Vec::len),
-                Some(1),
-                "{scenario}"
-            );
-        }
-    }
-    assert_eq!(request["model"], model_name(cell.model), "{scenario}");
-    assert_eq!(request["max_tokens"], max_tokens(cell), "{scenario}");
-    match cell.transport {
-        Transport::Blocking => assert!(request.get("stream").is_none(), "{scenario}"),
-        Transport::Streaming => assert_eq!(request["stream"], true, "{scenario}"),
-    }
-
-    let expected_finish = match (cell.shape, cell.limit) {
-        (_, Limit::Tiny) => json!("length"),
-    };
-    assert_eq!(
-        recorded_finish_reason(scenario, cell.transport),
-        expected_finish,
-        "{scenario}: recorded limit premise"
-    );
-
-    let observation = observed
-        .lock()
-        .expect("observation mutex poisoned")
-        .take()
-        .expect("test body should save an observation");
-    match cell.transport {
-        Transport::Blocking => {
-            let response = recorded_response(scenario);
-            let expected_choices = if cell.shape == Shape::PlainTwo { 2 } else { 1 };
-            assert_eq!(
-                response["choices"].as_array().map(Vec::len),
-                Some(expected_choices)
-            );
-            assert!(
-                observation.raw["id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty())
-                    && response["id"].as_str().is_some_and(|id| !id.is_empty()),
-                "{scenario}: both the native response and fixture retain an id"
-            );
-            assert_eq!(
-                observation.raw["model"], response["model"],
-                "{scenario}: model"
-            );
-            assert_usage(scenario, &observation.raw["usage"], &response["usage"]);
-            assert_eq!(
-                observation.raw["service_tier"], response["service_tier"],
-                "{scenario}: blocking service tier"
-            );
-            assert_scrubbed_optional_string(
-                scenario,
-                "blocking system fingerprint",
-                &observation.raw["system_fingerprint"],
-                &response["system_fingerprint"],
-            );
-            assert_eq!(
-                observation.raw["choices"][0]["finish_reason"], expected_finish,
-                "{scenario}: terminal reason"
-            );
-        }
-        Transport::Streaming => {
-            let chunks = recorded_stream_chunks(scenario);
-            let indexes = chunks
-                .iter()
-                .flat_map(|chunk| chunk["choices"].as_array().into_iter().flatten())
-                .filter_map(|choice| choice["index"].as_u64())
-                .collect::<std::collections::BTreeSet<_>>();
-            let expected_indexes = if cell.shape == Shape::PlainTwo {
-                std::collections::BTreeSet::from([0, 1])
-            } else {
-                std::collections::BTreeSet::from([0])
-            };
-            assert_eq!(indexes, expected_indexes, "{scenario}: candidate premise");
-
-            let response_id = chunks
-                .iter()
-                .filter_map(|chunk| chunk["id"].as_str())
-                .next_back()
-                .map(str::to_owned);
-            let response_model = chunks
-                .iter()
-                .filter_map(|chunk| chunk["model"].as_str())
-                .next_back()
-                .map(str::to_owned);
-            let usage = chunks
-                .iter()
-                .filter_map(|chunk| chunk.get("usage"))
-                .rfind(|usage| !usage.is_null())
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            assert!(
-                observation.raw["id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty())
-                    && response_id.as_deref().is_some_and(|id| !id.is_empty()),
-                "{scenario}: both the rebuilt document and fixture retain an id"
-            );
-            assert_eq!(
-                observation.raw["model"],
-                json!(response_model),
-                "{scenario}: model"
-            );
-            assert_usage(scenario, &observation.raw["usage"], &usage);
-            assert_matches_recorded_document(
-                &observation.raw,
-                &recorded_envelope(&chunks),
-                &["choices", "usage"],
-                &format!("{scenario}: every top-level SSE field"),
-            );
-            assert_eq!(
-                observation.raw["service_tier"],
-                last_chunk_field(&chunks, "service_tier"),
-                "{scenario}: streaming service tier"
-            );
-            assert_scrubbed_optional_string(
-                scenario,
-                "streaming system fingerprint",
-                &observation.raw["system_fingerprint"],
-                &last_chunk_field(&chunks, "system_fingerprint"),
-            );
-            assert_eq!(
-                observation.raw["choices"][0]["finish_reason"], expected_finish,
-                "{scenario}: terminal reason"
-            );
-        }
-    }
-}
-
-fn cell(transport: Transport, model: ModelVariant, limit: Limit, shape: Shape) -> Cell {
+fn cell(transport: Transport, model: &'static str, shape: Shape) -> Cell {
     Cell {
         transport,
         model,
-        limit,
         shape,
     }
 }
 
-// Blocking controls: 2 models × 2 output budgets × 3 response shapes. The
-// matching streaming half traverses the shared compatible stream adapter.
+fn max_tokens(c: Cell) -> u64 {
+    if c.shape == Shape::Tool { 16 } else { 1 }
+}
+
+async fn run_cell(
+    client: OpenAiCassette,
+    c: Cell,
+    observed: Arc<Mutex<Option<MetadataObservation>>>,
+) -> Result<()> {
+    let prompt = match c.shape {
+        Shape::Tool => "Call the add tool exactly once with x=17 and y=25. Do not answer in prose.",
+        _ => "Write the word cobalt exactly 100 times, separated by spaces.",
+    };
+    let params = match c.shape {
+        Shape::PlainTwo => json!({ "n": 2 }),
+        Shape::Tool => json!({ "tool_choice": "required" }),
+        Shape::PlainOne => json!({}),
+    };
+    let mut req = CompletionRequest::new(prompt)
+        .additional_params(params)
+        .max_tokens(max_tokens(c));
+    if c.shape == Shape::Tool {
+        req = req.tool(rig::tool::tool_definition(&crate::support::Adder));
+    }
+    run_metadata_cell(client.openai.chat(c.model), req, c.transport, observed).await
+}
+
+fn assert_cell(scenario: &str, c: Cell, observed: Arc<Mutex<Option<MetadataObservation>>>) {
+    assert_metadata_cell(
+        scenario,
+        &MetadataExpect {
+            provider: "openai",
+            model: c.model,
+            max_tokens: max_tokens(c),
+            transport: c.transport,
+            shape: c.shape,
+            expected_finish: "length",
+            tool_choice: "required",
+            emits_two_choices_for_n2: true,
+            check_usage_service_tier: false,
+            check_top_service_tier: true,
+            check_system_fingerprint: true,
+            check_openrouter_provider: false,
+        },
+        observed,
+    );
+}
 
 crate::matrix::case_matrix! {
     wrapper: with_openai_cassette_result, family: terminal_metadata_matrix_case;
-    # [tokio :: test]
-    blocking_gpt_4o_mini_tiny_plain_two: ("chat_terminal_metadata_matrix/blocking_gpt_4o_mini_tiny_plain_two", configured, cell (Transport :: Blocking , ModelVariant :: Gpt4oMini , Limit :: Tiny , Shape :: PlainTwo ,));
-    # [tokio :: test]
-    blocking_gpt_4o_mini_tiny_tool: ("chat_terminal_metadata_matrix/blocking_gpt_4o_mini_tiny_tool", configured, cell (Transport :: Blocking , ModelVariant :: Gpt4oMini , Limit :: Tiny , Shape :: Tool ,));
-    # [tokio :: test]
-    streaming_gpt_4o_mini_tiny_plain_two: ("chat_terminal_metadata_matrix/streaming_gpt_4o_mini_tiny_plain_two", configured, cell (Transport :: Streaming , ModelVariant :: Gpt4oMini , Limit :: Tiny , Shape :: PlainTwo ,));
+    #[tokio::test]
+    blocking_gpt_4o_mini_tiny_plain_two: ("chat_terminal_metadata_matrix/blocking_gpt_4o_mini_tiny_plain_two", configured, cell(Transport::Blocking, "gpt-4o-mini", Shape::PlainTwo));
+    #[tokio::test]
+    blocking_gpt_4o_mini_tiny_tool: ("chat_terminal_metadata_matrix/blocking_gpt_4o_mini_tiny_tool", configured, cell(Transport::Blocking, "gpt-4o-mini", Shape::Tool));
+    #[tokio::test]
+    streaming_gpt_4o_mini_tiny_plain_two: ("chat_terminal_metadata_matrix/streaming_gpt_4o_mini_tiny_plain_two", configured, cell(Transport::Streaming, "gpt-4o-mini", Shape::PlainTwo));
 }

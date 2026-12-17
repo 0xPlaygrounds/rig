@@ -46,28 +46,14 @@ impl OpenAiCassette {
     }
 }
 
-async fn openai_cassette(spec: impl Into<CassetteSpec>) -> (ProviderCassette, OpenAiCassette) {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "openai",
-        spec,
-        "https://api.openai.com/v1",
-    )
-    .await;
-    let openai = OpenAiCassette::new(
-        cassette.api_key("OPENAI_API_KEY"),
-        cassette.base_url(),
+const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+
+fn openai_from_cassette(c: &ProviderCassette) -> OpenAiCassette {
+    OpenAiCassette::new(
+        c.api_key("OPENAI_API_KEY"),
+        c.base_url(),
         rig_test_support::cassettes::local_http(),
-    );
-
-    (cassette, openai)
-}
-
-async fn openai_completions_cassette(
-    spec: impl Into<CassetteSpec>,
-) -> (ProviderCassette, OpenAiModels) {
-    let (cassette, openai) = openai_cassette(spec).await;
-    (cassette, openai.chat)
+    )
 }
 
 pub(super) async fn with_openai_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
@@ -75,18 +61,17 @@ where
     F: FnOnce(OpenAiCassette) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, openai) = openai_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(openai)).catch_unwind().await;
-    crate::cassettes::checkpoint_attempt(&cassette, "openai", spec.scenario()).await;
-    cassette.finish_after_test(result).await;
+    crate::provider_support::run_cassette(
+        "openai",
+        spec,
+        OPENAI_BASE_URL,
+        true,
+        openai_from_cassette,
+        test_body,
+    )
+    .await;
 }
 
-/// Long-run caching recordings
-/// (`crates/rig-cassette/fixtures/cassettes/openai/long_run_caching/`). The
-/// body gets both routes' models and the session's clock, whose record-only
-/// pause spaces a retried turn; it returns whatever the test asserts on after
-/// the session is finished.
 pub(super) async fn with_openai_long_run_cassette<F, Fut, R>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -95,27 +80,17 @@ where
     F: FnOnce(OpenAiCassette, crate::cassettes::CassetteClock) -> Fut,
     Fut: Future<Output = R>,
 {
-    let spec = spec.into();
-    let (cassette, openai) = openai_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(openai, cassette.clock()))
-        .catch_unwind()
-        .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "openai", spec.scenario()).await;
-    match result {
-        Ok(value) => {
-            cassette.finish_after_test(Ok(())).await;
-            value
-        }
-        Err(payload) => {
-            cassette.finish_after_test(Err(payload)).await;
-            unreachable!("finishing a failed session resumes its panic")
-        }
-    }
+    crate::provider_support::run_cassette_returning(
+        "openai",
+        spec,
+        OPENAI_BASE_URL,
+        true,
+        openai_from_cassette,
+        test_body,
+    )
+    .await
 }
 
-/// One model's recorded session
-/// (`crates/rig-cassette/fixtures/cassettes/openai/models/<model>/`): both
-/// routes' models and the session's clock.
 pub(super) async fn with_openai_model_session_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -124,22 +99,15 @@ where
     F: FnOnce(OpenAiCassette, crate::cassettes::CassetteClock) -> Fut,
     Fut: Future<Output = rig_test_support::model_session::Session>,
 {
-    let spec = spec.into();
-    let (cassette, openai) = openai_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(openai, cassette.clock()))
-        .catch_unwind()
-        .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "openai", spec.scenario()).await;
-    match result {
-        Ok(session) => {
-            cassette.finish_after_test(Ok(())).await;
-            session
-        }
-        Err(payload) => {
-            cassette.finish_after_test(Err(payload)).await;
-            unreachable!("finishing a failed session resumes its panic")
-        }
-    }
+    crate::provider_support::run_cassette_returning(
+        "openai",
+        spec,
+        OPENAI_BASE_URL,
+        true,
+        openai_from_cassette,
+        test_body,
+    )
+    .await
 }
 
 pub(super) async fn with_openai_completions_cassette<F, Fut>(
@@ -149,9 +117,15 @@ pub(super) async fn with_openai_completions_cassette<F, Fut>(
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let (cassette, chat) = openai_completions_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(chat)).catch_unwind().await;
-    cassette.finish_after_test(result).await;
+    crate::provider_support::run_cassette(
+        "openai",
+        spec,
+        OPENAI_BASE_URL,
+        false,
+        |c| openai_from_cassette(c).chat,
+        test_body,
+    )
+    .await;
 }
 
 pub(super) async fn with_openai_cassette_result<F, Fut, E>(
@@ -162,9 +136,15 @@ where
     F: FnOnce(OpenAiCassette) -> Fut,
     Fut: Future<Output = Result<(), E>>,
 {
-    let (cassette, openai) = openai_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(openai)).catch_unwind().await;
-    cassette.finish_after_test_result(result).await
+    crate::provider_support::run_cassette_result(
+        "openai",
+        spec,
+        OPENAI_BASE_URL,
+        false,
+        openai_from_cassette,
+        test_body,
+    )
+    .await
 }
 
 pub(super) async fn with_openai_completions_cassette_result<F, Fut, E>(
@@ -175,48 +155,32 @@ where
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = Result<(), E>>,
 {
-    let (cassette, chat) = openai_completions_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(chat)).catch_unwind().await;
-    cassette.finish_after_test_result(result).await
+    crate::provider_support::run_cassette_result(
+        "openai",
+        spec,
+        OPENAI_BASE_URL,
+        false,
+        |c| openai_from_cassette(c).chat,
+        test_body,
+    )
+    .await
 }
 
-/// Per-bug wrapper for the audio-generation `additional_params` matrix
-/// (`crates/rig-cassette/fixtures/cassettes/openai/audio_params_matrix/`).
-///
-/// Records through `direct_http`. This endpoint answers with raw audio, which
-/// the cassette stores as base64; the proxy would record it the same way, as
-/// both modes share one transport and recorder.
 pub(super) async fn with_openai_audio_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
 where
     F: FnOnce(OpenAiCassette) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start_via(
-        rig_cassette::http::RecordVia::Direct,
-        &crate::cassettes::cassette_root(),
+    crate::provider_support::run_direct_cassette(
         "openai",
         spec,
-        "https://api.openai.com/v1",
+        OPENAI_BASE_URL,
+        |c| OpenAiCassette::new(c.api_key("OPENAI_API_KEY"), c.base_url(), c.direct_http()),
+        test_body,
     )
     .await;
-    let openai = OpenAiCassette::new(
-        cassette.api_key("OPENAI_API_KEY"),
-        cassette.base_url(),
-        cassette.direct_http(),
-    );
-
-    let result = AssertUnwindSafe(test_body(openai)).catch_unwind().await;
-    cassette.finish_after_test(result).await;
 }
 
-/// Per-bug wrapper for the websocket error-identity matrix
-/// (`crates/rig-cassette/fixtures/cassettes/openai/websocket_error_identity_matrix/`).
-///
-/// Uses a deliberately invalid key in **both** modes, like
-/// [`with_openai_cassette_bogus_key`]: the only websocket failure the provider
-/// answers with an HTTP response is the auth rejection, so that is what these
-/// cells record. The upgrade is a plain HTTP GET until the provider accepts
-/// it, which is why a rejected one can be recorded and replayed at all.
 pub(super) async fn with_openai_websocket_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -224,26 +188,16 @@ pub(super) async fn with_openai_websocket_cassette<F, Fut>(
     F: FnOnce(OpenAiCassette) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "openai",
-        spec,
-        "https://api.openai.com/v1",
-    )
-    .await;
-    // The rejected credential is this wrapper's subject.
+    let cassette = crate::provider_support::start_cassette("openai", spec, OPENAI_BASE_URL).await;
     cassette.expect_account_failure(crate::cassettes::AccountFailure::Auth);
     let openai = OpenAiCassette::new(
         "sk-invalid-websocket-edge-matrix-key",
         cassette.base_url(),
         rig_test_support::cassettes::local_http(),
     );
-    let result = AssertUnwindSafe(test_body(openai)).catch_unwind().await;
-    cassette.finish_after_test(result).await;
+    crate::provider_support::finish_started(cassette, openai, test_body).await;
 }
 
-/// Like [`with_openai_cassette`], but authenticating with a deliberately
-/// invalid API key — for recording real 401s with no secret near the fixture.
 pub(super) async fn with_openai_cassette_bogus_key<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -251,63 +205,21 @@ pub(super) async fn with_openai_cassette_bogus_key<F, Fut>(
     F: FnOnce(OpenAiCassette) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "openai",
-        spec,
-        "https://api.openai.com/v1",
-    )
-    .await;
-    // The rejected credential is this wrapper's subject.
+    let cassette = crate::provider_support::start_cassette("openai", spec, OPENAI_BASE_URL).await;
     cassette.expect_account_failure(crate::cassettes::AccountFailure::Auth);
     let openai = OpenAiCassette::new(
         "sk-invalid-edge-matrix-key",
         cassette.base_url(),
         rig_test_support::cassettes::local_http(),
     );
-    let result = AssertUnwindSafe(test_body(openai)).catch_unwind().await;
-    cassette.finish_after_test(result).await;
+    crate::provider_support::finish_started(cassette, openai, test_body).await;
 }
 
-/// The `x-request-id` response header each interaction of an OpenAI cassette
-/// recorded, in wire order — one entry per interaction, `None` for an
-/// interaction whose response carried no such header.
-///
-/// The header is the transport id OpenAI support asks for, and the harness
-/// keeps it (placeholder-scrubbed) precisely so a cell can prove the wire
-/// reported one. Reading it back from the fixture is how the raw-capture and
-/// parity matrices assert that premise instead of assuming it. Parsed with
-/// the same YAML decoder the harness writes with, so a layout change in the
-/// fixture format fails here loudly rather than silently reading `None`.
 pub(super) fn recorded_request_id_headers(scenario: &str) -> Vec<Option<String>> {
-    crate::cassettes::recorded_response_header_pairs("openai", scenario)
-        .into_iter()
-        .map(|headers| {
-            headers
-                .into_iter()
-                .find(|(name, _)| name == "x-request-id")
-                .map(|(_, value)| value)
-        })
-        .collect()
+    crate::provider_support::recorded_request_id_headers("openai", scenario, "x-request-id")
 }
 
-/// JSON `data:` frames of one recorded SSE body, excluding `[DONE]`.
-///
-/// `crate::cassettes::recorded_sse_json_frames` reads only a scenario's first
-/// interaction; multi-interaction streamed cells (agent tool runs) need the
-/// frames of *each* interaction, which they get by pairing this with
-/// `crate::cassettes::recorded_interaction_bodies`.
-pub(super) fn sse_json_frames(body: &str) -> Vec<serde_json::Value> {
-    body.lines()
-        .filter_map(|line| line.trim().strip_prefix("data:"))
-        .map(str::trim)
-        .filter(|payload| *payload != "[DONE]")
-        .map(|payload| {
-            serde_json::from_str(payload)
-                .unwrap_or_else(|err| panic!("recorded SSE frame should be JSON: {err}"))
-        })
-        .collect()
-}
+pub(super) use crate::provider_support::sse_json_frames;
 
 /// OpenAI's shared provider options: `store`, and `prompt_cache_key` when
 /// given.
@@ -410,7 +322,8 @@ where
     F: FnOnce(OpenAiCassette, Links) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let (cassette, openai) = openai_cassette(spec).await;
+    let cassette = crate::provider_support::start_cassette("openai", spec, OPENAI_BASE_URL).await;
+    let openai = openai_from_cassette(&cassette);
     let live = rig::tungstenite::TungsteniteClient::new();
     let links = cassette.links(RESPONSES_SOCKET_RULES, live);
     let body = links.drive(test_body(openai, links.clone()));

@@ -28,7 +28,7 @@ use http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use super::OpenAIConfig;
-use super::gpt_live::validate_live_segment;
+use super::gpt_live::{validate_live_segment, webrtc_transport};
 use crate::error::EncodeError;
 use crate::http_client::{NoBody, NoRedirects, Request};
 use crate::json_utils::remove_preserving_order;
@@ -285,10 +285,9 @@ pub fn decode_ack_reply(status: StatusCode) -> Result<(), LiveApiError> {
 
 impl OpenAIConfig {
     fn live_request(&self, method: http::Method, path: &str) -> http::request::Builder {
-        let url = format!("{}/live/{path}", self.base_url.trim_end_matches('/'));
         Request::builder()
             .method(method)
-            .uri(url)
+            .uri(self.live_url(path))
             .extension(NoRedirects)
     }
 
@@ -356,7 +355,7 @@ impl OpenAIConfig {
                 if sdp.trim().is_empty() {
                     return Err(EncodeError::request("WebRTC SDP offer must not be empty"));
                 }
-                json!({"type": "webrtc", "sdp": sdp})
+                webrtc_transport(sdp)
             }
             MediaTransport::Custom(value) => {
                 if !value.is_object() {

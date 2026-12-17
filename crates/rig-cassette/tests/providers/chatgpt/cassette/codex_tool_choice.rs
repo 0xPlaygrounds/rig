@@ -1,75 +1,47 @@
 //! ChatGPT/Codex Responses backend `tool_choice` regression tests.
-//!
-//! Locks down every `tool_choice` shape the Responses API accepts from Rig:
-//! `required` (forced tool use), `none` (suppressed tool use), a single
-//! specific function (`{"type": "function", "name": ...}`), and multiple
-//! specific functions (`{"type": "allowed_tools", ...}`).
-//!
-//! Run cassette tests in replay mode by default, or set
-//! `RIG_PROVIDER_TEST_MODE=record` to record against the real provider.
 
-use super::GPT_5_4;
+use rig::completion::CompletionRequest;
 use rig::message::{AssistantContent, ToolChoice};
 use rig::tool::Tool;
 
 use super::super::support::with_chatgpt_cassette;
-use crate::support::{Adder, AlphaSignal, Subtract, TOOLS_PREAMBLE};
-use rig::completion::CompletionRequest;
-
-fn tool_call_names(choice: &[AssistantContent]) -> Vec<String> {
-    choice
-        .iter()
-        .filter_map(|content| match content {
-            AssistantContent::ToolCall(tool_call) => Some(tool_call.function.name.clone()),
-            _ => None,
-        })
-        .map(String::from)
-        .collect()
-}
+use super::GPT_5_4;
+use crate::smoke_suites::run_specific_multiple_functions_allowed_tools;
+use crate::support::{Adder, Subtract, TOOLS_PREAMBLE};
 
 #[tokio::test]
 async fn specific_single_function_targets_named_tool() {
     with_chatgpt_cassette(
         "codex_tool_choice/specific_single_function_targets_named_tool",
         |client| async move {
-            let model = client.completion(GPT_5_4);
             let request = CompletionRequest::new("Compute 9 minus 4 using a tool.")
                 .preamble(TOOLS_PREAMBLE.to_string())
                 .tool(rig::tool::tool_definition(&Adder))
                 .tool(rig::tool::tool_definition(&Subtract))
                 .tool_choice(ToolChoice::Specific {
-                    function_names: vec![
-                        rig_core::message::ToolName::new(Subtract::NAME).expect("tool name"),
-                    ],
+                    function_names: vec![rig_core::tool::tool_name::<Subtract>()],
                 });
-
-            let response = model
+            let response = client
+                .completion(GPT_5_4)
                 .call(request)
                 .await
-                .expect("specific tool choice completion should succeed");
-
+                .expect("completion");
             let tool_call = response
                 .choice
                 .iter()
-                .find_map(|content| match content {
-                    AssistantContent::ToolCall(tool_call) => Some(tool_call.clone()),
+                .find_map(|c| match c {
+                    AssistantContent::ToolCall(tc) => Some(tc),
                     _ => None,
                 })
-                .expect("a specific tool choice must produce a tool call");
-            assert_eq!(
-                tool_call.function.name,
-                Subtract::NAME,
-                "the named tool must be the one called"
-            );
+                .expect("specific tool choice must produce a tool call");
+            assert_eq!(tool_call.function.name, Subtract::NAME);
             assert_eq!(
                 tool_call
                     .function
                     .arguments
                     .get("x")
                     .and_then(serde_json::Value::as_f64),
-                Some(9.0),
-                "arguments should reflect the prompt: {:?}",
-                tool_call.function.arguments
+                Some(9.0)
             );
             assert_eq!(
                 tool_call
@@ -77,9 +49,7 @@ async fn specific_single_function_targets_named_tool() {
                     .arguments
                     .get("y")
                     .and_then(serde_json::Value::as_f64),
-                Some(4.0),
-                "arguments should reflect the prompt: {:?}",
-                tool_call.function.arguments
+                Some(4.0)
             );
         },
     )
@@ -91,40 +61,7 @@ async fn specific_multiple_functions_use_allowed_tools() {
     with_chatgpt_cassette(
         "codex_tool_choice/specific_multiple_functions_use_allowed_tools",
         |client| async move {
-            let model = client.completion(GPT_5_4);
-            let request = CompletionRequest::new("What is 2 plus 3? Use exactly one tool.")
-                .preamble(TOOLS_PREAMBLE.to_string())
-                .tool(rig::tool::tool_definition(&Adder))
-                .tool(rig::tool::tool_definition(&Subtract))
-                .tool(rig::tool::tool_definition(&AlphaSignal))
-                .tool_choice(ToolChoice::Specific {
-                    function_names: vec![
-                        rig_core::message::ToolName::new(Adder::NAME).expect("tool name"),
-                        rig_core::message::ToolName::new(Subtract::NAME).expect("tool name"),
-                    ],
-                });
-
-            let response = model
-                .call(request)
-                .await
-                .expect("allowed-tools tool choice completion should succeed");
-
-            let names = tool_call_names(&response.choice);
-            assert!(
-                !names.is_empty(),
-                "allowed_tools in required mode must force a tool call, got {:?}",
-                response.choice
-            );
-            assert!(
-                names
-                    .iter()
-                    .all(|name| name == Adder::NAME || name == Subtract::NAME),
-                "only allowed tools may be called, saw {names:?}"
-            );
-            assert!(
-                names.iter().any(|name| name == Adder::NAME),
-                "an addition prompt restricted to add/subtract should call add, saw {names:?}"
-            );
+            run_specific_multiple_functions_allowed_tools(client.completion(GPT_5_4)).await;
         },
     )
     .await;

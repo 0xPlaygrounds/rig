@@ -6,8 +6,9 @@ use std::sync::{
 use serde_json::json;
 
 use super::*;
-use crate::agent::{AgentHook, HookAction, HookContext, OutcomeAction, OutcomeEvent, RetryRequest};
+use crate::agent::{HookAction, OutcomeAction};
 use crate::completion::{PromptError, StructuredOutputError, Usage};
+use crate::test_utils::harness::FnHook;
 use crate::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig_core::Model;
 use rig_core::message::{AssistantContent, ToolCall, ToolFunction};
@@ -105,59 +106,6 @@ impl VectorStoreIndex for ExtractorContextIndex {
     }
 }
 
-#[derive(Clone, Copy)]
-enum StopFirstBilledResponseAt {
-    CompletionOutcome,
-    ModelTurnFinished,
-}
-
-#[derive(Clone)]
-struct StopFirstBilledResponse {
-    phase: StopFirstBilledResponseAt,
-    calls: Arc<AtomicUsize>,
-}
-
-impl AgentHook for StopFirstBilledResponse {
-    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if event.completion().is_some()
-            && matches!(self.phase, StopFirstBilledResponseAt::CompletionOutcome)
-            && self.calls.fetch_add(1, Ordering::SeqCst) == 0
-        {
-            OutcomeAction::stop("stop first billed response")
-        } else {
-            OutcomeAction::proceed()
-        }
-    }
-
-    async fn on_model_turn_finished(
-        &self,
-        _ctx: &HookContext,
-        _event: crate::agent::ModelTurnFinished<'_>,
-    ) -> HookAction<RetryRequest> {
-        if matches!(self.phase, StopFirstBilledResponseAt::ModelTurnFinished)
-            && self.calls.fetch_add(1, Ordering::SeqCst) == 0
-        {
-            HookAction::stop("stop first billed model turn")
-        } else {
-            HookAction::Continue
-        }
-    }
-}
-
-struct SkipUnexpected;
-
-impl AgentHook for SkipUnexpected {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        _event: &crate::agent::InvalidToolCallContext,
-    ) -> Option<crate::agent::InvalidToolCallAction> {
-        Some(crate::agent::InvalidToolCallAction::skip(
-            "ignored by extractor hook",
-        ))
-    }
-}
-
 #[tokio::test]
 async fn extractor_dynamic_context_uses_the_agent_hook_lifecycle() {
     let model = Model::from_turns([submit_turn("John")]);
@@ -211,45 +159,47 @@ async fn usage_accumulates_across_failed_attempts() {
     assert_eq!(response.usage.total_tokens, Some(15));
 }
 
-async fn assert_billed_hook_termination_usage(case: &str, phase: StopFirstBilledResponseAt) {
-    let model = Model::from_turns([
-        submit_turn("ignored").with_usage(usage(10)),
-        submit_turn("John").with_usage(usage(5)),
-    ]);
-    let response = AgentBuilder::new(model)
-        .add_hook(StopFirstBilledResponse {
-            phase,
-            calls: Arc::new(AtomicUsize::new(0)),
-        })
-        .extractor::<Person>()
-        .retries(1)
-        .extract("John")
-        .await
-        .unwrap_or_else(|error| panic!("{case}: second attempt should succeed: {error}"));
-
-    assert_eq!(response.output.name, "John", "{case}");
-    assert_eq!(response.usage.total_tokens, Some(15), "{case}");
-    assert_eq!(response.requests(), 1, "{case}");
-    assert_eq!(
-        response.completion_calls().last().map(|call| call.usage),
-        Some(usage(5)),
-        "{case}"
-    );
-}
-
 #[tokio::test]
 async fn hook_termination_preserves_billed_usage_at_either_phase() {
-    for (case, phase) in [
-        (
-            "completion outcome",
-            StopFirstBilledResponseAt::CompletionOutcome,
-        ),
-        (
-            "model turn finished",
-            StopFirstBilledResponseAt::ModelTurnFinished,
-        ),
-    ] {
-        assert_billed_hook_termination_usage(case, phase).await;
+    for (case, at_outcome) in [("completion outcome", true), ("model turn finished", false)] {
+        let model = Model::from_turns([
+            submit_turn("ignored").with_usage(usage(10)),
+            submit_turn("John").with_usage(usage(5)),
+        ]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let builder = AgentBuilder::new(model);
+        let builder = if at_outcome {
+            builder.add_hook(FnHook::on_outcome(move |_, event| {
+                if event.completion().is_some() && calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    OutcomeAction::stop("stop first billed response")
+                } else {
+                    OutcomeAction::proceed()
+                }
+            }))
+        } else {
+            builder.add_hook(FnHook::on_model_turn_finished(move |_, _| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    HookAction::stop("stop first billed model turn")
+                } else {
+                    HookAction::Continue
+                }
+            }))
+        };
+        let response = builder
+            .extractor::<Person>()
+            .retries(1)
+            .extract("John")
+            .await
+            .unwrap_or_else(|error| panic!("{case}: second attempt should succeed: {error}"));
+
+        assert_eq!(response.output.name, "John", "{case}");
+        assert_eq!(response.usage.total_tokens, Some(15), "{case}");
+        assert_eq!(response.requests(), 1, "{case}");
+        assert_eq!(
+            response.completion_calls().last().map(|call| call.usage),
+            Some(usage(5)),
+            "{case}"
+        );
     }
 }
 
@@ -278,7 +228,11 @@ async fn skip_hook_preserves_valid_submit_sibling() {
     let model = Model::from_turns([turn]);
 
     let response = AgentBuilder::new(model)
-        .add_hook(SkipUnexpected)
+        .add_hook(FnHook::on_invalid_tool_call(|_, _| {
+            Some(crate::agent::InvalidToolCallAction::skip(
+                "ignored by extractor hook",
+            ))
+        }))
         .extractor::<Person>()
         .extract("John")
         .await

@@ -67,8 +67,8 @@ use crate::live::{
     LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, RawFrame,
     Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError,
     SilenceLevel, Stop, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, closed,
-    contains_token, decode, encode_audio_frame, filter_fragment, parse_object, send,
-    send_mic_frame_until, text,
+    contains_token, decode, encode_audio_frame, filter_fragment, parse_object, remember_bounded,
+    send, send_mic_frame_until, text,
 };
 use crate::providers::internal::object;
 use crate::session::{Input, Machine, Tx};
@@ -92,10 +92,7 @@ fn nonempty(value: Option<&str>) -> Option<String> {
 }
 
 fn remember<T>(recent: &mut VecDeque<T>, entry: T) {
-    if recent.len() == MAX_PENDING_DECISIONS {
-        recent.pop_front();
-    }
-    recent.push_back(entry);
+    remember_bounded(recent, MAX_PENDING_DECISIONS, entry);
 }
 
 enum DecisionMatch {
@@ -137,14 +134,26 @@ pub(super) fn validate_live_segment(field: &'static str, value: &str) -> Result<
     }
 }
 
+pub(super) fn webrtc_transport(sdp: &str) -> Value {
+    json!({"type": "webrtc", "sdp": sdp})
+}
+
 impl OpenAIConfig {
+    pub(super) fn live_url(&self, path: &str) -> String {
+        format!("{}/live/{path}", self.base_url.trim_end_matches('/'))
+    }
+
+    fn live_ws_request(&self, path: &str) -> Result<Request<NoBody>, EncodeError> {
+        let url =
+            crate::ws_client::websocket_url(&self.base_url, path).map_err(EncodeError::request)?;
+        let request = Request::builder().method(http::Method::GET).uri(url);
+        Ok(self.headers_in_session(request, None).body(NoBody)?)
+    }
+
     /// The handshake request of a GPT Live WebSocket. The model is named in
     /// the session's setup.
     pub fn live_socket(&self) -> Result<Request<NoBody>, EncodeError> {
-        let url = crate::ws_client::websocket_url(&self.base_url, "live/sessions")
-            .map_err(EncodeError::request)?;
-        let request = Request::builder().method(http::Method::GET).uri(url);
-        Ok(self.headers_in_session(request, None).body(NoBody)?)
+        self.live_ws_request("live/sessions")
     }
 
     /// The handshake request of a GPT Live sideband WebSocket attached to an
@@ -155,19 +164,16 @@ impl OpenAIConfig {
     /// URI path characters.
     pub fn live_sideband(&self, session_id: &str) -> Result<Request<NoBody>, EncodeError> {
         validate_live_segment("session_id", session_id)?;
-        let path = format!("live/sessions/{session_id}/attach");
-        let url =
-            crate::ws_client::websocket_url(&self.base_url, &path).map_err(EncodeError::request)?;
-        let request = Request::builder().method(http::Method::GET).uri(url);
-        Ok(self.headers_in_session(request, None).body(NoBody)?)
+        self.live_ws_request(&format!("live/sessions/{session_id}/attach"))
     }
 
     /// The request that begins a GPT Live session with an offer, without
     /// its body: `POST` to the sessions endpoint, authenticated.
     pub fn live_sessions(&self) -> Result<Request<NoBody>, EncodeError> {
-        let url = format!("{}/live/sessions", self.base_url.trim_end_matches('/'));
-        let request = Request::builder().method(http::Method::POST).uri(url);
-        let request = request.header(http::header::CONTENT_TYPE, "application/json");
+        let request = Request::builder()
+            .method(http::Method::POST)
+            .uri(self.live_url("sessions"))
+            .header(http::header::CONTENT_TYPE, "application/json");
         Ok(self.headers_in_session(request, None).body(NoBody)?)
     }
 
@@ -176,7 +182,7 @@ impl OpenAIConfig {
     /// [`GptLive::for_call`] returned. The answer's id is the session's.
     pub fn live_offer(&self, session: &Value, offer: String) -> Result<Offer, EncodeError> {
         let (parts, NoBody) = self.live_sessions()?.into_parts();
-        let body = json!({"session": session, "transport": {"type": "webrtc", "sdp": offer}});
+        let body = json!({"session": session, "transport": webrtc_transport(&offer)});
         let request = Request::from_parts(parts, body.to_string().into());
         Ok(Offer::json(request, |_, body| {
             let reply: Value = serde_json::from_slice(body)?;

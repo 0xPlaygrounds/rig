@@ -21,13 +21,15 @@
 //!     --jinja --seed 42 --temp 0 -c 4096
 //! ```
 
-use futures::FutureExt;
+use std::future::Future;
+
 use rig::providers::openai::wire::{LLAMACPP, OpenAIConfig, Route};
 use rig_test_support::cassette_models::OpenAiModels;
-use std::future::Future;
-use std::panic::AssertUnwindSafe;
 
-use crate::cassettes::{CassetteSpec, ProviderCassette};
+use crate::cassettes::{AccountFailure, CassetteSpec};
+use crate::provider_support::{
+    finish_started, openai_models, run_cassette, run_cassette_result, start_cassette,
+};
 
 /// The chat model the recorded cassettes were made against.
 pub(super) const CASSETTE_MODEL: &str = "Qwen3-1.7B-Q4_K_M";
@@ -73,46 +75,26 @@ fn versioned(base_url: &str) -> String {
     format!("{}/v1", base_url.trim_end_matches('/'))
 }
 
-async fn llamacpp_cassette_on(
-    spec: impl Into<CassetteSpec>,
-    upstream: &str,
-) -> (ProviderCassette, OpenAIConfig) {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "llamacpp",
-        spec,
-        upstream,
-    )
-    .await;
-    // No credential: `llama-server` needs none unless started with
-    // `--api-key`, and an empty key under the dialect's
-    // [`Auth::OptionalBearer`](rig::providers::openai::wire::Auth) is a
-    // genuinely absent header rather than a placeholder one. The `--api-key`
-    // half is pinned by `cassette/error_matrix.rs`, which launches a server
-    // that requires it.
-    let llamacpp =
-        OpenAIConfig::with_key(&LLAMACPP, "").with_base_url(versioned(&cassette.base_url()));
-
-    (cassette, llamacpp)
+fn llamacpp_models(base_url: &str, key: &str) -> OpenAiModels {
+    openai_models(&LLAMACPP, key, versioned(base_url))
 }
 
-/// Drive a scenario against the default recording server.
 pub(super) async fn with_llamacpp_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
 where
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let (cassette, client) = llamacpp_cassette_on(spec, &record_upstream()).await;
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    run_cassette(
+        "llamacpp",
+        spec,
+        &record_upstream(),
+        false,
+        |c| llamacpp_models(&c.base_url(), ""),
+        test_body,
+    )
     .await;
-    cassette.finish_after_test(result).await;
 }
 
-/// [`with_llamacpp_cassette`] for a cell whose body returns `Result`.
 pub(super) async fn with_llamacpp_cassette_result<F, Fut, E>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -121,22 +103,17 @@ where
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = Result<(), E>>,
 {
-    let (cassette, client) = llamacpp_cassette_on(spec, &record_upstream()).await;
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test_result(result).await
+    run_cassette_result(
+        "llamacpp",
+        spec,
+        &record_upstream(),
+        false,
+        |c| llamacpp_models(&c.base_url(), ""),
+        test_body,
+    )
+    .await
 }
 
-/// Build one wrapper per differently-launched `llama-server`.
-///
-/// Each configuration is its own recording batch, and giving each its own
-/// wrapper name is what makes the cassette-safety registry able to say which
-/// fixtures came from which server rather than treating the corpus as one
-/// undifferentiated pile.
 macro_rules! server_config_wrapper {
     ($(#[$meta:meta])* $name:ident, $var:literal, $port:literal) => {
         $(#[$meta])*
@@ -145,9 +122,7 @@ macro_rules! server_config_wrapper {
             F: FnOnce(OpenAiModels) -> Fut,
             Fut: Future<Output = ()>,
         {
-            let (cassette, client) = llamacpp_cassette_on(spec, &upstream($var, $port)).await;
-            let result = AssertUnwindSafe(test_body(OpenAiModels::new(client, rig_test_support::cassettes::local_http()))).catch_unwind().await;
-            cassette.finish_after_test(result).await;
+            run_cassette("llamacpp", spec, &upstream($var, $port), false, |c| llamacpp_models(&c.base_url(), ""), test_body).await;
         }
     };
 }
@@ -224,30 +199,17 @@ pub(super) async fn with_llamacpp_api_key_cassette<F, Fut>(
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
+    run_cassette(
         "llamacpp",
         spec,
         &upstream("LLAMACPP_API_KEY_UPSTREAM", 8089),
+        false,
+        |c| llamacpp_models(&c.base_url(), CASSETTE_API_KEY),
+        test_body,
     )
     .await;
-    let llamacpp = OpenAIConfig::with_key(&LLAMACPP, CASSETTE_API_KEY)
-        .with_base_url(versioned(&cassette.base_url()));
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        llamacpp,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test(result).await;
 }
 
-/// The same `--api-key` server, driven by a configuration that presents
-/// **no** key.
-///
-/// The default wrapper's configuration already holds an empty key, which is
-/// exactly the absent-`Authorization` request this scenario recorded, so the
-/// only difference is which server it is pointed at.
 pub(super) async fn with_llamacpp_missing_api_key_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -255,17 +217,15 @@ pub(super) async fn with_llamacpp_missing_api_key_cassette<F, Fut>(
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let (cassette, client) =
-        llamacpp_cassette_on(spec, &upstream("LLAMACPP_API_KEY_UPSTREAM", 8089)).await;
-    // The rejected credential is this wrapper's subject.
-    cassette.expect_account_failure(crate::cassettes::AccountFailure::Auth);
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    let cassette = start_cassette(
+        "llamacpp",
+        spec,
+        &upstream("LLAMACPP_API_KEY_UPSTREAM", 8089),
+    )
     .await;
-    cassette.finish_after_test(result).await;
+    cassette.expect_account_failure(AccountFailure::Auth);
+    let client = llamacpp_models(&cassette.base_url(), "");
+    finish_started(cassette, client, test_body).await;
 }
 
 /// The key the `--api-key` recording server was started with.
@@ -287,27 +247,17 @@ pub(super) async fn with_llamacpp_raw_http_cassette<F, Fut>(
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
+    run_cassette(
         "llamacpp",
         spec,
         &record_upstream(),
+        false,
+        |c| c.base_url(),
+        test_body,
     )
     .await;
-    let base_url = cassette.base_url();
-    let result = AssertUnwindSafe(test_body(base_url)).catch_unwind().await;
-    cassette.finish_after_test(result).await;
 }
 
-/// Drive a scenario through a **plain OpenAI configuration** pointed at the
-/// local server, which is what a caller does with any OpenAI-compatible
-/// server rig has no dialect for.
-///
-/// Deliberately narrow — see this module's header. The configuration is
-/// given a literal placeholder key because the `OPENAI` dialect authenticates
-/// with an unconditional bearer token, and llama.cpp accepts any bearer token
-/// when it was not started with `--api-key`; that difference between the two
-/// dialects is itself one of the things this path pins.
 pub(super) async fn with_llamacpp_bare_openai_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -315,25 +265,20 @@ pub(super) async fn with_llamacpp_bare_openai_cassette<F, Fut>(
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
+    run_cassette(
         "llamacpp",
         spec,
         &record_upstream(),
+        false,
+        |c| {
+            OpenAiModels::new(
+                OpenAIConfig::new("llamacpp-local")
+                    .with_base_url(versioned(&c.base_url()))
+                    .with_route(Route::Chat),
+                rig_test_support::cassettes::local_http(),
+            )
+        },
+        test_body,
     )
     .await;
-    // Note the `/v1`: the `OPENAI` dialect composes paths straight onto its
-    // base URL and its own default already carries the prefix, so a caller
-    // aiming it at `llama-server` supplies that prefix themselves — and,
-    // the dialect's flagship being `/responses`, routes it to Chat once.
-    let bare = OpenAIConfig::new("llamacpp-local")
-        .with_base_url(versioned(&cassette.base_url()))
-        .with_route(Route::Chat);
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        bare,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test(result).await;
 }

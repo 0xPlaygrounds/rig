@@ -1,90 +1,59 @@
-use crate::catalog::ReasoningSupport;
 use serde_json::{Value, json};
 
+use crate::catalog::ReasoningSupport;
 use crate::completion::{
     CacheRetention, CompletionRequest, Effort, GenerationOptions, OnUnsupported,
     ProviderToolDefinition, Reasoning, ServiceTier,
 };
-use crate::error::ProviderError;
-use crate::operation::Completion;
 use crate::providers::gemini::GeminiConfig;
-use crate::providers::gemini::completion::GenerateContent;
-use crate::providers::gemini::interactions_api::{InteractionResume, Interactions};
-use crate::wire::{Body, Mode, Operation, Wire};
-
-fn sent<W>(wire: &W, request: CompletionRequest) -> Result<Value, ProviderError>
-where
-    W: Wire<Op = Completion, Payload = crate::wire::Encoded>,
-{
-    let request = Completion::prepare(request, &wire.describe())?;
-    let encoded = wire.encode(request, Mode::Unary)?;
-    let Body::Bytes(bytes) = encoded.request.body() else {
-        return Err(ProviderError::request("a Gemini body is JSON"));
-    };
-    if bytes.is_empty() {
-        return Ok(Value::Null);
-    }
-    Ok(serde_json::from_slice(bytes)?)
-}
+use crate::providers::gemini::interactions_api::InteractionResume;
+use crate::providers::gemini::tests::{interactions, refused, rest, sent};
 
 fn with(options: GenerationOptions) -> CompletionRequest {
     CompletionRequest::new("hi").options(options)
 }
 
-fn refused(result: Result<Value, ProviderError>) -> Option<&'static str> {
-    match result {
-        Err(ProviderError::UnsupportedOption(option)) => match option.option {
-            std::borrow::Cow::Borrowed(name) => Some(name),
-            std::borrow::Cow::Owned(name) => panic!("a GenerationOptions field, got {name}"),
-        },
-        _ => None,
-    }
-}
-
-fn rest(model: &str) -> GenerateContent {
-    GenerateContent::new(GeminiConfig::new("k"), model)
+fn thinking_of(model: &str, reasoning: impl Into<Reasoning>) -> Value {
+    sent(
+        &rest(model),
+        with(GenerationOptions::default().reasoning(reasoning)),
+    )
+    .expect("thinking encodes")
+    .pointer("/generationConfig/thinkingConfig")
+    .cloned()
+    .unwrap_or(Value::Null)
 }
 
 #[test]
 fn generate_content_reasoning_follows_the_models_thinking() {
-    let body = sent(
-        &rest("gemini-2.5-flash"),
-        with(GenerationOptions::default().reasoning(Reasoning::Off)),
-    )
-    .expect("2.5 Flash turns thinking off with a zero budget");
-    assert_eq!(
-        body["generationConfig"]["thinkingConfig"],
-        json!({"thinkingBudget": 0})
-    );
-    let body = sent(
-        &rest("gemini-2.5-pro"),
-        with(GenerationOptions::default().reasoning(Reasoning::Budget { tokens: 4096 })),
-    )
-    .expect("2.5 Pro takes a budget in range");
-    assert_eq!(
-        body["generationConfig"]["thinkingConfig"],
-        json!({"thinkingBudget": 4096})
-    );
-    let body = sent(
-        &rest("gemini-3.8-flash"),
-        with(GenerationOptions::default().reasoning(Effort::Low)),
-    )
-    .expect("3.8 Flash takes `low`");
-    assert_eq!(
-        body["generationConfig"]["thinkingConfig"],
-        json!({"thinkingLevel": "low"})
-    );
-    for model in ["gemini-4-hydrogen", "gemini-4-neon"] {
-        let body = sent(
-            &rest(model),
-            with(GenerationOptions::default().reasoning(Effort::XHigh)),
-        )
-        .expect("model takes `xhigh`");
-        assert_eq!(
-            body["generationConfig"]["thinkingConfig"],
+    for (model, reasoning, expected) in [
+        (
+            "gemini-2.5-flash",
+            Reasoning::Off,
+            json!({"thinkingBudget": 0}),
+        ),
+        (
+            "gemini-2.5-pro",
+            Reasoning::Budget { tokens: 4096 },
+            json!({"thinkingBudget": 4096}),
+        ),
+        (
+            "gemini-3.8-flash",
+            Reasoning::Effort(Effort::Low),
+            json!({"thinkingLevel": "low"}),
+        ),
+        (
+            "gemini-4-hydrogen",
+            Reasoning::Effort(Effort::XHigh),
             json!({"thinkingLevel": "xhigh"}),
-            "{model}"
-        );
+        ),
+        (
+            "gemini-4-neon",
+            Reasoning::Effort(Effort::XHigh),
+            json!({"thinkingLevel": "xhigh"}),
+        ),
+    ] {
+        assert_eq!(thinking_of(model, reasoning), expected, "{model}");
     }
     for (model, reasoning) in [
         ("gemini-4-hydrogen", Reasoning::Effort(Effort::Max)),
@@ -109,10 +78,6 @@ fn generate_content_reasoning_follows_the_models_thinking() {
     }
 }
 
-/// On GenerateContent the encoder refuses a reasoning option exactly when
-/// `ModelSpec::validate` does, for every Gemini API row whose thinking the
-/// catalog knows. A row whose controls it does not know refuses nothing in
-/// `validate`; the encoder answers it by its family, as an unlisted id.
 #[test]
 fn generate_content_reasoning_agrees_with_validate() {
     let reasonings = [
@@ -150,63 +115,49 @@ fn generate_content_reasoning_agrees_with_validate() {
     assert!(checked > 300, "{checked}");
 }
 
-/// Gemma 4 turns thinking on with level `high` and off with `minimal`; the
-/// image models think as their model pages say.
 #[test]
-fn gemma_and_the_image_models_think_as_documented() {
-    for model in ["gemma-4-26b-a4b-it", "gemma-4-31b-it"] {
-        let body = sent(
-            &rest(model),
-            with(GenerationOptions::default().reasoning(Reasoning::Off)),
-        )
-        .expect("Gemma 4 turns thinking off");
+fn gemma_image_and_versioned_models_think_as_documented() {
+    for (model, reasoning, expected) in [
+        (
+            "gemma-4-26b-a4b-it",
+            Reasoning::Off,
+            json!({"thinkingLevel": "minimal"}),
+        ),
+        (
+            "gemma-4-26b-a4b-it",
+            Reasoning::Effort(Effort::High),
+            json!({"thinkingLevel": "high"}),
+        ),
+        (
+            "gemma-4-31b-it",
+            Reasoning::Off,
+            json!({"thinkingLevel": "minimal"}),
+        ),
+        (
+            "gemma-4-31b-it",
+            Reasoning::Effort(Effort::High),
+            json!({"thinkingLevel": "high"}),
+        ),
+        (
+            "gemini-3-pro-image-preview",
+            Reasoning::Effort(Effort::Low),
+            json!({"thinkingLevel": "low"}),
+        ),
+        ("gemini-2.5-flash-image", Reasoning::Off, Value::Null),
+        (
+            "gemini-2.5-flash-preview-09-2025",
+            Reasoning::Off,
+            json!({"thinkingBudget": 0}),
+        ),
+        ("gemini-2.0-flash-001", Reasoning::Off, Value::Null),
+        ("gemini-1.5-pro-002", Reasoning::Off, Value::Null),
+    ] {
         assert_eq!(
-            body["generationConfig"]["thinkingConfig"],
-            json!({"thinkingLevel": "minimal"})
-        );
-        let body = sent(
-            &rest(model),
-            with(GenerationOptions::default().reasoning(Effort::High)),
-        )
-        .expect("Gemma 4 thinks at `high`");
-        assert_eq!(
-            body["generationConfig"]["thinkingConfig"],
-            json!({"thinkingLevel": "high"})
+            thinking_of(model, reasoning),
+            expected,
+            "{model}: {reasoning:?}"
         );
     }
-    let body = sent(
-        &rest("gemini-3-pro-image-preview"),
-        with(GenerationOptions::default().reasoning(Effort::Low)),
-    )
-    .expect("the preview takes the GA model's levels");
-    assert_eq!(
-        body["generationConfig"]["thinkingConfig"],
-        json!({"thinkingLevel": "low"})
-    );
-    let body = sent(
-        &rest("gemini-2.5-flash-image"),
-        with(GenerationOptions::default().reasoning(Reasoning::Off)),
-    )
-    .expect("2.5 Flash Image does not think");
-    assert!(
-        body["generationConfig"].get("thinkingConfig").is_none(),
-        "{body}"
-    );
-}
-
-/// An id the catalog does not list takes the thinking of the model it
-/// versions: a `-001` revision or a dated preview.
-#[test]
-fn a_versioned_gemini_id_takes_its_models_thinking() {
-    let body = sent(
-        &rest("gemini-2.5-flash-preview-09-2025"),
-        with(GenerationOptions::default().reasoning(Reasoning::Off)),
-    )
-    .expect("a 2.5 Flash preview turns thinking off");
-    assert_eq!(
-        body["generationConfig"]["thinkingConfig"],
-        json!({"thinkingBudget": 0})
-    );
     assert_eq!(
         refused(sent(
             &rest("models/gemini-2.5-flash-lite-preview-06-17"),
@@ -215,32 +166,10 @@ fn a_versioned_gemini_id_takes_its_models_thinking() {
         Some("reasoning"),
         "2.5 Flash-Lite's budget starts at 512"
     );
-    let body = sent(
-        &rest("gemini-2.0-flash-001"),
-        with(GenerationOptions::default().reasoning(Reasoning::Off)),
-    )
-    .expect("2.0 Flash does not think");
-    assert!(
-        body.get("generationConfig")
-            .is_none_or(|config| config.get("thinkingConfig").is_none()),
-        "{body}"
-    );
-    let body = sent(
-        &rest("gemini-1.5-pro-002"),
-        with(GenerationOptions::default().reasoning(Reasoning::Off)),
-    )
-    .expect("an unlisted model before 2.5 does not think");
-    assert!(
-        body.get("generationConfig")
-            .is_none_or(|config| config.get("thinkingConfig").is_none()),
-        "{body}"
-    );
 }
 
-/// A raw `generationConfig` merges over the typed fields and the mapped
-/// options, key by key: a key set both ways is the raw one.
 #[test]
-fn a_raw_generation_config_beats_the_typed_fields_and_keeps_the_rest() {
+fn raw_generation_config_merging_and_null_handling() {
     let body = sent(
         &rest("gemini-3-flash-preview"),
         with(GenerationOptions::default().top_p(0.5).seed(7))
@@ -253,15 +182,10 @@ fn a_raw_generation_config_beats_the_typed_fields_and_keeps_the_rest() {
         body["generationConfig"],
         json!({"temperature": 0.9, "maxOutputTokens": 64, "topP": 0.5, "seed": 7, "topK": 3})
     );
-}
 
-/// A raw `generationConfig: null` is absent, as it was before the merge:
-/// the typed fields and the mapped thinking are still sent.
-#[test]
-fn a_raw_null_generation_config_keeps_the_typed_fields() {
     let schema: schemars::Schema =
-        serde_json::from_value(json!({"type": "object"})).expect("a schema");
-    let body = sent(
+        serde_json::from_value(json!({"type": "object"})).expect("schema");
+    let null_body = sent(
         &rest("gemini-2.5-flash"),
         with(GenerationOptions::default().reasoning(Reasoning::Off))
             .temperature(0.2)
@@ -271,7 +195,7 @@ fn a_raw_null_generation_config_keeps_the_typed_fields() {
     )
     .expect("encodes");
     assert_eq!(
-        body["generationConfig"],
+        null_body["generationConfig"],
         json!({
             "responseMimeType": "application/json",
             "responseJsonSchema": {"type": "object"},
@@ -283,22 +207,28 @@ fn a_raw_null_generation_config_keeps_the_typed_fields() {
 }
 
 #[test]
-fn tiers_follow_the_route() {
-    let body = sent(
-        &rest("gemini-3-flash-preview"),
-        with(GenerationOptions::default().service_tier(ServiceTier::Flex)),
-    )
-    .expect("the Gemini API takes flex");
-    assert_eq!(body["serviceTier"], "flex");
-    let body = sent(
-        &rest("gemini-3-flash-preview"),
-        with(GenerationOptions::default().service_tier(ServiceTier::Auto)),
-    )
-    .expect("auto is the default");
-    assert!(body.get("serviceTier").is_none(), "{body}");
+fn tiers_and_seed_bounds_follow_the_route() {
+    let wire = rest("gemini-3-flash-preview");
+    assert_eq!(
+        sent(
+            &wire,
+            with(GenerationOptions::default().service_tier(ServiceTier::Flex))
+        )
+        .expect("flex")["serviceTier"],
+        "flex"
+    );
+    assert!(
+        sent(
+            &wire,
+            with(GenerationOptions::default().service_tier(ServiceTier::Auto))
+        )
+        .expect("auto")
+        .get("serviceTier")
+        .is_none()
+    );
     assert_eq!(
         refused(sent(
-            &rest("gemini-3-flash-preview"),
+            &wire,
             with(GenerationOptions::default().seed(u64::from(u32::MAX)))
         )),
         Some("seed")
@@ -307,7 +237,7 @@ fn tiers_follow_the_route() {
 
 #[test]
 fn interactions_cells() {
-    let wire = Interactions::new(GeminiConfig::new("k"), "gemini-3-flash-preview");
+    let wire = interactions("gemini-3-flash-preview");
     let body = sent(
         &wire,
         with(
@@ -332,18 +262,19 @@ fn interactions_cells() {
     ] {
         assert!(refused(sent(&wire, with(options))).is_some());
     }
-    let hydrogen = Interactions::new(GeminiConfig::new("k"), "gemini-4-hydrogen");
-    let body = sent(
-        &hydrogen,
-        with(GenerationOptions::default().reasoning(Effort::XHigh)),
-    )
-    .expect("4 Hydrogen takes `xhigh`");
-    assert_eq!(body["generation_config"]["thinking_level"], "xhigh");
-    let unlisted = Interactions::new(GeminiConfig::new("k"), "gemini-5-unlisted");
-    for wire in [&wire, &unlisted] {
+    let hydrogen = interactions("gemini-4-hydrogen");
+    assert_eq!(
+        sent(
+            &hydrogen,
+            with(GenerationOptions::default().reasoning(Effort::XHigh))
+        )
+        .expect("4 Hydrogen takes `xhigh`")["generation_config"]["thinking_level"],
+        "xhigh"
+    );
+    for w in [&wire, &interactions("gemini-5-unlisted")] {
         assert!(
             refused(sent(
-                wire,
+                w,
                 with(GenerationOptions::default().reasoning(Effort::XHigh))
             ))
             .is_some()
@@ -358,33 +289,30 @@ fn a_resumed_interaction_refuses_options_and_raw_params() {
         refused(sent(&resume, with(GenerationOptions::default().seed(1)))),
         Some("seed")
     );
-    let body = sent(
-        &resume,
-        with(
-            GenerationOptions::default()
-                .seed(1)
-                .on_unsupported(OnUnsupported::Ignore),
-        ),
-    )
-    .expect("an ignored option leaves an empty read");
-    assert_eq!(body, Value::Null);
-    let error = sent(
+    assert_eq!(
+        sent(
+            &resume,
+            with(
+                GenerationOptions::default()
+                    .seed(1)
+                    .on_unsupported(OnUnsupported::Ignore)
+            )
+        )
+        .expect("ignored option leaves empty read"),
+        Value::Null
+    );
+    let err = sent(
         &resume,
         CompletionRequest::new("hi").additional_params(json!({"stream": true})),
     )
-    .expect_err("raw parameters have nothing to reach");
-    assert!(error.to_string().contains("additional_params"), "{error}");
-    // Raw tools leave the raw layer for the base to append; the resume base
-    // refuses them rather than drop them.
+    .expect_err("raw parameters refused");
+    assert!(err.to_string().contains("additional_params"), "{err}");
     for request in [
         CompletionRequest::new("hi").additional_params(json!({"tools": [{"googleSearch": {}}]})),
         CompletionRequest::new("hi").provider_tool(ProviderToolDefinition::new("googleSearch")),
     ] {
-        let error = sent(&resume, request).expect_err("raw tools have nothing to reach");
-        assert!(
-            error.to_string().contains("additional_params.tools"),
-            "{error}"
-        );
+        let err = sent(&resume, request).expect_err("raw tools refused");
+        assert!(err.to_string().contains("additional_params.tools"), "{err}");
     }
 }
 

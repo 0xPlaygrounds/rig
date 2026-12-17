@@ -1,23 +1,38 @@
+use http::StatusCode;
+
 use super::*;
+use crate::driver::Model;
 use crate::providers::gemini::GeminiConfig;
 use crate::test_utils::{MockHttpResponse, SequencedHttpClient};
 
-/// The destructive path, end to end: a handle that would mis-target must
-/// not reach the socket at all.
-///
-/// `resource_path`'s unit tests prove the string is refused; this proves the
-/// refusal happens *before* the request is built. It matters because the
-/// URL these handles produce is not malformed: `DELETE
-/// /v1beta/cachedContents/abc?stale` is a well-formed request that deletes
-/// cache `abc` and returns 200.
+fn bound_caches(http: SequencedHttpClient) -> Model<CachedContents, SequencedHttpClient> {
+    Model::new(CachedContents::new(GeminiConfig::new("test-key")), http)
+}
+
+fn caches(
+    pages: impl IntoIterator<Item = MockHttpResponse>,
+) -> (
+    Model<CachedContents, SequencedHttpClient>,
+    SequencedHttpClient,
+) {
+    let http = SequencedHttpClient::new(pages);
+    (bound_caches(http.clone()), http)
+}
+
+fn cached_page(names: &[&str], next_page_token: Option<&str>) -> MockHttpResponse {
+    let cached_contents: Vec<_> = names
+        .iter()
+        .map(|name| json!({ "name": format!("cachedContents/{name}") }))
+        .collect();
+    MockHttpResponse::success(
+        json!({ "cachedContents": cached_contents, "nextPageToken": next_page_token }).to_string(),
+    )
+}
+
 #[tokio::test]
 async fn a_mis_targeting_handle_never_reaches_the_socket() {
     for smuggled in ["abc?stale", "abc#frag", "abc/def", ""] {
-        // No scripted responses: anything that does escape fails twice, once
-        // on the error variant and once on the captured request.
-        let http_client = SequencedHttpClient::default();
-        let caches = bound_caches(http_client.clone());
-
+        let (caches, http) = caches([]);
         let outcomes = [
             ("get", caches.get(smuggled).await.err()),
             ("delete", caches.delete(smuggled).await.err()),
@@ -30,18 +45,16 @@ async fn a_mis_targeting_handle_never_reaches_the_socket() {
             ),
         ];
         for (label, error) in outcomes {
-            let error =
-                error.unwrap_or_else(|| panic!("{label} should refuse the handle {smuggled:?}"));
+            let error = error.unwrap_or_else(|| panic!("{label} should refuse {smuggled:?}"));
             assert!(
                 matches!(error, ProviderError::Request(_)),
                 "{label} on {smuggled:?}: {error:?}"
             );
         }
-
         assert!(
-            http_client.requests().is_empty(),
-            "handle {smuggled:?} escaped the process: {:?}",
-            http_client.requests()
+            http.requests().is_empty(),
+            "handle {smuggled:?} escaped: {:?}",
+            http.requests()
         );
     }
 }
@@ -54,124 +67,51 @@ fn ttl_serializes_in_geminis_duration_form() {
     );
 }
 
-// The pagination loop's request shape, and the two ways a cursor can fail
-// to advance that the decoder decides: absent and empty. A repeated or
-// alternating cursor is the driver's to stop (`driver/tests.rs`), since
-// `Decoder::continuation` hands it the next request and the loop is its
-// own.
-//
-// Only the malformed-cursor cells are unrecordable: no live response
-// carries an empty cursor, and no live cursor carries URL-significant
-// characters. Ordinary and multi-page listings are recorded —
-// `prompt_caching/explicit_cache_lifecycle` for a single page,
-// `cached_content_matrix/edge_list_pagination` for three pages at
-// `pageSize=1`.
-
-/// One page of Gemini's `cachedContents` list envelope.
-fn cached_page(names: &[&str], next_page_token: Option<&str>) -> MockHttpResponse {
-    let cached_contents: Vec<_> = names
-        .iter()
-        .map(|name| serde_json::json!({ "name": format!("cachedContents/{name}") }))
-        .collect();
-    MockHttpResponse::success(
-        serde_json::json!({
-            "cachedContents": cached_contents,
-            "nextPageToken": next_page_token,
-        })
-        .to_string(),
-    )
-}
-
-/// A `cachedContents` resource handle whose transport answers the scripted
-/// pages in order and `NOT_IMPLEMENTED` once they run out — so a loop that
-/// fails to terminate ends its test with an error rather than hanging the
-/// suite.
-fn caches(
-    pages: Vec<MockHttpResponse>,
-) -> (
-    crate::driver::Model<CachedContents, SequencedHttpClient>,
-    SequencedHttpClient,
-) {
-    let http_client = SequencedHttpClient::new(pages);
-    (bound_caches(http_client.clone()), http_client)
-}
-
-/// A cursor carrying URL-significant characters is percent-encoded rather
-/// than interpolated, so it cannot truncate the path or inject a query
-/// parameter.
 #[tokio::test]
 async fn pagination_percent_encodes_the_cursor() {
-    let (caches, http_client) = caches(vec![
+    let (caches, http) = caches([
         cached_page(&["a"], Some("weird token&x=1")),
         cached_page(&["b"], None),
     ]);
-
-    crate::driver::Model::new(
+    Model::new(
         caches.wire.clone().with_page_size(1),
         caches.transport.clone(),
     )
     .list()
     .await
     .expect("listing should succeed");
-
-    let uris: Vec<_> = http_client
-        .requests()
-        .into_iter()
-        .map(|request| request.uri)
-        .collect();
+    let uris: Vec<_> = http.requests().into_iter().map(|r| r.uri).collect();
     assert!(
-        uris[1].ends_with("pageSize=1&pageToken=weird+token%26x%3D1"),
-        "the cursor must be percent-encoded: {uris:?}",
+        uris.get(1)
+            .is_some_and(|u| u.ends_with("pageSize=1&pageToken=weird+token%26x%3D1")),
+        "the cursor must be percent-encoded: {uris:?}"
     );
-}
-
-// ── the resource API on a bound provider ────────────────────────────────
-//
-// The cache lifecycle moved off the client layer onto
-// `crate::driver::Model<Gemini, H>::cached_contents()`. These two cells are the in-tree
-// proof that it moved *without moving the bytes*: they pin the paths the
-// recorded traffic and the axum-stub harness cells
-// (`crates/rig-cassette/tests/providers/gemini/support.rs`, which asserts the literal
-// `DELETE /v1beta/cachedContents/leaky`) match on.
-
-fn bound_caches(
-    http: SequencedHttpClient,
-) -> crate::driver::Model<CachedContents, SequencedHttpClient> {
-    crate::driver::Model::new(CachedContents::new(GeminiConfig::new("test-key")), http)
 }
 
 #[tokio::test]
 async fn the_bound_cache_sends_each_recorded_path() {
     const HANDLE: &str = r#"{"name":"cachedContents/leaky","model":"models/gemini-2.5-flash"}"#;
-    let http = SequencedHttpClient::new([
+    let (caches, http) = caches([
         MockHttpResponse::success(HANDLE),
         MockHttpResponse::success(HANDLE),
         MockHttpResponse::success(HANDLE),
         MockHttpResponse::success("{}"),
     ]);
-    let caches = bound_caches(http.clone());
-
     caches
         .create(NewCachedContent::new("gemini-2.5-flash").content("corpus"))
         .await
-        .expect("create decodes");
-    caches.get("leaky").await.expect("get decodes");
+        .expect("create");
+    caches.get("leaky").await.expect("get");
     caches
         .update_expiry("leaky", CacheExpiry::ttl(Duration::from_secs(600)))
         .await
-        .expect("the patch decodes");
-    // Storage bills until this is sent, and it is the one request whose
-    // path a mistake would aim at another cache.
+        .expect("patch");
     caches.delete("cachedContents/leaky").await.expect("delete");
 
-    let uris: Vec<_> = http
-        .requests()
-        .into_iter()
-        .map(|request| request.uri)
-        .collect();
+    let uris: Vec<_> = http.requests().into_iter().map(|r| r.uri).collect();
     assert_eq!(
         uris,
-        vec![
+        [
             "https://generativelanguage.googleapis.com/v1beta/cachedContents",
             "https://generativelanguage.googleapis.com/v1beta/cachedContents/leaky",
             "https://generativelanguage.googleapis.com/v1beta/cachedContents/leaky?updateMask=ttl",
@@ -180,9 +120,6 @@ async fn the_bound_cache_sends_each_recorded_path() {
     );
 }
 
-/// A wire is data a host may serialize into a scene or a config file, and
-/// the key is the one credential in it. Nothing serialized may carry it,
-/// and what comes back must be the same wire.
 #[test]
 fn a_serialized_wire_carries_no_key_material_and_round_trips() {
     let wire =
@@ -190,7 +127,7 @@ fn a_serialized_wire_carries_no_key_material_and_round_trips() {
     let json = serde_json::to_string(&wire).expect("the wire serializes");
     assert!(
         !json.contains("AIzaSyNOTAREALKEY"),
-        "the serialized wire leaked the key: {json}"
+        "leaked the key: {json}"
     );
     assert!(!format!("{wire:?}").contains("AIzaSyNOTAREALKEY"));
     let restored: CachedContents = serde_json::from_str(&json).expect("the wire deserializes");
@@ -198,82 +135,62 @@ fn a_serialized_wire_carries_no_key_material_and_round_trips() {
     assert_eq!(restored.provider.base_url, wire.provider.base_url);
 }
 
-/// The one delete reply shape the cassettes never show — an empty body —
-/// still acknowledges: the status already said yes. The same emptiness on a
-/// verb that needs the resource is reported as such rather than as a
-/// parse failure.
 #[tokio::test]
 async fn an_empty_body_acknowledges_a_delete_but_answers_no_get() {
-    let caches = bound_caches(SequencedHttpClient::new([
-        MockHttpResponse::success(""),
-        MockHttpResponse::success(""),
-    ]));
+    let (caches, _) = caches([MockHttpResponse::success(""), MockHttpResponse::success("")]);
     caches
         .delete("cachedContents/leaky")
         .await
-        .expect("an empty 200 acknowledges the delete");
+        .expect("empty 200 acknowledges delete");
     let error = caches
         .get("cachedContents/leaky")
         .await
-        .expect_err("an empty 200 carries no resource");
+        .expect_err("empty 200 carries no resource");
     assert!(matches!(error, ProviderError::Response(_)), "{error:?}");
 }
 
-/// A reply of a shape the verb did not ask for names the shape it carried,
-/// in both directions. The union could not: a page reaching a `get` left
-/// its `Option<CachedContent>` empty, which read as "no cached content",
-/// and a resource reaching a `list` left its `Vec` empty, which read as an
-/// empty collection.
 #[tokio::test]
 async fn a_reply_of_the_other_shape_names_the_shape_it_carried() {
-    let caches = bound_caches(SequencedHttpClient::new([
+    let (caches, _) = caches([
         cached_page(&["a"], None),
         MockHttpResponse::success(r#"{"name":"cachedContents/leaky"}"#),
-    ]));
-
+    ]);
     let on_get = caches
         .get("leaky")
         .await
-        .expect_err("a listing page is not one cached content");
+        .expect_err("listing page is not one cached content");
     assert!(
-        matches!(&on_get, ProviderError::Response(message) if message.contains("listing page")),
+        matches!(&on_get, ProviderError::Response(m) if m.contains("listing page")),
         "{on_get:?}"
     );
-
     let on_list = caches
         .list()
         .await
         .expect_err("one cached content is not a listing page");
     assert!(
-        matches!(&on_list, ProviderError::Response(message) if message.contains("not a listing page")),
+        matches!(&on_list, ProviderError::Response(m) if m.contains("not a listing page")),
         "{on_list:?}"
     );
 }
 
-/// Create and both expiry patches send a JSON body, so each says so; the
-/// body-less get and delete send no content type.
 #[test]
 fn every_cache_write_sends_its_json_content_type() {
-    use crate::wire::{Mode, Wire};
-
     let wire = CachedContents::new(GeminiConfig::new("test-key"));
-    let content_type = |request: CachedContentRequest| {
-        let encoded = wire
-            .encode(request, Mode::Unary)
-            .expect("the request encodes");
-        encoded
+    let content_type = |request| {
+        wire.encode(request, Mode::Unary)
+            .expect("the request encodes")
             .request
             .headers()
             .get(http::header::CONTENT_TYPE)
-            .map(|value| value.as_bytes().to_vec())
+            .map(|v| v.as_bytes().to_vec())
     };
-    let json = Some(b"application/json".to_vec());
+    let json_ct = Some(b"application/json".to_vec());
     let name = || "cachedContents/abc".to_owned();
     assert_eq!(
         content_type(CachedContentRequest::Create(
             NewCachedContent::new("gemini-2.5-flash").content("corpus")
         )),
-        json
+        json_ct
     );
     for expiry in [
         CacheExpiry::ttl(Duration::from_secs(600)),
@@ -284,9 +201,116 @@ fn every_cache_write_sends_its_json_content_type() {
                 name: name(),
                 expiry
             }),
-            json
+            json_ct
         );
     }
     assert_eq!(content_type(CachedContentRequest::Get(name())), None);
     assert_eq!(content_type(CachedContentRequest::Delete(name())), None);
+}
+
+#[test]
+fn model_qualification_is_total_and_idempotent() {
+    for (input, expected) in [
+        ("gemini-2.5-flash", "models/gemini-2.5-flash"),
+        ("models/gemini-2.5-flash", "models/gemini-2.5-flash"),
+        ("", "models/"),
+        ("models/", "models/"),
+        ("tunedModels/x", "models/tunedModels/x"),
+    ] {
+        assert_eq!(qualify_model(input), expected, "input {input:?}");
+    }
+}
+
+#[test]
+fn emptiness_is_rejected_but_either_payload_alone_suffices() {
+    assert!(
+        NewCachedContent::new("gemini-2.5-flash")
+            .validate()
+            .is_err()
+    );
+    assert!(
+        NewCachedContent::new("gemini-2.5-flash")
+            .content("corpus")
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        NewCachedContent::new("gemini-2.5-flash")
+            .system_instruction("be brief")
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        NewCachedContent::new("gemini-2.5-flash")
+            .display_name("x")
+            .expiry(CacheExpiry::ttl(Duration::from_secs(60)))
+            .validate()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_non_success_response_is_triaged_rather_than_deserialized() {
+    const GONE: &str =
+        r#"{"error":{"code":404,"message":"CachedContent not found (or permission denied)."}}"#;
+    let error = caches([MockHttpResponse::ErrorResponse(
+        StatusCode::NOT_FOUND,
+        GONE.into(),
+    )])
+    .0
+    .get("cachedContents/abc123")
+    .await
+    .expect_err("a missing handle should not resolve");
+    let ProviderError::CacheExpired { name, response } = &error else {
+        panic!("expected CacheExpired: {error:?}");
+    };
+    assert_eq!(name, "cachedContents/abc123");
+    assert!(
+        response.body.contains("permission denied"),
+        "{}",
+        response.body
+    );
+    assert_eq!(response.status, Some(StatusCode::NOT_FOUND));
+}
+
+#[tokio::test]
+async fn a_403_on_create_is_an_api_error_not_an_expiry() {
+    let error = caches([MockHttpResponse::error(
+        StatusCode::FORBIDDEN,
+        r#"{"error":{"code":403,"message":"Generative Language API has not been used in project 1234 before or it is disabled."}}"#,
+    )])
+    .0
+    .create(NewCachedContent::new("gemini-2.5-flash").content("corpus"))
+    .await
+    .expect_err("a refused create should not succeed");
+    let ProviderError::ProviderResponse(response) = &error else {
+        panic!("a create that never made a handle cannot be CacheExpired: {error:?}");
+    };
+    assert_eq!(response.status, Some(StatusCode::FORBIDDEN));
+    assert!(
+        response.body.contains("has not been used in project"),
+        "{}",
+        response.body
+    );
+}
+
+#[tokio::test]
+async fn a_server_error_reports_the_status_rather_than_an_expiry() {
+    let error = caches([MockHttpResponse::error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        r#"{"error":{"code":500,"message":"Internal error encountered."}}"#,
+    )])
+    .0
+    .get("cachedContents/abc123")
+    .await
+    .expect_err("a 500 should not resolve");
+    let ProviderError::ProviderResponse(response) = &error else {
+        panic!("a 500 is not an expiry: {error:?}");
+    };
+    assert_eq!(response.status, Some(StatusCode::INTERNAL_SERVER_ERROR));
+    assert!(
+        response.body.contains("Internal error"),
+        "{}",
+        response.body
+    );
 }

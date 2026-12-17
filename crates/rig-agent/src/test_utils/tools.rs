@@ -28,45 +28,66 @@ pub struct MockOperationArgs {
     y: i32,
 }
 
+macro_rules! mock_tool {
+    (
+        $ty:ty, name: $name:expr, desc: $desc:expr,
+        $(err: $err:ty,)? $(args: $args:ty,)? output: $out:ty,
+        $(params: $params:expr,)?
+        call: |$this:pat_param, $ctx:pat_param, $arg:pat_param| $body:block
+        $(, map_error: |$mthis:pat_param, $merr:pat_param| $mbody:block)?
+    ) => {
+        impl Tool for $ty {
+            const NAME: &'static str = $name;
+            type Error = mock_tool!(@or $($err)? ; MockToolError);
+            type Args = mock_tool!(@or $($args)? ; serde_json::Value);
+            type Output = $out;
+            fn description(&self) -> String { $desc.to_string() }
+            fn parameters(&self) -> serde_json::Value {
+                mock_tool!(@params $($params)?)
+            }
+            async fn call(
+                &self,
+                context: &mut ToolContext,
+                args: Self::Args,
+            ) -> Result<Self::Output, Self::Error> {
+                let ($this, $ctx, $arg) = (self, context, args);
+                $body
+            }
+            $(
+                fn map_error(&self, error: Self::Error) -> ToolExecutionError {
+                    let ($mthis, $merr) = (self, error);
+                    $mbody
+                }
+            )?
+        }
+    };
+    (@or $t:ty ; $default:ty) => { $t };
+    (@or ; $default:ty) => { $default };
+    (@params $p:expr) => { $p };
+    (@params) => { json!({ "type": "object", "properties": {} }) };
+}
+
+fn binary_op_params(x_desc: &str, y_desc: &str) -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "x": { "type": "number", "description": x_desc },
+            "y": { "type": "number", "description": y_desc }
+        },
+        "required": ["x", "y"],
+    })
+}
+
 /// A mock tool that adds `x` and `y`.
 #[derive(Deserialize, Serialize)]
 pub struct MockAddTool;
 
-impl Tool for MockAddTool {
-    const NAME: &'static str = "add";
-    type Error = MockToolError;
-    type Args = MockOperationArgs;
-    type Output = i32;
-
-    fn description(&self) -> String {
-        "Add x and y together".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "x": {
-                    "type": "number",
-                    "description": "The first number to add"
-                },
-                "y": {
-                    "type": "number",
-                    "description": "The second number to add"
-                }
-            },
-            "required": ["x", "y"],
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut crate::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        Ok(args.x + args.y)
-    }
-}
+mock_tool!(
+    MockAddTool, name: "add", desc: "Add x and y together",
+    args: MockOperationArgs, output: i32,
+    params: binary_op_params("The first number to add", "The second number to add"),
+    call: |_, _, args| { Ok(args.x + args.y) }
+);
 
 /// A caller-injected context value, like a session id or auth token carried in
 /// a [`ToolContext`](crate::tool::ToolContext).
@@ -100,73 +121,30 @@ impl MockContextProbeTool {
     }
 }
 
-impl Tool for MockContextProbeTool {
-    const NAME: &'static str = "context_probe";
-    type Error = rig::tool::ToolExecutionError;
-    type Args = serde_json::Value;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "Records the SessionId observed in its call context".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({"type": "object", "properties": {}})
-    }
-
-    async fn call(
-        &self,
-        context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, ToolExecutionError> {
+mock_tool!(
+    MockContextProbeTool, name: "context_probe",
+    desc: "Records the SessionId observed in its call context",
+    err: ToolExecutionError, output: String,
+    call: |this, context, _| {
         let observed = match context.get::<SessionId>()? {
             Some(session) => format!("session:{}", session.0),
             None => "no-session".to_string(),
         };
-        crate::lock(&self.seen).push(observed.clone());
+        crate::lock(&this.seen).push(observed.clone());
         Ok(observed)
     }
-}
+);
 
 /// A mock tool that subtracts `y` from `x`.
 #[derive(Deserialize, Serialize)]
 pub struct MockSubtractTool;
 
-impl Tool for MockSubtractTool {
-    const NAME: &'static str = "subtract";
-    type Error = MockToolError;
-    type Args = MockOperationArgs;
-    type Output = i32;
-
-    fn description(&self) -> String {
-        "Subtract y from x".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "x": {
-                    "type": "number",
-                    "description": "The number to subtract from"
-                },
-                "y": {
-                    "type": "number",
-                    "description": "The number to subtract"
-                }
-            },
-            "required": ["x", "y"],
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut crate::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        Ok(args.x - args.y)
-    }
-}
+mock_tool!(
+    MockSubtractTool, name: "subtract", desc: "Subtract y from x",
+    args: MockOperationArgs, output: i32,
+    params: binary_op_params("The number to subtract from", "The number to subtract"),
+    call: |_, _, args| { Ok(args.x - args.y) }
+);
 
 /// Create a [`ToolSet`] containing [`MockAddTool`] and [`MockSubtractTool`].
 pub fn mock_math_toolset() -> ToolSet {
@@ -180,99 +158,39 @@ pub fn mock_math_toolset() -> ToolSet {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct MockImageGeneratorTool;
 
-impl Tool for MockImageGeneratorTool {
-    const NAME: &'static str = "generate_test_image";
-    type Error = MockToolError;
-    type Args = serde_json::Value;
-    type Output = ToolOutput;
-
-    fn description(&self) -> String {
-        "Generates a small test image (a 1x1 red pixel). Call this tool when asked to generate or show an image.".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {},
-            "required": []
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut crate::tool::ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
+mock_tool!(
+    MockImageGeneratorTool, name: "generate_test_image",
+    desc: "Generates a small test image (a 1x1 red pixel). Call this tool when asked to generate or show an image.",
+    output: ToolOutput,
+    params: json!({ "type": "object", "properties": {}, "required": [] }),
+    call: |_, _, _| {
         Ok(ToolOutput::one(ToolResultContent::image_base64(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
             Some(ImageMediaType::PNG),
             None,
         )))
     }
-}
+);
 
 /// A mock tool that returns a JSON object.
 #[derive(Deserialize, Serialize)]
 pub struct MockObjectOutputTool;
 
-impl Tool for MockObjectOutputTool {
-    const NAME: &'static str = "object_output";
-    type Error = MockToolError;
-    type Args = serde_json::Value;
-    type Output = serde_json::Value;
-
-    fn description(&self) -> String {
-        "Returns an object".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {}
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut crate::tool::ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        Ok(json!({
-            "status": "ok",
-            "count": 42
-        }))
-    }
-}
+mock_tool!(
+    MockObjectOutputTool, name: "object_output", desc: "Returns an object",
+    output: serde_json::Value,
+    call: |_, _, _| { Ok(json!({ "status": "ok", "count": 42 })) }
+);
 
 /// A mock tool named `example_tool` that returns `"Example answer"`.
 pub struct MockExampleTool;
 
-impl Tool for MockExampleTool {
-    const NAME: &'static str = "example_tool";
-    type Error = MockToolError;
-    type Args = ();
-    type Output = String;
-
-    fn description(&self) -> String {
-        "A tool that returns some example text.".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {},
-            "required": []
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut crate::tool::ToolContext,
-        _input: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        Ok("Example answer".to_string())
-    }
-}
+mock_tool!(
+    MockExampleTool, name: "example_tool", desc: "A tool that returns some example text.",
+    args: (), output: String,
+    params: json!({ "type": "object", "properties": {}, "required": [] }),
+    call: |_, _, _| { Ok("Example answer".to_string()) }
+);
 
 /// A vector index that returns a predefined list of tool IDs from `top_n_ids`.
 pub struct MockToolIndex {
@@ -334,104 +252,49 @@ impl MockFailingTool {
     }
 }
 
-impl Tool for MockFailingTool {
-    const NAME: &'static str = "flaky_tool";
-    type Error = MockFailure;
-    type Args = serde_json::Value;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "A tool that always fails".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({ "type": "object", "properties": {} })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        Err(MockFailure)
-    }
-
-    fn map_error(&self, error: Self::Error) -> ToolExecutionError {
-        let error = ToolExecutionError::new(self.kind, error.to_string()).with_source(error);
-        match self.kind {
+mock_tool!(
+    MockFailingTool, name: "flaky_tool", desc: "A tool that always fails",
+    err: MockFailure, output: String,
+    call: |_, _, _| { Err(MockFailure) },
+    map_error: |this, error| {
+        let error = ToolExecutionError::new(this.kind, error.to_string()).with_source(error);
+        match this.kind {
             ToolErrorKind::NotFound => error.with_http_status(404),
             ToolErrorKind::RateLimited => error.with_http_status(429),
             _ => error,
         }
     }
-}
+);
 
 /// A tool failure with separate operator and model-visible feedback.
 #[derive(Clone)]
 pub struct MockHandledFailureTool;
 
-impl Tool for MockHandledFailureTool {
-    const NAME: &'static str = "lookup";
-    type Error = MockToolError;
-    type Args = serde_json::Value;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "Looks up a record".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({ "type": "object", "properties": {} })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        Err(MockToolError)
-    }
-
-    fn map_error(&self, error: Self::Error) -> ToolExecutionError {
+mock_tool!(
+    MockHandledFailureTool, name: "lookup", desc: "Looks up a record", output: String,
+    call: |_, _, _| { Err(MockToolError) },
+    map_error: |_, error| {
         ToolExecutionError::not_found("record id 42 is missing")
             .with_http_status(404)
             .with_model_feedback("no record found for id 42; try a different id")
             .with_source(error)
     }
-}
+);
 
 /// A tool that refuses execution, distinct from a framework policy skip.
 #[derive(Clone)]
 pub struct MockDeniedTool;
 
-impl Tool for MockDeniedTool {
-    const NAME: &'static str = "guarded";
-    type Error = MockToolError;
-    type Args = serde_json::Value;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "A tool with an internal authorization check".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({ "type": "object", "properties": {} })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        Err(MockToolError)
-    }
-
-    fn map_error(&self, error: Self::Error) -> ToolExecutionError {
+mock_tool!(
+    MockDeniedTool, name: "guarded", desc: "A tool with an internal authorization check",
+    output: String,
+    call: |_, _, _| { Err(MockToolError) },
+    map_error: |_, error| {
         ToolExecutionError::refused("operator authorization policy rejected the request")
             .with_model_feedback("access to this resource is not permitted")
             .with_source(error)
     }
-}
+);
 
 /// Cloneable metadata a [`MockMetadataTool`] attaches to its result, used to
 /// verify that result metadata reaches hooks without being sent to the model.
@@ -447,31 +310,16 @@ impl rig_core::tool::ContextValue for MockRequestId {
 #[derive(Clone)]
 pub struct MockMetadataTool;
 
-impl Tool for MockMetadataTool {
-    const NAME: &'static str = "with_meta";
-    type Error = MockToolError;
-    type Args = serde_json::Value;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "Succeeds and attaches request metadata".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({ "type": "object", "properties": {} })
-    }
-
-    async fn call(
-        &self,
-        context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
+mock_tool!(
+    MockMetadataTool, name: "with_meta", desc: "Succeeds and attaches request metadata",
+    output: String,
+    call: |_, context, _| {
         context
             .insert_result(MockRequestId("req-7".to_string()))
             .map_err(|_| MockToolError)?;
         Ok("done".to_string())
     }
-}
+);
 
 /// Wraps a tool and counts how many times its body runs.
 #[cfg(test)]

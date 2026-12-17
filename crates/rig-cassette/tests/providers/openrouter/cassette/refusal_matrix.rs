@@ -19,7 +19,6 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 use super::super::support::with_openrouter_cassette;
-use crate::cassettes;
 use crate::support::{
     assert_nonempty_response, assistant_text_response, collect_raw_stream_observation,
     collect_text_and_terminal, zero_arg_tool_definition,
@@ -195,115 +194,32 @@ async fn transports_agree_on_the_refusal_text() {
 // Premise assertions: every cell is checked against its own recorded bytes.
 // ---------------------------------------------------------------------------
 
-fn recorded_response_bodies(scenario: &str) -> Vec<String> {
-    cassettes::recorded_interaction_bodies("openrouter", scenario)
-        .into_iter()
-        .map(|(_, response)| response)
-        .filter(|response| !response.is_empty())
-        .collect()
-}
-
-/// Every recorded top-level `message.refusal` on a blocking body.
-fn recorded_refusals(scenario: &str) -> Vec<String> {
-    recorded_response_bodies(scenario)
-        .iter()
-        .filter_map(|body| serde_json::from_str::<Value>(body).ok())
-        .filter_map(|body| {
-            Some(
-                body.get("choices")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|choice| {
-                        choice
-                            .get("message")?
-                            .get("refusal")?
-                            .as_str()
-                            .filter(|refusal| !refusal.is_empty())
-                            .map(ToOwned::to_owned)
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .flatten()
-        .collect()
-}
-
-/// The exact refusal text the recorded blocking turn carried — what a correct
-/// normalization must hand back verbatim.
 fn recorded_refusal(scenario: &str) -> String {
-    recorded_refusals(scenario)
+    crate::chat_matrices::recorded_chat_refusals("openrouter", scenario)
         .into_iter()
         .next()
-        .unwrap_or_else(|| panic!("cassette {scenario} records no top-level `message.refusal`"))
+        .unwrap_or_else(|| {
+            panic!("cassette {scenario} should record a top-level `message.refusal`")
+        })
 }
 
 fn assert_recorded_refusal(scenario: &str) {
-    assert!(
-        !recorded_refusals(scenario).is_empty(),
-        "cassette {scenario} no longer records a top-level `message.refusal`; \
-         this cell would pass while covering nothing"
-    );
+    crate::chat_matrices::assert_recorded_chat_refusal("openrouter", scenario);
 }
 
-fn recorded_deltas(scenario: &str) -> Vec<Value> {
-    recorded_response_bodies(scenario)
-        .iter()
-        .flat_map(|body| body.lines().map(ToOwned::to_owned).collect::<Vec<_>>())
-        .filter_map(|line| {
-            line.strip_prefix("data:")
-                .map(str::trim)
-                .map(ToOwned::to_owned)
-        })
-        .filter(|data| !data.is_empty() && data.as_str() != "[DONE]")
-        .filter_map(|data| serde_json::from_str::<Value>(&data).ok())
-        .filter_map(|chunk| {
-            Some(
-                chunk
-                    .get("choices")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|choice| choice.get("delta").cloned())
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .flatten()
-        .collect()
-}
-
-/// Every recorded `delta.refusal` fragment, concatenated — the exact visible
-/// text a correct stream must deliver.
 fn recorded_refusal_delta_text(scenario: &str) -> String {
-    recorded_deltas(scenario)
+    crate::chat_matrices::recorded_chat_deltas("openrouter", scenario)
         .iter()
-        .filter_map(|delta| delta.get("refusal").and_then(Value::as_str))
+        .filter_map(|d| d.get("refusal").and_then(Value::as_str))
         .collect()
 }
 
 fn assert_recorded_refusal_stream(scenario: &str) {
-    let deltas = recorded_deltas(scenario);
-
-    assert!(
-        deltas.iter().any(|delta| delta
-            .get("refusal")
-            .and_then(Value::as_str)
-            .is_some_and(|refusal| !refusal.is_empty())),
-        "cassette {scenario} no longer records a non-empty `delta.refusal`"
-    );
-    assert!(
-        !deltas.iter().any(|delta| delta
-            .get("content")
-            .and_then(Value::as_str)
-            .is_some_and(|content| !content.is_empty())),
-        "cassette {scenario} records `delta.content` too, so it no longer \
-         isolates the refusal-only stream this cell is about"
-    );
+    crate::chat_matrices::assert_recorded_chat_refusal_stream("openrouter", scenario);
 }
 
-/// Routing is pinned, so the recorded upstream is a fact the cell can assert:
-/// a fixture that silently moved to another provider is a fixture whose shape
-/// is an accident.
 fn assert_recorded_provider(scenario: &str, expected: &str) {
-    let providers = recorded_response_bodies(scenario)
+    let providers = crate::chat_matrices::recorded_nonempty_response_bodies("openrouter", scenario)
         .iter()
         .flat_map(|body| {
             if let Ok(value) = serde_json::from_str::<Value>(body) {

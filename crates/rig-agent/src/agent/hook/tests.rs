@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_utils::harness::FnHook;
 
 /// The call the shared test events answer.
 fn call_id() -> &'static CallId {
@@ -77,34 +78,22 @@ fn replaced_result(action: &OutcomeAction) -> Option<&ToolResult> {
     }
 }
 
-#[derive(Clone)]
-struct CallRewriter {
-    seen: Arc<std::sync::Mutex<Vec<String>>>,
-    replacement: serde_json::Value,
-}
-
-impl AgentHook for CallRewriter {
-    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        let Some(args) = event.tool_args() else {
-            return DispatchAction::proceed();
-        };
-        self.seen.lock().unwrap().push(args.to_string());
-        DispatchAction::rewrite_tool_args(event.kind, self.replacement.clone())
-    }
-}
-
 #[tokio::test]
 async fn tool_call_rewrites_chain_in_registration_order() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rewriter = |replacement: Value| {
+        let seen = seen.clone();
+        FnHook::on_dispatch(move |_, event| {
+            let Some(args) = event.tool_args() else {
+                return DispatchAction::proceed();
+            };
+            seen.lock().unwrap().push(args.to_string());
+            DispatchAction::rewrite_tool_args(event.kind, replacement.clone())
+        })
+    };
     let mut stack = HookStack::new();
-    stack.push(CallRewriter {
-        seen: seen.clone(),
-        replacement: serde_json::json!({"step": 1}),
-    });
-    stack.push(CallRewriter {
-        seen: seen.clone(),
-        replacement: serde_json::json!({"step": 2}),
-    });
+    stack.push(rewriter(json!({"step": 1})));
+    stack.push(rewriter(json!({"step": 2})));
 
     let kind = EffectKind::ToolCall {
         name: "tool".into(),
@@ -231,25 +220,18 @@ fn ctx() -> HookContext {
 
 #[test]
 fn nested_selection_threads_candidates_and_stops_both_stacks() {
-    struct Route(HookAction<ModelRef>);
-    impl AgentHook for Route {
-        fn on_model_select(
-            &self,
-            ctx: &HookContext,
-            event: ModelSelection<'_>,
-        ) -> HookAction<ModelRef> {
-            ctx.scratchpad().update(|seen: &mut Vec<String>| {
-                seen.push(event.selected_model.to_string());
-            });
-            self.0.clone()
-        }
-    }
-
+    let route = |action: HookAction<ModelRef>| {
+        FnHook::on_model_select(move |ctx, event| {
+            ctx.scratchpad()
+                .update(|seen: &mut Vec<String>| seen.push(event.selected_model.to_string()));
+            action.clone()
+        })
+    };
     let mut inner = HookStack::new();
-    inner.push(Route(HookAction::select("inner")));
-    inner.push(Route(HookAction::Continue));
+    inner.push(route(HookAction::select("inner")));
+    inner.push(route(HookAction::Continue));
     let mut outer = HookStack::new();
-    outer.push(Route(HookAction::select("outer")));
+    outer.push(route(HookAction::select("outer")));
 
     let default = ModelRef::new("default");
     let event = ModelSelection {
@@ -262,7 +244,7 @@ fn nested_selection_threads_candidates_and_stops_both_stacks() {
     };
     let mut success = outer.clone();
     success.push(inner.clone());
-    success.push(Route(HookAction::Continue));
+    success.push(route(HookAction::Continue));
     let success_ctx = ctx();
     assert_eq!(
         success.on_model_select(&success_ctx, event),
@@ -276,31 +258,16 @@ fn nested_selection_threads_candidates_and_stops_both_stacks() {
         ["default", "outer", "inner", "inner"]
     );
 
-    inner.push(Route(HookAction::stop("veto")));
-    inner.push(Route(HookAction::select("too late")));
+    inner.push(route(HookAction::stop("veto")));
+    inner.push(route(HookAction::select("too late")));
     outer.push(inner);
-    outer.push(Route(HookAction::select("also too late")));
+    outer.push(route(HookAction::select("also too late")));
     let ctx = ctx();
     assert_eq!(outer.on_model_select(&ctx, event), HookAction::stop("veto"));
     assert_eq!(
         ctx.scratchpad().get::<Vec<String>>().unwrap_or_default(),
         ["default", "outer", "inner", "inner"]
     );
-}
-
-struct InvalidResponder {
-    action: InvalidToolCallAction,
-    calls: Arc<AtomicUsize>,
-}
-impl AgentHook for InvalidResponder {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        _event: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        Some(self.action.clone())
-    }
 }
 
 fn tool_call_kind() -> EffectKind {
@@ -334,10 +301,11 @@ async fn no_invalid_tool_decision_defers_to_later_hooks() {
     let retry_calls = Arc::new(AtomicUsize::new(0));
     let mut stack = HookStack::new();
     stack.push(());
-    stack.push(InvalidResponder {
-        action: InvalidToolCallAction::retry("try another tool"),
-        calls: retry_calls.clone(),
-    });
+    let calls = retry_calls.clone();
+    stack.push(FnHook::on_invalid_tool_call(move |_, _| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Some(InvalidToolCallAction::retry("try another tool"))
+    }));
 
     let action = stack
         .on_invalid_tool_call(&ctx(), &invalid_tool_call_context())
@@ -425,71 +393,60 @@ fn hook_context_reports_identity_and_turn() {
     assert!(next.run_id() > context.run_id(), "each run gets a new id");
 }
 
-struct RewriteHook(Value);
-impl AgentHook for RewriteHook {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if event.tool_name().is_none() {
+fn rewrite_hook(v: Value) -> impl AgentHook + 'static {
+    FnHook::on_dispatch(move |_, ev| {
+        if ev.tool_name().is_none() {
+            DispatchAction::proceed()
+        } else {
+            DispatchAction::rewrite_tool_args(ev.kind, v.clone())
+        }
+    })
+}
+fn skip_hook() -> impl AgentHook + 'static {
+    FnHook::on_dispatch(|_, ev| {
+        if ev.tool_name().is_none() {
+            DispatchAction::proceed()
+        } else {
+            DispatchAction::skip("denied")
+        }
+    })
+}
+fn count_dispatch(calls: Arc<AtomicUsize>) -> impl AgentHook + 'static {
+    FnHook::on_dispatch(move |_, ev| {
+        if ev.tool_name().is_none() {
             return DispatchAction::proceed();
         }
-        DispatchAction::rewrite_tool_args(event.kind, self.0.clone())
-    }
-}
-struct SkipHook;
-impl AgentHook for SkipHook {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if event.tool_name().is_none() {
-            return DispatchAction::proceed();
-        }
-        DispatchAction::skip("denied")
-    }
-}
-#[derive(Clone, Default)]
-struct ArgsSpy(Arc<Mutex<Vec<String>>>);
-impl AgentHook for ArgsSpy {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        let Some(args) = event.tool_args() else {
-            return DispatchAction::proceed();
-        };
-        self.0.lock().unwrap().push(args.into());
-        DispatchAction::proceed()
-    }
-}
-
-struct OnDispatchOnly(Arc<AtomicUsize>);
-impl AgentHook for OnDispatchOnly {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if event.tool_name().is_none() {
-            return DispatchAction::proceed();
-        }
-        self.0.fetch_add(1, Ordering::Relaxed);
+        calls.fetch_add(1, Ordering::Relaxed);
         DispatchAction::skip("called")
-    }
-}
-
-async fn resolve(stack: &HookStack) -> DispatchAction {
-    let kind = tool_call_kind();
-    stack.on_dispatch(&ctx(), dispatch_event(&kind)).await
+    })
 }
 
 #[tokio::test]
 async fn outer_rewrite_threads_into_nested_stack() {
-    let spy = ArgsSpy::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_hook = seen.clone();
     let mut inner = HookStack::new();
-    inner.push(spy.clone());
-    inner.push(SkipHook);
+    inner.push(FnHook::on_dispatch(move |_, ev| {
+        if let Some(args) = ev.tool_args() {
+            seen_hook.lock().unwrap().push(args.to_string());
+        }
+        DispatchAction::proceed()
+    }));
+    inner.push(skip_hook());
     let mut outer = HookStack::new();
-    outer.push(RewriteHook(json!({"x":1})));
+    outer.push(rewrite_hook(json!({"x":1})));
     outer.push(inner);
-    let action = resolve(&outer).await;
-    assert_skipped(&action, "denied");
+    let kind = tool_call_kind();
+    assert_skipped(
+        &outer.on_dispatch(&ctx(), dispatch_event(&kind)).await,
+        "denied",
+    );
     assert_eq!(
-        spy.0.lock().unwrap().as_slice(),
+        seen.lock().unwrap().as_slice(),
         [serde_json::to_string(&json!({"x":1})).unwrap()]
     );
 }
 
-/// The patch a stack had accumulated when it denied: what the engine reads
-/// for the skipped result's arguments (`HookContext::take_salvaged_patch`).
 fn salvaged_args(context: &HookContext, id: EffectId) -> Option<Value> {
     context.take_salvaged_patch(id).and_then(|kind| match kind {
         EffectKind::ToolCall { args, .. } => serde_json::from_str(&args).ok(),
@@ -505,12 +462,11 @@ async fn delegated_stack_skip_preserves_inner_rewrite() {
             self.0.on_dispatch(ctx, event).await
         }
     }
-
     let mut inner = HookStack::new();
-    inner.push(RewriteHook(json!({"x": 2})));
-    inner.push(SkipHook);
+    inner.push(rewrite_hook(json!({"x": 2})));
+    inner.push(skip_hook());
     let mut outer = HookStack::new();
-    outer.push(RewriteHook(json!({"x": 1})));
+    outer.push(rewrite_hook(json!({"x": 1})));
     outer.push(Delegate(inner));
     let context = ctx();
     let kind = tool_call_kind();
@@ -519,27 +475,22 @@ async fn delegated_stack_skip_preserves_inner_rewrite() {
     assert_eq!(salvaged_args(&context, event.id), Some(json!({"x": 2})));
 }
 
-struct ChangeToolFamilyHook;
-impl AgentHook for ChangeToolFamilyHook {
-    async fn on_dispatch(&self, _: &HookContext, _: DispatchEvent<'_>) -> DispatchAction {
-        DispatchAction::Patch(EffectKind::Custom {
-            kind: "invalid-tool-replacement".into(),
-            payload: json!({}),
-        })
-    }
-}
-
 #[tokio::test]
 async fn nested_wrong_family_patch_preserves_valid_tool_and_stops_later_hooks() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut inner = HookStack::new();
-    inner.push(RewriteHook(json!({"x": 3})));
-    inner.push(ChangeToolFamilyHook);
-    inner.push(OnDispatchOnly(calls.clone()));
+    inner.push(rewrite_hook(json!({"x": 3})));
+    inner.push(FnHook::on_dispatch(|_, _| {
+        DispatchAction::Patch(EffectKind::Custom {
+            kind: "invalid-tool-replacement".into(),
+            payload: json!({}),
+        })
+    }));
+    inner.push(count_dispatch(calls.clone()));
     let mut outer = HookStack::new();
-    outer.push(RewriteHook(json!({"x": 1})));
+    outer.push(rewrite_hook(json!({"x": 1})));
     outer.push(inner);
-    outer.push(OnDispatchOnly(calls.clone()));
+    outer.push(count_dispatch(calls.clone()));
     let context = ctx();
     let kind = tool_call_kind();
     let event = dispatch_event(&kind);

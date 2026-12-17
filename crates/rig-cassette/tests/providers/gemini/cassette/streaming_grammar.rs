@@ -10,16 +10,12 @@
 //! Cassette IDs are scrub placeholders; assertions derive expected IDs from
 //! the recorded turn and never mint literal IDs.
 
-use futures::StreamExt;
+use rig::completion::Effort;
 use rig::completion::FinishReason;
-use rig::completion::{CompletionResponse, Effort};
 use rig::message::{AssistantContent, Reasoning, ToolCall, ToolResultContent, UserContent};
 use rig::message::{Message, ToolChoice};
-use rig::operation::Completion;
 use rig::providers::gemini;
 use rig::providers::gemini::extension::{InteractionStatus, ThinkingSummaries, reply};
-use rig::streaming::Item;
-use rig::streaming::StreamEvent;
 
 use crate::support::ALPHA_SIGNAL_OUTPUT;
 use crate::support::{
@@ -30,91 +26,14 @@ use rig::completion::CompletionRequest;
 
 /// Everything observed while draining a normalized stream, alongside the
 /// aggregated stream state itself.
-struct StreamRun {
-    text: String,
-    reasoning_blocks: Vec<Reasoning>,
-    reasoning_delta: String,
-    tool_calls: Vec<ToolCall>,
-    choice: Vec<AssistantContent>,
-    response: Option<CompletionResponse>,
-}
-
-async fn drain_stream(mut stream: rig::streaming::Streamed<Completion>) -> StreamRun {
-    let mut run = StreamRun {
-        text: String::new(),
-        reasoning_blocks: Vec::new(),
-        reasoning_delta: String::new(),
-        tool_calls: Vec::new(),
-        choice: vec![AssistantContent::text("")],
-        response: None,
-    };
-
-    let mut raw_items = Vec::new();
-    while let Some(item) = stream.next().await {
-        let item = item.expect("stream item should be ok");
-        raw_items.push(Ok(item.clone()));
-        match item {
-            Item::Event(StreamEvent::Text { text, .. }) => run.text.push_str(&text),
-            Item::Event(StreamEvent::End {
-                content: AssistantContent::Reasoning(reasoning),
-                ..
-            }) => {
-                run.reasoning_blocks.push(reasoning);
-            }
-            Item::Event(StreamEvent::Reasoning { text, .. }) => {
-                run.reasoning_delta.push_str(&text);
-            }
-            Item::Event(StreamEvent::End {
-                content: AssistantContent::ToolCall(tool_call),
-                ..
-            }) => run.tool_calls.push(tool_call),
-            Item::Event(StreamEvent::Start { .. })
-            | Item::Event(StreamEvent::Arguments { .. })
-            | Item::Event(StreamEvent::End { .. })
-            | Item::Unknown(_) => {}
-        }
-    }
-    let response = stream.finish().await.expect("the stream ends");
-
-    run.choice = response.choice.clone();
-    // The shared lifecycle validator runs over every recorded turn this
-    // suite drains.
-    rig_core::test_utils::streaming_conformance::assert_valid_event_stream(&raw_items, &run.choice);
-    run.response = Some(response.clone());
-    run
-}
+use crate::provider_support::{StreamRun, aggregated_text, assert_terminal_usage, drain_stream};
 
 fn assert_terminal(run: &StreamRun, expected_finish: FinishReason) {
-    let terminal = run
-        .response
-        .as_ref()
-        .expect("aggregated stream should retain the terminal record");
-    assert_eq!(
-        terminal.finish_reason(),
-        Some(expected_finish),
-        "unexpected finish reason"
-    );
-    assert!(
-        terminal.usage.total_tokens.is_some_and(|n| n > 0),
-        "terminal record should carry non-zero usage, got {:?}",
-        terminal.usage
-    );
-    // ID contract: Gemini reports a `responseId` for the response as a
-    // whole, which the normalized terminal surfaces.
+    let terminal = assert_terminal_usage(run, expected_finish);
     assert!(
         terminal.response_id().is_some_and(|id| !id.is_empty()),
         "Gemini should surface its responseId as the response-scoped ID"
     );
-}
-
-fn aggregated_text(choice: &[AssistantContent]) -> String {
-    choice
-        .iter()
-        .filter_map(|content| match content {
-            AssistantContent::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect()
 }
 
 /// The signature a block's provider item carries, if any: `thoughtSignature`

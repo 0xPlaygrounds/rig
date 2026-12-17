@@ -5,14 +5,17 @@ use crate::{
     agent::{
         AgentBuilder,
         hook::{
-            AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction, HookContext,
-            InvalidToolCallAction, InvalidToolCallContext, ModelTurnFinished, RequestPatch,
-            RetryRequest,
+            AgentHook, CompletionCallEvent, HookAction, HookContext, InvalidToolCallAction,
+            InvalidToolCallContext, RequestPatch,
         },
     },
     completion::{
         AssistantContent, CompletionRequest, FinishReason, Message, PromptError,
         StructuredOutputError, Usage,
+    },
+    test_utils::harness::{
+        PanicOnUnknownToolHook, RepairDefaultApiHook, RetryDefaultApiHook, history_contains_text,
+        history_contains_tool_call, usage,
     },
     test_utils::{MockAddTool, MockContextProbeTool, MockSubtractTool, MockTurn, SessionId},
     tool::ToolContext,
@@ -77,64 +80,6 @@ struct DeserializeOnly {
 #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
 struct TypedAnswer {
     value: String,
-}
-
-#[derive(Clone)]
-struct PanicOnUnknownToolHook;
-
-impl AgentHook for PanicOnUnknownToolHook {
-    // The rejected attempt's completion outcome still fires, observe-only;
-    // the accepted-turn hook must not.
-    async fn on_model_turn_finished(
-        &self,
-        _ctx: &HookContext,
-        _event: ModelTurnFinished<'_>,
-    ) -> HookAction<RetryRequest> {
-        panic!("unknown tool response should fail before response hooks run")
-    }
-    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if event.tool_name().is_some() {
-            panic!("unknown tool call should fail before tool hooks run")
-        }
-        DispatchAction::proceed()
-    }
-}
-
-#[derive(Clone)]
-struct RepairDefaultApiHook;
-
-impl AgentHook for RepairDefaultApiHook {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        event: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        assert_eq!(event.tool_name, "default_api");
-        Some(InvalidToolCallAction::repair("add"))
-    }
-}
-
-#[derive(Clone)]
-struct RetryDefaultApiHook;
-
-impl AgentHook for RetryDefaultApiHook {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        event: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        Some(InvalidToolCallAction::retry(format!(
-            "Use one of these tools instead: {:?}",
-            event.allowed_tools
-        )))
-    }
-}
-
-fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
-    Usage::new()
-        .input_tokens(input_tokens)
-        .output_tokens(output_tokens)
-        .total_tokens(input_tokens + output_tokens)
 }
 
 #[test]
@@ -496,36 +441,32 @@ fn validate_follow_up_tool_history(request: &CompletionRequest) {
     ));
 }
 
-fn history_contains_tool_call(history: &[Message], tool_name: &str) -> bool {
-    history.iter().any(|message| {
-        matches!(
-            message,
-            Message::Assistant(rig_core::message::AssistantMessage { content, .. })
-                if content.iter().any(|item| matches!(
-                    item,
-                    AssistantContent::ToolCall(tool_call)
-                        if tool_call.function.name == tool_name
-                ))
-        )
-    })
-}
-
-#[tokio::test]
-async fn unknown_tool_call_fails_before_non_streaming_second_request() {
+async fn assert_rejected_tool_call(
+    called: &str,
+    with_subtract: bool,
+    choice: Option<ToolChoice>,
+    expected_available: &[&str],
+    expected_allowed: &[&str],
+) {
     let model = Model::from_turns([
-        MockTurn::tool_call("tool_call_1", "default_api", json!({"x": 1, "y": 2})),
+        MockTurn::tool_call("tool_call_1", called, json!({"x": 1, "y": 2})),
         MockTurn::text("should not be requested"),
     ]);
     let recorded = model.clone();
-    let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-
-    let err = agent
-        .prompt("use the tool")
-        .add_hook(PanicOnUnknownToolHook)
+    let mut builder = AgentBuilder::new(model).tool(MockAddTool);
+    if with_subtract {
+        builder = builder.tool(MockSubtractTool);
+    }
+    if let Some(choice) = choice {
+        builder = builder.tool_choice(choice);
+    }
+    let err = builder
+        .build()
+        .prompt("use tool")
+        .add_hook(PanicOnUnknownToolHook::blocking())
         .max_turns(3)
         .await
-        .expect_err("unknown model-emitted tool should fail");
-
+        .expect_err("invalid tool call should fail");
     match err {
         PromptError::UnknownToolCall {
             tool_name,
@@ -533,19 +474,21 @@ async fn unknown_tool_call_fails_before_non_streaming_second_request() {
             allowed_tools,
             chat_history,
         } => {
-            assert_eq!(tool_name, "default_api");
-            assert_eq!(available_tools, vec!["add".to_string()]);
-            assert_eq!(allowed_tools, vec!["add".to_string()]);
-            assert!(history_contains_tool_call(&chat_history, "default_api"));
+            assert_eq!(tool_name, called);
+            assert_eq!(available_tools, expected_available);
+            assert_eq!(allowed_tools, expected_allowed);
+            assert!(history_contains_tool_call(&chat_history, called));
         }
         other => panic!("expected UnknownToolCall, got {other:?}"),
     }
     assert_eq!(recorded.request_count(), 1);
 }
 
-/// Context values persist for the whole run, across *multiple* tool-call rounds
-/// (the headline value prop). The model calls the probe in two consecutive
-/// rounds; both must observe the same injected value, not just the first.
+#[tokio::test]
+async fn unknown_tool_call_fails_before_non_streaming_second_request() {
+    assert_rejected_tool_call("default_api", false, None, &["add"], &["add"]).await;
+}
+
 #[tokio::test]
 async fn tool_context_persists_across_multiple_rounds() {
     let model = Model::from_turns([
@@ -555,149 +498,74 @@ async fn tool_context_persists_across_multiple_rounds() {
     ]);
     let probe = MockContextProbeTool::default();
     let agent = AgentBuilder::new(model).tool(probe.clone()).build();
-
     let mut context = ToolContext::new();
     context.insert(SessionId("abc-123".to_string())).unwrap();
-
     let out = agent
         .prompt("use the tool twice")
         .tool_context(context)
         .max_turns(5)
         .await
         .expect("run succeeds");
-
     assert_eq!(out.output(), "done");
-    assert_eq!(
-        probe.observations(),
-        vec!["session:abc-123".to_string(), "session:abc-123".to_string()],
-    );
+    assert_eq!(probe.observations(), ["session:abc-123", "session:abc-123"]);
 }
 
 #[tokio::test]
 async fn disallowed_specific_tool_call_fails_before_non_streaming_second_request() {
-    let model = Model::from_turns([
-        MockTurn::tool_call("tool_call_1", "subtract", json!({"x": 3, "y": 1})),
-        MockTurn::text("should not be requested"),
-    ]);
-    let recorded = model.clone();
-    let agent = AgentBuilder::new(model)
-        .tool(MockAddTool)
-        .tool(MockSubtractTool)
-        .tool_choice(ToolChoice::Specific {
-            function_names: vec![rig_core::message::ToolName::new("add").expect("tool name")],
-        })
-        .build();
-
-    let err = agent
-        .prompt("use the allowed tool")
-        .add_hook(PanicOnUnknownToolHook)
-        .max_turns(3)
-        .await
-        .expect_err("disallowed model-emitted tool should fail");
-
-    match err {
-        PromptError::UnknownToolCall {
-            tool_name,
-            available_tools,
-            allowed_tools,
-            chat_history,
-        } => {
-            assert_eq!(tool_name, "subtract");
-            assert_eq!(
-                available_tools,
-                vec!["add".to_string(), "subtract".to_string()]
-            );
-            assert_eq!(allowed_tools, vec!["add".to_string()]);
-            assert!(history_contains_tool_call(&chat_history, "subtract"));
-        }
-        other => panic!("expected UnknownToolCall, got {other:?}"),
-    }
-    assert_eq!(recorded.request_count(), 1);
+    let choice = ToolChoice::Specific {
+        function_names: vec![rig_core::message::ToolName::new("add").expect("tool name")],
+    };
+    assert_rejected_tool_call(
+        "subtract",
+        true,
+        Some(choice),
+        &["add", "subtract"],
+        &["add"],
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn tool_choice_none_rejects_non_streaming_tool_call() {
+    assert_rejected_tool_call("add", false, Some(ToolChoice::None), &["add"], &[]).await;
+}
+
+async fn assert_typed_invalid_recovery(
+    hook: impl AgentHook + 'static,
+    value: &str,
+    retries: usize,
+) {
     let model = Model::from_turns([
-        MockTurn::tool_call("tool_call_1", "add", json!({"x": 1, "y": 2})),
-        MockTurn::text("should not be requested"),
+        MockTurn::tool_call("tool_call_1", "default_api", json!({"x": 2, "y": 3})),
+        MockTurn::text(format!(r#"{{"value":"{value}"}}"#)),
     ]);
     let recorded = model.clone();
-    let agent = AgentBuilder::new(model)
+    let response = AgentBuilder::new(model)
         .tool(MockAddTool)
-        .tool_choice(ToolChoice::None)
-        .build();
-
-    let err = agent
-        .prompt("do not use tools")
-        .add_hook(PanicOnUnknownToolHook)
+        .build()
+        .prompt_typed::<TypedAnswer>("return typed json")
+        .add_hook(hook)
+        .max_invalid_tool_call_retries(retries)
         .max_turns(3)
         .await
-        .expect_err("ToolChoice::None should reject returned tool calls");
-
-    match err {
-        PromptError::UnknownToolCall {
-            tool_name,
-            available_tools,
-            allowed_tools,
-            chat_history,
-        } => {
-            assert_eq!(tool_name, "add");
-            assert_eq!(available_tools, vec!["add".to_string()]);
-            assert!(allowed_tools.is_empty());
-            assert!(history_contains_tool_call(&chat_history, "add"));
+        .expect("typed prompt should recover");
+    assert_eq!(
+        response.output,
+        TypedAnswer {
+            value: value.to_string()
         }
-        other => panic!("expected UnknownToolCall, got {other:?}"),
-    }
-    assert_eq!(recorded.request_count(), 1);
+    );
+    assert_eq!(recorded.request_count(), 2);
 }
 
 #[tokio::test]
 async fn typed_prompt_invalid_tool_call_hook_can_repair_tool_name() {
-    let model = Model::from_turns([
-        MockTurn::tool_call("tool_call_1", "default_api", json!({"x": 2, "y": 3})),
-        MockTurn::text(r#"{"value":"repaired"}"#),
-    ]);
-    let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-
-    let response = agent
-        .prompt_typed::<TypedAnswer>("return typed json")
-        .add_hook(RepairDefaultApiHook)
-        .max_turns(3)
-        .await
-        .expect("typed prompt should repair invalid tool call");
-
-    assert_eq!(
-        response.output,
-        TypedAnswer {
-            value: "repaired".to_string()
-        }
-    );
+    assert_typed_invalid_recovery(RepairDefaultApiHook, "repaired", 0).await;
 }
 
 #[tokio::test]
 async fn typed_prompt_invalid_tool_call_hook_can_retry_and_parse_response() {
-    let model = Model::from_turns([
-        MockTurn::tool_call("tool_call_1", "default_api", json!({"x": 2, "y": 3})),
-        MockTurn::text(r#"{"value":"retried"}"#),
-    ]);
-    let recorded = model.clone();
-    let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-
-    let response = agent
-        .prompt_typed::<TypedAnswer>("return typed json")
-        .add_hook(RetryDefaultApiHook)
-        .max_invalid_tool_call_retries(1)
-        .max_turns(3)
-        .await
-        .expect("typed prompt should retry invalid tool call");
-
-    assert_eq!(
-        response.output,
-        TypedAnswer {
-            value: "retried".to_string()
-        }
-    );
-    assert_eq!(recorded.request_count(), 2);
+    assert_typed_invalid_recovery(RetryDefaultApiHook, "retried", 1).await;
 }
 
 #[tokio::test]
@@ -729,87 +597,41 @@ async fn invalid_specific_tool_choice_fails_before_non_streaming_provider_reques
 
 #[tokio::test]
 async fn prompt_request_stops_cleanly_on_empty_terminal_turn() {
-    let first_call_usage = Usage::new()
-        .input_tokens(1)
-        .output_tokens(1)
-        .total_tokens(2);
-    let second_call_usage = Usage::new()
-        .input_tokens(1)
-        .output_tokens(1)
-        .total_tokens(2);
+    let call_usage = usage(1, 1);
     let first_turn = MockTurn::tool_call("tool_call_1", "add", json!({"x": 1, "y": 2}))
         .with_call_id("call_1")
-        .with_usage(first_call_usage);
-    let second_turn = MockTurn::text("").with_usage(second_call_usage);
+        .with_usage(call_usage);
+    let second_turn = MockTurn::text("").with_usage(call_usage);
     let first_raw = first_turn.raw().expect("a scripted turn has a document");
     let second_raw = second_turn.raw().expect("a scripted turn has a document");
     let model = Model::from_turns([first_turn, second_turn]);
-    let agent = AgentBuilder::new(model.clone()).tool(MockAddTool).build();
-
-    let response = agent
+    let response = AgentBuilder::new(model.clone())
+        .tool(MockAddTool)
+        .build()
         .prompt("do tool work")
         .max_turns(3)
         .await
         .expect("empty terminal turn should not error");
 
     assert!(response.output().is_empty());
-    assert_eq!(
-        response.usage,
-        Usage::new()
-            .input_tokens(2)
-            .output_tokens(2)
-            .total_tokens(4)
-    );
+    assert_eq!(response.usage, usage(2, 2));
     assert_eq!(
         response.completion_calls(),
         &[
-            CompletionCall::new(0, first_call_usage, first_raw),
-            CompletionCall::new(1, second_call_usage, second_raw)
+            CompletionCall::new(0, call_usage, first_raw),
+            CompletionCall::new(1, call_usage, second_raw)
         ]
     );
-
     let history = response.messages;
     assert_eq!(history.len(), 3);
-    assert!(matches!(
-        history.first(),
-        Some(Message::User { content })
-            if matches!(
-                content.first(),
-                Some(UserContent::Text(text)) if text.text == "do tool work"
-            )
-    ));
-    assert!(history.iter().any(|message| matches!(
-        message,
-        Message::Assistant(rig_core::message::AssistantMessage { content, .. })
-            if matches!(
-                content.first(),
-                Some(AssistantContent::ToolCall(tool_call))
-                    if tool_call.id.provider().map(|provider| provider.as_str()) == Some("call_1")
-                        && tool_call.id.provider().as_ref().is_some_and(
-                            |provider| provider.as_str() == "call_1"
-                        )
-            )
+    assert_eq!(history.first(), Some(&Message::user("do tool work")));
+    assert!(history.iter().any(|m| matches!(
+        m, Message::Assistant(a) if matches!(a.content.first(), Some(AssistantContent::ToolCall(tc)) if tc.id.provider().map(|p| p.as_str()) == Some("call_1"))
     )));
-    assert!(history.iter().any(|message| matches!(
-        message,
-        Message::User { content }
-            if matches!(
-                content.first(),
-                Some(UserContent::ToolResult(tool_result))
-                    if tool_result.call.provider().map(|provider| provider.as_str()) == Some("call_1")
-                        && tool_result.call.provider().as_ref().is_some_and(
-                            |provider| provider.as_str() == "call_1"
-                        )
-            )
+    assert!(history.iter().any(|m| matches!(
+        m, Message::User { content } if matches!(content.first(), Some(UserContent::ToolResult(r)) if r.call.provider().map(|p| p.as_str()) == Some("call_1"))
     )));
-    assert!(!history.iter().any(|message| matches!(
-        message,
-        Message::Assistant(rig_core::message::AssistantMessage { content, .. })
-            if content.iter().any(|item| matches!(
-                item,
-                AssistantContent::Text(text) if text.text.is_empty()
-            ))
-    )));
+    assert!(!history_contains_text(&history, ""));
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
     validate_follow_up_tool_history(&requests[1]);
@@ -1056,77 +878,61 @@ impl AgentHook for PatchChoiceThenSkip {
 /// A turn patched to `ToolChoice::None` forbids every tool call, so a Skip is
 /// rejected exactly as it is under an agent-level `ToolChoice::None`
 /// (`tool_choice_none_rejects_non_streaming_tool_call`).
-#[tokio::test]
-async fn a_turn_patched_to_tool_choice_none_rejects_a_skip() -> anyhow::Result<()> {
+async fn run_patched_choice_skip(
+    called: &str,
+    base_choice: Option<ToolChoice>,
+    patched: ToolChoice,
+) -> (
+    Result<PromptResponse, PromptError>,
+    usize,
+    Vec<Option<ToolChoice>>,
+) {
     let model = Model::from_turns([
-        MockTurn::tool_call("tool_call_1", "add", json!({"x": 1, "y": 2})),
-        MockTurn::text("the skip was accepted"),
+        MockTurn::tool_call("tool_call_1", called, json!({"x": 1, "y": 2})),
+        MockTurn::text("done"),
     ]);
     let recorded = model.clone();
-    let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-
-    let result = agent
-        .prompt("do not use tools")
-        .add_hook(PatchChoiceThenSkip::new(ToolChoice::None))
-        .max_turns(3)
-        .await;
-
-    anyhow::ensure!(
-        matches!(result, Err(PromptError::UnknownToolCall { ref tool_name, .. }) if tool_name == "add"),
-        "a Skip under a turn patched to ToolChoice::None must fail with UnknownToolCall, got {result:?}"
-    );
-    anyhow::ensure!(recorded.request_count() == 1);
-    Ok(())
-}
-
-/// An agent-level `ToolChoice::None` patched to `Auto` for the turn permits
-/// tools, so a Skip of an unknown call is valid and the run continues.
-#[tokio::test]
-async fn a_turn_patched_away_from_tool_choice_none_accepts_a_skip() -> anyhow::Result<()> {
-    let model = Model::from_turns([
-        MockTurn::tool_call("tool_call_1", "default_api", json!({"x": 1, "y": 2})),
-        MockTurn::text("done"),
-    ]);
-    let agent = AgentBuilder::new(model)
-        .tool(MockAddTool)
-        .tool_choice(ToolChoice::None)
-        .build();
-
-    let result = agent
-        .prompt("use tools")
-        .add_hook(PatchChoiceThenSkip::new(ToolChoice::Auto))
-        .max_turns(3)
-        .await;
-
-    anyhow::ensure!(
-        matches!(result, Ok(ref answer) if answer.output() == "done"),
-        "a Skip under a turn patched to ToolChoice::Auto must be accepted, got {result:?}"
-    );
-    Ok(())
-}
-
-/// The invalid-call context reports the tool choice the turn was sent with,
-/// not the run-level default it was patched from.
-#[tokio::test]
-async fn invalid_tool_call_context_reports_the_patched_tool_choice() -> anyhow::Result<()> {
-    let model = Model::from_turns([
-        MockTurn::tool_call("tool_call_1", "default_api", json!({"x": 1, "y": 2})),
-        MockTurn::text("done"),
-    ]);
-    let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-    let hook = PatchChoiceThenSkip::new(ToolChoice::Required);
-
-    let result = agent
-        .prompt("use tools")
+    let mut builder = AgentBuilder::new(model).tool(MockAddTool);
+    if let Some(c) = base_choice {
+        builder = builder.tool_choice(c);
+    }
+    let hook = PatchChoiceThenSkip::new(patched);
+    let result = builder
+        .build()
+        .prompt("go")
         .add_hook(hook.clone())
         .max_turns(3)
         .await;
+    (result, recorded.request_count(), hook.seen())
+}
 
-    anyhow::ensure!(result.is_ok(), "run should succeed, got {result:?}");
-    let seen = hook.seen();
+#[tokio::test]
+async fn a_turn_patched_to_tool_choice_none_rejects_a_skip() -> anyhow::Result<()> {
+    let (result, count, _) = run_patched_choice_skip("add", None, ToolChoice::None).await;
     anyhow::ensure!(
-        seen == vec![Some(ToolChoice::Required)],
-        "invalid-call context must report the patched ToolChoice::Required, got {seen:?}"
+        matches!(result, Err(PromptError::UnknownToolCall { ref tool_name, .. }) if tool_name == "add"),
+        "{result:?}"
     );
+    anyhow::ensure!(count == 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_patched_away_from_tool_choice_none_accepts_a_skip() -> anyhow::Result<()> {
+    let (result, _, _) =
+        run_patched_choice_skip("default_api", Some(ToolChoice::None), ToolChoice::Auto).await;
+    anyhow::ensure!(
+        matches!(result, Ok(ref answer) if answer.output() == "done"),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_tool_call_context_reports_the_patched_tool_choice() -> anyhow::Result<()> {
+    let (result, _, seen) =
+        run_patched_choice_skip("default_api", None, ToolChoice::Required).await;
+    anyhow::ensure!(result.is_ok(), "{result:?}");
+    anyhow::ensure!(seen == [Some(ToolChoice::Required)], "{seen:?}");
     Ok(())
 }

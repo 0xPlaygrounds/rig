@@ -58,3 +58,47 @@ fn an_unusable_key_fails_the_request() {
 fn from_env_reads_the_documented_variable() {
     assert_eq!(API_KEY_ENV, "GEMINI_API_KEY");
 }
+
+/// Encode `request` through `wire` after `Completion::prepare`, returning the
+/// JSON body (or `Value::Null` when the wire sends an empty body).
+pub(super) fn sent<W>(
+    wire: &W,
+    request: crate::completion::CompletionRequest,
+) -> Result<serde_json::Value, crate::error::ProviderError>
+where
+    W: Wire<Op = crate::operation::Completion, Payload = crate::wire::Encoded>,
+{
+    use crate::wire::{Body, Mode, Operation};
+
+    let request = crate::operation::Completion::prepare(request, &wire.describe())?;
+    let encoded = wire.encode(request, Mode::Unary)?;
+    let Body::Bytes(bytes) = encoded.request.body() else {
+        return Err(crate::error::ProviderError::request(
+            "a Gemini body is JSON",
+        ));
+    };
+    if bytes.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+pub(super) fn rest(model: &str) -> super::completion::GenerateContent {
+    super::completion::GenerateContent::new(GeminiConfig::new("k"), model)
+}
+
+pub(super) fn interactions(model: &str) -> super::interactions_api::Interactions {
+    super::interactions_api::Interactions::new(GeminiConfig::new("k"), model)
+}
+
+pub(super) fn refused(
+    result: Result<serde_json::Value, crate::error::ProviderError>,
+) -> Option<&'static str> {
+    match result {
+        Err(crate::error::ProviderError::UnsupportedOption(option)) => match option.option {
+            std::borrow::Cow::Borrowed(name) => Some(name),
+            std::borrow::Cow::Owned(name) => panic!("a GenerationOptions field, got {name}"),
+        },
+        _ => None,
+    }
+}

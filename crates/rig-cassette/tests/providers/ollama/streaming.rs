@@ -2,26 +2,13 @@
 
 use rig_test_support::cassette_models::OllamaModels;
 
-use crate::support::{assert_nonempty_response, collect_stream_final_response};
+use crate::smoke_suites::run_example_streaming_prompt;
 
 #[tokio::test]
 #[ignore = "requires a local Ollama server"]
 async fn example_streaming_prompt() {
-    let agent = rig::AgentBuilder::new(
-        OllamaModels::from_env()
-            .expect("config should build from env")
-            .completion("llama3.2"),
-    )
-    .preamble("Be precise and concise.")
-    .temperature(0.5)
-    .build();
-
-    let mut stream = agent
-        .prompt("When and where and what type is the next solar eclipse?")
-        .stream();
-    let response = collect_stream_final_response(&mut stream)
-        .await
-        .expect("streaming prompt should succeed");
-
-    assert_nonempty_response(&response);
+    let model = OllamaModels::from_env()
+        .expect("config should build from env")
+        .completion("llama3.2");
+    run_example_streaming_prompt(model).await;
 }

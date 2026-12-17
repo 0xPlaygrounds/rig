@@ -67,8 +67,8 @@ use crate::live::{
     LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
     LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
     Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyStatus, SetupError,
-    Stop, Voice, VoiceId, decode, encode_audio_frame, extra_overrides, merged, parse_object, send,
-    send_mic_frame, validate_extra_object, validate_tool_object_schema,
+    Stop, Voice, VoiceId, decode, encode_audio_frame, extra_overrides, merged, parse_object,
+    repeated_bounded, send, send_mic_frame, validate_extra_object, validate_tool_object_schema,
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode, text};
@@ -126,15 +126,7 @@ const XAI_FORMATS: [AudioFormat; 9] = [
 
 /// Remember a new id, or report a repeat without refreshing its place.
 fn repeated(recent: &mut VecDeque<String>, id: &str) -> bool {
-    const KEPT: usize = 64;
-    if recent.iter().any(|seen| seen == id) {
-        return true;
-    }
-    if recent.len() == KEPT {
-        recent.pop_front();
-    }
-    recent.push_back(id.to_owned());
-    false
+    repeated_bounded(recent, 64, id)
 }
 
 impl RealtimeDialect {

@@ -44,6 +44,59 @@ const API: crate::message::Api = crate::message::Api::from_static("gemini.intera
 /// Where a thought step holds its signature.
 const BLOB_SLOTS: &[&str] = &["/signature"];
 
+/// Common `Descriptor` builder for both Interactions wires.
+fn interactions_descriptor<'a>(
+    facts: &'a crate::catalog::ModelFacts,
+    replay: &'a dyn ReplayTarget,
+) -> Descriptor<'a> {
+    Descriptor::new(PROVIDER_NAME)
+        .facts(facts)
+        .telemetry(|_| GenAiOperation::Chat)
+        .replay(replay)
+}
+
+/// `ReplayTarget` methods identical across [`Interactions`] and [`InteractionResume`].
+macro_rules! interactions_replay_common {
+    () => {
+        fn facts(&self) -> Option<&crate::catalog::ModelFacts> {
+            Some(&self.facts)
+        }
+
+        fn api(&self) -> crate::message::Api {
+            API
+        }
+
+        fn provider(&self) -> &str {
+            PROVIDER_NAME
+        }
+
+        fn accepts(&self, model: &str) -> crate::completion::Accepts {
+            super::completion::accepts(model)
+        }
+
+        fn normalize_tool_call_id(
+            &self,
+            id: &str,
+            _model: &str,
+            _: Option<&crate::message::Origin>,
+        ) -> String {
+            crate::providers::internal::wire_ids::legal_call_id(id, 64)
+        }
+
+        fn later_system(&self, _model: &str) -> crate::completion::LaterSystem {
+            crate::completion::LaterSystem::Leading
+        }
+
+        fn call_id_slot(&self) -> Option<&'static str> {
+            Some("/id")
+        }
+
+        fn blob_slots(&self) -> &'static [&'static str] {
+            BLOB_SLOTS
+        }
+    };
+}
+
 /// The Interactions `speech_config`: one voice, or a voice per named
 /// speaker.
 #[non_exhaustive]
@@ -155,11 +208,7 @@ impl crate::wire::Wire for Interactions {
     type Reassembler = streaming::document::Interaction;
 
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(PROVIDER_NAME)
-            .model(self.model.as_str())
-            .facts(&self.facts)
-            .telemetry(|_| GenAiOperation::Chat)
-            .replay(self)
+        interactions_descriptor(&self.facts, self).model(self.model.as_str())
     }
 
     fn encode(
@@ -197,25 +246,10 @@ impl ReplayTarget for Interactions {
         super::options::Api::Interactions.options(&self.facts, model, fields)
     }
 
-    fn facts(&self) -> Option<&crate::catalog::ModelFacts> {
-        Some(&self.facts)
-    }
-
-    fn api(&self) -> crate::message::Api {
-        API
-    }
-
-    fn provider(&self) -> &str {
-        PROVIDER_NAME
-    }
+    interactions_replay_common!();
 
     fn model(&self) -> &str {
         &self.model
-    }
-
-    /// What the model reads, by the classifier every Gemini wire shares.
-    fn accepts(&self, model: &str) -> crate::completion::Accepts {
-        super::completion::accepts(model)
     }
 
     fn encodes(&self, _model: &str, media: Media<'_>) -> bool {
@@ -234,29 +268,6 @@ impl ReplayTarget for Interactions {
     /// the API stored, which holds the calls its first results answer.
     fn continues_stored(&self, request: &CompletionRequest) -> bool {
         crate::completion::options::any_param(self, request, ["previous_interaction_id"])
-    }
-
-    fn normalize_tool_call_id(
-        &self,
-        id: &str,
-        _model: &str,
-        _: Option<&crate::message::Origin>,
-    ) -> String {
-        crate::providers::internal::wire_ids::legal_call_id(id, 64)
-    }
-
-    /// Gemini takes system text only in `systemInstruction`: later system
-    /// messages fold into the leading one.
-    fn later_system(&self, _model: &str) -> crate::completion::LaterSystem {
-        crate::completion::LaterSystem::Leading
-    }
-
-    fn call_id_slot(&self) -> Option<&'static str> {
-        Some("/id")
-    }
-
-    fn blob_slots(&self) -> &'static [&'static str] {
-        BLOB_SLOTS
     }
 
     /// A step's `id` survives an edit of its block.
@@ -323,10 +334,7 @@ impl crate::wire::Wire for InteractionResume {
     /// The decoder reports the model the interaction names, which the turn's
     /// origin takes.
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(PROVIDER_NAME)
-            .facts(&self.facts)
-            .telemetry(|_| GenAiOperation::Chat)
-            .replay(self)
+        interactions_descriptor(&self.facts, self)
     }
 
     /// Reads an existing interaction, so the request carries no body: what
@@ -409,47 +417,10 @@ impl ReplayTarget for InteractionResume {
         )
     }
 
-    fn facts(&self) -> Option<&crate::catalog::ModelFacts> {
-        Some(&self.facts)
-    }
-
-    fn api(&self) -> crate::message::Api {
-        API
-    }
-
-    fn provider(&self) -> &str {
-        PROVIDER_NAME
-    }
+    interactions_replay_common!();
 
     fn model(&self) -> &str {
         ""
-    }
-
-    fn accepts(&self, model: &str) -> crate::completion::Accepts {
-        super::completion::accepts(model)
-    }
-
-    fn normalize_tool_call_id(
-        &self,
-        id: &str,
-        _model: &str,
-        _: Option<&crate::message::Origin>,
-    ) -> String {
-        crate::providers::internal::wire_ids::legal_call_id(id, 64)
-    }
-
-    /// Gemini takes system text only in `systemInstruction`: later system
-    /// messages fold into the leading one.
-    fn later_system(&self, _model: &str) -> crate::completion::LaterSystem {
-        crate::completion::LaterSystem::Leading
-    }
-
-    fn call_id_slot(&self) -> Option<&'static str> {
-        Some("/id")
-    }
-
-    fn blob_slots(&self) -> &'static [&'static str] {
-        BLOB_SLOTS
     }
 }
 

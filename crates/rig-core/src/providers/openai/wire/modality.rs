@@ -734,6 +734,12 @@ fn form_text(value: Value) -> String {
     }
 }
 
+fn decode_base64(encoded: &str) -> Result<Vec<u8>, ProviderError> {
+    BASE64_STANDARD
+        .decode(encoded)
+        .map_err(|error| ProviderError::Response(error.to_string()))
+}
+
 /// A transcription request's `additional_params`, as an object.
 fn additional_params_object(params: Value) -> Result<Map<String, Value>, EncodeError> {
     match params {
@@ -937,10 +943,7 @@ impl Decoder<ImageGeneration> for ImagesDecoder {
         let Some(encoded) = reply.first_base64() else {
             return Err(ProviderError::Response("missing image data".to_owned()));
         };
-        let image = BASE64_STANDARD
-            .decode(encoded)
-            .map_err(|error| ProviderError::Response(error.to_string()))?;
-        Ok(out.end(ImageGenerationResponse::new(image)))
+        Ok(out.end(ImageGenerationResponse::new(decode_base64(encoded)?)))
     }
 }
 
@@ -1089,10 +1092,7 @@ impl Decoder<AudioGeneration> for SpeechDecoder {
             SpeechBody::Hyperbolic => {
                 let reply = serde_json::from_slice::<SpeechReply>(&event)
                     .map_err(|error| ProviderError::Response(error.to_string()))?;
-                let audio = BASE64_STANDARD
-                    .decode(&reply.audio)
-                    .map_err(|error| ProviderError::Response(error.to_string()))?;
-                Ok(out.end(AudioGenerationResponse::new(audio)))
+                Ok(out.end(AudioGenerationResponse::new(decode_base64(&reply.audio)?)))
             }
         }
     }

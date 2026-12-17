@@ -956,6 +956,4 @@ pub fn usage_of(usage: &Value) -> crate::completion::Usage {
 mod tests;
 
 #[cfg(test)]
-mod cached_content_conflict_matrix;
-#[cfg(test)]
 mod cached_content_request_tests;

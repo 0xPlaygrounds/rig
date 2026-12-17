@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_utils::harness::test_tool;
 use rig_core::effect::{Answered, EffectKind, FamilyDescriptor, tool_key};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::{ImageMediaType, ToolResultContent};
@@ -35,34 +36,19 @@ fn assert_rich_error_output(result: &ToolResult, label: &str) {
     assert!(matches!(content.last(), Some(ToolResultContent::Image(_))));
 }
 
-struct Echo;
-
-impl Tool for Echo {
-    const NAME: &'static str = "echo";
-    type Error = rig::tool::ToolExecutionError;
-    type Args = serde_json::Value;
-    type Output = serde_json::Value;
-
-    fn description(&self) -> String {
-        "echo arguments".into()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"type": "object"})
-    }
-
-    async fn call(
-        &self,
-        context: &mut ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, ToolExecutionError> {
-        if let Some(Counter(value)) = context.get::<Counter>()? {
-            context.insert(Counter(value + 1))?;
-        }
+test_tool!(
+    struct Echo,
+    name: "echo",
+    desc: "echo arguments",
+    output: serde_json::Value,
+    err: ToolExecutionError,
+    params: serde_json::json!({"type": "object"}),
+    call: |_this, context, args| {
+        if let Some(Counter(value)) = context.get::<Counter>()? { context.insert(Counter(value + 1))?; }
         context.insert_result(Note("result-metadata".to_string()))?;
         Ok(args)
     }
-}
+);
 
 /// A tool-family handler that is not a tool adapter: it answers without
 /// publishing a context (a replayer for a record without output, a host's
@@ -186,30 +172,16 @@ async fn framework_argument_errors_remain_actionable_to_the_model() {
     );
 }
 
-struct ForeignErrorTool;
-
-impl Tool for ForeignErrorTool {
-    const NAME: &'static str = "foreign_error";
-    type Error = std::io::Error;
-    type Args = ();
-    type Output = ();
-
-    fn description(&self) -> String {
-        "returns a foreign error type".into()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"type": "object"})
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        Err(std::io::Error::other("operator-only detail"))
-    }
-}
+test_tool!(
+    struct ForeignErrorTool,
+    name: "foreign_error",
+    desc: "returns a foreign error type",
+    args: (),
+    output: (),
+    err: std::io::Error,
+    params: serde_json::json!({"type": "object"}),
+    call: |_this, _ctx, _args| { Err(std::io::Error::other("operator-only detail")) }
+);
 
 #[tokio::test]
 async fn typed_foreign_errors_normalize_only_at_dispatch() {
@@ -231,34 +203,15 @@ async fn typed_foreign_errors_normalize_only_at_dispatch() {
     assert!(error.is::<std::io::Error>());
 }
 
-struct DirectRichOutput;
-
-impl Tool for DirectRichOutput {
-    const NAME: &'static str = "direct_rich_output";
-    type Error = rig::tool::ToolExecutionError;
-    type Args = serde_json::Value;
-    type Output = ToolResultContent;
-
-    fn description(&self) -> String {
-        "returns a direct rich-content value".into()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"type": "object"})
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, ToolExecutionError> {
-        Ok(ToolResultContent::image_base64(
-            "base64data==",
-            Some(ImageMediaType::PNG),
-            None,
-        ))
-    }
-}
+test_tool!(
+    struct DirectRichOutput,
+    name: "direct_rich_output",
+    desc: "returns a direct rich-content value",
+    output: ToolResultContent,
+    err: ToolExecutionError,
+    params: serde_json::json!({"type": "object"}),
+    call: |_this, _ctx, _args| { Ok(ToolResultContent::image_base64("base64data==", Some(ImageMediaType::PNG), None)) }
+);
 
 #[tokio::test]
 async fn direct_rich_typed_output_is_not_serialized_as_json() {

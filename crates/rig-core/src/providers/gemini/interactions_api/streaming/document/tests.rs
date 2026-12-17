@@ -1,23 +1,15 @@
-//! The Interactions fold on hand-built events. Unit tests: no recording
-//! answers one prompt both unary and streamed on this API, so the rules
-//! are pinned on events shaped as `corpus_delta/interactions_baseline`
-//! records them.
-
 use serde_json::{Value, json};
 
+use super::super::super::tests::{delta_val as delta, frame, start_val as start, stop_val as stop};
 use super::super::InteractionsDecoder;
 use super::Interaction;
-use crate::wire::WireFrame;
 use crate::wire::document::rebuild;
 
-/// The document `events` add up to.
 fn folded(events: impl IntoIterator<Item = Value>) -> Value {
     rebuild(
         &InteractionsDecoder::default(),
         Interaction::default(),
-        events
-            .into_iter()
-            .map(|event| WireFrame::Text(event.to_string())),
+        events.into_iter().map(frame),
     )
 }
 
@@ -25,18 +17,6 @@ fn created() -> Value {
     json!({"event_type": "interaction.created", "interaction": {
         "id": "v1_a", "model": "gemini-2.5-flash", "object": "interaction", "status": "in_progress",
     }})
-}
-
-fn start(index: u64, step: Value) -> Value {
-    json!({"event_type": "step.start", "index": index, "step": step})
-}
-
-fn delta(index: u64, delta: Value) -> Value {
-    json!({"event_type": "step.delta", "index": index, "delta": delta})
-}
-
-fn stop(index: u64) -> Value {
-    json!({"event_type": "step.stop", "index": index})
 }
 
 fn completed(status: &str) -> Value {
@@ -159,6 +139,9 @@ fn a_cut_stream_keeps_what_arrived_and_an_empty_one_has_no_document() {
         delta(0, json!({"type": "text", "text": "par"})),
     ]);
     assert_eq!(document["status"], "in_progress");
-    assert_eq!(document["steps"][0]["content"][0]["text"], "par");
+    assert_eq!(
+        document.pointer("/steps/0/content/0/text"),
+        Some(&json!("par"))
+    );
     assert_eq!(folded([]), Value::Null);
 }

@@ -1,5 +1,7 @@
 //! Test utilities for the classic runtime and its provider-facing acceptance tests.
 
+#[cfg(test)]
+pub(crate) mod harness;
 mod model_conformance;
 mod tools;
 

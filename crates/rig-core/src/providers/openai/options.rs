@@ -809,6 +809,46 @@ impl Compatible<'_> {
         self.map(&chat.facts, model(chat, request), fields)
     }
 
+    fn default_refusal(self) -> &'static str {
+        match self {
+            DeepSeek => NO_DEEPSEEK,
+            Xai(Responses, _) => NO_XAI,
+            Moonshot(endpoint) => endpoint.moonshot_refusal(),
+            Zai => NO_ZAI,
+            Ollama => NO_OLLAMA,
+            Cohere => NO_COHERE,
+            Perplexity => NO_PERPLEXITY,
+            MiniMax(endpoint, _) => endpoint.minimax_refusal(),
+            MiMo => NO_MIMO,
+            Doubleword => NO_DOUBLEWORD,
+            Codex => NO_CODEX,
+            Copilot => NO_COPILOT,
+            OpenRouter(_)
+            | Mistral
+            | Groq(_)
+            | Xai(Route::Chat, _)
+            | Together
+            | Venice
+            | LlamaCpp => "this provider does not support it",
+        }
+    }
+
+    fn unsupported(self) -> Mapping {
+        Mapping::unsupported(self.default_refusal())
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Mistral => "Mistral",
+            Groq(_) => "Groq",
+            Xai(..) => "xAI",
+            Together => "Together",
+            Venice => "Venice",
+            LlamaCpp => "llama.cpp",
+            _ => "",
+        }
+    }
+
     fn map(self, facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
         let OptionFields {
             reasoning,
@@ -825,52 +865,41 @@ impl Compatible<'_> {
         OptionMap {
             reasoning: Mapping::of(reasoning, |r| self.reasoning(facts, model, r)),
             cache: Mapping::of(cache, |c| self.cache(facts, model, c)),
-            cache_mode: match self {
-                OpenRouter(_) | DeepSeek | Mistral | Groq(_) | Xai(..) | Together | Venice
-                | Moonshot(_) | Zai | LlamaCpp | Ollama | Cohere | Perplexity | MiniMax(..)
-                | MiMo | Doubleword | Codex | Copilot => Mapping::no_cache_mode(cache_mode),
-            },
+            cache_mode: Mapping::no_cache_mode(cache_mode),
             service_tier: Mapping::of(service_tier, |tier| self.tier(tier)),
             verbosity: Mapping::of(verbosity, |level| match self {
                 OpenRouter(endpoint) => endpoint.verbosity(level),
                 Codex => Responses.verbosity(level),
-                DeepSeek => Mapping::unsupported(NO_DEEPSEEK),
-                Mistral => Mapping::unsupported("Mistral has no verbosity setting"),
-                Groq(_) => Mapping::unsupported("Groq has no verbosity setting"),
-                Xai(Route::Chat, _) => Mapping::unsupported("xAI has no verbosity setting"),
-                Xai(Responses, _) => Mapping::unsupported(NO_XAI),
-                Together => Mapping::unsupported("Together has no verbosity setting"),
-                Venice => Mapping::unsupported("Venice has no verbosity setting"),
-                Moonshot(endpoint) => Mapping::unsupported(endpoint.moonshot_refusal()),
-                Zai => Mapping::unsupported(NO_ZAI),
-                LlamaCpp => Mapping::unsupported("llama.cpp has no verbosity setting"),
-                Ollama => Mapping::unsupported(NO_OLLAMA),
-                Cohere => Mapping::unsupported(NO_COHERE),
-                Perplexity => Mapping::unsupported(NO_PERPLEXITY),
-                MiniMax(endpoint, _) => Mapping::unsupported(endpoint.minimax_refusal()),
-                MiMo => Mapping::unsupported(NO_MIMO),
-                Doubleword => Mapping::unsupported(NO_DOUBLEWORD),
-                Copilot => Mapping::unsupported(NO_COPILOT),
+                Mistral | Groq(_) | Xai(Route::Chat, _) | Together | Venice | LlamaCpp => {
+                    Mapping::unsupported(format!("{} has no verbosity setting", self.label()))
+                }
+                DeepSeek
+                | Xai(Responses, _)
+                | Moonshot(_)
+                | Zai
+                | Ollama
+                | Cohere
+                | Perplexity
+                | MiniMax(..)
+                | MiMo
+                | Doubleword
+                | Copilot => self.unsupported(),
             }),
             parallel_tool_calls: Mapping::of(parallel_tool_calls, |parallel| match self {
                 OpenRouter(_) | Mistral | Groq(_) | Xai(..) | Venice | LlamaCpp | Codex
                 | Copilot => send_parallel(parallel),
-                DeepSeek => Mapping::unsupported(NO_DEEPSEEK),
                 Together => Mapping::unsupported("unverified for together"),
-                Moonshot(endpoint) => Mapping::unsupported(endpoint.moonshot_refusal()),
-                Zai => Mapping::unsupported(NO_ZAI),
-                Ollama => Mapping::unsupported(NO_OLLAMA),
-                Cohere => Mapping::unsupported(NO_COHERE),
-                Perplexity => Mapping::unsupported(NO_PERPLEXITY),
                 MiniMax(Route::Chat, _) => Mapping::unsupported("unverified for minimax"),
                 MiniMax(Responses, _) => {
                     Mapping::unsupported("MiniMax ignores `parallel_tool_calls`")
                 }
                 MiMo => Mapping::unsupported("MiMo has no `parallel_tool_calls` parameter"),
-                Doubleword => Mapping::unsupported(NO_DOUBLEWORD),
+                DeepSeek | Moonshot(_) | Zai | Ollama | Cohere | Perplexity | Doubleword => {
+                    self.unsupported()
+                }
             }),
             top_p: Mapping::of(top_p, |p| match self {
-                Moonshot(endpoint) => Mapping::unsupported(endpoint.moonshot_refusal()),
+                Moonshot(_) | Codex => self.unsupported(),
                 Zai if !(0.01..=1.0).contains(&p) => {
                     Mapping::unsupported("Z.AI takes `top_p` from 0.01 to 1.0")
                 }
@@ -880,7 +909,6 @@ impl Compatible<'_> {
                 MiniMax(Responses, _) => {
                     Mapping::unsupported("MiniMax's Responses API ignores `top_p`")
                 }
-                Codex => Mapping::unsupported(NO_CODEX),
                 OpenRouter(_)
                 | DeepSeek
                 | Mistral
@@ -902,18 +930,15 @@ impl Compatible<'_> {
                 OpenRouter(endpoint) | Groq(endpoint) => endpoint.seed(seed),
                 Together | Venice | LlamaCpp | Ollama | Cohere => send("seed", seed),
                 Mistral => send("random_seed", seed),
-                DeepSeek => Mapping::unsupported(NO_DEEPSEEK),
                 Xai(Route::Chat, _) => Mapping::unsupported("unverified for xai"),
-                Xai(Responses, _) => Mapping::unsupported(NO_XAI),
-                Moonshot(Route::Chat) => Mapping::unsupported(Route::Chat.moonshot_refusal()),
-                Zai => Mapping::unsupported(NO_ZAI),
                 Perplexity => Mapping::unsupported("unverified for perplexity"),
                 MiniMax(Route::Chat, _) => Mapping::unsupported("unverified for minimax"),
                 MiMo => Mapping::unsupported("MiMo has no `seed` parameter"),
-                Doubleword => Mapping::unsupported(NO_DOUBLEWORD),
-                Codex => Mapping::unsupported(NO_CODEX),
                 Moonshot(Responses) | MiniMax(Responses, _) | Copilot => {
                     Mapping::unsupported(NO_SEED)
+                }
+                DeepSeek | Xai(Responses, _) | Moonshot(Route::Chat) | Zai | Doubleword | Codex => {
+                    self.unsupported()
                 }
             }),
             stop: Mapping::of_stop(stop, |stop| match self {
@@ -935,10 +960,8 @@ impl Compatible<'_> {
                     Mapping::unsupported("Moonshot takes stop sequences of at most 32 bytes")
                 }
                 Moonshot(endpoint) => endpoint.stop(|| stop_list(stop, 5)),
-                Xai(Responses, _) => Mapping::unsupported(NO_XAI),
-                Doubleword => Mapping::unsupported(NO_DOUBLEWORD),
-                Codex => Mapping::unsupported(NO_CODEX),
                 Copilot => Mapping::unsupported(NO_STOP),
+                Xai(Responses, _) | Doubleword | Codex => self.unsupported(),
             }),
             cache_key: match self {
                 Mistral | Xai(..) | Venice | Moonshot(_) | MiniMax(Responses, _) | Codex => {
@@ -1031,7 +1054,6 @@ impl Compatible<'_> {
         };
         match self {
             OpenRouter(_) => openrouter_tier(tier),
-            DeepSeek => Mapping::unsupported(NO_DEEPSEEK),
             Mistral => match tier {
                 ServiceTier::Auto => send("service_tier", "auto"),
                 ServiceTier::Default => send("service_tier", "standard_only"),
@@ -1045,15 +1067,9 @@ impl Compatible<'_> {
                 ServiceTier::Priority => send("service_tier", "performance"),
             },
             Xai(..) => xai_tier(tier),
-            Together => Mapping::unsupported("Together has no service tiers"),
-            Venice => Mapping::unsupported("Venice has no service tiers"),
-            Moonshot(endpoint) => Mapping::unsupported(endpoint.moonshot_refusal()),
-            Zai => Mapping::unsupported(NO_ZAI),
-            LlamaCpp => Mapping::unsupported("llama.cpp has no service tiers"),
-            Ollama => Mapping::unsupported(NO_OLLAMA),
-            Cohere => Mapping::unsupported(NO_COHERE),
-            Perplexity => Mapping::unsupported(NO_PERPLEXITY),
-            MiniMax(Route::Chat, _) => Mapping::unsupported(Route::Chat.minimax_refusal()),
+            Together | Venice | LlamaCpp => {
+                Mapping::unsupported(format!("{} has no service tiers", self.label()))
+            }
             MiniMax(Responses, family) => match (tier, family) {
                 (ServiceTier::Default, MiniMaxFamily::M31Flash) => {
                     Mapping::Omit("the standard tier is the only one")
@@ -1069,10 +1085,17 @@ impl Compatible<'_> {
                     Mapping::unsupported("MiniMax takes the standard and priority tiers only")
                 }
             },
-            MiMo => Mapping::unsupported(NO_MIMO),
             Doubleword => flex_priority("Doubleword takes the flex and priority tiers only"),
             Codex => flex_priority(NO_CODEX),
-            Copilot => Mapping::unsupported(NO_COPILOT),
+            DeepSeek
+            | Moonshot(_)
+            | Zai
+            | Ollama
+            | Cohere
+            | Perplexity
+            | MiniMax(Route::Chat, _)
+            | MiMo
+            | Copilot => self.unsupported(),
         }
     }
 
