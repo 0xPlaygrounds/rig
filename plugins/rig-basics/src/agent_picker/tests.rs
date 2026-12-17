@@ -19,27 +19,40 @@ use rig_harness_test_support::{
 use rig_tui::{ShowAgent, TuiTestScreen};
 
 use super::*;
+use crate::test_support::{need, run_cmd};
+
+fn picker_app(with_pick: bool) -> App {
+    let mut app = App::new();
+    app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    if with_pick {
+        app.add_plugins(PickPlugin);
+    }
+    app
+}
+
+fn picker_labels(world: &mut World) -> Vec<String> {
+    world
+        .query::<&Picker>()
+        .iter(world)
+        .flat_map(|picker| &picker.items)
+        .map(|item| item.label.clone())
+        .collect()
+}
 
 #[test]
 fn agents_shows_the_columns_other_plugins_add_to_an_agents_line() {
-    let mut app = App::new();
-    app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    let mut app = picker_app(false);
     let world = app.world_mut();
     let agent = spawn_root(world, Name::new("main")).id();
-    let short = world.get::<AgentId>(agent).map(|id| id.short().to_owned());
+    let short = world
+        .get::<AgentId>(agent)
+        .map(|id| id.short().to_owned())
+        .unwrap_or_default();
     world.spawn((AgentColumn::new("spent", "$0.10"), ColumnOf(agent)));
     world.spawn((AgentColumn::new("queued", "2 queued"), ColumnOf(agent)));
-    world.trigger(RunCommand::new(agent, "agents".to_owned()));
-    world.flush();
-    let mut pickers = world.query::<&Picker>();
-    let labels: Vec<&str> = pickers
-        .iter(world)
-        .flat_map(|picker| &picker.items)
-        .map(|item| item.label.as_str())
-        .collect();
-    let short = short.unwrap_or_default();
+    run_cmd(world, agent, "agents");
     assert_eq!(
-        labels,
+        picker_labels(world),
         [format!(
             "main {short} · no model · idle · current · 2 queued · $0.10"
         )]
@@ -48,8 +61,7 @@ fn agents_shows_the_columns_other_plugins_add_to_an_agents_line() {
 
 #[test]
 fn open_picker_tracks_a_workers_tools_directory_and_report() {
-    let mut app = App::new();
-    app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    let mut app = picker_app(false);
     let world = app.world_mut();
     let agent = spawn_root(world, WorkDir("worker-a".into())).id();
     let tool = crate::activity::ToolActivity {
@@ -62,30 +74,26 @@ fn open_picker_tracks_a_workers_tools_directory_and_report() {
         status: ActivityStatus::RunningTools,
         tools: vec![tool],
     });
-    world.trigger(RunCommand::new(agent, "agents".to_owned()));
-    world.flush();
-    let mut pickers = world.query::<&Picker>();
-    let mut shows = |app: &App, state: &str| {
-        pickers
-            .iter(app.world())
-            .flat_map(|picker| &picker.items)
-            .any(|item| item.label.contains(state) && item.label.contains("worker-a"))
+    run_cmd(world, agent, "agents");
+    let shows = |app: &mut App, state: &str| {
+        picker_labels(app.world_mut())
+            .iter()
+            .any(|label| label.contains(state) && label.contains("worker-a"))
     };
-    assert!(shows(&app, "shell"));
+    assert!(shows(&mut app, "shell"));
     app.world_mut()
         .entity_mut(agent)
         .insert((Activity::default(), Lifecycle::Finished("done".into())));
     app.update();
-    assert!(shows(&app, "finished"));
-    assert!(!shows(&app, "shell"));
+    assert!(shows(&mut app, "finished"));
+    assert!(!shows(&mut app, "shell"));
 }
 
 /// The lines of an open `/agents` follow the agents: which is current,
 /// which a fork came from, and whether one works.
 #[test]
 fn agents_marks_the_current_agent_and_forks_and_follows_their_state() {
-    let mut app = App::new();
-    app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    let mut app = picker_app(false);
     app.insert_resource(BranchGrouping(true));
     let first = AgentId("00000000-0000-4000-8000-000000000000".to_owned());
     let source = spawn_root(app.world_mut(), (Name::new("agent"), first)).id();
@@ -104,12 +112,7 @@ fn agents_marks_the_current_agent_and_forks_and_follows_their_state() {
         .trigger(RunCommand::new(source, "agents".to_owned()));
     let labels = |app: &mut App| {
         app.update();
-        let world = app.world_mut();
-        let mut pickers = world.query::<&Picker>();
-        let mut labels: Vec<String> = (pickers.iter(world))
-            .flat_map(|picker| &picker.items)
-            .map(|item| item.label.clone())
-            .collect();
+        let mut labels = picker_labels(app.world_mut());
         labels.sort();
         labels
     };
@@ -141,8 +144,7 @@ fn agents_marks_the_current_agent_and_forks_and_follows_their_state() {
 fn a_grouped_idle_fork_does_not_leave_its_idle_child_under_another_root() {
     use rig_ecs::spawn::{AgentSpec, Origin, spawn};
 
-    let mut app = App::new();
-    app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    let mut app = picker_app(false);
     app.insert_resource(BranchGrouping(true));
     let world = app.world_mut();
     let source = spawn_root(world, AgentId("source".into())).id();
@@ -167,13 +169,7 @@ fn a_grouped_idle_fork_does_not_leave_its_idle_child_under_another_root() {
     app.world_mut().resource_mut::<ShownAgent>().0 = Some(source);
     app.world_mut().trigger(RunCommand::new(source, "agents"));
     app.update();
-    let world = app.world_mut();
-    let mut pickers = world.query::<&Picker>();
-    let labels: Vec<_> = pickers
-        .iter(world)
-        .flat_map(|picker| &picker.items)
-        .map(|item| item.label.as_str())
-        .collect();
+    let labels = picker_labels(app.world_mut());
     assert!(
         !labels.iter().any(|label| label.contains("idle helper")),
         "{labels:?}"
@@ -222,10 +218,7 @@ fn choose(world: &mut World, label: &str) {
             .position(|item| item.label.contains(label))?;
         Some((entity, index))
     });
-    assert!(choice.is_some(), "missing picker row {label}");
-    let Some((entity, index)) = choice else {
-        return;
-    };
+    let (entity, index) = need!(choice, "missing picker row {label}");
     world.trigger(Pick::person(entity, Some(Chosen::item(index))));
     world.flush();
 }
@@ -235,8 +228,7 @@ fn team_follows_public_edges_and_distinguishes_open_requests_from_waits() {
     use crate::subagents::{Awaiting, Awaits, Request};
     use rig_core::completion::Message;
     use rig_ecs::prelude::{Author, Conversation, Effect, Entry, ForAgent, RequestId};
-    let mut app = App::new();
-    app.add_plugins((AgentPlugin, AgentPickerPlugin, PickPlugin));
+    let mut app = picker_app(true);
     let world = app.world_mut();
     let root = spawn_root(world, AgentId("root".into())).id();
     let id = AgentId("peer".into());
@@ -260,8 +252,7 @@ fn team_follows_public_edges_and_distinguishes_open_requests_from_waits() {
             Entry::new(Message::user("private-text")).by(Author::agent("root", Some(request))),
         );
     }
-    world.trigger(RunCommand::new(root, "team"));
-    world.flush();
+    run_cmd(world, root, "team");
     choose(world, "Links");
     let links = format!("{:?}", world.query::<&Picker>().iter(world).next());
     assert!(
@@ -298,15 +289,13 @@ fn team_follows_public_edges_and_distinguishes_open_requests_from_waits() {
 
 #[test]
 fn team_does_not_open_a_replacement_with_the_same_id() {
-    let mut app = App::new();
-    app.add_plugins((AgentPlugin, AgentPickerPlugin, PickPlugin));
+    let mut app = picker_app(true);
     let world = app.world_mut();
     let root = spawn_root(world, AgentId("root".into())).id();
     world.insert_resource(ShownAgent(Some(root)));
     let id = AgentId("same".into());
     let old = spawn_root(world, id.clone()).id();
-    world.trigger(RunCommand::new(root, "team"));
-    world.flush();
+    run_cmd(world, root, "team");
     choose(world, "same");
     world.despawn(old);
     spawn_root(world, id);
@@ -332,24 +321,20 @@ fn on(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> (App, Rece
 
 #[test]
 fn an_ambiguous_agent_prefix_keeps_focus_but_an_exact_id_wins() {
-    let mut app = App::new();
-    app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    let mut app = picker_app(false);
     let world = app.world_mut();
     let root = spawn_root(world, AgentId("root".into())).id();
     let [_, exact] = ["worker-ab", "worker-a"].map(|id| spawn_root(world, AgentId(id.into())).id());
     world.insert_resource(ShownAgent(Some(root)));
-    world.trigger(RunCommand::new(root, "agents worker-"));
-    world.flush();
+    run_cmd(world, root, "agents worker-");
     assert_eq!(world.resource::<ShownAgent>().0, Some(root));
-    world.trigger(RunCommand::new(root, "agents worker-a"));
-    world.flush();
+    run_cmd(world, root, "agents worker-a");
     assert_eq!(world.resource::<ShownAgent>().0, Some(exact));
 }
 
 #[test]
 fn withdrawing_a_link_invalidates_even_a_delayed_pick_on_a_live_endpoint() {
-    let mut app = App::new();
-    app.add_plugins((AgentPlugin, AgentPickerPlugin, PickPlugin));
+    let mut app = picker_app(true);
     let world = app.world_mut();
     let root = spawn_root(world, AgentId("root".into())).id();
     let worker = spawn_root(world, AgentId("worker".into())).id();
@@ -363,16 +348,9 @@ fn withdrawing_a_link_invalidates_even_a_delayed_pick_on_a_live_endpoint() {
             evidence: Evidence::Declared,
         })
         .id();
-    world.trigger(RunCommand::new(root, "team"));
-    world.flush();
+    run_cmd(world, root, "team");
     choose(world, "review");
     world.despawn(fact);
     choose(world, "assigned");
-    assert!(
-        !world
-            .query::<&Picker>()
-            .iter(world)
-            .flat_map(|p| &p.items)
-            .any(|row| row.label.contains("Open live"))
-    );
+    assert!(!picker_labels(world).iter().any(|l| l.contains("Open live")));
 }

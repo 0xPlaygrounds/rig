@@ -119,15 +119,8 @@ fn a_result_ends_the_prompt_and_an_error_result_says_why() {
         json!({ "type": "result", "subtype": "success", "is_error": false, "result": "ok" }),
     );
     // Claude Code's own notice is not the model's text: the result carries it.
-    let notice = read(
-        &mut reader,
-        json!({ "type": "assistant", "message": { "id": "n", "model": "<synthetic>",
-        "content": [{ "type": "text", "text": "You've hit your weekly limit." }] } }),
-    );
-    let limited = read(
-        &mut reader,
-        json!({ "type": "result", "subtype": "success", "is_error": true, "result": "You've hit your weekly limit." }),
-    );
+    let notice = read(&mut reader, synthetic_msg("You've hit your weekly limit."));
+    let limited = read(&mut reader, error_result("You've hit your weekly limit."));
     let failed = read(
         &mut reader,
         json!({ "type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["a", "b"] }),
@@ -182,16 +175,7 @@ fn an_api_error_result_is_classified_by_its_status_and_body() {
     ];
     for (why, class, status) in cases {
         let mut reader = Reader::default();
-        let ended = read(
-            &mut reader,
-            json!({ "type": "result", "subtype": "success", "is_error": true, "result": why }),
-        );
-        let report = match ended.as_slice() {
-            [Event::Done(Err(report))] => Some(report),
-            _ => None,
-        };
-        assert!(report.is_some(), "{why}: {ended:?}");
-        let Some(report) = report else {
+        let Some(report) = read_error(&mut reader, why) else {
             continue;
         };
         assert_eq!(report.failure_class(), class, "{why}");
@@ -251,6 +235,24 @@ fn lifecycle(id: &str, state: &str) -> serde_json::Value {
 
 fn result() -> serde_json::Value {
     json!({ "type": "result", "subtype": "success", "is_error": false, "result": "ok" })
+}
+
+fn error_result(why: &str) -> serde_json::Value {
+    json!({ "type": "result", "subtype": "success", "is_error": true, "result": why })
+}
+
+fn synthetic_msg(text: &str) -> serde_json::Value {
+    json!({ "type": "assistant", "message": { "id": "n", "model": "<synthetic>", "content": [{ "type": "text", "text": text }] } })
+}
+
+fn read_error(reader: &mut Reader, why: &str) -> Option<rig_harness::rig_core::error::ErrorReport> {
+    let ended = read(reader, error_result(why));
+    let report = match ended.as_slice() {
+        [Event::Done(Err(report))] => Some(report.clone()),
+        _ => None,
+    };
+    assert!(report.is_some(), "{why}: {ended:?}");
+    report
 }
 
 #[test]
@@ -419,22 +421,9 @@ fn an_error_result_in_claude_codes_words_is_classified_by_what_it_says() {
         for synthetic in [false, true] {
             let mut reader = Reader::default();
             if synthetic {
-                read(
-                    &mut reader,
-                    json!({ "type": "assistant", "message": { "id": "n", "model": "<synthetic>",
-                    "content": [{ "type": "text", "text": why }] } }),
-                );
+                read(&mut reader, synthetic_msg(why));
             }
-            let ended = read(
-                &mut reader,
-                json!({ "type": "result", "subtype": "success", "is_error": true, "result": why }),
-            );
-            let report = match ended.as_slice() {
-                [Event::Done(Err(report))] => Some(report),
-                _ => None,
-            };
-            assert!(report.is_some(), "{why}: {ended:?}");
-            let Some(report) = report else {
+            let Some(report) = read_error(&mut reader, why) else {
                 continue;
             };
             assert_eq!(report.failure_class(), class, "{why} {synthetic}");

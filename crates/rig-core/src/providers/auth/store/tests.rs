@@ -23,7 +23,7 @@ fn store_failure_keeps_the_backend_box_through_auth() -> anyhow::Result<()> {
     let auth = AuthError::from(error);
     anyhow::ensure!(auth.to_string().contains("vault unavailable"));
     anyhow::ensure!(!format!("{auth:?}").contains("synthetic-secret"));
-    anyhow::ensure!(auth.source().is_some_and(|source| source.is::<Failure>()));
+    anyhow::ensure!(auth.source().is_some_and(|s| s.is::<Failure>()));
     let AuthError::Store(error) = auth else {
         anyhow::bail!("expected a store failure");
     };
@@ -36,8 +36,6 @@ fn store_failure_keeps_the_backend_box_through_auth() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Every store answers a missing record with `None`, keeps what is saved,
-/// and forgets it on delete, twice without error.
 async fn round_trips(store: &dyn TokenStore) -> anyhow::Result<()> {
     anyhow::ensure!(store.load("chatgpt").await?.is_none());
     store.save("chatgpt", "{\"a\":1}").await?;
@@ -51,29 +49,26 @@ async fn round_trips(store: &dyn TokenStore) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn memory_store_round_trips() -> anyhow::Result<()> {
-    round_trips(&MemoryTokenStore::default()).await
+async fn refusal(store: &super::FileTokenStore) -> anyhow::Result<StoreError> {
+    match store.load("chatgpt").await {
+        Ok(record) => Err(anyhow::anyhow!(
+            "loaded {:?} bytes",
+            record.map(|r| r.len())
+        )),
+        Err(error) => Ok(error),
+    }
 }
 
 #[tokio::test]
-async fn memory_store_debug_shows_no_record() -> anyhow::Result<()> {
-    let store = MemoryTokenStore::default();
-    store.save("chatgpt", "synthetic-secret").await?;
-    anyhow::ensure!(!format!("{store:?}").contains("synthetic-secret"));
-    Ok(())
-}
+async fn memory_and_file_stores_round_trip_and_redact_debug() -> anyhow::Result<()> {
+    let mem = MemoryTokenStore::default();
+    round_trips(&mem).await?;
+    mem.save("chatgpt", "synthetic-secret").await?;
+    anyhow::ensure!(!format!("{mem:?}").contains("synthetic-secret"));
 
-#[tokio::test]
-async fn file_store_round_trips() -> anyhow::Result<()> {
     let dir = assert_fs::TempDir::new()?;
-    round_trips(&super::FileTokenStore::new(dir.path().join("auth"))).await
-}
+    round_trips(&super::FileTokenStore::new(dir.path().join("auth"))).await?;
 
-/// A shared store is one store: a record saved through one handle loads
-/// through another, as JSON.
-#[tokio::test]
-async fn records_are_json_through_a_shared_store() -> anyhow::Result<()> {
     let store = Arc::new(MemoryTokenStore::default());
     let shared: Arc<dyn TokenStore> = store.clone();
     let record = BTreeMap::from([("access_token", "synthetic")]);
@@ -90,75 +85,33 @@ async fn records_are_json_through_a_shared_store() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The credential file and the directory created for it are the owner's alone.
 #[cfg(unix)]
 #[tokio::test]
-async fn file_store_writes_private_files() -> anyhow::Result<()> {
+async fn file_store_unix_permissions_replacement_narrowing_and_symlinks() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = assert_fs::TempDir::new()?;
-    let store = super::FileTokenStore::new(dir.path().join("auth"));
-    store.save("chatgpt", "{}").await?;
-    let path = store.path("chatgpt");
-    anyhow::ensure!(path == dir.path().join("auth").join("chatgpt.json"));
-    let file_mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
-    anyhow::ensure!(file_mode == 0o600, "file mode {file_mode:o}");
-    let dir_mode = std::fs::metadata(dir.path().join("auth"))?
-        .permissions()
-        .mode()
-        & 0o777;
-    anyhow::ensure!(dir_mode == 0o700, "directory mode {dir_mode:o}");
-    Ok(())
-}
-
-/// A save replaces the credential whole, through a temporary file renamed
-/// over it: none is left behind, and a file another tool widened is 0600
-/// again.
-#[cfg(unix)]
-#[tokio::test]
-async fn file_store_replaces_the_file_whole_and_keeps_it_private() -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| -> anyhow::Result<u32> {
+        Ok(std::fs::metadata(p)?.permissions().mode() & 0o777)
+    };
 
     let dir = assert_fs::TempDir::new()?;
-    let store = super::FileTokenStore::new(dir.path().join("auth"));
+    let auth_dir = dir.path().join("auth");
+    let store = super::FileTokenStore::new(&auth_dir);
     store.save("chatgpt", "{\"a\":1}").await?;
     let path = store.path("chatgpt");
+    anyhow::ensure!(path == auth_dir.join("chatgpt.json"));
+    anyhow::ensure!(mode(&path)? == 0o600);
+    anyhow::ensure!(mode(&auth_dir)? == 0o700);
+
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
     store.save("chatgpt", "{\"a\":2}").await?;
     anyhow::ensure!(std::fs::read_to_string(&path)? == "{\"a\":2}");
-    let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
-    anyhow::ensure!(mode == 0o600, "file mode {mode:o}");
-    let names: Vec<String> = std::fs::read_dir(dir.path().join("auth"))?
+    anyhow::ensure!(mode(&path)? == 0o600);
+    let names: Vec<String> = std::fs::read_dir(&auth_dir)?
         .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     anyhow::ensure!(names == ["chatgpt.json"], "{names:?}");
-    Ok(())
-}
-
-/// The file lock is held against every other holder, as another process's
-/// would be: a second lock waits until the first is dropped.
-#[tokio::test]
-async fn file_store_lock_waits_for_the_holder() -> anyhow::Result<()> {
-    let dir = assert_fs::TempDir::new()?;
-    let store = super::FileTokenStore::new(dir.path().join("auth"));
-    let other = super::FileTokenStore::new(dir.path().join("auth"));
-    let held = store.lock("chatgpt").await?;
-    let mut waiting = other.lock("chatgpt");
-    let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut waiting).await;
-    anyhow::ensure!(early.is_err(), "the second lock did not wait");
-    drop(held);
-    let taken = tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await;
-    anyhow::ensure!(matches!(taken, Ok(Ok(_))), "the second lock was not taken");
-    Ok(())
-}
-
-/// A credential file another tool left readable by others is read, and is
-/// the owner's alone afterwards.
-#[cfg(unix)]
-#[tokio::test]
-async fn file_store_narrows_a_file_readable_by_others() -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = assert_fs::TempDir::new()?;
     let store = super::FileTokenStore::new(dir.path());
@@ -167,28 +120,7 @@ async fn file_store_narrows_a_file_readable_by_others() -> anyhow::Result<()> {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
     let loaded = store.load("chatgpt").await?;
     anyhow::ensure!(loaded.as_deref() == Some("{\"a\":1}"), "loaded {loaded:?}");
-    let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
-    anyhow::ensure!(mode == 0o600, "file mode {mode:o}");
-    Ok(())
-}
-
-/// The refusal `load("chatgpt")` answers with; an error when it loads.
-async fn refusal(store: &super::FileTokenStore) -> anyhow::Result<StoreError> {
-    match store.load("chatgpt").await {
-        Ok(record) => Err(anyhow::anyhow!(
-            "loaded {:?} bytes",
-            record.map(|record| record.len())
-        )),
-        Err(error) => Ok(error),
-    }
-}
-
-/// A credential file behind a symlink is refused, naming the path, and the
-/// file it points at is left as it was.
-#[cfg(unix)]
-#[tokio::test]
-async fn file_store_refuses_a_symlink() -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    anyhow::ensure!(mode(&path)? == 0o600);
 
     let dir = assert_fs::TempDir::new()?;
     let store = super::FileTokenStore::new(dir.path());
@@ -206,53 +138,42 @@ async fn file_store_refuses_a_symlink() -> anyhow::Result<()> {
         "{error:?}"
     );
     anyhow::ensure!(error.to_string().contains(&path.display().to_string()));
-    let mode = std::fs::metadata(&target)?.permissions().mode() & 0o777;
-    anyhow::ensure!(mode == 0o644, "target mode {mode:o}");
+    anyhow::ensure!(mode(&target)? == 0o644);
     Ok(())
 }
 
-/// A credential file over 64 KiB is refused, naming the path.
 #[tokio::test]
-async fn file_store_refuses_a_file_over_64_kib() -> anyhow::Result<()> {
+async fn file_store_refuses_files_over_64_kib() -> anyhow::Result<()> {
+    for contents in ["x".repeat(70 * 1024), format!("{}é", "x".repeat(65_536))] {
+        let dir = assert_fs::TempDir::new()?;
+        let store = super::FileTokenStore::new(dir.path());
+        let path = store.path("chatgpt");
+        std::fs::write(&path, contents)?;
+        let error = refusal(&store).await?;
+        anyhow::ensure!(
+            matches!(
+                error.downcast_ref::<super::FileStoreError>(),
+                Some(super::FileStoreError::TooLarge { path: named, limit: 65_536 }) if *named == path
+            ),
+            "{error:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_store_locks_wait_and_report_busy_when_timeout_expires() -> anyhow::Result<()> {
     let dir = assert_fs::TempDir::new()?;
-    let store = super::FileTokenStore::new(dir.path());
-    let path = store.path("chatgpt");
-    std::fs::write(&path, "x".repeat(70 * 1024))?;
-    let error = refusal(&store).await?;
-    anyhow::ensure!(
-        matches!(
-            error.downcast_ref::<super::FileStoreError>(),
-            Some(super::FileStoreError::TooLarge { path: named, limit: 65_536 }) if *named == path
-        ),
-        "{error:?}"
-    );
-    Ok(())
-}
+    let store = super::FileTokenStore::new(dir.path().join("auth"));
+    let other = super::FileTokenStore::new(dir.path().join("auth"));
+    let held = store.lock("chatgpt").await?;
+    let mut waiting = other.lock("chatgpt");
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut waiting).await;
+    anyhow::ensure!(early.is_err(), "the second lock did not wait");
+    drop(held);
+    let taken = tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await;
+    anyhow::ensure!(matches!(taken, Ok(Ok(_))), "the second lock was not taken");
 
-/// A credential file over 64 KiB is refused as too large even when the limit
-/// falls inside a multi-byte character.
-#[tokio::test]
-async fn file_store_refuses_a_large_file_split_inside_a_character() -> anyhow::Result<()> {
-    let dir = assert_fs::TempDir::new()?;
-    let store = super::FileTokenStore::new(dir.path());
-    let path = store.path("chatgpt");
-    std::fs::write(&path, format!("{}é", "x".repeat(65_536)))?;
-    let error = refusal(&store).await?;
-    anyhow::ensure!(
-        matches!(
-            error.downcast_ref::<super::FileStoreError>(),
-            Some(super::FileStoreError::TooLarge { path: named, limit: 65_536 }) if *named == path
-        ),
-        "{error:?}"
-    );
-    Ok(())
-}
-
-/// A lock still held when the wait runs out is refused as busy, naming the
-/// lock file and the wait, so a caller can tell a held lock from a broken
-/// store and try again.
-#[tokio::test]
-async fn file_store_lock_held_past_the_wait_is_busy() -> anyhow::Result<()> {
     let dir = assert_fs::TempDir::new()?;
     let store = super::FileTokenStore::new(dir.path());
     let _held = store.lock("chatgpt").await?;
@@ -269,15 +190,7 @@ async fn file_store_lock_held_past_the_wait_is_busy() -> anyhow::Result<()> {
         ),
         "{error:?}"
     );
-    Ok(())
-}
 
-/// A store that waits for no one refuses a held lock at once.
-#[tokio::test]
-async fn file_store_lock_without_a_wait_is_refused_at_once() -> anyhow::Result<()> {
-    let dir = assert_fs::TempDir::new()?;
-    let store = super::FileTokenStore::new(dir.path());
-    let _held = store.lock("chatgpt").await?;
     let refused = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         store
@@ -287,7 +200,7 @@ async fn file_store_lock_without_a_wait_is_refused_at_once() -> anyhow::Result<(
     )
     .await;
     anyhow::ensure!(
-        matches!(&refused, Ok(Err(error)) if matches!(error.downcast_ref::<super::FileStoreError>(), Some(super::FileStoreError::Busy { .. }))),
+        matches!(&refused, Ok(Err(e)) if matches!(e.downcast_ref::<super::FileStoreError>(), Some(super::FileStoreError::Busy { .. }))),
         "{refused:?}"
     );
     Ok(())

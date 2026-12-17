@@ -6,16 +6,14 @@ use super::*;
 use crate::reload::update::UpdatePlugin;
 use rig_ecs::spawn::spawn;
 
+fn run_cmd(app: &mut App, agent: Entity, cmd: &str) {
+    app.world_mut().trigger(RunCommand::new(agent, cmd));
+    app.update();
+}
+
 #[test]
 fn the_users_stop_cancels_the_build_only_on_an_idle_agent() {
-    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let models = scripted_models([("reload-main/m", &model)]);
-    let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.insert_resource(models)
-        .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin))
-        .add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
-    let choice = || ModelChoice("reload-main/m".to_owned());
-    let agent = spawn_root(app.world_mut(), choice()).id();
+    let (mut app, agent) = app_in_a_turn(ReloadPlugin);
     // Idle below it, so the stop reaches an idle agent either way.
     spawn(
         app.world_mut(),
@@ -23,15 +21,8 @@ fn the_users_stop_cancels_the_build_only_on_an_idle_agent() {
         AgentSpec::default(),
     )
     .ok();
-    app.finish();
-    app.update();
     let building = ReloadStatus::Building { latest: None };
     app.world_mut().insert_resource(building.clone());
-    app.world_mut()
-        .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    run_until(&mut app, &wakes, |world| {
-        world.get::<ActiveTurn>(agent).is_some()
-    });
 
     app.world_mut().trigger(StopTurn::new(agent));
     app.update();
@@ -52,21 +43,7 @@ fn notices(world: &mut World) -> Vec<String> {
 /// the update and `/update cancel`, never `/reload`.
 #[test]
 fn a_queued_update_is_refused_and_cancelled_as_an_update() {
-    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.insert_resource(scripted_models([("reload-main/m", &model)]))
-        .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin, UpdatePlugin))
-        .add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
-    let choice = ModelChoice("reload-main/m".to_owned());
-    let agent = spawn_root(app.world_mut(), choice).id();
-    app.finish();
-    app.update();
-    // A turn runs, so the queued update waits.
-    app.world_mut()
-        .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    run_until(&mut app, &wakes, |world| {
-        world.get::<ActiveTurn>(agent).is_some()
-    });
+    let (mut app, agent) = app_in_a_turn((ReloadPlugin, UpdatePlugin));
     let queued = ReloadStatus::Queued {
         agent,
         rebuild: Rebuild::Update,
@@ -74,14 +51,11 @@ fn a_queued_update_is_refused_and_cancelled_as_an_update() {
     app.world_mut().insert_resource(queued.clone());
     notices(app.world_mut());
 
-    app.world_mut().trigger(RunCommand::new(agent, "update"));
-    app.update();
+    run_cmd(&mut app, agent, "update");
     let refused = notices(app.world_mut());
     assert_eq!(*app.world().resource::<ReloadStatus>(), queued);
 
-    app.world_mut()
-        .trigger(RunCommand::new(agent, "update cancel"));
-    app.update();
+    run_cmd(&mut app, agent, "update cancel");
     let cancelled = notices(app.world_mut());
     assert_eq!(*app.world().resource::<ReloadStatus>(), ReloadStatus::Idle);
 
@@ -93,9 +67,7 @@ fn a_queued_update_is_refused_and_cancelled_as_an_update() {
     };
     // `/reload cancel` drops a queued update too, and says it was one.
     app.world_mut().insert_resource(queued);
-    app.world_mut()
-        .trigger(RunCommand::new(agent, "reload cancel"));
-    app.update();
+    run_cmd(&mut app, agent, "reload cancel");
     let cancelled_by_reload = notices(app.world_mut());
     assert_eq!(*app.world().resource::<ReloadStatus>(), ReloadStatus::Idle);
 
@@ -113,7 +85,7 @@ pub(super) fn slash_commands(world: &mut World) -> Vec<String> {
 
 /// An app with `rebuild` whose agent runs a turn, so a queued rebuild
 /// waits, and the agent.
-pub(super) fn app_in_a_turn(rebuild: impl Plugin) -> (App, Entity) {
+pub(super) fn app_in_a_turn<M>(rebuild: impl bevy_app::Plugins<M>) -> (App, Entity) {
     let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(scripted_models([("reload-main/m", &model)]))
@@ -150,14 +122,10 @@ fn without_the_update_plugin_reload_runs_and_update_is_no_command() {
         rebuild: Rebuild::Build,
     };
     app.world_mut().insert_resource(queued.clone());
-    app.world_mut()
-        .trigger(RunCommand::new(agent, "update cancel"));
-    app.update();
+    run_cmd(&mut app, agent, "update cancel");
     assert_eq!(*app.world().resource::<ReloadStatus>(), queued);
 
-    app.world_mut()
-        .trigger(RunCommand::new(agent, "reload cancel"));
-    app.update();
+    run_cmd(&mut app, agent, "reload cancel");
     assert_eq!(*app.world().resource::<ReloadStatus>(), ReloadStatus::Idle);
 }
 
@@ -167,8 +135,7 @@ fn a_ready_reload_refusal_does_not_advertise_esc_cancel() {
     app.world_mut().insert_resource(ReloadStatus::Ready);
     notices(app.world_mut());
 
-    app.world_mut().trigger(RunCommand::new(agent, "reload"));
-    app.update();
+    run_cmd(&mut app, agent, "reload");
     let refused = notices(app.world_mut());
     assert_eq!(*app.world().resource::<ReloadStatus>(), ReloadStatus::Ready);
     assert_eq!(refused.len(), 1, "{refused:?}");

@@ -42,9 +42,27 @@ fn body(request: CompletionRequest) -> Value {
 }
 
 fn with_params(params: Value) -> CompletionRequest {
-    let mut request = CompletionRequest::new("What is 2 + 2?");
-    request.additional_params = Some(params);
-    request
+    CompletionRequest::new("What is 2 + 2?").additional_params(params)
+}
+
+fn tool_result(id: &str, tool_name: &str, content: Vec<ToolResultContent>) -> UserContent {
+    UserContent::ToolResult(ToolResult {
+        call: CallId::from_wire(id),
+        name: name(tool_name),
+        content,
+        is_error: false,
+    })
+}
+
+fn decode_turn(reply: Value) -> Message {
+    crate::test_utils::history::decode(
+        &wire(),
+        Mode::Unary,
+        [crate::wire::WireFrame::Text(reply.to_string())],
+    )
+    .expect("the reply decodes")
+    .message()
+    .expect("the turn is a message")
 }
 
 /// `think` and `keep_alive` are top-level fields, `num_ctx` is a model
@@ -172,13 +190,12 @@ fn malformed_params_are_refused() {
 fn the_output_schema_is_format_once_tools_are_answered() {
     let schema: schemars::Schema =
         serde_json::from_value(json!({"type": "object"})).expect("a schema");
-    let mut plain = CompletionRequest::new("hi");
-    plain.output_schema = Some(schema.clone().into());
+    let plain = CompletionRequest::new("hi").output_schema(schema.clone());
     assert_eq!(body(plain).get("format"), Some(&json!({"type": "object"})));
 
-    let mut calling = CompletionRequest::new("hi");
-    calling.output_schema = Some(schema.clone().into());
-    calling.tools = vec![tool("lookup").into()];
+    let mut calling = CompletionRequest::new("hi")
+        .output_schema(schema)
+        .tool(tool("lookup"));
     assert!(body(calling.clone()).get("format").is_none());
 
     calling.chat_history = vec![
@@ -190,12 +207,11 @@ fn the_output_schema_is_format_once_tools_are_answered() {
         )]))
         .into(),
         Message::User {
-            content: vec![UserContent::ToolResult(ToolResult {
-                call: CallId::from_wire("call_1"),
-                name: name("lookup"),
-                content: vec![ToolResultContent::text("found")],
-                is_error: false,
-            })],
+            content: vec![tool_result(
+                "call_1",
+                "lookup",
+                vec![ToolResultContent::text("found")],
+            )],
         }
         .into(),
     ];
@@ -215,16 +231,8 @@ fn messages_carry_images_thinking_calls_and_results() {
         "message": {"role": "assistant", "content": "Checking.", "thinking": "look it up",
             "tool_calls": [{"id": "call_1", "function": {"name": "lookup", "arguments": {"q": "png"}}}]},
     });
-    let turn = crate::test_utils::history::decode(
-        &wire(),
-        Mode::Unary,
-        [crate::wire::WireFrame::Text(reply.to_string())],
-    )
-    .expect("the reply decodes")
-    .message()
-    .expect("the turn is a message");
-    let mut request = CompletionRequest::new("thanks");
-    request.tools = vec![tool("lookup").into()];
+    let turn = decode_turn(reply);
+    let mut request = CompletionRequest::new("thanks").tool(tool("lookup"));
     request.chat_history = vec![
         Message::system("Be brief.").into(),
         Message::User {
@@ -233,8 +241,7 @@ fn messages_carry_images_thinking_calls_and_results() {
                 UserContent::Image(Image {
                     data: DocumentSourceKind::Base64("aW1hZ2U=".to_owned()),
                     media_type: Some(ImageMediaType::PNG),
-                    detail: None,
-                    native: None,
+                    ..Image::default()
                 }),
             ],
         }
@@ -242,17 +249,16 @@ fn messages_carry_images_thinking_calls_and_results() {
         turn.into(),
         Message::User {
             content: vec![
-                UserContent::ToolResult(ToolResult {
-                    call: CallId::from_wire("call_1"),
-                    name: name("lookup"),
-                    content: vec![
+                tool_result(
+                    "call_1",
+                    "lookup",
+                    vec![
                         ToolResultContent::text("a"),
                         ToolResultContent::Json {
                             value: json!({"b": 1}),
                         },
                     ],
-                    is_error: false,
-                }),
+                ),
                 UserContent::text("thanks"),
             ],
         }
@@ -294,24 +300,16 @@ fn a_same_model_turn_replays_its_call_items() {
             {"id": "call_9", "function": {"index": 3, "name": "lookup", "arguments": {"q": "x"}}}
         ]},
     });
-    let turn = crate::test_utils::history::decode(
-        &wire(),
-        Mode::Unary,
-        [crate::wire::WireFrame::Text(reply.to_string())],
-    )
-    .expect("the reply decodes");
-    let mut request = CompletionRequest::new("next");
-    request.tools = vec![tool("lookup").into()];
+    let mut request = CompletionRequest::new("next").tool(tool("lookup"));
     request.chat_history = vec![
         Message::user("first").into(),
-        turn.message().expect("the turn is a message").into(),
+        decode_turn(reply).into(),
         Message::User {
-            content: vec![UserContent::ToolResult(ToolResult {
-                call: CallId::from_wire("call_9"),
-                name: name("lookup"),
-                content: vec![ToolResultContent::text("found")],
-                is_error: false,
-            })],
+            content: vec![tool_result(
+                "call_9",
+                "lookup",
+                vec![ToolResultContent::text("found")],
+            )],
         }
         .into(),
     ];
@@ -372,42 +370,40 @@ fn unprepared_content_is_refused() {
     let image = Image {
         data: url.clone(),
         media_type: Some(ImageMediaType::PNG),
-        detail: None,
-        native: None,
+        ..Image::default()
     };
-    assert!(unprepared(UserContent::Image(image.clone())).contains("an image"));
-    assert!(
-        unprepared(UserContent::Document(DocumentContent {
-            data: url.clone().into(),
-            media_type: None,
-            additional_params: None,
-        }))
-        .contains("a document")
-    );
-    assert!(
-        unprepared(UserContent::Audio(Audio {
-            data: url.clone(),
-            media_type: None,
-        }))
-        .contains("audio")
-    );
-    assert!(
-        unprepared(UserContent::Video(Video {
-            data: url,
-            media_type: None,
-            additional_params: None,
-        }))
-        .contains("video")
-    );
-    assert!(
-        unprepared(UserContent::ToolResult(ToolResult {
-            call: CallId::from_wire("call_1"),
-            name: name("lookup"),
-            content: vec![ToolResultContent::Image(image)],
-            is_error: false,
-        }))
-        .contains("tool result")
-    );
+    for (part, expected) in [
+        (UserContent::Image(image.clone()), "an image"),
+        (
+            UserContent::Document(DocumentContent {
+                data: url.clone().into(),
+                media_type: None,
+                additional_params: None,
+            }),
+            "a document",
+        ),
+        (
+            UserContent::Audio(Audio {
+                data: url.clone(),
+                media_type: None,
+            }),
+            "audio",
+        ),
+        (
+            UserContent::Video(Video {
+                data: url,
+                media_type: None,
+                additional_params: None,
+            }),
+            "video",
+        ),
+        (
+            tool_result("call_1", "lookup", vec![ToolResultContent::Image(image)]),
+            "tool result",
+        ),
+    ] {
+        assert!(unprepared(part).contains(expected), "{expected}");
+    }
     let mut empty = CompletionRequest::new("hi");
     empty.chat_history.clear();
     assert!(wire().encode(empty, Mode::Unary).is_err());

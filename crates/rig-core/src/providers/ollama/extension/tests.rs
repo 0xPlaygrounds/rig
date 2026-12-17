@@ -34,41 +34,22 @@ fn with(options: ProviderOptions) -> CompletionRequest {
     CompletionRequest::new("q").provider_options(options)
 }
 
-/// The body `wire` sends for `request`, prepared as the driver prepares it.
 fn sent<W: Wire<Op = Completion, Payload = Encoded>>(
     wire: &W,
     request: CompletionRequest,
 ) -> Value {
     let request = Completion::prepare(request, &wire.describe()).expect("the request prepares");
-    json_body(
-        &wire
-            .encode(request, Mode::Unary)
-            .expect("the request encodes")
-            .request,
-    )
+    json_body(&wire.encode(request, Mode::Unary).expect("encodes").request)
 }
 
-/// The `/api/chat` body of `request`.
 fn native(request: CompletionRequest) -> Value {
     sent(&OllamaConfig::new().native_completion(MODEL), request)
 }
 
-/// The `/v1/chat/completions` body of `request`.
 fn v1(request: CompletionRequest) -> Value {
     sent(&OllamaConfig::new().completion(MODEL), request)
 }
 
-#[test]
-fn keep_alive_goes_top_level_on_both_routes() {
-    let duration = with(ProviderOptions::new().set(KEEP_ALIVE, KeepAlive::duration("5m")));
-    assert_eq!(native(duration.clone())["keep_alive"], json!("5m"));
-    assert_eq!(v1(duration)["keep_alive"], json!("5m"));
-    let seconds = with(ProviderOptions::new().set(KEEP_ALIVE, KeepAlive::seconds(-1)));
-    assert_eq!(native(seconds)["keep_alive"], json!(-1));
-}
-
-/// What `wire` answers for `request`: the option `Error` refuses, the body
-/// `Ignore` sends, and the refusals `Model::check` lists.
 fn answers<W>(wire: &W, request: &CompletionRequest) -> (Option<String>, Value, Vec<String>)
 where
     W: Wire<Op = Completion, Payload = Encoded> + Clone,
@@ -77,11 +58,10 @@ where
     use crate::completion::CheckError;
     let refused = Completion::prepare(request.clone(), &wire.describe())
         .err()
-        .and_then(|error| match error {
-            crate::error::ProviderError::UnsupportedOption(refused) => Some(refused),
+        .and_then(|e| match e {
+            crate::error::ProviderError::UnsupportedOption(r) => Some(r.option.into_owned()),
             _ => None,
-        })
-        .map(|refused| refused.option.into_owned());
+        });
     let ignored = request.clone().on_unsupported(OnUnsupported::Ignore);
     let model = crate::driver::Model::new(
         wire.clone(),
@@ -94,99 +74,16 @@ where
     };
     let listed = listed
         .iter()
-        .map(|refusal| format!("{}: {}", refusal.option, refusal.reason))
+        .map(|r| format!("{}: {}", r.option, r.reason))
         .collect();
     (refused, sent(wire, ignored), listed)
 }
 
-/// The Anthropic-compatible route reads no `keep_alive`, so its wire
-/// refuses it rather than dropping it, and the other two routes send it:
-/// the same for a request that went through serde.
-#[test]
-fn keep_alive_is_refused_on_the_messages_route_only() {
-    let request = with(ProviderOptions::new().set(KEEP_ALIVE, KeepAlive::duration("5m")));
-    let value = serde_json::to_value(&request).expect("the request serializes");
-    let back: CompletionRequest = serde_json::from_value(value).expect("it reads back");
-
-    let messages = OllamaConfig::new().anthropic_completion(MODEL);
-    let (refused, body, listed) = answers(&messages, &request);
-    assert_eq!(refused.as_deref(), Some("ollama.*.keep_alive"));
-    assert!(body.get("keep_alive").is_none(), "{body}");
-    assert_eq!(
-        listed,
-        ["ollama.*.keep_alive: Ollama's Anthropic-compatible API does not read it"]
-    );
-    assert_eq!(answers(&messages, &back), (refused, body, listed));
-
-    let native = OllamaConfig::new().native_completion(MODEL);
-    let v1 = OllamaConfig::new().completion(MODEL);
-    for request in [&request, &back] {
-        for (refused, body, listed) in [answers(&native, request), answers(&v1, request)] {
-            assert_eq!(refused, None);
-            assert_eq!(body["keep_alive"], json!("5m"));
-            assert!(listed.is_empty(), "{listed:?}");
-        }
-    }
-}
-
-#[test]
-fn native_keys_land_in_options_and_at_top_level() {
-    let body = native(with(every_field()));
-    assert_eq!(
-        body["options"],
-        json!({"num_ctx": 4096, "num_keep": 4, "top_k": 20, "min_p": 0.05,
-               "repeat_penalty": 1.1, "repeat_last_n": -1, "num_gpu": 10, "num_thread": 8})
-    );
-    assert_eq!(body["logprobs"], json!(true));
-    assert_eq!(body["top_logprobs"], json!(2));
-}
-
-/// The model parameters join the ones the request and its generation
-/// options put in `options`.
-#[test]
-fn model_options_join_the_request_options() {
-    let mut request = with(ProviderOptions::new().set(NUM_CTX, 4096).set(TOP_K, 20))
-        .seed(7)
-        .top_p(0.9);
-    request.temperature = Some(0.0);
-    request.max_tokens = Some(64);
-    assert_eq!(
-        native(request)["options"],
-        json!({"temperature": 0.0, "num_predict": 64, "seed": 7, "top_p": 0.9,
-               "num_ctx": 4096, "top_k": 20})
-    );
-}
-
-/// The native section is skipped on `/v1`, with no error; the shared one is
-/// sent.
-#[test]
-fn the_native_section_is_skipped_on_v1() {
-    let body = v1(with(every_field()));
-    for key in ["options", "num_ctx", "logprobs", "top_logprobs"] {
-        assert!(body.get(key).is_none(), "{key}: {body}");
-    }
-    assert_eq!(body["keep_alive"], json!("5m"));
-}
-
-#[test]
-fn raw_beats_typed() {
-    let mut request = with(
-        ProviderOptions::new()
-            .set(NUM_CTX, 4096)
-            .set(LOGPROBS, true),
-    );
-    request.additional_params = Some(json!({"num_ctx": 2048, "logprobs": false}));
-    let body = native(request);
-    assert_eq!(body["options"], json!({"num_ctx": 2048}));
-    assert_eq!(body["logprobs"], json!(false));
-}
-
-/// Every JSON pointer to a leaf of `value`, an empty object being a leaf.
 fn leaves(value: &Value, at: &str, out: &mut BTreeSet<String>) {
     match value {
         Value::Object(fields) if !fields.is_empty() => {
-            for (key, field) in fields {
-                leaves(field, &format!("{at}/{key}"), out);
+            for (k, v) in fields {
+                leaves(v, &format!("{at}/{k}"), out);
             }
         }
         _ => {
@@ -195,8 +92,78 @@ fn leaves(value: &Value, at: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-/// No field writes a leaf that a mapped option or the request's own fields
-/// write, or a leaf above or below one, on either route.
+#[test]
+fn typed_options_route_across_native_v1_and_messages_and_respect_raw() {
+    let duration = with(ProviderOptions::new().set(KEEP_ALIVE, KeepAlive::duration("5m")));
+    assert_eq!(native(duration.clone())["keep_alive"], json!("5m"));
+    assert_eq!(v1(duration.clone())["keep_alive"], json!("5m"));
+    assert_eq!(
+        native(with(
+            ProviderOptions::new().set(KEEP_ALIVE, KeepAlive::seconds(-1))
+        ))["keep_alive"],
+        json!(-1)
+    );
+
+    let back: CompletionRequest =
+        serde_json::from_value(serde_json::to_value(&duration).expect("serializes"))
+            .expect("reads");
+    let messages = OllamaConfig::new().anthropic_completion(MODEL);
+    let (refused, body, listed) = answers(&messages, &duration);
+    assert_eq!(refused.as_deref(), Some("ollama.*.keep_alive"));
+    assert!(body.get("keep_alive").is_none(), "{body}");
+    assert_eq!(
+        listed,
+        ["ollama.*.keep_alive: Ollama's Anthropic-compatible API does not read it"]
+    );
+    assert_eq!(answers(&messages, &back), (refused, body, listed));
+
+    let nat = OllamaConfig::new().native_completion(MODEL);
+    let compat = OllamaConfig::new().completion(MODEL);
+    for req in [&duration, &back] {
+        for (refused, body, listed) in [answers(&nat, req), answers(&compat, req)] {
+            assert_eq!(refused, None);
+            assert_eq!(body["keep_alive"], json!("5m"));
+            assert!(listed.is_empty(), "{listed:?}");
+        }
+    }
+
+    let body = native(with(every_field()));
+    assert_eq!(
+        body["options"],
+        json!({"num_ctx": 4096, "num_keep": 4, "top_k": 20, "min_p": 0.05,
+               "repeat_penalty": 1.1, "repeat_last_n": -1, "num_gpu": 10, "num_thread": 8})
+    );
+    assert_eq!(body["logprobs"], json!(true));
+    assert_eq!(body["top_logprobs"], json!(2));
+
+    let mut req = with(ProviderOptions::new().set(NUM_CTX, 4096).set(TOP_K, 20))
+        .seed(7)
+        .top_p(0.9);
+    req.temperature = Some(0.0);
+    req.max_tokens = Some(64);
+    assert_eq!(
+        native(req)["options"],
+        json!({"temperature": 0.0, "num_predict": 64, "seed": 7, "top_p": 0.9,
+               "num_ctx": 4096, "top_k": 20})
+    );
+
+    let v1_body = v1(with(every_field()));
+    for key in ["options", "num_ctx", "logprobs", "top_logprobs"] {
+        assert!(v1_body.get(key).is_none(), "{key}: {v1_body}");
+    }
+    assert_eq!(v1_body["keep_alive"], json!("5m"));
+
+    let mut raw_req = with(
+        ProviderOptions::new()
+            .set(NUM_CTX, 4096)
+            .set(LOGPROBS, true),
+    );
+    raw_req.additional_params = Some(json!({"num_ctx": 2048, "logprobs": false}));
+    let body = native(raw_req);
+    assert_eq!(body["options"], json!({"num_ctx": 2048}));
+    assert_eq!(body["logprobs"], json!(false));
+}
+
 #[test]
 fn no_field_writes_a_reserved_leaf() {
     let options = every_field();
@@ -205,24 +172,24 @@ fn no_field_writes_a_reserved_leaf() {
         leaves(section, "", &mut provider);
     }
     for reasoning in [Reasoning::Off, Reasoning::Effort(Effort::High)] {
-        let mut request = CompletionRequest::new("q")
+        let mut req = CompletionRequest::new("q")
             .reasoning(reasoning)
             .top_p(0.5)
             .seed(1)
             .stop(["END"])
             .on_unsupported(OnUnsupported::Ignore);
-        request.temperature = Some(0.5);
-        request.max_tokens = Some(64);
-        request.tools = vec![
+        req.temperature = Some(0.5);
+        req.max_tokens = Some(64);
+        req.tools = vec![
             ToolDefinition::new(
-                ToolName::new("lookup").expect("a tool name"),
+                ToolName::new("lookup").expect("name"),
                 "a tool",
                 json!({"type": "object"}),
             )
             .into(),
         ];
-        request.output_schema = Some(schemars::json_schema!({"type": "object"}).into());
-        for body in [native(request.clone()), v1(request)] {
+        req.output_schema = Some(schemars::json_schema!({"type": "object"}).into());
+        for body in [native(req.clone()), v1(req)] {
             let mut owned = BTreeSet::new();
             leaves(&body, "", &mut owned);
             for leaf in &provider {
@@ -239,9 +206,6 @@ fn no_field_writes_a_reserved_leaf() {
     }
 }
 
-/// Not a cassette test: no Ollama recording carries log probabilities, so
-/// this final record is built here. The recorded fields are read in the
-/// `ollama` cassette target.
 #[test]
 fn extras_read_the_logprobs_of_a_native_reply() {
     let raw = json!({
@@ -256,14 +220,11 @@ fn extras_read_the_logprobs_of_a_native_reply() {
             "top_logprobs": [{"token": "Hello", "logprob": -1.5, "bytes": [72]}]
         }]
     });
-    let reply = raw_reply("ollama.chat", OllamaExt::PROVIDER, raw);
+    let r = raw_reply("ollama.chat", OllamaExt::PROVIDER, raw);
+    assert_eq!(extra_of(&r, reply::DONE_REASON).as_deref(), Some("stop"));
+    assert_eq!(extra_of(&r, reply::EVAL_COUNT), Some(1));
     assert_eq!(
-        extra_of(&reply, reply::DONE_REASON).as_deref(),
-        Some("stop")
-    );
-    assert_eq!(extra_of(&reply, reply::EVAL_COUNT), Some(1));
-    assert_eq!(
-        extra_of(&reply, reply::LOGPROBS),
+        extra_of(&r, reply::LOGPROBS),
         Some(vec![Logprob {
             token: Some("Hi".to_owned()),
             logprob: Some(-0.25),
@@ -276,14 +237,11 @@ fn extras_read_the_logprobs_of_a_native_reply() {
             }]),
         }])
     );
-    let mistyped = raw_reply(
+    let bad = raw_reply(
         "ollama.chat",
         OllamaExt::PROVIDER,
         json!({"eval_count": "x", "model": "qwen3:4b"}),
     );
-    assert!(mistyped.extra(reply::EVAL_COUNT).is_err());
-    assert_eq!(
-        extra_of(&mistyped, reply::MODEL).as_deref(),
-        Some("qwen3:4b")
-    );
+    assert!(bad.extra(reply::EVAL_COUNT).is_err());
+    assert_eq!(extra_of(&bad, reply::MODEL).as_deref(), Some("qwen3:4b"));
 }

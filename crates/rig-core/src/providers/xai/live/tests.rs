@@ -40,32 +40,26 @@ fn dial_urls_route_to_v1_realtime_preserve_queries_and_check_dialect() {
     let openai_cfg = OpenAIConfig::new("sk-openai");
     assert!(socket(&openai_cfg, GROK_VOICE_LATEST).is_err());
 
-    // Base URL without `/v1` appends `/v1/realtime`; base URL already ending in
-    // `/v1` (with or without trailing slash and query string) never doubles `/v1`.
-    let local_root = config.clone().with_base_url("http://127.0.0.1:8080");
-    assert_eq!(
-        socket(&local_root, GROK_VOICE_3)
-            .expect("root url")
-            .uri()
-            .to_string(),
-        "ws://127.0.0.1:8080/v1/realtime?model=grok-voice-3.0"
-    );
-    let local_v1 = config.clone().with_base_url("http://127.0.0.1:8080/v1");
-    assert_eq!(
-        socket(&local_v1, GROK_VOICE_3)
-            .expect("v1 url")
-            .uri()
-            .to_string(),
-        "ws://127.0.0.1:8080/v1/realtime?model=grok-voice-3.0"
-    );
-    let proxy_query = config.with_base_url("https://proxy.example/v1/?tenant=acme");
-    assert_eq!(
-        socket(&proxy_query, GROK_VOICE_LATEST)
-            .expect("proxy query url")
-            .uri()
-            .to_string(),
-        "wss://proxy.example/v1/realtime?tenant=acme&model=grok-voice-latest"
-    );
+    for (base, model, expected) in [
+        (
+            "http://127.0.0.1:8080",
+            GROK_VOICE_3,
+            "ws://127.0.0.1:8080/v1/realtime?model=grok-voice-3.0",
+        ),
+        (
+            "http://127.0.0.1:8080/v1",
+            GROK_VOICE_3,
+            "ws://127.0.0.1:8080/v1/realtime?model=grok-voice-3.0",
+        ),
+        (
+            "https://proxy.example/v1/?tenant=acme",
+            GROK_VOICE_LATEST,
+            "wss://proxy.example/v1/realtime?tenant=acme&model=grok-voice-latest",
+        ),
+    ] {
+        let req = socket(&config.clone().with_base_url(base), model).expect(base);
+        assert_eq!(req.uri().to_string(), expected, "{base}");
+    }
 }
 
 #[test]
@@ -143,7 +137,7 @@ fn validation_rejects_bad_rates_extra_format_overrides_and_redacts_xai_keys() {
     let openai = Realtime::new(base_setup()).capabilities();
     assert_eq!(openai.input_formats, [AudioFormat::PCM_24K]);
     assert_eq!(openai.output_formats, [AudioFormat::PCM_24K]);
-    for rate in [11_025, 96_000] {
+    for rate in [11_025, 96_000, 12_345] {
         let odd = AudioFormat::pcm16(NonZeroU32::new(rate).expect("non-zero"));
         assert!(!caps.input_formats.contains(&odd));
         assert!(
@@ -153,10 +147,6 @@ fn validation_rejects_bad_rates_extra_format_overrides_and_redacts_xai_keys() {
                 .is_err()
         );
     }
-
-    let odd_rate = AudioFormat::pcm16(NonZeroU32::new(12_345).expect("non-zero"));
-    let bad_xai = new(base_setup()).with_audio_format(odd_rate);
-    assert!(bad_xai.validate_setup().is_err());
 
     let bad_openai = Realtime::new(base_setup()).with_audio_format(AudioFormat::PCM_16K);
     assert!(bad_openai.validate_setup().is_err());
@@ -215,49 +205,24 @@ fn handles_g711_timing_cut_truncation_vad_to_manual_sync_and_language_hint() {
 
     // Because server synced `turn_detection: null`, EndOfSpeech now commits + creates response.
     bench.media(LiveMedia::Audio(Bytes::from(vec![1_u8; 640])));
+    let has_type = |frames: &[serde_json::Value], kind: &str| {
+        frames.iter().any(|v| v.get("type") == Some(&json!(kind)))
+    };
     bench.media(LiveMedia::EndOfSpeech);
     let after_eos = bench.sent();
     assert!(
-        after_eos
-            .iter()
-            .any(|v| v.get("type") == Some(&json!("input_audio_buffer.commit")))
-    );
-    assert!(
-        after_eos
-            .iter()
-            .any(|v| v.get("type") == Some(&json!("response.create")))
+        has_type(&after_eos, "input_audio_buffer.commit")
+            && has_type(&after_eos, "response.create")
     );
 
-    // Accept BOTH xAI `response.audio.delta` / `response.audio_transcript.delta`
-    // AND GA `response.output_audio.delta` / `response.output_audio_transcript.delta`.
-    // 800 bytes of G.711 u-law (1 byte/sample @ 8 kHz) = exactly 100 ms per chunk.
+    // Accept BOTH xAI and GA audio/transcript delta event names; 800B G.711 u-law @ 8 kHz = 100 ms.
     let chunk_100ms = encode(&vec![0x7f_u8; 800]);
     bench.read([
         json!({"type": "response.created", "response": {"id": "r1"}}),
-        json!({
-            "type": "response.audio.delta",
-            "response_id": "r1",
-            "item_id": "i1",
-            "content_index": 0,
-            "delta": chunk_100ms
-        }),
-        json!({
-            "type": "response.audio_transcript.delta",
-            "response_id": "r1",
-            "delta": "Hello "
-        }),
-        json!({
-            "type": "response.output_audio.delta",
-            "response_id": "r1",
-            "item_id": "i1",
-            "content_index": 0,
-            "delta": chunk_100ms
-        }),
-        json!({
-            "type": "response.output_audio_transcript.delta",
-            "response_id": "r1",
-            "delta": "world."
-        }),
+        json!({"type": "response.audio.delta", "response_id": "r1", "item_id": "i1", "content_index": 0, "delta": chunk_100ms}),
+        json!({"type": "response.audio_transcript.delta", "response_id": "r1", "delta": "Hello "}),
+        json!({"type": "response.output_audio.delta", "response_id": "r1", "item_id": "i1", "content_index": 0, "delta": chunk_100ms}),
+        json!({"type": "response.output_audio_transcript.delta", "response_id": "r1", "delta": "world."}),
     ]);
     let told = bench.told();
     assert_eq!(audio(&told), vec![(1, 0, 800), (1, 100, 800)]);
@@ -285,11 +250,7 @@ fn handles_g711_timing_cut_truncation_vad_to_manual_sync_and_language_hint() {
         played: Duration::from_millis(150),
     });
     let after_cut = bench.sent();
-    assert!(
-        after_cut
-            .iter()
-            .any(|v| v.get("type") == Some(&json!("response.cancel")))
-    );
+    assert!(has_type(&after_cut, "response.cancel"));
     assert!(after_cut.iter().any(|v| {
         v.get("type") == Some(&json!("conversation.item.truncate"))
             && v.get("item_id") == Some(&json!("i1"))

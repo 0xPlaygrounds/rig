@@ -118,9 +118,44 @@ impl StandIn {
             .clone()
     }
 
+    /// A stand-in answering `query Session` with `session_reply(patch)`.
+    pub(crate) fn with_session(patch: Value) -> Self {
+        let answer = session_reply(patch);
+        Self::scripted(move |request, _| {
+            request
+                .query()
+                .starts_with("query Session")
+                .then(|| answer.clone())
+        })
+    }
+
     /// The bodies of every request so far, as JSON.
     pub(crate) fn bodies(&self) -> Vec<Value> {
         self.requests().iter().map(Request::json).collect()
+    }
+
+    /// The `/variables/input` of every `issueUpdate` request so far.
+    pub(crate) fn update_inputs(&self) -> Vec<Value> {
+        self.requests()
+            .into_iter()
+            .filter(|r| r.query().contains("issueUpdate"))
+            .filter_map(|r| r.json().pointer("/variables/input").cloned())
+            .collect()
+    }
+
+    /// Whether any request query contains `needle`.
+    pub(crate) fn has_query(&self, needle: &str) -> bool {
+        self.requests().iter().any(|r| r.query().contains(needle))
+    }
+
+    /// Polls until at least `count` requests have arrived, for up to 10 s.
+    pub(crate) fn wait_for_requests(&self, count: usize) {
+        for _ in 0..1000 {
+            if self.requests().len() >= count {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
@@ -257,19 +292,37 @@ fn read(reader: &mut BufReader<TcpStream>) -> Option<Request> {
     Some(request)
 }
 
-/// Default workflow states for the stand-in team.
+const TEAM_STATES: &[(&str, &str, &str, f64)] = &[
+    ("state-triage", "Triage", "triage", 0.0),
+    ("state-todo", "Todo", "unstarted", 0.5),
+    ("state-progress", "In Progress", "started", 1.0),
+    ("state-waiting", "Waiting for Input", "started", 1.5),
+    ("state-diagnostic", "Diagnostic Done", "started", 1.8),
+    ("state-review", "In Review", "started", 2.0),
+    ("state-ready", "Ready For Merge", "started", 3.0),
+    ("state-done", "Done", "completed", 4.0),
+    ("state-canceled", "Canceled", "canceled", 5.0),
+];
+
 pub(crate) fn team_states() -> Value {
-    json!([
-        { "id": "state-triage", "name": "Triage", "type": "triage", "position": 0.0 },
-        { "id": "state-todo", "name": "Todo", "type": "unstarted", "position": 0.5 },
-        { "id": "state-progress", "name": "In Progress", "type": "started", "position": 1.0 },
-        { "id": "state-waiting", "name": "Waiting for Input", "type": "started", "position": 1.5 },
-        { "id": "state-diagnostic", "name": "Diagnostic Done", "type": "started", "position": 1.8 },
-        { "id": "state-review", "name": "In Review", "type": "started", "position": 2.0 },
-        { "id": "state-ready", "name": "Ready For Merge", "type": "started", "position": 3.0 },
-        { "id": "state-done", "name": "Done", "type": "completed", "position": 4.0 },
-        { "id": "state-canceled", "name": "Canceled", "type": "canceled", "position": 5.0 },
-    ])
+    Value::Array(
+        TEAM_STATES
+            .iter()
+            .map(|(id, name, kind, pos)| json!({ "id": id, "name": name, "type": kind, "position": pos }))
+            .collect(),
+    )
+}
+
+pub(crate) fn team_state_list() -> Vec<crate::api::TeamState> {
+    TEAM_STATES
+        .iter()
+        .map(|(id, name, kind, pos)| crate::api::TeamState {
+            id: (*id).to_owned(),
+            name: (*name).to_owned(),
+            state_type: (*kind).to_owned(),
+            position: *pos,
+        })
+        .collect()
 }
 
 /// What Linear answers `request` with the tracked workflow state and delegate.
@@ -282,6 +335,29 @@ fn linear_with_state(
         return (200, Vec::new(), token.to_string());
     }
     let (state_id, state_name, state_type) = &snapshot.state;
+    let default_issue = || {
+        json!({
+            "id": "issue-uuid",
+            "identifier": "ENG-1",
+            "url": "https://linear.example/acme/issue/ENG-1",
+            "title": "Fix widget crash",
+            "description": null,
+            "branchName": null,
+            "priorityLabel": null,
+            "delegate": snapshot.delegate,
+            "state": state_json(state_id, state_name, state_type),
+            "assignee": null,
+            "parent": null,
+            "project": { "id": "proj-1", "name": "Core" },
+            "labels": { "nodes": [] },
+            "attachments": { "nodes": [] },
+            "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+            "children": { "nodes": [] },
+            "relations": { "nodes": [] },
+            "inverseRelations": { "nodes": [] },
+            "team": { "id": "team-1", "states": { "nodes": team_states() } },
+        })
+    };
     let query = request.query();
     let data = if query.contains("issueUpdate") {
         json!({ "issueUpdate": { "success": true } })
@@ -290,37 +366,11 @@ fn linear_with_state(
             "issue": {
                 "id": "issue-uuid",
                 "delegate": snapshot.delegate,
-                "state": { "id": state_id, "name": state_name, "type": state_type },
+                "state": state_json(state_id, state_name, state_type),
             }
         })
     } else if query.contains("issue(id:") {
-        json!({
-            "viewer": { "id": APP_USER },
-            "issue": {
-                "id": "issue-uuid",
-                "identifier": "ENG-1",
-                "url": "https://linear.example/acme/issue/ENG-1",
-                "title": "Fix widget crash",
-                "description": null,
-                "branchName": null,
-                "priorityLabel": null,
-                "delegate": snapshot.delegate,
-                "state": { "id": state_id, "name": state_name, "type": state_type },
-                "assignee": null,
-                "parent": null,
-                "project": { "id": "proj-1", "name": "Core" },
-                "labels": { "nodes": [] },
-                "attachments": { "nodes": [] },
-                "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
-                "children": { "nodes": [] },
-                "relations": { "nodes": [] },
-                "inverseRelations": { "nodes": [] },
-                "team": {
-                    "id": "team-1",
-                    "states": { "nodes": team_states() },
-                },
-            },
-        })
+        json!({ "viewer": { "id": APP_USER }, "issue": default_issue() })
     } else if query.contains("agentSessionCreateOnIssue") {
         json!({ "agentSessionCreateOnIssue": {
             "success": true,
@@ -333,30 +383,7 @@ fn linear_with_state(
                 "id": SESSION_ID,
                 "url": SESSION_URL,
                 "sourceComment": null,
-                "issue": {
-                    "id": "issue-uuid",
-                    "identifier": "ENG-1",
-                    "url": "https://linear.example/acme/issue/ENG-1",
-                    "title": "Fix widget crash",
-                    "description": null,
-                    "branchName": null,
-                    "priorityLabel": null,
-                    "delegate": snapshot.delegate,
-                    "state": { "id": state_id, "name": state_name, "type": state_type },
-                    "assignee": null,
-                    "parent": null,
-                    "project": { "id": "proj-1", "name": "Core" },
-                    "labels": { "nodes": [] },
-                    "attachments": { "nodes": [] },
-                    "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
-                    "children": { "nodes": [] },
-                    "relations": { "nodes": [] },
-                    "inverseRelations": { "nodes": [] },
-                    "team": {
-                        "id": "team-1",
-                        "states": { "nodes": team_states() },
-                    },
-                },
+                "issue": default_issue(),
                 "activities": { "nodes": [] },
                 "answers": { "nodes": [] },
             },
@@ -456,6 +483,57 @@ pub(crate) fn post(addr: &str, event: &Value, secret: Option<&str>) -> Option<u1
     let mut status = String::new();
     BufReader::new(stream).read_line(&mut status).ok()?;
     status.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// A workflow state JSON object.
+pub(crate) fn state_json(id: &str, name: &str, kind: &str) -> Value {
+    json!({ "id": id, "name": name, "type": kind })
+}
+
+/// An elicitation answer node.
+pub(crate) fn elicitation(at: &str, body: &str) -> Value {
+    json!({
+        "createdAt": at,
+        "content": { "__typename": "AgentActivityElicitationContent", "body": body },
+    })
+}
+
+fn merge_objects(base: &mut Value, patch: Value) {
+    if let (Some(base), Value::Object(patch)) = (base.as_object_mut(), patch) {
+        for (key, value) in patch {
+            if value.is_object() && base.get(&key).is_some_and(Value::is_object) {
+                if let Some(entry) = base.get_mut(&key) {
+                    merge_objects(entry, value);
+                }
+            } else {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+/// Builds a `query Session` GraphQL reply with standard defaults merged with `patch`.
+pub(crate) fn session_reply(patch: Value) -> (u16, Vec<(&'static str, String)>, String) {
+    let mut session = json!({
+        "id": SESSION_ID,
+        "url": SESSION_URL,
+        "issue": {
+            "id": "issue-uuid",
+            "identifier": "ENG-1",
+            "url": "https://linear.example/acme/issue/ENG-1",
+            "title": "Sample",
+            "team": { "states": { "nodes": team_states() } },
+        },
+        "activities": { "nodes": [] },
+        "answers": { "nodes": [] },
+    });
+    merge_objects(&mut session, patch);
+    reply(json!({ "viewer": { "id": APP_USER }, "agentSession": session }))
+}
+
+/// Extracts the value at `pointer` from `bodies[index]`.
+pub(crate) fn body_pointer(bodies: &[Value], index: usize, pointer: &str) -> Option<Value> {
+    bodies.get(index)?.pointer(pointer).cloned()
 }
 
 /// A whole reply of `data`.

@@ -7,12 +7,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::AgentPlugin;
 use crate::spawn::{spawn, spawn_root};
+use crate::test_support::{find_agent as find, need, need_ok};
 use crate::tools::{AppToolsExt, NoProgramTools, ToolCalled, ToolOptions};
-
-fn find(world: &mut World, id: &AgentId) -> Option<Entity> {
-    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
-    id.find_in(agents.iter(world))
-}
 
 /// Answers an `echo` call at once with its arguments.
 fn echo(called: On<ToolCalled<Value>>, mut commands: Commands) {
@@ -49,11 +45,7 @@ fn answered<T>(app: &mut App, work: impl Future<Output = T>) -> Option<T> {
 
 #[test]
 fn a_tool_call_runs_on_the_dispatch_path_and_answers_its_result() {
-    let started = app();
-    assert!(started.is_some(), "the kernel inserts the caller");
-    let Some((mut app, caller, agent)) = started else {
-        return;
-    };
+    let (mut app, caller, agent) = need!(app(), "the kernel inserts the caller");
     let result = answered(&mut app, caller.call_tool(agent, "echo", json!({ "a": 1 })));
     let text = match result {
         Some(Ok(result)) if result.is_success() => result.output().render(),
@@ -64,11 +56,7 @@ fn a_tool_call_runs_on_the_dispatch_path_and_answers_its_result() {
 
 #[test]
 fn each_refusal_is_its_own_typed_error() {
-    let started = app();
-    assert!(started.is_some(), "the kernel inserts the caller");
-    let Some((mut app, caller, agent)) = started else {
-        return;
-    };
+    let (mut app, caller, agent) = need!(app(), "the kernel inserts the caller");
     let stranger = AgentId("stranger".to_owned());
     let author = Author::agent(agent.0.clone(), None);
     let missing = answered(
@@ -95,11 +83,7 @@ fn each_refusal_is_its_own_typed_error() {
 fn a_child_error_is_a_result_but_parent_cancellation_closes_the_held_call() {
     use crate::stage::{AgentPass, HoldOf, ReadyToStart, Stage};
 
-    let started = app();
-    assert!(started.is_some(), "the kernel inserts the caller");
-    let Some((mut app, caller, agent)) = started else {
-        return;
-    };
+    let (mut app, caller, agent) = need!(app(), "the kernel inserts the caller");
     let hold = |calls: Query<Entity, (ReadyToStart, With<CallerCall>)>, mut commands: Commands| {
         for call in &calls {
             commands.spawn(HoldOf(call));
@@ -126,11 +110,7 @@ fn a_child_error_is_a_result_but_parent_cancellation_closes_the_held_call() {
 
 #[test]
 fn a_handle_within_an_ended_call_does_nothing_and_one_of_a_gone_app_is_closed() {
-    let started = app();
-    assert!(started.is_some(), "the kernel inserts the caller");
-    let Some((mut app, caller, agent)) = started else {
-        return;
-    };
+    let (mut app, caller, agent) = need!(app(), "the kernel inserts the caller");
     let ended = app.world_mut().spawn_empty().id();
     app.world_mut().despawn(ended);
     let within = caller.within(ended);
@@ -154,11 +134,7 @@ fn a_handle_within_an_ended_call_does_nothing_and_one_of_a_gone_app_is_closed() 
 
 #[test]
 fn a_call_still_queued_when_the_app_goes_is_closed() {
-    let started = app();
-    assert!(started.is_some(), "the kernel inserts the caller");
-    let Some((app, caller, agent)) = started else {
-        return;
-    };
+    let (app, caller, agent) = need!(app(), "the kernel inserts the caller");
     let mut queued = pin!(caller.call_tool(agent, "echo", Value::Null));
     assert!(
         queued.as_mut().now_or_never().is_none(),
@@ -185,11 +161,7 @@ fn record_deliveries(app: &mut App) {
 
 #[test]
 fn jobs_in_one_frame_see_earlier_spawns_and_receipts() {
-    let started = app();
-    assert!(started.is_some(), "the kernel inserts the caller");
-    let Some((mut app, caller, parent)) = started else {
-        return;
-    };
+    let (mut app, caller, parent) = need!(app(), "the kernel inserts the caller");
     record_deliveries(&mut app);
     let id = AgentId("queued-worker".into());
     let spec = AgentSpec {
@@ -235,11 +207,7 @@ fn settle(app: &mut App, agent: Entity) {
 
 #[test]
 fn a_pending_reply_consumes_the_receipt() {
-    let started = app();
-    assert!(started.is_some());
-    let Some((mut app, caller, agent)) = started else {
-        return;
-    };
+    let (mut app, caller, agent) = need!(app());
     let (entity, request) = pending_request(&mut app, &caller, &agent);
     let mut pending = pin!(caller.reply(request.clone()));
     assert!(pending.as_mut().now_or_never().is_none());
@@ -258,11 +226,7 @@ fn a_pending_reply_consumes_the_receipt() {
 
 #[test]
 fn the_first_live_waiter_gets_the_reply_and_releases_the_request_id() {
-    let started = app();
-    assert!(started.is_some());
-    let Some((mut app, caller, agent)) = started else {
-        return;
-    };
+    let (mut app, caller, agent) = need!(app());
     record_deliveries(&mut app);
     let (entity, request) = pending_request(&mut app, &caller, &agent);
     let resend = |text: &str| {
@@ -295,11 +259,7 @@ fn the_first_live_waiter_gets_the_reply_and_releases_the_request_id() {
 
 #[test]
 fn dropping_a_pending_read_leaves_the_outcome_for_one_late_read() {
-    let started = app();
-    assert!(started.is_some());
-    let Some((mut app, caller, agent)) = started else {
-        return;
-    };
+    let (mut app, caller, agent) = need!(app());
     let (entity, request) = pending_request(&mut app, &caller, &agent);
     {
         let mut dropped = pin!(caller.reply(request.clone()));
@@ -318,11 +278,7 @@ fn dropping_a_pending_read_leaves_the_outcome_for_one_late_read() {
 
 #[test]
 fn a_dropped_late_read_still_consumes_the_stored_outcome_at_dispatch() {
-    let started = app();
-    assert!(started.is_some());
-    let Some((mut app, caller, agent)) = started else {
-        return;
-    };
+    let (mut app, caller, agent) = need!(app());
     let (entity, request) = pending_request(&mut app, &caller, &agent);
     settle(&mut app, entity);
     assert!(caller.reply(request.clone()).now_or_never().is_none());
@@ -333,11 +289,7 @@ fn a_dropped_late_read_still_consumes_the_stored_outcome_at_dispatch() {
 
 #[test]
 fn ending_the_owner_closes_the_waiter_and_removes_the_receipt() {
-    let started = app();
-    assert!(started.is_some());
-    let Some((mut app, caller, agent)) = started else {
-        return;
-    };
+    let (mut app, caller, agent) = need!(app());
     let owner = app.world_mut().spawn_empty().id();
     let (_, request) = pending_request(&mut app, &caller.within(owner), &agent);
     let mut pending = pin!(caller.reply(request.clone()));
@@ -356,18 +308,10 @@ fn ending_the_owner_closes_the_waiter_and_removes_the_receipt() {
 
 #[test]
 fn hosts_program_tools_cannot_be_called_directly_or_inherited_by_subagents() {
-    let started = app();
-    assert!(started.is_some(), "the kernel inserts the caller");
-    let Some((mut app, caller, agent)) = started else {
-        return;
-    };
+    let (mut app, caller, agent) = need!(app(), "the kernel inserts the caller");
     // Restrict the parent's current run to `echo` while keeping `ToolAccess::all()`
     // so we verify a scoped spawn does not turn a run-only filter into a saved loss.
-    let parent_entity = find(app.world_mut(), &agent);
-    assert!(parent_entity.is_some(), "parent agent exists");
-    let Some(parent_entity) = parent_entity else {
-        return;
-    };
+    let parent_entity = need!(find(app.world_mut(), &agent), "parent agent exists");
     app.insert_resource(crate::agent::RunTools::new(["echo", "program"]));
     app.update();
 
@@ -392,19 +336,14 @@ fn hosts_program_tools_cannot_be_called_directly_or_inherited_by_subagents() {
     );
     let open_call = app.world_mut().spawn_empty().id();
     let within = caller.within(open_call);
-    let child_id = answered(
-        &mut app,
-        within.spawn_agent(AgentSpec::default(), Some(agent.clone())),
+    let child_id = need_ok!(
+        need!(answered(
+            &mut app,
+            within.spawn_agent(AgentSpec::default(), Some(agent.clone())),
+        )),
+        "spawn_agent succeeded"
     );
-    assert!(matches!(child_id, Some(Ok(_))), "{child_id:?}");
-    let Some(Ok(child_id)) = child_id else {
-        return;
-    };
-    let child_entity = find(app.world_mut(), &child_id);
-    assert!(child_entity.is_some(), "child exists");
-    let Some(child_entity) = child_entity else {
-        return;
-    };
+    let child_entity = need!(find(app.world_mut(), &child_id), "child exists");
     assert!(app.world().get::<NoProgramTools>(child_entity).is_some());
     let access = app.world().get::<crate::agent::ToolAccess>(child_entity);
     assert!(
@@ -443,14 +382,15 @@ fn hosts_program_tools_cannot_be_called_directly_or_inherited_by_subagents() {
             return None;
         };
         let call = ToolCall::from_wire("c1", ToolFunction::new(tool_name, Value::Null));
-        let entity = world
-            .spawn((
-                ToolRequest { call },
-                Effect::default(),
-                ForAgent(child_entity),
-            ))
-            .id();
-        Some(entity)
+        Some(
+            world
+                .spawn((
+                    ToolRequest { call },
+                    Effect::default(),
+                    ForAgent(child_entity),
+                ))
+                .id(),
+        )
     };
     let ok_call = make_call(app.world_mut(), "late_tool");
     let blocked_call = make_call(app.world_mut(), "late_program");
@@ -486,27 +426,23 @@ fn hosts_program_tools_cannot_be_called_directly_or_inherited_by_subagents() {
         .id();
     let task_effect_id = app.world().get::<Effect>(task_entity).map(Effect::id);
     assert!(task_effect_id.is_some());
-    let via_task = spawn(
+    let via_task = need_ok!(spawn(
         app.world_mut(),
         Origin::ChildOf(parent_entity),
         AgentSpec {
             under: task_effect_id,
             ..AgentSpec::default()
         },
-    );
-    assert!(via_task.is_ok(), "{via_task:?}");
-    let Ok(via_task) = via_task else { return };
+    ));
     assert!(
         app.world().get::<NoProgramTools>(via_task).is_some(),
         "subagent spawned under CallerCall effect chain must get NoProgramTools"
     );
-    let grandchild = spawn(
+    let grandchild = need_ok!(spawn(
         app.world_mut(),
         Origin::ChildOf(via_task),
         AgentSpec::default(),
-    );
-    assert!(grandchild.is_ok(), "{grandchild:?}");
-    let Ok(grandchild) = grandchild else { return };
+    ));
     assert!(
         app.world().get::<NoProgramTools>(grandchild).is_some(),
         "grandchild of NoProgramTools agent must inherit NoProgramTools"
@@ -515,14 +451,8 @@ fn hosts_program_tools_cannot_be_called_directly_or_inherited_by_subagents() {
 
 #[test]
 fn a_spawn_deep_under_a_program_call_still_gets_no_program_tools() {
-    let started = app();
-    assert!(started.is_some(), "the kernel inserts the caller");
-    let Some((mut app, _caller, agent)) = started else {
-        return;
-    };
-    let parent = find(app.world_mut(), &agent);
-    assert!(parent.is_some(), "parent agent exists");
-    let Some(parent) = parent else { return };
+    let (mut app, _caller, agent) = need!(app(), "the kernel inserts the caller");
+    let parent = need!(find(app.world_mut(), &agent), "parent agent exists");
     // A program call with a nested effect tree far deeper than any fixed
     // walk budget: the restriction depends on reaching the root, not on depth.
     let mut deepest = app
@@ -537,16 +467,14 @@ fn a_spawn_deep_under_a_program_call_still_gets_no_program_tools() {
     }
     let under = app.world().get::<Effect>(deepest).map(Effect::id);
     assert!(under.is_some());
-    let spawned = spawn(
+    let spawned = need_ok!(spawn(
         app.world_mut(),
         Origin::ChildOf(parent),
         AgentSpec {
             under,
             ..AgentSpec::default()
         },
-    );
-    assert!(spawned.is_ok(), "{spawned:?}");
-    let Ok(spawned) = spawned else { return };
+    ));
     assert!(
         app.world().get::<NoProgramTools>(spawned).is_some(),
         "an agent spawned 100 effects below a program call must not get program tools"

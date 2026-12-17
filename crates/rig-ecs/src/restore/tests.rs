@@ -7,7 +7,6 @@ use bevy_ecs::reflect::{AppTypeRegistry, ReflectComponent};
 use bevy_reflect::prelude::{ReflectDefault, ReflectDeserialize, ReflectSerialize};
 use bevy_reflect::serde::TypedReflectSerializer;
 use bevy_reflect::{Reflect, TypePath};
-use futures::StreamExt;
 use rig_core::completion::{Message, Reasoning, Usage};
 use rig_core::conversation::{
     Author, CallRef, Change, Entry, Halt, MessageId, STOPPED, StopCause, TurnEnd,
@@ -20,12 +19,10 @@ use crate::agent::{
     Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, StopTurn,
     SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use crate::effects::Handler;
 use crate::inbox::{Deliver, DeliveryMode, Incoming, Recalled, Unsent};
 use crate::model::{Connection, ModelChoice, ReasoningSetting};
 use crate::restore::{CarryOn, Interrupted, Restored};
 use crate::retry::Verdict;
-use crate::session_log::tests::{edit, push_message};
 use crate::session_log::{
     ConversationChanged, ReflectSaved, SessionLog, SessionLogPlugin, SessionRestored, SessionStore,
 };
@@ -33,46 +30,127 @@ use crate::stage::{
     AgentPass, Decision, Effect, EffectRequest, ForAgent, HoldOf, Holds, Outcome, PrepareSystems,
     ReadyToSettle, ReadyToStart, Settled, Stage, Started, SupersededBy, Supersedes,
 };
+use crate::test_support::{
+    Ended, edit, first_agent, log_ended, model_connection, need, need_ok, push_message, run_until,
+    session_app as app, stalling_stream_handler, test_tool,
+};
 use crate::tools::{AppToolsExt, Footprint, ToolRequest};
 use crate::turn::{RetryVerdict, TurnCall};
-use rig_core::catalog::Catalog;
-use rig_core::completion::{CompletionResponse, FinishReason};
-
 use rig_core::Model;
-use rig_core::effect::{Decider, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey};
+use rig_core::completion::{CompletionResponse, FinishReason};
+use rig_core::effect::{Decider, EffectKind};
 use rig_core::message::{
     AssistantContent, CallId, Origin, ToolCall, ToolFunction, ToolName, UserContent,
 };
-use rig_core::operation::Completion;
-use rig_core::serve::adapters::ModelAdapter;
-use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
-use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
+use rig_core::streaming::{Part, StreamEvent};
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
-use rig_core::tool::{
-    ExitStatus, Scope, Tool, ToolContext, ToolErrorKind, ToolExecutionError, Touches,
-};
+use rig_core::tool::{ExitStatus, Scope, ToolErrorKind, ToolExecutionError, Touches};
 use std::sync::Arc;
 
-/// An app on `store`, after its first frame restored the session. Like
-/// the harness, it only warns about a command on a despawned entity. The
-/// store comes after the plugins: any plugin may insert it.
-fn app(store: &(impl Store + Clone)) -> App {
+fn say(app: &mut App, agent: Entity, message: Message) {
+    push_message(app.world_mut(), agent, message);
+}
+
+fn notice_texts(app: &App) -> Vec<String> {
+    let notices = app.world().resource::<Messages<Notice>>();
+    notices
+        .get_cursor()
+        .read(notices)
+        .map(|notice| notice.text.clone())
+        .collect()
+}
+
+fn done_turn() -> Vec<MockStreamEvent> {
+    vec![
+        MockStreamEvent::text("done"),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]
+}
+
+fn done_model() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([done_turn()])
+}
+
+fn empty_model() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new())
+}
+
+fn tool_turn(calls: &[(&str, &str)]) -> Vec<MockStreamEvent> {
+    calls
+        .iter()
+        .map(|(id, tool)| MockStreamEvent::tool_call(*id, *tool, serde_json::json!({})))
+        .chain([MockStreamEvent::final_response_with_default_usage()])
+        .collect()
+}
+
+fn deliver_text(app: &mut App, text: &str) {
+    if let Some(agent) = first_agent(app) {
+        app.world_mut()
+            .trigger(Deliver::new(agent, text, DeliveryMode::Steer));
+    }
+}
+
+fn deliver_go(app: &mut App) {
+    deliver_text(app, "go");
+}
+
+fn assert_ended(app: &mut App) {
+    assert!(run_until(app, |world| !world
+        .resource::<Ended>()
+        .0
+        .is_empty()));
+}
+
+fn session_app_with(store: &(impl Store + Clone), configure: impl FnOnce(&mut App)) -> App {
     let mut app = App::new();
-    app.set_error_handler(bevy_ecs::error::warn)
-        .add_plugins((AgentPlugin, SessionLogPlugin))
-        .insert_resource(SessionStore::new(store.clone()));
+    app.insert_resource(SessionStore::new(store.clone()))
+        .add_plugins((AgentPlugin, SessionLogPlugin));
+    configure(&mut app);
     app.finish();
     app.update();
     app
 }
 
-fn first_agent(app: &mut App) -> Option<Entity> {
-    let mut agents = app.world_mut().query_filtered::<Entity, With<Agent>>();
-    agents.iter(app.world()).next()
+fn start_halfway(store: &MemoryStore) -> Option<(App, Entity)> {
+    let model = empty_model();
+    let mut app = tools_app(store, &model, |_| {});
+    let agent = first_agent(&mut app)?;
+    let world = app.world_mut();
+    if let Some(mut connection) = world.get_mut::<Connection>(agent) {
+        connection.handler = stalling_stream_handler(
+            "halfway",
+            vec![StreamEvent::Text {
+                part: Part::new(0),
+                text: "The answer is".to_owned(),
+            }],
+        );
+    }
+    world.trigger(Deliver::new(agent, "explain", DeliveryMode::Steer));
+    let streamed = |world: &World| {
+        world
+            .iter_entities()
+            .filter_map(|it| it.get::<Partial>())
+            .any(|partial| !partial.text.is_empty())
+    };
+    assert!(run_until(&mut app, streamed));
+    Some((app, agent))
 }
 
-fn say(app: &mut App, agent: Entity, message: Message) {
-    push_message(app.world_mut(), agent, message);
+fn has_settled_aside(store: &MemoryStore) -> bool {
+    let agents = rig_memory::Session::read(store)
+        .map(|session| session.agents)
+        .unwrap_or_default();
+    agents
+        .iter()
+        .flat_map(|agent| agent.conversation.asides())
+        .any(|(_, aside)| aside.value.get("state") == Some(&Value::from("settled")))
+}
+
+fn started_tool_calls(world: &World) -> usize {
+    world
+        .iter_entities()
+        .filter(|it| it.contains::<Started>() && it.contains::<ToolRequest>())
+        .count()
 }
 
 /// A plugin's per-agent counter, as the plugin guide's example keeps one.
@@ -118,9 +196,7 @@ fn a_restored_session_has_its_saved_components_and_resources_and_the_messages_it
         Some(Vec::new()),
         "nothing said, nothing kept"
     );
-    let agent = first_agent(&mut first);
-    assert!(agent.is_some());
-    let Some(agent) = agent else { return };
+    let agent = need!(first_agent(&mut first));
     let usage = Usage::new().input_tokens(10).output_tokens(5);
     let counts = |reads| ToolCounts(HashMap::from([("read".to_owned(), reads)]));
     first.world_mut().entity_mut(agent).insert((
@@ -177,12 +253,10 @@ fn a_restored_session_has_its_saved_components_and_resources_and_the_messages_it
     let compactions = second.world().get_resource::<Compactions>();
     assert_eq!(compactions.map(|count| count.0), Some(5));
     let agent = first_agent(&mut second);
-    let world = second.world();
-    let notices = world.resource::<Messages<Notice>>();
-    let mut cursor = notices.get_cursor();
-    let mut texts = cursor.read(notices).map(|notice| notice.text.as_str());
+    let texts = notice_texts(&second);
     // A value no plugin of this build saves is no notice.
-    assert!(!texts.any(|text| text.contains("a_plugin::Gone")));
+    assert!(!texts.iter().any(|text| text.contains("a_plugin::Gone")));
+    let world = second.world();
     let kept = agent.and_then(|agent| world.get::<Conversation>(agent));
     let kept = kept.map(|conversation| conversation.messages().to_vec());
     assert_eq!(kept, live);
@@ -203,9 +277,7 @@ fn a_restored_session_has_its_saved_components_and_resources_and_the_messages_it
 fn a_restored_model_that_cannot_be_used_is_reported_once() {
     let store = MemoryStore::default();
     let mut first = app(&store);
-    let agent = first_agent(&mut first);
-    assert!(agent.is_some(), "the first frame spawns an agent");
-    let Some(agent) = agent else { return };
+    let agent = need!(first_agent(&mut first), "the first frame spawns an agent");
     let saved = (
         ModelChoice("nobody/none".to_owned()),
         ReasoningSetting(Some(Reasoning::Off)),
@@ -217,13 +289,10 @@ fn a_restored_model_that_cannot_be_used_is_reported_once() {
 
     let mut second = app(&store);
     let agent = first_agent(&mut second);
-    let world = second.world();
-    let notices = world.resource::<Messages<Notice>>();
-    let mut cursor = notices.get_cursor();
-    let texts: Vec<_> = cursor.read(notices).map(|notice| &notice.text).collect();
+    let texts = notice_texts(&second);
     let refused = texts.iter().filter(|text| text.starts_with("Cannot use"));
     assert_eq!(refused.count(), 1, "{texts:?}");
-    let connected = agent.and_then(|agent| world.get::<Connection>(agent));
+    let connected = agent.and_then(|agent| second.world().get::<Connection>(agent));
     assert!(connected.is_none());
 }
 
@@ -240,9 +309,7 @@ fn every_change_the_log_records_is_committed() {
         }
     };
     app.add_systems(AgentPass, finally.in_set(Stage::Review));
-    let agent = first_agent(&mut app);
-    assert!(agent.is_some());
-    let Some(agent) = agent else { return };
+    let agent = need!(first_agent(&mut app));
     let hello = Deliver::new(agent, "hello", DeliveryMode::Steer);
     app.world_mut().trigger(hello);
     app.update();
@@ -277,12 +344,9 @@ fn stay_idle(turns: Query<&TurnOf, With<Restored>>, mut commands: Commands) {
 /// The messages of the one agent of the session in `store`, restored and
 /// kept idle, after `act` ran on it.
 fn session(store: &MemoryStore, act: impl FnOnce(&mut World, Entity)) -> Vec<Message> {
-    let mut app = App::new();
-    app.insert_resource(SessionStore::new(store.clone()))
-        .add_plugins((AgentPlugin, SessionLogPlugin))
-        .add_systems(AgentPass, stay_idle.in_set(Stage::Gate));
-    app.finish();
-    app.update();
+    let mut app = session_app_with(store, |app| {
+        app.add_systems(AgentPass, stay_idle.in_set(Stage::Gate));
+    });
     let world = app.world_mut();
     let Ok(agent) = world.query_filtered::<Entity, With<Agent>>().single(world) else {
         return Vec::new();
@@ -363,14 +427,8 @@ impl Store for Full {
 /// user picks, still runs.
 #[test]
 fn a_failed_log_write_leaves_the_session_restored() {
-    let mut app = App::new();
-    app.add_plugins((AgentPlugin, SessionLogPlugin))
-        .insert_resource(SessionStore::new(Full));
-    app.finish();
-    app.update();
-    let agent = first_agent(&mut app);
-    assert!(agent.is_some());
-    let Some(agent) = agent else { return };
+    let mut app = session_app_with(&Full, |_| {});
+    let agent = need!(first_agent(&mut app));
     say(&mut app, agent, Message::user("hello"));
     app.update();
     let notices = app.world().resource::<Messages<Notice>>();
@@ -384,36 +442,16 @@ fn a_failed_log_write_leaves_the_session_restored() {
 /// Reads one file, as each call says, so a restart runs its unanswered
 /// calls again.
 struct Look;
-
-impl Tool for Look {
-    const NAME: &'static str = "look";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Looks.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    /// Each call reads one file, whatever its tool's annotations say.
-    fn footprint(&self, _: &serde_json::Value) -> Touches {
-        Touches::Reads(Scope::Paths(vec!["/work/a.rs".into()]))
-    }
-
-    /// Publishes how it ended, as a command does, for its row.
-    async fn call(
-        &self,
-        context: &mut ToolContext,
-        _: serde_json::Value,
-    ) -> Result<String, ToolExecutionError> {
+test_tool!(
+    Look,
+    name = "look",
+    desc = "Looks.",
+    footprint(self, _) => Touches::Reads(Scope::Paths(vec!["/work/a.rs".into()])),
+    call(self, context, _) => {
         context.insert_result(ExitStatus::Exited(7)).ok();
         Ok("seen".to_owned())
     }
-}
+);
 
 /// What the call `call` published, as the session saved in `store` keeps
 /// it with its result.
@@ -440,29 +478,7 @@ fn saved_exit(store: &MemoryStore, call: &str) -> Option<ExitStatus> {
 /// May change anything, so a restart answers its unanswered calls as
 /// interrupted.
 struct Touch;
-
-impl Tool for Touch {
-    const NAME: &'static str = "touch";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Touches.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    async fn call(
-        &self,
-        _: &mut ToolContext,
-        _: serde_json::Value,
-    ) -> Result<String, ToolExecutionError> {
-        Ok("touched".to_owned())
-    }
-}
+test_tool!(Touch, name = "touch", desc = "Touches.", call(self, _, _) => Ok("touched".to_owned()));
 
 /// Each tool call a Gate system saw, by tool, and whether a restart
 /// carried it on.
@@ -485,10 +501,6 @@ fn hold_touches(calls: Query<(Entity, &ToolRequest), ReadyToStart>, mut commands
     }
 }
 
-/// How each turn ended.
-#[derive(Resource, Default)]
-struct Ended(Vec<TurnOutcome>);
-
 /// The session in `store` on `model`, with `look`, `touch`, a gate that
 /// notes the calls it sees and what `configure` adds, after its first
 /// frame.
@@ -497,13 +509,7 @@ fn tools_app(
     model: &Model<MockScript, MockRuntime>,
     configure: impl FnOnce(&mut App),
 ) -> App {
-    let spec = Catalog::builtin().resolve("deepseek/deepseek-flash");
-    let connection = spec.ok().map(|spec| {
-        let spec = spec.shared();
-        let handler = ModelAdapter::<Completion>::new(spec.reference(), model.clone());
-        let handler = Handler(ErasedHandler::new(handler));
-        Connection { spec, handler }
-    });
+    let connection = model_connection(model);
     let mut app = App::new();
     app.add_plugins((TaskPoolPlugin::default(), AgentPlugin, SessionLogPlugin))
         .insert_resource(SessionStore::new(store.clone()))
@@ -517,28 +523,11 @@ fn tools_app(
                 commands.entity(added.entity).insert(connection);
             }
         })
-        .add_observer(
-            |settled: On<Add<Settled>>, turns: Query<&TurnOutcome>, mut ended: ResMut<Ended>| {
-                ended.0.extend(turns.get(settled.entity).cloned());
-            },
-        );
+        .add_observer(log_ended);
     configure(&mut app);
     app.finish();
     app.update();
     app
-}
-
-/// Runs frames until `done`, for at most ten seconds; whether it was done.
-fn run_until(app: &mut App, done: impl Fn(&World) -> bool) -> bool {
-    let started = std::time::Instant::now();
-    while started.elapsed() < std::time::Duration::from_secs(10) {
-        app.update();
-        if done(app.world()) {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    false
 }
 
 /// A session whose agent's model asked to `touch`, then `look`, and that
@@ -551,20 +540,12 @@ fn held_at_exit() -> MemoryStore {
 /// As [`held_at_exit`], with what `configure` adds.
 fn held_at_exit_with(configure: impl FnOnce(&mut App)) -> MemoryStore {
     let store = MemoryStore::default();
-    let call = |id: &str, tool: &str| MockStreamEvent::tool_call(id, tool, serde_json::json!({}));
-    let model = Model::from_stream_turns([vec![
-        call("t1", "touch"),
-        call("l1", "look"),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = Model::from_stream_turns([tool_turn(&[("t1", "touch"), ("l1", "look")])]);
     let mut app = tools_app(&store, &model, |app| {
         app.add_systems(AgentPass, hold_touches.in_set(Stage::Gate));
         configure(app);
     });
-    if let Some(agent) = first_agent(&mut app) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    }
+    deliver_go(&mut app);
     let held = |world: &World| {
         let gated = &world.resource::<Gated>().0;
         gated.iter().any(|(tool, _)| tool == "touch")
@@ -588,14 +569,12 @@ fn an_exit_stops_the_running_turn_and_a_restart_carries_nothing_on() {
     let store = held_at_exit();
     // As the user's stop does: neither call ran, the request is halted and
     // the turn's record says why it stopped.
-    let saved = rig_memory::Session::read(&store).ok();
-    let conversation = saved
-        .and_then(|session| session.agents.into_iter().next())
-        .map(|agent| agent.conversation);
-    assert!(conversation.is_some());
-    let Some(conversation) = conversation else {
-        return;
-    };
+    let conversation = need!(
+        rig_memory::Session::read(&store)
+            .ok()
+            .and_then(|session| session.agents.into_iter().next())
+            .map(|agent| agent.conversation)
+    );
     let said = serde_json::to_string(conversation.messages()).unwrap_or_default();
     assert_eq!(said.matches("Not run: the run ended.").count(), 2, "{said}");
     assert_eq!(conversation.halted(), Some(Halt::Stopped));
@@ -609,22 +588,15 @@ fn an_exit_stops_the_running_turn_and_a_restart_carries_nothing_on() {
     );
     // The restart starts nothing; the next message reaches the model after
     // the note that the request was stopped.
-    let model = Model::from_stream_turns([vec![
-        MockStreamEvent::text("done"),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = done_model();
     let mut app = tools_app(&store, &model, |_| {});
     for _ in 0..5 {
         app.update();
     }
     assert!(app.world().resource::<Gated>().0.is_empty());
     assert_eq!(model.request_count(), 0);
-    if let Some(agent) = first_agent(&mut app) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "what now?", DeliveryMode::Steer));
-    }
-    let ended = |world: &World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended));
+    deliver_text(&mut app, "what now?");
+    assert_ended(&mut app);
     let sent = serde_json::to_string(&model.requests()).unwrap_or_default();
     assert!(sent.contains(STOPPED), "{sent}");
 }
@@ -642,13 +614,9 @@ fn a_turn_a_plugin_carries_on_outlives_an_exit_and_is_gated_again() {
         app.add_systems(AgentPass, carry_on.in_set(Stage::Gate));
     };
     let store = held_at_exit_with(with_carry_on);
-    let model = Model::from_stream_turns([vec![
-        MockStreamEvent::text("done"),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = done_model();
     let mut app = tools_app(&store, &model, with_carry_on);
-    let ended = |world: &World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended));
+    assert_ended(&mut app);
     // The held change never started, so it is restored work every gate
     // sees again, as is the read-only call; both run, and the turn goes on.
     let gated = app.world().resource::<Gated>().0.clone();
@@ -664,55 +632,14 @@ fn a_turn_a_plugin_carries_on_outlives_an_exit_and_is_gated_again() {
     assert_eq!(model.request_count(), 1);
 }
 
-/// A model that streams the start of an answer, then never finishes.
-struct Halfway;
-
-impl Serve for Halfway {
-    fn descriptor(&self) -> HandlerDescriptor {
-        HandlerDescriptor {
-            key: HandlerKey::from("halfway"),
-            family: FamilyDescriptor::Custom {
-                kind: "test:halfway".into(),
-            },
-            layers: Vec::new(),
-        }
-    }
-
-    async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
-        let text = Relayed::Item(Item::Event(StreamEvent::Text {
-            part: Part::new(0),
-            text: "The answer is".to_owned(),
-        }));
-        let stalls = futures::stream::iter([Ok(text)]).chain(futures::stream::pending());
-        Reply::Stream(Box::pin(stalls))
-    }
-}
-
 #[test]
 fn an_exit_mid_reply_keeps_what_streamed_and_the_restart_writes_no_new_reply() {
     let store = MemoryStore::default();
-    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let mut app = tools_app(&store, &model, |_| {});
-    let Some(agent) = first_agent(&mut app) else {
-        return;
-    };
-    let world = app.world_mut();
-    if let Some(mut connection) = world.get_mut::<Connection>(agent) {
-        connection.handler = Handler(ErasedHandler::new(Halfway));
-    }
-    world.trigger(Deliver::new(agent, "explain", DeliveryMode::Steer));
-    let streamed = |world: &World| {
-        let mut partials = world.iter_entities().filter_map(|it| it.get::<Partial>());
-        partials.any(|partial| !partial.text.is_empty())
-    };
-    assert!(run_until(&mut app, streamed));
+    let (mut app, _) = need!(start_halfway(&store));
     app.world_mut().write_message(AppExit::Success);
     app.update();
     drop(app);
-    let model = Model::from_stream_turns([vec![
-        MockStreamEvent::text("done"),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = done_model();
     let mut app = tools_app(&store, &model, |_| {});
     for _ in 0..5 {
         app.update();
@@ -720,20 +647,16 @@ fn an_exit_mid_reply_keeps_what_streamed_and_the_restart_writes_no_new_reply() {
     let said = said(&mut app);
     assert!(said.contains("The answer is"), "{said}");
     assert_eq!(model.request_count(), 0);
-    let agent = first_agent(&mut app);
-    let conversation = agent.and_then(|agent| app.world().get::<Conversation>(agent));
+    let conversation =
+        first_agent(&mut app).and_then(|agent| app.world().get::<Conversation>(agent));
     assert_eq!(
         conversation.and_then(|conversation| conversation.halted()),
         Some(Halt::Stopped)
     );
     // The next message is the next request: the model reads what it had
     // written, that it was stopped, then the message.
-    if let Some(agent) = agent {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "go on", DeliveryMode::Steer));
-    }
-    let ended = |world: &World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended));
+    deliver_text(&mut app, "go on");
+    assert_ended(&mut app);
     let sent = serde_json::to_string(&model.requests()).unwrap_or_default();
     let order = ["The answer is", STOPPED, "go on"].map(|text| sent.find(text));
     assert!(
@@ -749,29 +672,15 @@ fn an_exit_mid_reply_keeps_what_streamed_and_the_restart_writes_no_new_reply() {
 /// once.
 #[test]
 fn no_changing_call_starts_once_the_session_cannot_be_saved() {
-    let call = |id: &str, tool: &str| MockStreamEvent::tool_call(id, tool, serde_json::json!({}));
-    let model = Model::from_stream_turns([
-        vec![
-            call("t1", "touch"),
-            call("l1", "look"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ],
-        vec![
-            MockStreamEvent::text("done"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ],
-    ]);
+    let model =
+        Model::from_stream_turns([tool_turn(&[("t1", "touch"), ("l1", "look")]), done_turn()]);
     let mut app = tools_app(&Full, &model, |app| {
         // The log reports its failure at the end of the frame.
         app.init_resource::<Errors>()
             .add_systems(crate::Persist, note_errors.after(crate::WriteLogs));
     });
-    if let Some(agent) = first_agent(&mut app) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    }
-    let ended = |world: &World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended));
+    deliver_go(&mut app);
+    assert_ended(&mut app);
     let said = said(&mut app);
     let refused = "Not run: the session can no longer be saved (";
     assert!(
@@ -798,82 +707,33 @@ fn note_errors(mut notices: MessageReader<Notice>, mut errors: ResMut<Errors>) {
 
 /// May change anything, and never answers.
 struct Wait;
-
-impl Tool for Wait {
-    const NAME: &'static str = "wait";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Waits.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    async fn call(
-        &self,
-        _: &mut ToolContext,
-        _: serde_json::Value,
-    ) -> Result<String, ToolExecutionError> {
-        std::future::pending::<()>().await;
-        Ok(String::new())
-    }
-}
+test_tool!(Wait, name = "wait", desc = "Waits.", call(self, _, _) => {
+    std::future::pending::<()>().await;
+    Ok(String::new())
+});
 
 /// Only reads, and never answers.
 struct Peek;
-
-impl Tool for Peek {
-    const NAME: &'static str = "peek";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Peeks.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    fn footprint(&self, _: &serde_json::Value) -> Touches {
-        Touches::Reads(Scope::Anything)
-    }
-
-    async fn call(
-        &self,
-        _: &mut ToolContext,
-        _: serde_json::Value,
-    ) -> Result<String, ToolExecutionError> {
+test_tool!(
+    Peek,
+    name = "peek",
+    desc = "Peeks.",
+    footprint(self, _) => Touches::Reads(Scope::Anything),
+    call(self, _, _) => {
         std::future::pending::<()>().await;
         Ok(String::new())
     }
-}
+);
 
 #[test]
 fn a_read_a_crash_cut_short_is_answered_as_one_that_only_read() {
     let store = MemoryStore::default();
-    let call = MockStreamEvent::tool_call("p1", "peek", serde_json::json!({}));
-    let model = Model::from_stream_turns([vec![
-        call,
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = Model::from_stream_turns([tool_turn(&[("p1", "peek")])]);
     let mut app = tools_app(&store, &model, |app| {
         app.add_tool(Peek);
     });
-    if let Some(agent) = first_agent(&mut app) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    }
-    let peeking = |world: &World| {
-        let mut started = world.iter_entities().filter(|it| it.contains::<Started>());
-        started.any(|it| it.contains::<ToolRequest>())
-    };
-    assert!(run_until(&mut app, peeking));
+    deliver_go(&mut app);
+    assert!(run_until(&mut app, |world| started_tool_calls(world) > 0));
     // A crash: nothing more is written, and a read's start is not marked.
     drop(app);
     let (_, said, _) = restart_after(store, |app| {
@@ -887,19 +747,11 @@ fn a_read_a_crash_cut_short_is_answered_as_one_that_only_read() {
 /// then `wait`, that crashed while `wait` ran, `first` settled.
 fn crashed_mid_reply(first: &str) -> MemoryStore {
     let store = MemoryStore::default();
-    let call = |id: &str, tool: &str| MockStreamEvent::tool_call(id, tool, serde_json::json!({}));
-    let model = Model::from_stream_turns([vec![
-        call("t1", first),
-        call("w1", "wait"),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = Model::from_stream_turns([tool_turn(&[("t1", first), ("w1", "wait")])]);
     let mut app = tools_app(&store, &model, |app| {
         app.add_tool(Wait);
     });
-    if let Some(agent) = first_agent(&mut app) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    }
+    deliver_go(&mut app);
     let waiting = |world: &World| {
         let started = world
             .iter_entities()
@@ -930,10 +782,7 @@ fn restart_after(
     store: MemoryStore,
     configure: impl FnOnce(&mut App),
 ) -> (App, String, MemoryStore) {
-    let model = Model::from_stream_turns([vec![
-        MockStreamEvent::text("done"),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = done_model();
     let mut app = tools_app(&store, &model, |app| {
         app.add_tool(Wait).init_resource::<Decided>().add_observer(
             |settled: On<Add<Settled>>,
@@ -947,8 +796,7 @@ fn restart_after(
         );
         configure(app);
     });
-    let ended = |world: &World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended));
+    assert_ended(&mut app);
     let said = said(&mut app);
     // Every mark goes with the results.
     let marks = aside_kinds(&mut app);
@@ -1159,13 +1007,12 @@ fn a_call_a_plugin_lets_run_again_is_gated_first() {
 #[test]
 fn a_restored_turn_a_gate_stops_starts_nothing() {
     let store = crashed_mid_reply("touch");
-    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = empty_model();
     let mut app = tools_app(&store, &model, |app| {
         app.add_tool(Wait)
             .add_systems(AgentPass, stay_idle.in_set(Stage::Gate));
     });
-    let ended = |world: &World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended));
+    assert_ended(&mut app);
     let stopped = matches!(app.world().resource::<Ended>().0.as_slice(),
         [TurnOutcome::Stopped(stop)]
             if matches!(stop.cause(), StopCause::Plugin { why, .. } if why == "restart"));
@@ -1275,10 +1122,7 @@ fn ask(
 #[test]
 fn a_call_a_crash_interrupted_waits_while_a_plugin_holds_it() {
     let store = crashed_mid_reply("touch");
-    let model = Model::from_stream_turns([vec![
-        MockStreamEvent::text("done"),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = done_model();
     let mut app = tools_app(&store, &model, |app| {
         app.add_tool(Wait)
             .init_resource::<Asking>()
@@ -1302,8 +1146,7 @@ fn a_call_a_crash_interrupted_waits_while_a_plugin_holds_it() {
     for hold in holds {
         world.despawn(hold);
     }
-    let ended = |world: &World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended));
+    assert_ended(&mut app);
     let said = said(&mut app);
     assert!(
         said.contains("touched") && said.contains(&interrupted()),
@@ -1342,21 +1185,10 @@ fn note_interrupted_kind(
 #[test]
 fn a_calls_facts_are_saved_with_its_result() {
     let store = MemoryStore::default();
-    let call = MockStreamEvent::tool_call("l1", "look", serde_json::json!({}));
-    let model = Model::from_stream_turns([
-        vec![call, MockStreamEvent::final_response_with_default_usage()],
-        vec![
-            MockStreamEvent::text("done"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ],
-    ]);
+    let model = Model::from_stream_turns([tool_turn(&[("l1", "look")]), done_turn()]);
     let mut app = tools_app(&store, &model, |_| {});
-    if let Some(agent) = first_agent(&mut app) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    }
-    let ended = |world: &World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended));
+    deliver_go(&mut app);
+    assert_ended(&mut app);
     app.update();
     assert_eq!(saved_exit(&store, "l1"), Some(ExitStatus::Exited(7)));
 }
@@ -1409,7 +1241,7 @@ fn answer_twice(
 #[test]
 fn each_call_sharing_an_id_keeps_its_own_result_across_a_crash() {
     let store = MemoryStore::default();
-    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = empty_model();
     let mut app = tools_app(&store, &model, |app| {
         app.add_tool(Peek);
         let asked = [
@@ -1418,21 +1250,11 @@ fn each_call_sharing_an_id_keeps_its_own_result_across_a_crash() {
         ];
         app.add_systems(AgentPass, answer_twice(asked).in_set(Stage::Gate));
     });
-    if let Some(agent) = first_agent(&mut app) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    }
+    deliver_go(&mut app);
     // The second call settled, and the session saved it, while the first
     // still runs.
     let saved = store.clone();
-    let settled = move |_: &World| {
-        let session = rig_memory::Session::read(&saved);
-        let agents = session.map(|session| session.agents).unwrap_or_default();
-        let asides = agents.iter().flat_map(|agent| agent.conversation.asides());
-        let mut states = asides.map(|(_, aside)| aside.value.get("state").cloned());
-        states.any(|state| state == Some(Value::from("settled")))
-    };
-    assert!(run_until(&mut app, settled));
+    assert!(run_until(&mut app, move |_| has_settled_aside(&saved)));
     // A crash: nothing more is written.
     drop(app);
     let (_, said, store) = restart_after(store, |app| {
@@ -1519,32 +1341,17 @@ fn the_last_of_a_chain_of_successors_keeps_its_result_across_a_crash() {
 
 fn successor_keeps_its_result_across_a_crash(chained: bool) {
     let store = MemoryStore::default();
-    let call = |id: &str, tool: &str| MockStreamEvent::tool_call(id, tool, serde_json::json!({}));
-    let model = Model::from_stream_turns([vec![
-        call("l1", "look"),
-        call("p1", "peek"),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = Model::from_stream_turns([tool_turn(&[("l1", "look"), ("p1", "peek")])]);
     let mut app = tools_app(&store, &model, |app| {
         app.add_tool(Peek)
             .insert_resource(Chained(chained))
             .add_systems(AgentPass, replace_looks.in_set(Stage::Gate));
     });
-    if let Some(agent) = first_agent(&mut app) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    }
+    deliver_go(&mut app);
     // The successor settled, and the session saved its result, while
     // `peek` still runs.
     let saved = store.clone();
-    let settled = move |_: &World| {
-        let session = rig_memory::Session::read(&saved);
-        let agents = session.map(|session| session.agents).unwrap_or_default();
-        let asides = agents.iter().flat_map(|agent| agent.conversation.asides());
-        let mut states = asides.map(|(_, aside)| aside.value.get("state").cloned());
-        states.any(|state| state == Some(Value::from("settled")))
-    };
-    let kept = run_until(&mut app, settled);
+    let kept = run_until(&mut app, move |_| has_settled_aside(&saved));
     // A crash: nothing more is written.
     drop(app);
     let (app, said, store) = restart_after(store, |app| {
@@ -1559,56 +1366,33 @@ fn successor_keeps_its_result_across_a_crash(chained: bool) {
 
 /// Changes the one file its call names, and never answers.
 struct Edit;
-
-impl Tool for Edit {
-    const NAME: &'static str = "edit";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Edits.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    fn footprint(&self, args: &serde_json::Value) -> Touches {
+test_tool!(
+    Edit,
+    name = "edit",
+    desc = "Edits.",
+    footprint(self, args) => {
         let path = args.get("path").and_then(Value::as_str).unwrap_or("/work");
         Touches::Writes(Scope::Paths(vec![path.into()]))
-    }
-
-    async fn call(
-        &self,
-        _: &mut ToolContext,
-        _: serde_json::Value,
-    ) -> Result<String, ToolExecutionError> {
+    },
+    call(self, _, _) => {
         std::future::pending::<()>().await;
         Ok(String::new())
     }
-}
+);
 
 #[test]
 fn each_write_sharing_an_id_that_a_crash_cut_short_is_answered_as_interrupted() {
     let store = MemoryStore::default();
-    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = empty_model();
     let edit = |path: &str| ("edit", serde_json::json!({ "path": path }));
     let mut app = tools_app(&store, &model, |app| {
         let asked = [edit("/work/a.rs"), edit("/work/b.rs")];
         app.add_tool(Edit)
             .add_systems(AgentPass, answer_twice(asked).in_set(Stage::Gate));
     });
-    if let Some(agent) = first_agent(&mut app) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    }
+    deliver_go(&mut app);
     // Both started, each marked so first, and neither finished.
-    let editing = |world: &World| {
-        let started = world.iter_entities().filter(|it| it.contains::<Started>());
-        started.filter(|it| it.contains::<ToolRequest>()).count() == 2
-    };
-    assert!(run_until(&mut app, editing));
+    assert!(run_until(&mut app, |world| started_tool_calls(world) == 2));
     // A crash: nothing more is written.
     drop(app);
     let (_, said, _) = restart_after(store, |app| {
@@ -1624,9 +1408,7 @@ fn a_shared_writer_waits_for_every_turn_even_through_detached_replacements() {
     use rig_core::effect::EffectId;
 
     let mut world = World::new();
-    let name = ToolName::new("touch");
-    assert!(name.is_ok());
-    let Ok(name) = name else { return };
+    let name = need_ok!(ToolName::new("touch"));
     let request = |id: &str| ToolRequest {
         call: ToolCall::from_wire(id, ToolFunction::new(name.clone(), serde_json::json!({}))),
     };
@@ -1701,33 +1483,23 @@ fn a_writer_linked_in_gate_waits_while_an_earlier_read_is_held() {
         }
     }
 
-    let model = Model::from_stream_turns([vec![
-        MockStreamEvent::tool_call("first", "look", serde_json::json!({})),
-        MockStreamEvent::tool_call("second", "peek", serde_json::json!({})),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = Model::from_stream_turns([tool_turn(&[("first", "look"), ("second", "peek")])]);
     let mut app = tools_app(&MemoryStore::default(), &model, |app| {
         app.add_tool(Peek)
             .add_tool(Wait)
             .init_resource::<ReadHolds>()
             .add_systems(AgentPass, link.in_set(Stage::Gate));
     });
-    let agent = first_agent(&mut app);
-    assert!(agent.is_some());
-    let Some(agent) = agent else { return };
+    let agent = need!(first_agent(&mut app));
     app.world_mut()
         .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
     let held = |world: &World| world.resource::<ReadHolds>().0.is_some();
     assert!(run_until(&mut app, held));
-    let Some((first, second)) = app.world().resource::<ReadHolds>().0 else {
-        return;
-    };
+    let (first, second) = need!(app.world().resource::<ReadHolds>().0);
 
     // Both calls are eligible when Gate opens. The new link must block
     // the writer before Start in the same pass.
-    let name = ToolName::new("wait");
-    assert!(name.is_ok());
-    let Ok(name) = name else { return };
+    let name = need_ok!(ToolName::new("wait"));
     let call = ToolCall::from_wire("writer", ToolFunction::new(name, serde_json::json!({})));
     let writer = app
         .world_mut()
@@ -1747,22 +1519,26 @@ fn a_writer_linked_in_gate_waits_while_an_earlier_read_is_held() {
 struct ReleasedCall(Entity);
 
 fn two_reads(configure: impl FnOnce(&mut App)) -> App {
-    let model = Model::from_stream_turns([vec![
-        MockStreamEvent::tool_call("first", "look", serde_json::json!({})),
-        MockStreamEvent::tool_call("second", "peek", serde_json::json!({})),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = Model::from_stream_turns([tool_turn(&[("first", "look"), ("second", "peek")])]);
     let mut app = tools_app(&MemoryStore::default(), &model, |app| {
         app.add_tool(Peek).add_tool(Wait);
         configure(app);
     });
-    if let Some(agent) = first_agent(&mut app) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    }
-    let released = World::contains_resource::<ReleasedCall>;
-    assert!(run_until(&mut app, released));
+    deliver_go(&mut app);
+    assert!(run_until(
+        &mut app,
+        World::contains_resource::<ReleasedCall>
+    ));
     app
+}
+
+fn assert_released_peek_gated(mut app: App) {
+    let peek = app.world().resource::<ReleasedCall>().0;
+    assert!(run_until(&mut app, |world| world
+        .get::<Started>(peek)
+        .is_some()));
+    let gated = &app.world().resource::<Gated>().0;
+    assert!(gated.iter().any(|(name, _)| name == "peek"), "{gated:?}");
 }
 
 #[test]
@@ -1788,15 +1564,10 @@ fn an_unlinked_call_reaches_gate_before_it_starts() {
         }
     }
 
-    let mut app = two_reads(|app| {
+    assert_released_peek_gated(two_reads(|app| {
         app.add_systems(AgentPass, combine.in_set(PrepareSystems::Edit))
             .add_systems(AgentPass, unlink.in_set(GateSystems::After));
-    });
-    let peek = app.world().resource::<ReleasedCall>().0;
-    let started = |world: &World| world.get::<Started>(peek).is_some();
-    assert!(run_until(&mut app, started));
-    let gated = &app.world().resource::<Gated>().0;
-    assert!(gated.iter().any(|(name, _)| name == "peek"), "{gated:?}");
+    }));
 }
 
 #[test]
@@ -1866,15 +1637,10 @@ fn releasing_a_plugin_wait_after_gate_is_not_an_approval() {
         }
     }
 
-    let mut app = two_reads(|app| {
+    assert_released_peek_gated(two_reads(|app| {
         app.add_systems(AgentPass, hide.in_set(PrepareSystems::Edit))
             .add_systems(AgentPass, release.in_set(GateSystems::After));
-    });
-    let peek = app.world().resource::<ReleasedCall>().0;
-    let started = |world: &World| world.get::<Started>(peek).is_some();
-    assert!(run_until(&mut app, started));
-    let gated = &app.world().resource::<Gated>().0;
-    assert!(gated.iter().any(|(name, _)| name == "peek"), "{gated:?}");
+    }));
 }
 
 #[test]
@@ -1903,20 +1669,13 @@ fn a_failed_turn_retires_its_detached_writer_before_ending() {
     }
 
     // The missing tool fails the turn before the replacement is admitted.
-    let model = Model::from_stream_turns([vec![
-        MockStreamEvent::tool_call("first", "missing", serde_json::json!({})),
-        MockStreamEvent::tool_call("second", "look", serde_json::json!({})),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = Model::from_stream_turns([tool_turn(&[("first", "missing"), ("second", "look")])]);
     let mut app = tools_app(&MemoryStore::default(), &model, |app| {
         app.add_tool(Wait)
             .insert_resource(UnavailableCalls(std::num::NonZeroU32::MIN))
             .add_systems(AgentPass, replace.in_set(PrepareSystems::Edit));
     });
-    if let Some(agent) = first_agent(&mut app) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    }
+    deliver_go(&mut app);
     assert!(run_until(&mut app, |world| matches!(
         world.resource::<Ended>().0.as_slice(),
         [TurnOutcome::Failed(_)]
@@ -1931,12 +1690,7 @@ fn check_writer_restart(asked: &[(&str, &str)], resume: bool, configure: impl Fn
     use crate::stage::Admitted;
     use crate::tools::{InReply, ToolCalled, ToolOptions};
 
-    let mut events: Vec<_> = asked
-        .iter()
-        .map(|&(id, name)| MockStreamEvent::tool_call(id, name, serde_json::json!({})))
-        .collect();
-    events.push(MockStreamEvent::final_response_with_default_usage());
-    let model = Model::from_stream_turns([events]);
+    let model = Model::from_stream_turns([tool_turn(asked)]);
     let cut = MemoryStore::default();
     let snapshot = cut.clone();
     let write = move |called: On<ToolCalled<Value>>, store: Res<SessionStore>| {
@@ -1953,10 +1707,7 @@ fn check_writer_restart(asked: &[(&str, &str)], resume: bool, configure: impl Fn
             .add_open_tool("wait", "Write and wait.", options, write);
         configure(app);
     });
-    if let Some(agent) = first_agent(&mut live) {
-        live.world_mut()
-            .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    }
+    deliver_go(&mut live);
     let invoked = |_: &World| cut.logs().is_ok_and(|logs| !logs.is_empty());
     assert!(run_until(&mut live, invoked));
     drop(live);
@@ -2057,11 +1808,7 @@ fn keep_unsent(unsent: Query<Entity, Added<Unsent>>, mut commands: Commands) {
 /// `stopped`, after the user stopped it and a plugin kept the message.
 fn pending_at_exit(stopped: bool) -> MemoryStore {
     let store = MemoryStore::default();
-    let call = |id: &str, tool: &str| MockStreamEvent::tool_call(id, tool, serde_json::json!({}));
-    let model = Model::from_stream_turns([vec![
-        call("t1", "touch"),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = Model::from_stream_turns([tool_turn(&[("t1", "touch")])]);
     let mut app = tools_app(&store, &model, |app| {
         app.add_systems(AgentPass, (hold_touches, keep_unsent).in_set(Stage::Gate));
     });
@@ -2101,47 +1848,40 @@ struct RecalledTexts(Vec<String>);
 #[test]
 fn a_message_kept_in_the_inbox_at_exit_comes_back_to_the_user_after_a_restart() {
     for stopped in [false, true] {
-        let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-        let mut app = recalling_app(&pending_at_exit(stopped), &model);
-        let recalled = |world: &World| !world.resource::<RecalledTexts>().0.is_empty();
-        assert!(run_until(&mut app, recalled));
-        assert_eq!(app.world().resource::<RecalledTexts>().0, ["also the docs"]);
+        let model = empty_model();
+        let mut app = assert_recalled(&pending_at_exit(stopped), &model, &["also the docs"]);
         assert!(!said(&mut app).contains("also the docs"));
         assert!(!aside_kinds(&mut app).iter().any(|kind| kind == "rig.inbox"));
         assert_eq!(model.request_count(), 0);
     }
 }
 
-/// [`tools_app`] on `store`, noting each [`Recalled`] text.
-fn recalling_app(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> App {
-    tools_app(store, model, |app| {
+/// [`tools_app`] on `store`, waiting for [`Recalled`] texts and asserting they match `expected`.
+fn assert_recalled(
+    store: &MemoryStore,
+    model: &Model<MockScript, MockRuntime>,
+    expected: &[&str],
+) -> App {
+    let mut app = tools_app(store, model, |app| {
         app.init_resource::<RecalledTexts>().add_systems(
             Last,
             |mut read: MessageReader<Recalled>, mut texts: ResMut<RecalledTexts>| {
                 texts.0.extend(read.read().map(|it| it.text.clone()));
             },
         );
-    })
+    });
+    assert!(run_until(&mut app, |world| !world
+        .resource::<RecalledTexts>()
+        .0
+        .is_empty()));
+    assert_eq!(app.world().resource::<RecalledTexts>().0, expected);
+    app
 }
 
 #[test]
 fn a_message_waiting_for_a_model_call_a_crash_cut_comes_back_to_the_user() {
     let store = MemoryStore::default();
-    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let mut app = tools_app(&store, &model, |_| {});
-    let Some(agent) = first_agent(&mut app) else {
-        return;
-    };
-    let world = app.world_mut();
-    if let Some(mut connection) = world.get_mut::<Connection>(agent) {
-        connection.handler = Handler(ErasedHandler::new(Halfway));
-    }
-    world.trigger(Deliver::new(agent, "explain", DeliveryMode::Steer));
-    let streamed = |world: &World| {
-        let mut partials = world.iter_entities().filter_map(|it| it.get::<Partial>());
-        partials.any(|partial| !partial.text.is_empty())
-    };
-    assert!(run_until(&mut app, streamed));
+    let (mut app, agent) = need!(start_halfway(&store));
     let steer = Incoming::new("also the docs", DeliveryMode::Steer);
     let message = app.world_mut().spawn((steer, ForAgent(agent))).id();
     assert!(run_until(&mut app, |world| {
@@ -2149,10 +1889,8 @@ fn a_message_waiting_for_a_model_call_a_crash_cut_comes_back_to_the_user() {
     }));
     // A crash: nothing more is written.
     drop(app);
-    let mut app = recalling_app(&store, &model);
-    let recalled = |world: &World| !world.resource::<RecalledTexts>().0.is_empty();
-    assert!(run_until(&mut app, recalled));
-    assert_eq!(app.world().resource::<RecalledTexts>().0, ["also the docs"]);
+    let model = empty_model();
+    let mut app = assert_recalled(&store, &model, &["also the docs"]);
     assert!(!said(&mut app).contains("also the docs"));
     assert_eq!(model.request_count(), 0);
 }
@@ -2171,11 +1909,8 @@ fn a_message_sent_as_the_exit_stops_a_turn_is_kept_for_the_restart() {
     let store = held_at_exit_with(|app| {
         app.add_observer(report);
     });
-    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let mut app = recalling_app(&store, &model);
-    let recalled = |world: &World| !world.resource::<RecalledTexts>().0.is_empty();
-    assert!(run_until(&mut app, recalled));
-    assert_eq!(app.world().resource::<RecalledTexts>().0, ["the report"]);
+    let model = empty_model();
+    let _ = assert_recalled(&store, &model, &["the report"]);
 }
 
 /// A plugin's label on a message.
@@ -2214,9 +1949,7 @@ fn a_saved_value_that_no_longer_reads_is_skipped_and_replaced_at_the_next_save()
     let mut app = app(&store);
     let agent = first_agent(&mut app);
     assert!(agent.is_some_and(|agent| app.world().get::<Labelled>(agent).is_none()));
-    let notices = app.world().resource::<Messages<Notice>>();
-    let mut cursor = notices.get_cursor();
-    let texts: Vec<_> = cursor.read(notices).map(|notice| &notice.text).collect();
+    let texts = notice_texts(&app);
     let skipped = texts.iter().filter(|text| {
         text.starts_with(&format!("Skipped saved component `{path}`"))
             && text.ends_with("its next save replaces it.")
@@ -2246,9 +1979,7 @@ fn a_saved_value_no_plugin_saves_is_kept_without_a_notice() {
     let key = "gone_plugin::Shown";
     let store = session_holding(key, serde_json::json!("seven"));
     let mut app = app(&store);
-    let notices = app.world().resource::<Messages<Notice>>();
-    let mut cursor = notices.get_cursor();
-    let texts: Vec<_> = cursor.read(notices).map(|notice| &notice.text).collect();
+    let texts = notice_texts(&app);
     assert!(texts.iter().all(|text| !text.contains(key)), "{texts:?}");
     if let Some(agent) = first_agent(&mut app) {
         app.world_mut()
@@ -2286,14 +2017,10 @@ fn a_value_saved_under_its_key_survives_a_rename_of_its_type() {
             (Some(path), Some("goals.goal"))
         );
     };
-    let mut first = App::new();
-    first
-        .set_error_handler(bevy_ecs::error::warn)
-        .add_plugins((AgentPlugin, SessionLogPlugin))
-        .insert_resource(SessionStore::new(store.clone()));
-    keyed(&mut first, Goal::type_path());
-    first.finish();
-    first.update();
+    let mut first = session_app_with(&store, |app| {
+        app.set_error_handler(bevy_ecs::error::warn);
+        keyed(app, Goal::type_path());
+    });
     first
         .world_mut()
         .insert_resource(Goal("ship it".to_owned()));
@@ -2306,14 +2033,10 @@ fn a_value_saved_under_its_key_survives_a_rename_of_its_type() {
     let goal = session.value::<String>("goals.goal");
     assert_eq!(goal.and_then(Result::ok).as_deref(), Some("ship it"));
 
-    let mut second = App::new();
-    second
-        .set_error_handler(bevy_ecs::error::warn)
-        .add_plugins((AgentPlugin, SessionLogPlugin))
-        .insert_resource(SessionStore::new(store.clone()));
-    keyed(&mut second, RenamedGoal::type_path());
-    second.finish();
-    second.update();
+    let second = session_app_with(&store, |app| {
+        app.set_error_handler(bevy_ecs::error::warn);
+        keyed(app, RenamedGoal::type_path());
+    });
     let goal = second.world().get_resource::<RenamedGoal>().cloned();
     assert_eq!(goal, Some(RenamedGoal("ship it".to_owned())));
 }
@@ -2325,23 +2048,27 @@ fn interrupted() -> String {
     format!("Stopped: {restarted}. It may have partly run; check before running it again.")
 }
 
+fn save_compactions(store: &MemoryStore, count: u32) -> Option<App> {
+    let mut first = app(store);
+    let agent = first_agent(&mut first)?;
+    say(&mut first, agent, Message::user("hello"));
+    first.world_mut().insert_resource(Compactions(count));
+    first.update();
+    Some(first)
+}
+
+fn compactions_of(app: &App) -> Option<u32> {
+    app.world().get_resource::<Compactions>().map(|c| c.0)
+}
+
 #[test]
 fn a_removed_saved_resource_stays_removed_after_a_restart() {
     let store = MemoryStore::default();
-    let mut first = app(&store);
-    let agent = first_agent(&mut first);
-    assert!(agent.is_some());
-    let Some(agent) = agent else { return };
-    say(&mut first, agent, Message::user("hello"));
-    first.world_mut().insert_resource(Compactions(3));
-    first.update();
+    let mut first = need!(save_compactions(&store, 3));
     first.world_mut().remove_resource::<Compactions>();
     first.update();
     drop(first);
-
-    let second = app(&store);
-    let compactions = second.world().get_resource::<Compactions>();
-    assert_eq!(compactions.map(|count| count.0), None);
+    assert_eq!(compactions_of(&app(&store)), None);
 }
 
 /// Once the session can no longer be saved, a plugin's own effect whose
@@ -2351,9 +2078,7 @@ fn a_removed_saved_resource_stays_removed_after_a_restart() {
 #[test]
 fn no_changing_plugin_effect_starts_once_the_session_cannot_be_saved() {
     let mut app = app(&Full);
-    let agent = first_agent(&mut app);
-    assert!(agent.is_some());
-    let Some(agent) = agent else { return };
+    let agent = need!(first_agent(&mut app));
     say(&mut app, agent, Message::user("hello"));
     app.update();
     assert!(app.world().resource::<SessionLog>().failure().is_some());
@@ -2388,23 +2113,12 @@ fn no_changing_plugin_effect_starts_once_the_session_cannot_be_saved() {
 #[test]
 fn a_saved_resource_removed_after_a_restart_stays_removed_after_the_next() {
     let store = MemoryStore::default();
-    let mut first = app(&store);
-    let agent = first_agent(&mut first);
-    assert!(agent.is_some());
-    let Some(agent) = agent else { return };
-    say(&mut first, agent, Message::user("hello"));
-    first.world_mut().insert_resource(Compactions(3));
-    first.update();
-    drop(first);
+    drop(need!(save_compactions(&store, 3)));
 
     let mut second = app(&store);
-    let restored = second.world().get_resource::<Compactions>();
-    assert_eq!(restored.map(|count| count.0), Some(3));
+    assert_eq!(compactions_of(&second), Some(3));
     second.world_mut().remove_resource::<Compactions>();
     second.update();
     drop(second);
-
-    let third = app(&store);
-    let compactions = third.world().get_resource::<Compactions>();
-    assert_eq!(compactions.map(|count| count.0), None);
+    assert_eq!(compactions_of(&app(&store)), None);
 }

@@ -84,4 +84,6 @@ fn quit(In(_): In<NoArgs>, mut commands: Commands) {
 }
 
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;

@@ -17,8 +17,7 @@ fn a_shared_stop_cascades_once_but_cannot_overtake_an_answer_in_flight() {
                 (second, first)
             };
             if diamond {
-                let ask = json!({"agent": session.short(c), "text": "Check."});
-                assert!(session.call(b, MESSAGE, "bc", ask).contains("Sent"));
+                assert!(session.msg(b, c, "bc", "Check.").contains("Sent"));
             } else {
                 // Keep B's answer on its way to A until A may run again.
                 let gate = move |reports: Query<
@@ -69,11 +68,7 @@ fn a_shared_stop_cascades_once_but_cannot_overtake_an_answer_in_flight() {
                 assert_eq!(reports, [("a", DeliveryMode::Steer, "Waiting.")]);
             }
             for agent in [session.parent, a, b] {
-                let open = session.app.world().get::<Awaiting>(agent);
-                assert!(
-                    open.is_none_or(|ledger| ledger.0.is_empty()),
-                    "{order:?} {agent:?} {open:?}"
-                );
+                assert_eq!(session.awaiting_len(agent), 0, "{order:?} {agent:?}");
             }
         }
     }
@@ -193,8 +188,11 @@ fn taking_two_reports_releases_the_wait_in_either_order() {
             session.advance();
             take_held_reports(&mut session, asker, worker);
             for request in ["first", "second"] {
-                let args = json!({"agent": session.short(worker), "text": "Check."});
-                assert!(session.call(asker, MESSAGE, request, args).contains("Sent"));
+                assert!(
+                    session
+                        .msg(asker, worker, request, "Check.")
+                        .contains("Sent")
+                );
                 session.answer(worker);
                 session.app.world_mut().resource_mut::<AnswerInPlace>().0 = None;
             }
@@ -237,11 +235,10 @@ fn taking_the_only_message_rechecks_a_wait_for_a_newer_report() {
         let worker = session.task("worker");
         session.advance();
         take_held_reports(&mut session, asker, worker);
-        let args = json!({"agent": session.short(worker), "text": "Check."});
-        session.call(asker, MESSAGE, "first", args.clone());
+        session.msg(asker, worker, "first", "Check.");
         session.answer(worker);
         session.app.world_mut().resource_mut::<AnswerInPlace>().0 = None;
-        session.call(asker, MESSAGE, "second", args);
+        session.msg(asker, worker, "second", "Check.");
         session.advance();
         if reciprocal {
             session.wait(worker, asker);
@@ -275,10 +272,6 @@ fn taking_an_older_report_does_not_end_an_unrelated_wait_on_a_new_turn() {
     session.advance();
     let world = session.app.world();
     assert!(world.get::<ActiveTurn>(worker).is_some());
-    assert!(
-        world
-            .get::<Awaiting>(parent)
-            .is_some_and(|a| a.0.len() == 1)
-    );
-    assert!(world.get::<Awaits>(wait).is_some());
+    assert_eq!(session.awaiting_len(parent), 1);
+    assert!(session.app.world().get::<Awaits>(wait).is_some());
 }

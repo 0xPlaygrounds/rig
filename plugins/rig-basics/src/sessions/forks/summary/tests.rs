@@ -1,4 +1,14 @@
 use super::*;
+use crate::test_support::need;
+
+fn summary_app(connection: Connection) -> (App, std::sync::mpsc::Receiver<()>, Entity) {
+    let (mut app, wakes) =
+        rig_harness_test_support::app_on(&rig_harness_test_support::MemoryStore::default());
+    app.add_plugins((AgentPlugin, SessionLogPlugin));
+    let agent = rig_ecs::spawn::spawn_root(app.world_mut(), connection).id();
+    app.update();
+    (app, wakes, agent)
+}
 
 #[test]
 fn budget_retains_newest_contiguous_suffix_in_reading_order() {
@@ -16,21 +26,14 @@ fn budget_retains_newest_contiguous_suffix_in_reading_order() {
 fn a_summary_is_kept_without_a_model_turn_and_errors_leave_no_entry() {
     use rig_core::Model;
     use rig_core::test_utils::MockStreamEvent;
-    use rig_ecs::spawn::spawn_root;
-    use rig_harness_test_support::{MemoryStore, app_on, connect, reply, run_until};
+    use rig_harness_test_support::{connect, reply, run_until};
     for (events, success, cancel) in [
         (reply("carry this forward"), true, false),
         (reply("must not be appended"), false, true),
         (vec![MockStreamEvent::error("offline")], false, false),
     ] {
         let model = Model::from_stream_turns([events]);
-        let connection = connect(&model);
-        assert!(connection.is_some());
-        let Some(connection) = connection else { return };
-        let (mut app, wakes) = app_on(&MemoryStore::default());
-        app.add_plugins((AgentPlugin, SessionLogPlugin));
-        let agent = spawn_root(app.world_mut(), connection).id();
-        app.update();
+        let (mut app, wakes, agent) = summary_app(need!(connect(&model)));
         start(
             app.world_mut(),
             agent,
@@ -57,9 +60,7 @@ fn r1_summary_without_a_live_conversation_does_not_open_a_turn() {
 
     let model = Model::from_stream_turns([reply("unused")]);
     let mut world = World::new();
-    let connection = connect(&model);
-    assert!(connection.is_some());
-    let Some(connection) = connection else { return };
+    let connection = need!(connect(&model));
     let agent = world.spawn(connection).id();
     start(
         &mut world,
@@ -105,8 +106,7 @@ fn branch_summary_reuses_cold_admission_before_dispatch() {
     use rig_core::effect::{EffectKind, HandlerDescriptor};
     use rig_core::serve::{Dispatch, ErasedHandler, Projection, Reply, RequestFit, Serve};
     use rig_core::{Model, completion::CompletionRequest};
-    use rig_ecs::spawn::spawn_root;
-    use rig_harness_test_support::{MemoryStore, app_on, connect, reply, run_until};
+    use rig_harness_test_support::{connect, reply, run_until};
     use std::sync::{Arc, Mutex};
 
     struct Capped(ErasedHandler, Arc<Mutex<Vec<usize>>>);
@@ -141,17 +141,10 @@ fn branch_summary_reuses_cold_admission_before_dispatch() {
     }
 
     let model = Model::from_stream_turns([reply("constrained summary")]);
-    let connection = connect(&model);
-    assert!(connection.is_some());
-    let Some(mut connection) = connection else {
-        return;
-    };
+    let mut connection = need!(connect(&model));
     let probes = Arc::new(Mutex::new(Vec::new()));
     connection.handler.0 = ErasedHandler::new(Capped(connection.handler.0.clone(), probes.clone()));
-    let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.add_plugins((AgentPlugin, SessionLogPlugin));
-    let agent = spawn_root(app.world_mut(), connection).id();
-    app.update();
+    let (mut app, wakes, agent) = summary_app(connection);
     start(
         app.world_mut(),
         agent,

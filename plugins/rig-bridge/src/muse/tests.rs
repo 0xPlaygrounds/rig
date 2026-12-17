@@ -1,11 +1,15 @@
 use rig_harness::rig_core::completion::FinishReason;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::sync::{Arc, Mutex};
+
 use tokio::sync::mpsc;
 
 use super::{Codec, Opening, converse, models, token_usage, uuidv7};
-use crate::harness::{Controls, Event, Part, Prompt, failure};
+use crate::harness::{Controls, Event, failure};
 use crate::rpc::{RpcCodec, Wire};
+use crate::test_support::{
+    drain_events, duplex_jsonrpc_server, jsonrpc_err, jsonrpc_notify, jsonrpc_ok, prompt_text,
+};
 
 #[test]
 fn listed_models_skip_diagnostics_and_deduplicate() {
@@ -192,48 +196,43 @@ fn only_a_call_of_rig_s_tools_is_approved() {
 #[tokio::test]
 async fn a_turn_the_program_refuses_to_start_fails_alone() {
     let (ours, theirs) = tokio::io::duplex(1 << 16);
-    let refusing = tokio::spawn(async move {
-        let (reader, mut writer) = tokio::io::split(theirs);
-        let mut lines = BufReader::new(reader).lines();
-        let mut turns = 0;
-        while let Ok(Some(line)) = lines.next_line().await {
-            let message: Value = serde_json::from_str(&line).unwrap_or_default();
-            let id = message.get("id").cloned().unwrap_or(Value::Null);
-            let answer = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
-            let out = match message.get("method").and_then(Value::as_str) {
-                Some("initialize") => {
-                    vec![answer(json!({ "grantedCapabilities": ["sessionMcp"] }))]
+    let mut turns = 0;
+    let refusing = duplex_jsonrpc_server(
+        theirs,
+        Arc::<Mutex<Vec<Value>>>::default(),
+        false,
+        move |msg| {
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let out = match msg.get("method").and_then(Value::as_str) {
+                Some("initialize") => vec![jsonrpc_ok(
+                    &id,
+                    json!({ "grantedCapabilities": ["sessionMcp"] }),
+                )],
+                Some("session/start") => {
+                    vec![jsonrpc_ok(&id, json!({ "session": { "sessionId": "s1" } }))]
                 }
-                Some("session/start") => vec![answer(json!({ "session": { "sessionId": "s1" } }))],
                 Some("turn/start") => {
                     turns += 1;
-                    let refused = json!({ "code": -32000, "message": "rate limited" });
-                    let done = json!({ "jsonrpc": "2.0", "method": "turn/completed",
-                        "params": { "terminal": "completed" } });
-                    match turns {
-                        1 => vec![json!({ "jsonrpc": "2.0", "id": id, "error": refused })],
-                        _ => vec![answer(json!({ "turnId": "t2" })), done],
+                    if turns == 1 {
+                        vec![jsonrpc_err(&id, -32000, "rate limited")]
+                    } else {
+                        vec![
+                            jsonrpc_ok(&id, json!({ "turnId": "t2" })),
+                            jsonrpc_notify("turn/completed", json!({ "terminal": "completed" })),
+                        ]
                     }
                 }
                 _ => Vec::new(),
             };
-            for message in out {
-                let line = format!("{message}\n");
-                if writer.write_all(line.as_bytes()).await.is_err() {
-                    return;
-                }
-            }
-        }
-    });
+            Some(out)
+        },
+    );
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
     let mut wire = Wire::new(reader, writer, events, Codec::default());
     let (prompts, prompted) = mpsc::unbounded_channel();
     for text in ["one", "two"] {
-        let _ = prompts.send(Prompt {
-            parts: vec![Part::text(text)],
-            effort: None,
-        });
+        let _ = prompts.send(prompt_text(text));
     }
     drop(prompts);
     let opening = Opening {
@@ -248,15 +247,12 @@ async fn a_turn_the_program_refuses_to_start_fails_alone() {
     drop(wire);
     let _ = refusing.await;
 
-    // The session is the same one for the second prompt.
     assert_eq!(ended, Ok(()));
-    let reported: Vec<Event> = std::iter::from_fn(|| reported.try_recv().ok()).collect();
-    let refused = "the turn did not start: rate limited (-32000)".to_owned();
     assert_eq!(
-        reported,
+        drain_events(&mut reported),
         [
             Event::Saved("s1".to_owned()),
-            Event::Refused(failure(refused)),
+            Event::Refused(failure("the turn did not start: rate limited (-32000)")),
             Event::Done(Ok(FinishReason::Stop)),
         ]
     );

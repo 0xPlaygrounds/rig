@@ -18,6 +18,7 @@ use rig_memory::{Files, MemoryStore, SavedAgent, Session, Store};
 
 use super::{Replay, ReplayRun, replay, run};
 use crate::sessions::SessionsPlugin;
+use crate::test_support::{need, need_ok};
 
 /// A session saved in two steps: `main` says two things, then two more
 /// while `sub` starts; the last record of the first step.
@@ -76,9 +77,7 @@ fn a_replay_at_a_record_holds_the_world_as_it_stood_then() {
         latest.as_ref().map(counts),
         Some(vec![("main".to_owned(), 4), ("sub".to_owned(), 1)])
     );
-    let (Some(earlier), Some(latest)) = (earlier, latest) else {
-        return;
-    };
+    let (earlier, latest) = (need!(earlier), need!(latest));
     assert_eq!(earlier.replayed_at, first);
     assert!(earlier.replayed_records < latest.replayed_records);
     assert_eq!(latest.replayed_records, latest.total_records);
@@ -170,9 +169,7 @@ fn replay_reports_a_missing_image_only_from_its_record_onward() {
     let store = MemoryStore::default();
     let mut conversation = Conversation::from_messages([Message::user("before")]);
     assert!(rig_memory::save(&store, "main", &mut conversation).is_ok());
-    let prior = replayed(&store, None).and_then(|r| r.max_stamp);
-    assert!(prior.is_some());
-    let Some(prior) = prior else { return };
+    let prior = need!(replayed(&store, None).and_then(|r| r.max_stamp));
     conversation.push(Message::User {
         content: vec![UserContent::image_base64(
             "AAECA/7/BAU=",
@@ -343,9 +340,7 @@ fn the_counts_hold_at_the_ends_and_repairs_are_reported() {
 fn an_exact_id_wins_and_an_ambiguous_start_is_refused() {
     let home = scratch_home("rig-replay-locate");
     for id in ["42-71", "42-72"] {
-        let Ok(id) = id.parse::<SessionId>() else {
-            return;
-        };
+        let id = need_ok!(id.parse::<SessionId>());
         let dir = home.session(&id);
         fs::create_dir_all(dir.path()).ok();
         let saved = (StoreOpener::default().open(&dir).ok()).and_then(|store| two_steps(&*store));

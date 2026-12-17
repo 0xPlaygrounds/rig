@@ -11,34 +11,41 @@ use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
 use rig_harness::prelude::*;
 use rig_harness_test_support::{Ended, MemoryStore, app_on, log_ended, run_until};
 
-/// The kernel on `store`, after the first frame restored the session, with its loop's wakes.
-fn start(store: &MemoryStore) -> (App, Receiver<()>) {
+use crate::test_support::{
+    need, reasoned_items as reasoned, request_bodies as bodies, responses_connection,
+    streamed_responses as streamed,
+};
+
+fn start_with(store: &MemoryStore, compaction: bool) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(store);
     app.set_error_handler(bevy_ecs::error::warn)
         .add_plugins((AgentPlugin, SessionLogPlugin))
         .init_resource::<Ended>()
         .add_observer(log_ended);
+    if compaction {
+        rig_harness::load::<crate::compaction::CompactionPlugin>(
+            &mut app,
+            "rig-basics",
+            "path plugins/rig-basics",
+        );
+    }
     app.finish();
     app.update();
     (app, wakes)
 }
 
-/// [`start`] with the compaction plugin loaded as the agent loads it, whose recovery from a reply
-/// cut short must leave a reply with tool calls to the scheduler.
-fn start_with_compaction(store: &MemoryStore) -> (App, Receiver<()>) {
-    let (mut app, wakes) = app_on(store);
-    app.set_error_handler(bevy_ecs::error::warn)
-        .add_plugins((AgentPlugin, SessionLogPlugin))
-        .init_resource::<Ended>()
-        .add_observer(log_ended);
-    rig_harness::load::<crate::compaction::CompactionPlugin>(
-        &mut app,
-        "rig-basics",
-        "path plugins/rig-basics",
-    );
-    app.finish();
-    app.update();
-    (app, wakes)
+fn chat_chunk(delta: serde_json::Value, finish: Option<&str>) -> serde_json::Value {
+    serde_json::json!({"id": "c", "object": "chat.completion.chunk", "model": "m",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+}
+
+fn chat_sse(chunks: Vec<serde_json::Value>) -> rig_core::test_utils::MockHttpResponse {
+    let mut body: String = chunks
+        .iter()
+        .map(|chunk| format!("data: {chunk}\n\n"))
+        .collect();
+    body.push_str("data: [DONE]\n\n");
+    rig_core::test_utils::MockHttpResponse::success_typed(body, "text/event-stream")
 }
 
 /// Asks `agent` a question, then runs frames until a turn ended.
@@ -115,21 +122,15 @@ fn a_call_cut_before_its_arguments_never_runs() {
                 "incomplete_details": {"reason": "max_output_tokens"}, "output": [item]}}),
         ),
     ]);
-    let chat = |delta: serde_json::Value, finish: &str| {
-        let chunk = serde_json::json!({"id": "c", "object": "chat.completion.chunk",
-            "model": "m", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
-        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-        rig_core::test_utils::MockHttpResponse::success_typed(body, "text/event-stream")
-    };
-    let chat_cut = chat(
+    let chat_cut = chat_sse(vec![chat_chunk(
         serde_json::json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1",
             "type": "function", "function": {"name": "ping", "arguments": ""}}]}),
-        "length",
-    );
-    let chat_done = chat(
+        Some("length"),
+    )]);
+    let chat_done = chat_sse(vec![chat_chunk(
         serde_json::json!({"role": "assistant", "content": "done"}),
-        "stop",
-    );
+        Some("stop"),
+    )]);
     for (dialect, model, cut, done) in [
         (
             &rig_core::providers::openai::wire::OPENAI,
@@ -144,13 +145,15 @@ fn a_call_cut_before_its_arguments_never_runs() {
             chat_done,
         ),
     ] {
-        let (mut app, wakes) = start(&MemoryStore::default());
+        let (mut app, wakes) = start_with(&MemoryStore::default(), false);
         let ping = Ping::default();
         app.add_tool(ping.clone());
         let http = rig_core::test_utils::SequencedHttpClient::new([cut, done]);
-        let agent = on_responses(&mut app, (dialect, model), 1_000_000, &http);
-        assert!(agent.is_some(), "an agent on {}", dialect.name);
-        let Some(agent) = agent else { return };
+        let agent = need!(
+            on_responses(&mut app, (dialect, model), 1_000_000, &http),
+            "an agent on {}",
+            dialect.name
+        );
         ask(&mut app, &wakes, agent);
         assert_eq!(answer(&app).as_deref(), Some("done"), "{}", dialect.name);
         assert_eq!(ping.0.load(Ordering::SeqCst), 0, "{}", dialect.name);
@@ -170,43 +173,32 @@ fn a_call_cut_before_its_arguments_never_runs() {
 /// malformed.
 #[test]
 fn a_call_after_a_takeover_in_a_finished_reply_runs() {
-    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
-        serde_json::json!({"id": "c", "object": "chat.completion.chunk", "model": "m",
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
-    };
-    let sse = |chunks: Vec<serde_json::Value>| {
-        let mut body: String = chunks
-            .iter()
-            .map(|chunk| format!("data: {chunk}\n\n"))
-            .collect();
-        body.push_str("data: [DONE]\n\n");
-        rig_core::test_utils::MockHttpResponse::success_typed(body, "text/event-stream")
-    };
-    let calls = sse(vec![
-        chunk(
+    let calls = chat_sse(vec![
+        chat_chunk(
             serde_json::json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1",
                 "type": "function", "function": {"name": "shell", "arguments": "{\"command\": \"ec"}}]}),
             None,
         ),
-        chunk(
+        chat_chunk(
             serde_json::json!({"tool_calls": [{"index": 0, "id": "call_2", "type": "function",
                 "function": {"name": "ping", "arguments": "{}"}}]}),
             None,
         ),
-        chunk(serde_json::json!({}), Some("tool_calls")),
+        chat_chunk(serde_json::json!({}), Some("tool_calls")),
     ]);
-    let done = sse(vec![chunk(
+    let done = chat_sse(vec![chat_chunk(
         serde_json::json!({"role": "assistant", "content": "done"}),
         Some("stop"),
     )]);
-    let (mut app, wakes) = start(&MemoryStore::default());
+    let (mut app, wakes) = start_with(&MemoryStore::default(), false);
     let ping = Ping::default();
     app.add_tool(ping.clone());
     let http = rig_core::test_utils::SequencedHttpClient::new([calls, done]);
     let deepseek = &rig_core::providers::openai::wire::DEEPSEEK;
-    let agent = on_responses(&mut app, (deepseek, "deepseek-v4-flash"), 1_000_000, &http);
-    assert!(agent.is_some(), "an agent on the DeepSeek chat wire");
-    let Some(agent) = agent else { return };
+    let agent = need!(
+        on_responses(&mut app, (deepseek, "deepseek-v4-flash"), 1_000_000, &http),
+        "an agent on the DeepSeek chat wire"
+    );
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
     assert_eq!(
@@ -221,34 +213,24 @@ fn a_call_after_a_takeover_in_a_finished_reply_runs() {
 /// run, with compaction loaded, which leaves a reply with tool calls to the scheduler.
 #[test]
 fn a_call_a_real_wire_cut_at_the_output_limit_is_answered_so() {
-    let (mut app, wakes) = start_with_compaction(&MemoryStore::default());
+    let (mut app, wakes) = start_with(&MemoryStore::default(), true);
     app.add_tool(rig_tools::Read::default());
-    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
-        serde_json::json!({"id": "c", "object": "chat.completion.chunk", "model": "m",
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
-    };
-    let sse = |chunks: Vec<serde_json::Value>| {
-        let mut body: String = chunks
-            .iter()
-            .map(|chunk| format!("data: {chunk}\n\n"))
-            .collect();
-        body.push_str("data: [DONE]\n\n");
-        rig_core::test_utils::MockHttpResponse::success_typed(body, "text/event-stream")
-    };
-    let cut = chunk(
+    let cut = chat_chunk(
         serde_json::json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1",
             "type": "function", "function": {"name": "read", "arguments": "{\"path\": \"Cargo.to"}}]}),
         Some("length"),
     );
-    let done = chunk(
+    let done = chat_chunk(
         serde_json::json!({"role": "assistant", "content": "done"}),
         Some("stop"),
     );
-    let http = rig_core::test_utils::SequencedHttpClient::new([sse(vec![cut]), sse(vec![done])]);
+    let http =
+        rig_core::test_utils::SequencedHttpClient::new([chat_sse(vec![cut]), chat_sse(vec![done])]);
     let deepseek = &rig_core::providers::openai::wire::DEEPSEEK;
-    let agent = on_responses(&mut app, (deepseek, "deepseek-v4-flash"), 1_000_000, &http);
-    assert!(agent.is_some(), "an agent on the DeepSeek chat wire");
-    let Some(agent) = agent else { return };
+    let agent = need!(
+        on_responses(&mut app, (deepseek, "deepseek-v4-flash"), 1_000_000, &http),
+        "an agent on the DeepSeek chat wire"
+    );
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
     let bodies = bodies(&http);
@@ -269,7 +251,7 @@ fn a_call_cut_off_by_the_output_limit_is_answered_so() {
     use rig_core::message::UserContent;
     use rig_core::test_utils::MockStreamEvent;
 
-    let (mut app, wakes) = start_with_compaction(&MemoryStore::default());
+    let (mut app, wakes) = start_with(&MemoryStore::default(), true);
     let content = "line\n".repeat(10_000);
     let cut_off = vec![
         MockStreamEvent::tool_call_name_delta("call_1", "write"),
@@ -283,19 +265,17 @@ fn a_call_cut_off_by_the_output_limit_is_answered_so() {
         }),
     ];
     let model = Model::from_stream_turns([cut_off, rig_harness_test_support::reply("done")]);
-    let connection = rig_harness_test_support::connect(&model);
-    assert!(connection.is_some(), "the catalog lists the model");
-    let Some(connection) = connection else {
-        return;
-    };
+    let connection = need!(
+        rig_harness_test_support::connect(&model),
+        "the catalog lists the model"
+    );
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next();
-    let Some(agent) = agent else {
-        return;
-    };
+    let agent = need!(
+        world
+            .query_filtered::<Entity, With<Agent>>()
+            .iter(world)
+            .next()
+    );
     world.entity_mut(agent).insert(connection);
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
@@ -336,61 +316,13 @@ fn a_call_cut_off_by_the_output_limit_is_answered_so() {
     );
 }
 
-/// A Responses reply streamed with `items` as its output, reporting
-/// `input` tokens read, or no usage with `None`, so the next request is
-/// measured by the estimate alone.
-fn streamed(
-    items: Vec<serde_json::Value>,
-    input: Option<u64>,
-) -> rig_core::test_utils::MockHttpResponse {
-    let mut body = String::new();
-    for (index, item) in items.iter().enumerate() {
-        let event = serde_json::json!({
-            "type": "response.output_item.done", "output_index": index, "item": item,
-        });
-        body.push_str(&format!(
-            "event: response.output_item.done\ndata: {event}\n\n"
-        ));
-    }
-    let mut response = serde_json::json!({
-        "id": "resp_1", "object": "response", "status": "completed", "model": "gpt-5.4",
-        "output": items,
-    });
-    if let (Some(input), Some(response)) = (input, response.as_object_mut()) {
-        let usage = serde_json::json!({
-            "input_tokens": input, "input_tokens_details": {"cached_tokens": 0},
-            "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0},
-            "total_tokens": input + 5,
-        });
-        response.insert("usage".to_owned(), usage);
-    }
-    let done = serde_json::json!({"type": "response.completed", "response": response});
-    body.push_str(&format!("event: response.completed\ndata: {done}\n\n"));
-    rig_core::test_utils::MockHttpResponse::success_typed(body, "text/event-stream")
-}
-
-/// A reply's reasoning item `n`, with its ciphertext, and its text.
-fn reasoned(n: usize, text: &str) -> Vec<serde_json::Value> {
-    vec![
-        serde_json::json!({
-            "type": "reasoning", "id": format!("rs_{n}"), "summary": [], "content": [],
-            "encrypted_content": format!("ciphertext-{n}"),
-        }),
-        serde_json::json!({
-            "type": "message", "id": format!("msg_{n}"), "role": "assistant",
-            "status": "completed",
-            "content": [{"type": "output_text", "text": text, "annotations": []}],
-        }),
-    ]
-}
-
 /// The first agent of `app` on the catalog's `model` with a `window`-token
 /// context window, through the real Responses wire of `dialect` over
 /// `http`, a scripted transport, offered `read` and `shell` (stand-ins
 /// for those the app does not have).
 fn on_responses(
     app: &mut App,
-    (dialect, model): (&rig_core::providers::openai::wire::Dialect, &str),
+    target: (&rig_core::providers::openai::wire::Dialect, &str),
     window: u32,
     http: &rig_core::test_utils::SequencedHttpClient,
 ) -> Option<Entity> {
@@ -413,22 +345,7 @@ fn on_responses(
         };
         app.world_mut().spawn(ToolDef(definition.into()));
     }
-    let served = rig_core::providers::openai::OpenAIConfig::with_key(dialect, "key")
-        .connect(http.clone())
-        .completion(model);
-    let spec = rig_core::catalog::Catalog::builtin()
-        .resolve(&format!("{}/{model}", dialect.name))
-        .ok()?
-        .shared();
-    let spec = Arc::new(spec.as_ref().clone().with_context_window(window));
-    let handler = rig_core::serve::adapters::ModelAdapter::<rig_core::operation::Completion>::new(
-        spec.reference(),
-        served,
-    );
-    let connection = Connection {
-        spec,
-        handler: rig_ecs::effects::Handler(rig_core::serve::ErasedHandler::new(handler)),
-    };
+    let connection = responses_connection(target, Some(window), http)?;
     let world = app.world_mut();
     let agent = world
         .query_filtered::<Entity, With<Agent>>()
@@ -436,12 +353,4 @@ fn on_responses(
         .next()?;
     world.entity_mut(agent).insert(connection);
     Some(agent)
-}
-
-/// The request bodies `http` got.
-fn bodies(http: &rig_core::test_utils::SequencedHttpClient) -> Vec<String> {
-    http.requests()
-        .iter()
-        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
-        .collect()
 }

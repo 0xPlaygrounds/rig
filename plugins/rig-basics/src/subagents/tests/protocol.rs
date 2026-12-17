@@ -321,48 +321,15 @@ fn a_report_wakes_the_loop_under_the_askers_effect() {
     assert!(rx.try_recv().is_ok());
 }
 
-/// Captures the rendered tool output when `call` gets its [`Outcome`].
-fn watch_outcome(session: &mut Session, call: Entity) -> Arc<Mutex<Option<String>>> {
-    let captured = Arc::new(Mutex::new(None));
-    let slot = Arc::clone(&captured);
-    session.app.world_mut().entity_mut(call).observe(
-        move |added: On<Add<Outcome>>, results: Query<&Outcome>| {
-            if let Ok(outcome) = results.get(added.entity)
-                && let Ok(mut guard) = slot.lock()
-            {
-                *guard = Some(outcome.tool_result().output().render());
-            }
-        },
-    );
-    captured
-}
-
 fn outcome_of(slot: &Arc<Mutex<Option<String>>>) -> Option<String> {
     slot.lock().ok().and_then(|guard| guard.clone())
 }
 
-fn start_parent_turn(session: &mut Session) {
-    let parent = session.parent;
-    session
-        .app
-        .world_mut()
-        .trigger(Deliver::new(parent, "go", DeliveryMode::Steer));
-    session.advance();
-    assert!(session.app.world().get::<ActiveTurn>(parent).is_some());
-}
-
 #[test]
 fn sibling_report_releases_wait_without_settling_awaited_target() {
-    let mut session = Session::scripted();
-    start_parent_turn(&mut session);
-    let x = session.task("arm-x");
-    let y = session.task("arm-y");
-    session.advance();
-    let x_short = session.short(x);
-    let y_short = session.short(y);
-
-    let wait = session.wait(session.parent, x);
-    let output = watch_outcome(&mut session, wait);
+    let (mut session, [x, y]) = Session::with_tasks(["arm-x", "arm-y"]);
+    let (x_short, y_short) = (session.short(x), session.short(y));
+    let (wait, output) = session.wait_outcome(session.parent, x);
 
     session.answer(y);
 
@@ -394,16 +361,9 @@ fn sibling_report_releases_wait_without_settling_awaited_target() {
 
 #[test]
 fn sibling_message_question_releases_wait() {
-    let mut session = Session::scripted();
-    start_parent_turn(&mut session);
-    let x = session.task("arm-x");
-    let y = session.task("arm-y");
-    session.advance();
-    let x_short = session.short(x);
-    let y_short = session.short(y);
-
-    let wait = session.wait(session.parent, x);
-    let output = watch_outcome(&mut session, wait);
+    let (mut session, [x, y]) = Session::with_tasks(["arm-x", "arm-y"]);
+    let (x_short, y_short) = (session.short(x), session.short(y));
+    let (wait, output) = session.wait_outcome(session.parent, x);
 
     let ask = json!({"agent": session.short(session.parent), "text": "Need a decision?"});
     let sent = session.call(y, MESSAGE, "q1", ask);
@@ -421,14 +381,9 @@ fn sibling_message_question_releases_wait() {
 
 #[test]
 fn user_steer_releases_wait_without_stopping_subagents() {
-    let mut session = Session::scripted();
-    start_parent_turn(&mut session);
-    let x = session.task("arm-x");
-    session.advance();
+    let (mut session, [x]) = Session::with_tasks(["arm-x"]);
     let x_short = session.short(x);
-
-    let wait = session.wait(session.parent, x);
-    let output = watch_outcome(&mut session, wait);
+    let (wait, output) = session.wait_outcome(session.parent, x);
 
     let parent = session.parent;
     session
@@ -468,13 +423,10 @@ fn queue_inform_and_gated_steer_do_not_release_wait() {
     session
         .app
         .add_systems(AgentPass, refuse_blocked.in_set(Stage::Gate));
-    start_parent_turn(&mut session);
-    let x = session.task("arm-x");
-    let y = session.task("arm-y");
+    session.start_parent_turn();
+    let (x, y) = (session.task("arm-x"), session.task("arm-y"));
     session.advance();
-
-    let wait = session.wait(session.parent, x);
-    let output = watch_outcome(&mut session, wait);
+    let (wait, output) = session.wait_outcome(session.parent, x);
     let parent = session.parent;
 
     // Tab-queued user message must not interrupt wait.
@@ -508,13 +460,8 @@ fn queue_inform_and_gated_steer_do_not_release_wait() {
 
 #[test]
 fn accepted_steer_in_inbox_answers_wait_immediately() {
-    let mut session = Session::scripted();
-    start_parent_turn(&mut session);
-    let x = session.task("arm-x");
-    let y = session.task("arm-y");
-    session.advance();
-    let x_short = session.short(x);
-    let y_short = session.short(y);
+    let (mut session, [x, y]) = Session::with_tasks(["arm-x", "arm-y"]);
+    let (x_short, y_short) = (session.short(x), session.short(y));
 
     // y finishes first so its Steer report is already accepted in parent's inbox.
     session.answer(y);
@@ -556,13 +503,9 @@ fn accepted_steer_in_inbox_answers_wait_immediately() {
     );
 
     // A plugin Steer message (author.from == None) also wakes wait cleanly.
-    let mut plugin_session = Session::scripted();
-    start_parent_turn(&mut plugin_session);
-    let px = plugin_session.task("arm-px");
-    plugin_session.advance();
+    let (mut plugin_session, [px]) = Session::with_tasks(["arm-px"]);
     let px_short = plugin_session.short(px);
-    let w_plugin = plugin_session.wait(plugin_session.parent, px);
-    let out_plugin = watch_outcome(&mut plugin_session, w_plugin);
+    let (w_plugin, out_plugin) = plugin_session.wait_outcome(plugin_session.parent, px);
     let p_parent = plugin_session.parent;
     plugin_session.app.world_mut().trigger(
         Deliver::new(p_parent, "watch fired", DeliveryMode::Steer)
@@ -580,35 +523,11 @@ fn accepted_steer_in_inbox_answers_wait_immediately() {
 
 #[test]
 fn parallel_waits_both_release_when_one_target_reports() {
-    let mut session = Session::scripted();
-    start_parent_turn(&mut session);
-    let x = session.task("arm-x");
-    let y = session.task("arm-y");
-    session.advance();
-    let x_short = session.short(x);
-    let y_short = session.short(y);
-
-    let w_x = session.wait(session.parent, x);
-    let out_x = watch_outcome(&mut session, w_x);
-
-    // Start a second parallel wait on y in the same turn.
-    let world = session.app.world_mut();
-    let turn = world
-        .get::<ActiveTurn>(session.parent)
-        .map(ActiveTurn::turn);
-    let w_y = start_call(
-        world,
-        session.parent,
-        (WAIT, "wait-y"),
-        json!({"agent": y_short}),
-    )
-    .unwrap_or(Entity::PLACEHOLDER);
-    world
-        .entity_mut(w_y)
-        .insert(CallOf(turn.unwrap_or(Entity::PLACEHOLDER)));
-    session.passes(|world| world.get::<Awaits>(w_y).is_some());
-    assert!(session.app.world().get::<Awaits>(w_y).is_some());
-    let out_y = watch_outcome(&mut session, w_y);
+    let (mut session, [x, y]) = Session::with_tasks(["arm-x", "arm-y"]);
+    let (x_short, y_short) = (session.short(x), session.short(y));
+    let (w_x, out_x) = session.wait_outcome(session.parent, x);
+    let w_y = session.wait_id(session.parent, y, "wait-y");
+    let out_y = session.watch_outcome(w_y);
 
     session.answer(y);
 
@@ -628,14 +547,9 @@ fn parallel_waits_both_release_when_one_target_reports() {
 
 #[test]
 fn two_simultaneous_steers_release_wait_once() {
-    let mut session = Session::scripted();
-    start_parent_turn(&mut session);
-    let x = session.task("arm-x");
-    session.advance();
+    let (mut session, [x]) = Session::with_tasks(["arm-x"]);
     let x_short = session.short(x);
-
-    let wait = session.wait(session.parent, x);
-    let output = watch_outcome(&mut session, wait);
+    let (wait, output) = session.wait_outcome(session.parent, x);
     let parent = session.parent;
 
     // Deliver two Steer messages in the same pass before advancing.
@@ -661,7 +575,7 @@ fn two_simultaneous_steers_release_wait_once() {
 #[test]
 fn unrelated_steer_does_not_release_joined_task() {
     let mut session = Session::scripted();
-    start_parent_turn(&mut session);
+    session.start_parent_turn();
     let parent = session.parent;
     let world = session.app.world_mut();
     let turn = world.get::<ActiveTurn>(parent).map(ActiveTurn::turn);
@@ -677,7 +591,7 @@ fn unrelated_steer_does_not_release_joined_task() {
         .insert(CallOf(turn.unwrap_or(Entity::PLACEHOLDER)));
     session.passes(|world| world.get::<Awaits>(joined).is_some());
     assert!(session.app.world().get::<Awaits>(joined).is_some());
-    let output = watch_outcome(&mut session, joined);
+    let output = session.watch_outcome(joined);
 
     // An unrelated user Steer must not abort a joined task call.
     session

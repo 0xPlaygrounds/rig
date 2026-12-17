@@ -46,6 +46,8 @@ mod saved;
 #[cfg(not(target_family = "wasm"))]
 mod session;
 #[cfg(all(test, not(target_family = "wasm")))]
+mod test_support;
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 
 #[cfg(not(target_family = "wasm"))]

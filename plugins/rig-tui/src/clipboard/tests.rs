@@ -14,14 +14,19 @@ use crate::editor::{Editor, MainEditor};
 use crate::tests::scratch;
 use crate::view::TuiView;
 
-/// A pasted image is typed in the editor that asked for it, not in
-/// whichever is the main one.
-#[test]
-fn a_pasted_image_is_typed_in_the_editor_that_asked_for_it() {
+fn clipboard_world() -> World {
     let mut world = World::new();
     world.init_resource::<ShownAgent>();
     world.init_resource::<TuiView>();
     world.init_resource::<Messages<Notice>>();
+    world
+}
+
+/// A pasted image is typed in the editor that asked for it, not in
+/// whichever is the main one.
+#[test]
+fn a_pasted_image_is_typed_in_the_editor_that_asked_for_it() {
+    let mut world = clipboard_world();
     world.add_observer(type_pasted);
     let main = world.spawn((Editor::default(), MainEditor)).id();
     let panel = world.spawn(Editor::default()).id();
@@ -36,10 +41,7 @@ fn a_pasted_image_is_typed_in_the_editor_that_asked_for_it() {
 /// Text a Ctrl+V found is typed as a paste is.
 #[test]
 fn pasted_text_is_typed() {
-    let mut world = World::new();
-    world.init_resource::<ShownAgent>();
-    world.init_resource::<TuiView>();
-    world.init_resource::<Messages<Notice>>();
+    let mut world = clipboard_world();
     world.add_observer(type_pasted);
     let main = world.spawn((Editor::default(), MainEditor)).id();
     let pasted = Pasted(Ok(Paste::Text("two\nlines".to_owned())));
@@ -54,10 +56,7 @@ fn pasted_text_is_typed() {
 /// A copy that found no clipboard program says so once a session.
 #[test]
 fn a_missed_copy_is_told_once() {
-    let mut world = World::new();
-    world.init_resource::<ShownAgent>();
-    world.init_resource::<TuiView>();
-    world.init_resource::<Messages<Notice>>();
+    let mut world = clipboard_world();
     world.add_observer(warn_copy_missed);
     for _ in 0..2 {
         let missing = io::Error::new(ErrorKind::NotFound, "wl-copy is not installed");

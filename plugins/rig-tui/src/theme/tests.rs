@@ -1,29 +1,33 @@
 use super::*;
 
+fn bands(theme: &Theme) -> [Color; 17] {
+    [
+        theme.user,
+        theme.tool,
+        theme.added,
+        theme.added_word,
+        theme.removed,
+        theme.removed_word,
+        theme.selected,
+        theme.panel_surface,
+        theme.raised_surface,
+        theme.call_waiting,
+        theme.call_running,
+        theme.call_done,
+        theme.call_failed,
+        theme.input,
+        theme.code,
+        theme.note,
+        theme.important,
+    ]
+}
+
 #[test]
 fn every_band_is_its_own_color_on_dark_and_light_terminals() {
     for background in [DARK, (0xfa, 0xfa, 0xfa)] {
         for truecolor in [true, false] {
             let theme = Theme::on(background, truecolor);
-            let bands = [
-                theme.user,
-                theme.tool,
-                theme.added,
-                theme.added_word,
-                theme.removed,
-                theme.removed_word,
-                theme.selected,
-                theme.panel_surface,
-                theme.raised_surface,
-                theme.call_waiting,
-                theme.call_running,
-                theme.call_done,
-                theme.call_failed,
-                theme.input,
-                theme.code,
-                theme.note,
-                theme.important,
-            ];
+            let bands = bands(&theme);
             let mut distinct = bands.to_vec();
             distinct.sort_by_key(|color| format!("{color:?}"));
             distinct.dedup();
@@ -102,26 +106,7 @@ fn text_reads_on_every_tint_of_dark_and_light_terminals() {
         };
         // A terminal's own foreground: most of the way from its background.
         let text = mix(background, toward, 0.8);
-        let tints = [
-            theme.user,
-            theme.tool,
-            theme.added,
-            theme.added_word,
-            theme.removed,
-            theme.removed_word,
-            theme.selected,
-            theme.panel_surface,
-            theme.raised_surface,
-            theme.input,
-            theme.call_waiting,
-            theme.call_running,
-            theme.call_done,
-            theme.call_failed,
-            theme.code,
-            theme.note,
-            theme.important,
-        ];
-        for tint in tints {
+        for tint in bands(&theme) {
             let Color::Rgb(r, g, b) = tint else {
                 continue;
             };

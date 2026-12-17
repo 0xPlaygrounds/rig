@@ -1,9 +1,14 @@
 use rig_harness::prelude::*;
 
 use super::*;
-use crate::tests::{line_of, press, push, type_text, view_app};
+use crate::TuiTestScreen;
+use crate::tests::{input, line_of, press, push, screen_rows, type_text, typed, view_app};
+use rig_core::completion::Message;
+use rig_core::conversation::Conversation;
+use rig_ecs::stage::SupersededBy;
 use rig_harness::ask::Choice;
-use rig_harness::pick::{Chosen, PickItem, Picked, Picker};
+use rig_harness::pick::{Chosen, PickItem, PickPreview, Picked, Picker, Ticked};
+use unicode_width::UnicodeWidthStr;
 
 /// What the pickers reported, in order.
 #[derive(Resource, Default)]
@@ -16,6 +21,96 @@ fn report(picked: On<Picked>, mut reported: ResMut<Reported>) {
 /// The commands run, by line.
 #[derive(Resource, Default)]
 struct Ran(Vec<String>);
+
+fn pick_app() -> (App, Entity) {
+    let (mut app, agent) = view_app();
+    app.init_resource::<Reported>()
+        .init_resource::<Ran>()
+        .init_resource::<Answered>()
+        .add_observer(report)
+        .add_observer(record_answers)
+        .add_command(
+            "note",
+            "Notes its arguments",
+            |In(args): In<CommandArgs>, mut ran: ResMut<Ran>| {
+                ran.0.push(args.args);
+            },
+        );
+    (app, agent)
+}
+
+fn pick_screen(width: u16, height: u16) -> (App, Entity) {
+    let (mut app, agent) = pick_app();
+    app.insert_resource(TuiTestScreen::new(width, height));
+    (app, agent)
+}
+
+fn spawn_picker(app: &mut App, bundle: impl Bundle) -> Entity {
+    let entity = app.world_mut().spawn(bundle).id();
+    app.update();
+    entity
+}
+
+fn spawn_ask(app: &mut App, agent: Entity, ask: Ask) -> Entity {
+    spawn_picker(app, (ask, ForAgent(agent)))
+}
+
+fn insert(app: &mut App, entity: Entity, bundle: impl Bundle) {
+    app.world_mut().entity_mut(entity).insert(bundle);
+    app.update();
+}
+
+fn supersede(app: &mut App, agent: Entity, old: Entity, new: Ask) -> Entity {
+    let new = app.world_mut().spawn((new, ForAgent(agent))).id();
+    insert(app, old, SupersededBy(new));
+    new
+}
+
+fn preview_msg(text: &str) -> PickPreview {
+    PickPreview::Conversation {
+        conversation: Conversation::from_messages([Message::user(text)]),
+        at: None,
+    }
+}
+
+fn ticked_of(app: &App, entity: Entity) -> Option<Ticked> {
+    app.world().get::<Ticked>(entity).cloned()
+}
+
+fn detail_item<'a>(label: &'a str, detail: Option<&'a str>) -> Item<'a> {
+    Item {
+        id: "",
+        label,
+        detail,
+        checked: false,
+        more: None,
+        parent: None,
+    }
+}
+
+fn reported(app: &App) -> &[Option<Chosen>] {
+    &app.world().resource::<Reported>().0
+}
+
+fn ran(app: &App) -> &[String] {
+    &app.world().resource::<Ran>().0
+}
+
+fn answers(app: &App) -> &[(String, Option<Answer>)] {
+    &app.world().resource::<Answered>().0
+}
+
+fn assert_answers(app: &App, expected: &[(&str, Option<Answer>)]) {
+    let expected: Vec<(String, Option<Answer>)> = expected
+        .iter()
+        .map(|(title, answer)| ((*title).to_owned(), answer.clone()))
+        .collect();
+    assert_eq!(answers(app), expected);
+}
+
+fn screen_text(app: &App) -> String {
+    screen_rows(app).join("\n")
+}
 
 /// The title of the picker or question shown.
 fn shown(app: &mut App) -> Option<String> {
@@ -32,17 +127,7 @@ fn shown(app: &mut App) -> Option<String> {
 
 #[test]
 fn pickers_wait_their_turn_and_say_what_was_picked() {
-    let (mut app, agent) = view_app();
-    app.init_resource::<Reported>()
-        .init_resource::<Ran>()
-        .add_observer(report)
-        .add_command(
-            "note",
-            "Notes its arguments",
-            |In(args): In<CommandArgs>, mut ran: ResMut<Ran>| {
-                ran.0.push(args.args);
-            },
-        );
+    let (mut app, agent) = pick_app();
     let world = app.world_mut();
     let first = world
         .spawn(
@@ -62,7 +147,7 @@ fn pickers_wait_their_turn_and_say_what_was_picked() {
     // Keys go to the picker, not the input.
     press(&mut app, "down enter");
     assert!(app.world().get_entity(first).is_err());
-    assert_eq!(app.world().resource::<Ran>().0, ["large"]);
+    assert_eq!(ran(&app), ["large"]);
     assert_eq!(shown(&mut app).as_deref(), Some("Branch"));
     // Typed text that no item holds is the answer.
     type_text(&mut app, "feature");
@@ -71,27 +156,15 @@ fn pickers_wait_their_turn_and_say_what_was_picked() {
     press(&mut app, "esc");
     assert_eq!(shown(&mut app), None);
     assert_eq!(
-        app.world().resource::<Reported>().0,
+        reported(&app),
         [Some(Chosen::item(1)), Some(Chosen::text("feature")), None]
     );
-    assert_eq!(crate::tests::input(&app).text(), "");
+    assert_eq!(input(&app).text(), "");
 }
 
 #[test]
 fn tab_ticks_several_items_and_enter_picks_them_in_list_order() {
-    let (mut app, agent) = view_app();
-    app.init_resource::<Reported>()
-        .init_resource::<Ran>()
-        .init_resource::<Answered>()
-        .add_observer(report)
-        .add_observer(record_answers)
-        .add_command(
-            "note",
-            "Notes its arguments",
-            |In(args): In<CommandArgs>, mut ran: ResMut<Ran>| {
-                ran.0.push(args.args);
-            },
-        );
+    let (mut app, agent) = pick_app();
     let ticked = PickItem {
         checked: true,
         ..PickItem::new("b.log", "note b")
@@ -101,72 +174,55 @@ fn tab_ticks_several_items_and_enter_picks_them_in_list_order() {
         .item("a.tmp", "note a");
     picker.items.push(ticked);
     let picker = picker.item("c.tmp", "note c");
-    app.world_mut().spawn(picker);
-    app.update();
+    spawn_picker(&mut app, picker);
     // b starts ticked: untick it, tick c, then go back up and tick a.
     press(&mut app, "down tab tab up up tab");
     assert_eq!(shown(&mut app).as_deref(), Some("Delete which files?"));
     press(&mut app, "enter");
-    assert_eq!(
-        app.world().resource::<Reported>().0,
-        [Some(Chosen::items([0, 2]))]
-    );
-    assert_eq!(app.world().resource::<Ran>().0, ["a", "c"]);
+    assert_eq!(reported(&app), [Some(Chosen::items([0, 2]))]);
+    assert_eq!(ran(&app), ["a", "c"]);
 
     // With nothing ticked, Enter answers the selected choice.
     let checks = Ask::new("Which checks?")
         .choice("fmt", "fmt")
         .choice("test", "test")
         .multiple();
-    app.world_mut().spawn((checks, ForAgent(agent)));
-    app.update();
+    spawn_ask(&mut app, agent, checks);
     press(&mut app, "down enter");
-    let answers = &app.world().resource::<Answered>().0;
-    let test = Answer::choice("test");
-    assert_eq!(answers, &[("Which checks?".to_owned(), Some(test))]);
+    assert_answers(&app, &[("Which checks?", Some(Answer::choice("test")))]);
 }
 
 #[test]
 fn a_picker_filled_in_batches_keeps_what_is_typed_and_selected() {
     use rig_harness::pick::Highlighted;
 
-    let (mut app, _) = view_app();
-    app.init_resource::<Reported>().add_observer(report);
+    let (mut app, _) = pick_app();
     let batch = |items: &[&str]| {
         let picker = Picker::new("Files");
         items.iter().fold(picker, |picker, item| {
             picker.item(*item, format!("open {item}"))
         })
     };
-    let picker = app.world_mut().spawn(batch(&["a.rs", "b.rs", "c.md"])).id();
-    app.update();
+    let picker = spawn_picker(&mut app, batch(&["a.rs", "b.rs", "c.md"]));
     type_text(&mut app, "rs");
     press(&mut app, "down");
     let highlighted = |app: &App| app.world().get::<Highlighted>(picker).copied();
     assert_eq!(highlighted(&app), Some(Highlighted(1)));
     // The next batch comes in, an item before the selected one among them.
     let more = batch(&["a.rs", "aa.rs", "b.rs", "c.md", "d.rs"]);
-    app.world_mut().entity_mut(picker).insert(more);
-    app.update();
+    insert(&mut app, picker, more);
     let state = app.world().get::<PickerInput>(picker);
     assert_eq!(state.map(|state| state.filter.as_str()), Some("rs"));
     assert_eq!(highlighted(&app), Some(Highlighted(2)));
     press(&mut app, "enter");
-    assert_eq!(
-        app.world().resource::<Reported>().0,
-        [Some(Chosen::item(2))]
-    );
+    assert_eq!(reported(&app), [Some(Chosen::item(2))]);
     // Despawned by its plugin, a picker closes without a report.
-    let picker = app
-        .world_mut()
-        .spawn(Picker::new("Gone").item("x", ""))
-        .id();
-    app.update();
+    let picker = spawn_picker(&mut app, Picker::new("Gone").item("x", ""));
     app.world_mut().despawn(picker);
     app.update();
     assert_eq!(shown(&mut app), None);
     type_text(&mut app, "hi");
-    assert_eq!(crate::tests::input(&app).text(), "hi");
+    assert_eq!(input(&app).text(), "hi");
 }
 
 /// Each question answered, by title, with its answer: `None` for one
@@ -186,8 +242,7 @@ fn record_answers(
 
 #[test]
 fn the_view_answers_the_questions_of_every_agent() {
-    let (mut app, agent) = view_app();
-    app.init_resource::<Answered>().add_observer(record_answers);
+    let (mut app, agent) = pick_app();
     let can_answer = app
         .world_mut()
         .run_system_cached_with(
@@ -208,64 +263,50 @@ fn the_view_answers_the_questions_of_every_agent() {
     type_text(&mut app, "too slow");
     // Esc refuses the last one.
     press(&mut app, "enter esc");
-    let answered = |title: &str, answer: Option<Answer>| (title.to_owned(), answer);
-    assert_eq!(
-        app.world().resource::<Answered>().0,
-        [
-            answered("Run it?", Some(Answer::choice("no"))),
-            answered("Why not?", Some(Answer::text("too slow"))),
-            answered("Really?", None),
-        ]
+    assert_answers(
+        &app,
+        &[
+            ("Run it?", Some(Answer::choice("no"))),
+            ("Why not?", Some(Answer::text("too slow"))),
+            ("Really?", None),
+        ],
     );
     // An answer from elsewhere closes the question here.
-    let elsewhere = app
-        .world_mut()
-        .spawn((Ask::yes_no("Again?"), ForAgent(agent)))
-        .id();
-    app.update();
+    let elsewhere = spawn_ask(&mut app, agent, Ask::yes_no("Again?"));
     assert_eq!(shown(&mut app).as_deref(), Some("Again?"));
-    app.world_mut()
-        .entity_mut(elsewhere)
-        .insert(Answer::choice("yes").outcome());
-    app.update();
+    insert(&mut app, elsewhere, Answer::choice("yes").outcome());
     assert_eq!(shown(&mut app), None);
 }
 
 #[test]
 fn a_ticked_choice_goes_with_the_note_typed() {
-    let (mut app, agent) = view_app();
-    app.init_resource::<Answered>().add_observer(record_answers);
+    let (mut app, agent) = pick_app();
     let ask = Ask::new("Allow `rm`?")
         .choice("deny", "Deny")
         .choice("allow", "Allow")
         .free_text();
-    app.world_mut().spawn((ask, ForAgent(agent)));
-    app.update();
+    spawn_ask(&mut app, agent, ask);
     // One choice only: ticking Allow unticks Deny.
     press(&mut app, "tab tab");
     type_text(&mut app, "just once");
     press(&mut app, "enter");
-    let noted = Answer::choice("allow").with_text("just once");
-    assert_eq!(
-        app.world().resource::<Answered>().0,
-        [("Allow `rm`?".to_owned(), Some(noted))]
+    assert_answers(
+        &app,
+        &[(
+            "Allow `rm`?",
+            Some(Answer::choice("allow").with_text("just once")),
+        )],
     );
 }
 
 #[test]
 fn a_long_detail_leaves_the_label_half_the_row() {
-    use unicode_width::UnicodeWidthStr;
-
-    let item = Item {
-        id: "",
-        label: "rig_basics::subagents::SubagentsPlugin",
-        detail: Some(
+    let item = detail_item(
+        "rig_basics::subagents::SubagentsPlugin",
+        Some(
             "(rig-basics) Subagents: the task, message and wait tools, with which the agent starts other agents",
         ),
-        checked: false,
-        more: None,
-        parent: None,
-    };
+    );
     let column = detail_column(std::slice::from_ref(&item), 60);
     let row = item.line(60, column).to_string();
     assert_eq!(row.width(), 60, "{row}");
@@ -278,44 +319,21 @@ fn a_long_detail_leaves_the_label_half_the_row() {
 
 #[test]
 fn a_long_label_is_shortened_beside_its_whole_detail() {
-    use unicode_width::UnicodeWidthStr;
-
-    let item = Item {
-        id: "",
-        label: "fix the flaky picker test in the terminal view · ~/code/rigs",
-        detail: Some("$0.42 · 3h ago"),
-        checked: false,
-        more: None,
-        parent: None,
-    };
+    let item = detail_item(
+        "fix the flaky picker test in the terminal view · ~/code/rigs",
+        Some("$0.42 · 3h ago"),
+    );
     let column = detail_column(std::slice::from_ref(&item), 40);
     let row = item.line(40, column).to_string();
     assert_eq!(row.width(), 40, "{row}");
     assert!(row.ends_with(" $0.42 · 3h ago"), "{row}");
     assert!(row.starts_with("fix the flaky picker te…  "), "{row}");
-    let short = Item {
-        id: "",
-        label: "main",
-        detail: None,
-        checked: false,
-        more: None,
-        parent: None,
-    };
-    assert_eq!(short.line(40, 0).to_string(), "main");
+    assert_eq!(detail_item("main", None).line(40, 0).to_string(), "main");
 }
 
 #[test]
 fn details_start_at_one_column() {
-    use unicode_width::UnicodeWidthStr;
-
-    let item = |label, detail| Item {
-        id: "",
-        label,
-        detail: Some(detail),
-        checked: false,
-        more: None,
-        parent: None,
-    };
+    let item = |label, detail| detail_item(label, Some(detail));
     let items = [
         item("main", "the default branch"),
         item("日本語のラベル", "a wide label"),
@@ -365,10 +383,7 @@ fn details_start_at_one_column() {
 
 #[test]
 fn the_whole_detail_shows_after_right() {
-    use crate::TuiTestScreen;
-
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(80, 24));
+    let (mut app, _) = pick_screen(80, 24);
     let words: Vec<String> = (0..12).map(|n| format!("detail{n:02}")).collect();
     let detail = words.join(" ");
     assert_eq!(detail.len(), 107);
@@ -376,43 +391,43 @@ fn the_whole_detail_shows_after_right() {
     if let Some(item) = picker.items.last_mut() {
         item.detail = Some(detail);
     }
-    app.world_mut().spawn(picker);
-    app.update();
-    let screen = |app: &App| app.world().resource::<TuiTestScreen>().rows().join("\n");
-    assert!(!screen(&app).contains("detail11"), "{}", screen(&app));
-    assert!(screen(&app).contains("→ shows more"), "{}", screen(&app));
+    spawn_picker(&mut app, picker);
+    assert!(
+        !screen_text(&app).contains("detail11"),
+        "{}",
+        screen_text(&app)
+    );
+    assert!(
+        screen_text(&app).contains("→ shows more"),
+        "{}",
+        screen_text(&app)
+    );
     press(&mut app, "right");
-    let shown = screen(&app);
+    let shown = screen_text(&app);
     assert!(words.iter().all(|word| shown.contains(word)), "{shown}");
 }
 
 #[test]
 fn typing_lists_the_items_it_names_before_those_it_describes() {
     for (keys, selected) in [("enter", 1), ("down enter", 0)] {
-        let (mut app, _) = view_app();
-        app.init_resource::<Reported>().add_observer(report);
+        let (mut app, _) = pick_app();
         let mut picker = Picker::new("Plugins")
             .item("rig_inspect::InspectPlugin", "")
             .item("rig_basics::reload::ReloadPlugin", "");
         if let Some(item) = picker.items.first_mut() {
             item.detail = Some("[runs until the next reload] The inspect tool.".to_owned());
         }
-        app.world_mut().spawn(picker);
-        app.update();
+        spawn_picker(&mut app, picker);
         type_text(&mut app, "reload");
         press(&mut app, keys);
-        assert_eq!(
-            app.world().resource::<Reported>().0,
-            [Some(Chosen::item(selected))]
-        );
+        assert_eq!(reported(&app), [Some(Chosen::item(selected))]);
     }
 }
 
 #[test]
 fn typing_finds_an_item_by_its_detail_or_full_text() {
     for filter in ["just now", "ancestor"] {
-        let (mut app, _) = view_app();
-        app.init_resource::<Reported>().add_observer(report);
+        let (mut app, _) = pick_app();
         let mut picker = Picker::new("Sessions")
             .item("another session", "")
             .item("fix the parser", "");
@@ -420,39 +435,29 @@ fn typing_finds_an_item_by_its_detail_or_full_text() {
             item.detail = Some("…/repo/work · just now".to_owned());
             item.more = Some("/ancestor/full/repo/work".to_owned());
         }
-        app.world_mut().spawn(picker);
-        app.update();
+        spawn_picker(&mut app, picker);
         type_text(&mut app, filter);
         press(&mut app, "enter");
-        assert_eq!(
-            app.world().resource::<Reported>().0,
-            [Some(Chosen::item(1))],
-            "{filter}"
-        );
+        assert_eq!(reported(&app), [Some(Chosen::item(1))], "{filter}");
     }
 }
 
 #[test]
 fn a_whole_detail_offers_nothing_more() {
-    use crate::TuiTestScreen;
-
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(80, 24));
+    let (mut app, _) = pick_screen(80, 24);
     let mut picker = Picker::new("Models").item("openai/gpt-5", "");
     if let Some(item) = picker.items.last_mut() {
         item.detail = Some("no key".to_owned());
     }
-    app.world_mut().spawn(picker);
-    app.update();
-    let screen = app.world().resource::<TuiTestScreen>().rows().join("\n");
+    spawn_picker(&mut app, picker);
+    let screen = screen_text(&app);
     assert!(screen.contains("no key"), "{screen}");
     assert!(!screen.contains("→ shows more"), "{screen}");
 }
 
 #[test]
 fn a_question_with_initial_text_is_answered_in_the_input_and_the_draft_comes_back() {
-    let (mut app, agent) = view_app();
-    app.init_resource::<Answered>().add_observer(record_answers);
+    let (mut app, agent) = pick_app();
     app.world_mut()
         .resource_mut::<crate::PromptHistory>()
         .entries = vec!["older".into()];
@@ -463,7 +468,7 @@ fn a_question_with_initial_text_is_answered_in_the_input_and_the_draft_comes_bac
     app.world_mut().spawn((body, ForAgent(agent)));
     app.update();
     // The proposed answer is in the input, to edit; nothing is in front.
-    assert_eq!(crate::tests::typed(&app), "Fix the parser");
+    assert_eq!(typed(&app), "Fix the parser");
     press(
         &mut app,
         "backspace backspace backspace backspace backspace backspace",
@@ -473,26 +478,25 @@ fn a_question_with_initial_text_is_answered_in_the_input_and_the_draft_comes_bac
     // The next one takes the input; Shift+Enter adds a line, Up and Ctrl+P
     // stay in the answer, which is not a prompt, and Esc refuses: no
     // answer, nor one cleared, is kept as a prompt.
-    assert_eq!(crate::tests::typed(&app), "It loops.");
+    assert_eq!(typed(&app), "It loops.");
     press(&mut app, "shift+enter");
     type_text(&mut app, "Fixed.");
     press(&mut app, "up up up ctrl+p");
-    assert_eq!(crate::tests::typed(&app), "It loops.\nFixed.");
+    assert_eq!(typed(&app), "It loops.\nFixed.");
     press(&mut app, "ctrl+c");
     type_text(&mut app, "Fixed.");
     press(&mut app, "tab");
     type_text(&mut app, "!");
     press(&mut app, "esc");
-    assert_eq!(crate::tests::typed(&app), "half a thought");
+    assert_eq!(typed(&app), "half a thought");
     let history = &app.world().resource::<crate::PromptHistory>().entries;
     assert_eq!(history, &["older"]);
-    let answered = |title: &str, answer: Option<Answer>| (title.to_owned(), answer);
-    assert_eq!(
-        app.world().resource::<Answered>().0,
-        [
-            answered("PR title", Some(Answer::text("Fix the lexer"))),
-            answered("PR body", None),
-        ]
+    assert_answers(
+        &app,
+        &[
+            ("PR title", Some(Answer::text("Fix the lexer"))),
+            ("PR body", None),
+        ],
     );
     // Nothing reached the agent.
     assert!(
@@ -509,13 +513,15 @@ fn a_question_with_initial_text_is_answered_in_the_input_and_the_draft_comes_bac
 fn a_question_gone_from_the_input_gives_back_the_draft() {
     let (mut app, agent) = view_app();
     type_text(&mut app, "my draft");
-    let title = Ask::new("PR title").initial("Fix the parser");
-    let ask = app.world_mut().spawn((title, ForAgent(agent))).id();
-    app.update();
-    assert_eq!(crate::tests::typed(&app), "Fix the parser");
+    let ask = spawn_ask(
+        &mut app,
+        agent,
+        Ask::new("PR title").initial("Fix the parser"),
+    );
+    assert_eq!(typed(&app), "Fix the parser");
     app.world_mut().despawn(ask);
     app.update();
-    assert_eq!(crate::tests::typed(&app), "my draft");
+    assert_eq!(typed(&app), "my draft");
     press(&mut app, "ctrl+c");
     let history = &app.world().resource::<crate::PromptHistory>().entries;
     assert_eq!(history, &["my draft"]);
@@ -531,12 +537,14 @@ fn a_question_over_a_recalled_prompt_gives_back_the_draft() {
         .entries = vec!["older".into()];
     type_text(&mut app, "my draft");
     press(&mut app, "ctrl+a up");
-    assert_eq!(crate::tests::typed(&app), "older");
-    let title = Ask::new("PR title").initial("Fix the parser");
-    app.world_mut().spawn((title, ForAgent(agent)));
-    app.update();
+    assert_eq!(typed(&app), "older");
+    spawn_ask(
+        &mut app,
+        agent,
+        Ask::new("PR title").initial("Fix the parser"),
+    );
     press(&mut app, "esc");
-    assert_eq!(crate::tests::typed(&app), "my draft");
+    assert_eq!(typed(&app), "my draft");
     let history = &app.world().resource::<crate::PromptHistory>().entries;
     assert_eq!(history, &["older"]);
 }
@@ -547,55 +555,48 @@ fn a_question_over_a_recalled_prompt_gives_back_the_draft() {
 fn what_comes_back_during_a_question_in_the_input_waits_for_it() {
     let (mut app, agent) = view_app();
     type_text(&mut app, "half a thought");
-    let title = Ask::new("PR title").initial("Fix the parser");
-    app.world_mut().spawn((title, ForAgent(agent)));
-    app.update();
+    spawn_ask(
+        &mut app,
+        agent,
+        Ask::new("PR title").initial("Fix the parser"),
+    );
     app.world_mut().write_message(Recalled {
         agent,
         text: "deploy it".to_owned(),
         why: None,
     });
     app.update();
-    assert_eq!(crate::tests::typed(&app), "Fix the parser");
+    assert_eq!(typed(&app), "Fix the parser");
     press(&mut app, "esc");
     app.update();
-    assert_eq!(crate::tests::typed(&app), "deploy it\n\nhalf a thought");
+    assert_eq!(typed(&app), "deploy it\n\nhalf a thought");
 }
 
 #[test]
 fn a_question_beside_the_work_leaves_the_keys_to_the_input() {
-    let (mut app, agent) = view_app();
-    app.init_resource::<Answered>().add_observer(record_answers);
+    let (mut app, agent) = pick_app();
     let offer = Ask::new("Save rule “tabs”?")
         .choice("save", "Save")
         .choice("no", "Dismiss")
         .free_text()
         .inline();
-    app.world_mut().spawn((offer.clone(), ForAgent(agent)));
-    app.update();
+    spawn_ask(&mut app, agent, offer.clone());
     assert_eq!(shown(&mut app), None);
     type_text(&mut app, "go on");
-    assert_eq!(crate::tests::typed(&app), "go on");
+    assert_eq!(typed(&app), "go on");
     press(&mut app, "alt+1");
-    let answered = |answer: &str| {
-        (
-            "Save rule “tabs”?".to_owned(),
-            Some(Answer::choice(answer.to_owned())),
-        )
-    };
-    assert_eq!(app.world().resource::<Answered>().0, [answered("save")]);
+    assert_answers(&app, &[("Save rule “tabs”?", Some(Answer::choice("save")))]);
     // Its keys are free again once none shows.
     press(&mut app, "alt+1");
-    assert_eq!(app.world().resource::<Answered>().0.len(), 1);
+    assert_eq!(answers(&app).len(), 1);
     // The choice after its choices answers it in the input.
-    app.world_mut().spawn((offer, ForAgent(agent)));
-    app.update();
+    spawn_ask(&mut app, agent, offer);
     press(&mut app, "alt+3");
-    assert_eq!(crate::tests::typed(&app), "");
+    assert_eq!(typed(&app), "");
     type_text(&mut app, "only in Go");
     press(&mut app, "enter");
-    assert_eq!(crate::tests::typed(&app), "go on");
-    let last = app.world().resource::<Answered>().0.last().cloned();
+    assert_eq!(typed(&app), "go on");
+    let last = answers(&app).last().cloned();
     let text = Some(Answer::text("only in Go"));
     assert_eq!(last, Some(("Save rule “tabs”?".to_owned(), text)));
 }
@@ -627,8 +628,7 @@ fn the_item_highlighted_is_known_by_its_place_among_all_the_items() {
 /// typed-answer row a bound character types.
 #[test]
 fn a_questions_own_keys_tick_and_enter_answers_exactly_the_ticked() {
-    let (mut app, agent) = view_app();
-    app.init_resource::<Answered>().add_observer(record_answers);
+    let (mut app, agent) = pick_app();
     let keys = ChoiceKeys(vec![
         (KeyCode::Char(' '), ChoiceAction::Tick),
         (KeyCode::Char('a'), ChoiceAction::TickAll),
@@ -645,30 +645,27 @@ fn a_questions_own_keys_tick_and_enter_answers_exactly_the_ticked() {
                     .more("{\"path\":\"b.rs\"}"),
             )
     };
-    app.world_mut()
-        .spawn((ask(), keys.clone(), ForAgent(agent)));
-    app.update();
+    spawn_picker(&mut app, (ask(), keys.clone(), ForAgent(agent)));
     press(&mut app, "space enter");
-    app.world_mut()
-        .spawn((ask(), keys.clone(), ForAgent(agent)));
-    app.update();
+    spawn_picker(&mut app, (ask(), keys.clone(), ForAgent(agent)));
     press(&mut app, "n enter");
-    app.world_mut().spawn((ask(), keys, ForAgent(agent)));
-    app.update();
+    spawn_picker(&mut app, (ask(), keys, ForAgent(agent)));
     // On the typed-answer row, `a` types; the ticks go with the note.
     press(&mut app, "down down");
     type_text(&mut app, "a");
     // Typing selects the first row the filter leaves; go back to the note.
     press(&mut app, "down enter");
-    let answered = |answer: Answer| ("Approve these calls?".to_owned(), Some(answer));
     let none: [&str; 0] = [];
-    assert_eq!(
-        app.world().resource::<Answered>().0,
-        [
-            answered(Answer::choice("1")),
-            answered(Answer::choices(none)),
-            answered(Answer::choices(["0", "1"]).with_text("a")),
-        ]
+    assert_answers(
+        &app,
+        &[
+            ("Approve these calls?", Some(Answer::choice("1"))),
+            ("Approve these calls?", Some(Answer::choices(none))),
+            (
+                "Approve these calls?",
+                Some(Answer::choices(["0", "1"]).with_text("a")),
+            ),
+        ],
     );
 }
 
@@ -678,95 +675,63 @@ fn a_questions_own_keys_tick_and_enter_answers_exactly_the_ticked() {
 #[test]
 fn a_superseded_question_keeps_the_users_ticks() {
     use rig_core::effect::Disposition;
-    use rig_ecs::stage::{EffectRecorded, SupersededBy};
+    use rig_ecs::stage::EffectRecorded;
 
     #[derive(Resource, Default)]
     struct Dispositions(Vec<Disposition>);
 
-    let (mut app, agent) = view_app();
-    app.init_resource::<Answered>()
-        .init_resource::<Dispositions>()
-        .add_observer(record_answers)
-        .add_systems(
-            Last,
-            |mut recorded: MessageReader<EffectRecorded>, mut seen: ResMut<Dispositions>| {
-                let records = recorded.read().map(|record| record.0.disposition);
-                seen.0.extend(records);
-            },
-        );
+    let (mut app, agent) = pick_app();
+    app.init_resource::<Dispositions>().add_systems(
+        Last,
+        |mut recorded: MessageReader<EffectRecorded>, mut seen: ResMut<Dispositions>| {
+            let records = recorded.read().map(|record| record.0.disposition);
+            seen.0.extend(records);
+        },
+    );
     let ask = Ask::new("Approve?")
         .multiple()
         .with(Choice::new("0", "read a.rs").checked())
         .with(Choice::new("1", "read b.rs").checked());
-    let old = app.world_mut().spawn((ask.clone(), ForAgent(agent))).id();
-    app.update();
+    let old = spawn_ask(&mut app, agent, ask.clone());
     // Untick the first, select the second.
     press(&mut app, "tab");
     let joined = ask.with(Choice::new("2", "write c.rs").checked());
-    let new = app.world_mut().spawn((joined, ForAgent(agent))).id();
-    app.world_mut().entity_mut(old).insert(SupersededBy(new));
-    app.update();
+    let new = supersede(&mut app, agent, old, joined);
     let world = app.world_mut();
     let shown = world
         .query_filtered::<Entity, With<PickerInput>>()
         .single(world);
     assert_eq!(shown.ok(), Some(new));
     press(&mut app, "enter");
-    assert_eq!(
-        app.world().resource::<Answered>().0,
-        [("Approve?".to_owned(), Some(Answer::choices(["1", "2"])))]
-    );
+    assert_answers(&app, &[("Approve?", Some(Answer::choices(["1", "2"])))]);
     let seen = &app.world().resource::<Dispositions>().0;
     assert!(seen.contains(&Disposition::Superseded), "{seen:?}");
 }
 
 #[test]
 fn a_superseded_question_adding_a_checked_choice_answers_it_on_enter() {
-    let (mut app, agent) = view_app();
-    app.init_resource::<Answered>().add_observer(record_answers);
+    let (mut app, agent) = pick_app();
     let old_ask = Ask::new("Approve?")
         .multiple()
         .with(Choice::new("0", "read a.rs"))
         .with(Choice::new("1", "read b.rs"));
-    let old = app
-        .world_mut()
-        .spawn((old_ask.clone(), ForAgent(agent)))
-        .id();
-    app.update();
+    let old = spawn_ask(&mut app, agent, old_ask.clone());
     let new_ask = old_ask.with(Choice::new("2", "write c.rs").checked());
-    let new = app.world_mut().spawn((new_ask, ForAgent(agent))).id();
-    app.world_mut()
-        .entity_mut(old)
-        .insert(rig_ecs::stage::SupersededBy(new));
-    app.update();
+    supersede(&mut app, agent, old, new_ask);
     press(&mut app, "enter");
-    assert_eq!(
-        app.world().resource::<Answered>().0,
-        [("Approve?".to_owned(), Some(Answer::choices(["2"])))]
-    );
+    assert_answers(&app, &[("Approve?", Some(Answer::choices(["2"])))]);
 }
 
 #[test]
 fn a_pickers_preview_is_drawn_beside_its_list() {
-    use rig_core::completion::Message;
-    use rig_harness::pick::PickPreview;
-
-    use crate::TuiTestScreen;
-
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(100, 30));
+    let (mut app, _) = pick_screen(100, 30);
     let picker = Picker::new("Sessions").item("fix the parser", "resume a");
-    let mut conversation = rig_core::conversation::Conversation::default();
-    conversation.push(Message::user("why does the parser drop tabs?"));
-    let preview = PickPreview::Conversation {
-        conversation,
-        at: None,
-    };
-    let picker = app.world_mut().spawn((picker, preview)).id();
+    let picker = spawn_picker(
+        &mut app,
+        (picker, preview_msg("why does the parser drop tabs?")),
+    );
     app.update();
-    app.update();
-    let screen = |app: &App| app.world().resource::<TuiTestScreen>().rows().join("\n");
-    let drawn = screen(&app);
+    let drawn = screen_text(&app);
     // In the right half of the picker's box, 90 columns from column 5.
     let row = drawn
         .lines()
@@ -774,42 +739,36 @@ fn a_pickers_preview_is_drawn_beside_its_list() {
     let column = row.and_then(|row| row.chars().position(|c| c == '›'));
     assert!(column.is_some_and(|column| column >= 50), "{drawn}");
     assert!(drawn.contains("fix the parser"), "{drawn}");
-    app.world_mut()
-        .entity_mut(picker)
-        .insert(PickPreview::Text("a saved session".into()));
+    insert(
+        &mut app,
+        picker,
+        PickPreview::Text("a saved session".into()),
+    );
     app.update();
-    app.update();
-    let drawn = screen(&app);
+    let drawn = screen_text(&app);
     assert!(drawn.contains("a saved session"), "{drawn}");
     assert!(!drawn.contains("why does the parser"), "{drawn}");
 }
 
 #[test]
 fn a_previewing_picker_takes_the_screen_over_its_keys_row() {
-    use rig_core::completion::Message;
-    use rig_harness::pick::PickPreview;
+    use crate::TuiFrame;
 
-    use crate::{TuiFrame, TuiTestScreen};
-
-    let conversation = PickPreview::Conversation {
-        conversation: rig_core::conversation::Conversation::from_messages([Message::user(
-            "why does the parser drop tabs?",
-        )]),
-        at: None,
-    };
+    let conversation = preview_msg("why does the parser drop tabs?");
     let text = PickPreview::Text("why does the parser drop tabs?".into());
     for (width, height) in [(60, 30), (140, 50)] {
         for preview in [conversation.clone(), text.clone()] {
-            let (mut app, agent) = view_app();
-            app.insert_resource(TuiTestScreen::new(width, height));
-            if let Some(mut behind) = app.world_mut().get_mut::<Conversation>(agent) {
+            let (mut app, agent) = pick_screen(width, height);
+            if let Some(mut behind) = app
+                .world_mut()
+                .get_mut::<rig_ecs::agent::Conversation>(agent)
+            {
                 behind.push(Message::user("text from the transcript behind"));
             }
             let picker = Picker::new("Sessions").item("fix the parser", "resume a");
-            app.world_mut().spawn((picker, preview));
+            spawn_picker(&mut app, (picker, preview));
             app.update();
-            app.update();
-            let rows = app.world().resource::<TuiTestScreen>().rows();
+            let rows = screen_rows(&app);
             assert!(
                 rows.iter().all(|row| !row.contains("from the transcript")),
                 "{rows:#?}"
@@ -840,21 +799,14 @@ fn a_previewing_picker_takes_the_screen_over_its_keys_row() {
 
 #[test]
 fn a_narrow_keys_row_leaves_out_its_first_keys() {
-    use rig_harness::pick::PickPreview;
-
-    use crate::TuiTestScreen;
-
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(60, 30));
+    let (mut app, _) = pick_screen(60, 30);
     let mut picker = Picker::new("Plugins").item("rig_basics::subagents::SubagentsPlugin", "");
     if let Some(item) = picker.items.last_mut() {
         item.more = Some("(rig-basics) Subagents: ".repeat(60));
     }
-    app.world_mut()
-        .spawn((picker, PickPreview::Text("a plugin".into())));
-    app.update();
+    spawn_picker(&mut app, (picker, PickPreview::Text("a plugin".into())));
     press(&mut app, "right");
-    let rows = app.world().resource::<TuiTestScreen>().rows();
+    let rows = screen_rows(&app);
     let keys = rows.last().map(String::as_str).unwrap_or_default();
     assert_eq!(
         keys.trim(),
@@ -865,12 +817,6 @@ fn a_narrow_keys_row_leaves_out_its_first_keys() {
 
 #[test]
 fn a_long_conversations_preview_lays_out_its_end_or_from_its_entry() {
-    use rig_core::completion::Message;
-    use rig_core::conversation::Conversation;
-    use rig_harness::pick::PickPreview;
-
-    use crate::TuiTestScreen;
-
     let said = |n: usize| format!("start {n} {}end {n}.", "word ".repeat(800));
     let whole = Conversation::from_messages((0..40).map(|n| match n % 2 {
         0 => Message::user(said(n)),
@@ -883,15 +829,13 @@ fn a_long_conversations_preview_lays_out_its_end_or_from_its_entry() {
         (ids.get(3).copied(), "start 3 "),
         (last, "start 39 "),
     ] {
-        let (mut app, _) = view_app();
-        app.insert_resource(TuiTestScreen::new(100, 30));
+        let (mut app, _) = pick_screen(100, 30);
         let picker = Picker::new("Sessions").item("a long session", "resume it");
         let preview = PickPreview::Conversation {
             conversation: whole.clone(),
             at,
         };
-        app.world_mut().spawn((picker, preview));
-        app.update();
+        spawn_picker(&mut app, (picker, preview));
         app.update();
         let world = app.world_mut();
         let mut panes = world.query_filtered::<&TranscriptPane, With<PreviewPane>>();
@@ -917,7 +861,7 @@ fn a_long_conversations_preview_lays_out_its_end_or_from_its_entry() {
             Some(at) => assert_eq!(kept.first(), Some(&at)),
             None => assert_eq!(kept.last(), last.as_ref()),
         }
-        let drawn = app.world().resource::<TuiTestScreen>().rows().join("\n");
+        let drawn = screen_text(&app);
         assert!(drawn.contains(seen), "{drawn}");
     }
 }
@@ -1058,26 +1002,21 @@ fn a_preview_counts_what_its_messages_draw() {
 
 #[test]
 fn a_picker_filled_again_before_its_first_frame_keeps_the_item_it_opened_on() {
-    let (mut app, _) = view_app();
-    app.init_resource::<Reported>().add_observer(report);
+    let (mut app, _) = pick_app();
     let picker = |names: &[&str], selected: usize| Picker {
         selected,
         ..(names.iter()).fold(Picker::new("Model"), |picker, name| {
             picker.item(*name, format!("note {name}"))
         })
     };
-    let entity = app.world_mut().spawn(picker(&["a", "b", "c"], 2)).id();
-    app.update();
+    let entity = spawn_picker(&mut app, picker(&["a", "b", "c"], 2));
     // Its lines move, as the models' do once a sign-in's answer came.
     app.world_mut()
         .entity_mut(entity)
         .insert(picker(&["c", "a", "b"], 1));
     app.update();
     press(&mut app, "enter");
-    assert_eq!(
-        app.world().resource::<Reported>().0,
-        [Some(Chosen::item(0))]
-    );
+    assert_eq!(reported(&app), [Some(Chosen::item(0))]);
 }
 
 /// A picker that binds Enter to ticking: Enter ticks the highlighted row,
@@ -1086,21 +1025,14 @@ fn a_picker_filled_again_before_its_first_frame_keeps_the_item_it_opened_on() {
 /// what Enter and Esc do; Esc closes it without a choice.
 #[test]
 fn a_picker_whose_enter_ticks_mirrors_the_ticks_and_esc_closes_it() {
-    use rig_harness::pick::Ticked;
-
-    use crate::TuiTestScreen;
-
-    let (mut app, _) = view_app();
-    app.init_resource::<Reported>().add_observer(report);
-    app.insert_resource(TuiTestScreen::new(80, 24));
+    let (mut app, _) = pick_screen(80, 24);
     let picker = Picker::new("Plugins")
         .multiple()
         .item("Welcome", "")
         .item("Folded output", "")
         .item("Skills", "");
     let keys = ChoiceKeys(vec![(KeyCode::Enter, ChoiceAction::Tick)]);
-    let entity = app.world_mut().spawn((picker, keys)).id();
-    app.update();
+    let entity = spawn_picker(&mut app, (picker, keys));
     // Enter twice unticks; a third time ticks again.
     press(&mut app, "enter enter enter");
     type_text(&mut app, "fold");
@@ -1108,10 +1040,9 @@ fn a_picker_whose_enter_ticks_mirrors_the_ticks_and_esc_closes_it() {
     type_text(&mut app, "zzz");
     press(&mut app, "enter");
     app.update();
-    let ticked = app.world().get::<Ticked>(entity).cloned();
-    assert_eq!(ticked, Some(Ticked(vec![0, 1])));
+    assert_eq!(ticked_of(&app, entity), Some(Ticked(vec![0, 1])));
     assert_eq!(shown(&mut app).as_deref(), Some("Plugins"));
-    let rows = app.world().resource::<TuiTestScreen>().rows();
+    let rows = screen_rows(&app);
     assert!(
         rows.iter()
             .any(|row| row.contains("Enter ticks, Esc leaves"))
@@ -1120,7 +1051,7 @@ fn a_picker_whose_enter_ticks_mirrors_the_ticks_and_esc_closes_it() {
     );
     press(&mut app, "esc");
     assert_eq!(shown(&mut app), None);
-    assert_eq!(app.world().resource::<Reported>().0, [None]);
+    assert_eq!(reported(&app), [None]);
 }
 
 /// A picker of several with a tree: `fruit` holding `apple` and `pear`,
@@ -1146,8 +1077,7 @@ fn tree() -> (Picker, ChoiceKeys) {
 
 #[test]
 fn search_reveals_ancestors_without_opening_their_other_branches() {
-    let (mut app, _) = view_app();
-    app.insert_resource(crate::TuiTestScreen::new(80, 24));
+    let (mut app, _) = pick_screen(80, 24);
     let (mut picker, _) = tree();
     picker.items.insert(
         2,
@@ -1163,13 +1093,12 @@ fn search_reveals_ancestors_without_opening_their_other_branches() {
             ..PickItem::new("crimson", "")
         },
     );
-    let entity = app.world_mut().spawn(picker).id();
-    app.update();
+    let entity = spawn_picker(&mut app, picker);
     // Finding the open apple branch reveals fruit and its own open subtree,
     // not pear, even though fruit too is open.
     press(&mut app, "right down right down right");
     type_text(&mut app, "apple");
-    let rows = screen_rows(&app).join("\n");
+    let rows = screen_text(&app);
     assert!(
         rows.contains("fruit") && rows.contains("gala") && rows.contains("crimson"),
         "{rows}"
@@ -1181,40 +1110,29 @@ fn search_reveals_ancestors_without_opening_their_other_branches() {
     );
 }
 
-/// The rows of the screen.
-fn screen_rows(app: &App) -> Vec<String> {
-    app.world()
-        .resource::<crate::TuiTestScreen>()
-        .rows()
-        .to_vec()
-}
-
 /// The screen row holding `text`, if one does.
 fn row_with(app: &App, text: &str) -> Option<String> {
     screen_rows(app).into_iter().find(|row| row.contains(text))
 }
 
+fn assert_row(app: &App, text: &str, present: bool) {
+    assert_eq!(
+        row_with(app, text).is_some(),
+        present,
+        "{:#?}",
+        screen_rows(app)
+    );
+}
+
 #[test]
 fn a_tree_opens_and_closes_with_right_and_left_and_a_mixed_branch_shows_it() {
-    use crate::TuiTestScreen;
-
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(80, 24));
-    app.world_mut().spawn(tree());
-    app.update();
+    let (mut app, _) = pick_screen(80, 24);
+    spawn_picker(&mut app, tree());
     // Branches start folded; a branch with some of its items ticked is mixed.
-    assert!(
-        row_with(&app, "apple").is_none(),
-        "{:#?}",
-        screen_rows(&app)
-    );
+    assert_row(&app, "apple", false);
     let fruit = row_with(&app, "fruit").unwrap_or_default();
     assert!(fruit.contains("[~]"), "{fruit}");
-    assert!(
-        row_with(&app, "→ opens").is_some(),
-        "{:#?}",
-        screen_rows(&app)
-    );
+    assert_row(&app, "→ opens", true);
 
     press(&mut app, "right");
     let apple = row_with(&app, "apple").unwrap_or_default();
@@ -1225,23 +1143,17 @@ fn a_tree_opens_and_closes_with_right_and_left_and_a_mixed_branch_shows_it() {
     );
     // Left on an item goes up to its branch; on an open branch it closes it.
     press(&mut app, "down down left left");
-    assert!(row_with(&app, "pear").is_none(), "{:#?}", screen_rows(&app));
-    assert!(row_with(&app, "water").is_some());
+    assert_row(&app, "pear", false);
+    assert_row(&app, "water", true);
     press(&mut app, "down right");
-    assert!(
-        row_with(&app, "pear").is_none(),
-        "a leaf has nothing to open"
-    );
+    assert_row(&app, "pear", false);
 }
 
 #[test]
 fn enter_on_a_branch_switches_it_over_its_items() {
-    use rig_harness::pick::Ticked;
-
     let (mut app, _) = view_app();
-    let entity = app.world_mut().spawn(tree()).id();
-    app.update();
-    let ticked = |app: &App| app.world().get::<Ticked>(entity).cloned();
+    let entity = spawn_picker(&mut app, tree());
+    let ticked = |app: &App| ticked_of(app, entity);
     // Mixed: Enter turns the branch off and leaves its items' own ticks.
     press(&mut app, "enter");
     assert_eq!(ticked(&app), Some(Ticked(vec![1, 3])));
@@ -1261,12 +1173,8 @@ fn enter_on_a_branch_switches_it_over_its_items() {
 
 #[test]
 fn typing_finds_items_in_folded_branches_and_shows_them_under_their_branch() {
-    use crate::TuiTestScreen;
-
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(80, 24));
-    let entity = app.world_mut().spawn(tree()).id();
-    app.update();
+    let (mut app, _) = pick_screen(80, 24);
+    let entity = spawn_picker(&mut app, tree());
     type_text(&mut app, "pear");
     let rows = screen_rows(&app);
     let fruit = line_of(&rows, "fruit");
@@ -1277,100 +1185,65 @@ fn typing_finds_items_in_folded_branches_and_shows_them_under_their_branch() {
     );
     // The found item is the one selected and ticked.
     press(&mut app, "down enter");
-    let ticked = app
-        .world()
-        .get::<rig_harness::pick::Ticked>(entity)
-        .cloned();
-    assert_eq!(ticked, Some(rig_harness::pick::Ticked(vec![0, 1, 2, 3])));
+    assert_eq!(ticked_of(&app, entity), Some(Ticked(vec![0, 1, 2, 3])));
 }
 
 #[test]
 fn right_and_left_show_and_hide_more_in_a_picker_without_a_tree() {
-    use crate::TuiTestScreen;
-
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(80, 24));
+    let (mut app, _) = pick_screen(80, 24);
     let mut picker = Picker::new("Model").item("gpt", "model gpt");
     if let Some(item) = picker.items.last_mut() {
         item.more = Some("a model of the provider openai".to_owned());
     }
-    app.world_mut().spawn(picker);
-    app.update();
-    assert!(row_with(&app, "openai").is_none());
+    spawn_picker(&mut app, picker);
+    assert_row(&app, "openai", false);
     press(&mut app, "right");
-    assert!(
-        row_with(&app, "openai").is_some(),
-        "{:#?}",
-        screen_rows(&app)
-    );
+    assert_row(&app, "openai", true);
     press(&mut app, "left");
-    assert!(
-        row_with(&app, "openai").is_none(),
-        "{:#?}",
-        screen_rows(&app)
-    );
+    assert_row(&app, "openai", false);
 }
 
 #[test]
 fn an_unticked_branch_runs_none_of_its_items_commands_and_keeps_their_ticks() {
-    let (mut app, _) = view_app();
-    app.init_resource::<Reported>()
-        .init_resource::<Ran>()
-        .add_observer(report)
-        .add_command(
-            "note",
-            "Notes its arguments",
-            |In(args): In<CommandArgs>, mut ran: ResMut<Ran>| {
-                ran.0.push(args.args);
-            },
-        );
+    let (mut app, _) = pick_app();
     let (mut picker, _) = tree();
     for item in &mut picker.items {
         item.command = format!("note {}", item.label);
     }
-    app.world_mut().spawn(picker);
-    app.update();
+    spawn_picker(&mut app, picker);
     // Tab on the folded, mixed branch turns it off; Enter answers.
     press(&mut app, "tab enter");
-    assert_eq!(
-        app.world().resource::<Reported>().0,
-        [Some(Chosen::items([1, 3]))]
-    );
-    assert_eq!(app.world().resource::<Ran>().0, ["water"]);
+    assert_eq!(reported(&app), [Some(Chosen::items([1, 3]))]);
+    assert_eq!(ran(&app), ["water"]);
 }
 
 #[test]
 fn typing_or_pasting_selects_the_first_item_found_not_the_branch_above_it() {
-    use rig_harness::pick::Ticked;
-
     for paste in [false, true] {
         let (mut app, _) = view_app();
-        let entity = app.world_mut().spawn(tree()).id();
-        app.update();
+        let entity = spawn_picker(&mut app, tree());
         // "r" finds the branch fruit and pear under it, and water: Enter ticks pear.
         if paste {
-            let pasted = crossterm::event::Event::Paste("r".to_owned());
-            push(&mut app, crate::KeyInput::Event(pasted));
+            push(
+                &mut app,
+                crate::KeyInput::Event(crossterm::event::Event::Paste("r".to_owned())),
+            );
             app.update();
         } else {
             type_text(&mut app, "r");
         }
         press(&mut app, "enter");
-        let ticked = app.world().get::<Ticked>(entity).cloned();
-        assert_eq!(ticked, Some(Ticked(vec![0, 1, 2, 3])), "pasted: {paste}");
+        assert_eq!(
+            ticked_of(&app, entity),
+            Some(Ticked(vec![0, 1, 2, 3])),
+            "pasted: {paste}"
+        );
     }
 }
 
 /// A picker with a tree whose items run `note <label>`: `fruit` holding
 /// `apple`, none ticked, of several when `multiple`.
 fn noting_tree(app: &mut App, multiple: bool) {
-    app.init_resource::<Ran>().add_command(
-        "note",
-        "Notes its arguments",
-        |In(args): In<CommandArgs>, mut ran: ResMut<Ran>| {
-            ran.0.push(args.args);
-        },
-    );
     let mut picker = Picker::new("Fruit");
     if multiple {
         picker = picker.multiple();
@@ -1382,30 +1255,27 @@ fn noting_tree(app: &mut App, multiple: bool) {
             ..PickItem::new("apple", "note apple")
         },
     ];
-    app.world_mut().spawn(picker);
-    app.update();
+    spawn_picker(app, picker);
 }
 
 #[test]
 fn enter_on_an_item_under_a_branch_runs_its_command_in_a_picker_of_one() {
-    let (mut app, _) = view_app();
+    let (mut app, _) = pick_app();
     noting_tree(&mut app, false);
     press(&mut app, "right down enter");
-    assert_eq!(app.world().resource::<Ran>().0, ["apple"]);
+    assert_eq!(ran(&app), ["apple"]);
 }
 
 #[test]
 fn enter_on_an_item_under_a_branch_runs_its_command_with_nothing_ticked() {
-    let (mut app, _) = view_app();
+    let (mut app, _) = pick_app();
     noting_tree(&mut app, true);
     press(&mut app, "right down enter");
-    assert_eq!(app.world().resource::<Ran>().0, ["apple"]);
+    assert_eq!(ran(&app), ["apple"]);
 }
 
 #[test]
 fn a_picker_filled_again_keeps_the_row_selected_among_rows_of_one_label() {
-    use rig_harness::pick::Ticked;
-
     let (mut app, _) = view_app();
     let item = |parent: Option<usize>| PickItem {
         parent,
@@ -1415,8 +1285,7 @@ fn a_picker_filled_again_keeps_the_row_selected_among_rows_of_one_label() {
     let mut picker = Picker::new("Plugins").multiple();
     picker.items = vec![item(None), item(Some(0)), item(None)];
     let keys = ChoiceKeys(vec![(KeyCode::Enter, ChoiceAction::Tick)]);
-    let entity = app.world_mut().spawn((picker.clone(), keys)).id();
-    app.update();
+    let entity = spawn_picker(&mut app, (picker.clone(), keys));
     let refill = |app: &mut App, detail: &str| {
         let mut again = picker.clone();
         for item in &mut again.items {
@@ -1431,13 +1300,10 @@ fn a_picker_filled_again_keeps_the_row_selected_among_rows_of_one_label() {
     refill(&mut app, "- off");
     press(&mut app, "enter");
     refill(&mut app, "on");
-    let ticked = app.world().get::<Ticked>(entity).cloned();
-    assert_eq!(ticked, Some(Ticked(vec![0, 1, 2])));
+    assert_eq!(ticked_of(&app, entity), Some(Ticked(vec![0, 1, 2])));
     assert_eq!(
-        app.world()
-            .get::<rig_harness::pick::Highlighted>(entity)
-            .copied(),
-        Some(rig_harness::pick::Highlighted(1))
+        app.world().get::<Highlighted>(entity).copied(),
+        Some(Highlighted(1))
     );
 }
 
@@ -1459,8 +1325,7 @@ fn a_picker_filled_again_keeps_its_ticks_and_open_branches_on_their_items() {
         picker.items.extend(under);
         picker
     };
-    let picker = app.world_mut().spawn(filled(&["water"])).id();
-    app.update();
+    let picker = spawn_picker(&mut app, filled(&["water"]));
     // Open the branch and tick the pear under it.
     press(&mut app, "down right down down tab");
     let state = |app: &App| {
@@ -1468,15 +1333,12 @@ fn a_picker_filled_again_keeps_its_ticks_and_open_branches_on_their_items() {
         state.map(|state| (state.ticked.clone(), state.open.clone()))
     };
     assert_eq!(state(&app), Some((vec![3], vec![1])));
-    let more = filled(&["bread", "water"]);
-    app.world_mut().entity_mut(picker).insert(more);
-    app.update();
+    insert(&mut app, picker, filled(&["bread", "water"]));
     assert_eq!(state(&app), Some((vec![4], vec![2])));
     // An item gone takes its tick with it.
     let mut fewer = filled(&["water"]);
     fewer.items.pop();
-    app.world_mut().entity_mut(picker).insert(fewer);
-    app.update();
+    insert(&mut app, picker, fewer);
     assert_eq!(state(&app), Some((vec![], vec![1])));
 }
 
@@ -1493,11 +1355,9 @@ fn a_picker_filled_again_finds_each_ticked_item_once() {
         picker
     };
     let ticked = |app: &mut App, was: &[(&str, &str)], keys: &str, now: &[(&str, &str)]| {
-        let picker = app.world_mut().spawn(filled(was)).id();
-        app.update();
+        let picker = spawn_picker(app, filled(was));
         press(app, keys);
-        app.world_mut().entity_mut(picker).insert(filled(now));
-        app.update();
+        insert(app, picker, filled(now));
         let state = app.world().get::<PickerInput>(picker);
         let ticked = state.map(|state| state.ticked.clone());
         app.world_mut().entity_mut(picker).despawn();
@@ -1528,32 +1388,27 @@ fn a_picker_filled_again_finds_each_ticked_item_once() {
 /// with Enter, and the input has the draft back.
 #[test]
 fn a_choice_question_taking_the_place_of_one_in_the_input_is_picked() {
-    use rig_ecs::stage::SupersededBy;
-
-    use crate::tests::{input, typed};
-
     let which = Ask::new("Which?")
         .with(Choice::new("yes", "A"))
         .with(Choice::new("b", "B"));
     for new in [which, Ask::yes_no("Continue?").inline()] {
-        let (mut app, agent) = view_app();
-        app.init_resource::<Answered>().add_observer(record_answers);
+        let (mut app, agent) = pick_app();
         type_text(&mut app, "my draft");
-        let old = Ask::new("Title?").initial("Fix the parser");
-        let old = app.world_mut().spawn((old, ForAgent(agent))).id();
-        app.update();
+        let old = spawn_ask(
+            &mut app,
+            agent,
+            Ask::new("Title?").initial("Fix the parser"),
+        );
         assert_eq!(typed(&app), "Fix the parser");
         let title = new.title.clone();
-        let new = app.world_mut().spawn((new, ForAgent(agent))).id();
-        app.world_mut().entity_mut(old).insert(SupersededBy(new));
-        app.update();
+        let new = supersede(&mut app, agent, old, new);
         let state = app.world().get::<PickerInput>(new);
         assert_eq!(state.map(PickerInput::in_input), Some(false), "{title}");
         assert_eq!(input(&app).answering(), None, "{title}");
         assert_eq!(typed(&app), "my draft", "{title}");
         press(&mut app, "enter");
         let answer = Some(Answer::choice("yes".to_owned()));
-        let answered = app.world().resource::<Answered>().0.last().cloned();
+        let answered = answers(&app).last().cloned();
         assert_eq!(answered, Some((title, answer)));
         assert_eq!(typed(&app), "my draft");
     }
@@ -1564,27 +1419,22 @@ fn a_choice_question_taking_the_place_of_one_in_the_input_is_picked() {
 /// answers it with that.
 #[test]
 fn a_question_in_the_input_taking_the_place_of_a_choice_question_takes_the_input() {
-    use rig_ecs::stage::SupersededBy;
-
-    use crate::tests::{input, typed};
-
-    let (mut app, agent) = view_app();
-    app.init_resource::<Answered>().add_observer(record_answers);
+    let (mut app, agent) = pick_app();
     type_text(&mut app, "my draft");
-    let old = app.world_mut();
-    let old = old.spawn((Ask::yes_no("Continue?"), ForAgent(agent))).id();
-    app.update();
-    let new = Ask::new("Title?").initial("Fix the parser");
-    let new = app.world_mut().spawn((new, ForAgent(agent))).id();
-    app.world_mut().entity_mut(old).insert(SupersededBy(new));
-    app.update();
+    let old = spawn_ask(&mut app, agent, Ask::yes_no("Continue?"));
+    let new = supersede(
+        &mut app,
+        agent,
+        old,
+        Ask::new("Title?").initial("Fix the parser"),
+    );
     let state = app.world().get::<PickerInput>(new);
     assert_eq!(state.map(PickerInput::in_input), Some(true));
     assert_eq!(input(&app).answering(), Some(new));
     assert_eq!(typed(&app), "Fix the parser");
     press(&mut app, "enter");
     let answer = Some(Answer::text("Fix the parser"));
-    let answered = app.world().resource::<Answered>().0.last().cloned();
+    let answered = answers(&app).last().cloned();
     assert_eq!(answered, Some(("Title?".to_owned(), answer)));
     assert_eq!(typed(&app), "my draft");
 }
@@ -1602,14 +1452,14 @@ fn hold_in(app: &mut App, editor: Entity, ask: Entity, initial: &str) {
 /// goes to the main input, which keeps its draft for when it is answered.
 #[test]
 fn a_question_whose_editor_is_gone_goes_to_the_main_input() {
-    use crate::tests::{input, typed};
-
     let (mut app, agent) = view_app();
     type_text(&mut app, "my draft");
     let panel = app.world_mut().spawn(Editor::default()).id();
-    let ask = Ask::new("Title?").initial("Fix the parser");
-    let ask = app.world_mut().spawn((ask, ForAgent(agent))).id();
-    app.update();
+    let ask = spawn_ask(
+        &mut app,
+        agent,
+        Ask::new("Title?").initial("Fix the parser"),
+    );
     hold_in(&mut app, panel, ask, "Fix the parser");
     app.update();
     assert_eq!(typed(&app), "my draft");
@@ -1630,9 +1480,11 @@ fn a_question_closed_elsewhere_leaves_no_editor_answering_it() {
     let mut search = Editor::default();
     search.set("my search");
     let panel = app.world_mut().spawn(search).id();
-    let ask = Ask::new("Title?").initial("Fix the parser");
-    let ask = app.world_mut().spawn((ask, ForAgent(agent))).id();
-    app.update();
+    let ask = spawn_ask(
+        &mut app,
+        agent,
+        Ask::new("Title?").initial("Fix the parser"),
+    );
     hold_in(&mut app, panel, ask, "Fix the parser");
     app.update();
     let held = |app: &App| {
@@ -1640,31 +1492,18 @@ fn a_question_closed_elsewhere_leaves_no_editor_answering_it() {
         editor.map(|editor| (editor.answering(), editor.text().to_owned()))
     };
     assert_eq!(held(&app), Some((Some(ask), "Fix the parser".to_owned())));
-    let elsewhere = Outcome::custom("answered elsewhere");
-    app.world_mut().entity_mut(ask).insert(elsewhere);
-    app.update();
+    insert(&mut app, ask, Outcome::custom("answered elsewhere"));
     assert_eq!(held(&app), Some((None, "my search".to_owned())));
 }
 
 #[test]
 fn r1_a_narrow_branch_picker_is_not_painted_over_by_its_conversation_preview() {
-    use rig_core::completion::Message;
-    use rig_harness::pick::PickPreview;
-
-    let (mut app, _) = view_app();
-    app.insert_resource(crate::TuiTestScreen::new(80, 30));
+    let (mut app, _) = pick_screen(80, 30);
     let mut picker = Picker::new("Session branches").item("the current branch tip", "");
     picker.open_all = true;
-    let preview = PickPreview::Conversation {
-        conversation: rig_core::conversation::Conversation::from_messages([Message::user(
-            "preview-only transcript",
-        )]),
-        at: None,
-    };
-    app.world_mut().spawn((picker, preview));
+    spawn_picker(&mut app, (picker, preview_msg("preview-only transcript")));
     app.update();
-    app.update();
-    let screen = screen_rows(&app).join("\n");
+    let screen = screen_text(&app);
     assert!(screen.contains("the current branch tip"), "{screen}");
     assert!(!screen.contains("preview-only transcript"), "{screen}");
 }

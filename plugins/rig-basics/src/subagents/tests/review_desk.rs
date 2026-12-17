@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent_picker::TeamFact;
 use crate::review_desk::ReviewDeskPlugin;
+use crate::test_support::need;
 use crate::workflow::{Limits, register_read_only};
 use rig_harness_test_support::{ToolOutputs, log_tool_outputs};
 use serde_json::Value;
@@ -70,9 +71,7 @@ fn both_reviewers_get_the_claim_but_only_declared_readers_get_the_evidence() {
                 && !a.allows(TASK)));
             let messages = session.to(worker);
             assert_eq!(messages.len(), 1, "{messages:?}");
-            let Some((_, _, brief)) = messages.first() else {
-                return;
-            };
+            let (_, _, brief) = need!(messages.first());
             let role = world.get::<AgentTitle>(worker).map(|t| t.0.as_str());
             let collector = role == Some("Establish baseline");
             if collector {
@@ -241,10 +240,7 @@ fn compact_only_matching_receipts_from_successful_actions() {
         );
         let request = result.pointer("/reports/0/request").and_then(Value::as_str);
         let chat = session.app.world().get::<Conversation>(session.parent);
-        assert!(request.is_some() && chat.is_some(), "{result}");
-        let Some((request, chat)) = request.zip(chat) else {
-            return;
-        };
+        let (request, chat) = need!(request.zip(chat), "{result}");
         let names = &["trace_claim"];
         assert_eq!(accepted(names, chat, request, "baseline detail"), complete);
         assert!(!accepted(

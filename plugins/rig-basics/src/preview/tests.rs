@@ -3,11 +3,11 @@ use std::time::{Duration, Instant};
 use bevy_app::TaskPoolPlugin;
 use rig_core::effect::{Answered as EffectOutcome, EffectId};
 use rig_core::error::{ErrorKind, ErrorReport};
-use rig_core::message::{ToolFunction, ToolName};
 use rig_core::tool::ChangeKind;
 use rig_tools::Write;
 
 use super::{Preview, PreviewPlugin, Previewed};
+use crate::test_support::{need, tool_call};
 use rig_harness::per_call::AppPerCallExt;
 use rig_harness::prelude::*;
 
@@ -30,25 +30,26 @@ fn preview_then_refuse(
     }
 }
 
-#[test]
-fn a_previewed_write_lists_the_file_it_would_create_and_leaves_the_disk_alone() {
+fn run_preview_write<M>(
+    name: &str,
+    gate: impl IntoScheduleConfigs<bevy_ecs::system::ScheduleSystem, M>,
+    args: serde_json::Value,
+    prepare: impl FnOnce(&std::path::Path, &mut World, Entity),
+) -> Option<(App, Entity, std::path::PathBuf)> {
     let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("preview-{}", std::process::id()));
+    let dir = exe.with_file_name(format!("preview-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).ok();
     let mut app = App::new();
     app.add_plugins((TaskPoolPlugin::default(), AgentPlugin, PreviewPlugin))
         .insert_resource(ProjectRoot(dir.clone()))
         .add_tool_per_call(Write::default(), ToolOptions::default())
-        .add_systems(AgentPass, preview_then_refuse.in_set(Stage::Gate));
+        .add_systems(AgentPass, gate.in_set(Stage::Gate));
     app.finish();
     app.update();
     let world = app.world_mut();
     let agent = spawn_root(world, ()).id();
-    let args = serde_json::json!({ "path": "new.txt", "content": "one\ntwo\n" });
-    let Ok(name) = ToolName::new("write") else {
-        return;
-    };
-    let call = ToolCall::from_wire("w1", ToolFunction::new(name, args));
+    prepare(&dir, world, agent);
+    let call = tool_call("w1", "write", args)?;
     let parent = Effect::with_parent_id(Some(EffectId::from_raw(1)));
     let call = world
         .spawn((ToolRequest { call }, parent, ForAgent(agent)))
@@ -58,6 +59,18 @@ fn a_previewed_write_lists_the_file_it_would_create_and_leaves_the_disk_alone() 
         app.update();
         std::thread::sleep(Duration::from_millis(5));
     }
+    Some((app, call, dir))
+}
+
+#[test]
+fn a_previewed_write_lists_the_file_it_would_create_and_leaves_the_disk_alone() {
+    let args = serde_json::json!({ "path": "new.txt", "content": "one\ntwo\n" });
+    let (app, call, dir) = need!(run_preview_write(
+        "create",
+        preview_then_refuse,
+        args,
+        |_, _, _| {}
+    ));
     let previewed = app.world().get::<Previewed>(call).map(|it| it.0.clone());
     let changes = previewed.clone().and_then(Result::ok).map(|changes| {
         changes
@@ -92,40 +105,22 @@ fn preview_then_allow(
 /// write of a file read then runs for real, and replaces it.
 #[test]
 fn a_previewed_write_of_a_file_read_then_writes_it() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("preview-read-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok();
-    let file = dir.join("old.txt");
-    std::fs::write(&file, "old\n").ok();
-    let mut app = App::new();
-    app.add_plugins((TaskPoolPlugin::default(), AgentPlugin, PreviewPlugin))
-        .insert_resource(ProjectRoot(dir.clone()))
-        .add_tool_per_call(Write::default(), ToolOptions::default())
-        .add_systems(AgentPass, preview_then_allow.in_set(Stage::Gate));
-    app.finish();
-    app.update();
-    let world = app.world_mut();
-    let agent = spawn_root(world, ()).id();
-    if let Some(FilesSeen(seen)) = world.get::<FilesSeen>(agent) {
-        seen.saw_whole(&file, "old\n");
-    }
     let args = serde_json::json!({ "path": "old.txt", "content": "new\n" });
-    let Ok(name) = ToolName::new("write") else {
-        return;
-    };
-    let call = ToolCall::from_wire("w1", ToolFunction::new(name, args));
-    let parent = Effect::with_parent_id(Some(EffectId::from_raw(1)));
-    let call = world
-        .spawn((ToolRequest { call }, parent, ForAgent(agent)))
-        .id();
-    let started = Instant::now();
-    while app.world().get::<Outcome>(call).is_none() && started.elapsed() < Duration::from_secs(5) {
-        app.update();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let (app, call, dir) = need!(run_preview_write(
+        "read",
+        preview_then_allow,
+        args,
+        |dir, world, agent| {
+            let file = dir.join("old.txt");
+            std::fs::write(&file, "old\n").ok();
+            if let Some(FilesSeen(seen)) = world.get::<FilesSeen>(agent) {
+                seen.saw_whole(&file, "old\n");
+            }
+        },
+    ));
     let previewed = app.world().get::<Previewed>(call).map(|it| it.0.is_ok());
     let outcome = app.world().get::<Outcome>(call).map(|it| format!("{it:?}"));
-    let text = std::fs::read_to_string(&file).ok();
+    let text = std::fs::read_to_string(dir.join("old.txt")).ok();
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(previewed, Some(true));
     assert_eq!(text.as_deref(), Some("new\n"), "{outcome:?}");

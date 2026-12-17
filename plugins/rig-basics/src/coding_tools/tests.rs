@@ -9,13 +9,63 @@ use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::rig_core::tool::ToolContext;
 use rig_harness_test_support::{
     Collected, MemoryStore, ToolOutputs, app_on, collect, connect, log_tool_outputs, reply,
-    run_until, start_call,
+    run_until, scratch_dir, start_call,
 };
 use rig_tools::workspace::{Contents, Stat, Workspace};
 use rig_tools::{Shell, ShellArgs};
 
 use super::remote::RemoteHostsPlugin;
 use super::{AttachPlugin, AttachSystems, EditTool, ReadTool, ShellTool, WriteTool};
+
+fn test_dir(name: &str) -> std::path::PathBuf {
+    scratch_dir(&format!("{name}-{}", std::process::id()))
+}
+
+fn slow_attaching(
+    root: &Path,
+) -> (
+    App,
+    std::sync::mpsc::Receiver<()>,
+    Entity,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let slow = Slow::default();
+    let released = slow.released.clone();
+    let (app, wakes, agent) = attaching(Some(Arc::new(slow)), root, "");
+    (app, wakes, agent, released)
+}
+
+fn steer(app: &mut App, agent: Entity, text: &str) -> Entity {
+    let message = app
+        .world_mut()
+        .spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)))
+        .id();
+    app.update();
+    message
+}
+
+fn release(flag: &std::sync::atomic::AtomicBool) {
+    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn warn_texts(app: &App) -> Vec<&str> {
+    app.world()
+        .resource::<Collected<Notice>>()
+        .0
+        .iter()
+        .filter(|notice| notice.level == NoticeLevel::Warn)
+        .map(|notice| notice.text.as_str())
+        .collect()
+}
+
+fn recalled_texts(app: &App) -> Vec<&str> {
+    app.world()
+        .resource::<Collected<Recalled>>()
+        .0
+        .iter()
+        .map(|back| back.text.as_str())
+        .collect()
+}
 
 /// The shell tool on `processes`, cutting as `output` says.
 fn shell(processes: &Processes, output: &ShellOutput) -> PerCallShell {
@@ -25,35 +75,54 @@ fn shell(processes: &Processes, output: &ShellOutput) -> PerCallShell {
     PerCallShell::new(Shell::default(), &mut world)
 }
 
-#[test]
-fn an_agent_with_a_work_dir_reads_and_runs_commands_there() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("work-dir-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok();
-    std::fs::write(dir.join("note.txt"), "in the work dir").ok();
+fn tool_app(configure: impl FnOnce(&mut App)) -> (App, std::sync::mpsc::Receiver<()>) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.add_plugins((AgentPlugin, ReadTool, ShellTool))
-        .init_resource::<ToolOutputs>()
+    app.init_resource::<ToolOutputs>()
         .add_observer(log_tool_outputs);
+    configure(&mut app);
     app.finish();
     app.update();
+    (app, wakes)
+}
+
+fn run_calls<const N: usize>(
+    app: &mut App,
+    wakes: &std::sync::mpsc::Receiver<()>,
+    agent: Entity,
+    calls: [(&str, serde_json::Value); N],
+) -> [String; N] {
     let world = app.world_mut();
-    let agent = spawn_root(world, WorkDir(dir.clone())).id();
-    let calls = [
-        ("read", json!({ "path": "note.txt" })),
-        ("read", json!({ "path": "../note.txt" })),
-        ("shell", json!({ "command": "pwd" })),
-    ];
-    for (n, (tool, args)) in calls.into_iter().enumerate() {
-        start_call(world, agent, (tool, &format!("c{n}")), args);
+    let ids: [String; N] = std::array::from_fn(|n| format!("c{n}"));
+    for (id, (tool, args)) in ids.iter().zip(calls) {
+        start_call(world, agent, (tool, id), args);
     }
-    let output = |world: &World, call: &str| world.resource::<ToolOutputs>().0.get(call).cloned();
-    let ids = ["c0", "c1", "c2"];
-    // The three calls run at once and may end in any order.
-    run_until(&mut app, &wakes, |world| {
-        ids.iter().all(|call| output(world, call).is_some())
+    run_until(app, wakes, |world| {
+        let outputs = &world.resource::<ToolOutputs>().0;
+        ids.iter().all(|id| outputs.contains_key(id))
     });
-    let [read, outside, pwd] = ids.map(|call| output(app.world(), call).unwrap_or_default());
+    let outputs = &app.world().resource::<ToolOutputs>().0;
+    ids.map(|id| outputs.get(&id).cloned().unwrap_or_default())
+}
+
+#[test]
+fn an_agent_with_a_work_dir_reads_and_runs_commands_there() {
+    let dir = test_dir("work-dir");
+    std::fs::write(dir.join("note.txt"), "in the work dir").ok();
+    let (mut app, wakes) = tool_app(|app| {
+        app.add_plugins((AgentPlugin, ReadTool, ShellTool));
+    });
+    let agent = spawn_root(app.world_mut(), WorkDir(dir.clone())).id();
+    // The three calls run at once and may end in any order.
+    let [read, outside, pwd] = run_calls(
+        &mut app,
+        &wakes,
+        agent,
+        [
+            ("read", json!({ "path": "note.txt" })),
+            ("read", json!({ "path": "../note.txt" })),
+            ("shell", json!({ "command": "pwd" })),
+        ],
+    );
     assert!(read.contains("in the work dir"), "{read}");
     assert!(
         !outside.is_empty() && !outside.contains("in the work dir"),
@@ -108,20 +177,18 @@ impl Workspace for Served {
 
 #[test]
 fn a_call_without_a_work_dir_reads_from_the_project_root_in_the_apps_workspace() {
-    let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.insert_resource(ProjectWorkspace(Arc::new(Served)))
-        .insert_resource(ProjectRoot("/served".into()))
-        .add_plugins((AgentPlugin, ReadTool))
-        .init_resource::<ToolOutputs>()
-        .add_observer(log_tool_outputs);
-    app.finish();
-    app.update();
-    let world = app.world_mut();
-    let agent = spawn_root(world, ()).id();
-    start_call(world, agent, ("read", "r1"), json!({ "path": "note.txt" }));
-    let read = |world: &World| world.resource::<ToolOutputs>().0.get("r1").cloned();
-    run_until(&mut app, &wakes, |world| read(world).is_some());
-    let read = read(app.world()).unwrap_or_default();
+    let (mut app, wakes) = tool_app(|app| {
+        app.insert_resource(ProjectWorkspace(Arc::new(Served)))
+            .insert_resource(ProjectRoot("/served".into()))
+            .add_plugins((AgentPlugin, ReadTool));
+    });
+    let agent = spawn_root(app.world_mut(), ()).id();
+    let [read] = run_calls(
+        &mut app,
+        &wakes,
+        agent,
+        [("read", json!({ "path": "note.txt" }))],
+    );
     assert!(read.contains("served text"), "{read}");
 }
 
@@ -172,9 +239,7 @@ fn read_labels(messages: Query<&Incoming, Added<Admitted>>, mut labels: ResMut<L
 
 #[test]
 fn an_agent_attaches_from_its_work_dir_and_is_warned_of_a_missing_path() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("attach-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok();
+    let dir = test_dir("attach");
     std::fs::write(dir.join("a.txt"), "attached text").ok();
     let mut app = App::new();
     app.add_plugins((TaskPoolPlugin::default(), AgentPlugin, AttachPlugin))
@@ -194,13 +259,7 @@ fn an_agent_attaches_from_its_work_dir_and_is_warned_of_a_missing_path() {
     world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
     app.update();
     assert_eq!(app.world().resource::<Labels>().0, ["a.txt"]);
-    let notices = &app.world().resource::<Collected<Notice>>().0;
-    let warned: Vec<&str> = notices
-        .iter()
-        .filter(|notice| notice.level == NoticeLevel::Warn)
-        .map(|notice| notice.text.as_str())
-        .collect();
-    assert_eq!(warned, ["@gone/x.rs: no such file"]);
+    assert_eq!(warn_texts(&app), ["@gone/x.rs: no such file"]);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -208,14 +267,7 @@ fn an_agent_attaches_from_its_work_dir_and_is_warned_of_a_missing_path() {
 fn in_another_workspace_a_message_waits_for_its_files() {
     let served: Arc<dyn Workspace> = Arc::new(Served);
     let (mut app, wakes, agent) = attaching(Some(served), Path::new("/served"), "");
-    let message = app
-        .world_mut()
-        .spawn((
-            Incoming::new("read @note.txt", DeliveryMode::Steer),
-            ForAgent(agent),
-        ))
-        .id();
-    app.update();
+    let message = steer(&mut app, agent, "read @note.txt");
     let held = app.world().get::<Holds>(message).is_some();
     assert!(held, "the message waits for its files");
     run_until(&mut app, &wakes, |world| {
@@ -233,8 +285,7 @@ fn in_another_workspace_a_message_waits_for_its_files() {
 #[cfg(unix)]
 #[test]
 fn a_host_reference_attaches_the_hosts_file() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("attach-host-{}", std::process::id()));
+    let dir = test_dir("attach-host");
     let home = dir.join("home");
     std::fs::create_dir_all(&home).ok();
     std::fs::write(home.join("note.txt"), "ON_THE_HOST").ok();
@@ -320,33 +371,27 @@ impl Workspace for Slow {
 /// it.
 #[test]
 fn a_slow_read_holds_the_message_and_a_stop_recalls_it() {
-    let slow = Slow::default();
-    let released = slow.released.clone();
-    let (mut app, _wakes, agent) = attaching(Some(Arc::new(slow)), Path::new("/nowhere"), "");
+    let (mut app, _wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
     let text = "read @notes.txt";
-    let message = app
-        .world_mut()
-        .spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)))
-        .id();
     let started = std::time::Instant::now();
-    app.update();
+    let message = steer(&mut app, agent, text);
     let waited = started.elapsed();
-    let held = app.world().get::<Holds>(message).is_some();
-    assert!(held, "the message waits for its files");
+    assert!(
+        app.world().get::<Holds>(message).is_some(),
+        "the message waits for its files"
+    );
     assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
     app.world_mut().trigger(StopTurn::new(agent));
     app.update();
     app.update();
     // The read it left, once it ends, sends nothing.
-    released.store(true, std::sync::atomic::Ordering::Relaxed);
+    release(&released);
     let after = std::time::Instant::now();
     while after.elapsed() < std::time::Duration::from_millis(300) {
         app.update();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let recalled = &app.world().resource::<Collected<Recalled>>().0;
-    let back: Vec<&str> = recalled.iter().map(|back| back.text.as_str()).collect();
-    assert_eq!(back, [text]);
+    assert_eq!(recalled_texts(&app), [text]);
     let conversation = app.world().get::<Conversation>(agent);
     assert!(
         conversation.is_none_or(|conversation| conversation.messages().is_empty()),
@@ -419,8 +464,7 @@ fn host_sections(app: &mut App) -> Vec<String> {
 /// the hosts; without hosts there is no such section.
 #[test]
 fn a_host_path_reaches_the_host_the_settings_name() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("remote-hosts-{}", std::process::id()));
+    let dir = test_dir("remote-hosts");
     let home = dir.join("home");
     std::fs::create_dir_all(&home).ok();
     std::fs::write(home.join("note.txt"), "on the host").ok();
@@ -430,32 +474,22 @@ fn a_host_path_reaches_the_host_the_settings_name() {
         "[remote.hosts]\nbench = ['sh', '-c', 'cd \"$0\" && HOME=\"$0\" exec sh -c \"$1\"', '{}']\n",
         home.display()
     );
-    let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.insert_resource(Settings::from_toml(&settings))
-        .insert_resource(ProjectRoot(dir.clone()))
-        .add_plugins((AgentPlugin, ReadTool, ShellTool, RemoteHostsPlugin))
-        .init_resource::<ToolOutputs>()
-        .add_observer(log_tool_outputs);
-    app.finish();
-    app.update();
-    let world = app.world_mut();
-    let agent = spawn_root(world, ()).id();
-    let calls = [
-        ("read", json!({ "path": "bench:~/note.txt" })),
-        ("read", json!({ "path": "note.txt" })),
-        ("shell", json!({ "command": "pwd", "cwd": "bench:~" })),
-    ];
-    for (n, (tool, args)) in calls.into_iter().enumerate() {
-        start_call(world, agent, (tool, &format!("c{n}")), args);
-    }
-    let output = |world: &World, call: &str| world.resource::<ToolOutputs>().0.get(call).cloned();
-    run_until(&mut app, &wakes, |world| {
-        ["c0", "c1", "c2"]
-            .iter()
-            .all(|call| output(world, call).is_some())
+    let (mut app, wakes) = tool_app(|app| {
+        app.insert_resource(Settings::from_toml(&settings))
+            .insert_resource(ProjectRoot(dir.clone()))
+            .add_plugins((AgentPlugin, ReadTool, ShellTool, RemoteHostsPlugin));
     });
-    let [there, here, pwd] =
-        ["c0", "c1", "c2"].map(|call| output(app.world(), call).unwrap_or_default());
+    let agent = spawn_root(app.world_mut(), ()).id();
+    let [there, here, pwd] = run_calls(
+        &mut app,
+        &wakes,
+        agent,
+        [
+            ("read", json!({ "path": "bench:~/note.txt" })),
+            ("read", json!({ "path": "note.txt" })),
+            ("shell", json!({ "command": "pwd", "cwd": "bench:~" })),
+        ],
+    );
     assert!(there.contains("on the host"), "{there}");
     assert!(here.contains("on this machine"), "{here}");
     assert!(pwd.contains(&*home.to_string_lossy()), "{pwd}");
@@ -531,9 +565,7 @@ fn a_resumed_session_draws_its_tool_rows_as_the_live_one_did() {
 
     use super::EditTool;
 
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("resumed-rows-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok();
+    let dir = test_dir("resumed-rows");
     std::fs::write(dir.join("notes.txt"), "one\ntwo\nthree\n").ok();
     let edits = json!([{ "old_text": "two", "new_text": "TWO" }]);
     let model = Model::from_stream_turns([
@@ -590,24 +622,14 @@ fn a_resumed_session_draws_its_tool_rows_as_the_live_one_did() {
 /// too, so the model reads them in the order they were sent.
 #[test]
 fn a_message_does_not_pass_one_whose_files_are_read() {
-    let slow = Slow::default();
-    let released = slow.released.clone();
-    let (mut app, wakes, agent) = attaching(Some(Arc::new(slow)), Path::new("/nowhere"), "");
-    let first = "FIRST_MESSAGE @notes.txt";
-    app.world_mut()
-        .spawn((Incoming::new(first, DeliveryMode::Steer), ForAgent(agent)));
-    app.update();
-    let second = app
-        .world_mut()
-        .spawn((
-            Incoming::new("SECOND_MESSAGE", DeliveryMode::Steer),
-            ForAgent(agent),
-        ))
-        .id();
-    app.update();
-    let held = app.world().get::<Holds>(second).is_some();
-    assert!(held, "the second message waits for the first");
-    released.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (mut app, wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
+    steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
+    let second = steer(&mut app, agent, "SECOND_MESSAGE");
+    assert!(
+        app.world().get::<Holds>(second).is_some(),
+        "the second message waits for the first"
+    );
+    release(&released);
     run_until(&mut app, &wakes, |world| {
         said(world, agent).contains("SECOND_MESSAGE")
     });
@@ -623,20 +645,17 @@ fn a_message_does_not_pass_one_whose_files_are_read() {
 /// behind it, puts both back in the input, in the order they were sent.
 #[test]
 fn a_stop_recalls_every_held_message_in_order() {
-    let slow = Slow::default();
-    let released = slow.released.clone();
-    let (mut app, _wakes, agent) = attaching(Some(Arc::new(slow)), Path::new("/nowhere"), "");
+    let (mut app, _wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
     for text in ["FIRST_MESSAGE @notes.txt", "SECOND_MESSAGE"] {
-        let message = (Incoming::new(text, DeliveryMode::Steer), ForAgent(agent));
-        app.world_mut().spawn(message);
-        app.update();
+        steer(&mut app, agent, text);
     }
     app.world_mut().trigger(StopTurn::new(agent));
     app.update();
-    released.store(true, std::sync::atomic::Ordering::Relaxed);
-    let recalled = &app.world().resource::<Collected<Recalled>>().0;
-    let back: Vec<&str> = recalled.iter().map(|back| back.text.as_str()).collect();
-    assert_eq!(back, ["FIRST_MESSAGE @notes.txt\n\nSECOND_MESSAGE"]);
+    release(&released);
+    assert_eq!(
+        recalled_texts(&app),
+        ["FIRST_MESSAGE @notes.txt\n\nSECOND_MESSAGE"]
+    );
 }
 
 /// A message that is not the user's own, such as a skill's, waiting behind
@@ -644,22 +663,15 @@ fn a_stop_recalls_every_held_message_in_order() {
 /// the input.
 #[test]
 fn a_skills_message_is_not_left_waiting_by_a_stop() {
-    let slow = Slow::default();
-    let released = slow.released.clone();
-    let (mut app, wakes, agent) = attaching(Some(Arc::new(slow)), Path::new("/nowhere"), "");
-    let first = (
-        Incoming::new("FIRST_MESSAGE @notes.txt", DeliveryMode::Steer),
-        ForAgent(agent),
-    );
-    app.world_mut().spawn(first);
-    app.update();
+    let (mut app, wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
+    steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
     let mut skill = Incoming::new("SKILL_BODY", DeliveryMode::Steer);
     skill.author = Author::user().titled("skill");
     let skill = app.world_mut().spawn((skill, ForAgent(agent))).id();
     app.update();
     app.world_mut().trigger(StopTurn::new(agent));
     app.update();
-    released.store(true, std::sync::atomic::Ordering::Relaxed);
+    release(&released);
     assert!(app.world().get::<Holds>(skill).is_none());
     run_until(&mut app, &wakes, |world| {
         said(world, agent).contains("SKILL_BODY")
@@ -671,15 +683,8 @@ fn a_skills_message_is_not_left_waiting_by_a_stop() {
 /// user's message goes on once a stop puts the user's back in the input.
 #[test]
 fn a_read_skills_message_goes_on_after_a_stop() {
-    let slow = Slow::default();
-    let released = slow.released.clone();
-    let (mut app, wakes, agent) = attaching(Some(Arc::new(slow)), Path::new("/nowhere"), "");
-    let first = (
-        Incoming::new("FIRST_MESSAGE @notes.txt", DeliveryMode::Steer),
-        ForAgent(agent),
-    );
-    app.world_mut().spawn(first);
-    app.update();
+    let (mut app, wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
+    steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
     let mut skill = Incoming::new("SKILL_BODY @fast.txt", DeliveryMode::Steer);
     skill.author = Author::user().titled("skill");
     let skill = app.world_mut().spawn((skill, ForAgent(agent))).id();
@@ -694,7 +699,7 @@ fn a_read_skills_message_goes_on_after_a_stop() {
     run_until(&mut app, &wakes, |world| {
         said(world, agent).contains("SKILL_BODY")
     });
-    released.store(true, std::sync::atomic::Ordering::Relaxed);
+    release(&released);
     assert!(said(app.world(), agent).contains("SKILL_BODY"));
 }
 
@@ -704,29 +709,16 @@ fn a_read_skills_message_goes_on_after_a_stop() {
 /// waits.
 #[test]
 fn a_held_messages_local_files_are_attached_at_once() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("attach-local-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok();
+    let dir = test_dir("attach-local");
     std::fs::write(dir.join("fast_local.txt"), "LOCAL_TEXT").ok();
-    let slow = Slow::default();
-    let released = slow.released.clone();
-    let (mut app, wakes, agent) = attaching(Some(Arc::new(slow)), &dir, "");
-    app.world_mut().spawn((
-        Incoming::new("FIRST_MESSAGE @notes.txt", DeliveryMode::Steer),
-        ForAgent(agent),
-    ));
-    app.update();
-    let second = (
-        Incoming::new("SECOND_MESSAGE @fast_local.txt", DeliveryMode::Steer),
-        ForAgent(agent),
-    );
-    let second = app.world_mut().spawn(second).id();
-    app.update();
+    let (mut app, wakes, agent, released) = slow_attaching(&dir);
+    steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
+    let second = steer(&mut app, agent, "SECOND_MESSAGE @fast_local.txt");
     let held = app.world().get::<Holds>(second).is_some();
     let attached = app.world().get::<Incoming>(second).is_some_and(|message| {
         (message.parts.iter()).any(|part| matches!(part, MessagePart::Attachment(_)))
     });
-    released.store(true, std::sync::atomic::Ordering::Relaxed);
+    release(&released);
     assert!(held && attached, "held {held}, attached {attached}");
     run_until(&mut app, &wakes, |world| {
         said(world, agent).contains("SECOND_MESSAGE")
@@ -739,17 +731,10 @@ fn a_held_messages_local_files_are_attached_at_once() {
 /// the host follows when it is read.
 #[test]
 fn a_mixed_messages_local_file_is_attached_at_once() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("attach-mixed-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok();
+    let dir = test_dir("attach-mixed");
     std::fs::write(dir.join("fast_local.txt"), "LOCAL_TEXT").ok();
-    let slow = Slow::default();
-    let released = slow.released.clone();
-    let (mut app, wakes, agent) = attaching(Some(Arc::new(slow)), &dir, "");
-    let text = "MIXED @fast_local.txt @notes.txt";
-    let message = (Incoming::new(text, DeliveryMode::Steer), ForAgent(agent));
-    let message = app.world_mut().spawn(message).id();
-    app.update();
+    let (mut app, wakes, agent, released) = slow_attaching(&dir);
+    let message = steer(&mut app, agent, "MIXED @fast_local.txt @notes.txt");
     let labels = |world: &World| -> Vec<String> {
         let message = world.get::<Incoming>(message);
         let parts = message.into_iter().flat_map(|message| &message.parts);
@@ -761,7 +746,7 @@ fn a_mixed_messages_local_file_is_attached_at_once() {
     };
     let held = app.world().get::<Holds>(message).is_some();
     let attached = labels(app.world());
-    released.store(true, std::sync::atomic::Ordering::Relaxed);
+    release(&released);
     assert!(held, "it waits for the host's file");
     assert_eq!(attached, ["fast_local.txt"]);
     run_until(&mut app, &wakes, |world| {
@@ -774,27 +759,15 @@ fn a_mixed_messages_local_file_is_attached_at_once() {
 /// read, such as one a plugin replaced, goes on.
 #[test]
 fn a_message_goes_on_when_the_one_before_is_dropped() {
-    let slow = Slow::default();
-    let released = slow.released.clone();
-    let (mut app, wakes, agent) = attaching(Some(Arc::new(slow)), Path::new("/nowhere"), "");
-    let first = (
-        Incoming::new("FIRST_MESSAGE @notes.txt", DeliveryMode::Steer),
-        ForAgent(agent),
-    );
-    let first = app.world_mut().spawn(first).id();
-    app.update();
-    let second = (
-        Incoming::new("SECOND_MESSAGE", DeliveryMode::Steer),
-        ForAgent(agent),
-    );
-    let second = app.world_mut().spawn(second).id();
-    app.update();
+    let (mut app, wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
+    let first = steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
+    let second = steer(&mut app, agent, "SECOND_MESSAGE");
     let held = app.world().get::<Holds>(second).is_some();
     app.world_mut().despawn(first);
     run_until(&mut app, &wakes, |world| {
         said(world, agent).contains("SECOND_MESSAGE")
     });
-    released.store(true, std::sync::atomic::Ordering::Relaxed);
+    release(&released);
     assert!(held, "the second message waited for the first");
     assert!(said(app.world(), agent).contains("SECOND_MESSAGE"));
 }
@@ -803,9 +776,7 @@ fn a_message_goes_on_when_the_one_before_is_dropped() {
 /// read later included: images carry no name to the model.
 #[test]
 fn a_mixed_messages_files_keep_the_order_it_names_them() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("attach-order-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok();
+    let dir = test_dir("attach-order");
     std::fs::write(dir.join("fast_local.txt"), "LOCAL_TEXT").ok();
     std::fs::write(dir.join("fast_remote.txt"), "REMOTE_TEXT").ok();
     let (mut app, wakes, agent) = attaching(Some(Arc::new(Slow::default())), &dir, "");
@@ -830,8 +801,7 @@ fn a_mixed_messages_files_keep_the_order_it_names_them() {
 #[test]
 fn a_host_path_that_cannot_be_read_says_why() {
     use std::os::unix::fs::PermissionsExt;
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("attach-host-locked-{}", std::process::id()));
+    let dir = test_dir("attach-host-locked");
     let locked = dir.join("home").join("locked");
     std::fs::create_dir_all(&locked).ok();
     std::fs::write(locked.join("x.txt"), "SECRET").ok();
@@ -854,11 +824,7 @@ fn a_host_path_that_cannot_be_read_says_why() {
     if readable {
         return;
     }
-    let notices = &app.world().resource::<Collected<Notice>>().0;
-    let warned: Vec<&str> = (notices.iter())
-        .filter(|notice| notice.level == NoticeLevel::Warn)
-        .map(|notice| notice.text.as_str())
-        .collect();
+    let warned = warn_texts(&app);
     assert!(
         warned.len() == 1
             && warned
@@ -874,18 +840,17 @@ fn a_host_path_that_cannot_be_read_says_why() {
 /// until it reads them.
 #[test]
 fn each_agent_replaces_only_files_it_saw_itself() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("seen-per-agent-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok();
+    let dir = test_dir("seen-per-agent");
     std::fs::write(dir.join("shared.txt"), "one\n").ok();
     std::fs::write(dir.join("theirs.txt"), "theirs\n").ok();
-    let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.insert_resource(ProjectRoot(dir.clone()))
-        .add_plugins((AgentPlugin, ReadTool, EditTool, WriteTool))
-        .init_resource::<ToolOutputs>()
-        .add_observer(log_tool_outputs);
-    app.finish();
-    app.update();
+    let (mut app, wakes) = tool_app(|app| {
+        app.insert_resource(ProjectRoot(dir.clone())).add_plugins((
+            AgentPlugin,
+            ReadTool,
+            EditTool,
+            WriteTool,
+        ));
+    });
     let world = app.world_mut();
     let main = spawn_root(world, ()).id();
     let helper = spawn_root(world, ()).id();
@@ -936,9 +901,7 @@ fn each_agent_replaces_only_files_it_saw_itself() {
 /// it is to the user, and a missing path too, so neither goes looking.
 #[test]
 fn the_model_is_told_which_files_were_not_attached_and_why() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("unattached-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok();
+    let dir = test_dir("unattached");
     let huge = std::fs::File::create(dir.join("huge.txt"));
     assert!(huge.and_then(|file| file.set_len(17 * 1024 * 1024)).is_ok());
     let (mut app, _, agent) = attaching(None, &dir, "");

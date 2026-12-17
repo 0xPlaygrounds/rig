@@ -1,5 +1,33 @@
 use super::*;
+use crate::transcript::{Part, Transcript};
+use bevy_ecs::prelude::World;
 use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::widgets::Widget;
+
+fn rendered_pane(
+    area: Rect,
+    lines: impl IntoIterator<Item = Line<'static>>,
+) -> (Buffer, PaneState) {
+    let mut buf = Buffer::empty(area);
+    let mut transcript = Transcript::default();
+    let rows = lines.into_iter().map(Into::into).collect();
+    transcript.commit(vec![Part::rows(rows, vec![], usize::from(area.width))]);
+    let pane = PaneState {
+        transcript,
+        area,
+        on_screen: 0..usize::from(area.height),
+        ..PaneState::default()
+    };
+    for ((row, _), row_area) in pane
+        .transcript
+        .rows_in(pane.on_screen.clone())
+        .zip(area.rows())
+    {
+        row.clone().render(row_area, &mut buf);
+    }
+    (buf, pane)
+}
 
 #[test]
 fn streak_requires_proximity_and_time_and_clamps_at_four() {
@@ -122,30 +150,9 @@ fn a_drag_clamps_to_the_surface_and_never_marks_an_overlay() {
 
 #[test]
 fn a_character_drag_reaches_visible_and_covered_heads_on_the_anchor_surface() {
-    use crate::transcript::Part;
-    use bevy_ecs::prelude::World;
-    use ratatui::text::Line;
-    use ratatui::widgets::Widget;
-
     let area = Rect::new(0, 0, 8, 2);
-    let mut buf = Buffer::empty(area);
     let mut world = World::new();
-    let mut transcript = crate::transcript::Transcript::default();
-    transcript.commit(vec![Part::rows(
-        vec![Line::from("first").into(), Line::from("second").into()],
-        vec![],
-        8,
-    )]);
-    let pane = PaneState {
-        transcript,
-        area,
-        on_screen: 0..2,
-        ..PaneState::default()
-    };
-    let rows = pane.transcript.rows_in(0..2);
-    for ((row, _), area) in rows.zip(area.rows()) {
-        row.clone().render(area, &mut buf);
-    }
+    let (mut buf, pane) = rendered_pane(area, [Line::from("first"), Line::from("second")]);
     let popup = Rect::new(3, 1, 3, 1);
     buf.set_string(3, 1, "POP", Style::default());
     let layers = Surfaces(vec![
@@ -171,31 +178,10 @@ fn a_character_drag_reaches_visible_and_covered_heads_on_the_anchor_surface() {
 
 #[test]
 fn a_logical_line_clips_a_wide_glyph_at_an_overlay_and_rejects_a_repainted_hit_row() {
-    use crate::transcript::Part;
-    use bevy_ecs::prelude::World;
-    use ratatui::text::Line;
-    use ratatui::widgets::Widget;
-
     let area = Rect::new(0, 0, 8, 2);
-    let mut buf = Buffer::empty(area);
     let mut world = World::new();
     let pane_id = world.spawn_empty().id();
-    let mut transcript = crate::transcript::Transcript::default();
-    transcript.commit(vec![Part::rows(
-        vec![Line::from("alpha 界a beta").into()],
-        vec![],
-        8,
-    )]);
-    let pane = PaneState {
-        transcript,
-        area,
-        on_screen: 0..2,
-        ..PaneState::default()
-    };
-    let rows = pane.transcript.rows_in(pane.on_screen.clone());
-    for ((row, _), area) in rows.zip(area.rows()) {
-        row.clone().render(area, &mut buf);
-    }
+    let (mut buf, pane) = rendered_pane(area, [Line::from("alpha 界a beta")]);
     // The overlay replaces only the second cell of 界; neither cell may be selected.
     let popup = Rect::new(1, 1, 1, 1);
     buf.set_string(1, 1, "p", Style::default());

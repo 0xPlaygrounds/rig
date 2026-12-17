@@ -2,9 +2,18 @@ use super::*;
 use crate::completion::CacheRetention;
 use crate::error::ProviderError;
 use crate::json_utils::remove_preserving_order;
+use crate::message::{CallId, ToolName};
 use crate::providers::anthropic::wire::AnthropicConfig;
 use crate::test_utils::json_body;
 use crate::wire::WireFrame;
+
+fn anthropic_wire(model: &str) -> Messages {
+    AnthropicConfig::new("test-key").completion(model)
+}
+
+fn tname(name: &str) -> ToolName {
+    ToolName::new(name).expect("tool name")
+}
 
 mod final_cache_control;
 mod response_only_thinking;
@@ -17,8 +26,86 @@ struct Params<'a> {
     request: CompletionRequest,
     prompt_caching: bool,
     /// The request's cache retention.
-    cache: Option<crate::completion::CacheRetention>,
+    cache: Option<CacheRetention>,
     static_prefix_cache_ttl: Option<CacheTtl>,
+}
+
+impl<'a> Params<'a> {
+    fn new(request: CompletionRequest) -> Self {
+        Self {
+            model: CLAUDE_SONNET_4_6,
+            request,
+            prompt_caching: false,
+            cache: None,
+            static_prefix_cache_ttl: None,
+        }
+    }
+    fn model(mut self, model: &'a str) -> Self {
+        self.model = model;
+        self
+    }
+    fn cached(mut self) -> Self {
+        self.prompt_caching = true;
+        self
+    }
+    fn cache(mut self, cache: CacheRetention) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+    fn prefix_ttl(mut self, ttl: CacheTtl) -> Self {
+        self.static_prefix_cache_ttl = Some(ttl);
+        self
+    }
+}
+
+fn body_of(request: CompletionRequest) -> Value {
+    request_body(Params::new(request)).unwrap()
+}
+
+fn cached_body(request: CompletionRequest) -> Value {
+    request_body(Params::new(request).cached()).unwrap()
+}
+
+fn raw_tool(name: &str, cache_control: Option<Value>) -> Value {
+    let mut tool = json!({"name": name, "description": name, "input_schema": {"type": "object"}});
+    if let Some(cc) = cache_control {
+        tool["cache_control"] = cc;
+    }
+    tool
+}
+
+fn cached_tools(n: usize) -> Vec<Value> {
+    (1..=n)
+        .map(|i| {
+            raw_tool(
+                &format!("cached_tool_{i}"),
+                Some(json!({"type": "ephemeral"})),
+            )
+        })
+        .collect()
+}
+
+fn system_cache_ttl(value: &Value) -> Option<&Value> {
+    value["system"]
+        .as_array()
+        .and_then(|blocks| blocks.last())
+        .and_then(|block| block["cache_control"].get("ttl"))
+}
+
+fn message_marks(value: &Value) -> Vec<Vec<bool>> {
+    value["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            m["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b.get("cache_control").is_some())
+                .collect()
+        })
+        .collect()
 }
 
 /// The body `params` builds, its documents placed as `prepare` places them.
@@ -104,77 +191,34 @@ fn fold_reply(body: &serde_json::Value) -> Result<completion::CompletionResponse
 
 #[test]
 fn current_model_default_max_tokens_match_anthropic_limits() {
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_FABLE_5_1),
-        Some(128_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_FABLE_5_2),
-        Some(128_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_FABLE_5),
-        Some(128_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_OPUS_5),
-        Some(128_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_SONNET_5),
-        Some(128_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_OPUS_4_8),
-        Some(128_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_OPUS_4_7),
-        Some(128_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_OPUS_4_6),
-        Some(128_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_SONNET_4_6),
-        Some(128_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_HAIKU_4_5),
-        Some(64_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(
-            crate::catalog::ModelFacts::builtin(),
-            "claude-sonnet-4-20250514"
-        ),
-        Some(64_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(
-            crate::catalog::ModelFacts::builtin(),
-            "claude-opus-4-1-20250805"
-        ),
-        Some(32_000),
-        "the Models API's limit for Claude Opus 4.1"
-    );
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), "claude-3-opus"),
-        None
-    );
-    // An id the catalog does not list takes its family's default.
-    assert_eq!(
-        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), "claude-opus-4.6"),
-        Some(64_000)
-    );
-    assert_eq!(
-        default_max_tokens_for_model(
-            crate::catalog::ModelFacts::builtin(),
-            "claude-sonnet-4-6@20260101"
-        ),
-        Some(64_000)
-    );
+    let facts = crate::catalog::ModelFacts::builtin();
+    // Listed models, plus unlisted ids taking their family's default.
+    for (model, expected) in [
+        (CLAUDE_FABLE_5_1, Some(128_000)),
+        (CLAUDE_FABLE_5_2, Some(128_000)),
+        (CLAUDE_FABLE_5, Some(128_000)),
+        (CLAUDE_OPUS_5, Some(128_000)),
+        (CLAUDE_SONNET_5, Some(128_000)),
+        (CLAUDE_OPUS_4_8, Some(128_000)),
+        (CLAUDE_OPUS_4_7, Some(128_000)),
+        (CLAUDE_OPUS_4_6, Some(128_000)),
+        (CLAUDE_SONNET_4_6, Some(128_000)),
+        (CLAUDE_HAIKU_4_5, Some(64_000)),
+        ("claude-sonnet-4-20250514", Some(64_000)),
+        ("claude-opus-4-1-20250805", Some(32_000)),
+        ("claude-3-opus", None),
+        ("claude-opus-4.6", Some(64_000)),
+        ("claude-sonnet-4-6@20260101", Some(64_000)),
+        ("anthropic/claude-opus-5", Some(128_000)),
+        ("anthropic/gpt-5", None),
+        ("openai/claude-opus-5", None),
+    ] {
+        assert_eq!(
+            default_max_tokens_for_model(facts, model),
+            expected,
+            "{model}"
+        );
+    }
 }
 
 fn generic_tool(name: &str) -> completion::ToolDefinition {
@@ -249,122 +293,56 @@ fn strict_tool_hook_is_a_noop_for_anthropic_compatible_gateways() {
 fn strict_tools_opt_in_marks_and_sanitizes_rig_tools_only() {
     let mut tool = generic_tool("lookup");
     tool.parameters = json!({
-        "type": "object",
-        "additionalProperties": true,
+        "type": "object", "additionalProperties": true, "required": ["query"],
         "properties": {
-            "query": {
-                "type": "string",
-                "minLength": 2,
-                "maxLength": 20,
-                "pattern": "^[a-z]+$",
-                "format": "uuid"
-            },
-            "kind": {
-                "type": "string",
-                "const": "lookup"
-            },
-            "legacy_filter": {
-                "$ref": "#/definitions/LegacyFilter"
-            },
-            "options": {
-                "type": "object",
-                "additionalProperties": true,
-                "properties": {
-                    "limit": {
-                        "type": ["integer", "null"],
-                        "minimum": 1,
-                        "maximum": 100,
-                        "format": "uint32"
-                    }
-                }
-            }
+            "query": {"type": "string", "minLength": 2, "maxLength": 20, "pattern": "^[a-z]+$", "format": "uuid"},
+            "kind": {"type": "string", "const": "lookup"},
+            "legacy_filter": {"$ref": "#/definitions/LegacyFilter"},
+            "options": {"type": "object", "additionalProperties": true,
+                "properties": {"limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 100, "format": "uint32"}}}
         },
-        "definitions": {
-            "LegacyFilter": {
-                "type": "object",
-                "properties": {
-                    "term": { "type": "string" }
-                }
-            }
-        },
-        "required": ["query"]
+        "definitions": {"LegacyFilter": {"type": "object", "properties": {"term": {"type": "string"}}}}
     });
     let request = completion_request_with_tools(
         vec![tool],
-        Some(json!({
-            "tools": [{
-                "type": "mcp_toolset",
-                "name": "remote_tools"
-            }]
-        })),
+        Some(json!({"tools": [{"type": "mcp_toolset", "name": "remote_tools"}]})),
     );
-    let request = request_body_with(
-        Params {
-            model: CLAUDE_SONNET_4_6,
-            request,
-            prompt_caching: false,
-            cache: None,
-            static_prefix_cache_ttl: None,
-        },
-        true,
-    )
-    .unwrap();
-
-    let value = serde_json::to_value(request).unwrap();
+    let value = request_body_with(Params::new(request), true).unwrap();
     let rig_tool = &value["tools"][0];
+    let schema = &rig_tool["input_schema"];
+    let props = &schema["properties"];
     assert_eq!(rig_tool["strict"], true);
-    assert_eq!(rig_tool["input_schema"]["additionalProperties"], false);
-    let required = rig_tool["input_schema"]["required"]
-        .as_array()
-        .expect("strict object schema should list required properties");
-    assert_eq!(required.len(), 1);
-    assert!(required.contains(&json!("query")));
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["required"], json!(["query"]));
+    assert_eq!(props["options"]["additionalProperties"], false);
+    assert!(props["options"].get("required").is_none());
+    assert_eq!(props["query"]["format"], "uuid");
+    assert_eq!(props["kind"]["const"], "lookup");
+    assert_eq!(props["legacy_filter"]["$ref"], "#/definitions/LegacyFilter");
     assert_eq!(
-        rig_tool["input_schema"]["properties"]["options"]["additionalProperties"],
+        schema["definitions"]["LegacyFilter"]["additionalProperties"],
         false
     );
-    assert!(
-        rig_tool["input_schema"]["properties"]["options"]
-            .get("required")
-            .is_none()
-    );
-    let query = &rig_tool["input_schema"]["properties"]["query"];
-    assert_eq!(query["format"], "uuid");
-    for keyword in ["minLength", "maxLength", "pattern"] {
-        assert!(query.get(keyword).is_none());
+    for (node, stripped, guidance) in [
+        (
+            &props["query"],
+            &["minLength", "maxLength", "pattern"][..],
+            &["minLength: 2", "maxLength: 20", "pattern: ^[a-z]+$"][..],
+        ),
+        (
+            &props["options"]["properties"]["limit"],
+            &["format", "minimum", "maximum"][..],
+            &["minimum: 1", "maximum: 100", "format: uint32"][..],
+        ),
+    ] {
+        for kw in stripped {
+            assert!(node.get(kw).is_none(), "{kw}");
+        }
+        let desc = node["description"].as_str().expect("guidance");
+        for g in guidance {
+            assert!(desc.contains(g), "{g} in {desc}");
+        }
     }
-    let query_description = query["description"]
-        .as_str()
-        .expect("unsupported string constraints should become guidance");
-    for guidance in ["minLength: 2", "maxLength: 20", "pattern: ^[a-z]+$"] {
-        assert!(query_description.contains(guidance));
-    }
-    assert_eq!(
-        rig_tool["input_schema"]["properties"]["kind"]["const"],
-        "lookup"
-    );
-    assert_eq!(
-        rig_tool["input_schema"]["properties"]["legacy_filter"]["$ref"],
-        "#/definitions/LegacyFilter"
-    );
-    assert_eq!(
-        rig_tool["input_schema"]["definitions"]["LegacyFilter"]["additionalProperties"],
-        false
-    );
-    let limit = &rig_tool["input_schema"]["properties"]["options"]["properties"]["limit"];
-    assert!(limit.get("format").is_none());
-    assert!(
-        ["minimum", "maximum"]
-            .into_iter()
-            .all(|keyword| limit.get(keyword).is_none())
-    );
-    let limit_description = limit["description"]
-        .as_str()
-        .expect("unsupported numeric constraints should become guidance");
-    for guidance in ["minimum: 1", "maximum: 100", "format: uint32"] {
-        assert!(limit_description.contains(guidance));
-    }
-
     let provider_tool = &value["tools"][1];
     assert_eq!(provider_tool["type"], "mcp_toolset");
     assert!(provider_tool.get("strict").is_none());
@@ -375,15 +353,7 @@ fn strict_tools_opt_in_marks_and_sanitizes_rig_tools_only() {
 fn sent_input_schema(parameters: Value) -> Value {
     let mut tool = generic_tool("act");
     tool.parameters = parameters;
-    let body = request_body(Params {
-        model: CLAUDE_SONNET_4_6,
-        request: completion_request_with_tools(vec![tool], None),
-        prompt_caching: false,
-        cache: None,
-        static_prefix_cache_ttl: None,
-    })
-    .expect("the request encodes");
-    body["tools"][0]["input_schema"].clone()
+    body_of(completion_request_with_tools(vec![tool], None))["tools"][0]["input_schema"].clone()
 }
 
 /// Anthropic answers 400 for a tool whose `input_schema` root has no
@@ -637,16 +607,7 @@ fn opus_4_8_preserves_mid_conversation_system_message() {
         Some("Top-level instruction.".to_string()),
     );
 
-    let request = request_body(Params {
-        model: CLAUDE_OPUS_4_8,
-        request,
-        prompt_caching: false,
-        cache: None,
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap();
-
-    let value = serde_json::to_value(request).unwrap();
+    let value = request_body(Params::new(request).model(CLAUDE_OPUS_4_8)).unwrap();
     assert_eq!(value["system"][0]["text"], "Top-level instruction.");
     assert_eq!(value["system"][1]["text"], "Global history instruction.");
 
@@ -681,16 +642,7 @@ fn opus_4_8_hoists_leading_system_message_when_documents_are_present() {
         additional_props: Default::default(),
     }];
 
-    let request = request_body(Params {
-        model: CLAUDE_OPUS_4_8,
-        request,
-        prompt_caching: false,
-        cache: None,
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap();
-
-    let value = serde_json::to_value(request).unwrap();
+    let value = request_body(Params::new(request).model(CLAUDE_OPUS_4_8)).unwrap();
     assert_eq!(value["system"][0]["text"], "Global history instruction.");
     assert_eq!(value["system"].as_array().map(Vec::len), Some(1));
 
@@ -729,47 +681,24 @@ fn opus_4_8_hoists_leading_system_message_when_documents_are_present() {
 #[test]
 fn opus_4_8_preserves_system_message_after_a_code_execution_result_in_a_container() {
     let reply = json!({
-        "type": "message", "id": "msg_1", "model": CLAUDE_OPUS_4_8, "role": "assistant",
-        "stop_reason": "end_turn", "stop_sequence": null,
-        "usage": {"input_tokens": 1, "output_tokens": 1},
+        "model": CLAUDE_OPUS_4_8, "role": "assistant", "stop_reason": "end_turn", "stop_sequence": null,
         "container": {"id": "container_1", "expires_at": "2026-10-03T00:00:00Z"},
         "content": [
-            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "code_execution",
-                "input": {"code": "print(1)"}},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "code_execution", "input": {"code": "print(1)"}},
             {"type": "code_execution_tool_result", "tool_use_id": "srvtoolu_1",
-                "content": {"type": "code_execution_result", "stdout": "1\n", "stderr": "",
-                    "return_code": 0, "content": []}}
+                "content": {"type": "code_execution_result", "stdout": "1\n", "stderr": "", "return_code": 0, "content": []}}
         ]
     });
-    let wire = AnthropicConfig::new("test-key").completion(CLAUDE_OPUS_4_8);
-    let turn = crate::test_utils::decode_reply(
-        &wire,
-        &hello_request(),
-        crate::wire::Mode::Unary,
-        [WireFrame::Text(reply.to_string())],
-        reply.clone(),
-    )
-    .expect("the reply folds")
-    .message()
-    .expect("a turn");
+    let turn = folded_turn(&anthropic_wire(CLAUDE_OPUS_4_8), &hello_request(), reply);
     let request = completion_request_with_history(
         vec![
-            message::Message::user("run it"),
-            turn,
-            message::Message::System {
-                content: "Answer in Spanish.".to_string(),
-            },
+            Message::user("run it"),
+            Message::Assistant(turn),
+            Message::system("Answer in Spanish."),
         ],
         None,
     );
-    let value = request_body(Params {
-        model: CLAUDE_OPUS_4_8,
-        request,
-        prompt_caching: false,
-        cache: None,
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap();
+    let value = request_body(Params::new(request).model(CLAUDE_OPUS_4_8)).unwrap();
     assert!(value.get("system").is_none(), "{value:#}");
     assert_eq!(value["messages"][2]["role"], "system", "{value:#}");
     assert_eq!(value["container"], json!("container_1"));
@@ -777,19 +706,8 @@ fn opus_4_8_preserves_system_message_after_a_code_execution_result_in_a_containe
 
 /// Encode a history for a model that keeps mid-conversation system messages
 /// and return the wire's `system` and `messages` as JSON.
-fn encode_mid_conversation_history(
-    model: &str,
-    history: Vec<message::Message>,
-) -> serde_json::Value {
-    let request = request_body(Params {
-        model,
-        request: completion_request_with_history(history, None),
-        prompt_caching: false,
-        cache: None,
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap();
-    serde_json::to_value(request).unwrap()
+fn encode_mid_conversation_history(model: &str, history: Vec<message::Message>) -> Value {
+    request_body(Params::new(completion_request_with_history(history, None)).model(model)).unwrap()
 }
 
 /// The agent-loop placement: a system message between an assistant's
@@ -834,380 +752,91 @@ fn sonnet_5_5_defers_a_system_message_past_tool_results() {
 }
 
 #[test]
-fn test_prompt_caching_budget_preserves_three_tool_markers_and_skips_message() {
-    let request = completion_request_with_tools(
+fn prompt_caching_budget_ttl_and_override_matrix() {
+    // Three tool markers use the manual budget (system marked, message skipped) or reduced automatic budget.
+    for (auto, expect_sys, expect_top) in [
+        (None, true, false),
+        (Some(CacheRetention::Short), false, true),
+    ] {
+        let req =
+            completion_request_with_tools(Vec::new(), Some(json!({"tools": cached_tools(3)})));
+        let params = Params::new(req).cached();
+        let params = if let Some(c) = auto {
+            params.cache(c)
+        } else {
+            params
+        };
+        let value = request_body(params).unwrap();
+        let tools = value["tools"].as_array().unwrap();
+        assert!((0..3).all(|i| tools[i]["cache_control"]["type"] == "ephemeral"));
+        assert_eq!(system_has_cache_control(&value), expect_sys);
+        assert!(!last_message_has_cache_control(&value));
+        assert_eq!(value.get("cache_control").is_some(), expect_top);
+    }
+
+    // Null final tool cache_control is replaced; empty tools are omitted.
+    let null_cc = completion_request_with_tools(
         Vec::new(),
-        Some(json!({
-            "tools": [
-                {
-                    "name": "first_cached_tool",
-                    "description": "First cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                },
-                {
-                    "name": "second_cached_tool",
-                    "description": "Second cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                },
-                {
-                    "name": "third_cached_tool",
-                    "description": "Third cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                }
-            ]
-        })),
+        Some(json!({"tools": [raw_tool("final_tool", Some(Value::Null))]})),
     );
-
-    let request = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: true,
-        cache: None,
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap();
-
-    let value = serde_json::to_value(request).unwrap();
-    let tools = value["tools"].as_array().unwrap();
-    assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
-    assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
-    assert_eq!(tools[2]["cache_control"]["type"], "ephemeral");
-    assert!(system_has_cache_control(&value));
-    assert!(!last_message_has_cache_control(&value));
-}
-
-#[test]
-fn test_prompt_caching_replaces_null_final_tool_cache_control() {
-    let request = completion_request_with_tools(
-        Vec::new(),
-        Some(json!({
-            "tools": [{
-                "name": "final_tool",
-                "description": "Final tool",
-                "input_schema": {"type": "object"},
-                "cache_control": null
-            }]
-        })),
-    );
-
-    let request = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: true,
-        cache: None,
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap();
-
-    let value = serde_json::to_value(request).unwrap();
-    let tools = value["tools"].as_array().unwrap();
-    assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
-}
-
-#[test]
-fn test_prompt_caching_automatic_mode_uses_reduced_marker_budget() {
-    let request = completion_request_with_tools(
-        Vec::new(),
-        Some(json!({
-            "tools": [
-                {
-                    "name": "first_cached_tool",
-                    "description": "First cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                },
-                {
-                    "name": "second_cached_tool",
-                    "description": "Second cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                },
-                {
-                    "name": "third_cached_tool",
-                    "description": "Third cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                }
-            ]
-        })),
-    );
-
-    let request = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: true,
-        cache: Some(CacheRetention::Short),
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap();
-
-    let value = serde_json::to_value(request).unwrap();
-    let tools = value["tools"].as_array().unwrap();
-    assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
-    assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
-    assert_eq!(tools[2]["cache_control"]["type"], "ephemeral");
-    assert_eq!(value["cache_control"]["type"], "ephemeral");
-    assert!(!system_has_cache_control(&value));
-    assert!(!last_message_has_cache_control(&value));
-}
-
-#[test]
-fn test_prompt_caching_automatic_mode_errors_when_final_tool_marker_has_no_budget() {
-    let request = completion_request_with_tools(
-        Vec::new(),
-        Some(json!({
-            "tools": [
-                {
-                    "name": "first_cached_tool",
-                    "description": "First cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                },
-                {
-                    "name": "second_cached_tool",
-                    "description": "Second cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                },
-                {
-                    "name": "third_cached_tool",
-                    "description": "Third cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                },
-                {
-                    "name": "final_uncached_tool",
-                    "description": "Final uncached tool",
-                    "input_schema": {"type": "object"}
-                }
-            ]
-        })),
-    );
-
-    let err = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: true,
-        cache: Some(CacheRetention::Short),
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap_err();
-
-    assert!(err.to_string().contains("final non-deferred tool"));
-}
-
-#[test]
-fn test_automatic_caching_errors_when_explicit_tool_markers_exhaust_budget() {
-    let request = completion_request_with_tools(
-        Vec::new(),
-        Some(json!({
-            "tools": [
-                {
-                    "name": "first_cached_tool",
-                    "description": "First cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                },
-                {
-                    "name": "second_cached_tool",
-                    "description": "Second cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                },
-                {
-                    "name": "third_cached_tool",
-                    "description": "Third cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                },
-                {
-                    "name": "fourth_cached_tool",
-                    "description": "Fourth cached tool",
-                    "input_schema": {"type": "object"},
-                    "cache_control": {"type": "ephemeral"}
-                }
-            ]
-        })),
-    );
-
-    let err = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: false,
-        cache: Some(CacheRetention::Short),
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap_err();
-
-    assert!(err.to_string().contains("Too many Anthropic tool"));
-}
-
-#[test]
-fn test_automatic_caching_1h_errors_with_explicit_five_minute_tool_marker() {
-    let request = completion_request_with_tools(
-        Vec::new(),
-        Some(json!({
-            "tools": [{
-                "name": "cached_tool",
-                "description": "Cached tool",
-                "input_schema": {"type": "object"},
-                "cache_control": {"type": "ephemeral"}
-            }]
-        })),
-    );
-
-    let err = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: false,
-        cache: Some(CacheRetention::Long),
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap_err();
-
-    assert!(err.to_string().contains("ttl `1h`"));
-}
-
-#[test]
-fn test_prompt_and_raw_top_level_automatic_caching_1h_uses_1h_generated_markers() {
-    let request = completion_request_with_tools(
-        vec![generic_tool("cached_tool")],
-        Some(json!({
-            "cache_control": {"type": "ephemeral", "ttl": "1h"},
-            "metadata": {"source": "test"}
-        })),
-    );
-
-    let request = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: true,
-        cache: Some(CacheRetention::Short),
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap();
-
-    let value = serde_json::to_value(request).unwrap();
-    let tools = value["tools"].as_array().unwrap();
-    assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
-    assert_eq!(tools[0]["cache_control"]["ttl"], "1h");
     assert_eq!(
-        value["system"]
-            .as_array()
-            .and_then(|blocks| blocks.last())
-            .and_then(|block| block["cache_control"].get("ttl")),
-        Some(&json!("1h"))
+        cached_body(null_cc)["tools"][0]["cache_control"]["type"],
+        "ephemeral"
     );
+    assert!(
+        cached_body(completion_request_with_tools(Vec::new(), None))
+            .get("tools")
+            .is_none()
+    );
+
+    // Raw top-level 1h marker propagates to generated markers while preserving metadata.
+    let raw_1h = completion_request_with_tools(
+        vec![generic_tool("cached_tool")],
+        Some(
+            json!({"cache_control": {"type": "ephemeral", "ttl": "1h"}, "metadata": {"source": "test"}}),
+        ),
+    );
+    let value = request_body(Params::new(raw_1h).cached().cache(CacheRetention::Short)).unwrap();
+    assert_eq!(
+        value["tools"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert_eq!(system_cache_ttl(&value), Some(&json!("1h")));
     assert_eq!(value["cache_control"]["ttl"], "1h");
     assert_eq!(value["metadata"]["source"], "test");
     assert!(!last_message_has_cache_control(&value));
-}
 
-#[test]
-fn test_static_prefix_ttl_with_manual_caching_splits_prefix_and_tail() {
-    let request = completion_request_with_tools(vec![generic_tool("cached_tool")], None);
-
-    let request = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: true,
-        cache: None,
-        static_prefix_cache_ttl: Some(CacheTtl::OneHour),
-    })
-    .unwrap();
-
-    let value = serde_json::to_value(request).unwrap();
-    let tools = value["tools"].as_array().unwrap();
-    assert_eq!(tools[0]["cache_control"]["ttl"], "1h");
-    assert_eq!(
-        value["system"]
-            .as_array()
-            .and_then(|blocks| blocks.last())
-            .and_then(|block| block["cache_control"].get("ttl")),
-        Some(&json!("1h"))
-    );
-    // The tail keeps the 5-minute default: a marker with no `ttl` field.
-    let tail_cache_control = value["messages"]
+    // Manual caching + 1h static prefix splits prefix (1h) and tail (5m default, no ttl field).
+    let req = completion_request_with_tools(vec![generic_tool("cached_tool")], None);
+    let value = request_body(Params::new(req).cached().prefix_ttl(CacheTtl::OneHour)).unwrap();
+    assert_eq!(value["tools"][0]["cache_control"]["ttl"], "1h");
+    assert_eq!(system_cache_ttl(&value), Some(&json!("1h")));
+    let tail = &value["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_array()
-        .and_then(|messages| messages.last())
-        .and_then(|message| message["content"].as_array())
-        .and_then(|content| content.last())
-        .map(|block| &block["cache_control"])
-        .unwrap();
-    assert_eq!(tail_cache_control["type"], "ephemeral");
-    assert!(tail_cache_control.get("ttl").is_none());
-    assert!(value.get("cache_control").is_none());
-}
+        .unwrap()
+        .last()
+        .unwrap()["cache_control"];
+    assert_eq!(tail["type"], "ephemeral");
+    assert!(tail.get("ttl").is_none() && value.get("cache_control").is_none());
 
-#[test]
-fn test_static_prefix_ttl_five_minutes_with_automatic_1h_errors_client_side() {
-    let request = completion_request_with_tools(vec![generic_tool("cached_tool")], None);
-
-    let error = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: false,
-        cache: Some(CacheRetention::Long),
-        static_prefix_cache_ttl: Some(CacheTtl::FiveMinutes),
-    })
-    .unwrap_err();
-
-    let message = error.to_string();
-    assert!(
-        message.contains("with_static_prefix_cache_ttl"),
-        "error should name the knob: {message}"
-    );
-    assert!(
-        message.contains("CacheRetention::Long"),
-        "error should name the conflicting option: {message}"
-    );
-}
-
-#[test]
-fn test_static_prefix_ttl_five_minutes_matches_automatic_default_ttl() {
-    let request = completion_request_with_tools(vec![generic_tool("cached_tool")], None);
-
-    // 5m prefix + 5m (default) top-level is uniform, not an inversion.
-    let request = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: false,
-        cache: Some(CacheRetention::Short),
-        static_prefix_cache_ttl: Some(CacheTtl::FiveMinutes),
-    })
+    // 5m prefix + automatic 5m default serializes explicit "5m"; raw top-level marker beats option.
+    let req = completion_request_with_tools(vec![generic_tool("cached_tool")], None);
+    let value = request_body(
+        Params::new(req)
+            .cache(CacheRetention::Short)
+            .prefix_ttl(CacheTtl::FiveMinutes),
+    )
     .unwrap();
+    assert_eq!(
+        value["tools"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "5m"})
+    );
 
-    let value = serde_json::to_value(request).unwrap();
-    let tools = value["tools"].as_array().unwrap();
-    assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
-    // The explicit knob serializes an explicit `"5m"`, equivalent to the
-    // omitted-`ttl` default.
-    assert_eq!(tools[0]["cache_control"]["ttl"], "5m");
-}
-
-/// A raw top-level marker is above the cache option: its keys win, and the
-/// mapped keys it does not name stay.
-#[test]
-fn a_raw_top_level_marker_beats_the_cache_option() {
-    let request = completion_request_with_tools(
+    let req = completion_request_with_tools(
         Vec::new(),
-        Some(json!({
-            "cache_control": {"type": "ephemeral", "ttl": "5m"}
-        })),
+        Some(json!({"cache_control": {"type": "ephemeral", "ttl": "5m"}})),
     );
-
-    let value = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: false,
-        cache: Some(CacheRetention::Long),
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap();
-
+    let value = request_body(Params::new(req).cache(CacheRetention::Long)).unwrap();
     assert_eq!(
         value["cache_control"],
         json!({"type": "ephemeral", "ttl": "5m"})
@@ -1215,20 +844,65 @@ fn a_raw_top_level_marker_beats_the_cache_option() {
 }
 
 #[test]
-fn test_prompt_caching_without_tools_omits_tools() {
-    let request = completion_request_with_tools(Vec::new(), None);
-
-    let request = request_body(Params {
-        model: "claude-sonnet-4-6",
-        request,
-        prompt_caching: true,
-        cache: None,
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap();
-
-    let value = serde_json::to_value(request).unwrap();
-    assert!(value.get("tools").is_none());
+fn prompt_caching_invalid_configurations_error_client_side() {
+    let mut three_plus_one = cached_tools(3);
+    three_plus_one.push(raw_tool("final_uncached_tool", None));
+    let cases = [
+        (
+            Params::new(completion_request_with_tools(
+                Vec::new(),
+                Some(json!({"tools": three_plus_one})),
+            ))
+            .cached()
+            .cache(CacheRetention::Short),
+            &["final non-deferred tool"][..],
+        ),
+        (
+            Params::new(completion_request_with_tools(
+                Vec::new(),
+                Some(json!({"tools": cached_tools(4)})),
+            ))
+            .cache(CacheRetention::Short),
+            &["Too many Anthropic tool"][..],
+        ),
+        (
+            Params::new(completion_request_with_tools(
+                Vec::new(),
+                Some(json!({"tools": cached_tools(1)})),
+            ))
+            .cache(CacheRetention::Long),
+            &["ttl `1h`"][..],
+        ),
+        (
+            Params::new(completion_request_with_tools(
+                vec![generic_tool("cached_tool")],
+                None,
+            ))
+            .cache(CacheRetention::Long)
+            .prefix_ttl(CacheTtl::FiveMinutes),
+            &["with_static_prefix_cache_ttl", "CacheRetention::Long"][..],
+        ),
+        (
+            Params::new(completion_request_with_tools(
+                vec![generic_tool("cached_tool")],
+                Some(json!({"cache_control": {"type": "persistent"}})),
+            )),
+            &["additional_params.cache_control"][..],
+        ),
+        (
+            Params::new(completion_request_with_tools(
+                vec![generic_tool("cached_tool")],
+                Some(json!({"cache_control": {"type": "ephemeral", "ttl": "1d"}})),
+            )),
+            &["additional_params.cache_control"][..],
+        ),
+    ];
+    for (params, needles) in cases {
+        let msg = request_body(params).unwrap_err().to_string();
+        for needle in needles {
+            assert!(msg.contains(needle), "expected `{needle}` in: {msg}");
+        }
+    }
 }
 
 /// A block whose provider item is current replays the item verbatim:
@@ -1346,48 +1020,37 @@ fn an_assistant_image_is_sent_as_its_placeholder() {
 fn encodes_states_exactly_the_media_the_encoder_carries() {
     use crate::completion::{Media, Place, ReplayTarget};
     use message::{
-        Audio, AudioMediaType, DocumentContent, DocumentMediaType as Doc,
-        DocumentSourceKind as Source, Image, ImageMediaType, Video, VideoMediaType,
+        Audio, AudioMediaType, DocumentContent, DocumentData, DocumentMediaType as Doc,
+        DocumentSourceKind as Source, Image, ImageMediaType as Img, ToolResult, Video,
+        VideoMediaType,
     };
 
-    let wire = AnthropicConfig::new("test-key").completion(CLAUDE_SONNET_4_6);
-    let image = |data: Source, media_type: Option<ImageMediaType>| Image {
+    let wire = anthropic_wire(CLAUDE_SONNET_4_6);
+    let img = |data, media_type| Image {
         data,
         media_type,
         ..Image::default()
     };
-    let document = |data: Source, media_type: Option<Doc>| DocumentContent {
-        data: data.into(),
+    let doc = |data: DocumentData, media_type| DocumentContent {
+        data,
         media_type,
         additional_params: None,
     };
-    let text = |text: &str, media_type: Option<Doc>| DocumentContent {
-        data: message::DocumentData::Text(text.into()),
-        media_type,
-        additional_params: None,
-    };
-    let images = [
-        (
-            image(Source::base64("aGk="), Some(ImageMediaType::PNG)),
-            true,
-        ),
-        (image(Source::base64("aGk="), None), false),
-        (
-            image(Source::base64("aGk="), Some(ImageMediaType::HEIC)),
-            false,
-        ),
-        (image(Source::url("https://example.com/a.png"), None), true),
-        (image(Source::file_id("file_image"), None), true),
-    ];
-    for (image, carried) in images {
-        let in_result = message::UserContent::ToolResult(message::ToolResult {
-            call: message::CallId::from_wire("toolu_1"),
-            name: message::ToolName::new("shot").expect("tool name"),
-            content: vec![message::ToolResultContent::Image(image.clone())],
+    for (image, carried) in [
+        (img(Source::base64("aGk="), Some(Img::PNG)), true),
+        (img(Source::base64("aGk="), None), false),
+        (img(Source::base64("aGk="), Some(Img::HEIC)), false),
+        (img(Source::url("https://example.com/a.png"), None), true),
+        (img(Source::file_id("file_image"), None), true),
+    ] {
+        let in_result = UserContent::ToolResult(ToolResult {
+            call: CallId::from_wire("toolu_1"),
+            name: tname("shot"),
+            content: vec![ToolResultContent::Image(image.clone())],
             is_error: false,
         });
         for (place, part) in [
-            (Place::User, message::UserContent::Image(image.clone())),
+            (Place::User, UserContent::Image(image.clone())),
             (Place::ToolResult, in_result),
         ] {
             assert_eq!(
@@ -1399,40 +1062,51 @@ fn encodes_states_exactly_the_media_the_encoder_carries() {
         }
         assert!(!wire.encodes(CLAUDE_SONNET_4_6, Media::Image(&image, Place::Assistant)));
     }
-    let documents = [
-        (document(Source::base64("JVBERi0="), Some(Doc::PDF)), true),
+    for (document, carried) in [
+        (doc(Source::base64("JVBERi0=").into(), Some(Doc::PDF)), true),
         (
-            document(Source::url("https://example.com/a.pdf"), Some(Doc::PDF)),
+            doc(
+                Source::url("https://example.com/a.pdf").into(),
+                Some(Doc::PDF),
+            ),
             true,
         ),
         (
-            document(Source::url("https://example.com/a.pdf"), None),
+            doc(Source::url("https://example.com/a.pdf").into(), None),
             true,
         ),
         (
-            document(Source::url("https://example.com/a.txt"), Some(Doc::TXT)),
+            doc(
+                Source::url("https://example.com/a.txt").into(),
+                Some(Doc::TXT),
+            ),
             false,
         ),
-        (document(Source::file_id("file_doc"), None), true),
-        (text("plain", Some(Doc::TXT)), true),
-        (text("plain", None), true),
-        (document(Source::base64("cGxhaW4="), Some(Doc::TXT)), true),
+        (doc(Source::file_id("file_doc").into(), None), true),
         (
-            document(Source::base64("cmlnLG1hdHJpeAo="), Some(Doc::CSV)),
+            doc(DocumentData::Text("plain".into()), Some(Doc::TXT)),
             true,
         ),
-        (text("<p>hi</p>", Some(Doc::HTML)), true),
-        (document(Source::base64("//79"), Some(Doc::CSV)), false),
-        (document(Source::base64("cGxhaW4="), None), false),
-    ];
-    for (document, carried) in documents {
+        (doc(DocumentData::Text("plain".into()), None), true),
+        (doc(Source::base64("cGxhaW4=").into(), Some(Doc::TXT)), true),
+        (
+            doc(Source::base64("cmlnLG1hdHJpeAo=").into(), Some(Doc::CSV)),
+            true,
+        ),
+        (
+            doc(DocumentData::Text("<p>hi</p>".into()), Some(Doc::HTML)),
+            true,
+        ),
+        (doc(Source::base64("//79").into(), Some(Doc::CSV)), false),
+        (doc(Source::base64("cGxhaW4=").into(), None), false),
+    ] {
         assert_eq!(
             wire.encodes(CLAUDE_SONNET_4_6, Media::Document(&document)),
             carried,
             "{document:?}"
         );
         assert_eq!(
-            user_wire(message::UserContent::Document(document.clone())).is_ok(),
+            user_wire(UserContent::Document(document.clone())).is_ok(),
             carried,
             "{document:?}"
         );
@@ -1448,8 +1122,8 @@ fn encodes_states_exactly_the_media_the_encoder_carries() {
     };
     assert!(!wire.encodes(CLAUDE_SONNET_4_6, Media::Audio(&audio)));
     assert!(!wire.encodes(CLAUDE_SONNET_4_6, Media::Video(&video)));
-    assert!(user_wire(message::UserContent::Audio(audio)).is_err());
-    assert!(user_wire(message::UserContent::Video(video)).is_err());
+    assert!(user_wire(UserContent::Audio(audio)).is_err());
+    assert!(user_wire(UserContent::Video(video)).is_err());
 }
 
 /// A text-family document is sent as a text source, its base64 data
@@ -1481,14 +1155,13 @@ fn a_text_family_document_is_sent_as_its_text() {
             "untyped",
         ),
     ] {
-        let converted = user_wire(message::UserContent::Document(message::DocumentContent {
+        let value = user_wire(UserContent::Document(message::DocumentContent {
             data,
             media_type,
             additional_params: None,
         }))
         .expect("the document converts")
         .expect("a block");
-        let value = serde_json::to_value(&converted).expect("the message serializes");
         assert_eq!(
             value["content"][0]["source"],
             json!({"type": "text", "media_type": "text/plain", "data": text})
@@ -1956,32 +1629,23 @@ fn a_server_tool_result_never_replays_without_its_use() {
 /// vendor's catalog row, which carries the Anthropic facts itself.
 #[test]
 fn context_binding_reads_anthropics_ids_and_their_snapshots() {
-    for model in [
-        "claude-opus-5-5",
-        "claude-opus-5-5-20260101",
-        "claude-opus-5",
-        "anthropic/claude-opus-5",
-        "claude-fable-5-1",
-        "claude-fable-5-2",
-        "claude-sonnet-5-5",
+    let facts = ModelFacts::builtin();
+    for (model, binds) in [
+        ("claude-opus-5-5", true),
+        ("claude-opus-5-5-20260101", true),
+        ("claude-opus-5", true),
+        ("anthropic/claude-opus-5", true),
+        ("claude-fable-5-1", true),
+        ("claude-fable-5-2", true),
+        ("claude-sonnet-5-5", true),
+        ("claude-sonnet-5", false),
+        ("claude-haiku-4-5-20251001", false),
+        ("anthropic/claude-opus-5.5", false),
+        ("claude-opus-5.5", false),
+        ("us.anthropic.claude-opus-5", false),
+        ("gpt-5", false),
     ] {
-        assert!(
-            binds_context(crate::catalog::ModelFacts::builtin(), model),
-            "{model}"
-        );
-    }
-    for model in [
-        "claude-sonnet-5",
-        "claude-haiku-4-5-20251001",
-        "anthropic/claude-opus-5.5",
-        "claude-opus-5.5",
-        "us.anthropic.claude-opus-5",
-        "gpt-5",
-    ] {
-        assert!(
-            !binds_context(crate::catalog::ModelFacts::builtin(), model),
-            "{model}"
-        );
+        assert_eq!(binds_context(facts, model), binds, "{model}");
     }
 }
 
@@ -2009,14 +1673,7 @@ fn thinking_without_a_binding_replays_another_contexts_turn_as_text() {
     let mut request = completion_request_with_history(history, None);
     request.tools = vec![generic_tool("add").into(), generic_tool("mul").into()];
     request.additional_params = Some(json!({"thinking": {"type": "between_tools"}}));
-    let value = request_body(Params {
-        model: CLAUDE_SONNET_5_5,
-        request,
-        prompt_caching: false,
-        cache: None,
-        static_prefix_cache_ttl: None,
-    })
-    .expect("encodes");
+    let value = request_body(Params::new(request).model(CLAUDE_SONNET_5_5)).expect("encodes");
     assert_eq!(
         value["thinking"],
         json!({"type": "between_tools"}),
@@ -2056,14 +1713,7 @@ fn a_stopped_reply_goes_back_as_its_text() {
     ];
     let mut request = completion_request_with_history(history, None);
     request.tools = vec![generic_tool("add").into()];
-    let value = request_body(Params {
-        model: CLAUDE_SONNET_5_5,
-        request,
-        prompt_caching: false,
-        cache: None,
-        static_prefix_cache_ttl: None,
-    })
-    .expect("encodes");
+    let value = request_body(Params::new(request).model(CLAUDE_SONNET_5_5)).expect("encodes");
     assert_eq!(
         value.get("messages"),
         Some(&json!([
@@ -2229,24 +1879,8 @@ fn adversarial_histories_encode_to_requests_anthropic_takes() {
     for model in [CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6] {
         for (label, history) in &cases {
             let mut request = CompletionRequest::from(history.clone()).max_tokens(64);
-            request.tools = vec![
-                completion::ToolDefinition {
-                    name: ToolName::new("lookup").expect("name"),
-                    description: "d".into(),
-                    parameters: json!({"type": "object", "properties": {}}),
-                    annotations: Default::default(),
-                    strict: None,
-                    provenance: None,
-                }
-                .into(),
-            ];
-            let body = match request_body(Params {
-                model,
-                request,
-                prompt_caching: false,
-                cache: None,
-                static_prefix_cache_ttl: None,
-            }) {
+            request.tools = vec![generic_tool("lookup").into()];
+            let body = match request_body(Params::new(request).model(model)) {
                 Ok(body) => body,
                 Err(error) => {
                     failures.push(format!("{model} {label}: {error}"));
@@ -2299,22 +1933,20 @@ fn tool_input_streaming_sent(
 /// a prompt cache keys on never change; a provider tool is left as given,
 /// and a request without Rig tools asks nothing.
 #[test]
-fn a_request_with_tools_asks_for_eager_tool_input_on_every_dialect() {
-    use crate::providers::anthropic::wire::{ANTHROPIC, MINIMAX, MOONSHOT, XIAOMIMIMO, ZAI};
+fn tool_input_streaming_modes_serde_and_dialects() {
+    use crate::providers::anthropic::wire::{
+        ANTHROPIC, MINIMAX, MOONSHOT, Messages, ToolInputStreaming, XIAOMIMIMO, ZAI,
+    };
     for dialect in [ANTHROPIC, ZAI, MINIMAX, MOONSHOT, XIAOMIMIMO] {
         let wire = AnthropicConfig::with_key(&dialect, "k").completion("some-model");
-        assert_eq!(
-            tool_input_streaming_sent(&wire, Mode::Streaming, vec![generic_tool("lookup")]),
-            (vec![Some(json!(true)), None], None),
-            "{}",
-            dialect.name
-        );
-        assert_eq!(
-            tool_input_streaming_sent(&wire, Mode::Unary, vec![generic_tool("lookup")]),
-            (vec![Some(json!(true)), None], None),
-            "{}",
-            dialect.name
-        );
+        for mode in [Mode::Streaming, Mode::Unary] {
+            assert_eq!(
+                tool_input_streaming_sent(&wire, mode, vec![generic_tool("lookup")]),
+                (vec![Some(json!(true)), None], None),
+                "{} {mode:?}",
+                dialect.name
+            );
+        }
         assert_eq!(
             tool_input_streaming_sent(&wire, Mode::Streaming, Vec::new()),
             (vec![None], None),
@@ -2322,64 +1954,66 @@ fn a_request_with_tools_asks_for_eager_tool_input_on_every_dialect() {
             dialect.name
         );
     }
-}
 
-/// A gateway that rejects the per-tool field gets the beta flag instead,
-/// beside the caller's own flags, and one that rejects both gets neither.
-#[test]
-fn tool_input_streaming_falls_back_to_the_beta_flag_or_off() {
-    use crate::providers::anthropic::wire::ToolInputStreaming;
     let provider = AnthropicConfig::new("k").with_beta("files-api-2025-04-14");
-    let beta = provider
-        .completion(CLAUDE_SONNET_4_6)
-        .with_tool_input_streaming(ToolInputStreaming::BetaHeader);
-    assert_eq!(
-        tool_input_streaming_sent(&beta, Mode::Streaming, vec![generic_tool("lookup")]),
+    let beta_only = Some("files-api-2025-04-14".to_owned());
+    let both = Some("files-api-2025-04-14,fine-grained-tool-streaming-2025-05-14".to_owned());
+    for (setting, mode, with_tool, eager, beta) in [
         (
+            ToolInputStreaming::BetaHeader,
+            Mode::Streaming,
+            true,
             vec![None, None],
-            Some("files-api-2025-04-14,fine-grained-tool-streaming-2025-05-14".to_owned())
-        )
-    );
-    assert_eq!(
-        tool_input_streaming_sent(&beta, Mode::Unary, vec![generic_tool("lookup")]),
+            both.clone(),
+        ),
         (
+            ToolInputStreaming::BetaHeader,
+            Mode::Unary,
+            true,
             vec![None, None],
-            Some("files-api-2025-04-14,fine-grained-tool-streaming-2025-05-14".to_owned())
-        )
-    );
-    assert_eq!(
-        tool_input_streaming_sent(&beta, Mode::Streaming, Vec::new()),
-        (vec![None], Some("files-api-2025-04-14".to_owned()))
-    );
-    let off = provider
-        .completion(CLAUDE_SONNET_4_6)
-        .with_tool_input_streaming(ToolInputStreaming::Off);
-    assert_eq!(
-        tool_input_streaming_sent(&off, Mode::Streaming, vec![generic_tool("lookup")]),
-        (vec![None, None], Some("files-api-2025-04-14".to_owned()))
-    );
-}
+            both,
+        ),
+        (
+            ToolInputStreaming::BetaHeader,
+            Mode::Streaming,
+            false,
+            vec![None],
+            beta_only.clone(),
+        ),
+        (
+            ToolInputStreaming::Off,
+            Mode::Streaming,
+            true,
+            vec![None, None],
+            beta_only,
+        ),
+    ] {
+        let wire = provider
+            .completion(CLAUDE_SONNET_4_6)
+            .with_tool_input_streaming(setting);
+        let tools = if with_tool {
+            vec![generic_tool("lookup")]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(tool_input_streaming_sent(&wire, mode, tools), (eager, beta));
+    }
 
-/// A wire serialized before the setting existed reloads with eager input.
-#[test]
-fn a_wire_serialized_without_tool_input_streaming_reloads_eager() {
-    use crate::providers::anthropic::wire::{Messages, ToolInputStreaming};
+    // Missing field reloads Eager; names round-trip; duplicate beta flag is sent once.
     let wire = AnthropicConfig::new("k")
         .completion(CLAUDE_SONNET_4_6)
         .with_tool_input_streaming(ToolInputStreaming::Off);
-    let mut json = serde_json::to_value(&wire).expect("the wire serializes");
+    let mut json = serde_json::to_value(&wire).expect("serializes");
     assert_eq!(json["tool_input_streaming"], json!("off"));
     json.as_object_mut()
-        .map(|wire| remove_preserving_order(wire, "tool_input_streaming"));
-    let restored: Messages = serde_json::from_value(json).expect("the wire reloads");
-    assert_eq!(restored.tool_input_streaming, ToolInputStreaming::Eager);
-}
+        .map(|w| remove_preserving_order(w, "tool_input_streaming"));
+    assert_eq!(
+        serde_json::from_value::<Messages>(json)
+            .expect("reloads")
+            .tool_input_streaming,
+        ToolInputStreaming::Eager
+    );
 
-/// Each setting reads back from its serialized name, and the beta flag is
-/// sent once when the caller already asked for it.
-#[test]
-fn tool_input_streaming_reads_its_names_and_sends_the_beta_flag_once() {
-    use crate::providers::anthropic::wire::ToolInputStreaming;
     for (name, streaming) in [
         ("eager", ToolInputStreaming::Eager),
         ("beta_header", ToolInputStreaming::BetaHeader),
@@ -2395,43 +2029,14 @@ fn tool_input_streaming_reads_its_names_and_sends_the_beta_flag_once() {
     for unknown in [json!("fine_grained"), json!(1)] {
         assert!(serde_json::from_value::<ToolInputStreaming>(unknown).is_err());
     }
-    let wire = AnthropicConfig::new("k")
+    let dup = AnthropicConfig::new("k")
         .with_beta("fine-grained-tool-streaming-2025-05-14")
         .completion(CLAUDE_SONNET_4_6)
         .with_tool_input_streaming(ToolInputStreaming::BetaHeader);
     assert_eq!(
-        tool_input_streaming_sent(&wire, Mode::Streaming, vec![generic_tool("lookup")]).1,
+        tool_input_streaming_sent(&dup, Mode::Streaming, vec![generic_tool("lookup")]).1,
         Some("fine-grained-tool-streaming-2025-05-14".to_owned())
     );
-}
-
-/// A raw top-level `cache_control` that is not an ephemeral marker with a
-/// known TTL is refused, never sent as written.
-#[test]
-fn an_invalid_raw_top_level_cache_marker_is_refused() {
-    for marker in [
-        json!({"type": "persistent"}),
-        json!({"type": "ephemeral", "ttl": "1d"}),
-    ] {
-        let request = completion_request_with_tools(
-            vec![generic_tool("cached_tool")],
-            Some(json!({ "cache_control": marker })),
-        );
-        let error = request_body(Params {
-            model: "claude-sonnet-4-6",
-            request,
-            prompt_caching: false,
-            cache: None,
-            static_prefix_cache_ttl: None,
-        })
-        .expect_err("refused");
-        assert!(
-            error
-                .to_string()
-                .contains("additional_params.cache_control"),
-            "{error}"
-        );
-    }
 }
 
 /// Claude forces one named tool at most: a choice of one names it, and a
@@ -2488,41 +2093,49 @@ fn cache_points_mark_tools_system_and_messages() {
             })
             .collect()
     };
-    let body = |request: CompletionRequest, prompt_caching: bool| {
-        request_body(Params {
-            model: "claude-sonnet-4-6",
-            request,
-            prompt_caching,
-            cache: None,
-            static_prefix_cache_ttl: None,
-        })
-        .unwrap()
-    };
-
-    let value = body(history(vec![Tools, System, Messages(2)]), false);
-    assert_eq!(marked(&value, "tools"), [false, true]);
-    assert!(system_has_cache_control(&value));
-    assert_eq!(marked(&value, "messages"), [false, true, false]);
-
-    // A fifth point is one too many: the first in the request goes.
-    let five = vec![Messages(3), Tools, System, Messages(1), Messages(2)];
-    let value = body(history(five), false);
-    assert_eq!(marked(&value, "tools"), [false, false]);
-    assert!(system_has_cache_control(&value));
-    assert_eq!(marked(&value, "messages"), [true, true, true]);
-
-    // Beside manual caching: the tool, the system prompt, the point, the
-    // tail.
-    let value = body(history(vec![Messages(1)]), true);
-    assert_eq!(marked(&value, "tools"), [false, true]);
-    assert!(system_has_cache_control(&value));
-    assert_eq!(marked(&value, "messages"), [true, false, true]);
-
-    // No points, no markers of their own.
-    let value = body(history(Vec::new()), false);
-    assert_eq!(marked(&value, "tools"), [false, false]);
-    assert!(!system_has_cache_control(&value));
-    assert_eq!(marked(&value, "messages"), [false, false, false]);
+    for (points, prompt_caching, tools, sys, msgs) in [
+        (
+            vec![Tools, System, Messages(2)],
+            false,
+            [false, true],
+            true,
+            [false, true, false],
+        ),
+        // A fifth point is one too many: the first in the request goes.
+        (
+            vec![Messages(3), Tools, System, Messages(1), Messages(2)],
+            false,
+            [false, false],
+            true,
+            [true, true, true],
+        ),
+        // Beside manual caching: the tool, the system prompt, the point, the tail.
+        (
+            vec![Messages(1)],
+            true,
+            [false, true],
+            true,
+            [true, false, true],
+        ),
+        // No points, no markers of their own.
+        (
+            Vec::new(),
+            false,
+            [false, false],
+            false,
+            [false, false, false],
+        ),
+    ] {
+        let req = history(points);
+        let value = if prompt_caching {
+            cached_body(req)
+        } else {
+            body_of(req)
+        };
+        assert_eq!(marked(&value, "tools"), tools);
+        assert_eq!(system_has_cache_control(&value), sys);
+        assert_eq!(marked(&value, "messages"), msgs);
+    }
 }
 
 /// A cache point never marks a block twice, skips a turn of thinking
@@ -2530,24 +2143,13 @@ fn cache_points_mark_tools_system_and_messages() {
 #[test]
 fn a_cache_point_respects_markers_thinking_and_the_budget() {
     let markers = |value: &Value| value.to_string().matches("cache_control").count();
-    let body = |request: CompletionRequest, prompt_caching: bool| {
-        request_body(Params {
-            model: CLAUDE_SONNET_4_6,
-            request,
-            prompt_caching,
-            cache: None,
-            static_prefix_cache_ttl: None,
-        })
-        .unwrap()
-    };
-
     // Manual caching already marked the system prompt the point ends at.
     let mut request = completion_request_with_history(
         vec![message::Message::from("a")],
         Some("System prompt".to_owned()),
     );
     request.cache_points = vec![completion::CachePoint::System];
-    let value = body(request, true);
+    let value = cached_body(request);
     assert!(system_has_cache_control(&value) && last_message_has_cache_control(&value));
     assert_eq!(markers(&value), 2);
 
@@ -2566,19 +2168,15 @@ fn a_cache_point_respects_markers_thinking_and_the_budget() {
         None,
     );
     request.cache_points = vec![completion::CachePoint::Messages(2)];
-    let value = body(request, false);
+    let value = body_of(request);
     assert_eq!(value["messages"][1]["content"][0]["type"], "thinking");
     assert_eq!(markers(&value), 0);
 
     // Four explicit tool markers leave none for the point.
-    let tool = |name: &str| {
-        json!({"name": name, "description": "d", "input_schema": {"type": "object"},
-            "cache_control": {"type": "ephemeral"}})
-    };
-    let tools = ["t1", "t2", "t3", "t4"].map(tool);
-    let mut request = completion_request_with_tools(Vec::new(), Some(json!({"tools": tools})));
+    let mut request =
+        completion_request_with_tools(Vec::new(), Some(json!({"tools": cached_tools(4)})));
     request.cache_points = vec![completion::CachePoint::Messages(1)];
-    let value = body(request, false);
+    let value = body_of(request);
     assert!(!system_has_cache_control(&value) && !last_message_has_cache_control(&value));
     assert_eq!(markers(&value), 4);
 }
@@ -2594,14 +2192,7 @@ fn repeated_missing_and_deferred_cache_points_mark_nothing_more() {
         "input_schema": {"type": "object"}, "defer_loading": true});
     let mut request = completion_request_with_tools(Vec::new(), Some(json!({"tools": [deferred]})));
     request.cache_points = vec![Messages(1), Tools, Messages(9), Messages(1)];
-    let value = request_body(Params {
-        model: CLAUDE_SONNET_4_6,
-        request,
-        prompt_caching: false,
-        cache: None,
-        static_prefix_cache_ttl: None,
-    })
-    .unwrap();
+    let value = body_of(request);
     assert_eq!(value["tools"][0]["defer_loading"], true);
     assert!(value["tools"][0].get("cache_control").is_none());
     assert!(last_message_has_cache_control(&value));
@@ -2619,31 +2210,8 @@ fn a_message_cache_point_follows_its_messages_through_adapting() {
         let mut request =
             completion_request_with_history(chat_history, None).tools(vec![generic_tool("lookup")]);
         request.cache_points = vec![completion::CachePoint::Messages(turns)];
-        request_body(Params {
-            model: CLAUDE_SONNET_4_6,
-            request,
-            prompt_caching: false,
-            cache: None,
-            static_prefix_cache_ttl: None,
-        })
-        .unwrap()
+        body_of(request)
     };
-    let marks = |value: &Value| -> Vec<Vec<bool>> {
-        value["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|message| {
-                message["content"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|block| block.get("cache_control").is_some())
-                    .collect()
-            })
-            .collect()
-    };
-
     let value = body(
         vec![
             message::Message::user("Look it up."),
@@ -2656,7 +2224,7 @@ fn a_message_cache_point_follows_its_messages_through_adapting() {
         3,
     );
     assert_eq!(
-        marks(&value),
+        message_marks(&value),
         [vec![false], vec![false], vec![true, false]],
         "{value:#}"
     );
@@ -2676,7 +2244,7 @@ fn a_message_cache_point_follows_its_messages_through_adapting() {
         4,
     );
     assert_eq!(
-        marks(&value),
+        message_marks(&value),
         [vec![false, false], vec![true], vec![false]],
         "{value:#}"
     );
@@ -2707,51 +2275,15 @@ fn a_cache_point_within_a_message_marks_the_last_block_of_its_items() {
         );
         request.cache_points = vec![Within { message, items }];
         let value = serde_json::to_value(body(&wire, &request, Mode::Unary).unwrap()).unwrap();
-        value["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|message| {
-                message["content"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|block| block.get("cache_control").is_some())
-                    .collect()
-            })
-            .collect()
+        message_marks(&value)
     };
 
-    assert_eq!(
-        marks(1, 1),
-        [vec![false], vec![true, false], vec![false, false]]
-    );
-    assert_eq!(
-        marks(2, 1),
-        [vec![false], vec![false, false], vec![true, false]]
-    );
-    assert_eq!(
-        marks(2, 0),
-        [vec![false], vec![false, true], vec![false, false]]
-    );
-    assert_eq!(
-        marks(3, 1),
-        [vec![false], vec![false, false], vec![false, false]]
-    );
-}
-
-/// A gateway's `anthropic/` spelling of a listed id takes that id's default
-/// `max_tokens`; an id the catalog does not list still has none.
-#[test]
-fn a_gateways_anthropic_prefixed_id_takes_the_listed_default_max_tokens() {
-    let facts = crate::catalog::ModelFacts::builtin();
-    assert_eq!(
-        default_max_tokens_for_model(facts, "anthropic/claude-opus-5"),
-        Some(128_000)
-    );
-    assert_eq!(default_max_tokens_for_model(facts, "anthropic/gpt-5"), None);
-    assert_eq!(
-        default_max_tokens_for_model(facts, "openai/claude-opus-5"),
-        None
-    );
+    for (message, items, expected) in [
+        (1, 1, [vec![false], vec![true, false], vec![false, false]]),
+        (2, 1, [vec![false], vec![false, false], vec![true, false]]),
+        (2, 0, [vec![false], vec![false, true], vec![false, false]]),
+        (3, 1, [vec![false], vec![false, false], vec![false, false]]),
+    ] {
+        assert_eq!(marks(message, items), expected);
+    }
 }

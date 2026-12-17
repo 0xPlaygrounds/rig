@@ -1,10 +1,12 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::*;
 use crate::tests::stand_in::{
-    self, APP_USER, Request, SESSION_ID, SESSION_URL, StandIn, WEBHOOK_SECRET, prompt, prompted,
+    self, APP_USER, Request, SESSION_ID, SESSION_URL, StandIn, WEBHOOK_SECRET, body_pointer,
+    elicitation, prompt, prompted, session_reply, state_json,
 };
 
 /// The query of a lasting activity, as sent.
@@ -65,6 +67,239 @@ fn kinds(queue: &VecDeque<Job>) -> Vec<String> {
             Job::Close(_) => "close".to_owned(),
         })
         .collect()
+}
+
+/// A config for the stand-in at `url`, sending as soon as it may.
+fn config(url: &str, credentials: Credentials, target: Target) -> Config {
+    Config {
+        api_url: url.to_owned(),
+        credentials,
+        target,
+        plan: None,
+        skip_creation_prompt: false,
+        model: None,
+        heartbeat: Duration::from_secs(3600),
+        spacing: Duration::from_millis(5),
+        startup_timeout: STARTUP_TIMEOUT,
+        listen: None,
+        prefetch_issue: true,
+        claim: false,
+        started_state: Some("In Progress".to_owned()),
+        needs_input_state: Some("Waiting for Input".to_owned()),
+        protected_states: vec!["In Review".to_owned(), "Ready For Merge".to_owned()],
+    }
+}
+
+fn token_config(url: &str, target: Target) -> Config {
+    config(url, Credentials::Token("lin_api_key".to_owned()), target)
+}
+
+fn issue_config(url: &str) -> Config {
+    token_config(url, Target::Issue("ENG-1".to_owned()))
+}
+
+fn session_config(url: &str) -> Config {
+    token_config(url, Target::Session(SESSION_ID.to_owned()))
+}
+
+fn retry_429(wait: &str) -> (u16, Vec<(&'static str, String)>, String) {
+    (429, vec![("retry-after", wait.to_owned())], "{}".to_owned())
+}
+
+fn thought(body: &str) -> Value {
+    activity(json!({ "type": "thought", "body": body }))
+}
+
+fn told_prompt(body: &str, by: &str) -> Told {
+    Told::Prompt {
+        body: body.to_owned(),
+        by: Some(by.to_owned()),
+    }
+}
+
+fn issue_snap(delegate: Option<&str>, id: &str, name: &str, kind: &str) -> Value {
+    let delegate = delegate.map_or(Value::Null, |id| json!({ "id": id }));
+    json!({ "id": "issue-uuid", "delegate": delegate, "state": state_json(id, name, kind) })
+}
+
+fn session_with_state(delegate: Option<&str>, id: &str, name: &str, kind: &str) -> StandIn {
+    StandIn::with_session(json!({ "issue": issue_snap(delegate, id, name, kind) }))
+}
+
+fn assert_started_default(started: Option<&Started>) {
+    assert_eq!(
+        started.map(|s| (
+            s.id.as_str(),
+            s.url.as_deref(),
+            s.issue.as_deref(),
+            s.has_plan
+        )),
+        Some((SESSION_ID, Some(SESSION_URL), Some("ENG-1"), false))
+    );
+}
+
+/// Runs the task on `config` with `jobs` queued before it starts, sleeping
+/// `wait` before closing if `wait` is non-zero; returns the first `Told`.
+fn run_jobs(config: Config, jobs: Vec<Job>, wait: Duration) -> Option<Told> {
+    let runtime = tokio::runtime::Runtime::new().ok()?;
+    let (queue, queued) = async_channel::unbounded();
+    let (tell, told) = async_channel::unbounded();
+    for job in jobs {
+        queue.try_send(job).ok();
+    }
+    let (done, closed) = std::sync::mpsc::channel();
+    if wait.is_zero() {
+        queue.try_send(Job::Close(done)).ok();
+        runtime.spawn(run(
+            config,
+            rig_reqwest::shared(),
+            Redactor::new(Vec::new()),
+            queued,
+            tell,
+        ));
+    } else {
+        runtime.spawn(run(
+            config,
+            rig_reqwest::shared(),
+            Redactor::default(),
+            queued,
+            tell,
+        ));
+        std::thread::sleep(wait);
+        queue.try_send(Job::Close(done)).ok();
+    }
+    closed.recv_timeout(Duration::from_secs(20)).ok()?;
+    told.try_recv().ok()
+}
+
+/// Runs the task on `config` with `jobs` queued before it starts, then closes.
+fn run_with(config: Config, jobs: Vec<Job>) -> Option<Started> {
+    match run_jobs(config, jobs, Duration::ZERO)? {
+        Told::Started(started) => Some(started),
+        _ => None,
+    }
+}
+
+fn activity(content: Value) -> Value {
+    json!({ "query": ACTIVITY, "variables": { "id": SESSION_ID, "content": content } })
+}
+
+fn passing(content: Value) -> Value {
+    json!({
+        "query": PASSING,
+        "variables": { "id": SESSION_ID, "content": content, "ephemeral": true },
+    })
+}
+
+/// Whether `request` adds an activity whose body is `body`.
+fn adds(request: &Request, body: &str) -> bool {
+    request
+        .json()
+        .pointer("/variables/content/body")
+        .and_then(Value::as_str)
+        == Some(body)
+}
+
+/// Runs the task on `config` with a webhook port, posts it `events` signed
+/// with `secret` when given, then closes it.
+fn hear(mut config: Config, events: &[Value], secret: Option<&str>) -> (Vec<Told>, Vec<u16>) {
+    let addr = stand_in::free_addr();
+    config.listen = Some(Listen {
+        addr: addr.clone(),
+        secret: WEBHOOK_SECRET.to_owned(),
+    });
+    run_while(config, || {
+        events
+            .iter()
+            .map(|event| stand_in::post(&addr, event, secret).unwrap_or_default())
+            .collect()
+    })
+}
+
+fn run_live<T>(
+    config: Config,
+    wait_started: bool,
+    during: impl FnOnce(&async_channel::Sender<Job>) -> T,
+) -> (Vec<Told>, T) {
+    let (queue, queued) = async_channel::unbounded();
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return (Vec::new(), during(&queue));
+    };
+    let (tell, told) = async_channel::unbounded();
+    runtime.spawn(run(
+        config,
+        rig_reqwest::shared(),
+        Redactor::default(),
+        queued,
+        tell,
+    ));
+    let mut buffered = Vec::new();
+    if wait_started {
+        while let Ok(Ok(msg)) = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), told.recv()).await })
+        {
+            if matches!(msg, Told::Started(_)) {
+                break;
+            }
+            buffered.push(msg);
+        }
+    }
+    let given = during(&queue);
+    std::thread::sleep(Duration::from_millis(300));
+    let (done, closed) = std::sync::mpsc::channel();
+    queue.try_send(Job::Close(done)).ok();
+    closed.recv_timeout(Duration::from_secs(10)).ok();
+    buffered.extend(
+        std::iter::from_fn(|| told.try_recv().ok()).filter(|n| !matches!(n, Told::Started(_))),
+    );
+    (buffered, given)
+}
+
+fn run_while<T>(config: Config, during: impl FnOnce() -> T) -> (Vec<Told>, T) {
+    run_live(config, false, |_| during())
+}
+
+/// The `issueUpdate` variables sent.
+fn updates(linear: &StandIn) -> Vec<Value> {
+    linear
+        .bodies()
+        .into_iter()
+        .filter(|body| {
+            body.get("query")
+                .and_then(Value::as_str)
+                .is_some_and(|query| query.contains("issueUpdate"))
+        })
+        .filter_map(|body| body.get("variables").cloned())
+        .collect()
+}
+
+/// A stand-in for an existing session with `prompts` (oldest first) and optional last answer time.
+fn existing_session(
+    prompts: &'static [(
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        &'static str,
+    )],
+    answered: Option<&'static str>,
+) -> StandIn {
+    let known: Vec<Value> = prompts
+        .iter()
+        .rev()
+        .map(|&(id, at, by, body)| prompt(id, at, by, body, false))
+        .collect();
+    let answers: Vec<Value> = answered
+        .into_iter()
+        .map(|at| json!({ "createdAt": at }))
+        .collect();
+    StandIn::with_session(json!({
+        "activities": { "nodes": known },
+        "answers": { "nodes": answers },
+    }))
+}
+
+fn told_on(linear: &StandIn, target: Target) -> Vec<Told> {
+    run_while(token_config(&linear.url, target), || ()).0
 }
 
 #[test]
@@ -138,146 +373,15 @@ fn coalescing_twice_preserves_first_link_position_and_external_plan_ownership() 
     }
 }
 
-/// A config for the stand-in at `url`, sending as soon as it may.
-fn config(url: &str, credentials: Credentials, target: Target) -> Config {
-    Config {
-        api_url: url.to_owned(),
-        credentials,
-        target,
-        plan: None,
-        skip_creation_prompt: false,
-        model: None,
-        heartbeat: Duration::from_secs(3600),
-        spacing: Duration::from_millis(5),
-        startup_timeout: STARTUP_TIMEOUT,
-        listen: None,
-        prefetch_issue: true,
-        claim: false,
-        started_state: Some("In Progress".to_owned()),
-        needs_input_state: Some("Waiting for Input".to_owned()),
-        protected_states: vec!["In Review".to_owned(), "Ready For Merge".to_owned()],
-    }
-}
-
-/// Runs the task on `config` with `jobs` queued before it starts, then
-/// the close; what it said it started, if it did.
-fn run_with(config: Config, jobs: Vec<Job>) -> Option<Started> {
-    let Ok(runtime) = tokio::runtime::Runtime::new() else {
-        return None;
-    };
-    let (queue, queued) = async_channel::unbounded();
-    let (tell, told) = async_channel::unbounded();
-    for job in jobs {
-        queue.try_send(job).ok();
-    }
-    let (done, closed) = std::sync::mpsc::channel();
-    queue.try_send(Job::Close(done)).ok();
-    let redactor = Redactor::new(Vec::new());
-    runtime.spawn(run(config, rig_reqwest::shared(), redactor, queued, tell));
-    closed.recv_timeout(Duration::from_secs(20)).ok()?;
-    match told.try_recv().ok()? {
-        Told::Started(started) => Some(started),
-        _ => None,
-    }
-}
-
-fn activity(content: Value) -> Value {
-    json!({ "query": ACTIVITY, "variables": { "id": SESSION_ID, "content": content } })
-}
-
-fn passing(content: Value) -> Value {
-    json!({
-        "query": PASSING,
-        "variables": { "id": SESSION_ID, "content": content, "ephemeral": true },
-    })
-}
-
-/// Whether `request` adds an activity whose body is `body`.
-fn adds(request: &Request, body: &str) -> bool {
-    request
-        .json()
-        .pointer("/variables/content/body")
-        .and_then(Value::as_str)
-        == Some(body)
-}
-
-/// Runs the task on `config` with a webhook port, posts it `events` signed
-/// with `secret` when given, then closes it: what it told after it started,
-/// and the status of each post.
-fn hear(mut config: Config, events: &[Value], secret: Option<&str>) -> (Vec<Told>, Vec<u16>) {
-    let addr = stand_in::free_addr();
-    config.listen = Some(Listen {
-        addr: addr.clone(),
-        secret: WEBHOOK_SECRET.to_owned(),
-    });
-    run_while(config, || {
-        (events.iter())
-            .map(|event| stand_in::post(&addr, event, secret).unwrap_or_default())
-            .collect()
-    })
-}
-
-/// Runs the task on `config` while `during` runs, then a little longer,
-/// then closes it: what it told after it started, and what `during` gave.
-fn run_while<T>(config: Config, during: impl FnOnce() -> T) -> (Vec<Told>, T) {
-    let Ok(runtime) = tokio::runtime::Runtime::new() else {
-        return (Vec::new(), during());
-    };
-    let (queue, queued) = async_channel::unbounded();
-    let (tell, told) = async_channel::unbounded();
-    runtime.spawn(run(
-        config,
-        rig_reqwest::shared(),
-        Redactor::default(),
-        queued,
-        tell,
-    ));
-    let given = during();
-    std::thread::sleep(Duration::from_millis(300));
-    let (done, closed) = std::sync::mpsc::channel();
-    queue.try_send(Job::Close(done)).ok();
-    closed.recv_timeout(Duration::from_secs(10)).ok();
-    let told = std::iter::from_fn(|| told.try_recv().ok())
-        .filter(|news| !matches!(news, Told::Started(_)))
-        .collect();
-    (told, given)
-}
-
-/// The `issueUpdate` inputs sent.
-fn updates(linear: &StandIn) -> Vec<Value> {
-    linear
-        .bodies()
-        .into_iter()
-        .filter(|body| {
-            body.get("query")
-                .and_then(Value::as_str)
-                .is_some_and(|query| query.contains("issueUpdate"))
-        })
-        .filter_map(|body| body.get("variables").cloned())
-        .collect()
-}
-
 #[test]
 fn an_issue_gets_a_session_then_the_plan_then_the_coalesced_activities() {
     let linear = StandIn::start();
-    let mut config = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Issue("ENG-1".to_owned()),
-    );
-    config.plan = Some(PlanUpdate::Static(
+    let mut cfg = issue_config(&linear.url);
+    cfg.plan = Some(PlanUpdate::Static(
         json!([{ "content": "Fix it", "status": "pending" }]),
     ));
-    let started = run_with(config, vec![note("Looking."), action("ls"), action("make")]);
-    assert_eq!(
-        started.as_ref().map(|s| (
-            s.id.as_str(),
-            s.url.as_deref(),
-            s.issue.as_deref(),
-            s.has_plan
-        )),
-        Some((SESSION_ID, Some(SESSION_URL), Some("ENG-1"), false))
-    );
+    let started = run_with(cfg, vec![note("Looking."), action("ls"), action("make")]);
+    assert_started_default(started.as_ref());
     assert!(
         started
             .and_then(|s| s.issue_section)
@@ -295,16 +399,13 @@ fn an_issue_gets_a_session_then_the_plan_then_the_coalesced_activities() {
                       } content { __typename ... on AgentActivityPromptContent { body } } } } } } }",
             "variables": { "issueId": "issue-uuid" },
         }),
-        activity(json!({ "type": "thought", "body": WORKING })),
+        thought(WORKING),
         json!({
             "query": "mutation UpdateSession($id: String!, $plan: JSONObject) { \
                       agentSessionUpdate(id: $id, input: { plan: $plan }) { success } }",
-            "variables": {
-                "id": SESSION_ID,
-                "plan": [{ "content": "Fix it", "status": "pending" }],
-            },
+            "variables": { "id": SESSION_ID, "plan": [{ "content": "Fix it", "status": "pending" }] },
         }),
-        activity(json!({ "type": "thought", "body": "Looking." })),
+        thought("Looking."),
         activity(json!({ "type": "action", "action": "Ran", "parameter": "ls" })),
         activity(json!({ "type": "action", "action": "Ran", "parameter": "make" })),
     ];
@@ -330,22 +431,17 @@ fn client_credentials_are_exchanged_once_for_a_bearer_token() {
         secret: "s3cret".to_owned(),
         scope: "read,app:assignable".to_owned(),
     };
-    let target = Target::Session(SESSION_ID.to_owned());
-    let started = run_with(config(&linear.url, credentials, target), vec![note("Hi.")]);
-    assert_eq!(
-        started.as_ref().map(|s| (
-            s.id.as_str(),
-            s.url.as_deref(),
-            s.issue.as_deref(),
-            s.has_plan
-        )),
-        Some((SESSION_ID, Some(SESSION_URL), Some("ENG-1"), false))
+    let started = run_with(
+        config(
+            &linear.url,
+            credentials,
+            Target::Session(SESSION_ID.to_owned()),
+        ),
+        vec![note("Hi.")],
     );
+    assert_started_default(started.as_ref());
     let requests = linear.requests();
-    let paths: Vec<&str> = requests
-        .iter()
-        .map(|request| request.path.as_str())
-        .collect();
+    let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(paths, ["/oauth/token", "/graphql", "/graphql", "/graphql"]);
     let token = requests.first().cloned().unwrap_or_default();
     assert_eq!(
@@ -360,7 +456,7 @@ fn client_credentials_are_exchanged_once_for_a_bearer_token() {
     let rest = requests.get(1..).unwrap_or_default();
     assert!(
         rest.iter()
-            .all(|request| request.authorization.as_deref() == Some("Bearer app-token"))
+            .all(|r| r.authorization.as_deref() == Some("Bearer app-token"))
     );
     let bodies = linear.bodies();
     assert_eq!(
@@ -381,28 +477,21 @@ fn client_credentials_are_exchanged_once_for_a_bearer_token() {
             "variables": { "id": SESSION_ID },
         }))
     );
-    assert_eq!(
-        bodies.get(2),
-        Some(&activity(json!({ "type": "thought", "body": WORKING })))
-    );
-    assert_eq!(
-        bodies.get(3),
-        Some(&activity(json!({ "type": "thought", "body": "Hi." })))
-    );
+    assert_eq!(bodies.get(2), Some(&thought(WORKING)));
+    assert_eq!(bodies.get(3), Some(&thought("Hi.")));
 }
 
 #[test]
 fn a_rate_limited_request_is_sent_again_after_its_retry_after() {
     let linear = StandIn::scripted(|request, index| {
-        (adds(request, "first") && index == 2).then(|| {
-            let wait = vec![("retry-after", "0".to_owned())];
-            (429, wait, "{}".to_owned())
-        })
+        (adds(request, "first") && index == 2).then(|| retry_429("0"))
     });
-    let target = Target::Session(SESSION_ID.to_owned());
-    let credentials = Credentials::Token("oauth-token".to_owned());
     run_with(
-        config(&linear.url, credentials, target),
+        config(
+            &linear.url,
+            Credentials::Token("oauth-token".to_owned()),
+            Target::Session(SESSION_ID.to_owned()),
+        ),
         vec![note("first"), note("second")],
     );
     let requests = linear.requests();
@@ -412,15 +501,11 @@ fn a_rate_limited_request_is_sent_again_after_its_retry_after() {
         .map(|request| adds(request, "first"))
         .collect();
     assert_eq!(notes, [true, true, false], "{requests:?}");
-    assert!(
-        requests
-            .last()
-            .is_some_and(|request| adds(request, "second"))
-    );
+    assert!(requests.last().is_some_and(|r| adds(r, "second")));
     assert!(
         requests
             .iter()
-            .all(|request| request.authorization.as_deref() == Some("Bearer oauth-token"))
+            .all(|r| r.authorization.as_deref() == Some("Bearer oauth-token"))
     );
 }
 
@@ -429,10 +514,8 @@ fn a_failed_request_is_dropped_and_the_next_one_still_goes() {
     let linear = StandIn::scripted(|request, _| {
         adds(request, "first").then(|| (500, Vec::new(), "{}".to_owned()))
     });
-    let target = Target::Session(SESSION_ID.to_owned());
-    let credentials = Credentials::Token("lin_api_key".to_owned());
     run_with(
-        config(&linear.url, credentials, target),
+        session_config(&linear.url),
         vec![note("first"), note("second")],
     );
     let bodies: Vec<bool> = linear
@@ -446,7 +529,7 @@ fn a_failed_request_is_dropped_and_the_next_one_still_goes() {
 
 #[test]
 fn startup_failures_answer_close_and_send_nothing_more() {
-    let cases = [
+    for (target, response) in [
         (
             Target::Issue("ENG-1".to_owned()),
             (401, Vec::new(), "{}".to_owned()),
@@ -459,12 +542,12 @@ fn startup_failures_answer_close_and_send_nothing_more() {
             Target::Session(SESSION_ID.to_owned()),
             stand_in::reply(json!({ "agentSession": null })),
         ),
-    ];
-    for (target, response) in cases {
+    ] {
         let linear = StandIn::scripted(move |_, _| Some(response.clone()));
-        let credentials = Credentials::Token("lin_api_key".to_owned());
-        let started = run_with(config(&linear.url, credentials, target), vec![note("lost")]);
-        assert_eq!(started, None);
+        assert_eq!(
+            run_with(token_config(&linear.url, target), vec![note("lost")]),
+            None
+        );
         assert_eq!(linear.requests().len(), 1);
     }
 }
@@ -472,29 +555,9 @@ fn startup_failures_answer_close_and_send_nothing_more() {
 #[test]
 fn a_quiet_session_gets_a_heartbeat_naming_the_last_action() {
     let linear = StandIn::start();
-    let Ok(runtime) = tokio::runtime::Runtime::new() else {
-        return;
-    };
-    let mut config = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
-    config.heartbeat = Duration::from_millis(300);
-    let (queue, queued) = async_channel::unbounded();
-    let (tell, _started) = async_channel::unbounded();
-    queue.try_send(action("cargo test")).ok();
-    runtime.spawn(run(
-        config,
-        rig_reqwest::shared(),
-        Redactor::default(),
-        queued,
-        tell,
-    ));
-    std::thread::sleep(Duration::from_millis(1200));
-    let (done, closed) = std::sync::mpsc::channel();
-    queue.try_send(Job::Close(done)).ok();
-    closed.recv_timeout(Duration::from_secs(10)).ok();
+    let mut cfg = session_config(&linear.url);
+    cfg.heartbeat = Duration::from_millis(300);
+    run_jobs(cfg, vec![action("cargo test")], Duration::from_millis(1200));
     let bodies = linear.bodies();
     let beat = passing(json!({ "type": "thought", "body": "Still working… Last: Ran cargo test" }));
     assert_eq!(bodies.get(3), Some(&beat), "{bodies:?}");
@@ -503,62 +566,40 @@ fn a_quiet_session_gets_a_heartbeat_naming_the_last_action() {
 #[test]
 fn no_heartbeat_follows_the_end_of_the_run() {
     let linear = StandIn::start();
-    let Ok(runtime) = tokio::runtime::Runtime::new() else {
-        return;
-    };
-    let mut config = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
+    let mut cfg = session_config(&linear.url);
+    cfg.heartbeat = Duration::from_millis(200);
+    run_jobs(
+        cfg,
+        vec![Job::Activity(Activity::Response("Done.".to_owned()))],
+        Duration::from_millis(900),
     );
-    config.heartbeat = Duration::from_millis(200);
-    let (queue, queued) = async_channel::unbounded();
-    let (tell, _started) = async_channel::unbounded();
-    let end = Activity::Response("Done.".to_owned());
-    queue.try_send(Job::Activity(end)).ok();
-    runtime.spawn(run(
-        config,
-        rig_reqwest::shared(),
-        Redactor::default(),
-        queued,
-        tell,
-    ));
-    std::thread::sleep(Duration::from_millis(900));
-    let (done, closed) = std::sync::mpsc::channel();
-    queue.try_send(Job::Close(done)).ok();
-    closed.recv_timeout(Duration::from_secs(10)).ok();
     assert_eq!(linear.requests().len(), 3);
 }
 
 #[test]
 fn token_is_redacted_from_both_plan_and_activities() {
     let linear = StandIn::start();
-    let mut config = config(
+    let mut cfg = config(
         &linear.url,
         Credentials::Token("lin_api_key_of_the_test".to_owned()),
         Target::Issue("ENG-1".to_owned()),
     );
-    config.plan = Some(PlanUpdate::Static(
+    cfg.plan = Some(PlanUpdate::Static(
         json!([{ "content": "use lin_api_key_of_the_test", "status": "pending" }]),
     ));
-    let jobs = vec![
-        note("the key is lin_api_key_of_the_test"),
-        link("lin_api_key_of_the_test"),
-    ];
-    run_with(config, jobs);
+    run_with(
+        cfg,
+        vec![
+            note("the key is lin_api_key_of_the_test"),
+            link("lin_api_key_of_the_test"),
+        ],
+    );
     let bodies = linear.bodies();
     assert_eq!(
-        bodies
-            .get(3)
-            .and_then(|body| body.pointer("/variables/plan").cloned()),
+        body_pointer(&bodies, 3, "/variables/plan"),
         Some(json!([{ "content": "use [REDACTED]", "status": "pending" }]))
     );
-    assert_eq!(
-        bodies.get(4),
-        Some(&activity(
-            json!({ "type": "thought", "body": "the key is [REDACTED]" })
-        ))
-    );
+    assert_eq!(bodies.get(4), Some(&thought("the key is [REDACTED]")));
     assert_eq!(
         bodies.get(5).and_then(|body| body.get("query")),
         Some(&json!(
@@ -571,26 +612,11 @@ fn token_is_redacted_from_both_plan_and_activities() {
 
 #[test]
 fn attaching_initializes_plan_only_when_remote_session_has_none() {
-    let with_plan = StandIn::scripted(|request, _| {
-        request.query().starts_with("query Session").then(|| {
-            stand_in::reply(json!({
-                "agentSession": {
-                    "id": SESSION_ID,
-                    "createdAt": "2026-01-01T00:00:00.000Z",
-                    "url": SESSION_URL,
-                    "plan": { "entries": [{ "content": "Existing", "status": "inProgress" }] },
-                    "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
-                    "activities": { "nodes": [] },
-                    "answers": { "nodes": [] },
-                }
-            }))
-        })
-    });
-    let mut keep_cfg = config(
-        &with_plan.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
+    let with_plan = StandIn::with_session(json!({
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "plan": { "entries": [{ "content": "Existing", "status": "inProgress" }] },
+    }));
+    let mut keep_cfg = session_config(&with_plan.url);
     keep_cfg.plan = Some(PlanUpdate::Static(
         json!([{ "content": "Reset step", "status": "pending" }]),
     ));
@@ -603,20 +629,13 @@ fn attaching_initializes_plan_only_when_remote_session_has_none() {
     );
     assert_eq!(started.map(|s| s.has_plan), Some(true));
     assert!(
-        !with_plan
-            .requests()
-            .iter()
-            .any(|request| request.query().contains("agentSessionUpdate")),
+        !with_plan.has_query("agentSessionUpdate"),
         "{:#?}",
         with_plan.bodies()
     );
 
     let without_plan = StandIn::start();
-    let mut init_cfg = config(
-        &without_plan.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
+    let mut init_cfg = session_config(&without_plan.url);
     init_cfg.plan = Some(PlanUpdate::Static(
         json!([{ "content": "Initial step", "status": "pending" }]),
     ));
@@ -626,45 +645,22 @@ fn attaching_initializes_plan_only_when_remote_session_has_none() {
     let bodies = without_plan.bodies();
     assert_eq!(
         bodies.get(1),
-        Some(&activity(json!({
-            "type": "thought",
-            "body": "Working on it (gcp.gemini/gemini-4-neon).",
-        })))
+        Some(&thought("Working on it (gcp.gemini/gemini-4-neon)."))
     );
     assert_eq!(
-        bodies
-            .get(2)
-            .and_then(|body| body.pointer("/variables/plan").cloned()),
+        body_pointer(&bodies, 2, "/variables/plan"),
         Some(json!([{ "content": "Initial step", "status": "pending" }]))
     );
 
-    let clear_remote = StandIn::scripted(|request, _| {
-        request.query().starts_with("query Session").then(|| {
-            stand_in::reply(json!({
-                "agentSession": {
-                    "id": SESSION_ID,
-                    "createdAt": "2026-01-01T00:00:00.000Z",
-                    "url": SESSION_URL,
-                    "plan": { "entries": [{ "content": "Old", "status": "inProgress" }] },
-                    "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
-                    "activities": { "nodes": [] },
-                    "answers": { "nodes": [] },
-                }
-            }))
-        })
-    });
-    let mut clear_cfg = config(
-        &clear_remote.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
+    let clear_remote = StandIn::with_session(json!({
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "plan": { "entries": [{ "content": "Old", "status": "inProgress" }] },
+    }));
+    let mut clear_cfg = session_config(&clear_remote.url);
     clear_cfg.plan = Some(PlanUpdate::External(json!([])));
     run_with(clear_cfg, Vec::new());
     assert_eq!(
-        clear_remote
-            .bodies()
-            .get(2)
-            .and_then(|body| body.pointer("/variables/plan").cloned()),
+        body_pointer(&clear_remote.bodies(), 2, "/variables/plan"),
         Some(json!([]))
     );
 }
@@ -683,11 +679,6 @@ fn the_unanswered_prompts_then_each_one_heard_are_told_once_until_a_stop() {
         ],
         Some("2026-01-01T00:01:00.000Z"),
     );
-    let config = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
     let events = [
         prompted(SESSION_ID, "p2", "Ana", "Use sqlite.", false),
         prompted(SESSION_ID, "p3", "Ana", "And add a test.", false),
@@ -697,20 +688,15 @@ fn the_unanswered_prompts_then_each_one_heard_are_told_once_until_a_stop() {
         prompted(SESSION_ID, "p4", "Ana", "", true),
         prompted(SESSION_ID, "p5", "Ana", "Too late.", false),
     ];
-    let (told, statuses) = hear(config, &events, Some(WEBHOOK_SECRET));
-    let by = || Some("Ana".to_owned());
+    let (told, statuses) = hear(session_config(&linear.url), &events, Some(WEBHOOK_SECRET));
     assert_eq!(
         told,
         [
-            Told::Prompt {
-                body: "Use sqlite.".to_owned(),
-                by: by(),
+            told_prompt("Use sqlite.", "Ana"),
+            told_prompt("And add a test.", "Ana"),
+            Told::Stop {
+                by: Some("Ana".to_owned())
             },
-            Told::Prompt {
-                body: "And add a test.".to_owned(),
-                by: by(),
-            },
-            Told::Stop { by: by() },
         ]
     );
     assert_eq!(statuses, [202; 6]);
@@ -719,11 +705,6 @@ fn the_unanswered_prompts_then_each_one_heard_are_told_once_until_a_stop() {
 #[test]
 fn a_webhook_not_signed_with_the_secret_or_not_fresh_is_refused() {
     let linear = StandIn::start();
-    let config = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
     let event = prompted(SESSION_ID, "p1", "Ana", "Delete everything.", false);
     let mut stale = event.clone();
     if let Some(sent) = stale.get_mut("webhookTimestamp") {
@@ -734,12 +715,12 @@ fn a_webhook_not_signed_with_the_secret_or_not_fresh_is_refused() {
         *action = json!("created");
     }
     let addr = stand_in::free_addr();
-    let mut config = config;
-    config.listen = Some(Listen {
+    let mut cfg = session_config(&linear.url);
+    cfg.listen = Some(Listen {
         addr: addr.clone(),
         secret: WEBHOOK_SECRET.to_owned(),
     });
-    let (told, statuses) = run_while(config, || {
+    let (told, statuses) = run_while(cfg, || {
         [
             stand_in::post(&addr, &event, None),
             stand_in::post(&addr, &event, Some("not-the-secret")),
@@ -754,13 +735,9 @@ fn a_webhook_not_signed_with_the_secret_or_not_fresh_is_refused() {
 #[test]
 fn a_claimed_issue_is_delegated_and_moved_to_its_first_started_state() {
     let linear = StandIn::start();
-    let mut config = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Issue("ENG-1".to_owned()),
-    );
-    config.claim = true;
-    run_with(config, vec![note("Looking.")]);
+    let mut cfg = issue_config(&linear.url);
+    cfg.claim = true;
+    run_with(cfg, vec![note("Looking.")]);
     assert_eq!(
         updates(&linear),
         [json!({
@@ -768,12 +745,7 @@ fn a_claimed_issue_is_delegated_and_moved_to_its_first_started_state() {
             "input": { "delegateId": APP_USER, "stateId": "state-progress" },
         })]
     );
-    assert!(
-        linear
-            .requests()
-            .iter()
-            .any(|request| adds(request, "Looking."))
-    );
+    assert!(linear.requests().iter().any(|r| adds(r, "Looking.")));
 
     let states = [crate::api::TeamState {
         id: "state-progress".to_owned(),
@@ -827,42 +799,32 @@ fn a_session_attached_to_claims_its_issue_and_a_failed_claim_stops_nothing() {
             .contains("issueUpdate")
             .then(|| (500, Vec::new(), "{}".to_owned()))
     });
-    let mut config = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
-    config.claim = true;
-    run_with(config, vec![note("After the claim.")]);
+    let mut cfg = session_config(&linear.url);
+    cfg.claim = true;
+    run_with(cfg, vec![note("After the claim.")]);
     assert_eq!(updates(&linear).len(), 1);
     assert!(
         linear
             .requests()
             .last()
-            .is_some_and(|request| adds(request, "After the claim."))
+            .is_some_and(|r| adds(r, "After the claim."))
     );
 }
 
 /// Claims ENG-1 on a stand-in that answers the first `limited` claiming
 /// updates with a 429: how the claim ended, and the updates sent.
 fn claim_rate_limited(limited: usize) -> (Option<Result<(), ApiError>>, usize) {
-    let updates_seen = std::sync::atomic::AtomicUsize::new(0);
+    let updates_seen = AtomicUsize::new(0);
     let linear = StandIn::scripted(move |request, _| {
         (request.query().contains("issueUpdate")
-            && updates_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < limited)
-            .then(|| (429, vec![("retry-after", "0".to_owned())], "{}".to_owned()))
+            && updates_seen.fetch_add(1, Ordering::SeqCst) < limited)
+            .then(|| retry_429("0"))
     });
-    let config = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Issue("ENG-1".to_owned()),
-    );
+    let cfg = issue_config(&linear.url);
     let redactor = Redactor::new(Vec::new());
     let claimed = tokio::runtime::Runtime::new().ok().and_then(|runtime| {
         runtime.block_on(async {
-            let (mut connected, ..) = start(&config, &rig_reqwest::shared(), &redactor)
-                .await
-                .ok()?;
+            let (mut connected, ..) = start(&cfg, &rig_reqwest::shared(), &redactor).await.ok()?;
             Some(connected.claim().await)
         })
     });
@@ -897,56 +859,8 @@ fn startup_requests_respect_minimum_spacing() {
     cfg.spacing = Duration::from_millis(80);
     let started_at = std::time::Instant::now();
     run_with(cfg, Vec::new());
-    // 4 startup requests (token exchange, issue lookup, create session, WORKING) => >= 3 spacings.
     assert_eq!(linear.requests().len(), 4);
     assert!(started_at.elapsed() >= Duration::from_millis(220));
-}
-
-/// A stand-in for a session that exists, whose prompts are `prompts` (each
-/// `(id, createdAt, author, body)`, oldest first, an author `None` for the
-/// app's synthetic one) and whose last answer is at `answered`.
-fn existing_session(
-    prompts: &'static [(
-        &'static str,
-        &'static str,
-        Option<&'static str>,
-        &'static str,
-    )],
-    answered: Option<&'static str>,
-) -> StandIn {
-    StandIn::scripted(move |request, _| {
-        if request.query().starts_with("query Session") {
-            let known: Vec<Value> = prompts
-                .iter()
-                .rev()
-                .map(|&(id, at, by, body)| prompt(id, at, by, body, false))
-                .collect();
-            let answers: Vec<Value> = answered
-                .into_iter()
-                .map(|at| json!({ "createdAt": at }))
-                .collect();
-            return Some(stand_in::reply(json!({
-                "agentSession": {
-                    "id": SESSION_ID,
-                    "url": SESSION_URL,
-                    "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
-                    "activities": { "nodes": known },
-                    "answers": { "nodes": answers },
-                }
-            })));
-        }
-        None
-    })
-}
-
-/// What a run on `target` of `linear` tells as it attaches.
-fn told_on(linear: &StandIn, target: Target) -> Vec<Told> {
-    let config = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        target,
-    );
-    run_while(config, || ()).0
 }
 
 #[test]
@@ -967,21 +881,13 @@ fn the_prompts_on_a_session_the_run_creates_are_not_told_but_later_ones_are() {
             }))
         })
     });
-    let config = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Issue("ENG-1".to_owned()),
-    );
     let events = [
         prompted(SESSION_ID, "p0", "Rigged Intern", "Work on ENG-1", false),
         prompted(SESSION_ID, "p1", "Ana", "Human follow-up.", false),
     ];
     assert_eq!(
-        hear(config, &events, Some(WEBHOOK_SECRET)).0,
-        [Told::Prompt {
-            body: "Human follow-up.".to_owned(),
-            by: Some("Ana".to_owned()),
-        }]
+        hear(issue_config(&linear.url), &events, Some(WEBHOOK_SECRET)).0,
+        [told_prompt("Human follow-up.", "Ana")]
     );
 }
 
@@ -1001,10 +907,7 @@ fn a_given_session_no_run_answered_tells_its_request_but_not_the_synthetic_promp
     );
     assert_eq!(
         told_on(&linear, Target::Session(SESSION_ID.to_owned())),
-        [Told::Prompt {
-            body: "Fix it, but leave auth alone.".to_owned(),
-            by: Some("Ana".to_owned()),
-        }]
+        [told_prompt("Fix it, but leave auth alone.", "Ana")]
     );
 }
 
@@ -1029,10 +932,7 @@ fn a_given_session_tells_only_the_prompts_after_its_last_answer() {
     );
     assert_eq!(
         told_on(&linear, Target::Session(SESSION_ID.to_owned())),
-        [Told::Prompt {
-            body: "Use postgres.".to_owned(),
-            by: Some("Ana".to_owned()),
-        }]
+        [told_prompt("Use postgres.", "Ana")]
     );
 }
 
@@ -1052,61 +952,35 @@ fn a_saved_session_after_a_reload_tells_none_of_the_prompts_already_there() {
 
 #[test]
 fn startup_requests_retry_after_429() {
-    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let attempts = AtomicUsize::new(0);
     let linear = StandIn::scripted(move |request, _| {
-        (request.query().starts_with("query Issue")
-            && attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
-            .then(|| (429, vec![("retry-after", "0".to_owned())], "{}".to_owned()))
+        (request.query().starts_with("query Issue") && attempts.fetch_add(1, Ordering::SeqCst) == 0)
+            .then(|| retry_429("0"))
     });
-    let started = run_with(
-        config(
-            &linear.url,
-            Credentials::Token("lin_api_key".to_owned()),
-            Target::Issue("ENG-1".to_owned()),
-        ),
-        vec![note("After retry.")],
-    );
+    let started = run_with(issue_config(&linear.url), vec![note("After retry.")]);
     assert!(started.is_some());
-    assert!(
-        linear
-            .requests()
-            .iter()
-            .any(|request| adds(request, "After retry."))
-    );
+    assert!(linear.requests().iter().any(|r| adds(r, "After retry.")));
 }
 
 #[test]
 fn skip_creation_prompt_omits_delegation_prompt_at_creation_but_keeps_follow_ups_and_resumes() {
-    let created_session = StandIn::scripted(|request, _| {
-        request.query().starts_with("query Session").then(|| {
-            stand_in::reply(json!({
-                "agentSession": {
-                    "id": SESSION_ID,
-                    "createdAt": "2026-01-01T00:00:00.000Z",
-                    "url": SESSION_URL,
-                    "plan": Value::Null,
-                    "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
-                    "activities": { "nodes": [
-                        prompt("p1", "2026-01-01T00:00:05.000Z", Some("Ana"), "Check staging too.", false),
-                        prompt("p0", "2026-01-01T00:00:00.000Z", Some("Ana"), "Work on ENG-1", false),
-                    ] },
-                    "answers": { "nodes": [] },
-                }
-            }))
-        })
-    });
-    let mut cfg = config(
-        &created_session.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
-    cfg.skip_creation_prompt = true;
+    let run_skip = |linear: &StandIn| {
+        let mut cfg = session_config(&linear.url);
+        cfg.skip_creation_prompt = true;
+        run_while(cfg, || ()).0
+    };
+
+    let created_session = StandIn::with_session(json!({
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "plan": Value::Null,
+        "activities": { "nodes": [
+            prompt("p1", "2026-01-01T00:00:05.000Z", Some("Ana"), "Check staging too.", false),
+            prompt("p0", "2026-01-01T00:00:00.000Z", Some("Ana"), "Work on ENG-1", false),
+        ] },
+    }));
     assert_eq!(
-        run_while(cfg, || ()).0,
-        [Told::Prompt {
-            body: "Check staging too.".to_owned(),
-            by: Some("Ana".to_owned()),
-        }]
+        run_skip(&created_session),
+        [told_prompt("Check staging too.", "Ana")]
     );
 
     let resumed_session = existing_session(
@@ -1126,60 +1000,28 @@ fn skip_creation_prompt_omits_delegation_prompt_at_creation_but_keeps_follow_ups
         ],
         Some("2026-01-01T00:01:00.000Z"),
     );
-    let mut resume_cfg = config(
-        &resumed_session.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
-    resume_cfg.skip_creation_prompt = true;
     assert_eq!(
-        run_while(resume_cfg, || ()).0,
-        [Told::Prompt {
-            body: "Proceed with option A.".to_owned(),
-            by: Some("Ana".to_owned()),
-        }]
+        run_skip(&resumed_session),
+        [told_prompt("Proceed with option A.", "Ana")]
     );
 
-    let missing_created_at = StandIn::scripted(|request, _| {
-        request.query().starts_with("query Session").then(|| {
-            stand_in::reply(json!({
-                "agentSession": {
-                    "id": SESSION_ID,
-                    "createdAt": Value::Null,
-                    "url": SESSION_URL,
-                    "plan": false,
-                    "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
-                    "activities": { "nodes": [
-                        prompt("p1", "2026-01-01T00:00:05.000Z", Some("Ana"), "Real follow-up.", false),
-                    ] },
-                    "answers": { "nodes": [] },
-                }
-            }))
-        })
-    });
-    let mut missing_cfg = config(
-        &missing_created_at.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
-    missing_cfg.skip_creation_prompt = true;
+    let missing_created_at = StandIn::with_session(json!({
+        "createdAt": Value::Null,
+        "plan": false,
+        "activities": { "nodes": [
+            prompt("p1", "2026-01-01T00:00:05.000Z", Some("Ana"), "Real follow-up.", false),
+        ] },
+    }));
     assert_eq!(
-        run_while(missing_cfg, || ()).0,
-        [Told::Prompt {
-            body: "Real follow-up.".to_owned(),
-            by: Some("Ana".to_owned()),
-        }]
+        run_skip(&missing_created_at),
+        [told_prompt("Real follow-up.", "Ana")]
     );
 }
 
 #[test]
 fn prefetch_false_uses_compact_issue_state_fields() {
     let linear = StandIn::start();
-    let mut cfg = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Issue("ENG-1".to_owned()),
-    );
+    let mut cfg = issue_config(&linear.url);
     cfg.prefetch_issue = false;
     run_with(cfg, vec![note("Compact.")]);
     assert_eq!(
@@ -1194,65 +1036,28 @@ fn prefetch_false_uses_compact_issue_state_fields() {
 #[test]
 fn workflow_claim_respects_protected_and_terminal_states() {
     let claim_with_state =
-        |state_id: &str, state_name: &str, state_type: &str, delegate: Value| -> Vec<Value> {
-            let state_id = state_id.to_owned();
-            let state_name = state_name.to_owned();
-            let state_type = state_type.to_owned();
-            let linear = StandIn::scripted(move |request, _| {
-                request.query().starts_with("query Session").then(|| {
-                    stand_in::reply(json!({
-                        "viewer": { "id": APP_USER },
-                        "agentSession": {
-                            "id": SESSION_ID,
-                            "url": SESSION_URL,
-                            "issue": {
-                                "id": "issue-uuid",
-                                "identifier": "ENG-1",
-                                "url": "https://linear.example/acme/issue/ENG-1",
-                                "title": "Sample",
-                                "delegate": delegate,
-                                "state": { "id": state_id, "name": state_name, "type": state_type },
-                                "team": { "states": { "nodes": stand_in::team_states() } },
-                            },
-                            "activities": { "nodes": [] },
-                            "answers": { "nodes": [] },
-                        }
-                    }))
-                })
-            });
-            let mut cfg = config(
-                &linear.url,
-                Credentials::Token("lin_api_key".to_owned()),
-                Target::Session(SESSION_ID.to_owned()),
-            );
+        |id: &str, name: &str, kind: &str, delegate: Option<&str>| -> Vec<Value> {
+            let linear = session_with_state(delegate, id, name, kind);
+            let mut cfg = session_config(&linear.url);
             cfg.claim = true;
             run_with(cfg, Vec::new());
-            linear
-                .requests()
-                .into_iter()
-                .filter(|r| r.query().contains("issueUpdate"))
-                .filter_map(|r| r.json().pointer("/variables/input").cloned())
-                .collect()
+            linear.update_inputs()
         };
 
-    // Unprotected Triage moves -> In Progress (+ delegateId).
     assert_eq!(
-        claim_with_state("state-triage", "Triage", "triage", Value::Null),
+        claim_with_state("state-triage", "Triage", "triage", None),
         vec![json!({ "delegateId": APP_USER, "stateId": "state-progress" })]
     );
-
-    // Diagnostic Done moves -> In Progress when started_state = "In Progress".
     assert_eq!(
         claim_with_state(
             "state-diagnostic",
             "Diagnostic Done",
             "started",
-            json!({ "id": APP_USER }),
+            Some(APP_USER)
         ),
         vec![json!({ "stateId": "state-progress" })]
     );
 
-    // Review and terminal states (completed/canceled + configured protected_states) never regress.
     for (sid, name, kind) in [
         ("state-review", "In Review", "started"),
         ("state-ready", "Ready For Merge", "started"),
@@ -1261,44 +1066,30 @@ fn workflow_claim_respects_protected_and_terminal_states() {
         ("state-dup", "Duplicate", "canceled"),
     ] {
         assert_eq!(
-            claim_with_state(sid, name, kind, json!({ "id": APP_USER })),
+            claim_with_state(sid, name, kind, Some(APP_USER)),
             Vec::<Value>::new(),
             "state {name} must never regress on claim"
         );
     }
 
-    // Without started_state configured, an issue already in a `started` state type is left alone.
+    let team_states = stand_in::team_state_list();
     let no_started_cfg_details = crate::api::Workflow {
         viewer_id: Some(APP_USER),
         delegate_id: Some(APP_USER.to_owned()),
         state_id: Some("state-diagnostic".to_owned()),
         state_name: Some("Diagnostic Done".to_owned()),
         state_type: Some("started".to_owned()),
-        team_states: &serde_json::from_value::<Vec<Value>>(stand_in::team_states())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| {
-                Some(crate::api::TeamState {
-                    id: v.get("id")?.as_str()?.to_owned(),
-                    name: v.get("name")?.as_str()?.to_owned(),
-                    state_type: v.get("type")?.as_str()?.to_owned(),
-                    position: v.get("position")?.as_f64()?,
-                })
-            })
-            .collect::<Vec<_>>(),
+        team_states: &team_states,
     };
     assert_eq!(no_started_cfg_details.claim_input(None, &[]), None);
-    // Without protected_states matching, a non-protected `started` state moves when started_state is set.
     assert_eq!(
         no_started_cfg_details.claim_input(Some("In Progress"), &[]),
         Some(json!({ "stateId": "state-progress" }))
     );
-    // With protected_states matching (case-insensitively), claim skips stateId.
     assert_eq!(
         no_started_cfg_details.claim_input(Some("In Progress"), &["diagnostic done".to_owned()]),
         None
     );
-    // Putting "triage" in protected_states also leaves Triage untouched on claim.
     let triage_details = crate::api::Workflow {
         state_id: Some("state-triage".to_owned()),
         state_name: Some("Triage".to_owned()),
@@ -1313,133 +1104,48 @@ fn workflow_claim_respects_protected_and_terminal_states() {
 
 #[test]
 fn waiting_for_input_moves_back_to_in_progress_on_resume_and_live_reply() {
-    let waiting_session = || {
-        StandIn::scripted(|request, _| {
-            request.query().starts_with("query Session").then(|| {
-                stand_in::reply(json!({
-                    "viewer": { "id": APP_USER },
-                    "agentSession": {
-                        "id": SESSION_ID,
-                        "url": SESSION_URL,
-                        "creator": { "id": "user-1", "name": "Alice", "app": false },
-                        "issue": {
-                            "id": "issue-uuid",
-                            "identifier": "ENG-1",
-                            "url": "https://linear.example/acme/issue/ENG-1",
-                            "title": "Sample",
-                            "delegate": { "id": APP_USER },
-                            "state": { "id": "state-waiting", "name": "Waiting for Input", "type": "started" },
-                            "team": { "states": { "nodes": stand_in::team_states() } },
-                        },
-                        "activities": { "nodes": [
-                            stand_in::prompt("p1", "2026-01-01T00:05:00.000Z", Some("Alice"), "Yes, ship it.", false)
-                        ] },
-                        "answers": { "nodes": [{
-                            "createdAt": "2026-01-01T00:01:00.000Z",
-                            "content": { "__typename": "AgentActivityElicitationContent", "body": "Which option?" }
-                        }] },
-                    }
-                }))
-            })
-        })
-    };
-
     // 1. Cold resume without claim moves Waiting for Input -> In Progress.
-    let linear_resume = waiting_session();
-    let cfg_resume = config(
-        &linear_resume.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
-    let _ = run_while(cfg_resume, || ());
+    let linear_resume = StandIn::with_session(json!({
+        "creator": { "id": "user-1", "name": "Alice", "app": false },
+        "issue": {
+            "delegate": { "id": APP_USER },
+            "state": state_json("state-waiting", "Waiting for Input", "started"),
+        },
+        "activities": { "nodes": [
+            prompt("p1", "2026-01-01T00:05:00.000Z", Some("Alice"), "Yes, ship it.", false)
+        ] },
+        "answers": { "nodes": [elicitation("2026-01-01T00:01:00.000Z", "Which option?")] },
+    }));
+    let _ = run_while(session_config(&linear_resume.url), || ());
     assert_eq!(
-        linear_resume
-            .requests()
-            .into_iter()
-            .filter(|r| r.query().contains("issueUpdate"))
-            .filter_map(|r| r.json().pointer("/variables/input").cloned())
-            .collect::<Vec<_>>(),
+        linear_resume.update_inputs(),
         vec![json!({ "stateId": "state-progress" })]
     );
 
     // 2. Live prompt during an active session moves Waiting for Input -> In Progress.
-    let linear_live = StandIn::scripted(|request, _| {
-        request.query().starts_with("query Session").then(|| {
-            stand_in::reply(json!({
-                "viewer": { "id": APP_USER },
-                "agentSession": {
-                    "id": SESSION_ID,
-                    "url": SESSION_URL,
-                    "issue": {
-                        "id": "issue-uuid",
-                        "identifier": "ENG-1",
-                        "url": "https://linear.example/acme/issue/ENG-1",
-                        "title": "Sample",
-                        "delegate": { "id": APP_USER },
-                        "state": { "id": "state-progress", "name": "In Progress", "type": "started" },
-                        "team": { "states": { "nodes": stand_in::team_states() } },
-                    },
-                    "activities": { "nodes": [] },
-                    "answers": { "nodes": [] },
-                }
-            }))
-        })
-    });
-    let mut cfg_live = config(
-        &linear_live.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
+    let linear_live =
+        session_with_state(Some(APP_USER), "state-progress", "In Progress", "started");
+    let mut cfg_live = session_config(&linear_live.url);
     cfg_live.started_state = Some("in progress".to_owned());
-    cfg_live.needs_input_state = Some("Waiting for Input".to_owned());
-    let (queue, queued) = async_channel::unbounded();
-    let (tell, told) = async_channel::unbounded();
     let addr = stand_in::free_addr();
     cfg_live.listen = Some(Listen {
         addr: addr.clone(),
         secret: WEBHOOK_SECRET.to_owned(),
     });
-    let Ok(runtime) = tokio::runtime::Runtime::new() else {
-        return;
-    };
-    runtime.spawn(run(
-        cfg_live,
-        rig_reqwest::shared(),
-        Redactor::default(),
-        queued,
-        tell,
-    ));
-    // Wait until session starts
-    while let Ok(Ok(msg)) =
-        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), told.recv()).await })
-    {
-        if matches!(msg, Told::Started(_)) {
-            break;
-        }
-    }
-    // Transition to Waiting for Input first, then post a live prompt webhook.
-    queue
-        .try_send(Job::TransitionState("Waiting for Input".to_owned()))
-        .ok();
-    std::thread::sleep(Duration::from_millis(80));
-    let event = stand_in::prompted(SESSION_ID, "p-live", "Alice", "Go ahead.", false);
-    assert_eq!(
-        stand_in::post(&addr, &event, Some(WEBHOOK_SECRET)),
-        Some(202)
-    );
-    std::thread::sleep(Duration::from_millis(200));
-    let (done, closed) = std::sync::mpsc::channel();
-    queue.try_send(Job::Close(done)).ok();
-    closed.recv_timeout(Duration::from_secs(10)).ok();
+    run_live(cfg_live, true, |queue| {
+        queue
+            .try_send(Job::TransitionState("Waiting for Input".to_owned()))
+            .ok();
+        std::thread::sleep(Duration::from_millis(80));
+        let event = prompted(SESSION_ID, "p-live", "Alice", "Go ahead.", false);
+        assert_eq!(
+            stand_in::post(&addr, &event, Some(WEBHOOK_SECRET)),
+            Some(202)
+        );
+    });
 
-    let updates: Vec<Value> = linear_live
-        .requests()
-        .into_iter()
-        .filter(|r| r.query().contains("issueUpdate"))
-        .filter_map(|r| r.json().pointer("/variables/input").cloned())
-        .collect();
     assert_eq!(
-        updates,
+        linear_live.update_inputs(),
         vec![
             json!({ "stateId": "state-waiting" }),
             json!({ "stateId": "state-progress" }),
@@ -1449,35 +1155,23 @@ fn waiting_for_input_moves_back_to_in_progress_on_resume_and_live_reply() {
 
 #[test]
 fn transition_refreshes_issue_state_so_external_review_or_done_wins() {
-    let refreshes = std::sync::atomic::AtomicUsize::new(0);
+    let refreshes = AtomicUsize::new(0);
+    let session = session_reply(json!({
+        "issue": {
+            "delegate": { "id": APP_USER },
+            "state": state_json("state-progress", "In Progress", "started"),
+        },
+    }));
     let linear = StandIn::scripted(move |request, _| {
         let query = request.query();
         if query.starts_with("query Session") {
-            return Some(stand_in::reply(json!({
-                "viewer": { "id": APP_USER },
-                "agentSession": {
-                    "id": SESSION_ID,
-                    "url": SESSION_URL,
-                    "issue": {
-                        "id": "issue-uuid",
-                        "identifier": "ENG-1",
-                        "url": "https://linear.example/acme/issue/ENG-1",
-                        "title": "Sample",
-                        "delegate": { "id": APP_USER },
-                        "state": { "id": "state-progress", "name": "In Progress", "type": "started" },
-                        "team": { "states": { "nodes": stand_in::team_states() } },
-                    },
-                    "activities": { "nodes": [] },
-                    "answers": { "nodes": [] },
-                }
-            })));
+            return Some(session.clone());
         }
         if query.contains("IssueCurrentState") {
-            let n = refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let state = if n == 0 {
-                json!({ "id": "state-review", "name": "In Review", "type": "started" })
+            let state = if refreshes.fetch_add(1, Ordering::SeqCst) == 0 {
+                state_json("state-review", "In Review", "started")
             } else {
-                json!({ "id": "state-done", "name": "Done", "type": "completed" })
+                state_json("state-done", "Done", "completed")
             };
             return Some(stand_in::reply(json!({
                 "issue": { "id": "issue-uuid", "state": state }
@@ -1485,15 +1179,8 @@ fn transition_refreshes_issue_state_so_external_review_or_done_wins() {
         }
         None
     });
-    let mut cfg = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
-    cfg.started_state = Some("In Progress".to_owned());
-    cfg.needs_input_state = Some("Waiting for Input".to_owned());
     run_with(
-        cfg,
+        session_config(&linear.url),
         vec![
             Job::TransitionState("Waiting for Input".to_owned()),
             Job::TransitionState("Waiting for Input".to_owned()),
@@ -1507,6 +1194,18 @@ fn transition_refreshes_issue_state_so_external_review_or_done_wins() {
 }
 
 fn waiting_session(team_states: Value, current: Option<Value>) -> StandIn {
+    let session = session_reply(json!({
+        "creator": { "id": "user-1", "name": "Alice", "app": false },
+        "issue": {
+            "delegate": Value::Null,
+            "state": state_json("state-waiting", "Waiting for Input", "started"),
+            "team": { "states": { "nodes": team_states } },
+        },
+        "activities": { "nodes": [
+            prompt("p1", "2026-01-01T00:05:00.000Z", Some("Alice"), "Proceed", false)
+        ] },
+        "answers": { "nodes": [elicitation("2026-01-01T00:01:00.000Z", "Ready?")] },
+    }));
     StandIn::scripted(move |request, _| {
         let query = request.query();
         if query.contains("IssueCurrentState") {
@@ -1514,32 +1213,7 @@ fn waiting_session(team_states: Value, current: Option<Value>) -> StandIn {
                 .as_ref()
                 .map(|issue| stand_in::reply(json!({ "issue": issue })));
         }
-        query.starts_with("query Session").then(|| {
-            stand_in::reply(json!({
-                "viewer": { "id": APP_USER },
-                "agentSession": {
-                    "id": SESSION_ID,
-                    "url": SESSION_URL,
-                    "creator": { "id": "user-1", "name": "Alice", "app": false },
-                    "issue": {
-                        "id": "issue-uuid",
-                        "identifier": "ENG-1",
-                        "url": "https://linear.example/acme/issue/ENG-1",
-                        "title": "Sample",
-                        "delegate": null,
-                        "state": { "id": "state-waiting", "name": "Waiting for Input", "type": "started" },
-                        "team": { "states": { "nodes": team_states } },
-                    },
-                    "activities": { "nodes": [
-                        stand_in::prompt("p1", "2026-01-01T00:05:00.000Z", Some("Alice"), "Proceed", false)
-                    ] },
-                    "answers": { "nodes": [{
-                        "createdAt": "2026-01-01T00:01:00.000Z",
-                        "content": { "__typename": "AgentActivityElicitationContent", "body": "Ready?" }
-                    }] },
-                }
-            }))
-        })
+        query.starts_with("query Session").then(|| session.clone())
     })
 }
 
@@ -1551,14 +1225,9 @@ fn cold_reply_resumes_to_a_different_started_state_even_when_claiming() {
     ]);
     for claim in [false, true] {
         let linear = waiting_session(states.clone(), None);
-        let mut cfg = config(
-            &linear.url,
-            Credentials::Token("lin_api_key".to_owned()),
-            Target::Session(SESSION_ID.to_owned()),
-        );
+        let mut cfg = session_config(&linear.url);
         cfg.claim = claim;
         cfg.started_state = None;
-        cfg.needs_input_state = Some("Waiting for Input".to_owned());
         run_with(cfg, Vec::new());
         let mut expected = Vec::new();
         if claim {
@@ -1572,12 +1241,7 @@ fn cold_reply_resumes_to_a_different_started_state_even_when_claiming() {
 #[test]
 fn cold_reply_without_needs_input_state_leaves_the_issue_untouched() {
     let linear = waiting_session(stand_in::team_states(), None);
-    let mut cfg = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
-    cfg.started_state = Some("In Progress".to_owned());
+    let mut cfg = session_config(&linear.url);
     cfg.needs_input_state = None;
     run_with(cfg, Vec::new());
     assert!(updates(&linear).is_empty());
@@ -1586,32 +1250,19 @@ fn cold_reply_without_needs_input_state_leaves_the_issue_untouched() {
 #[test]
 fn claim_and_cold_resume_respect_state_and_delegate_changes_after_attach() {
     for issue in [
-        json!({
-            "id": "issue-uuid",
-            "delegate": { "id": APP_USER },
-            "state": { "id": "state-done", "name": "Done", "type": "completed" },
-        }),
-        json!({
-            "id": "issue-uuid",
-            "delegate": { "id": APP_USER },
-            "state": { "id": "state-review", "name": "In Review", "type": "started" },
-        }),
-        json!({
-            "id": "issue-uuid",
-            "delegate": { "id": "other-app" },
-            "state": { "id": "state-waiting", "name": "Waiting for Input", "type": "started" },
-        }),
+        issue_snap(Some(APP_USER), "state-done", "Done", "completed"),
+        issue_snap(Some(APP_USER), "state-review", "In Review", "started"),
+        issue_snap(
+            Some("other-app"),
+            "state-waiting",
+            "Waiting for Input",
+            "started",
+        ),
     ] {
         for claim in [false, true] {
             let linear = waiting_session(stand_in::team_states(), Some(issue.clone()));
-            let mut cfg = config(
-                &linear.url,
-                Credentials::Token("lin_api_key".to_owned()),
-                Target::Session(SESSION_ID.to_owned()),
-            );
+            let mut cfg = session_config(&linear.url);
             cfg.claim = claim;
-            cfg.started_state = Some("In Progress".to_owned());
-            cfg.needs_input_state = Some("Waiting for Input".to_owned());
             cfg.protected_states = vec!["In Review".to_owned()];
             run_with(cfg, Vec::new());
             assert!(
@@ -1619,10 +1270,7 @@ fn claim_and_cold_resume_respect_state_and_delegate_changes_after_attach() {
                 "claim={claim}, current={issue}"
             );
             assert!(
-                linear
-                    .requests()
-                    .iter()
-                    .any(|request| request.query().contains("IssueCurrentState")),
+                linear.has_query("IssueCurrentState"),
                 "claim={claim}, current={issue}"
             );
         }
@@ -1631,49 +1279,29 @@ fn claim_and_cold_resume_respect_state_and_delegate_changes_after_attach() {
 
 #[test]
 fn transition_state_retries_on_429() {
-    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = std::sync::Arc::new(AtomicUsize::new(0));
     let seen_attempts = std::sync::Arc::clone(&attempts);
+    let session = session_reply(json!({
+        "issue": {
+            "delegate": { "id": APP_USER },
+            "state": state_json("state-progress", "In Progress", "started"),
+        },
+    }));
     let linear = StandIn::scripted(move |request, _| {
         if request.query().starts_with("query Session") {
-            return Some(stand_in::reply(json!({
-                "viewer": { "id": APP_USER },
-                "agentSession": {
-                    "id": SESSION_ID,
-                    "url": SESSION_URL,
-                    "issue": {
-                        "id": "issue-uuid",
-                        "identifier": "ENG-1",
-                        "url": "https://linear.example/acme/issue/ENG-1",
-                        "title": "Sample",
-                        "delegate": { "id": APP_USER },
-                        "state": { "id": "state-progress", "name": "In Progress", "type": "started" },
-                        "team": { "states": { "nodes": stand_in::team_states() } },
-                    },
-                    "activities": { "nodes": [] },
-                    "answers": { "nodes": [] },
-                }
-            })));
+            return Some(session.clone());
         }
         (request.query().contains("issueUpdate")
-            && seen_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
-            .then(|| (429, vec![("retry-after", "0".to_owned())], "{}".to_owned()))
+            && seen_attempts.fetch_add(1, Ordering::SeqCst) == 0)
+            .then(|| retry_429("0"))
     });
-    let mut cfg = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
-    cfg.needs_input_state = Some("Waiting for Input".to_owned());
     run_with(
-        cfg,
+        session_config(&linear.url),
         vec![Job::TransitionState("Waiting for Input".to_owned())],
     );
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(
-        updates(&linear)
-            .into_iter()
-            .filter_map(|v| v.get("input").cloned())
-            .collect::<Vec<_>>(),
+        linear.update_inputs(),
         vec![
             json!({ "stateId": "state-waiting" }),
             json!({ "stateId": "state-waiting" }),
@@ -1684,73 +1312,32 @@ fn transition_state_retries_on_429() {
 #[test]
 fn startup_429_beyond_deadline_fails_fast_with_start_failed() {
     let linear = StandIn::scripted(|request, _| {
-        request.query().starts_with("query Issue").then(|| {
-            (
-                429,
-                vec![("retry-after", "3600".to_owned())],
-                "{}".to_owned(),
-            )
-        })
+        request
+            .query()
+            .starts_with("query Issue")
+            .then(|| retry_429("3600"))
     });
-    let mut cfg = config(
-        &linear.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Issue("ENG-1".to_owned()),
-    );
+    let mut cfg = issue_config(&linear.url);
     cfg.startup_timeout = Duration::from_millis(200);
-    let Ok(runtime) = tokio::runtime::Runtime::new() else {
-        return;
-    };
-    let (queue, queued) = async_channel::unbounded();
-    let (tell, told) = async_channel::unbounded();
-    let (done, closed) = std::sync::mpsc::channel();
-    queue.try_send(Job::Close(done)).ok();
     let started_at = std::time::Instant::now();
-    runtime.spawn(run(
-        cfg,
-        rig_reqwest::shared(),
-        Redactor::default(),
-        queued,
-        tell,
-    ));
-    assert!(closed.recv_timeout(Duration::from_secs(5)).is_ok());
+    let told = run_jobs(cfg, Vec::new(), Duration::ZERO);
     assert!(
         started_at.elapsed() < Duration::from_secs(2),
         "startup 429 Retry-After: 3600 must fail fast within startup_timeout"
     );
-    assert_eq!(told.try_recv().ok(), Some(Told::StartFailed));
+    assert_eq!(told, Some(Told::StartFailed));
 }
 
 #[test]
 fn foreign_delegate_prevents_claim_and_state_transitions() {
     // 1. Claiming when another app already owns delegateId emits no issueUpdate.
-    let claim_foreign = StandIn::scripted(|request, _| {
-        request.query().starts_with("query Session").then(|| {
-            stand_in::reply(json!({
-                "viewer": { "id": APP_USER },
-                "agentSession": {
-                    "id": SESSION_ID,
-                    "url": SESSION_URL,
-                    "issue": {
-                        "id": "issue-uuid",
-                        "identifier": "ENG-1",
-                        "url": "https://linear.example/acme/issue/ENG-1",
-                        "title": "Sample",
-                        "delegate": { "id": "surgeon-app" },
-                        "state": { "id": "state-diagnostic", "name": "Diagnostic Done", "type": "started" },
-                        "team": { "states": { "nodes": stand_in::team_states() } },
-                    },
-                    "activities": { "nodes": [] },
-                    "answers": { "nodes": [] },
-                }
-            }))
-        })
-    });
-    let mut cfg_claim = config(
-        &claim_foreign.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
+    let claim_foreign = session_with_state(
+        Some("surgeon-app"),
+        "state-diagnostic",
+        "Diagnostic Done",
+        "started",
     );
+    let mut cfg_claim = session_config(&claim_foreign.url);
     cfg_claim.claim = true;
     run_with(cfg_claim, Vec::new());
     assert!(
@@ -1758,48 +1345,21 @@ fn foreign_delegate_prevents_claim_and_state_transitions() {
         "foreign delegate must prevent claim from overwriting delegateId or stateId"
     );
 
-    // 2. Mid-run handoff to another app (e.g. Medic -> Surgeon) prevents Medic's
-    //    resumed follow-up run from regressing Surgeon's "In Progress" back to "Diagnostic Done".
-    let handoff = StandIn::scripted(|request, _| {
+    // 2. Mid-run handoff to another app prevents regressing state back to Diagnostic Done.
+    let session = session_reply(
+        json!({ "issue": issue_snap(None, "state-diagnostic", "Diagnostic Done", "started") }),
+    );
+    let handoff = StandIn::scripted(move |request, _| {
         let query = request.query();
         if query.starts_with("query Session") {
-            return Some(stand_in::reply(json!({
-                "viewer": { "id": APP_USER },
-                "agentSession": {
-                    "id": SESSION_ID,
-                    "url": SESSION_URL,
-                    "issue": {
-                        "id": "issue-uuid",
-                        "identifier": "ENG-1",
-                        "url": "https://linear.example/acme/issue/ENG-1",
-                        "title": "Sample",
-                        "delegate": null,
-                        "state": { "id": "state-diagnostic", "name": "Diagnostic Done", "type": "started" },
-                        "team": { "states": { "nodes": stand_in::team_states() } },
-                    },
-                    "activities": { "nodes": [] },
-                    "answers": { "nodes": [] },
-                }
-            })));
+            return Some(session.clone());
         }
-        if query.contains("IssueCurrentState") {
-            return Some(stand_in::reply(json!({
-                "issue": {
-                    "id": "issue-uuid",
-                    "delegate": { "id": "surgeon-app" },
-                    "state": { "id": "state-progress", "name": "In Progress", "type": "started" },
-                }
-            })));
-        }
-        None
+        query.contains("IssueCurrentState").then(|| {
+            stand_in::reply(json!({ "issue": issue_snap(Some("surgeon-app"), "state-progress", "In Progress", "started") }))
+        })
     });
-    let cfg_handoff = config(
-        &handoff.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
     run_with(
-        cfg_handoff,
+        session_config(&handoff.url),
         vec![Job::TransitionState("Diagnostic Done".to_owned())],
     );
     assert!(

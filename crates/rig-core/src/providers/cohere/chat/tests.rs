@@ -21,8 +21,6 @@ fn native() -> NativeChat {
     NativeChat::new(CohereConfig::new("key"), MODEL)
 }
 
-/// What `wire` sends for `request`, prepared as the driver prepares it:
-/// its path and body.
 fn sent<W: Wire<Op = Completion, Payload = Encoded>>(
     wire: &W,
     request: CompletionRequest,
@@ -62,14 +60,57 @@ fn tool(name: &str) -> ToolDefinition {
     )
 }
 
-/// Documents go as Cohere `documents`, each under its id (or a positional
-/// one) with its metadata and text sorted under `data`, and never into the
-/// history.
+fn decoded<W: Wire<Op = Completion, Frame = WireFrame>>(
+    wire: &W,
+    request: &CompletionRequest,
+    reply: &Value,
+) -> CompletionResponse {
+    let request = Completion::prepare(request.clone(), &wire.describe()).expect("prepares");
+    crate::test_utils::decode_reply(
+        wire,
+        &request,
+        Mode::Unary,
+        [WireFrame::Text(reply.to_string())],
+        reply.clone(),
+    )
+    .expect("the reply folds")
+}
+
+fn continued(turn: &CompletionResponse) -> CompletionRequest {
+    let call = turn
+        .choice
+        .iter()
+        .find_map(|block| match block {
+            AssistantContent::ToolCall(call) => Some(call.clone()),
+            _ => None,
+        })
+        .expect("the turn holds a call");
+    let mut request = CompletionRequest::new("And then?").tool(tool("lookup"));
+    request.chat_history.splice(
+        0..0,
+        [
+            Message::user("Which dock?"),
+            turn.message().expect("an assistant turn"),
+            Message::User {
+                content: vec![UserContent::ToolResult(
+                    call.result(vec![ToolResultContent::text("Dock Seven")]),
+                )],
+            },
+        ]
+        .into_iter()
+        .map(Into::into),
+    );
+    request
+}
+
 #[test]
-fn documents_are_sent_as_cohere_documents() {
-    let mut request = CompletionRequest::new("Which dock?");
-    request.documents = documents();
-    let (path, body) = sent(&native(), request, Mode::Unary);
+fn documents_encoding_sorting_and_wire_routing() {
+    let with_documents = || {
+        let mut request = CompletionRequest::new("Which dock?");
+        request.documents = documents();
+        request
+    };
+    let (path, body) = sent(&native(), with_documents(), Mode::Unary);
     assert_eq!(path, "/v2/chat");
     assert_eq!(
         body,
@@ -87,11 +128,8 @@ fn documents_are_sent_as_cohere_documents() {
         serde_json::to_string(&body["documents"][0]["data"]).expect("serializes"),
         r#"{"region":"north","source":"registry","text":"Beacon amber-73 is at Dock Seven."}"#
     );
-}
 
-#[test]
-fn document_text_wins_its_sorted_slot_over_metadata() {
-    let document = Document {
+    let shadow_doc = Document {
         id: String::new(),
         text: "body".to_owned(),
         additional_props: HashMap::from([
@@ -100,48 +138,41 @@ fn document_text_wins_its_sorted_slot_over_metadata() {
             ("a".to_owned(), "first".to_owned()),
         ]),
     };
-    let request = CompletionRequest::new("read this").documents([document]);
-    let (_, body) = sent(&native(), request, Mode::Unary);
+    let (_, body) = sent(
+        &native(),
+        CompletionRequest::new("read this").documents([shadow_doc]),
+        Mode::Unary,
+    );
     let data = body.pointer("/documents/0/data").expect("document data");
-    let keys = data
-        .as_object()
-        .expect("metadata")
-        .keys()
-        .map(String::as_str);
-    assert!(keys.eq(["a", "text", "z"]));
+    assert!(
+        data.as_object()
+            .expect("metadata")
+            .keys()
+            .map(String::as_str)
+            .eq(["a", "text", "z"])
+    );
     assert_eq!(data.str("text"), Some("body"));
-}
 
-/// The native wire sends a request's documents as Cohere `documents`, and
-/// the Compatibility wire sends them as text in the history.
-#[test]
-fn each_wire_sends_documents_its_own_way() {
-    let with_documents = || {
-        let mut request = CompletionRequest::new("Which dock?");
-        request.documents = documents();
-        request
-    };
     let (path, body) = sent(&native(), with_documents(), Mode::Streaming);
     assert_eq!(path, "/v2/chat");
     assert_eq!(body["stream"], true);
     assert_eq!(body["documents"][0]["id"], "harbor-1");
+
     let (path, body) = sent(&native(), CompletionRequest::new("hi"), Mode::Unary);
     assert_eq!(path, "/v2/chat");
     assert!(body.get("documents").is_none(), "{body}");
+
     let (path, body) = sent(&compatibility(), with_documents(), Mode::Unary);
     assert_eq!(path, "/compatibility/v1/chat/completions");
     assert!(body.get("documents").is_none(), "{body}");
     assert!(
         body["messages"].to_string().contains("Dock Seven"),
-        "the Compatibility API gets documents as text: {body}"
+        "{body}"
     );
 }
 
-/// Tools, the tool choice, strict tools, the output schema and sampling
-/// settings land where Cohere reads them, and `additional_params` override
-/// them last.
 #[test]
-fn request_settings_land_where_cohere_reads_them() {
+fn request_settings_and_malformed_requests() {
     let mut request = CompletionRequest::new("hi")
         .tool(tool("lookup"))
         .tool(tool("other"))
@@ -177,10 +208,10 @@ fn request_settings_land_where_cohere_reads_them() {
         (ToolChoice::None, Some("NONE")),
         (ToolChoice::Required, Some("REQUIRED")),
     ] {
-        let mut request = CompletionRequest::new("hi").tool(tool("lookup"));
-        request.tool_choice = Some(choice);
-        let (_, body) = sent(&native(), request, Mode::Unary);
-        assert_eq!(body.get("tool_choice").and_then(Value::as_str), sent_choice);
+        let mut req = CompletionRequest::new("hi").tool(tool("lookup"));
+        req.tool_choice = Some(choice);
+        let (_, b) = sent(&native(), req, Mode::Unary);
+        assert_eq!(b.get("tool_choice").and_then(Value::as_str), sent_choice);
     }
     let mut toolless = CompletionRequest::new("hi");
     toolless.tool_choice = Some(ToolChoice::Required);
@@ -190,26 +221,19 @@ fn request_settings_land_where_cohere_reads_them() {
             .get("tool_choice")
             .is_none()
     );
-}
 
-/// Malformed `additional_params` and a history with nothing to send are
-/// request errors.
-#[test]
-fn malformed_requests_are_rejected() {
     for params in [json!([1]), json!({"tools": {"type": "function"}})] {
-        let mut request = CompletionRequest::new("hi");
-        request.additional_params = Some(params);
-        assert!(native().encode(request, Mode::Unary).is_err());
+        let mut req = CompletionRequest::new("hi");
+        req.additional_params = Some(params);
+        assert!(native().encode(req, Mode::Unary).is_err());
     }
     let mut empty = CompletionRequest::new("hi");
     empty.chat_history.clear();
     assert!(native().encode(empty, Mode::Unary).is_err());
 }
 
-/// User text, images and text documents are content parts, and a result
-/// answers its call in a `tool` message, its parts joined into one text.
 #[test]
-fn user_content_and_results_are_cohere_messages() {
+fn user_content_results_and_unsendable_parts() {
     let call = ToolCall::new(
         CallId::from_wire("call_1"),
         ToolFunction::new(
@@ -234,11 +258,9 @@ fn user_content_and_results_are_cohere_messages() {
                 UserContent::document_text("notes", Some(DocumentMediaType::TXT)),
             ],
         },
-        Message::Assistant(AssistantMessage {
-            content: vec![AssistantContent::ToolCall(call.clone())],
-            origin: None,
-            stop: None,
-        }),
+        Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
+            call.clone(),
+        )])),
         Message::User {
             content: vec![
                 UserContent::ToolResult(call.result(vec![
@@ -278,12 +300,7 @@ fn user_content_and_results_are_cohere_messages() {
             ]},
         ])
     );
-}
 
-/// Content replay leaves out never reaches the encoder: it errors rather
-/// than guessing.
-#[test]
-fn unsendable_parts_are_errors() {
     for part in [
         UserContent::Image(Image {
             data: Source::base64("aGk="),
@@ -293,16 +310,16 @@ fn unsendable_parts_are_errors() {
         UserContent::audio_base64("aGk=", None),
         UserContent::video_base64("aGk=", None),
     ] {
-        let request = CompletionRequest::from(vec![Message::User {
+        let req = CompletionRequest::from(vec![Message::User {
             content: vec![part.clone()],
         }]);
-        assert!(native().encode(request, Mode::Unary).is_err(), "{part:?}");
+        assert!(native().encode(req, Mode::Unary).is_err(), "{part:?}");
     }
 }
 
-/// A native reply holding thinking, a cited answer, a tool plan and a call.
-fn native_reply() -> Value {
-    json!({
+#[test]
+fn native_and_compatibility_turns_replay_according_to_origin() {
+    let native_reply = json!({
         "id": "resp_1",
         "message": {
             "role": "assistant",
@@ -324,70 +341,16 @@ fn native_reply() -> Value {
         },
         "finish_reason": "TOOL_CALL",
         "usage": {"tokens": {"input_tokens": 10, "output_tokens": 5}},
-    })
-}
-
-/// The response `wire` folds `reply` into for `request`.
-fn decoded<W: Wire<Op = Completion, Frame = WireFrame>>(
-    wire: &W,
-    request: &CompletionRequest,
-    reply: &Value,
-) -> CompletionResponse {
-    let request =
-        Completion::prepare(request.clone(), &wire.describe()).expect("the request prepares");
-    crate::test_utils::decode_reply(
-        wire,
-        &request,
-        Mode::Unary,
-        [WireFrame::Text(reply.to_string())],
-        reply.clone(),
-    )
-    .expect("the reply folds")
-}
-
-/// A history holding `turn`, answered, and a next question.
-fn continued(turn: &CompletionResponse) -> CompletionRequest {
-    let call = turn
-        .choice
-        .iter()
-        .find_map(|block| match block {
-            AssistantContent::ToolCall(call) => Some(call.clone()),
-            _ => None,
-        })
-        .expect("the turn holds a call");
-    let mut request = CompletionRequest::new("And then?").tool(tool("lookup"));
-    request.chat_history.splice(
-        0..0,
-        [
-            Message::user("Which dock?"),
-            turn.message().expect("an assistant turn"),
-            Message::User {
-                content: vec![UserContent::ToolResult(
-                    call.result(vec![ToolResultContent::text("Dock Seven")]),
-                )],
-            },
-        ]
-        .into_iter()
-        .map(Into::into),
-    );
-    request
-}
-
-/// A native turn replays on the native API with its thinking, tool plan,
-/// call and citations, each citation pointed at the part it cites; on the
-/// Compatibility API it replays from its canonical fields only.
-#[test]
-fn a_native_turn_replays_natively_and_canonically_elsewhere() {
+    });
     let mut first = CompletionRequest::new("Which dock?").tool(tool("lookup"));
     first.documents = documents();
-    let turn = decoded(&native(), &first, &native_reply());
+    let turn = decoded(&native(), &first, &native_reply);
     assert_eq!(turn.origin.api.as_str(), API);
 
     let (_, body) = sent(&native(), continued(&turn), Mode::Unary);
-    let assistant = &body["messages"][1];
     assert_eq!(
-        assistant,
-        &json!({
+        body["messages"][1],
+        json!({
             "role": "assistant",
             "content": [
                 {"type": "thinking", "thinking": "plan it"},
@@ -411,21 +374,16 @@ fn a_native_turn_replays_natively_and_canonically_elsewhere() {
     let (path, body) = sent(&compatibility(), continued(&turn), Mode::Unary);
     assert_eq!(path, "/compatibility/v1/chat/completions");
     let assistant = &body["messages"][1];
-    let sent = assistant.to_string();
+    let text = assistant.to_string();
     assert!(
-        !sent.contains("citations") && !sent.contains("tool_plan"),
+        !text.contains("citations") && !text.contains("tool_plan"),
         "{assistant}"
     );
-    assert!(sent.contains("Dock Seven."), "{assistant}");
+    assert!(text.contains("Dock Seven."), "{assistant}");
     assert_eq!(assistant["tool_calls"][0]["id"], "lookup_1");
     assert_eq!(body["messages"][2]["tool_call_id"], "lookup_1");
-}
 
-/// A Compatibility API turn replays on the native API from its canonical
-/// fields: its Chat items never reach the native request.
-#[test]
-fn a_compatibility_turn_replays_canonically_on_the_native_api() {
-    let reply = json!({
+    let compat_reply = json!({
         "id": "chatcmpl_1", "object": "chat.completion", "model": MODEL,
         "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": "Looking.", "reasoning_content": "think",
@@ -433,8 +391,8 @@ fn a_compatibility_turn_replays_canonically_on_the_native_api() {
                 "function": {"name": "lookup", "arguments": "{\"q\":\"dock\"}"}}]}}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
     });
-    let first = CompletionRequest::new("Which dock?").tool(tool("lookup"));
-    let turn = decoded(&compatibility(), &first, &reply);
+    let compat_first = CompletionRequest::new("Which dock?").tool(tool("lookup"));
+    let turn = decoded(&compatibility(), &compat_first, &compat_reply);
     assert_eq!(turn.origin.api.as_str(), "openai.chat");
 
     let mut next = continued(&turn);
@@ -455,22 +413,18 @@ fn a_compatibility_turn_replays_canonically_on_the_native_api() {
     );
 }
 
-/// An edited tool plan stays a plan, canonical reasoning is thinking, and
-/// an unknown part that replays goes back as it came.
 #[test]
-fn edited_and_canonical_reasoning_keep_their_kind() {
-    let edited = AssistantContent::Reasoning(Reasoning::new("new plan")).with_native(json!({
-        "type": PLAN, PLAN: "old plan"
-    }));
+fn edited_reasoning_and_native_replay_target() {
+    let edited = AssistantContent::Reasoning(Reasoning::new("new plan"))
+        .with_native(json!({"type": PLAN, PLAN: "old plan"}));
     let AssistantContent::Reasoning(reasoning) = &edited else {
         panic!("a reasoning block");
     };
     let mut stale = reasoning.clone();
     stale.text = "newer plan".to_owned();
-    let stale = AssistantContent::Reasoning(stale);
     let turn = AssistantMessage {
         content: vec![
-            stale,
+            AssistantContent::Reasoning(stale),
             AssistantContent::Reasoning(Reasoning::new("musing")),
             AssistantContent::Text(Text::new("")),
             AssistantContent::Opaque(crate::message::Opaque {
@@ -485,9 +439,8 @@ fn edited_and_canonical_reasoning_keep_their_kind() {
         origin: Some(crate::message::Origin::new(API, "cohere", MODEL)),
         stop: None,
     };
-    let message = native()
-        .assistant(&turn, &WireIds::default())
-        .expect("the turn sends");
+    let wire = native();
+    let message = wire.assistant(&turn, &WireIds::default()).expect("sends");
     assert_eq!(message["tool_plan"], "newer plan");
     assert_eq!(
         message["content"],
@@ -498,14 +451,9 @@ fn edited_and_canonical_reasoning_keep_their_kind() {
         origin: None,
         stop: None,
     };
-    assert!(native().assistant(&empty, &WireIds::default()).is_none());
-}
+    assert!(wire.assistant(&empty, &WireIds::default()).is_none());
 
-/// What replay reads of the native target.
-#[test]
-fn the_native_target_states_what_it_carries() {
     use crate::completion::{Media, Place};
-    let wire = native();
     assert_eq!(wire.api().as_str(), API);
     assert_eq!(ReplayTarget::provider(&wire), "cohere");
     assert_eq!(ReplayTarget::model(&wire), MODEL);
@@ -513,6 +461,7 @@ fn the_native_target_states_what_it_carries() {
     assert!(wire.accepts("command-a-vision-07-2025").user_images);
     assert!(wire.takes_documents());
     assert_eq!(wire.call_id_slot(), Some("/id"));
+
     let url = Image {
         data: Source::Url("https://rig.rs/a.png".to_owned()),
         ..Image::default()
@@ -529,6 +478,7 @@ fn the_native_target_states_what_it_carries() {
     assert!(!wire.encodes(MODEL, Media::Image(&untyped, Place::User)));
     assert!(!wire.encodes(MODEL, Media::Image(&raw, Place::User)));
     assert!(!wire.encodes(MODEL, Media::Image(&url, Place::ToolResult)));
+
     let text = crate::message::DocumentContent {
         data: crate::message::DocumentData::Text("notes".to_owned()),
         media_type: Some(DocumentMediaType::TXT),
@@ -559,98 +509,58 @@ fn the_native_target_states_what_it_carries() {
     assert!(!wire.sends_alone(&opaque(json!({"x": 1}))));
 }
 
-/// What the native wire answers for `reasoning` on `model`: the body's
-/// `thinking`, or the error.
-fn native_thinking(
-    model: &str,
-    reasoning: crate::completion::Reasoning,
-) -> Result<Option<Value>, String> {
-    let wire = NativeChat::new(CohereConfig::new("key"), model);
-    let request = CompletionRequest::new("hi").reasoning(reasoning);
-    let encoded = Completion::prepare(request, &wire.describe())
-        .map_err(|error| error.to_string())
-        .and_then(|request| {
-            wire.encode(request, Mode::Unary)
-                .map_err(|error| error.to_string())
-        })?;
-    Ok(json_body(&encoded.request).get("thinking").cloned())
-}
-
-/// Whether a model thinks is its catalog entry's `reasoning`: Command A
-/// Plus thinks by default, so `Off` turns thinking off, and a listed model
-/// that does not think refuses an effort and a budget. An unlisted id
-/// thinks by default when its name says `reasoning`, and is sent an effort.
 #[test]
-fn native_thinking_follows_the_catalog() {
-    use crate::completion::{Effort, Reasoning as Thinking};
-    assert_eq!(
-        native_thinking("command-a-plus-05-2026", Thinking::Off),
-        Ok(Some(json!({"type": "disabled"})))
-    );
-    assert_eq!(
-        native_thinking("command-a-reasoning-08-2025", Thinking::Off),
-        Ok(Some(json!({"type": "disabled"})))
-    );
-    assert_eq!(
-        native_thinking(
-            "command-a-reasoning-08-2025",
-            Thinking::Effort(Effort::High)
-        ),
-        Ok(Some(json!({"type": "enabled"})))
-    );
-    assert_eq!(
-        native_thinking(
-            "command-a-reasoning-08-2025",
-            Thinking::Budget { tokens: 256 }
-        ),
-        Ok(Some(json!({"type": "enabled", "token_budget": 256})))
-    );
-    for reasoning in [
-        Thinking::Effort(Effort::High),
-        Thinking::Budget { tokens: 256 },
-    ] {
-        let refused = native_thinking("command-r7b-12-2024", reasoning);
-        assert!(
-            refused
-                .as_ref()
-                .is_err_and(|error| error.contains("`reasoning` is not supported")),
-            "{reasoning:?}: {refused:?}"
-        );
-    }
-    assert_eq!(
-        native_thinking("command-r7b-12-2024", Thinking::Off),
-        Ok(None)
-    );
-    assert_eq!(
-        native_thinking("command-z-reasoning-unlisted", Thinking::Off),
-        Ok(Some(json!({"type": "disabled"}))),
-        "an unlisted id thinks by its name"
-    );
-    assert_eq!(
-        native_thinking("command-z-unlisted", Thinking::Effort(Effort::High)),
-        Ok(Some(json!({"type": "enabled"}))),
-        "an unlisted id is sent an effort"
-    );
-}
-
-/// The Compatibility API refuses `high` effort on a model that does not
-/// think, by the same catalog rule.
-#[test]
-fn compatibility_effort_follows_the_catalog() {
-    use crate::completion::Effort;
-    let effort = |model: &str| {
-        let wire = CohereConfig::new("key").completion(model);
-        let request = CompletionRequest::new("hi").reasoning(Effort::High);
-        Completion::prepare(request, &wire.describe())
-            .map_err(|error| error.to_string())
-            .and_then(|request| {
-                wire.encode(request, Mode::Unary)
-                    .map(|encoded| json_body(&encoded.request))
-                    .map_err(|error| error.to_string())
-            })
+fn native_and_compatibility_thinking_follow_the_catalog() {
+    use crate::completion::{Effort, Reasoning as T};
+    let check_native = |model: &str, r: T| -> Result<Option<Value>, String> {
+        let w = NativeChat::new(CohereConfig::new("key"), model);
+        let req = Completion::prepare(CompletionRequest::new("hi").reasoning(r), &w.describe())
+            .map_err(|e| e.to_string())?;
+        let enc = w.encode(req, Mode::Unary).map_err(|e| e.to_string())?;
+        Ok(json_body(&enc.request).get("thinking").cloned())
     };
-    let body = effort("command-a-reasoning-08-2025").expect("a model that thinks");
-    assert_eq!(body["reasoning_effort"], "high");
-    let error = effort("command-r7b-12-2024").expect_err("a model that does not think");
-    assert!(error.contains("`reasoning`"), "{error}");
+    let disabled = Some(json!({"type": "disabled"}));
+    let enabled = Some(json!({"type": "enabled"}));
+    let budgeted = Some(json!({"type": "enabled", "token_budget": 256}));
+    for (model, r, exp) in [
+        ("command-a-plus-05-2026", T::Off, &disabled),
+        ("command-a-reasoning-08-2025", T::Off, &disabled),
+        (
+            "command-a-reasoning-08-2025",
+            T::Effort(Effort::High),
+            &enabled,
+        ),
+        (
+            "command-a-reasoning-08-2025",
+            T::Budget { tokens: 256 },
+            &budgeted,
+        ),
+        ("command-r7b-12-2024", T::Off, &None),
+        ("command-z-reasoning-unlisted", T::Off, &disabled),
+        ("command-z-unlisted", T::Effort(Effort::High), &enabled),
+    ] {
+        assert_eq!(check_native(model, r), Ok(exp.clone()), "{model} {r:?}");
+    }
+    for r in [T::Effort(Effort::High), T::Budget { tokens: 256 }] {
+        let err = check_native("command-r7b-12-2024", r).expect_err("refused");
+        assert!(err.contains("`reasoning` is not supported"), "{r:?}: {err}");
+    }
+
+    let check_compat = |model: &str| {
+        let w = CohereConfig::new("key").completion(model);
+        let req = Completion::prepare(
+            CompletionRequest::new("hi").reasoning(Effort::High),
+            &w.describe(),
+        )
+        .map_err(|e| e.to_string())?;
+        w.encode(req, Mode::Unary)
+            .map(|e| json_body(&e.request))
+            .map_err(|e| e.to_string())
+    };
+    assert_eq!(
+        check_compat("command-a-reasoning-08-2025").expect("thinks")["reasoning_effort"],
+        "high"
+    );
+    let err = check_compat("command-r7b-12-2024").expect_err("refused");
+    assert!(err.contains("`reasoning`"), "{err}");
 }

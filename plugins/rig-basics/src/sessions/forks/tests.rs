@@ -1,11 +1,11 @@
 use std::sync::mpsc::Receiver;
 
 use rig_core::Model;
-use rig_core::test_utils::{MockHttpResponse, MockRuntime, MockScript, SequencedHttpClient};
+use rig_core::test_utils::{MockRuntime, MockScript, SequencedHttpClient};
 use rig_ecs::AgentPlugin;
 use rig_ecs::commands::RunCommand;
 use rig_ecs::inbox::{Deliver, DeliveryMode};
-use rig_ecs::model::{Connection, ModelChoice};
+use rig_ecs::model::ModelChoice;
 use rig_ecs::prelude::{AgentId, Conversation, MessageId, TurnOutcome};
 use rig_ecs::session_log::SessionLogPlugin;
 use rig_harness::prelude::{MainAgentQuery, ShownAgent, main_agent};
@@ -18,6 +18,9 @@ use rig_tui::{
 };
 
 use super::*;
+use crate::test_support::{
+    need, need_ok, reasoned_items, request_bodies, responses_connection, streamed_responses,
+};
 use rig_ecs::spawn::spawn_root;
 
 /// Sends `text` to `agent` and runs frames until its turn, the `n`th of
@@ -79,9 +82,10 @@ fn rewind_forks_before_a_message_shows_the_fork_and_a_resume_continues_it() {
     press(&mut app, "enter");
     app.update();
 
-    let fork = shown(&app).filter(|fork| *fork != agent);
-    assert!(fork.is_some(), "the fork is shown");
-    let Some(fork) = fork else { return };
+    let fork = need!(
+        shown(&app).filter(|fork| *fork != agent),
+        "the fork is shown"
+    );
     let texts = |entity: Entity| -> Vec<String> {
         let conversation = app.world().get::<Conversation>(entity);
         let messages = conversation
@@ -181,68 +185,6 @@ fn a_failed_fork_leaves_nothing_pending_for_a_later_rewind() {
     assert!(back, "the rewound message is back in the input: {typed:?}");
 }
 
-/// A Responses reply streamed with `items` as its output.
-fn streamed(items: Vec<serde_json::Value>) -> MockHttpResponse {
-    let mut body = String::new();
-    for (index, item) in items.iter().enumerate() {
-        let event = serde_json::json!({
-            "type": "response.output_item.done", "output_index": index, "item": item,
-        });
-        body.push_str(&format!(
-            "event: response.output_item.done\ndata: {event}\n\n"
-        ));
-    }
-    let usage = serde_json::json!({
-        "input_tokens": 900, "input_tokens_details": {"cached_tokens": 0},
-        "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0},
-        "total_tokens": 905,
-    });
-    let done = serde_json::json!({"type": "response.completed", "response": {
-        "id": "resp_1", "object": "response", "status": "completed", "model": "gpt-5.4",
-        "output": items, "usage": usage,
-    }});
-    body.push_str(&format!("event: response.completed\ndata: {done}\n\n"));
-    MockHttpResponse::success_typed(body, "text/event-stream")
-}
-
-/// A reply's reasoning item `n`, with its ciphertext, and its text.
-fn reasoned(n: usize, text: &str) -> Vec<serde_json::Value> {
-    vec![
-        serde_json::json!({
-            "type": "reasoning", "id": format!("rs_{n}"), "summary": [], "content": [],
-            "encrypted_content": format!("ciphertext-{n}"),
-        }),
-        serde_json::json!({
-            "type": "message", "id": format!("msg_{n}"), "role": "assistant",
-            "status": "completed",
-            "content": [{"type": "output_text", "text": text, "annotations": []}],
-        }),
-    ]
-}
-
-/// The catalog's `model` through the real Responses wire of `dialect`
-/// over `http`, a scripted transport.
-fn responses(
-    (dialect, model): (&rig_core::providers::openai::wire::Dialect, &str),
-    http: &SequencedHttpClient,
-) -> Option<Connection> {
-    let served = rig_core::providers::openai::OpenAIConfig::with_key(dialect, "key")
-        .connect(http.clone())
-        .completion(model);
-    let spec = rig_core::catalog::Catalog::builtin()
-        .resolve(&format!("{}/{model}", dialect.name))
-        .ok()?
-        .shared();
-    let handler = rig_core::serve::adapters::ModelAdapter::<rig_core::operation::Completion>::new(
-        spec.reference(),
-        served,
-    );
-    Some(Connection {
-        spec,
-        handler: rig_ecs::effects::Handler(rig_core::serve::ErasedHandler::new(handler)),
-    })
-}
-
 /// Whether `next` is `previous` with items appended to its last field: its
 /// bytes up to that field's closing bracket, then more.
 fn extends(previous: &str, next: &str) -> bool {
@@ -265,16 +207,14 @@ fn a_forks_first_request_starts_with_the_bytes_of_its_sources_last() {
     ] {
         let name = dialect.name;
         let http = SequencedHttpClient::new([
-            streamed(reasoned(1, "One.")),
-            streamed(reasoned(2, "Two.")),
-            streamed(reasoned(3, "Three.")),
+            streamed_responses(reasoned_items(1, "One."), Some(900)),
+            streamed_responses(reasoned_items(2, "Two."), Some(900)),
+            streamed_responses(reasoned_items(3, "Three."), Some(900)),
         ]);
         let unused = Model::from_stream_turns([reply("unused")]);
         let (mut app, wakes) = on(&MemoryStore::default(), &unused);
         app.add_plugins(ForksPlugin);
-        let Some(connection) = responses((dialect, model), &http) else {
-            return;
-        };
+        let connection = need!(responses_connection((dialect, model), None, &http));
         let agent = spawn_root(app.world_mut(), connection).id();
         app.finish();
         app.update();
@@ -288,15 +228,12 @@ fn a_forks_first_request_starts_with_the_bytes_of_its_sources_last() {
             },
         );
         app.update();
-        let fork = shown(&app).filter(|fork| *fork != agent);
-        assert!(fork.is_some(), "{name}: the fork is shown");
-        let Some(fork) = fork else { return };
+        let fork = need!(
+            shown(&app).filter(|fork| *fork != agent),
+            "{name}: the fork is shown"
+        );
         ask(&mut app, &wakes, (fork, "third question"), 3);
-        let bodies: Vec<String> = http
-            .requests()
-            .iter()
-            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
-            .collect();
+        let bodies = request_bodies(&http);
         let [first, second, forked] = bodies.as_slice() else {
             assert_eq!(bodies.len(), 3, "{name}: {bodies:#?}");
             return;
@@ -478,9 +415,7 @@ fn r1_sessionless_front_refuses_fork_even_with_session_resources() {
     use rig_harness::host::cli::{AppCliExt, Cli, Front};
 
     let home = rig_harness_test_support::scratch_home("branch-sessionless");
-    let created = home.new_session();
-    assert!(created.is_ok(), "{created:?}");
-    let Ok((id, _)) = created else { return };
+    let (id, _) = need_ok!(home.new_session());
     let (mut app, _) = rig_harness_test_support::app_in(&home, &id);
     app.add_plugins((AgentPlugin, SessionLogPlugin, ForksPlugin));
     app.add_front(Front::new("branch-test").headless().sessionless());
@@ -526,11 +461,7 @@ fn extraction_fixture(name: &str) -> io::Result<(Home, App, Entity)> {
 
 #[test]
 fn r1_failed_extraction_removes_the_destination_directory() {
-    let fixture = extraction_fixture("branch-extract-failure");
-    assert!(fixture.is_ok());
-    let Ok((home, mut app, agent)) = fixture else {
-        return;
-    };
+    let (home, mut app, agent) = need_ok!(extraction_fixture("branch-extract-failure"));
     let directories = || std::fs::read_dir(home.sessions()).map(Iterator::count).ok();
     let before = directories();
     let world = app.world_mut();
@@ -551,11 +482,7 @@ fn r1_failed_extraction_removes_the_destination_directory() {
 
 #[test]
 fn named_fork_extracts_to_the_resting_point_before_the_named_prompt() {
-    let fixture = extraction_fixture("branch-extract-named");
-    assert!(fixture.is_ok());
-    let Ok((home, mut app, agent)) = fixture else {
-        return;
-    };
+    let (home, mut app, agent) = need_ok!(extraction_fixture("branch-extract-named"));
     let world = app.world_mut();
     let mut notices = world.resource::<Messages<Notice>>().get_cursor_current();
     world.trigger(RunCommand::new(agent, "fork m4"));
@@ -571,8 +498,7 @@ fn named_fork_extracts_to_the_resting_point_before_the_named_prompt() {
                 .parse()
                 .ok()
         });
-    assert!(id.is_some(), "no successful extraction notice");
-    let Some(id) = id else { return };
+    let id = need!(id, "no successful extraction notice");
     let session = StoreOpener::default()
         .open(&home.session(&id))
         .and_then(|store| Session::read(&*store));
@@ -621,9 +547,7 @@ fn r1_stale_checkout_retires_the_fork_completed_after_the_view_changed() {
         ));
     }
     assert!(saved(world, root).is_ok());
-    let v = version(world, root);
-    assert!(v.is_some());
-    let Some(v) = v else { return };
+    let v = need!(version(world, root));
     execute(
         world,
         Plan {
@@ -718,9 +642,10 @@ fn leaving_a_ghost_branch_retires_only_the_untouched_unreferenced_fork() {
     world.flush();
     for old in [empty, nonempty, labeled, referenced] {
         world.resource_mut::<ShownAgent>().0 = Some(old);
-        let versions = version(world, old).zip(version(world, root));
-        assert!(versions.is_some(), "missing branch conversation");
-        let Some(versions) = versions else { return };
+        let versions = need!(
+            version(world, old).zip(version(world, root)),
+            "missing branch conversation"
+        );
         execute(
             world,
             Plan {

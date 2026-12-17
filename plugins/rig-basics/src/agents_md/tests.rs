@@ -5,11 +5,12 @@ use rig_ecs::prelude::*;
 use rig_harness::harness_protocol::Home;
 use rig_harness::services::{Project, ProjectRoot, RigHome};
 use rig_harness_test_support::{
-    Ended, MemoryStore, app_on, connect, log_ended, reply, run_until, scratch_home,
+    Ended, MemoryStore, app_on, connect, log_ended, reply, scratch_home,
 };
 
 use super::{AgentsMdPlugin, instruction_files};
 use crate::prompt::DefaultPromptPlugin;
+use crate::test_support::{ask_turn, need};
 
 /// A user's home and a repository inside a directory that has an
 /// `AGENTS.md` of its own, with `AGENTS.md` at the repository root and in
@@ -39,11 +40,7 @@ fn project(name: &str) -> Option<(PathBuf, PathBuf)> {
 
 #[test]
 fn the_files_run_from_the_users_to_the_nearest_and_stop_at_the_repository() {
-    let made = project("agents-md-files");
-    assert!(made.is_some(), "a scratch project");
-    let Some((home, dir)) = made else {
-        return;
-    };
+    let (home, dir) = need!(project("agents-md-files"), "a scratch project");
     let repository = dir.join("../..");
     let found = |dir: &Path| instruction_files(&Project::find(dir, &home, None), dir, &home);
     let same = |found: &[PathBuf], expected: &[PathBuf]| {
@@ -66,11 +63,7 @@ fn the_files_run_from_the_users_to_the_nearest_and_stop_at_the_repository() {
 /// default prompt names no instruction file.
 #[test]
 fn the_files_are_in_the_system_prompt() {
-    let made = project("agents-md-prompt");
-    assert!(made.is_some(), "a scratch project");
-    let Some((home, dir)) = made else {
-        return;
-    };
+    let (home, dir) = need!(project("agents-md-prompt"), "a scratch project");
     let model = Model::from_stream_turns([reply("1")]);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(ProjectRoot(dir))
@@ -85,15 +78,9 @@ fn the_files_are_in_the_system_prompt() {
         .add_observer(log_ended);
     app.finish();
     app.update();
-    let Some(connection) = connect(&model) else {
-        return;
-    };
+    let connection = need!(connect(&model));
     let agent = spawn_root(app.world_mut(), connection).id();
-    app.world_mut()
-        .trigger(Deliver::new(agent, "hello", DeliveryMode::Steer));
-    run_until(&mut app, &wakes, |world| {
-        !world.resource::<Ended>().0.is_empty()
-    });
+    ask_turn(&mut app, &wakes, agent, "hello");
     let prompt = model
         .requests()
         .first()

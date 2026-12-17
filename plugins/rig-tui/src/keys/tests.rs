@@ -3,11 +3,14 @@ use bevy_ecs::system::RunSystemOnce;
 use crossterm::event::KeyEventKind;
 
 use super::*;
-use crate::tests::{Delivered, data, key_events, press, type_text, typed, view_app, view_app_with};
+use crate::tests::{
+    Delivered, data, key_events, need_ok, press, push, type_text, typed, view_app, view_app_with,
+};
 use crate::view::TuiView;
 use crate::{CompletionSource, Placement, TuiPanel, TuiPlugin};
 use ratatui::layout::Constraint;
 use rig_ecs::commands::{AppCommandsExt, CommandArgs};
+use rig_harness::pick::Picker;
 use rig_harness::prelude::*;
 
 /// What the test bindings heard: for each, whether it was a release.
@@ -20,6 +23,12 @@ fn heard(pressed: On<KeyPressed>, mut heard: ResMut<Heard>) {
 
 fn heard_count(app: &App) -> usize {
     app.world().resource::<Heard>().0.len()
+}
+
+fn heard_app() -> App {
+    let (mut app, _) = view_app();
+    app.init_resource::<Heard>();
+    app
 }
 
 #[test]
@@ -50,8 +59,7 @@ fn keys_read_as_they_are_written() {
 
 #[test]
 fn a_global_binding_shadows_the_inputs_and_a_taken_key_stays_until_disabled() {
-    let (mut app, _) = view_app();
-    app.init_resource::<Heard>();
+    let mut app = heard_app();
     let edit = || KeyBinding::new(KeyPress::ctrl('e'), "Edit in $EDITOR");
     // Ctrl+E is the input's end of the line: a global binding shadows it.
     let first = app.add_key_binding(edit(), heard);
@@ -191,12 +199,8 @@ fn a_key_bound_command_refused_shows_why_and_leaves_the_input() {
 
 #[test]
 fn a_sequence_waits_for_its_last_key() {
-    let (mut app, _) = view_app();
-    app.init_resource::<Heard>();
-    let keys: Result<Keys, String> = "ctrl+x ctrl+e".parse();
-    let Ok(keys) = keys else {
-        return;
-    };
+    let mut app = heard_app();
+    let keys: Keys = need_ok!("ctrl+x ctrl+e".parse());
     app.add_key_binding(KeyBinding::new(keys, "Edit in $EDITOR"), heard);
     // Its start may not be bound alone.
     app.add_key_binding(KeyBinding::new(KeyPress::ctrl('x'), "Cut"), heard);
@@ -211,8 +215,7 @@ fn a_sequence_waits_for_its_last_key() {
 
 #[test]
 fn a_focused_panel_takes_its_keys_and_esc_gives_them_back() {
-    let (mut app, _) = view_app();
-    app.init_resource::<Heard>();
+    let mut app = heard_app();
     let panel = TuiPanel::new(Placement::Top(Constraint::Length(3)));
     let panel = app.world_mut().spawn(panel).id();
     // Up in the panel is no conflict with Up in the input.
@@ -241,8 +244,7 @@ fn a_focused_panel_takes_its_keys_and_esc_gives_them_back() {
 
 #[test]
 fn a_held_key_is_heard_once_and_again_when_let_go() {
-    let (mut app, _) = view_app();
-    app.init_resource::<Heard>();
+    let mut app = heard_app();
     let talk = KeyBinding::new(KeyPress::ctrl(' '), "Hold to talk").with_releases();
     app.add_key_binding(talk, heard);
     for kind in [
@@ -292,8 +294,7 @@ fn a_plugins_binding_and_action_do_built_in_actions() {
 
 #[test]
 fn an_empty_binding_is_refused_and_does_not_block_real_bindings() {
-    let (mut app, _) = view_app();
-    app.init_resource::<Heard>();
+    let mut app = heard_app();
     let panel = app
         .world_mut()
         .spawn(TuiPanel::new(Placement::Top(Constraint::Length(3))))
@@ -315,24 +316,23 @@ fn an_empty_binding_is_refused_and_does_not_block_real_bindings() {
     assert_eq!(heard_count(&app), 1);
 }
 
+fn sequence_with_picker() -> Option<(App, Entity)> {
+    let mut app = heard_app();
+    let keys: Keys = "ctrl+x ctrl+e".parse().ok()?;
+    app.add_key_binding(KeyBinding::new(keys, "Edit in $EDITOR"), heard);
+    press(&mut app, "ctrl+x");
+    let sizes = Picker::new("Size").item("small", "").item("large", "");
+    let picker = app.world_mut().spawn(sizes).id();
+    app.update();
+    Some((app, picker))
+}
+
 /// A key a picker takes ends a binding of several keys begun before the
 /// picker opened: its next key, pressed once the picker is closed, does
 /// not finish it.
 #[test]
 fn a_key_a_picker_takes_ends_a_sequence_begun_before_it() {
-    use rig_harness::pick::Picker;
-
-    let (mut app, _) = view_app();
-    app.init_resource::<Heard>();
-    let keys: Result<Keys, String> = "ctrl+x ctrl+e".parse();
-    let Ok(keys) = keys else {
-        return;
-    };
-    app.add_key_binding(KeyBinding::new(keys, "Edit in $EDITOR"), heard);
-    press(&mut app, "ctrl+x");
-    app.world_mut()
-        .spawn(Picker::new("Size").item("small", "").item("large", ""));
-    app.update();
+    let (mut app, _) = crate::tests::need!(sequence_with_picker());
     press(&mut app, "down esc");
     press(&mut app, "ctrl+e");
     assert_eq!(heard_count(&app), 0);
@@ -344,23 +344,12 @@ fn a_key_a_picker_takes_ends_a_sequence_begun_before_it() {
 #[test]
 fn a_paste_a_picker_takes_ends_a_sequence_begun_before_it() {
     use crossterm::event::Event;
-    use rig_harness::pick::Picker;
 
-    use crate::KeyInput;
-    use crate::tests::push;
-
-    let (mut app, _) = view_app();
-    app.init_resource::<Heard>();
-    let keys: Result<Keys, String> = "ctrl+x ctrl+e".parse();
-    let Ok(keys) = keys else {
-        return;
-    };
-    app.add_key_binding(KeyBinding::new(keys, "Edit in $EDITOR"), heard);
-    press(&mut app, "ctrl+x");
-    let sizes = Picker::new("Size").item("small", "").item("large", "");
-    let picker = app.world_mut().spawn(sizes).id();
-    app.update();
-    push(&mut app, KeyInput::Event(Event::Paste("lar".to_owned())));
+    let (mut app, picker) = crate::tests::need!(sequence_with_picker());
+    push(
+        &mut app,
+        crate::KeyInput::Event(Event::Paste("lar".to_owned())),
+    );
     app.update();
     app.world_mut().entity_mut(picker).despawn();
     app.update();

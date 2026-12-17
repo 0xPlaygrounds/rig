@@ -6,6 +6,33 @@ use rig_harness::prelude::*;
 
 use super::*;
 
+macro_rules! need {
+    ($expr:expr $(,)?) => { $crate::tests::need!($expr, "expected Some for `{}`", stringify!($expr)) };
+    ($expr:expr, $($msg:tt)+) => {{ let v = $expr; assert!(v.is_some(), $($msg)+); let Some(v) = v else { return }; v }};
+}
+
+macro_rules! need_ok {
+    ($expr:expr $(,)?) => {{
+        let v = $expr;
+        assert!(
+            v.is_ok(),
+            "expected Ok for `{}`: {:?}",
+            stringify!($expr),
+            v.as_ref().err()
+        );
+        let Ok(v) = v else { return };
+        v
+    }};
+    ($expr:expr, $($msg:tt)+) => {{
+        let v = $expr;
+        assert!(v.is_ok(), $($msg)+);
+        let Ok(v) = v else { return };
+        v
+    }};
+}
+
+pub(crate) use {need, need_ok};
+
 /// The frames a panel drew.
 #[derive(Resource, Default)]
 struct Drawn(usize);
@@ -13,6 +40,16 @@ struct Drawn(usize);
 /// The texts agents accepted, in order.
 #[derive(Resource, Default)]
 pub(crate) struct Delivered(pub(crate) Vec<String>);
+
+pub(crate) fn record_delivered(
+    accepted: On<Add<Started>>,
+    messages: Query<&Incoming>,
+    mut delivered: ResMut<Delivered>,
+) {
+    if let Ok(message) = messages.get(accepted.entity) {
+        delivered.0.push(message.text().to_owned());
+    }
+}
 
 /// A directory of its own for test `name`, beside the test binary, so
 /// nothing lands in the source tree; empty.
@@ -43,6 +80,42 @@ pub(crate) fn view_app() -> (App, Entity) {
     view_app_with(|_| {})
 }
 
+/// [`view_app`] with a [`TuiTestScreen`] of `width` by `height` and one
+/// initial frame run.
+pub(crate) fn view_screen(width: u16, height: u16) -> (App, Entity) {
+    let (mut app, agent) = view_app();
+    app.insert_resource(TuiTestScreen::new(width, height));
+    app.update();
+    (app, agent)
+}
+
+/// The rows drawn on the [`TuiTestScreen`].
+pub(crate) fn screen_rows(app: &App) -> Vec<String> {
+    app.world().resource::<TuiTestScreen>().rows()
+}
+
+/// A wire tool call named `name` with `id` and JSON `args`.
+pub(crate) fn tool_call(
+    id: &str,
+    name: &str,
+    args: serde_json::Value,
+) -> Option<rig_core::message::ToolCall> {
+    let name = rig_core::message::ToolName::new(name).ok()?;
+    Some(rig_core::message::ToolCall::from_wire(
+        id,
+        rig_core::message::ToolFunction::new(name, args),
+    ))
+}
+
+/// Registers `system` in `TranscriptRender` under `set`.
+pub(crate) fn add_render_system<M>(
+    app: &mut App,
+    set: RenderSystems,
+    system: impl IntoScheduleConfigs<bevy_ecs::system::ScheduleSystem, M>,
+) -> &mut App {
+    app.add_systems(TranscriptRender, system.in_set(set))
+}
+
 /// [`view_app`], with `plugin` built after the terminal view and its
 /// status line (not the key hints or the terminal title), and every
 /// plugin's `finish` run, as a run does.
@@ -62,15 +135,8 @@ pub(crate) fn view_app_of(add: impl FnOnce(&mut App)) -> (App, Entity) {
         .add_plugins((AgentPlugin, AskPlugin, PickPlugin));
     add(&mut app);
     app.finish();
-    app.init_resource::<Delivered>().add_observer(
-        |accepted: On<Add<Started>>,
-         messages: Query<&Incoming>,
-         mut delivered: ResMut<Delivered>| {
-            if let Ok(message) = messages.get(accepted.entity) {
-                delivered.0.push(message.text().to_owned());
-            }
-        },
-    );
+    app.init_resource::<Delivered>()
+        .add_observer(record_delivered);
     add_view(&mut app);
     app.update();
     let world = app.world_mut();
@@ -264,17 +330,14 @@ fn a_plugins_test_lays_out_a_transcript_without_a_terminal() {
         .add_plugins((AgentPlugin, TuiPlugin));
     app.update();
     let world = app.world_mut();
-    let agent = world.query_filtered::<Entity, With<Agent>>().single(world);
-    let Ok(agent) = agent else { return };
+    let agent = need_ok!(world.query_filtered::<Entity, With<Agent>>().single(world));
     let note = Deliver::new(agent, "a note", DeliveryMode::Inform);
     app.world_mut().trigger(note);
     app.update();
     let lay_out = move |world: &mut World| {
         TranscriptLayout::lay_out(world, &TranscriptView::default(), agent, 40)
     };
-    let laid_out = app.world_mut().run_system_once(lay_out).ok().flatten();
-    assert!(laid_out.is_some());
-    let Some(drawn) = laid_out else { return };
+    let drawn = need!(app.world_mut().run_system_once(lay_out).ok().flatten());
     assert_eq!(drawn.agent(), Some(agent));
     assert!(
         drawn.rows().iter().any(|row| row.text == "› a note"),
@@ -390,15 +453,7 @@ fn a_screen_built_from_the_public_widgets_draws_and_sends() {
         .insert_resource(Invoked::default())
         .add_plugins((AgentPlugin, AskPlugin, PickPlugin, TuiViewPlugin))
         .init_resource::<Delivered>()
-        .add_observer(
-            |accepted: On<Add<Started>>,
-             messages: Query<&Incoming>,
-             mut delivered: ResMut<Delivered>| {
-                if let Ok(message) = messages.get(accepted.entity) {
-                    delivered.0.push(message.text().to_owned());
-                }
-            },
-        );
+        .add_observer(record_delivered);
     add_view(&mut app);
     let world = app.world_mut();
     let pane = TranscriptPane::new(TranscriptSource::Shown).titled("chat");
@@ -408,14 +463,13 @@ fn a_screen_built_from_the_public_widgets_draws_and_sends() {
     app.insert_resource(TuiTestScreen::new(60, 20));
     app.update();
     let world = app.world_mut();
-    let agent = world.query_filtered::<Entity, With<Agent>>().single(world);
-    let Ok(agent) = agent else { return };
+    let agent = need_ok!(world.query_filtered::<Entity, With<Agent>>().single(world));
     say(
         &mut app,
         agent,
         rig_core::completion::Message::user("where is the config read?"),
     );
-    let rows = app.world().resource::<TuiTestScreen>().rows();
+    let rows = screen_rows(&app);
     let area = app.world().resource::<TuiFrame>().area(pane);
     assert!(area.is_some_and(|area| area.y == 3), "{area:?}");
     assert!(

@@ -1,9 +1,71 @@
 #![allow(clippy::disallowed_methods, reason = "test fixtures")]
 
 use std::os::unix::fs::PermissionsExt;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
+use rig_harness_test_support::{MemoryStore, app_on, first_agent, run_until, scripted_models};
 
 use super::*;
+use crate::reload::ReloadPlugin;
+
+fn write_launcher(name: &str, body: &str) -> (PathBuf, PathBuf) {
+    let dir = scratch(name);
+    std::fs::create_dir_all(&dir).ok();
+    let launcher = dir.join("rig");
+    std::fs::write(&launcher, format!("#!/bin/sh\n{body}\n")).ok();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).ok();
+    (dir, launcher)
+}
+
+fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !cond() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn start_rebuild_app(
+    name: &str,
+    rebuild: Rebuild,
+    script: &str,
+    model: &Model<MockScript, MockRuntime>,
+    configure: impl FnOnce(&mut App),
+) -> (App, Receiver<()>, PathBuf, Entity) {
+    let (dir, launcher) = write_launcher(name, script);
+    let (mut app, wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(scripted_models([("test/model", model)]))
+        .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin))
+        .init_resource::<Said>()
+        .add_systems(
+            Last,
+            |mut notices: MessageReader<Notice>, mut said: ResMut<Said>| {
+                said.notices.extend(notices.read().map(|n| n.text.clone()));
+            },
+        )
+        .add_observer(
+            |sent: On<Add<Incoming>>, messages: Query<&Incoming>, mut said: ResMut<Said>| {
+                if let Ok(message) = messages.get(sent.entity)
+                    && message.author.kind == AuthorKind::Plugin(launcher::BUILD_ORIGIN.to_owned())
+                {
+                    said.notes.push(message.text().to_owned());
+                }
+            },
+        );
+    configure(&mut app);
+    app.finish();
+    app.update();
+    let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
+    let wake = app.world().resource::<Wake>().clone();
+    if let Ok(build) = start(launcher.as_os_str(), rebuild, agent, wake) {
+        app.insert_resource(build);
+        *app.world_mut().resource_mut::<ReloadStatus>() = ReloadStatus::Building { latest: None };
+    }
+    (app, wakes, dir, agent)
+}
 
 /// The secret this test runs a copy of itself with.
 const PROBE: &str = "RIG_SECRET_PROBE";
@@ -25,12 +87,10 @@ fn the_rebuild_gets_no_secret() {
         return;
     }
     // A launcher that writes the secret it sees, if any.
-    let dir = scratch("secret");
-    std::fs::create_dir_all(&dir).ok();
-    let launcher = dir.join("rig");
-    let script = "#!/bin/sh\nprintf %s \"${RIG_SECRET_PROBE-none}\" > \"$0.seen\"\n";
-    std::fs::write(&launcher, script).ok();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).ok();
+    let (dir, launcher) = write_launcher(
+        "secret",
+        "printf %s \"${RIG_SECRET_PROBE-none}\" > \"$0.seen\"",
+    );
     let build = start(
         launcher.as_os_str(),
         Rebuild::Build,
@@ -69,14 +129,11 @@ fn alive(pid: &str) -> bool {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_stopped_rebuild_leaves_no_cargo() {
-    let dir = scratch("stopped");
-    std::fs::create_dir_all(&dir).ok();
-    let launcher = dir.join("rig");
     // Its "cargo" is a sleep in a session of its own, killed on SIGTERM.
-    let script = "#!/bin/sh\ntrap 'kill $!; exit 143' TERM\n\
-                  setsid sleep 60 & echo $! > \"$0.pid\"\nwait\n";
-    std::fs::write(&launcher, script).ok();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).ok();
+    let (dir, launcher) = write_launcher(
+        "stopped",
+        "trap 'kill $!; exit 143' TERM\nsetsid sleep 60 & echo $! > \"$0.pid\"\nwait",
+    );
     let build = start(
         launcher.as_os_str(),
         Rebuild::Build,
@@ -84,18 +141,12 @@ fn a_stopped_rebuild_leaves_no_cargo() {
         Wake::default(),
     );
     let pid_file = dir.join("rig.pid");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !pid_file.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for(Duration::from_secs(5), || pid_file.exists());
     std::thread::sleep(Duration::from_millis(100));
     let cargo = std::fs::read_to_string(&pid_file).unwrap_or_default();
     assert!(build.is_ok() && alive(cargo.trim()));
     drop(build);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while alive(cargo.trim()) && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for(Duration::from_secs(5), || !alive(cargo.trim()));
     let left = alive(cargo.trim());
     std::fs::remove_dir_all(&dir).ok();
     assert!(!left, "cargo outlived the stopped rebuild");
@@ -106,11 +157,7 @@ fn a_stopped_rebuild_leaves_no_cargo() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_rebuild_whose_reader_cannot_start_leaves_no_build() {
-    let dir = scratch("unread");
-    std::fs::create_dir_all(&dir).ok();
-    let launcher = dir.join("rig");
-    std::fs::write(&launcher, "#!/bin/sh\nsleep 60\n").ok();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).ok();
+    let (dir, launcher) = write_launcher("unread", "sleep 60");
     // A stack no system can give: the reader thread really fails to start.
     let unstartable = Builder::new().stack_size(usize::MAX / 2);
     let wake = Wake::default();
@@ -154,18 +201,6 @@ fn scratch(name: &str) -> std::path::PathBuf {
     exe.with_file_name(format!("rig-rebuild-{name}-{}", std::process::id()))
 }
 
-/// A launcher whose `rig build` fails with `error`, in a directory of the
-/// test's own named `name`.
-fn failing_launcher(name: &str, error: &str) -> std::path::PathBuf {
-    let dir = scratch(name);
-    std::fs::create_dir_all(&dir).ok();
-    let launcher = dir.join("rig");
-    let script = format!("#!/bin/sh\necho '{error}' >&2\nexit 1\n");
-    std::fs::write(&launcher, script).ok();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).ok();
-    launcher
-}
-
 /// The notes from the build plugin carrying the test's error.
 #[derive(Resource, Default)]
 struct Notes(usize);
@@ -174,45 +209,30 @@ struct Notes(usize);
 /// asked as a note, which starts no turn.
 #[test]
 fn a_failed_build_leaves_its_errors_as_a_note() {
-    use rig_core::Model;
-    use rig_core::test_utils::MockStreamEvent;
-    use rig_harness_test_support::{MemoryStore, app_on, first_agent, run_until, scripted_models};
-
-    use crate::reload::ReloadPlugin;
-
     let error = "error[E0425]: cannot find value `words` in this scope";
-    let launcher = failing_launcher("failed", error);
+    let script = format!("echo '{error}' >&2\nexit 1");
     let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.insert_resource(scripted_models([("test/model", &model)]))
-        .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin))
-        .init_resource::<Notes>()
-        .add_observer(
-            |sent: On<Add<Incoming>>, messages: Query<&Incoming>, mut notes: ResMut<Notes>| {
-                let note = messages.get(sent.entity).is_ok_and(|message| {
-                    message.author.kind == AuthorKind::Plugin(launcher::BUILD_ORIGIN.to_owned())
-                        && message.mode == DeliveryMode::Inform
-                        && message.text().contains("E0425")
-                });
-                notes.0 += usize::from(note);
-            },
-        );
-    app.finish();
-    app.update();
-    let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
-    let model_name = "test/model".to_owned();
+    let (mut app, wakes, dir, agent) =
+        start_rebuild_app("failed", Rebuild::Build, &script, &model, |app| {
+            app.init_resource::<Notes>().add_observer(
+                |sent: On<Add<Incoming>>, messages: Query<&Incoming>, mut notes: ResMut<Notes>| {
+                    let note = messages.get(sent.entity).is_ok_and(|message| {
+                        message.author.kind == AuthorKind::Plugin(launcher::BUILD_ORIGIN.to_owned())
+                            && message.mode == DeliveryMode::Inform
+                            && message.text().contains("E0425")
+                    });
+                    notes.0 += usize::from(note);
+                },
+            );
+        });
     app.world_mut().trigger(SetModel {
         entity: agent,
-        model: model_name,
+        model: "test/model".to_owned(),
         kind: ChoiceKind::ForThisRun,
     });
-    let wake = app.world().resource::<Wake>().clone();
-    if let Ok(build) = start(launcher.as_os_str(), Rebuild::Build, agent, wake) {
-        app.insert_resource(build);
-        *app.world_mut().resource_mut::<ReloadStatus>() = ReloadStatus::Building { latest: None };
-    }
-    let failed = |world: &World| *world.resource::<ReloadStatus>() == ReloadStatus::Failed;
-    run_until(&mut app, &wakes, failed);
+    run_until(&mut app, &wakes, |world| {
+        *world.resource::<ReloadStatus>() == ReloadStatus::Failed
+    });
     for _ in 0..3 {
         app.update();
     }
@@ -222,9 +242,7 @@ fn a_failed_build_leaves_its_errors_as_a_note() {
         "the failed build is a note"
     );
     assert_eq!(model.request_count(), 0);
-    if let Some(dir) = launcher.parent() {
-        std::fs::remove_dir_all(dir).ok();
-    }
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// The notices said so far, and the notes from the build plugin.
@@ -243,50 +261,13 @@ fn failed_update(name: &str, script: &str) -> Said {
 /// What a `rebuild` said whose launcher is the shell `script`, once it
 /// failed.
 fn failed_run(name: &str, rebuild: Rebuild, script: &str) -> Said {
-    use rig_core::Model;
-    use rig_core::test_utils::MockStreamEvent;
-    use rig_harness_test_support::{MemoryStore, app_on, first_agent, run_until, scripted_models};
-
-    use crate::reload::ReloadPlugin;
-
-    let launcher = failing_launcher(name, "");
-    let dir = launcher
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_default();
-    std::fs::write(&launcher, format!("#!/bin/sh\n{script}\n")).ok();
     let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.insert_resource(scripted_models([("test/model", &model)]))
-        .insert_resource(RigHome(update_home(name)))
-        .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin))
-        .init_resource::<Said>()
-        .add_systems(
-            Last,
-            |mut notices: MessageReader<Notice>, mut said: ResMut<Said>| {
-                let texts = notices.read().map(|notice| notice.text.clone());
-                said.notices.extend(texts);
-            },
-        )
-        .add_observer(
-            |sent: On<Add<Incoming>>, messages: Query<&Incoming>, mut said: ResMut<Said>| {
-                if let Ok(message) = messages.get(sent.entity)
-                    && message.author.kind == AuthorKind::Plugin(launcher::BUILD_ORIGIN.to_owned())
-                {
-                    said.notes.push(message.text().to_owned());
-                }
-            },
-        );
-    app.finish();
-    app.update();
-    let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
-    let wake = app.world().resource::<Wake>().clone();
-    if let Ok(build) = start(launcher.as_os_str(), rebuild, agent, wake) {
-        app.insert_resource(build);
-        *app.world_mut().resource_mut::<ReloadStatus>() = ReloadStatus::Building { latest: None };
-    }
-    let failed = |world: &World| *world.resource::<ReloadStatus>() == ReloadStatus::Failed;
-    run_until(&mut app, &wakes, failed);
+    let (mut app, wakes, dir, _) = start_rebuild_app(name, rebuild, script, &model, |app| {
+        app.insert_resource(RigHome(update_home(name)));
+    });
+    run_until(&mut app, &wakes, |world| {
+        *world.resource::<ReloadStatus>() == ReloadStatus::Failed
+    });
     for _ in 0..3 {
         app.update();
     }
@@ -478,16 +459,12 @@ struct Ends {
 fn headless_reload(name: &str, rebuild: Rebuild, replace: bool, json: bool) -> Ends {
     use rig_harness::host::exit::ExitPlugin;
     use rig_harness::host::launcher::Invoked;
-    use rig_harness_test_support::{MemoryStore, app_on, run_until, scripted_models};
 
     use crate::print::{HeadlessEnded, PrintPlugin};
-    use crate::reload::{LauncherFile, ReloadPlugin};
+    use crate::reload::LauncherFile;
 
-    let build = failing_launcher(name, "");
-    let dir = build
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_default();
+    let dir = scratch(name);
+    std::fs::create_dir_all(&dir).ok();
     let installed = dir.join("rig-installed");
     std::fs::write(&installed, "old").ok();
     let replacing = if replace {
@@ -498,7 +475,7 @@ fn headless_reload(name: &str, rebuild: Rebuild, replace: bool, json: bool) -> E
     } else {
         String::new()
     };
-    std::fs::write(&build, format!("#!/bin/sh\n{replacing}\nexit 0\n")).ok();
+    let (_, build) = write_launcher(name, &format!("{replacing}\nexit 0"));
     let started = harness_protocol::Stamp::of(&installed);
     assert!(started.is_ok(), "{started:?}");
     let (mut app, wakes) = app_on(&MemoryStore::default());
@@ -660,43 +637,13 @@ fn a_headless_run_whose_launcher_was_replaced_says_so_in_its_output() {
 /// What `/update cancel` said of an update whose `rig update` is the shell
 /// `script`, cancelled once it wrote `$0.started`.
 fn cancelled_update(name: &str, script: &str) -> Vec<String> {
-    use rig_core::Model;
-    use rig_core::test_utils::MockStreamEvent;
-    use rig_harness_test_support::{MemoryStore, app_on, first_agent, scripted_models};
+    use crate::reload::CancelReload;
 
-    use crate::reload::{CancelReload, ReloadPlugin};
-
-    let launcher = failing_launcher(name, "");
-    let dir = launcher
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_default();
-    std::fs::write(&launcher, format!("#!/bin/sh\n{script}\n")).ok();
     let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let (mut app, _wakes) = app_on(&MemoryStore::default());
-    app.insert_resource(scripted_models([("test/model", &model)]))
-        .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin))
-        .init_resource::<Said>()
-        .add_systems(
-            Last,
-            |mut notices: MessageReader<Notice>, mut said: ResMut<Said>| {
-                let texts = notices.read().map(|notice| notice.text.clone());
-                said.notices.extend(texts);
-            },
-        );
-    app.finish();
-    app.update();
-    let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
-    let wake = app.world().resource::<Wake>().clone();
-    if let Ok(build) = start(launcher.as_os_str(), Rebuild::Update, agent, wake) {
-        app.insert_resource(build);
-        *app.world_mut().resource_mut::<ReloadStatus>() = ReloadStatus::Building { latest: None };
-    }
+    let (mut app, _wakes, dir, _) =
+        start_rebuild_app(name, Rebuild::Update, script, &model, |_| {});
     let started = dir.join("rig.started");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !started.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for(Duration::from_secs(10), || started.exists());
     app.world_mut().trigger(CancelReload);
     app.update();
     app.update();

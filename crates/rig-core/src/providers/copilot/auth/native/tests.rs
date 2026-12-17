@@ -3,107 +3,75 @@ use super::{
     ApiKeyRecord, next_poll_interval_seconds, normalize_poll_interval_seconds, poll_sleep_duration,
     refresh_api_key, should_retry_with_fresh_access_token_status,
 };
-use crate::providers::auth::{
-    AuthError, DeviceCodeHandler, MemoryTokenStore, StoreError, TokenStore,
+use crate::providers::auth::tests::{
+    SequenceStore, assert_lock_free_while, counting_device_handler, read_record, seed_record,
 };
+use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore};
 use crate::providers::copilot::auth::{AuthSource, Authenticator, STORE_KEY};
 use crate::test_utils::{MockHttpResponse, RecordingHttpClient, SequencedHttpClient};
-use crate::wasm_compat::WasmBoxedFuture;
 use http::StatusCode;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+const DEVICE_CODE_JSON: &str = r#"{"device_code":"dc","user_code":"UC-1","verification_uri":"https://github.com/login/device","interval":1}"#;
+
+fn stored(source: AuthSource, store: &Arc<MemoryTokenStore>) -> Authenticator {
+    Authenticator::new(source, store.clone(), DeviceCodeHandler::default(), false)
+}
+
+fn sample_record(fingerprint: Option<&str>) -> ApiKeyRecord {
+    ApiKeyRecord {
+        token: Some("copilot-token".into()),
+        expires_at: Some(i64::MAX),
+        endpoints: None,
+        github_token: None,
+        bootstrap_token_fingerprint: fingerprint.map(bootstrap_token_fingerprint),
+    }
+}
+
+async fn device_sign_in(
+    device: &'static str,
+) -> Result<crate::providers::auth::AuthContext, AuthError> {
+    let http = SequencedHttpClient::new([
+        MockHttpResponse::success(device),
+        MockHttpResponse::success(r#"{"error":"authorization_pending"}"#),
+    ]);
+    Authenticator::new(
+        AuthSource::OAuth,
+        Arc::new(MemoryTokenStore::default()),
+        DeviceCodeHandler::new(|_| {}),
+        true,
+    )
+    .auth_context(&http)
+    .await
+}
 
 #[test]
-fn api_key_record_parses_dynamic_api_base() {
+fn record_parsing_reuse_fingerprint_and_polling_helpers() {
     let record: ApiKeyRecord = serde_json::from_str(
-        r#"{
-                "token": "copilot-token",
-                "expires_at": 1775791135,
-                "endpoints": {
-                    "api": "https://api.individual.githubcopilot.com"
-                }
-            }"#,
+        r#"{"token": "copilot-token", "expires_at": 1775791135, "endpoints": {"api": "https://api.individual.githubcopilot.com"}}"#,
     )
     .expect("parse api key record");
-
     assert_eq!(
         record.api_base().as_deref(),
         Some("https://api.individual.githubcopilot.com")
     );
-}
 
-#[tokio::test]
-async fn noninteractive_oauth_requires_sign_in_instead_of_device_flow() {
-    let auth = Authenticator::new(
-        AuthSource::OAuth,
-        MemoryTokenStore::default(),
-        DeviceCodeHandler::default(),
-        false,
-    );
-    let err = auth
-        .auth_context_oauth(&RecordingHttpClient::new(""))
-        .await
-        .expect_err("missing cached auth should not start device flow")
-        .to_string();
+    let tagged = sample_record(Some("github-token-a"));
+    assert!(tagged.reusable_for(Some("github-token-a")));
+    assert!(!tagged.reusable_for(Some("github-token-b")));
+    assert!(tagged.reusable_for(None));
+    let untagged = sample_record(None);
+    assert!(!untagged.reusable_for(Some("github-token-a")));
+    assert!(untagged.reusable_for(None));
 
-    assert!(err.contains("GitHub Copilot sign-in required"), "{err}");
-}
-
-#[test]
-fn api_key_record_reuse_requires_matching_bootstrap_token_for_explicit_auth() {
-    let record = ApiKeyRecord {
-        token: Some("copilot-token".into()),
-        expires_at: Some(i64::MAX),
-        endpoints: None,
-        github_token: None,
-        bootstrap_token_fingerprint: Some(bootstrap_token_fingerprint("github-token-a")),
-    };
-
-    assert!(record.reusable_for(Some("github-token-a")));
-    assert!(!record.reusable_for(Some("github-token-b")));
-}
-
-#[test]
-fn api_key_record_oauth_reuse_requires_match_when_bootstrap_token_is_available() {
-    let record = ApiKeyRecord {
-        token: Some("copilot-token".into()),
-        expires_at: Some(i64::MAX),
-        endpoints: None,
-        github_token: None,
-        bootstrap_token_fingerprint: Some(bootstrap_token_fingerprint("github-token-a")),
-    };
-
-    assert!(record.reusable_for(Some("github-token-a")));
-    assert!(!record.reusable_for(Some("github-token-b")));
-    assert!(record.reusable_for(None));
-}
-
-#[test]
-fn api_key_record_without_fingerprint_forces_refresh_when_bootstrap_token_is_known() {
-    let record = ApiKeyRecord {
-        token: Some("copilot-token".into()),
-        expires_at: Some(i64::MAX),
-        endpoints: None,
-        github_token: None,
-        bootstrap_token_fingerprint: None,
-    };
-
-    assert!(!record.reusable_for(Some("github-token-a")));
-    assert!(record.reusable_for(None));
-}
-
-#[test]
-fn poll_interval_defaults_and_clamps() {
     assert_eq!(normalize_poll_interval_seconds(None), 5);
     assert_eq!(normalize_poll_interval_seconds(Some(0)), 1);
     assert_eq!(normalize_poll_interval_seconds(Some(9)), 9);
-}
 
-#[test]
-fn poll_interval_rejects_terminal_errors() {
     let denied = next_poll_interval_seconds(5, Some("access_denied"), None)
         .expect_err("access denied should fail");
     assert_eq!(denied.to_string(), "GitHub device authorization was denied");
-
     let unknown = next_poll_interval_seconds(
         5,
         Some("device_flow_disabled"),
@@ -114,41 +82,52 @@ fn poll_interval_rejects_terminal_errors() {
         unknown.to_string(),
         "GitHub device authorization failed: device_flow_disabled (OAuth app device flow is disabled)"
     );
+
+    for (status, expected) in [
+        (Some(StatusCode::UNAUTHORIZED), true),
+        (Some(StatusCode::FORBIDDEN), true),
+        (Some(StatusCode::BAD_GATEWAY), false),
+        (None, false),
+    ] {
+        assert_eq!(
+            should_retry_with_fresh_access_token_status(status),
+            expected
+        );
+    }
+
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let at = |left: Duration| now.checked_add(left).expect("deadline is representable");
+    for (interval, start, end, expected) in [
+        (
+            60,
+            now,
+            at(Duration::from_millis(250)),
+            Duration::from_millis(250),
+        ),
+        (5, now, at(Duration::from_secs(30)), Duration::from_secs(5)),
+        (5, now, now, Duration::ZERO),
+        (5, at(Duration::from_secs(1)), now, Duration::ZERO),
+    ] {
+        assert_eq!(poll_sleep_duration(interval, start, end), expected);
+    }
+
+    assert_eq!(bootstrap_token_fingerprint("abc"), "ba7816bf8f01cfea");
 }
 
-#[test]
-fn stale_access_token_retries_only_on_auth_failures() {
-    assert!(should_retry_with_fresh_access_token_status(Some(
-        StatusCode::UNAUTHORIZED
-    )));
-    assert!(should_retry_with_fresh_access_token_status(Some(
-        StatusCode::FORBIDDEN
-    )));
-    assert!(!should_retry_with_fresh_access_token_status(Some(
-        StatusCode::BAD_GATEWAY
-    )));
-    assert!(!should_retry_with_fresh_access_token_status(None));
-}
-
-/// The authenticator for `source` over `store`, never starting a device
-/// flow.
-fn stored(source: AuthSource, store: &Arc<MemoryTokenStore>) -> Authenticator {
-    Authenticator::new(source, store.clone(), DeviceCodeHandler::default(), false)
-}
-
-async fn seed(store: &MemoryTokenStore, record: &serde_json::Value) -> anyhow::Result<()> {
-    store.save(STORE_KEY, &record.to_string()).await?;
-    Ok(())
-}
-
-async fn kept(store: &MemoryTokenStore) -> anyhow::Result<serde_json::Value> {
-    let text = store.load(STORE_KEY).await?.unwrap_or_default();
-    Ok(serde_json::from_str(&text)?)
-}
-
-/// Reuse of a kept session is a local contract, not a provider response.
 #[tokio::test]
-async fn kept_session_is_reused_unchanged() -> anyhow::Result<()> {
+async fn stored_session_reuse_exchange_revocation_and_error_paths() -> anyhow::Result<()> {
+    let empty_err = stored(AuthSource::OAuth, &Arc::new(MemoryTokenStore::default()))
+        .auth_context_oauth(&RecordingHttpClient::new(""))
+        .await
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    anyhow::ensure!(
+        empty_err.contains("GitHub Copilot sign-in required"),
+        "{empty_err}"
+    );
+
     let fixture = serde_json::json!({
         "github_token": "synthetic-bootstrap",
         "token": "synthetic-cached-copilot-key",
@@ -157,7 +136,7 @@ async fn kept_session_is_reused_unchanged() -> anyhow::Result<()> {
         "bootstrap_token_fingerprint": bootstrap_token_fingerprint("synthetic-bootstrap")
     });
     let store = Arc::new(MemoryTokenStore::default());
-    seed(&store, &fixture).await?;
+    seed_record(&store, STORE_KEY, &fixture).await?;
     let http = RecordingHttpClient::new("");
     let auth = stored(AuthSource::OAuth, &store);
     let oauth = auth.auth_context_oauth(&http).await?;
@@ -169,27 +148,20 @@ async fn kept_session_is_reused_unchanged() -> anyhow::Result<()> {
         "a fresh session must not exchange"
     );
     for context in [oauth, explicit] {
+        anyhow::ensure!(context.api_key.expose() == "synthetic-cached-copilot-key");
         anyhow::ensure!(
-            context.api_key.expose() == "synthetic-cached-copilot-key",
-            "kept API key changed"
-        );
-        anyhow::ensure!(
-            context.api_base.as_deref() == Some("https://cached-copilot.example.invalid"),
-            "kept API endpoint changed"
+            context.api_base.as_deref() == Some("https://cached-copilot.example.invalid")
         );
     }
-    anyhow::ensure!(kept(&store).await? == fixture, "kept record changed");
-    Ok(())
-}
+    anyhow::ensure!(
+        read_record(&store, STORE_KEY).await? == fixture,
+        "kept record changed"
+    );
 
-/// An expired session is exchanged again with the kept GitHub token, and
-/// the new session is kept with it. The exchange reply is synthetic: what
-/// is under test is where the result goes.
-#[tokio::test]
-async fn exchange_keeps_the_github_token_and_the_new_session() -> anyhow::Result<()> {
     let store = Arc::new(MemoryTokenStore::default());
-    seed(
+    seed_record(
         &store,
+        STORE_KEY,
         &serde_json::json!({ "github_token": "gho_synthetic", "token": "old", "expires_at": 0 }),
     )
     .await?;
@@ -199,23 +171,18 @@ async fn exchange_keeps_the_github_token_and_the_new_session() -> anyhow::Result
         .await?;
     anyhow::ensure!(context.api_key.expose() == "tid=new");
     anyhow::ensure!(http.requests().len() == 1, "one exchange");
-    let record = kept(&store).await?;
+    let record = read_record(&store, STORE_KEY).await?;
     anyhow::ensure!(record.get("github_token") == Some(&"gho_synthetic".into()));
     anyhow::ensure!(record.get("token") == Some(&"tid=new".into()));
     anyhow::ensure!(
         record.get("bootstrap_token_fingerprint")
             == Some(&bootstrap_token_fingerprint("gho_synthetic").into())
     );
-    Ok(())
-}
 
-/// A GitHub token the exchange refuses is forgotten in the store before
-/// the sign-in it then needs.
-#[tokio::test]
-async fn a_refused_github_token_is_forgotten() -> anyhow::Result<()> {
     let store = Arc::new(MemoryTokenStore::default());
-    seed(
+    seed_record(
         &store,
+        STORE_KEY,
         &serde_json::json!({ "github_token": "gho_revoked" }),
     )
     .await?;
@@ -224,23 +191,46 @@ async fn a_refused_github_token_is_forgotten() -> anyhow::Result<()> {
         .auth_context_oauth(&http)
         .await
         .err()
-        .map(|err| err.to_string())
+        .map(|e| e.to_string())
         .unwrap_or_default();
     anyhow::ensure!(err.contains("GitHub Copilot sign-in required"), "{err}");
-    anyhow::ensure!(kept(&store).await?.get("github_token").is_none());
+    anyhow::ensure!(
+        read_record(&store, STORE_KEY)
+            .await?
+            .get("github_token")
+            .is_none()
+    );
+
+    let read_only = Authenticator::new(
+        AuthSource::GitHubAccessToken("gho_synthetic".into()),
+        SequenceStore::read_only(),
+        DeviceCodeHandler::default(),
+        false,
+    );
+    let save_err = read_only
+        .auth_context(&RecordingHttpClient::new(
+            r#"{"token":"tid=new","expires_at":4102444800}"#,
+        ))
+        .await;
+    anyhow::ensure!(matches!(save_err, Err(AuthError::Store(_))), "{save_err:?}");
+
+    let blank_err = refresh_api_key(
+        &RecordingHttpClient::new(r#"{"token": "  "}"#),
+        "synthetic-bootstrap",
+    )
+    .await
+    .err()
+    .map(|e| e.to_string())
+    .unwrap_or_default();
+    anyhow::ensure!(blank_err.contains("did not include a token"), "{blank_err}");
     Ok(())
 }
 
-/// A device sign-in keeps the GitHub token and the session it exchanges
-/// for in the application's store. The GitHub and exchange replies are
-/// synthetic: what is under test is where the results go.
 #[tokio::test]
 async fn device_sign_in_keeps_both_tokens_in_the_store() -> anyhow::Result<()> {
     let store = Arc::new(MemoryTokenStore::default());
     let http = SequencedHttpClient::new([
-        MockHttpResponse::success(
-            r#"{"device_code":"dc","user_code":"UC-1","verification_uri":"https://github.com/login/device","interval":1}"#,
-        ),
+        MockHttpResponse::success(DEVICE_CODE_JSON),
         MockHttpResponse::success(r#"{"access_token":"gho_fresh"}"#),
         MockHttpResponse::success(r#"{"token":"tid=fresh","expires_at":4102444800}"#),
     ]);
@@ -262,40 +252,15 @@ async fn device_sign_in_keeps_both_tokens_in_the_store() -> anyhow::Result<()> {
     );
     let context = auth.auth_context(&http).await?;
     anyhow::ensure!(context.api_key.expose() == "tid=fresh");
-    anyhow::ensure!(
-        shown.lock().map(|codes| codes.clone()).unwrap_or_default() == ["UC-1"],
-        "the handler shows the code"
-    );
-    let record = kept(&store).await?;
+    anyhow::ensure!(shown.lock().map(|c| c.clone()).unwrap_or_default() == ["UC-1"]);
+    let record = read_record(&store, STORE_KEY).await?;
     anyhow::ensure!(record.get("github_token") == Some(&"gho_fresh".into()));
     anyhow::ensure!(record.get("token") == Some(&"tid=fresh".into()));
     Ok(())
 }
 
-/// A device sign-in whose code GitHub answered with `device`, then with
-/// a pending authorization.
-async fn device_sign_in(
-    device: &'static str,
-) -> Result<crate::providers::auth::AuthContext, AuthError> {
-    let http = SequencedHttpClient::new([
-        MockHttpResponse::success(device),
-        MockHttpResponse::success(r#"{"error":"authorization_pending"}"#),
-    ]);
-    let store = Arc::new(MemoryTokenStore::default());
-    Authenticator::new(
-        AuthSource::OAuth,
-        store,
-        DeviceCodeHandler::new(|_| {}),
-        true,
-    )
-    .auth_context(&http)
-    .await
-}
-
-/// The wait between polls ends at the code's expiry, not a full interval
-/// past it.
 #[tokio::test]
-async fn device_polling_stops_waiting_at_the_expiry() {
+async fn device_polling_expiry_and_unrepresentable_expiry() {
     let waited = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         device_sign_in(
@@ -304,99 +269,25 @@ async fn device_polling_stops_waiting_at_the_expiry() {
     )
     .await;
     assert!(
-        matches!(&waited, Ok(Err(AuthError::Message(message))) if message.contains("Timed out")),
+        matches!(&waited, Ok(Err(AuthError::Message(m))) if m.contains("Timed out")),
         "{waited:?}"
     );
-}
-
-/// The wait between polls is the interval, cut short at the expiry.
-#[test]
-fn the_poll_sleep_is_capped_at_the_time_left() {
-    use std::time::{Duration, Instant};
-    let now = Instant::now();
-    let at = |left: Duration| now.checked_add(left).expect("deadline is representable");
-    assert_eq!(
-        poll_sleep_duration(60, now, at(Duration::from_millis(250))),
-        Duration::from_millis(250)
-    );
-    assert_eq!(
-        poll_sleep_duration(5, now, at(Duration::from_secs(30))),
-        Duration::from_secs(5)
-    );
-    assert_eq!(poll_sleep_duration(5, now, now), Duration::ZERO);
-    assert_eq!(
-        poll_sleep_duration(5, at(Duration::from_secs(1)), now),
-        Duration::ZERO
-    );
-}
-
-/// An expiry no clock can represent is an error, not a panic.
-#[tokio::test]
-async fn an_unrepresentable_device_expiry_is_an_error() {
     let result = device_sign_in(
         r#"{"device_code":"dc","user_code":"UC-1","verification_uri":"https://github.com/login/device","expires_in":18446744073709551615}"#,
     )
     .await;
     assert!(
-        matches!(&result, Err(AuthError::Message(message)) if message.contains("expiry")),
+        matches!(&result, Err(AuthError::Message(m)) if m.contains("expiry")),
         "{result:?}"
     );
 }
 
-/// A store that loads nothing and saves nothing.
-struct ReadOnlyVault;
-
-impl TokenStore for ReadOnlyVault {
-    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
-        Box::pin(async { Err(StoreError::new("the vault is read-only")) })
-    }
-
-    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
-        Box::pin(async { Err(StoreError::new("the vault is read-only")) })
-    }
-}
-
-/// A session the store cannot keep fails the request.
-#[tokio::test]
-async fn a_failed_save_fails_the_request() {
-    let auth = Authenticator::new(
-        AuthSource::GitHubAccessToken("gho_synthetic".into()),
-        ReadOnlyVault,
-        DeviceCodeHandler::default(),
-        false,
-    );
-    let http = RecordingHttpClient::new(r#"{"token":"tid=new","expires_at":4102444800}"#);
-    let err = auth
-        .auth_context(&http)
-        .await
-        .expect_err("the session cannot be kept");
-    assert!(matches!(err, AuthError::Store(_)), "{err}");
-}
-
-#[tokio::test]
-async fn api_key_exchange_rejects_a_blank_token() {
-    let http = RecordingHttpClient::new(r#"{"token": "  "}"#);
-    let err = refresh_api_key(&http, "synthetic-bootstrap")
-        .await
-        .expect_err("a blank API key cannot authenticate")
-        .to_string();
-
-    assert!(err.contains("did not include a token"), "{err}");
-}
-
-/// While the device flow waits for the user, the store's lock is free.
 #[tokio::test]
 async fn device_flow_does_not_hold_the_store_lock() -> anyhow::Result<()> {
     use crate::providers::auth::FileTokenStore;
     let dir = assert_fs::TempDir::new()?;
     let store = FileTokenStore::new(dir.path());
-    let mut replies = vec![MockHttpResponse::success(
-        r#"{"device_code":"dc","user_code":"UC-1","verification_uri":"https://github.com/login/device","interval":1}"#,
-    )];
+    let mut replies = vec![MockHttpResponse::success(DEVICE_CODE_JSON)];
     replies
         .extend((0..10).map(|_| MockHttpResponse::success(r#"{"error":"authorization_pending"}"#)));
     let http = SequencedHttpClient::new(replies);
@@ -406,55 +297,28 @@ async fn device_flow_does_not_hold_the_store_lock() -> anyhow::Result<()> {
         DeviceCodeHandler::new(|_| {}),
         true,
     );
-    let other_process = store.with_lock_wait(std::time::Duration::from_millis(200));
-    tokio::select! {
-        ended = auth.auth_context(&http) => anyhow::bail!("the flow ended early: {:?}", ended.map(|_| ())),
-        lock = async {
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-            other_process.lock(STORE_KEY).await
-        } => {
-            if let Err(error) = lock {
-                anyhow::bail!("lock refused while the device flow waits for the user: {error}");
-            }
-        }
-    }
-    Ok(())
+    assert_lock_free_while(&store, STORE_KEY, auth.auth_context(&http)).await
 }
 
-/// Two clones signing in at once run one device flow: the second waits for
-/// the first and takes the session it kept.
 #[tokio::test]
 async fn concurrent_device_sign_ins_on_clones_run_one_flow() -> anyhow::Result<()> {
     let http = SequencedHttpClient::new([
-        MockHttpResponse::success(
-            r#"{"device_code":"dc","user_code":"UC-1","verification_uri":"https://github.com/login/device","interval":1}"#,
-        ),
-        // The first flow waits a poll, so the second call runs meanwhile.
+        MockHttpResponse::success(DEVICE_CODE_JSON),
         MockHttpResponse::success(r#"{"error":"authorization_pending"}"#),
         MockHttpResponse::success(r#"{"access_token":"gho_fresh"}"#),
         MockHttpResponse::success(r#"{"token":"tid=fresh","expires_at":4102444800}"#),
     ]);
-    let shown = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = shown.clone();
+    let (handler, shown) = counting_device_handler();
     let auth = Authenticator::new(
         AuthSource::OAuth,
         MemoryTokenStore::default(),
-        DeviceCodeHandler::new(move |_| {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }),
+        handler,
         true,
     );
     let other = auth.clone();
     let (first, second) = tokio::join!(auth.auth_context(&http), other.auth_context(&http));
     anyhow::ensure!(first?.api_key.expose() == "tid=fresh");
     anyhow::ensure!(second?.api_key.expose() == "tid=fresh");
-    anyhow::ensure!(shown.load(std::sync::atomic::Ordering::SeqCst) == 1);
+    anyhow::ensure!(shown.load(Ordering::SeqCst) == 1);
     Ok(())
-}
-
-/// The stored fingerprint is a SHA-256 prefix, so it reads the same after a
-/// toolchain update.
-#[test]
-fn bootstrap_token_fingerprint_is_a_sha256_prefix() {
-    assert_eq!(bootstrap_token_fingerprint("abc"), "ba7816bf8f01cfea");
 }

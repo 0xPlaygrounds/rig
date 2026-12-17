@@ -6,11 +6,13 @@ use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::{Home, Invocation, SessionId};
 use rig_harness::rig_core::catalog::Catalog;
 use rig_harness_test_support::{
-    Ended, Offline, app_in, first_agent, log_ended, reply, run_until, scratch_home, scripted_models,
+    Ended, Offline, app_in, collect, first_agent, log_ended, reply, run_until, scratch_home,
+    scripted_models,
 };
 
 use super::defaults::DefaultsPlugin;
 use super::*;
+use crate::test_support::{ask_turn as ask, need, need_ok, notices as told, run_cmd};
 
 /// Whether the `route` command ran.
 #[derive(Resource, Default)]
@@ -35,26 +37,32 @@ fn routed() -> (App, Entity) {
     (app, agent)
 }
 
-/// Runs `/line` for `agent`, with everything it triggers.
 fn run(app: &mut App, agent: Entity, line: &str) {
-    let world = app.world_mut();
-    world.trigger(RunCommand::new(agent, line.to_owned()));
-    world.flush();
+    run_cmd(app.world_mut(), agent, line);
+}
+
+fn invoked_with_model(model: &str) -> App {
+    let mut app = App::new();
+    app.insert_resource(Invoked {
+        args: Invocation {
+            model: Some(model.to_owned()),
+            ..Invocation::default()
+        },
+        terminal: false,
+    })
+    .add_plugins((AgentPlugin, ModelsPlugin));
+    app
+}
+
+fn tell(app: &mut App) {
+    collect::<Notice>(app);
 }
 
 #[test]
 fn the_agent_starts_on_the_model_named_with_model() {
     let model = Model::from_stream_turns([reply("hi")]);
-    let mut app = App::new();
-    app.insert_resource(Invoked {
-        args: Invocation {
-            model: Some("corpus-test/one".to_owned()),
-            ..Invocation::default()
-        },
-        terminal: false,
-    })
-    .insert_resource(scripted_models([("corpus-test/one", &model)]))
-    .add_plugins((AgentPlugin, ModelsPlugin));
+    let mut app = invoked_with_model("corpus-test/one");
+    app.insert_resource(scripted_models([("corpus-test/one", &model)]));
     app.update();
     app.update();
     let world = app.world_mut();
@@ -66,33 +74,20 @@ fn the_agent_starts_on_the_model_named_with_model() {
     assert_eq!(chosen, ["corpus-test/one"]);
 }
 
-/// Every notice written so far.
-#[derive(Resource, Default)]
-struct Told(Vec<String>);
-
 #[test]
 fn model_waits_for_the_turn_a_resumed_session_continues() {
     let model = Model::from_stream_turns([reply("hi")]);
-    let mut app = App::new();
-    app.insert_resource(Invoked {
-        args: Invocation {
-            model: Some("corpus-test/one".to_owned()),
-            ..Invocation::default()
-        },
-        terminal: false,
-    })
-    .insert_resource(scripted_models([("corpus-test/one", &model)]))
-    .add_plugins((AgentPlugin, ModelsPlugin));
+    let mut app = invoked_with_model("corpus-test/one");
+    app.insert_resource(scripted_models([("corpus-test/one", &model)]));
     tell(&mut app);
     // The continued turn, there before the first frame.
     let world = app.world_mut();
     let agent = spawn_root(world, ()).id();
     let turn = world.spawn(TurnOf(agent)).id();
     app.update();
-    let told = &app.world().resource::<Told>().0;
     assert_eq!(
-        told,
-        &["--model corpus-test/one applies once the current turn ends."]
+        told(&app),
+        ["--model corpus-test/one applies once the current turn ends."]
     );
     assert_eq!(app.world().get::<ModelChoice>(agent), None);
     app.world_mut().entity_mut(turn).despawn();
@@ -103,32 +98,14 @@ fn model_waits_for_the_turn_a_resumed_session_continues() {
         .get::<ModelChoice>(agent)
         .map(|choice| choice.0.as_str());
     assert_eq!(chosen, Some("corpus-test/one"));
-    let told = &app.world().resource::<Told>().0;
-    let waits = told.iter().filter(|text| text.starts_with("--model "));
-    assert_eq!(waits.count(), 1, "{told:?}");
-}
-
-/// Keeps every notice written in [`Told`].
-fn tell(app: &mut App) {
-    app.init_resource::<Told>().add_systems(
-        Last,
-        |mut read: MessageReader<Notice>, mut told: ResMut<Told>| {
-            told.0.extend(read.read().map(|notice| notice.text.clone()));
-        },
-    );
+    let notices = told(&app);
+    let waits = notices.iter().filter(|text| text.starts_with("--model "));
+    assert_eq!(waits.count(), 1, "{notices:?}");
 }
 
 #[test]
 fn an_unknown_model_given_with_model_leaves_the_agent_without_one() {
-    let mut app = App::new();
-    app.insert_resource(Invoked {
-        args: Invocation {
-            model: Some("deepseek/deepseek-flsh".to_owned()),
-            ..Invocation::default()
-        },
-        terminal: false,
-    })
-    .add_plugins((AgentPlugin, ModelsPlugin));
+    let mut app = invoked_with_model("deepseek/deepseek-flsh");
     tell(&mut app);
     // The remembered model, as `[model]` gives it.
     app.add_systems(
@@ -146,8 +123,8 @@ fn an_unknown_model_given_with_model_leaves_the_agent_without_one() {
     let world = app.world();
     assert_eq!(world.get::<ModelChoice>(agent), None);
     assert!(world.get::<Connection>(agent).is_none());
-    let told = &world.resource::<Told>().0;
-    let refused: Vec<&String> = told
+    let notices = told(&app);
+    let refused: Vec<&String> = notices
         .iter()
         .filter(|text| text.contains("deepseek-flsh"))
         .collect();
@@ -157,7 +134,7 @@ fn an_unknown_model_given_with_model_leaves_the_agent_without_one() {
             "--model: the catalog lists no model `deepseek/deepseek-flsh`; did you mean one \
           of `deepseek/deepseek-flash`, `deepseek/deepseek-v4-pro`? No model is picked."
         ],
-        "{told:?}"
+        "{notices:?}"
     );
 }
 
@@ -267,16 +244,6 @@ fn remembering(
     (app, wakes, home, agent)
 }
 
-/// Sends `text` to `agent` and runs `app` until the turn ended.
-fn ask(app: &mut App, wakes: &Receiver<()>, agent: Entity, text: &str) {
-    let ended = app.world().resource::<Ended>().0.len();
-    let world = app.world_mut();
-    world.trigger(Deliver::new(agent, text, DeliveryMode::Steer));
-    run_until(app, wakes, |world| {
-        world.resource::<Ended>().0.len() > ended
-    });
-}
-
 /// What `settings.toml` in `home` holds.
 fn saved(home: &Home) -> String {
     fs::read_to_string(home.settings()).unwrap_or_default()
@@ -286,6 +253,26 @@ fn saved(home: &Home) -> String {
 fn model_of(app: &App, agent: Entity) -> Option<&str> {
     let choice = app.world().get::<ModelChoice>(agent);
     choice.map(|choice| choice.0.as_str())
+}
+
+fn first_picker(world: &mut World) -> Option<rig_harness::pick::Picker> {
+    world
+        .query::<&rig_harness::pick::Picker>()
+        .iter(world)
+        .next()
+        .cloned()
+}
+
+fn sonnet_remembering(
+    name: &str,
+    invoked: Option<&str>,
+    saved: &str,
+) -> (App, Receiver<()>, Home, Entity) {
+    let model = Model::from_stream_turns([reply("hi")]);
+    remembering(name, &model, (invoked, Some(saved)), |app| {
+        app.insert_resource(sonnet(&model));
+        tell(app);
+    })
 }
 
 #[test]
@@ -435,13 +422,15 @@ fn a_model_put_on_an_agent_without_a_choice_is_never_remembered() {
 
 #[test]
 fn an_effort_picked_is_remembered_with_the_users_model_only() {
-    let found = Catalog::builtin().resolve("deepseek/deepseek-flash");
-    assert!(found.is_ok(), "the catalog lists DeepSeek Flash");
-    let Ok(found) = found else { return };
+    let found = need_ok!(
+        Catalog::builtin().resolve("deepseek/deepseek-flash"),
+        "the catalog lists DeepSeek Flash"
+    );
     let choices = found.spec.reasoning.choices();
-    let level = choices.iter().find(|choice| choice.reasoning.is_some());
-    assert!(level.is_some(), "DeepSeek Flash has a reasoning level");
-    let Some(level) = level else { return };
+    let level = need!(
+        choices.iter().find(|choice| choice.reasoning.is_some()),
+        "DeepSeek Flash has a reasoning level"
+    );
     let effort = ReasoningSetting(level.reasoning);
     for (name, users) in [
         ("defaults-effort-own", true),
@@ -455,9 +444,7 @@ fn an_effort_picked_is_remembered_with_the_users_model_only() {
         };
         fs::write(home.settings(), saved_before).ok();
         // On DeepSeek as `--model` leaves an agent: not the user's choice.
-        let connected = rig_harness_test_support::connect(&model);
-        assert!(connected.is_some());
-        let Some(connected) = connected else { return };
+        let connected = need!(rig_harness_test_support::connect(&model));
         let choice = ModelChoice("deepseek/deepseek-flash".to_owned());
         app.world_mut()
             .entity_mut(agent)
@@ -509,9 +496,7 @@ fn recalled(app: &App) -> Vec<String> {
 #[cfg(feature = "tui")]
 #[test]
 fn a_model_without_its_key_is_neither_listed_nor_offered_as_the_argument() {
-    let Some(models) = one_without_a_key("rig-models-corp") else {
-        return;
-    };
+    let models = need!(one_without_a_key("rig-models-corp"));
     let (mut app, agent) = routed();
     app.insert_resource(models);
     let input = (rig_tui::Editor::default(), rig_tui::MainEditor);
@@ -538,18 +523,14 @@ fn a_model_without_its_key_is_neither_listed_nor_offered_as_the_argument() {
 
 #[test]
 fn the_picker_lists_the_agents_model_first_with_why_it_cannot_be_used() {
-    let Some(models) = one_without_a_key("rig-models-gone") else {
-        return;
-    };
+    let models = need!(one_without_a_key("rig-models-gone"));
     let (mut app, agent) = routed();
     app.insert_resource(models);
     // As a resumed session whose key is gone has it.
     let current = ModelChoice("rig-models-gone-locked/big".to_owned());
     app.world_mut().entity_mut(agent).insert(current);
     run(&mut app, agent, "model");
-    let world = app.world_mut();
-    let mut pickers = world.query::<&rig_harness::pick::Picker>();
-    let picker = pickers.iter(world).next();
+    let picker = first_picker(app.world_mut());
     let rows: Vec<(&str, Option<&str>)> = picker
         .iter()
         .flat_map(|picker| &picker.items)
@@ -596,11 +577,7 @@ fn model_picker_reports_unreadable_saved_key_reason() {
     use rig_harness::rig_core::providers::registry::{ConnectError, ProviderId};
 
     let mut connector = Connector::new(Catalog::default());
-    let corp = ProviderId::declare("rig-models-unreadable-key");
-    assert!(corp.is_ok(), "{corp:?}");
-    let Ok(corp) = corp else {
-        return;
-    };
+    let corp = need_ok!(ProviderId::declare("rig-models-unreadable-key"));
     connector
         .catalog_mut()
         .insert(ModelSpec::new(corp, "big").with_tools(true));
@@ -656,13 +633,8 @@ fn checking_model_does_not_mask_concrete_unusable_reason() {
         }
     }
 
-    let checking = ProviderId::declare("rig-models-checking-mixed");
-    assert!(checking.is_ok(), "{checking:?}");
-    let broken = ProviderId::declare("rig-models-broken-mixed");
-    assert!(broken.is_ok(), "{broken:?}");
-    let (Ok(checking), Ok(broken)) = (checking, broken) else {
-        return;
-    };
+    let checking = need_ok!(ProviderId::declare("rig-models-checking-mixed"));
+    let broken = need_ok!(ProviderId::declare("rig-models-broken-mixed"));
 
     let mut connector = Connector::new(Catalog::default());
     for (vendor, name, id) in [
@@ -695,9 +667,7 @@ fn checking_model_does_not_mask_concrete_unusable_reason() {
 
 #[test]
 fn a_model_without_its_key_keeps_the_current_one_connected() {
-    let Some(models) = one_without_a_key("rig-models-keyless") else {
-        return;
-    };
+    let models = need!(one_without_a_key("rig-models-keyless"));
     let (mut app, agent) = routed();
     app.insert_resource(models);
     let current = ModelChoice("rig-models-keyless/small".to_owned());
@@ -736,9 +706,7 @@ fn a_model_without_its_key_is_refused_in_the_words_of_model_everywhere() {
         ),
         (false, "no key for `openai`: set `OPENAI_API_KEY`."),
     ] {
-        let Some((reference, models)) = builtin_without_a_key("openai", "OPENAI_API_KEY") else {
-            return;
-        };
+        let (reference, models) = need!(builtin_without_a_key("openai", "OPENAI_API_KEY"));
         let (mut app, agent) = routed();
         app.insert_resource(models)
             .init_resource::<NoticeFirst>()
@@ -786,9 +754,7 @@ fn login_alone_words_a_missing_key_and_an_apps_own_wording_stays() {
         Some("mine".to_owned())
     }
     for own in [false, true] {
-        let Some((reference, models)) = builtin_without_a_key("openai", "OPENAI_API_KEY") else {
-            return;
-        };
+        let (reference, models) = need!(builtin_without_a_key("openai", "OPENAI_API_KEY"));
         let home = scratch_home("models-login-wording");
         let (mut app, _) = app_in(&home, &SessionId::generate());
         app.insert_resource(models);
@@ -821,19 +787,9 @@ fn login_alone_words_a_missing_key_and_an_apps_own_wording_stays() {
 
 #[test]
 fn a_model_without_its_key_given_with_model_leaves_the_agent_without_one() {
-    let Some(models) = one_without_a_key("rig-models-flag") else {
-        return;
-    };
-    let mut app = App::new();
-    app.insert_resource(Invoked {
-        args: Invocation {
-            model: Some("rig-models-flag-locked/big".to_owned()),
-            ..Invocation::default()
-        },
-        terminal: false,
-    })
-    .insert_resource(models)
-    .add_plugins((AgentPlugin, ModelsPlugin));
+    let models = need!(one_without_a_key("rig-models-flag"));
+    let mut app = invoked_with_model("rig-models-flag-locked/big");
+    app.insert_resource(models);
     tell(&mut app);
     // The remembered model, as `[model]` gives it.
     app.add_systems(
@@ -852,7 +808,7 @@ fn a_model_without_its_key_given_with_model_leaves_the_agent_without_one() {
     assert_eq!(world.get::<ModelChoice>(agent), None);
     assert!(world.get::<Connection>(agent).is_none());
     assert_eq!(
-        world.resource::<Told>().0,
+        told(&app),
         [
             "--model: cannot use rig-models-flag-locked/big: no key for \
               `rig-models-flag-locked`: set `CORP_KEY`. No model is picked."
@@ -884,7 +840,7 @@ fn a_model_without_its_key_given_with_model_names_the_login_command_when_there_i
         tell(&mut app);
         spawn_root(app.world_mut(), ());
         app.update();
-        app.world().resource::<Told>().0.clone()
+        told(&app)
     };
     let says = |told: &[String], what: &str| told.iter().any(|text| text.contains(what));
     let chatgpt = told("chatgpt", "CHATGPT_ACCESS_TOKEN", true);
@@ -953,17 +909,20 @@ fn the_model_picker_opens_on_the_agents_model_and_says_it_is_current() {
     let choice = ModelChoice("corpus-test/two".to_owned());
     app.world_mut().entity_mut(agent).insert(choice);
     run(&mut app, agent, "model");
-    let world = app.world_mut();
-    let mut pickers = world.query::<&rig_harness::pick::Picker>();
-    let picker = pickers.iter(world).next();
-    let selected = picker.and_then(|picker| picker.items.get(picker.selected));
+    let picker = first_picker(app.world_mut());
+    let selected = picker
+        .as_ref()
+        .and_then(|picker| picker.items.get(picker.selected));
     assert_eq!(
         selected.map(|item| (item.command.as_str(), item.detail.as_deref())),
         Some(("model corpus-test/two", Some("current")))
     );
-    let marked = picker.map(|picker| {
-        let current = picker.items.iter().filter(|item| item.detail.is_some());
-        current.count()
+    let marked = picker.as_ref().map(|picker| {
+        picker
+            .items
+            .iter()
+            .filter(|item| item.detail.is_some())
+            .count()
     });
     assert_eq!(marked, Some(1));
 }
@@ -1000,24 +959,15 @@ const HAIKU: &str = "[model]\ndefault = \"anthropic/claude-haiku-4-5\"\n";
 fn an_effort_level_in_settings_is_its_budget_on_a_model_that_takes_a_budget() {
     use rig_harness::rig_core::completion::Reasoning;
 
-    let model = Model::from_stream_turns([reply("hi")]);
     let saved = format!("{HAIKU}effort = \"high\"\n");
-    let (app, _, _, agent) = remembering(
-        "defaults-budget-level",
-        &model,
-        (None, Some(&saved)),
-        |app| {
-            app.insert_resource(sonnet(&model));
-            tell(app);
-        },
-    );
+    let (app, _, _, agent) = sonnet_remembering("defaults-budget-level", None, &saved);
     assert_eq!(model_of(&app, agent), Some("anthropic/claude-haiku-4-5"));
     let high = ReasoningSetting(Some(Reasoning::Budget { tokens: 16384 }));
     assert_eq!(app.world().get::<ReasoningSetting>(agent), Some(&high));
-    let told = &app.world().resource::<Told>().0;
+    let notices = told(&app);
     assert!(
-        !told.iter().any(|text| text.contains("Reasoning")),
-        "{told:?}"
+        !notices.iter().any(|text| text.contains("Reasoning")),
+        "{notices:?}"
     );
 }
 
@@ -1033,27 +983,18 @@ fn on_sonnet(name: &str, turns: usize) -> (App, Receiver<()>, Home, Entity) {
 
 #[test]
 fn an_effort_in_settings_the_model_does_not_take_is_reset_out_loud() {
-    let model = Model::from_stream_turns([reply("hi")]);
     let written = format!("{HAIKU}effort = \"xhigh\"\n");
-    let (app, _, home, agent) = remembering(
-        "defaults-budget-xhigh",
-        &model,
-        (None, Some(&written)),
-        |app| {
-            app.insert_resource(sonnet(&model));
-            tell(app);
-        },
-    );
+    let (app, _, home, agent) = sonnet_remembering("defaults-budget-xhigh", None, &written);
     assert_eq!(
         app.world().get::<ReasoningSetting>(agent),
         Some(&ReasoningSetting(None))
     );
-    let told = &app.world().resource::<Told>().0;
-    let reset = told.iter().filter(|text| {
+    let notices = told(&app);
+    let reset = notices.iter().filter(|text| {
         text.starts_with("Reasoning reset to default: the reasoning settings are default, off, low")
             && text.ends_with("not `xhigh`.")
     });
-    assert_eq!(reset.count(), 1, "{told:?}");
+    assert_eq!(reset.count(), 1, "{notices:?}");
     assert_eq!(saved(&home), written, "the file is left as written");
 }
 
@@ -1085,27 +1026,24 @@ fn an_effort_picked_is_kept_by_its_name_on_the_next_model() {
         ask(&mut app, &wakes, agent, "Again.");
         let saved_now = format!("[model]\ndefault = \"{next}\"\neffort = \"high\"\n");
         assert_eq!(saved(&home), saved_now);
-        let told = &app.world().resource::<Told>().0;
-        assert!(!told.iter().any(|text| text.contains("reset")), "{told:?}");
+        let notices = told(&app);
+        assert!(
+            !notices.iter().any(|text| text.contains("reset")),
+            "{notices:?}"
+        );
     }
 }
 
 #[test]
 fn an_effort_that_refuses_the_run_is_not_also_reset() {
-    let model = Model::from_stream_turns([reply("hi")]);
     for typo in ["hihg", "HIGHH", "4096 token"] {
         let written = format!("{HAIKU}effort = \"{typo}\"\n");
-        let (app, _, _, _) = remembering(
-            "defaults-budget-typo",
-            &model,
-            (None, Some(&written)),
-            |app| {
-                app.insert_resource(sonnet(&model));
-                tell(app);
-            },
+        let (app, _, _, _) = sonnet_remembering("defaults-budget-typo", None, &written);
+        let notices = told(&app);
+        assert!(
+            !notices.iter().any(|text| text.contains("reset")),
+            "{notices:?}"
         );
-        let told = &app.world().resource::<Told>().0;
-        assert!(!told.iter().any(|text| text.contains("reset")), "{told:?}");
     }
 }
 
@@ -1115,10 +1053,12 @@ fn an_effort_in_tokens_is_taken_and_saved() {
 
     let (mut app, wakes, home, agent) = on_sonnet("defaults-budget-tokens", 1);
     run(&mut app, agent, "effort 4096 tokens");
-    let told = &app.world().resource::<Told>().0;
+    let notices = told(&app);
     assert!(
-        !told.iter().any(|text| text.contains("reasoning settings")),
-        "{told:?}"
+        !notices
+            .iter()
+            .any(|text| text.contains("reasoning settings")),
+        "{notices:?}"
     );
     let budget = ReasoningSetting(Some(Reasoning::Budget { tokens: 4096 }));
     assert_eq!(app.world().get::<ReasoningSetting>(agent), Some(&budget));
@@ -1146,18 +1086,10 @@ fn an_effort_no_setting_is_named_refuses_the_run() {
 #[test]
 fn an_effort_without_a_default_reaches_the_model_named_with_model() {
     use rig_harness::rig_core::completion::Reasoning;
-    let model = Model::from_stream_turns([reply("hi")]);
-    let (mut app, wakes, _, agent) = remembering(
+    let (mut app, wakes, _, agent) = sonnet_remembering(
         "defaults-effort-no-default",
-        &model,
-        (
-            Some("anthropic/claude-haiku-4-5"),
-            Some("[model]\neffort = \"high\"\n"),
-        ),
-        |app| {
-            app.insert_resource(sonnet(&model));
-            tell(app);
-        },
+        Some("anthropic/claude-haiku-4-5"),
+        "[model]\neffort = \"high\"\n",
     );
     ask(&mut app, &wakes, agent, "Hello.");
     assert_eq!(model_of(&app, agent), Some("anthropic/claude-haiku-4-5"));

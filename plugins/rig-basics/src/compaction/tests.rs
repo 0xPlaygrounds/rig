@@ -10,9 +10,9 @@ use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_memory::CompactionSettings;
 
 use super::*;
+use crate::test_support::{need, notices};
 use rig_harness_test_support::{
-    Collected, Ended, MemoryStore, app_on, collect, commit_message, connect, log_ended, reply,
-    run_until,
+    Ended, MemoryStore, app_on, collect, commit_message, connect, log_ended, reply, run_until,
 };
 
 mod pending;
@@ -102,15 +102,6 @@ fn entries(world: &World, agent: Entity) -> Vec<Entry> {
     };
     (0..conversation.messages().len())
         .filter_map(|at| conversation.entry(at))
-        .collect()
-}
-
-fn notices(app: &App) -> Vec<String> {
-    app.world()
-        .resource::<Collected<Notice>>()
-        .0
-        .iter()
-        .map(|n| n.text.clone())
         .collect()
 }
 
@@ -232,11 +223,7 @@ fn model_switch_2000_messages_into_160kb_cold_limit_uses_one_summary_call() {
     ));
     assert!(history.len() >= 1_980);
 
-    let id = agent(&mut app, &model, 1_048_576, history);
-    assert!(id.is_some());
-    let Some(id) = id else {
-        return;
-    };
+    let id = need!(agent(&mut app, &model, 1_048_576, history));
     let refusals = Arc::new(AtomicUsize::new(0));
     if let Some(mut connection) = app.world_mut().get_mut::<Connection>(id) {
         connection.handler.0 = rig_core::serve::ErasedHandler::new(Capped {
@@ -257,9 +244,7 @@ fn model_switch_2000_messages_into_160kb_cold_limit_uses_one_summary_call() {
         "expected 1 summary call + 1 turn call: {:?}",
         notices(&app)
     );
-    let Some(summary_req) = requests.first() else {
-        return;
-    };
+    let summary_req = need!(requests.first());
     let summary_bytes = serde_json::to_vec(&summary_req.chat_history)
         .unwrap_or_default()
         .len();
@@ -294,11 +279,7 @@ fn compaction_caps_reasoning_effort_to_off_or_low() {
     ] {
         let model = Model::from_stream_turns([reply("## Goal\nShort summary.")]);
         let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
-        let id = agent(&mut app, &model, 200_000, turns(0, 4));
-        assert!(id.is_some());
-        let Some(id) = id else {
-            return;
-        };
+        let id = need!(agent(&mut app, &model, 200_000, turns(0, 4)));
         if let Some(mut connection) = app.world_mut().get_mut::<Connection>(id) {
             let mut spec = connection.spec.as_ref().clone();
             spec.reasoning = ReasoningSupport::Listed {
@@ -329,17 +310,11 @@ fn compaction_caps_reasoning_effort_to_off_or_low() {
 fn opaque_summary_overflow_retries_once_and_never_loops() {
     let model = Model::from_stream_turns([overflow_error(), reply("## Goal\nCompacted on retry.")]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
-    let id = agent(&mut app, &model, 200_000, turns(0, 8));
-    assert!(id.is_some());
-    let Some(id) = id else {
-        return;
-    };
+    let id = need!(agent(&mut app, &model, 200_000, turns(0, 8)));
     compact(&mut app, &wakes, id, "", 1);
     let reqs = sent(&model);
     assert_eq!(reqs.len(), 2, "{:?}", notices(&app));
-    let (Some(first), Some(second)) = (reqs.first(), reqs.get(1)) else {
-        return;
-    };
+    let (first, second) = (need!(reqs.first()), need!(reqs.get(1)));
     assert!(
         second.len() < first.len(),
         "retry should halve prompt: {} vs {}",
@@ -354,11 +329,7 @@ fn opaque_summary_overflow_retries_once_and_never_loops() {
         reply("must never be sent"),
     ]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
-    let id = agent(&mut app, &model, 200_000, turns(0, 8));
-    assert!(id.is_some());
-    let Some(id) = id else {
-        return;
-    };
+    let id = need!(agent(&mut app, &model, 200_000, turns(0, 8)));
     compact(&mut app, &wakes, id, "", 1);
     assert_eq!(model.requests().len(), 2, "must not loop past 1 retry");
     assert!(!entries(app.world(), id).iter().any(holds_summary));
@@ -385,11 +356,7 @@ fn concurrent_edit_during_summarization_aborts_splice() {
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
         app.add_systems(AgentPass, mutate_in_flight.in_set(ReviewSystems::Act));
     });
-    let id = agent(&mut app, &model, 200_000, turns(0, 4));
-    assert!(id.is_some());
-    let Some(id) = id else {
-        return;
-    };
+    let id = need!(agent(&mut app, &model, 200_000, turns(0, 4)));
     compact(&mut app, &wakes, id, "", 1);
     let live = entries(app.world(), id);
     assert!(
@@ -415,11 +382,7 @@ fn concurrent_edit_during_summarization_aborts_splice() {
 fn threshold_auto_compaction_preserves_pending_prompt() {
     let model = Model::from_stream_turns([reply("## Goal\nPrior work."), reply("Done.")]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
-    let id = agent(&mut app, &model, 17_000, turns(0, 12));
-    assert!(id.is_some());
-    let Some(id) = id else {
-        return;
-    };
+    let id = need!(agent(&mut app, &model, 17_000, turns(0, 12)));
     ask(&mut app, &wakes, id, "PENDING_PROMPT_TEXT", 1);
     assert_eq!(answer(&app).as_deref(), Some("Done."));
     let reqs = sent(&model);
@@ -447,11 +410,7 @@ fn overflow_recovery_runs_once_per_turn() {
         reply("Succeeded after recovery."),
     ]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
-    let id = agent(&mut app, &model, 200_000, turns(0, 4));
-    assert!(id.is_some());
-    let Some(id) = id else {
-        return;
-    };
+    let id = need!(agent(&mut app, &model, 200_000, turns(0, 4)));
     ask(&mut app, &wakes, id, "keep going", 1);
     assert_eq!(answer(&app).as_deref(), Some("Succeeded after recovery."));
     assert_eq!(model.requests().len(), 3);
@@ -463,11 +422,7 @@ fn overflow_recovery_runs_once_per_turn() {
         reply("must never run"),
     ]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
-    let id = agent(&mut app, &model, 200_000, turns(0, 4));
-    assert!(id.is_some());
-    let Some(id) = id else {
-        return;
-    };
+    let id = need!(agent(&mut app, &model, 200_000, turns(0, 4)));
     ask(&mut app, &wakes, id, "PRESERVED_PROMPT", 1);
     assert_eq!(model.requests().len(), 3);
     assert!(matches!(
@@ -489,11 +444,7 @@ fn second_compaction_updates_previous_summary_with_focus() {
         reply("## Goal\nRelease code ZX-4471, tests pass."),
     ]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
-    let id = agent(&mut app, &model, 200_000, turns(0, 4));
-    assert!(id.is_some());
-    let Some(id) = id else {
-        return;
-    };
+    let id = need!(agent(&mut app, &model, 200_000, turns(0, 4)));
     compact(&mut app, &wakes, id, "", 1);
     for msg in turns(4, 4) {
         let _ = commit_message(app.world_mut(), id, msg);
@@ -525,11 +476,7 @@ fn reviewer_can_cancel_compaction() {
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
         app.add_systems(AgentPass, cancel.in_set(ReviewSystems::Act));
     });
-    let id = agent(&mut app, &model, 200_000, turns(0, 4));
-    assert!(id.is_some());
-    let Some(id) = id else {
-        return;
-    };
+    let id = need!(agent(&mut app, &model, 200_000, turns(0, 4)));
     compact(&mut app, &wakes, id, "", 1);
     assert!(!entries(app.world(), id).iter().any(holds_summary));
     assert!(notices(&app).iter().any(|n| n.contains("cancelled")));

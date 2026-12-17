@@ -1,5 +1,7 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::StreamExt;
 use rig_harness::prelude::Processes;
@@ -10,21 +12,23 @@ use rig_harness::rig_core::completion::{
 use rig_harness::rig_core::effect::{Answered, EffectId, EffectKind};
 use rig_harness::rig_core::error::FailureClass;
 use rig_harness::rig_core::message::{
-    AssistantMessage, ToolCall, ToolFunction, ToolName, ToolResultContent, UserContent,
+    AssistantMessage, CallId, DocumentSourceKind, Image, ImageMediaType, ToolCall, ToolFunction,
+    ToolName, ToolResultContent, UserContent,
 };
-use rig_harness::rig_core::message::{DocumentSourceKind, Image};
 use rig_harness::rig_core::serve::{Dispatch, Projection, Reply, RequestFit, Serve};
 use rig_harness::rig_core::streaming::Relayed;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
 use super::{
-    Bridge, CacheHealth, Model, STOPPED, SettleState, TurnUsage, digested, opening, replay_budget,
+    Bridge, BridgeSignal, CacheHealth, Model, STOPPED, SettleState, TurnUsage, digested, opening,
+    replay_budget,
 };
 use crate::harness::{
     Event, Harness, Launch, Part, Prompt, Running, Steer, ToolChannel, Vendor, failure, refusal,
 };
 use crate::mcp::tests::{post, request};
+use crate::test_support::{TempDir, lock_or_recover};
 
 /// What the scripted harness saw: each start's system prompt and prompts.
 #[derive(Default)]
@@ -47,26 +51,48 @@ struct Seen {
 #[derive(Default)]
 struct Scripted {
     seen: Arc<Mutex<Seen>>,
-    /// How many started harnesses were dropped.
     ended: Arc<AtomicUsize>,
-    /// Whether the harness holds a stream open for the server's
-    /// notifications and lists the tools again when told they changed.
     listens: bool,
-    /// Signaled once the SSE notification stream has received its 200 OK header.
     listening: Arc<Notify>,
-    /// Signaled after `listen` records a refreshed tool list into `seen.listed`.
     listed_done: Arc<Notify>,
-    /// What the harness says of taking tools while it runs.
     fixed_tools: bool,
-    /// Whether the harness takes a message for its running turn, when it
-    /// has a way to be given one.
     steers: Option<bool>,
-    /// Whether the harness saves its session, under a name it says.
     saves: bool,
-    /// Whether a harness started on a saved session finds none.
     forgets: bool,
-    /// Optional single-prompt byte cap enforced before launch.
     opening_prompt_bytes: Option<usize>,
+}
+
+impl Scripted {
+    fn saving(forgets: bool, fixed_tools: bool) -> Self {
+        Self {
+            saves: true,
+            forgets,
+            fixed_tools,
+            ..Self::default()
+        }
+    }
+
+    fn steers(takes: bool) -> Self {
+        Self {
+            steers: Some(takes),
+            ..Self::default()
+        }
+    }
+
+    fn listening(fixed_tools: bool) -> Self {
+        Self {
+            listens: true,
+            fixed_tools,
+            ..Self::default()
+        }
+    }
+
+    fn byte_cap(bytes: usize) -> Self {
+        Self {
+            opening_prompt_bytes: Some(bytes),
+            ..Self::default()
+        }
+    }
 }
 
 /// Holds a notification stream open on the server at `url` and lists the
@@ -96,13 +122,13 @@ async fn listen(
     let mut chunk = [0u8; 4096];
     let mut signaled = false;
     while let Ok(read) = stream.read(&mut chunk).await {
+        if read == 0 {
+            return;
+        }
         let told = chunk
             .get(..read)
             .map(String::from_utf8_lossy)
             .unwrap_or_default();
-        if read == 0 {
-            return;
-        }
         if !signaled && told.contains("200") {
             signaled = true;
             ready.notify_one();
@@ -111,16 +137,14 @@ async fn listen(
             let (_, listed) = post(&url, &token, &request(99, "tools/list", json!({})))
                 .await
                 .unwrap_or_default();
-            let tools = listed.pointer("/result/tools").and_then(Value::as_array);
-            let names = tools
+            let names = listed
+                .pointer("/result/tools")
+                .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|tool| tool.get("name")?.as_str());
-            let names = names.map(str::to_owned).collect();
-            seen.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .listed
-                .push(names);
+                .filter_map(|tool| tool.get("name")?.as_str().map(str::to_owned))
+                .collect();
+            lock_or_recover(&seen).listed.push(names);
             listed_done.notify_one();
         }
     }
@@ -134,8 +158,33 @@ impl Drop for Ended {
     }
 }
 
+fn read_call(id: u64, path: &str) -> Value {
+    request(
+        id,
+        "tools/call",
+        json!({ "name": "read", "arguments": { "path": path } }),
+    )
+}
+
+fn prompt_texts(prompt: &Prompt, sep: &str) -> String {
+    prompt
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text { text } => Some(text.as_str()),
+            Part::Image { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+fn send_reply(events: &mpsc::UnboundedSender<Event>, text: impl Into<String>) {
+    let _ = events.send(Event::Text(text.into()));
+    let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+}
+
 impl Harness for Scripted {
-    fn note(&self, _: Option<&std::path::Path>) -> String {
+    fn note(&self, _: Option<&Path>) -> String {
         "Tools are `x__read`.".to_owned()
     }
 
@@ -154,7 +203,7 @@ impl Harness for Scripted {
         let (events, reported) = mpsc::unbounded_channel();
         let seen = self.seen.clone();
         let index = {
-            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut seen = lock_or_recover(&seen);
             seen.started.push((launch.system.to_owned(), Vec::new()));
             seen.resumed.extend(launch.resume.map(str::to_owned));
             seen.started.len() - 1
@@ -186,7 +235,7 @@ impl Harness for Scripted {
                 let Some(prompt) = prompt else {
                     return;
                 };
-                let text: String = prompt
+                let text = prompt
                     .parts
                     .iter()
                     .map(|part| match part {
@@ -195,12 +244,7 @@ impl Harness for Scripted {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                if let Some((_, prompts)) = seen
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .started
-                    .get_mut(index)
-                {
+                if let Some((_, prompts)) = lock_or_recover(&seen).started.get_mut(index) {
                     prompts.push(text.clone());
                 }
                 let asked = text.rsplit("</conversation>").next().unwrap_or(&text);
@@ -211,16 +255,17 @@ impl Harness for Scripted {
                     .collect();
                 if forgot {
                     let _ = events.send(Event::Done(Err(failure("no such session"))));
-                    return;
+                    continue;
                 }
                 let _ = events.send(Event::Began);
                 let _ = events.send(Event::Reasoning("thinking".to_owned()));
                 if asked.contains("wait") || asked.contains("crash") {
                     let _ = events.send(Event::Text("Waiting.".to_owned()));
                     let _ = stopped.recv().await;
-                    let _ = events.send(match asked.contains("crash") {
-                        true => Event::Done(Err(failure("it crashed"))),
-                        false => Event::Stopped,
+                    let _ = events.send(if asked.contains("crash") {
+                        Event::Done(Err(failure("it crashed")))
+                    } else {
+                        Event::Stopped
                     });
                     continue;
                 }
@@ -229,11 +274,7 @@ impl Harness for Scripted {
                 } else {
                     let _ = events.send(Event::Text("Reading.".to_owned()));
                     let calls = paths.iter().enumerate().map(|(id, path)| {
-                        let call = request(
-                            id as u64,
-                            "tools/call",
-                            json!({ "name": "read", "arguments": { "path": path } }),
-                        );
+                        let call = read_call(id as u64, path);
                         let (url, token) = (url.clone(), token.clone());
                         async move { post(&url, &token, &call).await }
                     });
@@ -241,10 +282,8 @@ impl Harness for Scripted {
                     // inference that asked for them is counted.
                     let counted = events.clone();
                     tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                        let mut usage = Usage::new();
-                        usage.input_tokens = Some(7);
-                        let _ = counted.send(Event::Usage(usage));
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let _ = counted.send(Event::Usage(Usage::new().input_tokens(7)));
                     });
                     let results = futures::future::join_all(calls).await;
                     let _ = events.send(Event::Began);
@@ -252,9 +291,9 @@ impl Harness for Scripted {
                         .into_iter()
                         .map(|result| {
                             let (_, response) = result.unwrap_or_default();
-                            let content = response.pointer("/result/content");
                             let error = response.pointer("/result/isError") == Some(&json!(true));
-                            let text: String = content
+                            let text: String = response
+                                .pointer("/result/content")
                                 .and_then(Value::as_array)
                                 .into_iter()
                                 .flatten()
@@ -265,10 +304,10 @@ impl Harness for Scripted {
                         .collect();
                     let _ = events.send(Event::Text(format!("read said: {}", said.join(" | "))));
                 }
-                let mut usage = Usage::new();
                 let nothing = asked.contains("nothing");
-                usage.input_tokens = Some(if nothing { 0 } else { 10 });
-                usage.output_tokens = Some(if nothing { 0 } else { 2 });
+                let usage = Usage::new()
+                    .input_tokens(if nothing { 0 } else { 10 })
+                    .output_tokens(if nothing { 0 } else { 2 });
                 let _ = events.send(Event::Usage(usage));
                 let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
             }
@@ -280,8 +319,7 @@ impl Harness for Scripted {
                 while let Some(steer) = steered.recv().await {
                     let taken = match (takes, steer.parts.as_slice()) {
                         (true, [Part::Text { text }]) => {
-                            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-                            seen.steered.push(text.clone());
+                            lock_or_recover(&seen).steered.push(text.clone());
                             Ok(())
                         }
                         _ => Err("not now".to_owned()),
@@ -302,36 +340,33 @@ impl Harness for Scripted {
     }
 }
 
-/// A model on a scripted harness, with what the harness saw and how many
-/// of its processes ended.
-fn model(limit: usize) -> (Model, Arc<Mutex<Seen>>, Arc<AtomicUsize>) {
-    on(Scripted::default(), limit)
-}
-
-/// A model on `harness`.
-fn on(harness: Scripted, limit: usize) -> (Model, Arc<Mutex<Seen>>, Arc<AtomicUsize>) {
-    let scratch =
-        std::env::temp_dir().join(format!("rig-bridge-test-{}", uuid::Uuid::new_v4().simple()));
-    at(&scratch, harness, limit)
-}
-
-/// A model on `harness` whose bridge keeps its directories under `root`.
-fn at(
-    root: &std::path::Path,
-    harness: Scripted,
-    limit: usize,
-) -> (Model, Arc<Mutex<Seen>>, Arc<AtomicUsize>) {
-    let (seen, ended) = (harness.seen.clone(), harness.ended.clone());
-    let bridge = Bridge::new(
+fn new_bridge(root: &Path, limit: usize) -> Arc<Bridge> {
+    Arc::new(Bridge::new(
         tokio::runtime::Handle::current(),
         Processes::default(),
         limit,
         None,
         root.join("scratch"),
         root.join("kept"),
-    );
+    ))
+}
+
+fn scratch_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("rig-bridge-test-{}", uuid::Uuid::new_v4().simple()))
+}
+
+fn model(limit: usize) -> (Model, Arc<Mutex<Seen>>, Arc<AtomicUsize>) {
+    on(Scripted::default(), limit)
+}
+
+fn on(harness: Scripted, limit: usize) -> (Model, Arc<Mutex<Seen>>, Arc<AtomicUsize>) {
+    at(&scratch_path(), harness, limit)
+}
+
+fn at(root: &Path, harness: Scripted, limit: usize) -> (Model, Arc<Mutex<Seen>>, Arc<AtomicUsize>) {
+    let (seen, ended) = (harness.seen.clone(), harness.ended.clone());
     let model = Model {
-        bridge: Arc::new(bridge),
+        bridge: new_bridge(root, limit),
         harness: Arc::new(harness),
         program: "scripted".into(),
         vendor: Vendor::ClaudeCode,
@@ -341,20 +376,16 @@ fn at(
     (model, seen, ended)
 }
 
-fn read_tool() -> Option<ToolDefinition> {
-    let name = ToolName::new("read").ok()?;
-    Some(ToolDefinition::new(
-        name,
-        "Reads a file.",
-        json!({ "type": "object" }),
-    ))
+fn tool_def(name: &str, desc: &str) -> Option<ToolDefinition> {
+    ToolName::new(name)
+        .ok()
+        .map(|name| ToolDefinition::new(name, desc, json!({ "type": "object" })))
 }
 
-/// A request for `history` under the system prompt, offering `read`.
 fn asks(system: &str, history: &[Message]) -> CompletionRequest {
     CompletionRequest::new(Message::system(system))
         .messages(history.iter().cloned())
-        .tools(read_tool())
+        .tools(tool_def("read", "Reads a file."))
 }
 
 async fn reply(model: &Model, request: CompletionRequest) -> Reply {
@@ -367,7 +398,6 @@ async fn reply(model: &Model, request: CompletionRequest) -> Reply {
         .await
 }
 
-/// The response to `request`, if the model answered.
 async fn answer(model: &Model, request: CompletionRequest) -> Option<Arc<CompletionResponse>> {
     match reply(model, request).await.into_outcome().await {
         Ok(Answered::Completion(response)) => Some(response),
@@ -375,7 +405,27 @@ async fn answer(model: &Model, request: CompletionRequest) -> Option<Arc<Complet
     }
 }
 
-/// A response's text, the tools it called and why it stopped.
+fn ask1(text: &str) -> CompletionRequest {
+    asks("", &[Message::user(text)])
+}
+
+async fn say(model: &Model, system: &str, history: &[Message]) -> String {
+    said(answer(model, asks(system, history)).await.as_ref()).0
+}
+
+async fn say1(model: &Model, text: &str) -> String {
+    say(model, "", &[Message::user(text)]).await
+}
+
+async fn wait_until(mut ready: impl FnMut() -> bool) {
+    for _ in 0..300 {
+        if ready() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn said(response: Option<&Arc<CompletionResponse>>) -> (String, Vec<String>, Option<FinishReason>) {
     let Some(response) = response else {
         return Default::default();
@@ -399,19 +449,16 @@ fn said(response: Option<&Arc<CompletionResponse>>) -> (String, Vec<String>, Opt
     )
 }
 
-/// The assistant message a response becomes in the history.
 fn turn(response: Option<&Arc<CompletionResponse>>) -> Message {
-    let content = response
-        .map(|response| response.choice.clone())
-        .unwrap_or_default();
-    Message::Assistant(AssistantMessage::new(content))
+    Message::Assistant(AssistantMessage::new(
+        response.map(|r| r.choice.clone()).unwrap_or_default(),
+    ))
 }
 
-/// The user message that answers each tool call of `response` with what
-/// `result` says for its arguments.
 fn results(response: Option<&Arc<CompletionResponse>>, result: impl Fn(&str) -> String) -> Message {
-    let calls = response.into_iter().flat_map(|response| &response.choice);
-    let results = calls
+    let results = response
+        .into_iter()
+        .flat_map(|response| &response.choice)
         .filter_map(|content| match content {
             AssistantContent::ToolCall(call) => Some(call.result(vec![ToolResultContent::Text(
                 result(&call.function.arguments_json()).into(),
@@ -423,11 +470,40 @@ fn results(response: Option<&Arc<CompletionResponse>>, result: impl Fn(&str) -> 
 }
 
 fn prompts(seen: &Arc<Mutex<Seen>>) -> Vec<Vec<String>> {
-    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-    seen.started
+    lock_or_recover(seen)
+        .started
         .iter()
         .map(|(_, prompts)| prompts.clone())
         .collect()
+}
+
+fn resumed(seen: &Arc<Mutex<Seen>>) -> Vec<String> {
+    lock_or_recover(seen).resumed.clone()
+}
+
+fn two_turn(first_reply: &str) -> Vec<Message> {
+    vec![
+        Message::user("first"),
+        Message::assistant(first_reply),
+        Message::user("second"),
+    ]
+}
+
+async fn assert_overflow_refused(model: &Model, history: &[Message], seen: &Arc<Mutex<Seen>>) {
+    let report = reply(model, asks("", history))
+        .await
+        .into_outcome()
+        .await
+        .err();
+    assert!(
+        report.as_ref().is_some_and(|report| {
+            report.is_context_overflow()
+                && report.failure_class() == FailureClass::ContextOverflow
+                && !report.is_retryable()
+        }),
+        "{report:?}"
+    );
+    assert!(prompts(seen).is_empty(), "no harness started");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -436,8 +512,10 @@ async fn a_tool_call_is_rig_s_to_run_and_its_result_continues_the_same_harness_t
     let mut history = vec![Message::user("call read a.txt")];
 
     let called = answer(&model, asks("Be brief.", &history)).await;
-    history.push(turn(called.as_ref()));
-    history.push(results(called.as_ref(), |_| "alpha".to_owned()));
+    history.extend([
+        turn(called.as_ref()),
+        results(called.as_ref(), |_| "alpha".to_owned()),
+    ]);
     let finished = answer(&model, asks("Be brief.", &history)).await;
 
     assert_eq!(
@@ -457,14 +535,8 @@ async fn a_tool_call_is_rig_s_to_run_and_its_result_continues_the_same_harness_t
         ),
     );
     // Each reply carries the counters of its own inference.
-    assert_eq!(
-        called.map(|response| response.usage.input_tokens),
-        Some(Some(7))
-    );
-    assert_eq!(
-        finished.map(|response| response.usage.input_tokens),
-        Some(Some(10))
-    );
+    assert_eq!(called.map(|r| r.usage.input_tokens), Some(Some(7)));
+    assert_eq!(finished.map(|r| r.usage.input_tokens), Some(Some(10)));
     assert_eq!(prompts(&seen), vec![vec!["call read a.txt".to_owned()]]);
     assert_eq!(ended.load(Ordering::SeqCst), 0);
 }
@@ -499,8 +571,7 @@ async fn the_next_user_message_goes_to_the_same_harness() {
     let mut history = vec![Message::user("one")];
 
     let first = answer(&model, asks("Be brief.", &history)).await;
-    history.push(turn(first.as_ref()));
-    history.push(Message::user("two"));
+    history.extend([turn(first.as_ref()), Message::user("two")]);
     let second = answer(&model, asks("Be brief.", &history)).await;
 
     assert_eq!(said(first.as_ref()).0, "echo: one");
@@ -532,7 +603,6 @@ async fn a_history_the_harness_did_not_answer_starts_a_new_one_with_it_written_o
     ];
 
     let answered = answer(&model, asks("Be brief.", &earlier)).await;
-
     let opening = prompts(&seen)
         .into_iter()
         .flatten()
@@ -543,7 +613,6 @@ async fn a_history_the_harness_did_not_answer_starts_a_new_one_with_it_written_o
         "{:?}",
         said(answered.as_ref())
     );
-    // A tool's output is under a heading of its own, not the user's.
     for expected in [
         "<conversation>\n## User\ncall read a.txt\n",
         "## Assistant\nReading.\n[called `read` with {\"path\":\"a.txt\"}]\n",
@@ -562,22 +631,18 @@ async fn another_system_prompt_or_tool_set_is_another_harness() {
     let (model, seen, _) = model(4);
     let mut history = vec![Message::user("one")];
     let first = answer(&model, asks("Be brief.", &history)).await;
-    history.push(turn(first.as_ref()));
-    history.push(Message::user("two"));
+    history.extend([turn(first.as_ref()), Message::user("two")]);
 
     let _ = answer(&model, asks("Be thorough.", &history)).await;
     let untooled =
         CompletionRequest::new(Message::system("Be brief.")).messages(history.iter().cloned());
     let _ = answer(&model, untooled).await;
 
-    let systems: Vec<String> = {
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.started
-            .iter()
-            .map(|(system, _)| system.clone())
-            .collect()
-    };
-    // Each harness is told its own note after the system prompt.
+    let systems: Vec<String> = lock_or_recover(&seen)
+        .started
+        .iter()
+        .map(|(system, _)| system.clone())
+        .collect();
     assert_eq!(
         systems,
         [
@@ -588,9 +653,6 @@ async fn another_system_prompt_or_tool_set_is_another_harness() {
     );
 }
 
-/// The user message that answers each tool call of `response` with `result`
-/// and says `said` beside the results, as Rig sends what the user typed
-/// while the tools ran.
 fn results_and(response: Option<&Arc<CompletionResponse>>, result: &str, said: &str) -> Message {
     let Message::User { content } = results(response, |_| result.to_owned()) else {
         return Message::user(said);
@@ -603,33 +665,26 @@ fn results_and(response: Option<&Arc<CompletionResponse>>, result: &str, said: &
     }
 }
 
-/// What a model on `harness` said once its user had said `and b.txt too`
-/// while its tool ran, the prompts the harness got and the messages it took
-/// for its running turn. Either way the harness goes on.
 async fn steered(harness: Scripted) -> (String, Vec<String>, Vec<String>) {
     let (model, seen, ended) = on(harness, 4);
     let mut history = vec![Message::user("call read a.txt")];
     let called = answer(&model, asks("Be brief.", &history)).await;
-    history.push(turn(called.as_ref()));
-    history.push(results_and(called.as_ref(), "alpha", "and b.txt too"));
+    history.extend([
+        turn(called.as_ref()),
+        results_and(called.as_ref(), "alpha", "and b.txt too"),
+    ]);
     let finished = answer(&model, asks("Be brief.", &history)).await;
 
     assert_eq!(ended.load(Ordering::SeqCst), 0);
     let prompted = prompts(&seen).into_iter().flatten().collect();
-    let taken = std::mem::take(&mut seen.lock().unwrap_or_else(PoisonError::into_inner).steered);
+    let taken = std::mem::take(&mut lock_or_recover(&seen).steered);
     (said(finished.as_ref()).0, prompted, taken)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_user_says_while_a_tool_runs_is_a_message_for_the_running_turn() {
-    let takes = Scripted {
-        steers: Some(true),
-        ..Scripted::default()
-    };
+    let (said, prompted, taken) = steered(Scripted::steers(true)).await;
 
-    let (said, prompted, taken) = steered(takes).await;
-
-    // The tool's result is the tool's alone.
     assert_eq!(said, "read said: alpha");
     assert_eq!(taken, ["and b.txt too"]);
     assert_eq!(prompted, ["call read a.txt"]);
@@ -637,23 +692,15 @@ async fn what_the_user_says_while_a_tool_runs_is_a_message_for_the_running_turn(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_harness_that_takes_no_message_is_prompted_with_it_when_its_turn_ends() {
-    let refuses = Scripted {
-        steers: Some(false),
-        ..Scripted::default()
-    };
-    for harness in [Scripted::default(), refuses] {
+    for harness in [Scripted::default(), Scripted::steers(false)] {
         let (said, prompted, taken) = steered(harness).await;
 
-        // One reply holds both turns: the tool's result, the tool's alone,
-        // and then the answer to the message.
         assert_eq!(said, "read said: alpha\n\necho: and b.txt too");
         assert_eq!(taken, Vec::<String>::new());
         assert_eq!(prompted, ["call read a.txt", "and b.txt too"]);
     }
 }
 
-/// Reads `stream` until `text` was said, then drops it, as Rig does with a
-/// reply the user stopped, and gives the session time to stop its turn.
 async fn stopped_at(model: &Model, request: CompletionRequest, text: &str) {
     let Reply::Stream(mut stream) = reply(model, request).await else {
         return;
@@ -671,8 +718,7 @@ async fn a_dropped_reply_stops_the_turn_and_the_harness_goes_on_with_what_is_sai
     let (model, seen, ended) = model(4);
     let stopped = Message::user(STOPPED);
 
-    // Rig may keep what it had of the reply, or nothing of it.
-    stopped_at(&model, asks("", &[Message::user("wait a")]), "Waiting.").await;
+    stopped_at(&model, ask1("wait a"), "Waiting.").await;
     let kept = [
         Message::user("wait a"),
         Message::assistant("Wai"),
@@ -688,7 +734,6 @@ async fn a_dropped_reply_stops_the_turn_and_the_harness_goes_on_with_what_is_sai
 
     assert_eq!(said(first.as_ref()).0, format!("echo: {STOPPED}\none"));
     assert_eq!(said(second.as_ref()).0, format!("echo: {STOPPED}\ntwo"));
-    // One harness had every prompt, and only what was said after each stop.
     assert_eq!(
         prompts(&seen),
         vec![vec![
@@ -705,9 +750,7 @@ async fn a_dropped_reply_stops_the_turn_and_the_harness_goes_on_with_what_is_sai
 async fn a_stopped_harness_goes_on_only_the_conversation_it_was_stopped_in() {
     let (model, seen, _) = model(4);
 
-    stopped_at(&model, asks("", &[Message::user("wait a")]), "Waiting.").await;
-    // The same request answered in full elsewhere, and one stopped after
-    // other words: neither is what this harness has.
+    stopped_at(&model, ask1("wait a"), "Waiting.").await;
     let whole = [
         Message::user("wait a"),
         Message::assistant("Waiting. Done."),
@@ -732,15 +775,9 @@ async fn a_stopped_harness_goes_on_only_the_conversation_it_was_stopped_in() {
 async fn a_turn_that_fails_instead_of_stopping_ends_its_harness() {
     let (model, _, ended) = model(4);
 
-    stopped_at(&model, asks("", &[Message::user("crash")]), "Waiting.").await;
-    for _ in 0..300 {
-        if ended.load(Ordering::SeqCst) == 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    stopped_at(&model, ask1("crash"), "Waiting.").await;
+    wait_until(|| ended.load(Ordering::SeqCst) == 1).await;
 
-    // Nothing says the harness has the prompt: nothing goes on from it.
     assert_eq!(ended.load(Ordering::SeqCst), 1);
 }
 
@@ -751,13 +788,13 @@ fn the_digest_of_a_message_tells_images_apart() {
             data: DocumentSourceKind::Base64(bytes.to_owned()),
             ..Image::default()
         };
-        let content = vec![UserContent::text("look"), UserContent::Image(image)];
-        digested(&Message::User { content })
+        digested(&Message::User {
+            content: vec![UserContent::text("look"), UserContent::Image(image)],
+        })
     };
 
     assert_eq!(with("AAAA"), with("AAAA"));
     assert_ne!(with("AAAA"), with("AAAB"));
-    // And where an image is among the words.
     let image = || UserContent::Image(Image::default());
     let word = || UserContent::text("[an image]");
     assert_ne!(
@@ -773,14 +810,15 @@ fn the_digest_of_a_message_tells_images_apart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_dropped_with_a_call_open_gives_the_call_up_and_keeps_the_harness() {
     let (model, seen, ended) = model(4);
-    let history = [Message::user("call read a.txt")];
+    let ask_read = Message::user("call read a.txt");
 
-    stopped_at(&model, asks("", &history), "ToolCall").await;
-    let next = [
-        history[0].clone(),
-        Message::user(STOPPED),
-        Message::user("more"),
-    ];
+    stopped_at(
+        &model,
+        asks("", std::slice::from_ref(&ask_read)),
+        "ToolCall",
+    )
+    .await;
+    let next = [ask_read, Message::user(STOPPED), Message::user("more")];
     let went_on = answer(&model, asks("", &next)).await;
 
     assert_eq!(said(went_on.as_ref()).0, format!("echo: {STOPPED}\nmore"));
@@ -790,33 +828,21 @@ async fn a_reply_dropped_with_a_call_open_gives_the_call_up_and_keeps_the_harnes
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_bridge_goes_on_from_the_session_a_harness_saved() {
-    let root =
-        std::env::temp_dir().join(format!("rig-bridge-test-{}", uuid::Uuid::new_v4().simple()));
-    let saving = || Scripted {
-        saves: true,
-        ..Scripted::default()
-    };
+    let root = TempDir::new("rig-bridge-test");
     let mut history = vec![Message::user("one")];
     {
-        let (model, ..) = at(&root, saving(), 4);
+        let (model, ..) = at(root.path(), Scripted::saving(false, false), 4);
         let first = answer(&model, asks("", &history)).await;
         history.extend([turn(first.as_ref()), Message::user("two")]);
     }
 
-    // Another bridge, as after Rig started again: the harness is started on
-    // what the first saved, and sent only what the user said since.
-    let (model, seen, _) = at(&root, saving(), 4);
+    let (model, seen, _) = at(root.path(), Scripted::saving(false, false), 4);
     let second = answer(&model, asks("", &history)).await;
     assert_eq!(said(second.as_ref()).0, "echo: two");
     assert_eq!(prompts(&seen), vec![vec!["two".to_owned()]]);
-    let resumed = |seen: &Arc<Mutex<Seen>>| {
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.resumed.clone()
-    };
     assert_eq!(resumed(&seen), ["saved-0"]);
 
-    // While the harness answers, nothing can go on from what it saved: its
-    // session is ahead of Rig's history.
+    // While the harness answers, nothing can go on from what it saved.
     history.extend([turn(second.as_ref()), Message::user("call read a.txt")]);
     let called = answer(&model, asks("", &history)).await;
     history.extend([
@@ -824,7 +850,7 @@ async fn a_new_bridge_goes_on_from_the_session_a_harness_saved() {
         results(called.as_ref(), |_| "alpha".to_owned()),
     ]);
     drop(model);
-    let (model, seen, _) = at(&root, saving(), 4);
+    let (model, seen, _) = at(root.path(), Scripted::saving(false, false), 4);
     let _ = answer(&model, asks("", &history)).await;
     assert_eq!(resumed(&seen), Vec::<String>::new());
     let opened = prompts(&seen).concat().concat();
@@ -836,33 +862,19 @@ async fn a_new_bridge_goes_on_from_the_session_a_harness_saved() {
         Message::assistant("echo: uno"),
         Message::user("two"),
     ];
-    let (model, seen, _) = at(&root, saving(), 4);
+    let (model, seen, _) = at(root.path(), Scripted::saving(false, false), 4);
     let _ = answer(&model, asks("", &other)).await;
     assert_eq!(resumed(&seen), Vec::<String>::new());
-    drop(model);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_bridge_goes_on_from_a_turn_that_was_stopped_and_writes_out_what_it_cannot() {
-    let root =
-        std::env::temp_dir().join(format!("rig-bridge-test-{}", uuid::Uuid::new_v4().simple()));
-    let saving = |forgets| Scripted {
-        saves: true,
-        forgets,
-        ..Scripted::default()
-    };
+    let root = TempDir::new("rig-bridge-test");
     let mut history = vec![Message::user("wait a")];
     {
-        let (model, ..) = at(&root, saving(false), 4);
+        let (model, ..) = at(root.path(), Scripted::saving(false, false), 4);
         stopped_at(&model, asks("", &history), "Waiting.").await;
-        // The stopped session is waiting once its turn has ended.
-        for _ in 0..300 {
-            if model.bridge.snapshot().warm.len() == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        wait_until(|| model.bridge.snapshot().warm.len() == 1).await;
     }
     history.extend([
         Message::assistant("Wai"),
@@ -870,7 +882,7 @@ async fn a_new_bridge_goes_on_from_a_turn_that_was_stopped_and_writes_out_what_i
         Message::user("one"),
     ]);
 
-    let (model, seen, _) = at(&root, saving(false), 4);
+    let (model, seen, _) = at(root.path(), Scripted::saving(false, false), 4);
     let first = answer(&model, asks("", &history)).await;
     assert_eq!(said(first.as_ref()).0, format!("echo: {STOPPED}\none"));
     assert_eq!(prompts(&seen), vec![vec![format!("{STOPPED}\none")]]);
@@ -879,43 +891,32 @@ async fn a_new_bridge_goes_on_from_a_turn_that_was_stopped_and_writes_out_what_i
 
     // A harness that no longer has what it saved: the conversation is
     // written out for a new one, and answered all the same.
-    let (model, seen, _) = at(&root, saving(true), 4);
+    let (model, seen, _) = at(root.path(), Scripted::saving(true, false), 4);
     let second = answer(&model, asks("", &history)).await;
     assert_eq!(said(second.as_ref()).0, "echo: \n\ntwo");
     let opened = prompts(&seen);
     assert_eq!(opened.len(), 2, "{opened:?}");
     assert_eq!(opened.first(), Some(&vec!["two".to_owned()]));
     assert!(opened.concat().concat().contains("<conversation>"));
-    drop(model);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_saved_session_that_keeps_its_tools_is_gone_on_from_only_under_them() {
-    let root =
-        std::env::temp_dir().join(format!("rig-bridge-test-{}", uuid::Uuid::new_v4().simple()));
+    let root = TempDir::new("rig-bridge-test");
     for (fixed_tools, goes_on) in [(false, 1), (true, 0)] {
-        let root = root.join(if fixed_tools { "fixed" } else { "free" });
-        let saving = || Scripted {
-            saves: true,
-            fixed_tools,
-            ..Scripted::default()
-        };
+        let dir = root.path().join(if fixed_tools { "fixed" } else { "free" });
         let mut history = vec![Message::user("one")];
         {
-            let (model, ..) = at(&root, saving(), 4);
+            let (model, ..) = at(&dir, Scripted::saving(false, fixed_tools), 4);
             let first = answer(&model, asks("", &history)).await;
             history.extend([turn(first.as_ref()), Message::user("two")]);
         }
 
-        // The conversation goes on without the tool it was offered before.
-        let (model, seen, _) = at(&root, saving(), 4);
+        let (model, seen, _) = at(&dir, Scripted::saving(false, fixed_tools), 4);
         let bare = CompletionRequest::new(Message::system("")).messages(history.iter().cloned());
         let _ = answer(&model, bare).await;
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(seen.resumed.len(), goes_on, "fixed tools: {fixed_tools}");
+        assert_eq!(resumed(&seen).len(), goes_on, "fixed tools: {fixed_tools}");
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -923,17 +924,18 @@ async fn waiting_harnesses_past_the_limit_end_oldest_first() {
     let (model, seen, ended) = model(2);
 
     for prompt in ["one", "two", "three"] {
-        let _ = answer(&model, asks("", &[Message::user(prompt)])).await;
+        let _ = answer(&model, ask1(prompt)).await;
     }
     let after_three = ended.load(Ordering::SeqCst);
-    // The oldest conversation goes on in a new harness, the newest in its own.
     let again = |prompt: &str| {
-        let history = [
-            Message::user(prompt),
-            Message::assistant(format!("echo: {prompt}")),
-            Message::user("more"),
-        ];
-        asks("", &history)
+        asks(
+            "",
+            &[
+                Message::user(prompt),
+                Message::assistant(format!("echo: {prompt}")),
+                Message::user("more"),
+            ],
+        )
     };
     let _ = answer(&model, again("three")).await;
     let _ = answer(&model, again("one")).await;
@@ -949,17 +951,17 @@ async fn waiting_harnesses_past_the_limit_end_oldest_first() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_options_a_harness_cannot_take_are_named() {
     let (model, _, _) = model(1);
-    let plain = asks("", &[Message::user("one")]);
+    let plain = ask1("one");
     let tuned = plain.clone().temperature(0.2).max_tokens(100);
     let left_out = |request: CompletionRequest| -> Vec<String> {
         let kind = EffectKind::Completion {
             request: Arc::new(request),
             stream: true,
         };
-        let refused = model.check(&kind);
-        refused
+        model
+            .check(&kind)
             .into_iter()
-            .map(|refused| refused.option.into_owned())
+            .map(|r| r.option.into_owned())
             .collect()
     };
 
@@ -970,7 +972,7 @@ async fn the_options_a_harness_cannot_take_are_named() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_history_with_another_reply_is_another_conversation() {
     let (model, seen, _) = model(4);
-    let first = answer(&model, asks("", &[Message::user("one")])).await;
+    let first = answer(&model, ask1("one")).await;
     let elsewhere = [
         Message::user("one"),
         Message::assistant("something this harness never said"),
@@ -984,8 +986,6 @@ async fn a_history_with_another_reply_is_another_conversation() {
     assert_eq!(prompts(&seen).len(), 2);
 }
 
-/// One turn offering `read`, then the next offering `read` and `write`:
-/// how many harnesses ran, and the listings made on being told.
 async fn retooled(harness: Scripted) -> (usize, Vec<Vec<String>>) {
     let waits_relist = harness.listens && !harness.fixed_tools;
     let listens = harness.listens;
@@ -994,33 +994,27 @@ async fn retooled(harness: Scripted) -> (usize, Vec<Vec<String>>) {
     let (model, seen, _) = on(harness, 4);
     let mut history = vec![Message::user("one")];
     let first = answer(&model, asks("", &history)).await;
-    history.push(turn(first.as_ref()));
-    history.push(Message::user("two"));
-    let write = ToolName::new("write").ok();
-    let write =
-        write.map(|name| ToolDefinition::new(name, "Writes a file.", json!({ "type": "object" })));
+    history.extend([turn(first.as_ref()), Message::user("two")]);
     if listens {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), listening.notified()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), listening.notified()).await;
     }
 
-    let _ = answer(&model, asks("", &history).tools(write)).await;
+    let _ = answer(
+        &model,
+        asks("", &history).tools(tool_def("write", "Writes a file.")),
+    )
+    .await;
     if waits_relist {
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(2), listed_done.notified()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), listed_done.notified()).await;
     }
 
-    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    let seen = lock_or_recover(&seen);
     (seen.started.len(), seen.listed.clone())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_harness_told_of_other_tools_lists_them_and_runs_on() {
-    let listening = Scripted {
-        listens: true,
-        ..Scripted::default()
-    };
-
-    let (harnesses, listed) = retooled(listening).await;
+    let (harnesses, listed) = retooled(Scripted::listening(false)).await;
 
     assert_eq!(harnesses, 1);
     assert_eq!(listed, [["read".to_owned(), "write".to_owned()]]);
@@ -1028,29 +1022,20 @@ async fn a_harness_told_of_other_tools_lists_them_and_runs_on() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_harness_that_cannot_be_told_or_fixes_its_tools_is_replaced() {
-    let deaf = Scripted::default();
-    let fixed = Scripted {
-        listens: true,
-        fixed_tools: true,
-        ..Scripted::default()
-    };
-
-    let (unheard, _) = retooled(deaf).await;
-    let (unchanged, listed) = retooled(fixed).await;
+    let (unheard, _) = retooled(Scripted::default()).await;
+    let (unchanged, listed) = retooled(Scripted::listening(true)).await;
 
     assert_eq!(unheard, 2);
     assert_eq!((unchanged, listed), (2, Vec::new()));
 }
 
-/// A history whose one tool output is about 160 KB of four-byte characters,
-/// then the user's `latest` message.
 fn huge_tool_history(latest: &str) -> Vec<Message> {
     let huge_output = format!("HEAD {} TAIL", "🚀".repeat(40_000));
     let Ok(shell_name) = ToolName::new("shell") else {
         return Vec::new();
     };
     let call = ToolCall::new(
-        rig_harness::rig_core::message::CallId::from_wire("call-1"),
+        CallId::from_wire("call-1"),
         ToolFunction::new(shell_name, json!({})),
     );
     let tool_result = Message::tool_results(vec![
@@ -1068,11 +1053,9 @@ fn huge_tool_history(latest: &str) -> Vec<Message> {
     ]
 }
 
-/// A tool call does not end the turn of the user who attached an image.
 #[test]
 fn cold_replay_keeps_unanswered_images_in_tool_order() {
-    use rig_harness::rig_core::message::{CallId, ImageMediaType};
-    let Some(name) = ToolName::new("screen").ok() else {
+    let Ok(name) = ToolName::new("screen") else {
         return;
     };
     let result = |data: &str| {
@@ -1130,8 +1113,6 @@ fn cold_replay_keeps_unanswered_images_in_tool_order() {
     assert!(matches!(parts.last(), Some(Part::Text { text }) if text == "compare"));
 }
 
-/// A new session's opening replays the whole history, however large, the
-/// user's latest message last: nothing is elided or omitted.
 #[test]
 fn a_cold_opening_replays_the_whole_history() {
     let history: Vec<Arc<Message>> = huge_tool_history("LATEST_USER_CANARY")
@@ -1149,24 +1130,15 @@ fn a_cold_opening_replays_the_whole_history() {
     let joined = texts.join("\n");
     assert!(joined.contains(&"🚀".repeat(40_000)), "{}", joined.len());
     assert!(joined.contains("HEAD") && joined.contains("TAIL"));
-    assert!(
-        texts
-            .last()
-            .is_some_and(|last| *last == "LATEST_USER_CANARY")
-    );
+    assert!(texts.last() == Some(&"LATEST_USER_CANARY"));
     assert!(!joined.contains("elided") && !joined.contains("omitted"));
 }
 
-/// A cold opening within the model's input limit goes to the harness whole,
-/// past the 160 KB the bridge once cut it to; one over the limit is refused
-/// as an overflow before any harness starts, so compaction can shorten the
-/// conversation and the call can go again, and none of it is left out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_opening_goes_whole_within_the_limit_and_is_refused_as_an_overflow_over_it() {
     let history = huge_tool_history("LATEST_USER_CANARY");
     let (model, seen, _) = model(4);
-    let answered = answer(&model, asks("", &history)).await;
-    assert!(answered.is_some());
+    assert!(answer(&model, asks("", &history)).await.is_some());
     let sent = prompts(&seen).concat().concat();
     assert!(sent.contains(&"🚀".repeat(40_000)), "{}", sent.len());
     assert!(sent.contains("LATEST_USER_CANARY"));
@@ -1176,19 +1148,8 @@ async fn a_cold_opening_goes_whole_within_the_limit_and_is_refused_as_an_overflo
         context_limit: Some(5_000),
         ..small
     };
-    let refused = reply(&model, asks("", &history)).await.into_outcome().await;
-    let report = refused.err();
-    assert!(
-        report
-            .as_ref()
-            .is_some_and(|report| report.is_context_overflow()
-                && report.failure_class() == FailureClass::ContextOverflow
-                && !report.is_retryable()),
-        "{report:?}"
-    );
-    assert!(prompts(&seen).is_empty(), "no harness started");
-    // Updating the catalog doesn't replace an already connected model's handler.
-    model.bridge.signal(super::BridgeSignal::Window {
+    assert_overflow_refused(&model, &history, &seen).await;
+    model.bridge.signal(BridgeSignal::Window {
         vendor: model.vendor,
         model: model.model.clone(),
         limit: 200_000,
@@ -1199,8 +1160,6 @@ async fn a_cold_opening_goes_whole_within_the_limit_and_is_refused_as_an_overflo
     assert_eq!(replay_budget(Some(0)), replay_budget(None));
 }
 
-/// Whether a cold opening of `history` under `system` to a model whose
-/// input limit is `limit` is refused as an overflow before any harness starts.
 async fn refused_cold(system: &str, history: &[Message], limit: u32) -> bool {
     let (model, seen, _) = model(4);
     let model = Model {
@@ -1211,13 +1170,9 @@ async fn refused_cold(system: &str, history: &[Message], limit: u32) -> bool {
         .await
         .into_outcome()
         .await;
-    let overflow = outcome.err().is_some_and(|it| it.is_context_overflow());
-    overflow && prompts(&seen).is_empty()
+    outcome.err().is_some_and(|it| it.is_context_overflow()) && prompts(&seen).is_empty()
 }
 
-/// A cold opening counts the system prompt and the tools it starts with,
-/// not only the conversation: a short conversation under a system prompt
-/// over the limit is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_opening_counts_its_system_prompt() {
     let history = [Message::user("hello")];
@@ -1225,8 +1180,6 @@ async fn a_cold_opening_counts_its_system_prompt() {
     assert!(refused_cold(&"s".repeat(100_000), &history, 20_000).await);
 }
 
-/// A cold opening counts text in UTF-16 code units, as Rig's estimator
-/// does: 40 000 rockets are 80 000 units, about 20 000 tokens.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_opening_counts_utf16_units() {
     let history = huge_tool_history("LATEST_USER_CANARY");
@@ -1234,16 +1187,9 @@ async fn a_cold_opening_counts_utf16_units() {
     assert!(!refused_cold("", &history, 25_000).await);
 }
 
-/// Repeated projections leave the live session intact, even when a replay would be refused.
 #[tokio::test]
 async fn projecting_a_cold_refusal_does_not_consume_a_warm_session() {
-    let (model, seen, _) = on(
-        Scripted {
-            opening_prompt_bytes: Some(12),
-            ..Default::default()
-        },
-        1,
-    );
+    let (model, seen, _) = on(Scripted::byte_cap(12), 1);
     let mut history = vec![Message::user("界".repeat(4))];
     let first = asks("", &history);
     assert_eq!(
@@ -1251,8 +1197,7 @@ async fn projecting_a_cold_refusal_does_not_consume_a_warm_session() {
         RequestFit::Fits
     );
     let reply = answer(&model, first).await;
-    history.push(turn(reply.as_ref()));
-    history.push(Message::user("go"));
+    history.extend([turn(reply.as_ref()), Message::user("go")]);
     let next = asks("", &history);
     assert!(matches!(
         model.request_fit(&next, Projection::Cold),
@@ -1270,9 +1215,6 @@ async fn projecting_a_cold_refusal_does_not_consume_a_warm_session() {
     assert_eq!(prompts(&seen), vec![vec!["界".repeat(4), "go".to_owned()]]);
 }
 
-/// A harness with a single-prompt byte cap refuses an oversized cold opening
-/// with `CONTEXT_OVERFLOW` before launching, even when the model's context
-/// window is much larger (as with Antigravity's ~191 KiB `USER_INPUT` cap).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_opening_respects_harness_opening_prompt_bytes_cap() {
     let antigravity = crate::acp::Acp(Arc::new(crate::antigravity::Antigravity));
@@ -1281,13 +1223,7 @@ async fn a_cold_opening_respects_harness_opening_prompt_bytes_cap() {
         Some(crate::antigravity::OPENING_PROMPT_BYTES)
     );
 
-    let (base, seen, _) = on(
-        Scripted {
-            opening_prompt_bytes: Some(512),
-            ..Scripted::default()
-        },
-        4,
-    );
+    let (base, seen, _) = on(Scripted::byte_cap(512), 4);
     let model = Model {
         vendor: Vendor::Antigravity,
         model: "gemini-4-neon-high".to_owned(),
@@ -1295,34 +1231,21 @@ async fn a_cold_opening_respects_harness_opening_prompt_bytes_cap() {
         ..base
     };
 
-    // Over the harness byte cap -> refused with ContextOverflow before launch.
     let big = [
         Message::user("x".repeat(400)),
         Message::assistant("y".repeat(400)),
         Message::user("LATEST_PROMPT"),
     ];
-    let outcome = reply(&model, asks("", &big)).await.into_outcome().await;
-    let report = outcome.err();
-    assert!(
-        report
-            .as_ref()
-            .is_some_and(|report| report.is_context_overflow()
-                && report.failure_class() == FailureClass::ContextOverflow
-                && !report.is_retryable()),
-        "{report:?}"
-    );
-    assert!(prompts(&seen).is_empty(), "no harness started over cap");
+    assert_overflow_refused(&model, &big, &seen).await;
 
-    // Under the harness byte cap -> starts and answers normally.
-    let small = [Message::user("hello")];
-    assert!(answer(&model, asks("", &small)).await.is_some());
+    assert!(answer(&model, ask1("hello")).await.is_some());
     assert_eq!(prompts(&seen).len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bridge_reset_stops_waiting_sessions() {
     let (model, _, ended) = model(4);
-    let _ = answer(&model, asks("", &[Message::user("hello")])).await;
+    let _ = answer(&model, ask1("hello")).await;
     assert_eq!(model.bridge.snapshot().warm.len(), 1);
     assert_eq!(model.bridge.reset(), 1);
     assert_eq!(model.bridge.snapshot().warm.len(), 0);
@@ -1331,8 +1254,6 @@ async fn bridge_reset_stops_waiting_sessions() {
 
 #[test]
 fn a_reply_s_context_is_its_last_inference_s_not_the_sum() {
-    // Multi-round ACP turn: turn totals have 3.5M input, but latest
-    // usage_update says 105k context.
     let mut turn = TurnUsage::default();
     turn.count(
         Usage::new()
@@ -1347,15 +1268,15 @@ fn a_reply_s_context_is_its_last_inference_s_not_the_sum() {
     assert_eq!(fixed.input_tokens, Some(3_500_000));
     assert_eq!(fixed.output_tokens, Some(40_000));
 
-    // Delayed multi-report harness (e.g. Codex): two per-inference usages
-    // landed in one answer() call, summing input_tokens to 5,736; context
-    // must reflect only the last inference (2,921), not the sum (5,761).
     let mut turn = TurnUsage::default();
     for (input, output) in [(2_830, 10), (2_906, 15)] {
-        let counted = Usage::new().input_tokens(input).output_tokens(output);
-        turn.count(counted.total_tokens(input + output));
+        turn.count(
+            Usage::new()
+                .input_tokens(input)
+                .output_tokens(output)
+                .total_tokens(input + output),
+        );
     }
-    // An inference that counts nothing leaves the context as it was.
     turn.count(Usage::new().input_tokens(0).output_tokens(0));
     let fixed = turn.total();
     assert_eq!(fixed.context_tokens(), Some(2_921));
@@ -1388,12 +1309,9 @@ fn a_reply_with_a_call_open_always_has_a_time_to_be_over_by() {
     assert_eq!(idle.began(now).deadline(), None);
     assert_eq!(idle.began(now).counted(), idle);
 
-    // Counted before its call, the reply waits for the calls beside it.
     let waiting = idle.called(now);
     assert_eq!(waiting.deadline(), Some(settle));
     assert_eq!(waiting.called(count), waiting);
-    // Not yet counted, it waits for the counters, but not for ever:
-    // whether the inference began before the call or after it.
     for counting in [idle.began(now).called(now), idle.called(now).began(now)] {
         assert_eq!(counting.deadline(), Some(count));
         assert_eq!(counting.began(count).called(count), counting);
@@ -1404,306 +1322,31 @@ fn a_reply_with_a_call_open_always_has_a_time_to_be_over_by() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_call_made_before_its_inference_is_said_to_begin_still_ends_the_reply() {
-    let open = Arc::new(Notify::new());
-    let opened = open.clone();
-    let (_, model, _) = fn_model(
-        Vendor::ClaudeCode,
-        false,
-        move |_, url, token, mut prompted, events| {
-            let opened = opened.clone();
-            async move {
-                if prompted.recv().await.is_none() {
-                    return;
-                }
-                let call = request(
-                    1,
-                    "tools/call",
-                    json!({ "name": "read", "arguments": { "path": "a.txt" } }),
-                );
-                let calling = tokio::spawn(async move { post(&url, &token, &call).await });
-                // The inference is said to begin once the reply has the
-                // call, and is never counted.
-                opened.notified().await;
-                let _ = events.send(Event::Began);
-                let _ = calling.await;
-            }
-        },
-    );
-
-    let mut stream = reply(&model, asks("", &[Message::user("go")]))
-        .await
-        .into_stream();
-    let mut began = None;
-    let ended = async {
-        while let Some(Ok(item)) = stream.next().await {
-            if let Relayed::Done(response) = &item {
-                return response.finish_reason();
-            }
-            // The session wrote the call: it is open from here on.
-            if began.is_none() && format!("{item:?}").contains("a.txt") {
-                began = Some(std::time::Instant::now());
-                open.notify_one();
-            }
-        }
-        None
-    };
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), ended).await;
-
-    assert_eq!(ended, Ok(Some(FinishReason::ToolCalls)));
-    // The reply waited for the counters: it would be over a settle after
-    // the call had the inference begun too late for the session to see.
-    let waited = began.map(|began| began.elapsed());
-    assert!(waited.is_some_and(|waited| waited >= super::COUNT_SETTLE));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_prompt_the_harness_refuses_fails_alone_and_its_session_takes_the_next() {
-    let prompts_seen = Arc::new(Mutex::new(Vec::new()));
-    let captured_in = prompts_seen.clone();
-    let (bridge, model, starts) = fn_model(
-        Vendor::Codex,
-        false,
-        move |_, _, _, mut prompted, events| {
-            let prompts_seen = captured_in.clone();
-            async move {
-                let mut turn = 0;
-                while let Some(prompt) = prompted.recv().await {
-                    let text: Vec<String> = prompt
-                        .parts
-                        .into_iter()
-                        .filter_map(|part| match part {
-                            Part::Text { text } => Some(text),
-                            Part::Image { .. } => None,
-                        })
-                        .collect();
-                    prompts_seen
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(text.join("\n"));
-                    turn += 1;
-                    let _ = events.send(match turn {
-                        2 => Event::Refused(failure("rate limited")),
-                        _ => Event::Text(format!("turn-{turn}")),
-                    });
-                    if turn != 2 {
-                        let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
-                    }
-                }
-            }
-        },
-    );
-    let mut history = vec![Message::user("first")];
-    let first = answer(&model, asks("", &history)).await;
-    assert_eq!(said(first.as_ref()).0, "turn-1");
-
-    history.extend([turn(first.as_ref()), Message::user("second")]);
-    let refused = reply(&model, asks("", &history)).await.into_outcome().await;
-    let refused = refused.err().map(|report| format!("{report:?}"));
-    assert!(refused.is_some_and(|why| why.contains("rate limited")));
-    assert_eq!(bridge.snapshot().warm.len(), 1);
-
-    // What was refused is asked again, with what is said next.
-    history.push(Message::user("third"));
-    let third = answer(&model, asks("", &history)).await;
-    assert_eq!(said(third.as_ref()).0, "turn-3");
-    assert_eq!(starts.load(Ordering::SeqCst), 1);
-    let captured = prompts_seen
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    assert_eq!(captured, ["first", "second", "second\nthird"]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refused_prompt_after_reopening_a_saved_session_restores_its_stand() {
-    struct SavedHarness {
-        starts: Arc<AtomicUsize>,
-        resumes: Arc<Mutex<Vec<Option<String>>>>,
-        prompts: Arc<Mutex<Vec<String>>>,
-    }
-    impl Harness for SavedHarness {
-        fn note(&self, _: Option<&std::path::Path>) -> String {
-            String::new()
-        }
-        fn start(&self, launch: Launch<'_>) -> Result<Running, String> {
-            let run = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
-            self.resumes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(launch.resume.map(str::to_owned));
-            let (prompts, mut prompted) = mpsc::unbounded_channel::<Prompt>();
-            let (events, reported) = mpsc::unbounded_channel();
-            let seen = self.prompts.clone();
-            tokio::spawn(async move {
-                let _ = events.send(Event::Saved("thread-1".to_owned()));
-                while let Some(prompt) = prompted.recv().await {
-                    let text: Vec<String> = prompt
-                        .parts
-                        .into_iter()
-                        .filter_map(|part| match part {
-                            Part::Text { text } => Some(text),
-                            Part::Image { .. } => None,
-                        })
-                        .collect();
-                    seen.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(text.join("\n"));
-                    if run == 2 {
-                        let _ = events.send(Event::Refused(failure("rate limited")));
-                    } else {
-                        let _ = events.send(Event::Text(format!("run-{run}")));
-                        let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
-                    }
-                }
-            });
-            let (_call_tx, calls) = mpsc::unbounded_channel();
-            Ok(Running {
-                prompts,
-                steers: None,
-                stops: mpsc::unbounded_channel().0,
-                events: reported,
-                tools: ToolChannel::Direct(calls),
-                _alive: Box::new(()),
-            })
-        }
-    }
-
-    let starts = Arc::new(AtomicUsize::new(0));
-    let resumes = Arc::new(Mutex::new(Vec::new()));
-    let prompts = Arc::new(Mutex::new(Vec::new()));
-    let scratch =
-        std::env::temp_dir().join(format!("rig-bridge-test-{}", uuid::Uuid::new_v4().simple()));
-    let bridge = Arc::new(Bridge::new(
-        tokio::runtime::Handle::current(),
-        Processes::default(),
-        2,
-        None,
-        scratch.join("scratch"),
-        scratch.join("kept"),
-    ));
-    let model = Model {
-        bridge: bridge.clone(),
-        harness: Arc::new(SavedHarness {
-            starts: starts.clone(),
-            resumes: resumes.clone(),
-            prompts: prompts.clone(),
-        }),
-        program: "test".into(),
-        vendor: Vendor::Codex,
-        model: "model-1".to_owned(),
-        context_limit: Some(200_000),
-    };
-
-    let mut history = vec![Message::user("first")];
-    let first = answer(&model, asks("", &history)).await;
-    assert_eq!(said(first.as_ref()).0, "run-1");
-    assert_eq!(bridge.reset(), 1);
-
-    // Reopen from disk; the harness refuses the prompt without taking it.
-    history.extend([turn(first.as_ref()), Message::user("second")]);
-    let refused = reply(&model, asks("", &history)).await.into_outcome().await;
-    let refused = refused.err().map(|report| format!("{report:?}"));
-    assert!(refused.is_some_and(|why| why.contains("rate limited")));
-    assert_eq!(starts.load(Ordering::SeqCst), 2);
-    assert_eq!(bridge.snapshot().warm.len(), 1);
-
-    // Drop the live process so the next request must reopen the restored
-    // on-disk checkpoint rather than replaying history in a fresh thread.
-    assert_eq!(bridge.reset(), 1);
-    history.push(Message::user("third"));
-    let third = answer(&model, asks("", &history)).await;
-    assert_eq!(said(third.as_ref()).0, "run-3");
-
-    let resumes = resumes
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    let prompts = prompts
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    assert_eq!(
-        resumes,
-        [
-            None,
-            Some("thread-1".to_owned()),
-            Some("thread-1".to_owned())
-        ]
-    );
-    assert_eq!(prompts, ["first", "second", "second\nthird"]);
-    let _ = std::fs::remove_dir_all(&scratch);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reply_that_counts_nothing_leaves_the_context_last_counted() {
-    let (model, _, _) = model(4);
-    let mut history = vec![Message::user("hello")];
-    let first = answer(&model, asks("", &history)).await;
-    history.extend([turn(first.as_ref()), Message::user("nothing")]);
-    let second = answer(&model, asks("", &history)).await;
-
-    assert_eq!(said(second.as_ref()).0, "echo: nothing");
-    let snapshot = model.bridge.snapshot();
-    let warm = snapshot.warm.first().map(|warm| warm.context_tokens);
-    let stats = snapshot.vendors.get(&Vendor::ClaudeCode);
-    assert_eq!(warm, Some(Some(12)));
-    assert_eq!(stats.and_then(|stats| stats.last_context_tokens), Some(12));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn duplicate_tool_results_do_not_reuse_waiting_session() {
-    let (model, seen, _) = model(4);
-    let mut history = vec![Message::user("call read a.txt and call read b.txt")];
-    let called = answer(&model, asks("", &history)).await;
-    let first_call = called
-        .as_ref()
-        .into_iter()
-        .flat_map(|response| &response.choice)
-        .find_map(|content| match content {
-            AssistantContent::ToolCall(call) => Some(call.clone()),
-            _ => None,
-        });
-    assert_eq!(said(called.as_ref()).1.len(), 2);
-    let Some(first_call) = first_call else {
-        return;
-    };
-    history.push(turn(called.as_ref()));
-    // Send two results for the SAME CallId instead of one for each call.
-    history.push(Message::tool_results(vec![
-        first_call.result(vec![ToolResultContent::Text("one".into())]),
-        first_call.result(vec![ToolResultContent::Text("two".into())]),
-    ]));
-
-    let _ = answer(&model, asks("", &history)).await;
-    // Duplicate results must reject session reuse and start a fresh harness.
-    assert_eq!(prompts(&seen).len(), 2);
+struct LaunchCtx {
+    run: usize,
+    resume: Option<String>,
+    url: String,
+    token: String,
 }
 
 /// Closure-backed test harness that records how many sessions started and
-/// runs `run(start_index, mcp_url, mcp_token, prompts, events)` per session.
-struct FnHarness<F> {
+/// runs `run(ctx, prompts, events)` per session.
+struct FnHarness {
     starts: Arc<AtomicUsize>,
     dynamic_effort: bool,
-    run: Arc<F>,
+    run: Arc<
+        dyn Fn(
+                LaunchCtx,
+                mpsc::UnboundedReceiver<Prompt>,
+                mpsc::UnboundedSender<Event>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            + Send
+            + Sync,
+    >,
 }
 
-impl<F, Fut> Harness for FnHarness<F>
-where
-    F: Fn(
-            usize,
-            String,
-            String,
-            mpsc::UnboundedReceiver<Prompt>,
-            mpsc::UnboundedSender<Event>,
-        ) -> Fut
-        + Send
-        + Sync
-        + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    fn note(&self, _: Option<&std::path::Path>) -> String {
+impl Harness for FnHarness {
+    fn note(&self, _: Option<&Path>) -> String {
         String::new()
     }
     fn changes_effort(&self) -> bool {
@@ -1714,13 +1357,13 @@ where
         let (prompts, prompted) = mpsc::unbounded_channel::<Prompt>();
         let (events, reported) = mpsc::unbounded_channel();
         let (entry, calls) = launch.mcp.open(Arc::clone(launch.tools))?;
-        tokio::spawn((self.run)(
+        let ctx = LaunchCtx {
             run,
-            entry.url().to_owned(),
-            entry.token().to_owned(),
-            prompted,
-            events,
-        ));
+            resume: launch.resume.map(str::to_owned),
+            url: entry.url().to_owned(),
+            token: entry.token().to_owned(),
+        };
+        tokio::spawn((self.run)(ctx, prompted, events));
         Ok(Running {
             prompts,
             steers: None,
@@ -1732,41 +1375,27 @@ where
     }
 }
 
-fn fn_model<F, Fut>(
+fn fn_model_at<F, Fut>(
+    root: &Path,
     vendor: Vendor,
     dynamic_effort: bool,
     run: F,
 ) -> (Arc<Bridge>, Model, Arc<AtomicUsize>)
 where
-    F: Fn(
-            usize,
-            String,
-            String,
-            mpsc::UnboundedReceiver<Prompt>,
-            mpsc::UnboundedSender<Event>,
-        ) -> Fut
+    F: Fn(LaunchCtx, mpsc::UnboundedReceiver<Prompt>, mpsc::UnboundedSender<Event>) -> Fut
         + Send
         + Sync
         + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let starts = Arc::new(AtomicUsize::new(0));
-    let scratch =
-        std::env::temp_dir().join(format!("rig-bridge-test-{}", uuid::Uuid::new_v4().simple()));
-    let bridge = Arc::new(Bridge::new(
-        tokio::runtime::Handle::current(),
-        Processes::default(),
-        2,
-        None,
-        scratch.join("scratch"),
-        scratch.join("kept"),
-    ));
+    let bridge = new_bridge(root, 2);
     let model = Model {
         bridge: bridge.clone(),
         harness: Arc::new(FnHarness {
             starts: starts.clone(),
             dynamic_effort,
-            run: Arc::new(run),
+            run: Arc::new(move |ctx, prompted, events| Box::pin(run(ctx, prompted, events))),
         }),
         program: "test".into(),
         vendor,
@@ -1776,30 +1405,229 @@ where
     (bridge, model, starts)
 }
 
+fn fn_model<F, Fut>(
+    vendor: Vendor,
+    dynamic_effort: bool,
+    run: F,
+) -> (Arc<Bridge>, Model, Arc<AtomicUsize>)
+where
+    F: Fn(LaunchCtx, mpsc::UnboundedReceiver<Prompt>, mpsc::UnboundedSender<Event>) -> Fut
+        + Send
+        + Sync
+        + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    fn_model_at(&scratch_path(), vendor, dynamic_effort, run)
+}
+
+async fn assert_rate_limited(model: &Model, history: &[Message]) {
+    let refused = reply(model, asks("", history))
+        .await
+        .into_outcome()
+        .await
+        .err()
+        .map(|r| format!("{r:?}"));
+    assert!(refused.is_some_and(|why| why.contains("rate limited")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_made_before_its_inference_is_said_to_begin_still_ends_the_reply() {
+    let open = Arc::new(Notify::new());
+    let opened = open.clone();
+    let (_, model, _) = fn_model(
+        Vendor::ClaudeCode,
+        false,
+        move |ctx, mut prompted, events| {
+            let opened = opened.clone();
+            async move {
+                if prompted.recv().await.is_none() {
+                    return;
+                }
+                let call = read_call(1, "a.txt");
+                let calling = tokio::spawn(async move { post(&ctx.url, &ctx.token, &call).await });
+                opened.notified().await;
+                let _ = events.send(Event::Began);
+                let _ = calling.await;
+            }
+        },
+    );
+
+    let mut stream = reply(&model, ask1("go")).await.into_stream();
+    let mut began = None;
+    let ended = async {
+        while let Some(Ok(item)) = stream.next().await {
+            if let Relayed::Done(response) = &item {
+                return response.finish_reason();
+            }
+            if began.is_none() && format!("{item:?}").contains("a.txt") {
+                began = Some(std::time::Instant::now());
+                open.notify_one();
+            }
+        }
+        None
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+
+    assert_eq!(ended, Ok(Some(FinishReason::ToolCalls)));
+    assert!(began.is_some_and(|began| began.elapsed() >= super::COUNT_SETTLE));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_the_harness_refuses_fails_alone_and_its_session_takes_the_next() {
+    let prompts_seen = Arc::new(Mutex::new(Vec::new()));
+    let captured_in = prompts_seen.clone();
+    let (bridge, model, starts) = fn_model(Vendor::Codex, false, move |_, mut prompted, events| {
+        let prompts_seen = captured_in.clone();
+        async move {
+            let mut turn = 0;
+            while let Some(prompt) = prompted.recv().await {
+                lock_or_recover(&prompts_seen).push(prompt_texts(&prompt, "\n"));
+                turn += 1;
+                if turn == 2 {
+                    let _ = events.send(Event::Refused(failure("rate limited")));
+                } else {
+                    send_reply(&events, format!("turn-{turn}"));
+                }
+            }
+        }
+    });
+    let mut history = vec![Message::user("first")];
+    let first = answer(&model, asks("", &history)).await;
+    assert_eq!(said(first.as_ref()).0, "turn-1");
+
+    history.extend([turn(first.as_ref()), Message::user("second")]);
+    assert_rate_limited(&model, &history).await;
+    assert_eq!(bridge.snapshot().warm.len(), 1);
+
+    history.push(Message::user("third"));
+    assert_eq!(say(&model, "", &history).await, "turn-3");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *lock_or_recover(&prompts_seen),
+        ["first", "second", "second\nthird"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_prompt_after_reopening_a_saved_session_restores_its_stand() {
+    let scratch = TempDir::new("rig-bridge-test");
+    let resumes = Arc::new(Mutex::new(Vec::new()));
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let (resumes_in, prompts_in) = (resumes.clone(), prompts.clone());
+    let (bridge, model, starts) = fn_model_at(
+        scratch.path(),
+        Vendor::Codex,
+        false,
+        move |ctx, mut prompted, events| {
+            let (resumes, seen) = (resumes_in.clone(), prompts_in.clone());
+            async move {
+                let run = ctx.run + 1;
+                lock_or_recover(&resumes).push(ctx.resume);
+                let _ = events.send(Event::Saved("thread-1".to_owned()));
+                while let Some(prompt) = prompted.recv().await {
+                    lock_or_recover(&seen).push(prompt_texts(&prompt, "\n"));
+                    if run == 2 {
+                        let _ = events.send(Event::Refused(failure("rate limited")));
+                    } else {
+                        send_reply(&events, format!("run-{run}"));
+                    }
+                }
+            }
+        },
+    );
+
+    let mut history = vec![Message::user("first")];
+    let first = answer(&model, asks("", &history)).await;
+    assert_eq!(said(first.as_ref()).0, "run-1");
+    assert_eq!(bridge.reset(), 1);
+
+    history.extend([turn(first.as_ref()), Message::user("second")]);
+    assert_rate_limited(&model, &history).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert_eq!(bridge.snapshot().warm.len(), 1);
+
+    assert_eq!(bridge.reset(), 1);
+    history.push(Message::user("third"));
+    assert_eq!(say(&model, "", &history).await, "run-3");
+    assert_eq!(
+        *lock_or_recover(&resumes),
+        [
+            None,
+            Some("thread-1".to_owned()),
+            Some("thread-1".to_owned())
+        ]
+    );
+    assert_eq!(
+        *lock_or_recover(&prompts),
+        ["first", "second", "second\nthird"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_counts_nothing_leaves_the_context_last_counted() {
+    let (model, _, _) = model(4);
+    let mut history = vec![Message::user("hello")];
+    let first = answer(&model, asks("", &history)).await;
+    history.extend([turn(first.as_ref()), Message::user("nothing")]);
+    assert_eq!(say(&model, "", &history).await, "echo: nothing");
+
+    let snapshot = model.bridge.snapshot();
+    assert_eq!(
+        snapshot.warm.first().map(|w| w.context_tokens),
+        Some(Some(12))
+    );
+    assert_eq!(
+        snapshot
+            .vendors
+            .get(&Vendor::ClaudeCode)
+            .and_then(|s| s.last_context_tokens),
+        Some(12)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicate_tool_results_do_not_reuse_waiting_session() {
+    let (model, seen, _) = model(4);
+    let mut history = vec![Message::user("call read a.txt and call read b.txt")];
+    let called = answer(&model, asks("", &history)).await;
+    let first_call = called
+        .as_ref()
+        .into_iter()
+        .flat_map(|r| &r.choice)
+        .find_map(|c| match c {
+            AssistantContent::ToolCall(call) => Some(call.clone()),
+            _ => None,
+        });
+    assert_eq!(said(called.as_ref()).1.len(), 2);
+    let Some(first_call) = first_call else {
+        return;
+    };
+    history.extend([
+        turn(called.as_ref()),
+        Message::tool_results(vec![
+            first_call.result(vec![ToolResultContent::Text("one".into())]),
+            first_call.result(vec![ToolResultContent::Text("two".into())]),
+        ]),
+    ]);
+
+    let _ = answer(&model, asks("", &history)).await;
+    assert_eq!(prompts(&seen).len(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn counting_tool_call_without_usage_settles_on_watchdog() {
     let (_, model, _) = fn_model(
         Vendor::ClaudeCode,
         false,
-        |_, url, token, mut prompted, events| async move {
+        |ctx, mut prompted, events| async move {
             if prompted.recv().await.is_some() {
-                // Emit Began and invoke a tool, but never send Event::Usage.
                 let _ = events.send(Event::Began);
-                let call = request(
-                    1,
-                    "tools/call",
-                    json!({ "name": "read", "arguments": { "path": "a.txt" } }),
-                );
-                let _ = post(&url, &token, &call).await;
+                let _ = post(&ctx.url, &ctx.token, &read_call(1, "a.txt")).await;
                 let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
             }
         },
     );
-    let reply = tokio::time::timeout(
-        std::time::Duration::from_secs(4),
-        answer(&model, asks("", &[Message::user("go")])),
-    )
-    .await;
+    let reply = tokio::time::timeout(Duration::from_secs(4), answer(&model, ask1("go"))).await;
     assert!(
         reply.is_ok(),
         "counting watchdog must settle instead of hanging"
@@ -1812,36 +1640,21 @@ async fn idle_crashed_session_is_pruned_and_restarts_cleanly() {
     let (_, model, starts) = fn_model(
         Vendor::ClaudeCode,
         false,
-        |run, _, _, mut prompted, events| async move {
+        |ctx, mut prompted, events| async move {
             if prompted.recv().await.is_some() {
-                let _ = events.send(Event::Text(format!("reply-{run}")));
-                let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                send_reply(&events, format!("reply-{}", ctx.run));
             }
-            if run == 0 {
+            if ctx.run == 0 {
                 return;
             }
             while prompted.recv().await.is_some() {
-                let _ = events.send(Event::Text(format!("reply-{run}-next")));
-                let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                send_reply(&events, format!("reply-{}-next", ctx.run));
             }
         },
     );
-    let h1 = vec![Message::user("first")];
-    assert_eq!(
-        said(answer(&model, asks("", &h1)).await.as_ref()).0,
-        "reply-0"
-    );
+    assert_eq!(say1(&model, "first").await, "reply-0");
     tokio::task::yield_now().await;
-
-    let h2 = vec![
-        Message::user("first"),
-        Message::assistant("reply-0"),
-        Message::user("second"),
-    ];
-    assert_eq!(
-        said(answer(&model, asks("", &h2)).await.as_ref()).0,
-        "reply-1"
-    );
+    assert_eq!(say(&model, "", &two_turn("reply-0")).await, "reply-1");
     assert_eq!(starts.load(Ordering::SeqCst), 2);
 }
 
@@ -1852,55 +1665,30 @@ async fn warm_prompt_failing_before_output_recovers_on_fresh_session() {
     let (bridge, model, starts) = fn_model(
         Vendor::Antigravity,
         false,
-        move |run, _, _, mut prompted, events| {
+        move |ctx, mut prompted, events| {
             let prompts_seen = captured_in.clone();
             async move {
                 let mut turn = 0;
                 while let Some(prompt) = prompted.recv().await {
-                    let text: String = prompt
-                        .parts
-                        .into_iter()
-                        .filter_map(|p| match p {
-                            Part::Text { text: t } => Some(t),
-                            Part::Image { .. } => None,
-                        })
-                        .collect();
-                    prompts_seen
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(text);
+                    lock_or_recover(&prompts_seen).push(prompt_texts(&prompt, ""));
                     turn += 1;
-                    if run == 0 && turn == 2 {
+                    if ctx.run == 0 && turn == 2 {
                         let _ =
                             events.send(Event::Done(Err(failure("corrupted thinking signature"))));
                         return;
                     }
-                    let _ = events.send(Event::Text(format!("run-{run}-turn-{turn}")));
-                    let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                    send_reply(&events, format!("run-{}-turn-{turn}", ctx.run));
                 }
             }
         },
     );
-    let h1 = vec![Message::user("first")];
+    assert_eq!(say1(&model, "first").await, "run-0-turn-1");
     assert_eq!(
-        said(answer(&model, asks("", &h1)).await.as_ref()).0,
-        "run-0-turn-1"
-    );
-
-    let h2 = vec![
-        Message::user("first"),
-        Message::assistant("run-0-turn-1"),
-        Message::user("second"),
-    ];
-    assert_eq!(
-        said(answer(&model, asks("", &h2)).await.as_ref()).0,
+        say(&model, "", &two_turn("run-0-turn-1")).await,
         "run-1-turn-1"
     );
     assert_eq!(starts.load(Ordering::SeqCst), 2);
-    let captured = prompts_seen
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let captured = lock_or_recover(&prompts_seen).clone();
     assert_eq!(captured.len(), 3);
     let replayed = captured.get(2).map(String::as_str).unwrap_or_default();
     assert!(replayed.contains("first") && replayed.contains("second"));
@@ -1908,7 +1696,7 @@ async fn warm_prompt_failing_before_output_recovers_on_fresh_session() {
         .snapshot()
         .vendors
         .get(&Vendor::Antigravity)
-        .and_then(|stats| stats.last_note.clone())
+        .and_then(|s| s.last_note.clone())
         .unwrap_or_default();
     assert!(
         note.contains("corrupted thinking signature"),
@@ -1928,11 +1716,11 @@ async fn warm_prompt_does_not_retry_after_partial_output_or_tool_call() {
         let (_, model, starts) = fn_model(
             Vendor::Antigravity,
             false,
-            move |run, url, token, mut prompted, events| async move {
+            move |ctx, mut prompted, events| async move {
                 let mut turn = 0;
                 while prompted.recv().await.is_some() {
                     turn += 1;
-                    if run == 0 && turn == 2 {
+                    if ctx.run == 0 && turn == 2 {
                         match mode {
                             BeforeErr::Text => {
                                 let _ = events.send(Event::Text("partial".to_owned()));
@@ -1942,38 +1730,24 @@ async fn warm_prompt_does_not_retry_after_partial_output_or_tool_call() {
                             }
                             BeforeErr::ToolCall => {
                                 let _ = events.send(Event::Began);
-                                let req = request(
-                                    1,
-                                    "tools/call",
-                                    json!({ "name": "read", "arguments": { "path": "a" } }),
-                                );
+                                let req = read_call(1, "a");
+                                let (url, token) = (ctx.url.clone(), ctx.token.clone());
                                 tokio::spawn(async move {
                                     let _ = post(&url, &token, &req).await;
                                 });
-                                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                                tokio::time::sleep(Duration::from_millis(30)).await;
                             }
                         }
                         let _ = events.send(Event::Done(Err(failure("mid-turn boom"))));
                         return;
                     }
-                    let _ = events.send(Event::Text(format!("ok-{run}-{turn}")));
-                    let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                    send_reply(&events, format!("ok-{}-{turn}", ctx.run));
                 }
             },
         );
-        let h1 = vec![Message::user("first")];
-        assert_eq!(
-            said(answer(&model, asks("", &h1)).await.as_ref()).0,
-            "ok-0-1"
-        );
-
-        let h2 = vec![
-            Message::user("first"),
-            Message::assistant("ok-0-1"),
-            Message::user("second"),
-        ];
+        assert_eq!(say1(&model, "first").await, "ok-0-1");
         assert!(
-            reply(&model, asks("", &h2))
+            reply(&model, asks("", &two_turn("ok-0-1")))
                 .await
                 .into_outcome()
                 .await
@@ -1991,52 +1765,33 @@ async fn warm_prompt_does_not_retry_after_partial_output_or_tool_call() {
 #[tokio::test(flavor = "multi_thread")]
 async fn warm_prompt_retries_at_most_once_and_skips_non_recoverable_errors() {
     use crate::claude::result_failure;
+    let err = |r| Event::Done(Err(r));
+    let res = |msg: &str| err(result_failure(msg.to_owned()));
     for (error, expected_starts) in [
-        (Event::Done(Err(failure("corrupted thinking signature"))), 2),
-        (Event::Done(Err(failure("reset").with_retryable(true))), 2),
-        (Event::Done(Err(refusal())), 1),
-        // A turn the harness says was stopped, though Rig stopped none.
+        (err(failure("corrupted thinking signature")), 2),
+        (err(failure("reset").with_retryable(true)), 2),
+        (err(refusal()), 1),
         (Event::Stopped, 1),
-        // An overload, a rate limit and a spent quota meet a new session the
-        // same way: the kernel's retry owns them.
+        (res("API Error: 529 Overloaded"), 1),
+        (res("API Error: 429 Slow down"), 1),
+        (res("You've hit your weekly limit."), 1),
         (
-            Event::Done(Err(result_failure("API Error: 529 Overloaded".to_owned()))),
+            err(failure("late").with_http_status(504).with_retryable(true)),
             1,
         ),
-        (
-            Event::Done(Err(result_failure("API Error: 429 Slow down".to_owned()))),
-            1,
-        ),
-        (
-            Event::Done(Err(result_failure(
-                "You've hit your weekly limit.".to_owned(),
-            ))),
-            1,
-        ),
-        // An upstream timeout the provider answered is the kernel's to retry.
-        (
-            Event::Done(Err(failure("late")
-                .with_http_status(504)
-                .with_retryable(true))),
-            1,
-        ),
-        (
-            Event::Done(Err(result_failure("API Error: 401 Invalid key".to_owned()))),
-            1,
-        ),
+        (res("API Error: 401 Invalid key"), 1),
     ] {
         let (_, model, starts) = fn_model(
             Vendor::Antigravity,
             false,
-            move |run, _, _, mut prompted, events| {
+            move |ctx, mut prompted, events| {
                 let error = error.clone();
                 async move {
                     let mut turn = 0;
                     while prompted.recv().await.is_some() {
                         turn += 1;
-                        if run == 0 && turn == 1 {
-                            let _ = events.send(Event::Text("ok-0".to_owned()));
-                            let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                        if ctx.run == 0 && turn == 1 {
+                            send_reply(&events, "ok-0");
                         } else {
                             let _ = events.send(error);
                             return;
@@ -2045,16 +1800,9 @@ async fn warm_prompt_retries_at_most_once_and_skips_non_recoverable_errors() {
                 }
             },
         );
-        let h1 = vec![Message::user("first")];
-        assert_eq!(said(answer(&model, asks("", &h1)).await.as_ref()).0, "ok-0");
-
-        let h2 = vec![
-            Message::user("first"),
-            Message::assistant("ok-0"),
-            Message::user("second"),
-        ];
+        assert_eq!(say1(&model, "first").await, "ok-0");
         assert!(
-            reply(&model, asks("", &h2))
+            reply(&model, asks("", &two_turn("ok-0")))
                 .await
                 .into_outcome()
                 .await
@@ -2069,60 +1817,34 @@ async fn warm_session_reuses_harness_across_effort_changes_only_when_supported()
     for (dynamic, expected_starts, expected_warm) in [(true, 1, 1), (false, 3, 2)] {
         let efforts = Arc::new(Mutex::new(Vec::new()));
         let recorded = efforts.clone();
-        let (bridge, model, starts) = fn_model(
-            Vendor::Codex,
-            dynamic,
-            move |_, _, _, mut prompted, events| {
+        let (bridge, model, starts) =
+            fn_model(Vendor::Codex, dynamic, move |_, mut prompted, events| {
                 let efforts = recorded.clone();
                 async move {
                     while let Some(prompt) = prompted.recv().await {
-                        efforts
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(prompt.effort);
-                        let label = prompt.effort.map_or("default", |e| e.as_str());
-                        let _ = events.send(Event::Text(format!("ok-{label}")));
-                        let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                        lock_or_recover(&efforts).push(prompt.effort);
+                        let label = prompt.effort.as_ref().map_or("default", Effort::as_str);
+                        send_reply(&events, format!("ok-{label}"));
                     }
                 }
-            },
-        );
+            });
 
-        let ask_effort = |history: &[Message], effort: Option<Effort>| {
-            let mut req = asks("", history);
+        let mut h = Vec::new();
+        for (prompt, effort, expected) in [
+            ("t1", None, "ok-default"),
+            ("t2", Some(Effort::Low), "ok-low"),
+            ("t3", Some(Effort::High), "ok-high"),
+        ] {
+            h.push(Message::user(prompt));
+            let mut req = asks("", &h);
             req.options.reasoning = effort.map(Reasoning::Effort);
-            req
-        };
-
-        let mut h = vec![Message::user("t1")];
-        assert_eq!(
-            said(answer(&model, ask_effort(&h, None)).await.as_ref()).0,
-            "ok-default"
-        );
-        h.extend([Message::assistant("ok-default"), Message::user("t2")]);
-        assert_eq!(
-            said(
-                answer(&model, ask_effort(&h, Some(Effort::Low)))
-                    .await
-                    .as_ref()
-            )
-            .0,
-            "ok-low"
-        );
-        h.extend([Message::assistant("ok-low"), Message::user("t3")]);
-        assert_eq!(
-            said(
-                answer(&model, ask_effort(&h, Some(Effort::High)))
-                    .await
-                    .as_ref()
-            )
-            .0,
-            "ok-high"
-        );
+            assert_eq!(said(answer(&model, req).await.as_ref()).0, expected);
+            h.push(Message::assistant(expected));
+        }
 
         assert_eq!(starts.load(Ordering::SeqCst), expected_starts);
         assert_eq!(
-            *efforts.lock().unwrap_or_else(PoisonError::into_inner),
+            *lock_or_recover(&efforts),
             vec![None, Some(Effort::Low), Some(Effort::High)]
         );
         let snap = bridge.snapshot();
@@ -2139,51 +1861,32 @@ async fn changing_models_retains_spend_but_not_the_previous_context() {
     bridge.record_usage(model.vendor, "first", &usage, Some(1000));
     bridge.record_usage(model.vendor, "second", &Usage::new(), None);
     let snap = bridge.snapshot();
-    let stats = snap.vendors.get(&model.vendor);
-    assert!(stats.is_some_and(|s| s.input_tokens == 100
-        && s.last_context_tokens.is_none()
-        && s.last_context_limit.is_none()));
+    assert!(snap.vendors.get(&model.vendor).is_some_and(|s| {
+        s.input_tokens == 100 && s.last_context_tokens.is_none() && s.last_context_limit.is_none()
+    }));
 }
 
 #[test]
 fn cache_health_warns_once_after_two_consecutive_warm_zero_cache_prompts() {
-    let usage = |input: u64, cached: Option<u64>| {
-        let mut u = Usage::new();
-        u.input_tokens = Some(input);
-        u.cached_input_tokens = cached;
-        u
+    let step = |h: CacheHealth, prompt: u32, input: u64, cached: u64| {
+        let mut u = Usage::new().input_tokens(input);
+        u.cached_input_tokens = Some(cached);
+        h.observe(prompt, &u)
     };
     let h = CacheHealth::Healthy;
-    // Prompt 1 (cold) never transitions.
-    assert_eq!(
-        h.observe(1, &usage(4096, Some(0))),
-        (CacheHealth::Healthy, None)
-    );
-    // Below threshold stays healthy.
-    assert_eq!(
-        h.observe(2, &usage(100, Some(0))),
-        (CacheHealth::Healthy, None)
-    );
-    // First warm zero-cache prompt records prompt 2; repeated step on prompt 2 does not double-count.
-    let (h, note) = h.observe(2, &usage(4096, Some(0)));
+    assert_eq!(step(h, 1, 4096, 0), (CacheHealth::Healthy, None));
+    assert_eq!(step(h, 2, 100, 0), (CacheHealth::Healthy, None));
+    let (h, note) = step(h, 2, 4096, 0);
     assert_eq!((h, note), (CacheHealth::ZeroOnce(2), None));
-    assert_eq!(
-        h.observe(2, &usage(4096, Some(0))),
-        (CacheHealth::ZeroOnce(2), None)
-    );
-    // A cache hit resets back to Healthy.
-    let (h, note) = h.observe(3, &usage(4096, Some(500)));
+    assert_eq!(step(h, 2, 4096, 0), (CacheHealth::ZeroOnce(2), None));
+    let (h, note) = step(h, 3, 4096, 500);
     assert_eq!((h, note), (CacheHealth::Healthy, None));
-    // Two consecutive warm zero-cache prompts emit one warning, then stay Warned.
-    let (h, note) = h.observe(4, &usage(4096, Some(0)));
+    let (h, note) = step(h, 4, 4096, 0);
     assert_eq!((h, note), (CacheHealth::ZeroOnce(4), None));
-    let (h, note) = h.observe(5, &usage(4096, Some(0)));
+    let (h, note) = step(h, 5, 4096, 0);
     assert_eq!(h, CacheHealth::Warned);
     assert!(note.is_some());
-    assert_eq!(
-        h.observe(6, &usage(4096, Some(0))),
-        (CacheHealth::Warned, None)
-    );
+    assert_eq!(step(h, 6, 4096, 0), (CacheHealth::Warned, None));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2199,7 +1902,7 @@ async fn a_tool_free_grok_worker_is_not_directed_to_search_for_tools() {
         Message::user("two"),
     ];
     let _ = answer(&model, asks("Review.", &history)).await;
-    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    let seen = lock_or_recover(&seen);
     assert!(
         seen.started
             .first()
@@ -2216,18 +1919,14 @@ async fn a_tool_free_grok_worker_is_not_directed_to_search_for_tools() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_native_checkpoint_invalidates_continuation_and_saved_replay() {
-    let (bridge, model, starts) = fn_model(
-        Vendor::Codex,
-        true,
-        |_, _, _, mut prompted, events| async move {
+    let (bridge, model, starts) =
+        fn_model(Vendor::Codex, true, |_, mut prompted, events| async move {
             while prompted.recv().await.is_some() {
                 let _ = events.send(Event::Saved("thread".to_owned()));
                 let _ = events.send(Event::Compacted);
-                let _ = events.send(Event::Text("answered".to_owned()));
-                let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                send_reply(&events, "answered");
             }
-        },
-    );
+        });
     let mut history = vec![Message::user("first")];
     assert!(answer(&model, asks("", &history)).await.is_some());
     assert!(bridge.snapshot().warm.is_empty());
@@ -2244,29 +1943,25 @@ async fn a_native_checkpoint_invalidates_continuation_and_saved_replay() {
         bridge
             .vendor_stats()
             .get(&Vendor::Codex)
-            .and_then(|stats| stats.last_note.as_ref())
+            .and_then(|s| s.last_note.as_ref())
             .is_some_and(|text| text.contains("native compaction"))
     );
 }
 
 #[tokio::test]
 async fn restored_window_admits_a_cold_three_hundred_thousand_token_replay() {
-    let (_, mut model, starts) = fn_model(
-        Vendor::Codex,
-        true,
-        |_, _, _, mut prompted, events| async move {
+    let (_, mut model, starts) =
+        fn_model(Vendor::Codex, true, |_, mut prompted, events| async move {
             while prompted.recv().await.is_some() {
-                let _ = events.send(Event::Text("ok".into()));
-                let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                send_reply(&events, "ok");
             }
-        },
-    );
+        });
     model.context_limit = Some(258_400);
-    // Two UTF-16 units per scalar, so the Codex character cap is independent.
-    let request = asks("", &[Message::user("🦊".repeat(525_000))]);
-    assert!(
-        matches!(model.request_fit(&request,Projection::Cold),RequestFit::Over{unit:"estimated tokens",actual,..} if actual>=300_000)
-    );
+    let request = ask1(&"🦊".repeat(525_000));
+    assert!(matches!(
+        model.request_fit(&request, Projection::Cold),
+        RequestFit::Over { unit: "estimated tokens", actual, .. } if actual >= 300_000
+    ));
     assert_eq!(model.restore_window(872_000), Some(872_000));
     assert_eq!(
         model.request_fit(&request, Projection::Cold),

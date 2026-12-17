@@ -4,6 +4,7 @@
 )]
 
 use crate::LONG_VERSION;
+use crate::test_support::{TempDir, TempHome, manifest_at};
 use rig_harness_protocol::config::SettingsFile;
 
 use super::*;
@@ -218,9 +219,8 @@ fn a_path_plugin_gets_the_rig_crates_it_depends_on() {
 /// tables too, from crates.io as from a checkout.
 #[test]
 fn a_path_plugins_own_path_dependencies_keep_line_tables() {
-    let root = std::env::temp_dir().join(format!("rig-path-deps-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    let crates = [
+    let root = TempDir::new("rig-path-deps", "lines");
+    for (directory, manifest) in [
         (
             "outer",
             "[package]\nname = \"outer\"\n[dependencies]\ninner = { path = \"../inner\" }\n",
@@ -238,15 +238,12 @@ fn a_path_plugins_own_path_dependencies_keep_line_tables() {
             "[workspace]\n[workspace.dependencies]\nshared = { path = \"shared\" }\n",
         ),
         ("shared", "[package]\nname = \"shared\"\n"),
-    ];
-    for (directory, manifest) in crates {
-        fs::create_dir_all(root.join(directory)).ok();
-        fs::write(root.join(directory).join("Cargo.toml"), manifest).ok();
+    ] {
+        manifest_at(&root.join(directory), manifest);
     }
     let outer = [extra("outer::OuterPlugin", "outer", root.join("outer"))];
     let (profile, _) =
         manifest(&Home::at("/home/rig"), &only(&outer), &RigSource::Registry).unwrap_or_default();
-    fs::remove_dir_all(&root).ok();
     for name in ["outer", "inner-pkg", "deep", "shared"] {
         assert!(
             profile.contains(&format!(
@@ -311,11 +308,9 @@ fn a_crate_of_another_rig_checkout_by_path_is_refused() {
 /// keeps what cargo resolved.
 #[test]
 fn the_lock_is_seeded_again_when_the_checkouts_changes() {
-    let root = std::env::temp_dir().join(format!("rig-lock-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
+    let root = TempDir::new("rig-lock", "seed");
     let checkout = root.join("checkout");
-    fs::create_dir_all(checkout.join("crates/rig-harness")).ok();
-    fs::write(checkout.join("crates/rig-harness/Cargo.toml"), "").ok();
+    manifest_at(&checkout.join("crates/rig-harness"), "");
     let home = Home::at(root.join("home"));
     let source = RigSource::Local(checkout.clone());
     let lock = home.project().join("Cargo.lock");
@@ -340,7 +335,6 @@ fn the_lock_is_seeded_again_when_the_checkouts_changes() {
     .map_err(|why| why.to_string());
     fs::write(&lock, "crates.io's").ok();
     let back = generated("pulled");
-    fs::remove_dir_all(&root).ok();
     assert_eq!(first.as_deref(), Ok("first"));
     assert_eq!(kept.as_deref(), Ok("first, resolved"));
     assert_eq!(pulled.as_deref(), Ok("pulled"));
@@ -440,9 +434,7 @@ fn a_home_with_a_line_break_still_generates_a_manifest_that_parses() {
 /// line-based output.
 #[test]
 fn a_home_with_a_line_break_is_refused_before_building() {
-    let root = std::env::temp_dir().join(format!("rig-line\nbreak-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    let home = Home::at(&root);
+    let home = TempHome::new("rig-line\nbreak", "refused");
     let generated = generate(
         &home,
         &home.project(),
@@ -452,7 +444,6 @@ fn a_home_with_a_line_break_is_refused_before_building() {
     )
     .map_err(|why| why.to_string());
     let written = home.project().exists();
-    fs::remove_dir_all(&root).ok();
     assert!(
         generated
             .as_ref()

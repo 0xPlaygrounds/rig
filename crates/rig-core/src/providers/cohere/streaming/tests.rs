@@ -1,62 +1,70 @@
 use super::*;
-use crate::completion::{AssistantContent, CompletionResponse};
+use crate::completion::{AssistantContent, CompletionRequest, CompletionResponse};
 use crate::driver::{Decoded, feed_frames};
 use crate::streaming::{Item, StreamEvent};
+use crate::wire::Mode;
 use serde_json::json;
 
-/// `frames` decoded, classifier included, as one native reply.
+fn text_frames(frames: &[Value]) -> impl Iterator<Item = WireFrame> + '_ {
+    frames
+        .iter()
+        .map(|frame| WireFrame::Text(frame.to_string()))
+}
+
+fn native_wire(model: &str) -> super::super::NativeChat {
+    super::super::NativeChat::new(super::super::CohereConfig::new("key"), model)
+}
+
 fn fed(frames: &[Value]) -> Decoded<Completion> {
     feed_frames!(
         ChatDecoder::default(),
         document::ChatResponse::default(),
         "cohere",
-        frames
-            .iter()
-            .map(|frame| WireFrame::Text(frame.to_string()))
+        text_frames(frames)
     )
 }
 
-/// The document the native reassembler rebuilds from `frames`.
 fn rebuilt(frames: &[Value]) -> Value {
     crate::wire::document::rebuild(
         &ChatDecoder::default(),
         document::ChatResponse::default(),
-        frames
-            .iter()
-            .map(|frame| WireFrame::Text(frame.to_string())),
+        text_frames(frames),
     )
 }
 
-/// The response `frames` fold into.
 fn folded(frames: &[Value]) -> Result<CompletionResponse, ProviderError> {
     fed(frames).outcome
 }
 
-/// The response `frames` fold into as a streamed reply on the native wire,
-/// whose fold holds the reply to its finish reason.
 fn on_wire(frames: &[Value]) -> Result<CompletionResponse, ProviderError> {
-    let wire = super::super::NativeChat::new(super::super::CohereConfig::new("key"), "command-a");
     crate::test_utils::decode_reply(
-        &wire,
-        &crate::completion::CompletionRequest::new("hi"),
-        crate::wire::Mode::Streaming,
-        frames
-            .iter()
-            .map(|frame| WireFrame::Text(frame.to_string())),
+        &native_wire("command-a"),
+        &CompletionRequest::new("hi"),
+        Mode::Streaming,
+        text_frames(frames),
         Value::Null,
     )
 }
 
-/// The provider item a block's `native` holds.
+fn command_a(frames: &[Value], mode: Mode) -> CompletionResponse {
+    crate::test_utils::decode_reply(
+        &native_wire(super::super::COMMAND_A_03_2025),
+        &CompletionRequest::new("hi"),
+        mode,
+        text_frames(frames),
+        Value::Null,
+    )
+    .expect("the reply decodes")
+}
+
 fn item(native: &Option<crate::message::Native>) -> Option<Value> {
     native.as_ref().map(|native| native.item.clone())
 }
 
 fn citation(start: u64, end: u64, id: &str, extra: Value) -> Value {
     let mut citation = json!({
-        "start": start, "end": end, "text": "cited",
+        "start": start, "end": end, "text": "cited", "type": "TEXT_CONTENT",
         "sources": [{"type": "document", "id": id, "document": {"id": id, "text": "source"}}],
-        "type": "TEXT_CONTENT",
     });
     if let (Some(citation), Value::Object(extra)) = (citation.as_object_mut(), extra) {
         citation.extend(extra);
@@ -70,13 +78,10 @@ fn usage() -> Value {
         "cached_tokens": 112})
 }
 
-/// A whole reply: `message` ending on `finish`.
 fn whole(message: Value, finish: &str) -> Vec<Value> {
     vec![json!({"id": "resp_1", "message": message, "finish_reason": finish, "usage": usage()})]
 }
 
-/// A stream of `events` between `message-start` and a `message-end` on
-/// `finish`.
 fn stream(events: Vec<Value>, finish: &str) -> Vec<Value> {
     let start = json!({"id": "resp_1", "type": "message-start", "delta": {"message":
         {"role": "assistant", "content": [], "tool_plan": "", "tool_calls": [], "citations": []}}});
@@ -85,17 +90,22 @@ fn stream(events: Vec<Value>, finish: &str) -> Vec<Value> {
 }
 
 fn content_start(index: usize, kind: &str) -> Value {
-    json!({"type": "content-start", "index": index,
-        "delta": {"message": {"content": {"type": kind, kind: ""}}}})
+    json!({"type": "content-start", "index": index, "delta": {"message": {"content": {"type": kind, kind: ""}}}})
 }
 
 fn content_delta(index: usize, key: &str, text: &str) -> Value {
-    json!({"type": "content-delta", "index": index,
-        "delta": {"message": {"content": {key: text}}}})
+    json!({"type": "content-delta", "index": index, "delta": {"message": {"content": {key: text}}}})
 }
 
 fn content_end(index: usize) -> Value {
     json!({"type": "content-end", "index": index})
+}
+
+fn content_block(index: usize, kind: &str, parts: &[&str]) -> Vec<Value> {
+    std::iter::once(content_start(index, kind))
+        .chain(parts.iter().map(|p| content_delta(index, kind, p)))
+        .chain([content_end(index)])
+        .collect()
 }
 
 fn call_start(index: usize, id: &str, name: &str) -> Value {
@@ -112,24 +122,26 @@ fn call_end(index: usize) -> Value {
     json!({"type": "tool-call-end", "index": index})
 }
 
+fn call_block(index: usize, id: &str, name: &str, parts: &[&str]) -> Vec<Value> {
+    std::iter::once(call_start(index, id, name))
+        .chain(parts.iter().map(|p| call_delta(index, p)))
+        .chain([call_end(index)])
+        .collect()
+}
+
 fn plan_delta(text: &str) -> Value {
     json!({"type": "tool-plan-delta", "delta": {"message": {"tool_plan": text}}})
 }
 
 fn citation_start(index: usize, citation: Value) -> Value {
-    json!({"type": "citation-start", "index": index,
-        "delta": {"message": {"citations": citation}}})
+    json!({"type": "citation-start", "index": index, "delta": {"message": {"citations": citation}}})
 }
 
-/// A whole reply's text keeps the citations that point at it in its item,
-/// sources and all, and its usage counts what the model read and wrote.
 #[test]
 fn a_whole_reply_keeps_its_citations_on_the_text() {
     let cited = citation(4, 9, "doc-1", json!({}));
     let response = folded(&whole(
-        json!({"role": "assistant",
-            "content": [{"type": "text", "text": "The sky is green."}],
-            "citations": [cited.clone()]}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "The sky is green."}], "citations": [cited.clone()]}),
         "COMPLETE",
     ))
     .expect("the reply decodes");
@@ -142,28 +154,27 @@ fn a_whole_reply_keeps_its_citations_on_the_text() {
         Some(json!({"type": "text", "text": "The sky is green.", "citations": [cited]}))
     );
     assert_eq!(response.finish_reason(), Some(FinishReason::Stop));
-    assert_eq!(response.usage.input_tokens, Some(1706));
-    assert_eq!(response.usage.output_tokens, Some(43));
-    assert_eq!(response.usage.cached_input_tokens, Some(112));
-    assert_eq!(response.usage.reasoning_tokens, Some(7));
-    assert_eq!(response.usage.total_tokens, Some(1749));
+    assert_eq!(
+        (
+            response.usage.input_tokens,
+            response.usage.output_tokens,
+            response.usage.cached_input_tokens,
+            response.usage.reasoning_tokens,
+            response.usage.total_tokens
+        ),
+        (Some(1706), Some(43), Some(112), Some(7), Some(1749))
+    );
     assert_eq!(response.response_id(), Some("resp_1"));
 }
 
-/// The tool plan is a reasoning block whose item says it is the plan and
-/// holds the plan's citations; each call keeps its item with its id.
 #[test]
 fn a_whole_reply_keeps_its_tool_plan_and_calls() {
-    let plan_citation = json!({"start": 0, "end": 3, "text": "use", "type": "PLAN",
-        "sources": [{"type": "tool", "id": "t1"}]});
+    let plan_citation = json!({"start": 0, "end": 3, "text": "use", "type": "PLAN", "sources": [{"type": "tool", "id": "t1"}]});
     let response = folded(&whole(
-        json!({"role": "assistant",
-            "tool_plan": "I will use the tool.",
+        json!({"role": "assistant", "tool_plan": "I will use the tool.",
             "tool_calls": [
-                {"id": "get_weather_1", "type": "function",
-                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}},
-                {"id": "get_weather_2", "type": "function",
-                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"}},
+                {"id": "get_weather_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}},
+                {"id": "get_weather_2", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"}},
             ],
             "citations": [plan_citation.clone()]}),
         "TOOL_CALL",
@@ -181,40 +192,36 @@ fn a_whole_reply_keeps_its_tool_plan_and_calls() {
     assert_eq!(
         item(&plan.native),
         Some(
-            json!({"type": "tool_plan", "tool_plan": "I will use the tool.",
-            "citations": [plan_citation]})
+            json!({"type": "tool_plan", "tool_plan": "I will use the tool.", "citations": [plan_citation]})
         )
     );
     assert_eq!(paris.id.wire(), "get_weather_1");
     assert_eq!(paris.function.arguments_value(), json!({"city": "Paris"}));
     assert_eq!(
-        item(&paris.native).and_then(|item| item.at("/function/arguments").cloned()),
+        item(&paris.native).and_then(|i| i.at("/function/arguments").cloned()),
         Some(json!("{\"city\":\"Paris\"}"))
     );
     assert_eq!(tokyo.function.arguments_value(), json!({"city": "Tokyo"}));
     assert_eq!(response.finish_reason(), Some(FinishReason::ToolCalls));
 }
 
-/// Streamed calls go through the writer: each argument fragment reaches the
-/// consumer as its own `Arguments` event, after the plan streamed as
-/// reasoning.
 #[test]
 fn streamed_tool_calls_stream_each_argument_fragment() {
-    let decoded = fed(&stream(
-        vec![
-            plan_delta("I will"),
-            plan_delta(" look."),
-            call_start(0, "get_weather_1", "get_weather"),
-            call_delta(0, "{\"city\""),
-            call_delta(0, ": \"Paris\"}"),
-            call_end(0),
-            call_start(1, "get_weather_2", "get_weather"),
-            call_delta(1, "{\"city\": \"Tokyo\"}"),
-            call_end(1),
-        ],
-        "TOOL_CALL",
+    let mut events = vec![plan_delta("I will"), plan_delta(" look.")];
+    events.extend(call_block(
+        0,
+        "get_weather_1",
+        "get_weather",
+        &["{\"city\"", ": \"Paris\"}"],
     ));
-    let events: Vec<StreamEvent> = decoded
+    events.extend(call_block(
+        1,
+        "get_weather_2",
+        "get_weather",
+        &["{\"city\": \"Tokyo\"}"],
+    ));
+    let decoded = fed(&stream(events, "TOOL_CALL"));
+    let stream_events: Vec<StreamEvent> = decoded
         .items
         .iter()
         .filter_map(|item| match item {
@@ -222,9 +229,9 @@ fn streamed_tool_calls_stream_each_argument_fragment() {
             _ => None,
         })
         .collect();
-    let fragments: Vec<&str> = events
+    let fragments: Vec<&str> = stream_events
         .iter()
-        .filter_map(|event| match event {
+        .filter_map(|e| match e {
             StreamEvent::Arguments { json, .. } => Some(json.as_str()),
             _ => None,
         })
@@ -233,9 +240,9 @@ fn streamed_tool_calls_stream_each_argument_fragment() {
         fragments,
         ["{\"city\"", ": \"Paris\"}", "{\"city\": \"Tokyo\"}"]
     );
-    let reasoning: String = events
+    let reasoning: String = stream_events
         .iter()
-        .filter_map(|event| match event {
+        .filter_map(|e| match e {
             StreamEvent::Reasoning { text, .. } => Some(text.as_str()),
             _ => None,
         })
@@ -251,43 +258,36 @@ fn streamed_tool_calls_stream_each_argument_fragment() {
         panic!("a plan and two calls: {:?}", response.choice);
     };
     assert_eq!(
-        item(&plan.native).and_then(|item| item.str(PLAN).map(str::to_owned)),
+        item(&plan.native).and_then(|i| i.str(PLAN).map(str::to_owned)),
         Some("I will look.".to_owned())
     );
     assert_eq!(paris.function.arguments_value(), json!({"city": "Paris"}));
     assert_eq!(
         item(&paris.native),
-        Some(json!({"id": "get_weather_1", "type": "function",
-            "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}))
+        Some(
+            json!({"id": "get_weather_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}})
+        )
     );
     assert_eq!(tokyo.id.wire(), "get_weather_2");
     assert_eq!(response.finish_reason(), Some(FinishReason::ToolCalls));
 }
 
-/// Streamed citations land on the part their `content_index` names, here
-/// the text after the thinking, and thinking keeps its item.
 #[test]
 fn streamed_citations_attach_to_the_part_they_cite() {
     let first = citation(0, 3, "doc-1", json!({"content_index": 1}));
     let second = citation(4, 8, "doc-2", json!({"content_index": 1}));
-    let response = folded(&stream(
-        vec![
-            content_start(0, "thinking"),
-            content_delta(0, "thinking", "I need"),
-            content_delta(0, "thinking", " to look."),
-            content_end(0),
-            content_start(1, "text"),
-            content_delta(1, "text", "Sky is "),
-            citation_start(0, first.clone()),
-            json!({"type": "citation-end", "index": 0}),
-            content_delta(1, "text", "green."),
-            citation_start(1, second.clone()),
-            json!({"type": "citation-end", "index": 1}),
-            content_end(1),
-        ],
-        "COMPLETE",
-    ))
-    .expect("the stream folds");
+    let mut events = content_block(0, "thinking", &["I need", " to look."]);
+    events.extend([
+        content_start(1, "text"),
+        content_delta(1, "text", "Sky is "),
+        citation_start(0, first.clone()),
+        json!({"type": "citation-end", "index": 0}),
+        content_delta(1, "text", "green."),
+        citation_start(1, second.clone()),
+        json!({"type": "citation-end", "index": 1}),
+        content_end(1),
+    ]);
+    let response = folded(&stream(events, "COMPLETE")).expect("the stream folds");
     let [
         AssistantContent::Reasoning(thinking),
         AssistantContent::Text(text),
@@ -308,7 +308,6 @@ fn streamed_citations_attach_to_the_part_they_cite() {
     assert_eq!(response.response_id(), Some("resp_1"));
 }
 
-/// A citation of a block that never opened is dropped, not fatal.
 #[test]
 fn a_citation_of_no_block_is_dropped() {
     let response = folded(&stream(
@@ -322,8 +321,6 @@ fn a_citation_of_no_block_is_dropped() {
     assert!(response.choice.is_empty(), "{:?}", response.choice);
 }
 
-/// Each documented finish reason, and the failures: `ERROR` reports the
-/// provider's error, and a reason Cohere does not document fails the turn.
 #[test]
 fn finish_reasons_map_to_rig_endings() {
     for (reason, finish) in [
@@ -353,46 +350,30 @@ fn finish_reasons_map_to_rig_endings() {
     assert_eq!(stated.raw.at("/error"), Some(&json!("overloaded")));
 }
 
-/// Usage without `tokens` falls back to the billed units.
 #[test]
 fn usage_falls_back_to_billed_units() {
     let usage = usage_of(Some(
         &json!({"billed_units": {"input_tokens": 3, "output_tokens": 4}}),
     ))
-    .expect("the counts fit");
-    assert_eq!(usage.input_tokens, Some(3));
-    assert_eq!(usage.output_tokens, Some(4));
-    assert_eq!(usage.total_tokens, Some(7));
-    assert_eq!(usage.cached_input_tokens, None);
+    .expect("fits");
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.total_tokens,
+            usage.cached_input_tokens
+        ),
+        (Some(3), Some(4), Some(7), None)
+    );
 }
 
-/// Blank text keeps no item, and a call whose arguments never became a
-/// JSON object keeps none either; the reply's end closes a call whose
-/// arguments are cut short without stating it complete.
 #[test]
 fn incomplete_blocks_keep_no_item() {
-    let response = on_wire(&stream(
-        vec![
-            content_start(0, "text"),
-            content_delta(0, "text", "  "),
-            content_end(0),
-            call_start(0, "c1", "lookup"),
-            call_delta(0, "[1]"),
-            call_end(0),
-            call_start(1, "c2", "lookup"),
-            call_delta(1, "{\"q\": "),
-        ],
-        "TOOL_CALL",
-    ))
-    .expect("the stream folds");
-    let calls: Vec<&crate::message::ToolCall> = response
-        .choice
-        .iter()
-        .filter_map(|block| match block {
-            AssistantContent::ToolCall(call) => Some(call),
-            _ => None,
-        })
-        .collect();
+    let mut events = content_block(0, "text", &["  "]);
+    events.extend(call_block(0, "c1", "lookup", &["[1]"]));
+    events.extend([call_start(1, "c2", "lookup"), call_delta(1, "{\"q\": ")]);
+    let response = on_wire(&stream(events, "TOOL_CALL")).expect("the stream folds");
+    let calls: Vec<_> = response.tool_calls().collect();
     assert_eq!(calls.len(), 2, "{:?}", response.choice);
     assert!(calls.iter().all(|call| item(&call.native).is_none()));
     assert!(
@@ -401,7 +382,6 @@ fn incomplete_blocks_keep_no_item() {
     );
 }
 
-/// Events addressed to blocks that are not open fail the reply.
 #[test]
 fn malformed_replies_fail() {
     for frames in [
@@ -414,9 +394,6 @@ fn malformed_replies_fail() {
     }
 }
 
-/// A delta without the open part's text, a `debug` event and a plan delta
-/// without a plan change nothing; an event of a type Cohere may add later
-/// is unknown, not corrupt.
 #[test]
 fn unknown_and_empty_events_are_skipped() {
     let response = folded(&stream(
@@ -446,16 +423,12 @@ fn unknown_and_empty_events_are_skipped() {
     ));
 }
 
-/// A content part of a type rig does not know is kept whole, its deltas
-/// merged in, and replays as it came.
 #[test]
 fn an_unknown_part_is_kept_whole() {
     let response = folded(&stream(
         vec![
-            json!({"type": "content-start", "index": 0,
-                "delta": {"message": {"content": {"type": "x_rig_invented", "payload": "a"}}}}),
-            json!({"type": "content-delta", "index": 0,
-                "delta": {"message": {"content": {"payload": "b"}}}}),
+            json!({"type": "content-start", "index": 0, "delta": {"message": {"content": {"type": "x_rig_invented", "payload": "a"}}}}),
+            json!({"type": "content-delta", "index": 0, "delta": {"message": {"content": {"payload": "b"}}}}),
             content_end(0),
         ],
         "COMPLETE",
@@ -471,7 +444,6 @@ fn an_unknown_part_is_kept_whole() {
     );
 }
 
-/// A whole reply's part or call that is not an object is skipped.
 #[test]
 fn a_whole_reply_skips_parts_that_are_not_objects() {
     let response = folded(&whole(
@@ -482,20 +454,13 @@ fn a_whole_reply_skips_parts_that_are_not_objects() {
     assert_eq!(response.choice.len(), 1, "{:?}", response.choice);
 }
 
-/// Cohere's error body, `{"id", "message": "..."}`, sent with a success
-/// status fails the reply with its text instead of folding to an empty
-/// answer.
 #[test]
 fn an_error_body_with_a_success_status_fails_with_its_text() {
-    let error = folded(&[json!({"id": "x", "message": "internal error"})])
-        .expect_err("an error body fails the reply");
+    let error =
+        folded(&[json!({"id": "x", "message": "internal error"})]).expect_err("error body fails");
     assert!(error.to_string().contains("internal error"), "{error}");
 }
 
-/// A native reply whose message holds no content delivers no answer, and
-/// the shared rules judge it as on every wire: an answerless `COMPLETE` is
-/// for the run to judge, an answerless `MAX_TOKENS` fails the turn, and a
-/// reply that states no finish reason fails the turn.
 #[test]
 fn a_reply_without_content_answers_nothing() {
     use crate::completion::message::{turn_delivered_no_answer, turn_failure};
@@ -520,21 +485,19 @@ fn a_reply_without_content_answers_nothing() {
     let (complete, failure) = empty(Some("COMPLETE"));
     assert_eq!(complete.finish_reason(), Some(FinishReason::Stop));
     assert_eq!(failure, None);
-    let (_, failure) = empty(Some("MAX_TOKENS"));
     assert!(
-        failure.is_some_and(|failure| failure.contains("no answer")),
-        "an answerless cut turn fails"
+        empty(Some("MAX_TOKENS"))
+            .1
+            .is_some_and(|f| f.contains("no answer"))
     );
     let (unstated, failure) = empty(None);
     assert_eq!(
         unstated.error.as_deref(),
         Some("the provider ended the reply without a finish reason")
     );
-    assert!(failure.is_some(), "a reply with no finish reason fails");
+    assert!(failure.is_some());
 }
 
-/// A content, call or cited index that reaches the indices the decoder keeps
-/// for calls and the tool plan fails the reply.
 #[test]
 fn an_index_past_the_reserved_range_fails() {
     for frames in [
@@ -549,36 +512,31 @@ fn an_index_past_the_reserved_range_fails() {
             citation_start(0, citation(0, 1, "doc-1", json!({"content_index": CALLS}))),
         ],
         whole(
-            json!({"content": [{"type": "text", "text": "hi"}],
-                "citations": [citation(0, 1, "doc-1", json!({"content_index": PLAN_INDEX}))]}),
+            json!({"content": [{"type": "text", "text": "hi"}], "citations": [citation(0, 1, "doc-1", json!({"content_index": PLAN_INDEX}))]}),
             "COMPLETE",
         ),
     ] {
         let error = folded(&frames).expect_err("the index is refused");
         assert!(
-            matches!(&error, ProviderError::Response(message) if message.contains("index")),
+            matches!(&error, ProviderError::Response(m) if m.contains("index")),
             "{frames:?}: {error}"
         );
     }
 }
 
-/// A native finish reason Cohere does not document fails a text turn
-/// through the driver, and a request that accepts unknown reasons gets a
-/// turn that stops normally.
 #[test]
 fn an_unknown_finish_reason_fails_unless_accepted() {
-    let wire = super::super::NativeChat::new(super::super::CohereConfig::new("key"), "command-a");
+    let wire = native_wire("command-a");
     let reply = |accept: bool| {
+        let frames = whole(
+            json!({"content": [{"type": "text", "text": "hi"}]}),
+            "SOMETHING_NEW",
+        );
         crate::test_utils::decode_reply(
             &wire,
-            &crate::completion::CompletionRequest::new("hi").accept_unknown_finish_reasons(accept),
-            crate::wire::Mode::Unary,
-            whole(
-                json!({"content": [{"type": "text", "text": "hi"}]}),
-                "SOMETHING_NEW",
-            )
-            .iter()
-            .map(|frame| WireFrame::Text(frame.to_string())),
+            &CompletionRequest::new("hi").accept_unknown_finish_reasons(accept),
+            Mode::Unary,
+            text_frames(&frames),
             Value::Null,
         )
         .expect("the reply folds")
@@ -591,7 +549,7 @@ fn an_unknown_finish_reason_fails_unless_accepted() {
             stop.as_ref(),
             failed.finish_reason().as_ref()
         )
-        .is_some_and(|failure| failure.contains("SOMETHING_NEW")),
+        .is_some_and(|f| f.contains("SOMETHING_NEW")),
         "{stop:?}"
     );
     let accepted = reply(true);
@@ -606,9 +564,6 @@ fn an_unknown_finish_reason_fails_unless_accepted() {
     );
 }
 
-/// A stream rebuilds the chat response a unary call returns: parts with
-/// their appended text, the plan, calls with their appended arguments,
-/// citations, log probabilities, the finish reason and usage.
 #[test]
 fn a_stream_rebuilds_the_unary_chat_response() {
     let first = citation(0, 3, "doc-1", json!({"content_index": 1}));
@@ -618,44 +573,34 @@ fn a_stream_rebuilds_the_unary_chat_response() {
     delta["logprobs"] = logprob("Sky is ");
     let mut more = content_delta(1, "text", "green.");
     more["logprobs"] = logprob("green.");
-    let streamed = rebuilt(&stream(
-        vec![
-            content_start(0, "thinking"),
-            content_delta(0, "thinking", "I need"),
-            content_delta(0, "thinking", " to look."),
-            content_end(0),
-            content_start(1, "text"),
-            delta,
-            citation_start(0, first.clone()),
-            json!({"type": "citation-end", "index": 0}),
-            more,
-            citation_start(1, second.clone()),
-            content_end(1),
-            plan_delta("I will"),
-            plan_delta(" look."),
-            call_start(0, "get_weather_1", "get_weather"),
-            call_delta(0, "{\"city\""),
-            call_delta(0, ": \"Paris\"}"),
-            call_end(0),
-            json!({"type": "debug", "event": "ignored"}),
-        ],
-        "TOOL_CALL",
+    let mut events = content_block(0, "thinking", &["I need", " to look."]);
+    events.extend([
+        content_start(1, "text"),
+        delta,
+        citation_start(0, first.clone()),
+        json!({"type": "citation-end", "index": 0}),
+        more,
+        citation_start(1, second.clone()),
+        content_end(1),
+        plan_delta("I will"),
+        plan_delta(" look."),
+    ]);
+    events.extend(call_block(
+        0,
+        "get_weather_1",
+        "get_weather",
+        &["{\"city\"", ": \"Paris\"}"],
     ));
+    events.push(json!({"type": "debug", "event": "ignored"}));
     assert_eq!(
-        streamed,
+        rebuilt(&stream(events, "TOOL_CALL")),
         json!({
-            "id": "resp_1",
-            "finish_reason": "TOOL_CALL",
-            "usage": usage(),
+            "id": "resp_1", "finish_reason": "TOOL_CALL", "usage": usage(),
             "message": {
                 "role": "assistant",
-                "content": [
-                    {"type": "thinking", "thinking": "I need to look."},
-                    {"type": "text", "text": "Sky is green."},
-                ],
+                "content": [{"type": "thinking", "thinking": "I need to look."}, {"type": "text", "text": "Sky is green."}],
                 "tool_plan": "I will look.",
-                "tool_calls": [{"id": "get_weather_1", "type": "function",
-                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}],
+                "tool_calls": [{"id": "get_weather_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}],
                 "citations": [first, second],
             },
             "logprobs": [logprob("Sky is "), logprob("green.")],
@@ -663,8 +608,6 @@ fn a_stream_rebuilds_the_unary_chat_response() {
     );
 }
 
-/// A whole reply is its own document, and a stream cut short rebuilds what
-/// arrived.
 #[test]
 fn a_whole_reply_is_its_document_and_a_cut_stream_keeps_what_arrived() {
     let reply = whole(
@@ -680,32 +623,10 @@ fn a_whole_reply_is_its_document_and_a_cut_stream_keeps_what_arrived() {
     cut.pop();
     assert_eq!(
         rebuilt(&cut),
-        json!({"id": "resp_1", "message": {"role": "assistant", "content": [{"type": "text", "text": "par"}],
-            "tool_calls": [], "citations": []}})
+        json!({"id": "resp_1", "message": {"role": "assistant", "content": [{"type": "text", "text": "par"}], "tool_calls": [], "citations": []}})
     );
 }
 
-/// `frames` as a reply in `mode` from the native wire for Command A, which
-/// the catalog prices.
-fn command_a(frames: &[Value], mode: crate::wire::Mode) -> CompletionResponse {
-    let wire = super::super::NativeChat::new(
-        super::super::CohereConfig::new("key"),
-        super::super::COMMAND_A_03_2025,
-    );
-    crate::test_utils::decode_reply(
-        &wire,
-        &crate::completion::CompletionRequest::new("hi"),
-        mode,
-        frames
-            .iter()
-            .map(|frame| WireFrame::Text(frame.to_string())),
-        Value::Null,
-    )
-    .expect("the reply decodes")
-}
-
-/// Each text block's text and its citations' spans as text, with their
-/// sources.
 fn typed_citations(
     response: &CompletionResponse,
 ) -> Vec<(String, Vec<(Option<String>, Vec<crate::message::Source>)>)> {
@@ -717,10 +638,10 @@ fn typed_citations(
                 text.text.clone(),
                 text.citations()
                     .iter()
-                    .map(|citation| {
+                    .map(|c| {
                         (
-                            citation.span.and(text.cited(citation)).map(str::to_owned),
-                            citation.sources.clone(),
+                            c.span.and(text.cited(c)).map(str::to_owned),
+                            c.sources.clone(),
                         )
                     })
                     .collect(),
@@ -738,35 +659,24 @@ fn document(id: &str) -> crate::message::Source {
     })
 }
 
-/// A cited answer after thinking, in a non-ASCII text so character offsets
-/// differ from bytes. Hand-built: the recordings are ASCII and none thinks.
 fn cited_answer() -> (Value, Vec<Value>) {
-    let first = json!({"start": 0, "end": 4, "text": "Café", "type": "TEXT_CONTENT",
-        "content_index": 1, "sources": [{"type": "document", "id": "doc-1",
-            "document": {"id": "doc-1", "title": "Menu", "text": "Café opens at nine."}}]});
-    let second = json!({"start": 14, "end": 18, "text": "nine", "type": "TEXT_CONTENT",
-        "content_index": 1, "sources": [
-            {"type": "tool", "id": "clock_1:0", "tool_output": {"hour": 9}},
-            {"type": "document", "id": "doc-2", "document": {"text": "9am"}}]});
-    let thinking = json!({"start": 0, "end": 5, "text": "Check", "type": "THINKING_CONTENT",
-        "content_index": 0, "sources": [{"type": "document", "id": "doc-1"}]});
-    let message = json!({"role": "assistant", "content": [
-            {"type": "thinking", "thinking": "Check the menu."},
-            {"type": "text", "text": "Café opens at nine."}],
-        "citations": [first, second, thinking]});
+    let first = json!({"start": 0, "end": 4, "text": "Café", "type": "TEXT_CONTENT", "content_index": 1,
+        "sources": [{"type": "document", "id": "doc-1", "document": {"id": "doc-1", "title": "Menu", "text": "Café opens at nine."}}]});
+    let second = json!({"start": 14, "end": 18, "text": "nine", "type": "TEXT_CONTENT", "content_index": 1,
+        "sources": [{"type": "tool", "id": "clock_1:0", "tool_output": {"hour": 9}}, {"type": "document", "id": "doc-2", "document": {"text": "9am"}}]});
+    let thinking = json!({"start": 0, "end": 5, "text": "Check", "type": "THINKING_CONTENT", "content_index": 0,
+        "sources": [{"type": "document", "id": "doc-1"}]});
+    let message = json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "Check the menu."}, {"type": "text", "text": "Café opens at nine."}], "citations": [first, second, thinking]});
     (message, vec![first, second, thinking])
 }
 
-/// Text citations resolve to the characters they quote, each source
-/// becoming a document or a tool output, the same in a whole reply and a
-/// stream; a thinking citation stays in its item only.
 #[test]
 fn citations_resolve_the_same_unary_and_streamed() {
     let (message, citations) = cited_answer();
     let [first, second, thinking] = citations.as_slice() else {
         panic!("three citations");
     };
-    let unary = command_a(&whole(message, "COMPLETE"), crate::wire::Mode::Unary);
+    let unary = command_a(&whole(message, "COMPLETE"), Mode::Unary);
     let streamed = command_a(
         &stream(
             vec![
@@ -783,7 +693,7 @@ fn citations_resolve_the_same_unary_and_streamed() {
             ],
             "COMPLETE",
         ),
-        crate::wire::Mode::Streaming,
+        Mode::Streaming,
     );
     let expected = vec![(
         "Café opens at nine.".to_owned(),
@@ -809,87 +719,69 @@ fn citations_resolve_the_same_unary_and_streamed() {
             panic!("thinking first: {:?}", response.choice);
         };
         assert_eq!(
-            item(&reasoning.native).and_then(|item| item.get("citations").cloned()),
+            item(&reasoning.native).and_then(|i| i.get("citations").cloned()),
             Some(json!([thinking]))
         );
     }
 }
 
-/// A citation whose quoted text is not at its offsets, or that names no
-/// offsets, is dropped from the block's citations and kept in its item.
 #[test]
 fn a_citation_that_does_not_match_its_text_stays_in_the_item() {
     let wrong = citation(0, 3, "doc-1", json!({}));
     let unplaced = json!({"text": "Sky", "sources": [], "type": "TEXT_CONTENT"});
     let response = command_a(
         &whole(
-            json!({"role": "assistant",
-                "content": [{"type": "text", "text": "Sky is green."}],
-                "citations": [wrong, unplaced]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "Sky is green."}], "citations": [wrong, unplaced]}),
             "COMPLETE",
         ),
-        crate::wire::Mode::Unary,
+        Mode::Unary,
     );
     let [AssistantContent::Text(text)] = response.choice.as_slice() else {
         panic!("one text block: {:?}", response.choice);
     };
     assert!(text.citations().is_empty(), "{:?}", text.citations());
     assert_eq!(
-        item(&text.native).map(|item| item.arr("citations").len()),
+        item(&text.native).map(|i| i.arr("citations").len()),
         Some(2)
     );
 }
 
-/// The cost is the billed units at the catalog's Command A prices, not the
-/// larger `tokens` the usage reports, the same on both paths; without
-/// billed units the fold prices the usage.
 #[test]
 fn the_cost_prices_the_billed_units() {
-    // 56 input tokens at $2.50 and 20 output tokens at $10 per million.
     let priced = |input: f64, output: f64| {
         crate::completion::Cost::from_parts(input * 2.5 / 1e6, output * 10.0 / 1e6, 0.0, 0.0)
     };
     let billed = priced(56.0, 20.0);
     let message = json!({"role": "assistant", "content": [{"type": "text", "text": "Hi."}]});
-    let unary = command_a(&whole(message, "COMPLETE"), crate::wire::Mode::Unary);
+    let unary = command_a(&whole(message, "COMPLETE"), Mode::Unary);
     let streamed = command_a(
-        &stream(
-            vec![
-                content_start(0, "text"),
-                content_delta(0, "text", "Hi."),
-                content_end(0),
-            ],
-            "COMPLETE",
-        ),
-        crate::wire::Mode::Streaming,
+        &stream(content_block(0, "text", &["Hi."]), "COMPLETE"),
+        Mode::Streaming,
     );
     for response in [&unary, &streamed] {
-        assert_eq!(response.usage.input_tokens, Some(1706));
-        assert_eq!(response.usage.cost, Some(billed));
+        assert_eq!(
+            (response.usage.input_tokens, response.usage.cost),
+            (Some(1706), Some(billed))
+        );
     }
-
     let tokens_only = json!({"id": "resp_1", "finish_reason": "COMPLETE",
         "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi."}]},
         "usage": {"tokens": {"input_tokens": 100, "output_tokens": 10}}});
-    let response = command_a(&[tokens_only], crate::wire::Mode::Unary);
-    assert_eq!(response.usage.cost, Some(priced(100.0, 10.0)));
+    assert_eq!(
+        command_a(&[tokens_only], Mode::Unary).usage.cost,
+        Some(priced(100.0, 10.0))
+    );
 }
 
-/// A plan-less reply rebuilds no `tool_plan`, as its unary body states
-/// none, so the extras read `None` both ways. The skeleton is Cohere's
-/// recorded `message-start`
-/// (`cohere/native/documents_ground_a_streamed_answer_with_citations.yaml`).
 #[test]
 fn a_streamed_reply_without_a_plan_rebuilds_no_tool_plan() {
     let start = json!({"id": "c1", "type": "message-start", "delta": {"message": {
         "citations": [], "content": [], "role": "assistant", "tool_calls": [], "tool_plan": ""}}});
-    let frames = vec![
-        start,
-        content_start(0, "text"),
-        content_delta(0, "text", "hello"),
-        content_end(0),
+    let mut frames = vec![start];
+    frames.extend(content_block(0, "text", &["hello"]));
+    frames.push(
         json!({"type": "message-end", "delta": {"finish_reason": "COMPLETE", "usage": usage()}}),
-    ];
+    );
     let streamed = rebuilt(&frames);
     assert_eq!(streamed.pointer("/message/tool_plan"), None, "{streamed}");
     let unary = json!({"id": "c1", "finish_reason": "COMPLETE", "usage": usage(),
@@ -908,10 +800,10 @@ fn a_streamed_reply_without_a_plan_rebuilds_no_tool_plan() {
     assert_eq!(extras(&streamed), None);
     assert_eq!(extras(&streamed), extras(&unary));
 
-    let mut seeded = frames.clone();
+    let mut seeded = frames;
     if let Some(plan) = seeded
         .first_mut()
-        .and_then(|start| start.pointer_mut("/delta/message/tool_plan"))
+        .and_then(|s| s.pointer_mut("/delta/message/tool_plan"))
     {
         *plan = json!("I will ");
     }
@@ -922,16 +814,15 @@ fn a_streamed_reply_without_a_plan_rebuilds_no_tool_plan() {
     );
 }
 
-/// Counts whose sum passes `u64::MAX` are an error, without a panic or a
-/// wrapped total.
 #[test]
 fn usage_counts_that_overflow_are_an_error() {
-    let usage = json!({"tokens": {"input_tokens": u64::MAX, "output_tokens": 1}});
-    let failed = usage_of(Some(&usage));
+    let failed = usage_of(Some(
+        &json!({"tokens": {"input_tokens": u64::MAX, "output_tokens": 1}}),
+    ));
     assert!(
         failed
             .as_ref()
-            .is_err_and(|error| error.to_string().contains("overflow")),
+            .is_err_and(|e| e.to_string().contains("overflow")),
         "{failed:?}"
     );
 }

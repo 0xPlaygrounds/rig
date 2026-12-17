@@ -9,7 +9,9 @@ use rig_ecs::prelude::{Author, MessageId};
 use rig_harness::prelude::*;
 
 use super::StickyPromptPlugin;
-use crate::tests::{drawn, keep_drawn, main_pane, press, say, view_app_of, view_app_with};
+use crate::tests::{
+    drawn, keep_drawn, main_pane, press, say, screen_rows, view_app_of, view_app_with,
+};
 use crate::{
     ItemRow, KeyFocus, Placement, ScrollTo, Theme, TranscriptItem, TranscriptPane,
     TranscriptSource, TuiPanel, TuiPlugin, TuiPlugins, TuiTestScreen,
@@ -23,12 +25,20 @@ fn long_reply(prefix: &str, lines: usize) -> Message {
 
 /// The top row drawn on the test screen, trimmed at the right.
 fn top_row(app: &App) -> String {
-    app.world()
-        .resource::<TuiTestScreen>()
-        .rows()
+    screen_rows(app)
         .first()
         .map(|row| row.trim_end().to_owned())
         .unwrap_or_default()
+}
+
+fn scroll_to_message(app: &mut App, id: Option<MessageId>) {
+    let pane = main_pane(app.world());
+    app.world_mut().trigger(ScrollTo {
+        pane,
+        item: id.map(TranscriptItem::Message),
+        row: ItemRow::Top(0),
+    });
+    app.update();
 }
 
 /// The main pane's view on a `width` by `height` screen, with `TuiPlugins`
@@ -72,15 +82,9 @@ fn shows_over_top_row_only_when_user_message_scrolls_off_screen() {
     assert_eq!(cell.map(|c| c.bg), Some(theme.user));
 
     // Scroll back up to the top: the prompt is visible again, so no overlay.
-    let pane = main_pane(app.world());
     let first_id = app.world().get::<Conversation>(agent).and_then(|c| c.id(0));
     assert!(first_id.is_some());
-    app.world_mut().trigger(ScrollTo {
-        pane,
-        item: first_id.map(TranscriptItem::Message),
-        row: ItemRow::Top(0),
-    });
-    app.update();
+    scroll_to_message(&mut app, first_id);
     assert_eq!(top_row(&app), "");
 }
 
@@ -105,13 +109,7 @@ fn switches_between_turns_and_hides_when_prompt_reaches_top() {
 
     // Scroll up until turn 2's prompt is at the top of the screen:
     // its blank separator row and its text row both hide the overlay.
-    let pane = main_pane(app.world());
-    app.world_mut().trigger(ScrollTo {
-        pane,
-        item: second_id.map(TranscriptItem::Message),
-        row: ItemRow::Top(0),
-    });
-    app.update();
+    scroll_to_message(&mut app, second_id);
     assert_eq!(drawn(&app).on_screen().start, second_rows.start);
     assert_eq!(top_row(&app), "");
 
@@ -131,12 +129,7 @@ fn switches_between_turns_and_hides_when_prompt_reaches_top() {
     assert_eq!(top_row(&app), "› first question");
 
     // Scroll all the way back to turn 1's prompt: hidden again.
-    app.world_mut().trigger(ScrollTo {
-        pane,
-        item: first_id.map(TranscriptItem::Message),
-        row: ItemRow::Top(0),
-    });
-    app.update();
+    scroll_to_message(&mut app, first_id);
     assert_eq!(top_row(&app), "");
 }
 
@@ -156,13 +149,7 @@ fn hides_while_multiline_prompt_is_partially_visible_and_collapses_when_off_scre
     assert!(rows.len() >= 4, "{rows:?}");
 
     // Scroll so only the last row of the prompt is still visible on row 0.
-    let pane = main_pane(app.world());
-    app.world_mut().trigger(ScrollTo {
-        pane,
-        item: id.map(TranscriptItem::Message),
-        row: ItemRow::Top(0),
-    });
-    app.update();
+    scroll_to_message(&mut app, id);
     let steps = vec!["shift+down"; rows.len() - 1].join(" ");
     press(&mut app, &steps);
     assert_eq!(drawn(&app).on_screen().start, rows.end - 1);
@@ -256,7 +243,7 @@ fn titled_pane_keeps_its_title_row_and_one_row_pane_skips_overlay() {
     app.world_mut().resource_mut::<KeyFocus>().0 = Some(titled);
     app.update();
 
-    let rows = app.world().resource::<TuiTestScreen>().rows();
+    let rows = screen_rows(&app);
     // Row 0 is the pane title; row 1 is the sticky prompt inside the pane.
     assert_eq!(rows.first().map(|r| r.trim_end()), Some(" helper"));
     assert_eq!(rows.get(1).map(|r| r.trim_end()), Some("› helper task"));

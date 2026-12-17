@@ -3,29 +3,15 @@
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use rig_core::conversation::{Aside, Author, Note};
-use rig_ecs::agent::{Agent, Conversation};
-use rig_ecs::session_log::{SessionLogPlugin, SessionStore};
+use rig_ecs::agent::Conversation;
 use rig_memory::MemoryStore;
 
-/// An app on `store`, after its first frame restored the session.
-fn app(store: &MemoryStore) -> App {
-    let mut app = App::new();
-    app.set_error_handler(bevy_ecs::error::warn)
-        .add_plugins((rig_ecs::AgentPlugin, SessionLogPlugin))
-        .insert_resource(SessionStore::new(store.clone()));
-    app.finish();
-    app.update();
-    app
-}
+use crate::common::{first_agent, session_app as app};
 
 /// The first agent's conversation, mutably.
 fn conversation(app: &mut App) -> Option<Mut<'_, Conversation>> {
-    let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next()?;
-    world.get_mut::<Conversation>(agent)
+    let agent = first_agent(app)?;
+    app.world_mut().get_mut::<Conversation>(agent)
 }
 
 /// The titles of the first agent's notes, in order.

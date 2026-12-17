@@ -1,6 +1,6 @@
 use std::fs;
 
-use rig_harness::harness_protocol::Invocation;
+use rig_harness::harness_protocol::{Home, Invocation};
 use rig_harness::host::launcher::Invoked;
 use rig_harness::pick::{Chosen, Highlighted, Pick, PickPreview, Ticked};
 use rig_harness::rig_ecs::inbox::Recalled;
@@ -8,160 +8,241 @@ use rig_harness::services::RigHome;
 use rig_harness_test_support::scratch_home;
 
 use super::*;
+use crate::test_support::need;
 
 const SESSIONS: &str = "rig_basics::sessions::SessionsPlugin";
 const FORKS: &str = "rig_basics::sessions::forks::ForksPlugin";
+const LATER: &str = "Later, at the next start";
+const KEEP: &str = "Keep editing";
 
 /// Every notice written so far, and why each refused line was.
 #[derive(Resource, Default)]
 struct Told(Vec<String>);
 
-/// An app with `/plugins` and `/reload` in `home`, on a terminal or not,
-/// keeping its notices, and an agent.
-fn app(home: &rig_harness::harness_protocol::Home, terminal: bool) -> (App, Entity) {
-    app_with(home, terminal, crate::reload::ReloadPlugin, |_| {})
+/// A `/plugins` test harness over a scratch home, app, and root agent.
+struct PluginsSession {
+    home: Home,
+    app: App,
+    agent: Entity,
 }
 
-/// [`app`] with `rebuild` in place of the reload plugin, and `add` run on it
-/// before its agent is spawned.
-fn app_with(
-    home: &rig_harness::harness_protocol::Home,
-    terminal: bool,
-    rebuild: impl Plugin,
-    add: impl FnOnce(&mut App),
-) -> (App, Entity) {
-    let mut app = App::new();
-    app.add_plugins((
-        rig_harness::rig_ecs::AgentPlugin,
-        rig_harness::pick::PickPlugin,
-        PluginsPlugin,
-    ))
-    .add_plugins(rebuild)
-    .insert_resource(RigHome(home.clone()))
-    .insert_resource(Invoked {
-        args: Invocation::default(),
-        terminal,
-    })
-    .init_resource::<Told>()
-    .add_systems(
-        Last,
-        |mut notices: MessageReader<Notice>,
-         mut refused: MessageReader<Recalled>,
-         mut told: ResMut<Told>| {
-            told.0
-                .extend(notices.read().map(|notice| notice.text.clone()));
-            told.0
-                .extend(refused.read().filter_map(|line| line.why.clone()));
-        },
-    );
-    add(&mut app);
-    let agent = spawn_root(app.world_mut(), ()).id();
-    (app, agent)
-}
+impl PluginsSession {
+    fn new(name: &str) -> Self {
+        Self::custom(name, None, true, crate::reload::ReloadPlugin, |_| {})
+    }
 
-/// Runs `/plugins` for `agent` and the frame after it.
-fn open(app: &mut App, agent: Entity) {
-    run(app, agent, "plugins");
-}
+    fn with_settings(name: &str, toml: &str) -> Self {
+        Self::custom(name, Some(toml), true, crate::reload::ReloadPlugin, |_| {})
+    }
 
-/// Runs the command `line` for `agent` and the frame after it.
-fn run(app: &mut App, agent: Entity, line: &str) {
-    let world = app.world_mut();
-    world.trigger(RunCommand::new(agent, line.to_owned()));
-    world.flush();
-    app.update();
-}
+    fn custom(
+        name: &str,
+        toml: Option<&str>,
+        terminal: bool,
+        rebuild: impl Plugin,
+        add: impl FnOnce(&mut App),
+    ) -> Self {
+        let home = scratch_home(name);
+        if let Some(toml) = toml {
+            fs::create_dir_all(home.root()).ok();
+            fs::write(home.settings(), toml).ok();
+        }
+        let mut app = App::new();
+        app.add_plugins((
+            rig_harness::rig_ecs::AgentPlugin,
+            rig_harness::pick::PickPlugin,
+            PluginsPlugin,
+        ))
+        .add_plugins(rebuild)
+        .insert_resource(RigHome(home.clone()))
+        .insert_resource(Invoked {
+            args: Invocation::default(),
+            terminal,
+        })
+        .init_resource::<Told>()
+        .add_systems(
+            Last,
+            |mut notices: MessageReader<Notice>,
+             mut refused: MessageReader<Recalled>,
+             mut told: ResMut<Told>| {
+                told.0
+                    .extend(notices.read().map(|notice| notice.text.clone()));
+                told.0
+                    .extend(refused.read().filter_map(|line| line.why.clone()));
+            },
+        );
+        add(&mut app);
+        let agent = spawn_root(app.world_mut(), ()).id();
+        Self { home, app, agent }
+    }
 
-/// The one picker open, if one is.
-fn picker(app: &mut App) -> Option<(Entity, Picker)> {
-    let world = app.world_mut();
-    let mut pickers = world.query::<(Entity, &Picker)>();
-    let open: Vec<(Entity, Picker)> = (pickers.iter(world))
-        .map(|(entity, picker)| (entity, picker.clone()))
-        .collect();
-    match open.as_slice() {
-        [one] => Some(one.clone()),
-        _ => None,
+    fn open(&mut self) {
+        self.run("plugins");
+    }
+
+    fn open_picker(&mut self) -> Option<(Entity, Picker)> {
+        self.open();
+        self.picker()
+    }
+
+    fn choose_shown(&mut self, label: &str) -> Option<Picker> {
+        let (entity, shown) = self.picker()?;
+        self.choose(entity, &shown, label);
+        Some(shown)
+    }
+
+    fn leave(&mut self, list: Entity, choice: &str) -> Option<Picker> {
+        self.cancel(list);
+        self.choose_shown(choice)
+    }
+
+    fn run(&mut self, line: &str) {
+        let world = self.app.world_mut();
+        world.trigger(RunCommand::new(self.agent, line.to_owned()));
+        world.flush();
+        self.app.update();
+    }
+
+    fn picker(&mut self) -> Option<(Entity, Picker)> {
+        let world = self.app.world_mut();
+        let mut pickers = world.query::<(Entity, &Picker)>();
+        let open: Vec<(Entity, Picker)> = pickers
+            .iter(world)
+            .map(|(entity, picker)| (entity, picker.clone()))
+            .collect();
+        match open.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        }
+    }
+
+    fn picker_of(&self, list: Entity) -> Picker {
+        self.app
+            .world()
+            .get::<Picker>(list)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn tick(&mut self, list: Entity, on: &[&str], off: &[&str]) {
+        self.tick_unseen(list, on, off);
+        self.app.update();
+    }
+
+    fn tick_unseen(&mut self, list: Entity, on: &[&str], off: &[&str]) {
+        let Some(shown) = self.app.world().get::<Picker>(list).cloned() else {
+            return;
+        };
+        let ticked = (shown.items.iter().enumerate())
+            .filter(|(_, item)| {
+                on.contains(&item.label.as_str())
+                    || item.checked && !off.contains(&item.label.as_str())
+            })
+            .map(|(index, _)| index)
+            .collect();
+        self.app.world_mut().entity_mut(list).insert(Ticked(ticked));
+    }
+
+    fn pick(&mut self, entity: Entity, chosen: Option<Chosen>) {
+        let world = self.app.world_mut();
+        world.trigger(Pick::person(entity, chosen));
+        world.flush();
+        self.app.update();
+    }
+
+    fn choose(&mut self, entity: Entity, shown: &Picker, label: &str) {
+        self.pick(entity, at(shown, label).map(Chosen::item));
+    }
+
+    fn cancel(&mut self, entity: Entity) {
+        self.pick(entity, None);
+    }
+
+    fn highlight(&mut self, entity: Entity, row: usize) {
+        self.app
+            .world_mut()
+            .entity_mut(entity)
+            .insert(Highlighted(row));
+        self.app.update();
+    }
+
+    fn settings(&self) -> String {
+        fs::read_to_string(self.home.settings()).unwrap_or_default()
+    }
+
+    fn preview(&self, picker: Entity) -> String {
+        match self.app.world().get::<PickPreview>(picker) {
+            Some(PickPreview::Text(text)) => text.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn told(&self) -> &[String] {
+        &self.app.world().resource::<Told>().0
+    }
+
+    fn picked_rows(&mut self) -> Vec<Row> {
+        let world = self.app.world_mut();
+        let mut pickers = world.query::<&PluginsPicker>();
+        pickers
+            .iter(world)
+            .next()
+            .map(|picker| picker.tree.rows(None).cloned().collect())
+            .unwrap_or_default()
     }
 }
 
-/// The position of the item labelled `label` in `picker`.
 fn at(picker: &Picker, label: &str) -> Option<usize> {
     picker.items.iter().position(|item| item.label == label)
 }
 
-/// The detail of the item labelled `label` in `picker`.
 fn detail(picker: &Picker, label: &str) -> String {
-    let item = picker.items.iter().find(|item| item.label == label);
-    item.and_then(|item| item.detail.clone())
+    picker
+        .items
+        .iter()
+        .find(|item| item.label == label)
+        .and_then(|item| item.detail.clone())
         .unwrap_or_default()
 }
 
-/// Ticks the list as the view does, from what is on now: `on` ticked and
-/// `off` unticked, then the frame after it.
-fn tick(app: &mut App, list: Entity, on: &[&str], off: &[&str]) {
-    tick_unseen(app, list, on, off);
-    app.update();
+fn checked(picker: &Picker, label: &str) -> Option<bool> {
+    picker
+        .items
+        .iter()
+        .find(|item| item.label == label)
+        .map(|item| item.checked)
 }
 
-/// [`tick`] without the frame after it.
-fn tick_unseen(app: &mut App, list: Entity, on: &[&str], off: &[&str]) {
-    let Some(shown) = app.world().get::<Picker>(list).cloned() else {
-        return;
-    };
-    let ticked = (shown.items.iter().enumerate())
-        .filter(|(_, item)| {
-            on.contains(&item.label.as_str()) || item.checked && !off.contains(&item.label.as_str())
+fn parent_of(picker: &Picker, label: &str) -> Option<String> {
+    let item = picker.items.iter().find(|item| item.label == label)?;
+    let parent = picker.items.get(item.parent?)?;
+    Some(parent.label.clone())
+}
+
+fn extras_toml(extras: &[(&str, &str)]) -> String {
+    extras
+        .iter()
+        .map(|(krate, plugin)| {
+            format!("[[plugins.extra]]\ncrate = \"{krate}\"\npath = \"{krate}\"\nplugin = \"{plugin}\"\n")
         })
-        .map(|(index, _)| index)
-        .collect();
-    app.world_mut().entity_mut(list).insert(Ticked(ticked));
+        .collect()
 }
 
-/// Closes or answers `entity` as a person, then the frame after it.
-fn pick(app: &mut App, entity: Entity, chosen: Option<Chosen>) {
-    let world = app.world_mut();
-    world.trigger(Pick::person(entity, chosen));
-    world.flush();
-    app.update();
-}
-
-/// The settings file's text, empty when it is missing.
-fn settings(home: &rig_harness::harness_protocol::Home) -> String {
-    fs::read_to_string(home.settings()).unwrap_or_default()
-}
-
-/// The text of the preview on `picker`.
-fn preview(app: &App, picker: Entity) -> String {
-    match app.world().get::<PickPreview>(picker) {
-        Some(PickPreview::Text(text)) => text.clone(),
-        _ => String::new(),
-    }
+fn default_on_plugins() -> Vec<&'static str> {
+    BUILT_IN
+        .iter()
+        .filter(|built_in| built_in.on && built_in.available())
+        .map(|built_in| built_in.plugin)
+        .collect()
 }
 
 #[test]
 fn plugins_opens_from_settings_with_short_names_and_a_preview_from_the_start() {
-    let home = scratch_home("plugins-opens");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(
-        home.settings(),
+    let mut s = PluginsSession::with_settings(
+        "plugins-opens",
         "[plugins]\ndisable = [\"rig_basics::welcome::WelcomePlugin\"]\n",
-    )
-    .ok();
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-
-    let world = app.world_mut();
-    let pickers: Vec<(Entity, Picker)> = world
-        .query::<(Entity, &Picker)>()
-        .iter(world)
-        .map(|(entity, picker)| (entity, picker.clone()))
-        .collect();
-    let told = &app.world().resource::<Told>().0;
-    assert_eq!(pickers.len(), 1, "{told:?}");
-    let Some((picker, shown)) = pickers.first() else {
-        return;
-    };
+    );
+    let (picker, shown) = need!(s.open_picker(), "{:?}", s.told());
     let labels: Vec<&str> = shown.items.iter().map(|item| item.label.as_str()).collect();
     assert!(labels.contains(&"Terminal view"), "{labels:?}");
     assert!(
@@ -169,9 +250,7 @@ fn plugins_opens_from_settings_with_short_names_and_a_preview_from_the_start() {
         "{labels:?}"
     );
 
-    let first = preview(&app, *picker);
-    // The first row is the crate of rig's first plugin, which the preview
-    // names with the plugins it holds.
+    let first = s.preview(picker);
     let first_plugin = BUILT_IN.first();
     let first_path = first_plugin.map_or("-", |built_in| built_in.plugin);
     let first_name = first_plugin.map_or("-", |built_in| built_in.name);
@@ -188,18 +267,14 @@ fn plugins_opens_from_settings_with_short_names_and_a_preview_from_the_start() {
         "typing the type path finds it: {more:?}"
     );
 
-    let welcome = labels.iter().position(|label| *label == "Welcome");
-    assert!(welcome.is_some(), "{labels:?}");
-    let Some(welcome) = welcome else {
-        return;
-    };
-    let checked = shown.items.get(welcome).map(|item| item.checked);
-    assert_eq!(checked, Some(false), "off in settings, unticked");
-    app.world_mut()
-        .entity_mut(*picker)
-        .insert(Highlighted(welcome));
-    app.update();
-    let text = preview(&app, *picker);
+    let welcome = need!(at(&shown, "Welcome"), "{labels:?}");
+    assert_eq!(
+        shown.items.get(welcome).map(|item| item.checked),
+        Some(false),
+        "off in settings, unticked"
+    );
+    s.highlight(picker, welcome);
+    let text = s.preview(picker);
     assert!(
         text.contains("rig_basics::welcome::WelcomePlugin")
             && text.contains("The welcome at the top of the transcript")
@@ -209,53 +284,41 @@ fn plugins_opens_from_settings_with_short_names_and_a_preview_from_the_start() {
     );
 
     // A filter that leaves no row leaves no plugin in the preview.
-    app.world_mut().entity_mut(*picker).remove::<Highlighted>();
-    app.update();
-    assert_eq!(preview(&app, *picker), NONE_HIGHLIGHTED);
-    app.world_mut()
-        .entity_mut(*picker)
-        .insert(Highlighted(welcome));
-    app.update();
-    assert_eq!(preview(&app, *picker), text);
-}
-
-/// The rows of the one `/plugins` picker in `app`.
-fn picked_rows(app: &mut App) -> Vec<Row> {
-    let world = app.world_mut();
-    let mut pickers = world.query::<&PluginsPicker>();
-    let rows = pickers
-        .iter(world)
-        .next()
-        .map(|picker| picker.tree.rows(None).cloned().collect());
-    rows.unwrap_or_default()
+    s.app.world_mut().entity_mut(picker).remove::<Highlighted>();
+    s.app.update();
+    assert_eq!(s.preview(picker), NONE_HIGHLIGHTED);
+    s.highlight(picker, welcome);
+    assert_eq!(s.preview(picker), text);
 }
 
 #[test]
 fn a_row_says_what_waits_for_the_next_reload_and_what_an_essential_takes_away() {
-    let home = scratch_home("plugins-states");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(
-        home.settings(),
-        "[plugins]\ndisable = [\"rig_basics::welcome::WelcomePlugin\"]\n\
-         enable = [\"rig_basics::budget::BudgetPlugin\"]\n\
-         [[plugins.extra]]\ncrate = \"viz\"\npath = \"viz\"\nplugin = \"viz::Charts\"\n\
-         [[plugins.extra]]\ncrate = \"viz\"\npath = \"viz\"\nplugin = \"viz::Tables\"\n\
-         [[plugins.extra]]\ncrate = \"viz\"\npath = \"viz\"\nplugin = \"viz::charts::Plugin\"\n\
-         [[plugins.extra]]\ncrate = \"viz\"\npath = \"viz\"\nplugin = \"viz::tables::Plugin\"\n",
-    )
-    .ok();
-    let (mut app, agent) = app(&home, true);
+    let mut s = PluginsSession::with_settings(
+        "plugins-states",
+        &format!(
+            "[plugins]\ndisable = [\"rig_basics::welcome::WelcomePlugin\"]\n\
+             enable = [\"rig_basics::budget::BudgetPlugin\"]\n{}",
+            extras_toml(&[
+                ("viz", "viz::Charts"),
+                ("viz", "viz::Tables"),
+                ("viz", "viz::charts::Plugin"),
+                ("viz", "viz::tables::Plugin"),
+            ])
+        ),
+    );
     // This build runs the terminal view and the welcome, which settings.toml
     // now turns off.
     for plugin in ["rig_tui::TuiPlugin", "rig_basics::welcome::WelcomePlugin"] {
-        let source = PluginSource {
-            package: String::new(),
-            source: String::new(),
-        };
-        app.world_mut().spawn((Name::new(plugin), source));
+        s.app.world_mut().spawn((
+            Name::new(plugin),
+            PluginSource {
+                package: String::new(),
+                source: String::new(),
+            },
+        ));
     }
-    open(&mut app, agent);
-    let rows = picked_rows(&mut app);
+    s.open();
+    let rows = s.picked_rows();
     let row = |plugin: &str| rows.iter().find(|row| row.plugin == plugin);
     let shown = |plugin: &str| row(plugin).map(|row| (row.name.as_str(), row.state.as_str()));
 
@@ -277,7 +340,6 @@ fn a_row_says_what_waits_for_the_next_reload_and_what_an_essential_takes_away() 
         "{}",
         about("rig_tui::TuiPlugin")
     );
-    // Two extras of one crate are told apart.
     assert_eq!(
         shown("viz::Charts").map(|(name, _)| name),
         Some("viz Charts")
@@ -286,7 +348,6 @@ fn a_row_says_what_waits_for_the_next_reload_and_what_an_essential_takes_away() 
         shown("viz::Tables").map(|(name, _)| name),
         Some("viz Tables")
     );
-    // Two of one crate with one type name are named by their type paths.
     assert_eq!(
         shown("viz::charts::Plugin").map(|(name, _)| name),
         Some("viz::charts::Plugin")
@@ -299,52 +360,41 @@ fn a_row_says_what_waits_for_the_next_reload_and_what_an_essential_takes_away() 
 
 #[test]
 fn an_unreadable_settings_file_is_named_with_what_to_do() {
-    let home = scratch_home("plugins-unreadable");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(
-        home.settings(),
+    let mut s = PluginsSession::with_settings(
+        "plugins-unreadable",
         "[plugins]\nenable = [\"nope::NopePlugin\"]\n",
-    )
-    .ok();
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
+    );
+    s.open();
 
-    let world = app.world_mut();
-    let pickers = world.query::<&Picker>().iter(world).count();
-    assert_eq!(pickers, 0);
-    let told = &app.world().resource::<Told>().0;
-    let settings = home.settings().display().to_string();
+    assert!(s.picker().is_none());
+    let settings = s.home.settings().display().to_string();
     assert!(
-        told.iter().any(|text| text.contains(&settings)
+        s.told().iter().any(|text| text.contains(&settings)
             && text.contains("nope::NopePlugin")
             && text.contains("rig plugin disable")),
-        "{told:?}"
+        "{:?}",
+        s.told()
     );
 }
 
 #[test]
 fn settings_that_are_not_toml_are_named_without_a_command_that_cannot_read_them() {
-    let home = scratch_home("plugins-not-toml");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(home.settings(), "[plugins\n").ok();
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
+    let mut s = PluginsSession::with_settings("plugins-not-toml", "[plugins\n");
+    s.open();
 
-    let told = &app.world().resource::<Told>().0;
-    let settings = home.settings().display().to_string();
+    let settings = s.home.settings().display().to_string();
     assert!(
-        told.iter().any(|text| text.contains(&settings)
+        s.told().iter().any(|text| text.contains(&settings)
             && text.contains("not TOML")
             && text.contains("Edit the file")
             && !text.contains("rig plugin disable")),
-        "{told:?}"
+        "{:?}",
+        s.told()
     );
 }
 
 #[test]
 fn every_row_has_a_name_of_its_own() {
-    let home = scratch_home("plugins-names");
-    fs::create_dir_all(home.root()).ok();
     let extras = [
         ("Welcome", "welcome::Plugin"),
         ("viz", "viz::charts::Plugin"),
@@ -355,21 +405,10 @@ fn every_row_has_a_name_of_its_own() {
         ("Model", "model::picker2"),
         ("picker", "x::picker"),
     ];
-    let tables: String = (extras.iter())
-        .map(|(krate, plugin)| {
-            format!("[[plugins.extra]]\ncrate = \"{krate}\"\npath = \"{krate}\"\nplugin = \"{plugin}\"\n")
-        })
-        .collect();
-    fs::write(home.settings(), tables).ok();
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-    let rows = picked_rows(&mut app);
-    assert_eq!(
-        rows.len(),
-        BUILT_IN.len() + extras.len(),
-        "{:?}",
-        app.world().resource::<Told>().0
-    );
+    let mut s = PluginsSession::with_settings("plugins-names", &extras_toml(&extras));
+    s.open();
+    let rows = s.picked_rows();
+    assert_eq!(rows.len(), BUILT_IN.len() + extras.len(), "{:?}", s.told());
     let mut names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
     names.sort_unstable();
     let before = names.len();
@@ -379,21 +418,11 @@ fn every_row_has_a_name_of_its_own() {
 
 #[test]
 fn enter_ticks_and_the_list_marks_and_counts_changes_against_the_settings() {
-    let home = scratch_home("plugins-ticks");
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(
-        found.is_some(),
-        "no picker: {:?}",
-        app.world().resource::<Told>().0
-    );
-    let Some((list, _)) = found else {
-        return;
-    };
+    let mut s = PluginsSession::new("plugins-ticks");
+    let (list, _) = need!(s.open_picker(), "no picker: {:?}", s.told());
     #[cfg(feature = "tui")]
     {
-        let keys = app.world().get::<rig_tui::ChoiceKeys>(list);
+        let keys = s.app.world().get::<rig_tui::ChoiceKeys>(list);
         let enter = (keys.iter().flat_map(|keys| keys.0.iter())).any(|(code, action)| {
             *code == rig_tui::crossterm::event::KeyCode::Enter
                 && *action == rig_tui::ChoiceAction::Tick
@@ -401,57 +430,41 @@ fn enter_ticks_and_the_list_marks_and_counts_changes_against_the_settings() {
         assert!(enter, "Enter ticks in /plugins: {keys:?}");
     }
 
-    tick(&mut app, list, &["Budget"], &["Welcome"]);
-    let shown = app.world().get::<Picker>(list).cloned().unwrap_or_default();
+    s.tick(list, &["Budget"], &["Welcome"]);
+    let shown = s.picker_of(list);
     assert!(detail(&shown, "Welcome").contains("- off"), "{shown:#?}");
     assert!(detail(&shown, "Budget").contains("+ on"), "{shown:#?}");
     assert!(shown.body.contains("2 changes"), "{}", shown.body);
     assert!(shown.body.contains("Enter ticks"), "{}", shown.body);
-    assert_eq!(settings(&home), "", "ticking writes nothing");
+    assert_eq!(s.settings(), "", "ticking writes nothing");
 
     // Back as it was: no change is counted.
-    tick(&mut app, list, &["Welcome"], &["Budget"]);
-    let shown = app.world().get::<Picker>(list).cloned().unwrap_or_default();
+    s.tick(list, &["Welcome"], &["Budget"]);
+    let shown = s.picker_of(list);
     assert!(!detail(&shown, "Welcome").contains("off"), "{shown:#?}");
     assert!(!shown.body.contains("change"), "{}", shown.body);
 }
 
 #[test]
 fn esc_with_no_change_closes_and_asks_nothing() {
-    let home = scratch_home("plugins-esc-unchanged");
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no picker");
-    let Some((list, _)) = found else {
-        return;
-    };
-    tick(&mut app, list, &[], &[]);
-    pick(&mut app, list, None);
+    let mut s = PluginsSession::new("plugins-esc-unchanged");
+    let (list, _) = need!(s.open_picker(), "no picker");
+    s.tick(list, &[], &[]);
+    s.cancel(list);
 
-    assert!(picker(&mut app).is_none());
-    assert_eq!(settings(&home), "");
-    assert_eq!(app.world().resource::<Told>().0, Vec::<String>::new());
+    assert!(s.picker().is_none());
+    assert_eq!(s.settings(), "");
+    assert_eq!(s.told(), Vec::<String>::new());
 }
 
 #[test]
 fn esc_with_changes_asks_to_reload_now_or_later_naming_them() {
-    let home = scratch_home("plugins-esc-changed");
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no picker");
-    let Some((list, _)) = found else {
-        return;
-    };
-    tick(&mut app, list, &["Budget"], &["Welcome", "Plugins picker"]);
-    pick(&mut app, list, None);
+    let mut s = PluginsSession::new("plugins-esc-changed");
+    let (list, _) = need!(s.open_picker(), "no picker");
+    s.tick(list, &["Budget"], &["Welcome", "Plugins picker"]);
+    s.cancel(list);
 
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no question");
-    let Some((question, asked)) = found else {
-        return;
-    };
+    let (question, asked) = need!(s.picker(), "no question");
     let labels: Vec<&str> = asked.items.iter().map(|item| item.label.as_str()).collect();
     assert!(
         asked.body.contains("Turn on: Budget")
@@ -462,54 +475,31 @@ fn esc_with_changes_asks_to_reload_now_or_later_naming_them() {
         asked.body
     );
     // Without the launcher a reload cannot run, so it is not offered.
-    assert_eq!(
-        labels,
-        [
-            "Later, at the next start",
-            "Keep editing",
-            "Leave without writing"
-        ]
-    );
+    assert_eq!(labels, [LATER, KEEP, "Leave without writing"]);
     assert!(asked.body.contains("`rig`"), "{}", asked.body);
-    assert_eq!(settings(&home), "", "asking writes nothing");
+    assert_eq!(s.settings(), "", "asking writes nothing");
 
     // Keep editing: the list again, with the ticks kept.
-    let keep = at(&asked, "Keep editing");
-    pick(&mut app, question, keep.map(Chosen::item));
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no list");
-    let Some((list, again)) = found else {
-        return;
-    };
-    let checked = |label: &str| {
-        (again.items.iter().find(|item| item.label == label)).map(|item| item.checked)
-    };
-    assert_eq!(checked("Budget"), Some(true));
-    assert_eq!(checked("Welcome"), Some(false));
+    s.choose(question, &asked, KEEP);
+    let (list, again) = need!(s.picker(), "no list");
+    assert_eq!(checked(&again, "Budget"), Some(true));
+    assert_eq!(checked(&again, "Welcome"), Some(false));
     assert!(detail(&again, "Welcome").contains("- off"), "{again:#?}");
-    assert_eq!(settings(&home), "");
+    assert_eq!(s.settings(), "");
 
     // Esc asks again; Later writes the changes and does not reload.
-    tick(&mut app, list, &[], &["Plugins picker"]);
-    let ticked = app.world().get::<Ticked>(list).cloned();
-    assert!(ticked.is_some());
-    pick(&mut app, list, None);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no question");
-    let Some((question, asked)) = found else {
-        return;
-    };
-    let later = at(&asked, "Later, at the next start");
-    pick(&mut app, question, later.map(Chosen::item));
-    assert!(picker(&mut app).is_none());
-    let written = settings(&home);
+    s.tick(list, &[], &["Plugins picker"]);
+    assert!(s.app.world().get::<Ticked>(list).is_some());
+    need!(s.leave(list, LATER), "no question");
+    assert!(s.picker().is_none());
+    let written = s.settings();
     assert!(
         written.contains("rig_basics::budget::BudgetPlugin")
             && written.contains("rig_basics::welcome::WelcomePlugin")
             && written.contains("rig_basics::reload::plugins::PluginsPlugin"),
         "{written}"
     );
-    let chosen = config::chosen(&home).unwrap_or_default();
+    let chosen = config::chosen(&s.home).unwrap_or_default();
     assert!(
         chosen
             .on
@@ -522,123 +512,91 @@ fn esc_with_changes_asks_to_reload_now_or_later_naming_them() {
             .iter()
             .any(|on| on == "rig_basics::welcome::WelcomePlugin")
     );
-    assert_eq!(*app.world().resource::<ReloadStatus>(), ReloadStatus::Idle);
+    assert_eq!(
+        *s.app.world().resource::<ReloadStatus>(),
+        ReloadStatus::Idle
+    );
 }
 
 #[test]
 fn plugins_defaults_asks_to_go_back_to_rigs_defaults() {
-    let home = scratch_home("plugins-defaults");
-    fs::create_dir_all(home.root()).ok();
-    let changed = "[plugins]\ndisable = [\"rig_basics::welcome::WelcomePlugin\"]\n\
-                   enable = [\"rig_basics::budget::BudgetPlugin\"]\n";
-    fs::write(home.settings(), changed).ok();
-    let (mut app, agent) = app(&home, true);
-    run(&mut app, agent, "plugins defaults");
-
-    let found = picker(&mut app);
-    assert!(
-        found.is_some(),
-        "no question: {:?}",
-        app.world().resource::<Told>().0
+    let mut s = PluginsSession::with_settings(
+        "plugins-defaults",
+        "[plugins]\ndisable = [\"rig_basics::welcome::WelcomePlugin\"]\n\
+         enable = [\"rig_basics::budget::BudgetPlugin\"]\n",
     );
-    let Some((question, asked)) = found else {
-        return;
-    };
+    s.run("plugins defaults");
+    let asked = need!(s.choose_shown(LATER), "no question: {:?}", s.told());
     assert!(
         asked.body.contains("Turn on: Welcome") && asked.body.contains("Turn off: Budget"),
         "{}",
         asked.body
     );
-    let later = at(&asked, "Later, at the next start");
-    pick(&mut app, question, later.map(Chosen::item));
-    let back = config::chosen(&home).unwrap_or_default();
-    let defaults: Vec<&str> = (BUILT_IN.iter())
-        .filter(|built_in| built_in.on && built_in.available())
-        .map(|built_in| built_in.plugin)
-        .collect();
-    assert_eq!(back.on, defaults);
+    assert_eq!(
+        config::chosen(&s.home).unwrap_or_default().on,
+        default_on_plugins()
+    );
 
     // At the defaults already, it says so and asks nothing.
-    run(&mut app, agent, "plugins defaults");
-    assert!(picker(&mut app).is_none());
-    let told = &app.world().resource::<Told>().0;
+    s.run("plugins defaults");
+    assert!(s.picker().is_none());
     assert!(
-        told.iter().any(|text| text.contains("defaults")),
-        "{told:?}"
+        s.told().iter().any(|text| text.contains("defaults")),
+        "{:?}",
+        s.told()
     );
 }
 
 #[test]
 fn the_question_says_why_it_cannot_reload_and_esc_goes_back_to_the_list() {
-    let home = scratch_home("plugins-no-reload");
     // `/update` keeps the rebuild machinery, but no `/reload` to run.
-    let (mut app, agent) = app_with(&home, true, crate::reload::update::UpdatePlugin, |_| {});
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no list");
-    let Some((list, _)) = found else {
-        return;
-    };
-    tick(&mut app, list, &["Budget"], &[]);
-    pick(&mut app, list, None);
-    let asked = picker(&mut app);
-    assert!(asked.is_some(), "no question");
-    let Some((question, shown)) = asked else {
-        return;
-    };
+    let mut s = PluginsSession::custom(
+        "plugins-no-reload",
+        None,
+        true,
+        crate::reload::update::UpdatePlugin,
+        |_| {},
+    );
+    let (list, _) = need!(s.open_picker(), "no list");
+    s.tick(list, &["Budget"], &[]);
+    s.cancel(list);
+    let (question, shown) = need!(s.picker(), "no question");
     assert!(shown.body.contains("Reload plugin"), "{}", shown.body);
 
     // Esc with a filter typed that matches no answer, so nothing is
     // highlighted: back to the list with the ticks, nothing written.
-    pick(&mut app, question, None);
-    let again = picker(&mut app);
-    assert_eq!(
-        again.as_ref().map(|(_, shown)| shown.title.as_str()),
-        Some("Plugins")
-    );
-    let ticked = (again.iter().flat_map(|(_, shown)| shown.items.iter()))
-        .find(|item| item.label == "Budget")
-        .map(|item| item.checked);
-    assert_eq!(ticked, Some(true));
-    assert_eq!(settings(&home), "");
+    s.cancel(question);
+    let (list, again) = need!(s.picker(), "no reopened list");
+    assert_eq!(again.title, "Plugins");
+    assert_eq!(checked(&again, "Budget"), Some(true));
+    assert_eq!(s.settings(), "");
 
     // Later says when the changes apply, naming no /reload that cannot run.
-    let Some((list, _)) = again else {
-        return;
-    };
-    // The reopened list keeps Budget ticked.
-    tick(&mut app, list, &[], &[]);
-    pick(&mut app, list, None);
-    let Some((question, shown)) = picker(&mut app) else {
-        return;
-    };
-    let later = at(&shown, "Later, at the next start");
-    pick(&mut app, question, later.map(Chosen::item));
-    let told = &app.world().resource::<Told>().0;
-    let said = told.iter().find(|text| text.contains("turned on Budget"));
+    s.tick(list, &[], &[]);
+    need!(s.leave(list, LATER), "no question");
+    let said = s
+        .told()
+        .iter()
+        .find(|text| text.contains("turned on Budget"));
     assert!(
         said.is_some_and(|text| text.contains("starts again") && !text.contains("/reload")),
-        "{told:?}"
+        "{:?}",
+        s.told()
     );
 }
 
 #[test]
 fn a_plugin_of_an_off_branch_keeps_its_own_tick_and_says_its_branch_is_off() {
-    let home = scratch_home("plugins-branch-off");
-    fs::create_dir_all(home.root()).ok();
-    let off = "[plugins]\noff = [\"rig-basics/sessions\"]\n";
-    fs::write(home.settings(), off).ok();
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "{:?}", app.world().resource::<Told>().0);
-    let Some((list, shown)) = found else {
-        return;
-    };
-    let checked = |label: &str| {
-        (shown.items.iter().find(|item| item.label == label)).map(|item| item.checked)
-    };
-    assert_eq!(checked("Sessions"), Some(true), "its own choice is on");
+    let mut s = PluginsSession::with_settings(
+        "plugins-branch-off",
+        "[plugins]\noff = [\"rig-basics/sessions\"]\n",
+    );
+    let (list, shown) = need!(s.open_picker(), "{:?}", s.told());
+    assert_eq!(
+        checked(&shown, "Sessions"),
+        Some(true),
+        "its own choice is on"
+    );
     assert!(
         detail(&shown, "Sessions").starts_with("off with its branch"),
         "{shown:#?}"
@@ -646,120 +604,63 @@ fn a_plugin_of_an_off_branch_keeps_its_own_tick_and_says_its_branch_is_off() {
     assert!(detail(&shown, "Skills").starts_with("on"));
 
     // Enter changes only that plugin's own choice; the branch stays off.
-    tick(&mut app, list, &["Forks and rewind"], &[]);
-    pick(&mut app, list, None);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no question");
-    let Some((question, asked)) = found else {
-        return;
-    };
-    let later = at(&asked, "Later, at the next start");
-    pick(&mut app, question, later.map(Chosen::item));
-    let chosen = config::chosen(&home).unwrap_or_default();
+    s.tick(list, &["Forks and rewind"], &[]);
+    need!(s.leave(list, LATER), "no question");
+    let chosen = config::chosen(&s.home).unwrap_or_default();
     assert_eq!(chosen.off, ["rig-basics/sessions"]);
-    assert!((chosen.own.iter()).any(|plugin| plugin == "rig_basics::sessions::forks::ForksPlugin"));
-    assert!((chosen.own.iter()).any(|plugin| plugin == "rig_basics::sessions::SessionsPlugin"));
+    assert!(chosen.own.iter().any(|plugin| plugin == FORKS));
+    assert!(chosen.own.iter().any(|plugin| plugin == SESSIONS));
 }
 
 #[test]
 fn plugins_defaults_turns_off_branches_back_on() {
-    let home = scratch_home("plugins-defaults-branch");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(
-        home.settings(),
+    let mut s = PluginsSession::with_settings(
+        "plugins-defaults-branch",
         "[plugins]\noff = [\"rig-basics/sessions\"]\n",
-    )
-    .ok();
-    let (mut app, agent) = app(&home, true);
-    run(&mut app, agent, "plugins defaults");
-    let found = picker(&mut app);
-    assert!(found.is_some(), "{:?}", app.world().resource::<Told>().0);
-    let Some((question, asked)) = found else {
-        return;
-    };
+    );
+    s.run("plugins defaults");
+    let asked = need!(s.choose_shown(LATER), "{:?}", s.told());
     assert!(asked.body.contains("rig-basics/sessions"), "{}", asked.body);
-    let later = at(&asked, "Later, at the next start");
-    pick(&mut app, question, later.map(Chosen::item));
-    let back = config::chosen(&home).unwrap_or_default();
-    assert!(back.off.is_empty(), "{}", settings(&home));
-    let defaults: Vec<&str> = (BUILT_IN.iter())
-        .filter(|built_in| built_in.on && built_in.available())
-        .map(|built_in| built_in.plugin)
-        .collect();
-    assert_eq!(back.on, defaults);
+    let back = config::chosen(&s.home).unwrap_or_default();
+    assert!(back.off.is_empty(), "{}", s.settings());
+    assert_eq!(back.on, default_on_plugins());
 }
 
 #[test]
 fn keep_editing_keeps_the_branches_plugins_defaults_turns_back_on() {
-    let home = scratch_home("plugins-defaults-edit");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(
-        home.settings(),
+    let mut s = PluginsSession::with_settings(
+        "plugins-defaults-edit",
         "[plugins]\noff = [\"rig-basics/sessions\"]\n",
-    )
-    .ok();
-    let (mut app, agent) = app(&home, true);
-    run(&mut app, agent, "plugins defaults");
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no question");
-    let Some((question, asked)) = found else {
-        return;
-    };
-    pick(
-        &mut app,
-        question,
-        at(&asked, "Keep editing").map(Chosen::item),
     );
-    let found = picker(&mut app);
-    assert_eq!(
-        found.as_ref().map(|(_, shown)| shown.title.as_str()),
-        Some("Plugins")
-    );
-    let Some((list, _)) = found else {
-        return;
-    };
-    tick(&mut app, list, &["Budget"], &[]);
-    pick(&mut app, list, None);
-    let found = picker(&mut app);
+    s.run("plugins defaults");
+    need!(s.choose_shown(KEEP), "no question");
+    let (list, shown) = need!(s.picker(), "no list");
+    assert_eq!(shown.title, "Plugins");
+    s.tick(list, &["Budget"], &[]);
+    let asked = need!(s.leave(list, LATER), "no question");
+    assert!(asked.body.contains("rig-basics/sessions"), "{}", asked.body);
+    let back = config::chosen(&s.home).unwrap_or_default();
+    assert!(back.off.is_empty(), "{}", s.settings());
     assert!(
-        found
-            .as_ref()
-            .is_some_and(|(_, asked)| asked.body.contains("rig-basics/sessions")),
-        "{found:?}"
-    );
-    let Some((question, asked)) = found else {
-        return;
-    };
-    let later = at(&asked, "Later, at the next start");
-    pick(&mut app, question, later.map(Chosen::item));
-    let back = config::chosen(&home).unwrap_or_default();
-    assert!(back.off.is_empty(), "{}", settings(&home));
-    assert!(
-        (back.on.iter()).any(|plugin| plugin == "rig_basics::budget::BudgetPlugin"),
+        back.on
+            .iter()
+            .any(|plugin| plugin == "rig_basics::budget::BudgetPlugin"),
         "{}",
-        settings(&home)
+        s.settings()
     );
 }
 
 #[test]
 fn extras_are_in_the_trees_order_by_crate_then_area() {
-    let home = scratch_home("plugins-extras-tree");
-    fs::create_dir_all(home.root()).ok();
     let extras = [
         ("a", "a::sessions::One"),
         ("b", "b::B"),
         ("a", "a::tools::Two"),
         ("a", "a::sessions::Three"),
     ];
-    let tables: String = (extras.iter())
-        .map(|(krate, plugin)| {
-            format!("[[plugins.extra]]\ncrate = \"{krate}\"\npath = \"{krate}\"\nplugin = \"{plugin}\"\n")
-        })
-        .collect();
-    fs::write(home.settings(), tables).ok();
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-    let rows = picked_rows(&mut app);
+    let mut s = PluginsSession::with_settings("plugins-extras-tree", &extras_toml(&extras));
+    s.open();
+    let rows = s.picked_rows();
     let order: Vec<&str> = (rows.iter().skip(BUILT_IN.len()))
         .map(|row| row.plugin.as_str())
         .collect();
@@ -774,7 +675,7 @@ fn extras_are_in_the_trees_order_by_crate_then_area() {
     );
     // The subtree must stop at its next sibling, including a singleton
     // whose area heading was omitted. Compare to the settings predicate.
-    let world = app.world_mut();
+    let world = s.app.world_mut();
     let mut lists = world.query::<&PluginsPicker>();
     for list in lists.iter(world) {
         for (at, (node, _)) in list.tree.nodes.iter().enumerate() {
@@ -790,129 +691,84 @@ fn extras_are_in_the_trees_order_by_crate_then_area() {
 
 #[test]
 fn a_row_off_by_its_own_choice_too_says_its_branch_keeps_it_off() {
-    let home = scratch_home("plugins-branch-own-off");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(
-        home.settings(),
-        "[plugins]\noff = [\"rig-basics/sessions\"]\n\
-         disable = [\"rig_basics::sessions::forks::ForksPlugin\"]\n",
-    )
-    .ok();
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no list");
-    let Some((list, shown)) = found else {
-        return;
-    };
+    let mut s = PluginsSession::with_settings(
+        "plugins-branch-own-off",
+        &format!("[plugins]\noff = [\"rig-basics/sessions\"]\ndisable = [\"{FORKS}\"]\n"),
+    );
+    let (list, shown) = need!(s.open_picker(), "no list");
     let stays = "stays off with its branch rig-basics/sessions";
     assert!(
         detail(&shown, "Forks and rewind").contains("off with its branch rig-basics/sessions"),
         "{}",
         detail(&shown, "Forks and rewind")
     );
-    tick(&mut app, list, &["Forks and rewind"], &[]);
-    pick(&mut app, list, None);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no question");
-    let Some((question, asked)) = found else {
-        return;
-    };
+    s.tick(list, &["Forks and rewind"], &[]);
+    s.cancel(list);
+    let (question, asked) = need!(s.picker(), "no question");
     assert!(asked.body.contains(stays), "{}", asked.body);
-    let later = at(&asked, "Later, at the next start");
-    pick(&mut app, question, later.map(Chosen::item));
-    let told = &app.world().resource::<Told>().0;
+    s.choose(question, &asked, LATER);
     assert!(
-        told.iter()
+        s.told()
+            .iter()
             .any(|text| text.contains("turned on") && text.contains(stays)),
-        "{told:?}"
+        "{:?}",
+        s.told()
     );
 }
 
 #[test]
 fn plugins_defaults_can_be_left_without_writing_after_keep_editing() {
-    let home = scratch_home("plugins-defaults-leave");
-    fs::create_dir_all(home.root()).ok();
     let before = "[plugins]\noff = [\"rig-basics/sessions\"]\n";
-    fs::write(home.settings(), before).ok();
-    let (mut app, agent) = app(&home, true);
-    run(&mut app, agent, "plugins defaults");
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no question");
-    let Some((question, asked)) = found else {
-        return;
-    };
-    let keep = at(&asked, "Keep editing");
-    pick(&mut app, question, keep.map(Chosen::item));
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no list");
-    let Some((list, _)) = found else {
-        return;
-    };
+    let mut s = PluginsSession::with_settings("plugins-defaults-leave", before);
+    s.run("plugins defaults");
+    let (question, asked) = need!(s.picker(), "no question");
+    s.choose(question, &asked, KEEP);
+    let (list, _) = need!(s.picker(), "no list");
     // Esc with nothing ticked differently, as a terminal reports it.
-    tick(&mut app, list, &[], &[]);
-    pick(&mut app, list, None);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no question");
-    let Some((question, asked)) = found else {
-        return;
-    };
-    let leave = at(&asked, "Leave without writing");
-    assert!(leave.is_some(), "{asked:#?}");
-    pick(&mut app, question, leave.map(Chosen::item));
-    assert!(picker(&mut app).is_none());
-    assert_eq!(settings(&home), before);
+    s.tick(list, &[], &[]);
+    s.cancel(list);
+    let (question, asked) = need!(s.picker(), "no question");
+    let leave = need!(at(&asked, "Leave without writing"), "{asked:#?}");
+    s.pick(question, Some(Chosen::item(leave)));
+    assert!(s.picker().is_none());
+    assert_eq!(s.settings(), before);
 }
 
 #[test]
 fn plugins_defaults_says_no_plugin_stays_off_under_a_branch_it_turns_back_on() {
-    let home = scratch_home("plugins-defaults-own-off");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(
-        home.settings(),
-        "[plugins]\noff = [\"rig-basics/sessions\"]\n\
-         disable = [\"rig_basics::sessions::SessionsPlugin\"]\n",
-    )
-    .ok();
-    let (mut app, agent) = app(&home, true);
-    run(&mut app, agent, "plugins defaults");
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no question");
-    let Some((question, asked)) = found else {
-        return;
-    };
+    let mut s = PluginsSession::with_settings(
+        "plugins-defaults-own-off",
+        &format!("[plugins]\noff = [\"rig-basics/sessions\"]\ndisable = [\"{SESSIONS}\"]\n"),
+    );
+    s.run("plugins defaults");
+    let (question, asked) = need!(s.picker(), "no question");
     assert!(asked.body.contains("Sessions"), "{}", asked.body);
     assert!(!asked.body.contains("stays off"), "{}", asked.body);
-    let later = at(&asked, "Later, at the next start");
-    pick(&mut app, question, later.map(Chosen::item));
-    let told = &app.world().resource::<Told>().0;
+    s.choose(question, &asked, LATER);
     assert!(
-        told.iter().any(|text| text.contains("Sessions"))
-            && !told.iter().any(|text| text.contains("stays off")),
-        "{told:?}"
+        s.told().iter().any(|text| text.contains("Sessions"))
+            && !s.told().iter().any(|text| text.contains("stays off")),
+        "{:?}",
+        s.told()
     );
-    let back = config::chosen(&home).unwrap_or_default();
+    let back = config::chosen(&s.home).unwrap_or_default();
     assert!(
-        (back.on.iter()).any(|plugin| plugin == "rig_basics::sessions::SessionsPlugin"),
+        back.on.iter().any(|plugin| plugin == SESSIONS),
         "{}",
-        settings(&home)
+        s.settings()
     );
 }
 
 #[test]
 fn a_plugin_another_loaded_shows_on_added_by_it() {
-    let home = scratch_home("plugins-added-by");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(
-        home.settings(),
+    let mut s = PluginsSession::with_settings(
+        "plugins-added-by",
         "[plugins]\nenable = [\"rig_basics::subagents::SubagentsPlugin\"]\n\
          disable = [\"rig_basics::approval::ApprovalPlugin\"]\n",
-    )
-    .ok();
-    let (mut app, agent) = app(&home, true);
-    rig_harness::load::<crate::subagents::SubagentsPlugin>(&mut app, "rig-basics", "");
-    open(&mut app, agent);
-    let shown = picker(&mut app).map(|(_, shown)| shown).unwrap_or_default();
+    );
+    rig_harness::load::<crate::subagents::SubagentsPlugin>(&mut s.app, "rig-basics", "");
+    s.open();
+    let shown = s.picker().map(|(_, shown)| shown).unwrap_or_default();
     let approvals = detail(&shown, "Approvals");
     assert!(
         approvals.starts_with("on, added by Subagents"),
@@ -922,19 +778,16 @@ fn a_plugin_another_loaded_shows_on_added_by_it() {
 
 #[test]
 fn a_plugin_another_loaded_under_an_off_branch_says_it_runs_not_that_the_branch_keeps_it_off() {
-    let home = scratch_home("plugins-added-under-off");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(
-        home.settings(),
+    let mut s = PluginsSession::with_settings(
+        "plugins-added-under-off",
         "[plugins]\noff = [\"rig-basics/approval\"]\n\
          enable = [\"rig_basics::subagents::SubagentsPlugin\"]\n",
-    )
-    .ok();
-    let (mut app, agent) = app(&home, true);
-    rig_harness::load::<crate::subagents::SubagentsPlugin>(&mut app, "rig-basics", "");
-    open(&mut app, agent);
-    let rows = picked_rows(&mut app);
-    let about = (rows.iter())
+    );
+    rig_harness::load::<crate::subagents::SubagentsPlugin>(&mut s.app, "rig-basics", "");
+    s.open();
+    let rows = s.picked_rows();
+    let about = rows
+        .iter()
         .find(|row| row.name == "Approvals")
         .map(|row| row.about.clone())
         .unwrap_or_default();
@@ -942,27 +795,10 @@ fn a_plugin_another_loaded_under_an_off_branch_says_it_runs_not_that_the_branch_
     assert!(!about.contains("keeps it off"), "{about}");
 }
 
-/// The label of the branch `parent` of `picker`'s item labelled `label`.
-fn parent_of(picker: &Picker, label: &str) -> Option<String> {
-    let item = picker.items.iter().find(|item| item.label == label)?;
-    let parent = picker.items.get(item.parent?)?;
-    Some(parent.label.clone())
-}
-
 #[test]
 fn plugins_opens_as_a_tree_of_crates_then_areas() {
-    let home = scratch_home("plugins-tree");
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(
-        found.is_some(),
-        "no picker: {:?}",
-        app.world().resource::<Told>().0
-    );
-    let Some((_, shown)) = found else {
-        return;
-    };
+    let mut s = PluginsSession::new("plugins-tree");
+    let (_, shown) = need!(s.open_picker(), "no picker: {:?}", s.told());
     // A crate of several plugins is a branch, and so is an area of several.
     assert_eq!(parent_of(&shown, "rig-basics"), None);
     assert_eq!(parent_of(&shown, "sessions").as_deref(), Some("rig-basics"));
@@ -980,59 +816,40 @@ fn plugins_opens_as_a_tree_of_crates_then_areas() {
     for (index, item) in shown.items.iter().enumerate() {
         assert!(item.parent.is_none_or(|parent| parent < index), "{item:?}");
     }
-    let checked = |label: &str| at(&shown, label).and_then(|at| shown.items.get(at));
-    assert_eq!(checked("sessions").map(|item| item.checked), Some(true));
+    assert_eq!(checked(&shown, "sessions"), Some(true));
     assert!(detail(&shown, "rig-basics").contains("on"), "{shown:#?}");
 }
 
 #[test]
 fn a_branch_unticked_goes_into_off_and_one_ticked_comes_out() {
-    let home = scratch_home("plugins-branch-tick");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(
-        home.settings(),
+    let mut s = PluginsSession::with_settings(
+        "plugins-branch-tick",
         "[plugins]\noff = [\"rig-basics/telemetry\"]\n",
-    )
-    .ok();
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(
-        found.is_some(),
-        "no picker: {:?}",
-        app.world().resource::<Told>().0
     );
-    let Some((list, shown)) = found else {
-        return;
-    };
-    let checked = |shown: &Picker, label: &str| {
-        (shown.items.iter().find(|item| item.label == label)).map(|item| item.checked)
-    };
+    let (list, shown) = need!(s.open_picker(), "no picker: {:?}", s.told());
     assert_eq!(checked(&shown, "telemetry"), Some(false));
     assert_eq!(checked(&shown, "Usage"), Some(true), "its own choice");
 
-    tick(&mut app, list, &["telemetry"], &["sessions"]);
-    let shown = app.world().get::<Picker>(list).cloned().unwrap_or_default();
+    s.tick(list, &["telemetry"], &["sessions"]);
+    let shown = s.picker_of(list);
     assert!(detail(&shown, "Sessions").contains("- off"), "{shown:#?}");
     assert!(detail(&shown, "Usage").contains("+ on"), "{shown:#?}");
     assert!(shown.body.contains("2 changes"), "{}", shown.body);
-    pick(&mut app, list, None);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no question");
-    let Some((question, asked)) = found else {
-        return;
-    };
+    let asked = need!(s.leave(list, LATER), "no question");
     assert!(
         asked.body.contains("rig-basics/sessions") && asked.body.contains("rig-basics/telemetry"),
         "{}",
         asked.body
     );
-    let later = at(&asked, "Later, at the next start");
-    pick(&mut app, question, later.map(Chosen::item));
-    let chosen = config::chosen(&home).unwrap_or_default();
-    assert_eq!(chosen.off, ["rig-basics/sessions"], "{}", settings(&home));
-    assert!((chosen.own.iter()).any(|plugin| plugin == "rig_basics::sessions::SessionsPlugin"));
-    assert!((chosen.on.iter()).any(|plugin| plugin == "rig_basics::telemetry::usage::UsagePlugin"));
+    let chosen = config::chosen(&s.home).unwrap_or_default();
+    assert_eq!(chosen.off, ["rig-basics/sessions"], "{}", s.settings());
+    assert!(chosen.own.iter().any(|plugin| plugin == SESSIONS));
+    assert!(
+        chosen
+            .on
+            .iter()
+            .any(|plugin| plugin == "rig_basics::telemetry::usage::UsagePlugin")
+    );
 }
 
 /// The preview of a branch gives the state its tick box shows and what Enter
@@ -1047,25 +864,20 @@ fn a_branchs_preview_follows_its_tick_box() {
                          choice for when it is back on.";
     const NONE_ON: &str = "On, but every plugin under it is unticked or held off by a branch. \
                            Enter ticks everything under it.";
-    let opened = |name: &str, settings: &str| {
-        let home = scratch_home(name);
-        fs::create_dir_all(home.root()).ok();
-        fs::write(home.settings(), settings).ok();
-        let (mut app, agent) = app(&home, true);
-        open(&mut app, agent);
-        let (list, shown) = picker(&mut app).unwrap_or((agent, Picker::default()));
-        (app, list, shown)
+    let opened = |name: &str, toml: &str| {
+        let mut s = PluginsSession::with_settings(name, toml);
+        s.open();
+        let (list, shown) = s.picker().unwrap_or((s.agent, Picker::default()));
+        (s, list, shown)
     };
-    let highlight = |app: &mut App, list: Entity, shown: &Picker, label: &str| {
-        let row = at(shown, label).unwrap_or(usize::MAX);
-        app.world_mut().entity_mut(list).insert(Highlighted(row));
-        app.update();
+    let highlight = |s: &mut PluginsSession, list: Entity, shown: &Picker, label: &str| {
+        s.highlight(list, at(shown, label).unwrap_or(usize::MAX));
     };
     // The paragraph about the branch's state. The preview must be only the
     // branch's name, that paragraph, and one line listing its plugins, so no
     // other text can contradict the state.
-    let state = |app: &App, list: Entity| {
-        let text = preview(app, list);
+    let state = |s: &PluginsSession, list: Entity| {
+        let text = s.preview(list);
         let parts: Vec<&str> = text.split("\n\n").collect();
         let head = parts.first().and_then(|part| part.split_once('\n'));
         let held = parts.get(1..).and_then(|rest| match rest {
@@ -1106,16 +918,16 @@ fn a_branchs_preview_follows_its_tick_box() {
         ("partly", telemetry_off, "sessions", &[], &partly),
         ("all-on", &forks_on, "sessions", &[], &all_on),
     ];
-    for (name, settings, label, unticked, expected) in cases {
-        let (mut app, list, shown) = opened(&format!("plugins-preview-{name}"), settings);
-        highlight(&mut app, list, &shown, label);
-        tick(&mut app, list, &[], unticked);
-        assert_eq!(state(&app, list), expected, "{name}");
+    for (name, toml, label, unticked, expected) in cases {
+        let (mut s, list, shown) = opened(&format!("plugins-preview-{name}"), toml);
+        highlight(&mut s, list, &shown, label);
+        s.tick(list, &[], unticked);
+        assert_eq!(state(&s, list), expected, "{name}");
         // The box keeps its state under an unticked parent, which adds its own.
         let parent: Vec<&str> = unticked.iter().copied().chain(["rig-basics"]).collect();
-        tick(&mut app, list, &[], &parent);
+        s.tick(list, &[], &parent);
         assert_eq!(
-            state(&app, list),
+            state(&s, list),
             format!(
                 "{expected} rig-basics above it is off, so this branch's choices count as off \
                  until rig-basics is back on."
@@ -1125,21 +937,21 @@ fn a_branchs_preview_follows_its_tick_box() {
     }
 
     // It follows the ticks, and says when a branch of `off` comes out of it.
-    let (mut app, list, shown) = opened("plugins-preview-follows", telemetry_off);
-    highlight(&mut app, list, &shown, "sessions");
-    tick(&mut app, list, &[], &["sessions"]);
-    assert_eq!(state(&app, list), leaving);
-    tick(&mut app, list, &[], &[]);
-    assert_eq!(state(&app, list), partly);
-    highlight(&mut app, list, &shown, "telemetry");
-    tick(&mut app, list, &["telemetry"], &[]);
+    let (mut s, list, shown) = opened("plugins-preview-follows", telemetry_off);
+    highlight(&mut s, list, &shown, "sessions");
+    s.tick(list, &[], &["sessions"]);
+    assert_eq!(state(&s, list), leaving);
+    s.tick(list, &[], &[]);
+    assert_eq!(state(&s, list), partly);
+    highlight(&mut s, list, &shown, "telemetry");
+    s.tick(list, &["telemetry"], &[]);
     assert_eq!(
-        state(&app, list),
+        state(&s, list),
         format!("Comes out of [plugins] off if you write this on leaving. {partly}")
     );
 
     // A crate whose only ticked plugin sits under an unticked area shows `[ ]`.
-    let (mut app, list, shown) = opened("plugins-preview-held", telemetry_off);
+    let (mut s, list, shown) = opened("plugins-preview-held", telemetry_off);
     let plugin = (shown.items.iter()).position(|item| {
         item.more
             .as_deref()
@@ -1148,42 +960,25 @@ fn a_branchs_preview_follows_its_tick_box() {
     let ticked = [at(&shown, "rig-basics"), plugin];
     assert!(ticked.iter().all(Option::is_some), "{ticked:?}");
     let ticked = ticked.into_iter().flatten().collect();
-    app.world_mut().entity_mut(list).insert(Ticked(ticked));
-    highlight(&mut app, list, &shown, "rig-basics");
-    assert_eq!(state(&app, list), NONE_ON);
+    s.app.world_mut().entity_mut(list).insert(Ticked(ticked));
+    highlight(&mut s, list, &shown, "rig-basics");
+    assert_eq!(state(&s, list), NONE_ON);
 }
 
 #[test]
 fn the_question_adds_up_what_a_branch_takes_away_and_keep_editing_keeps_it() {
-    let home = scratch_home("plugins-branch-question");
-    fs::create_dir_all(home.root()).ok();
     let budget = "[plugins]\nenable = [\"rig_basics::budget::BudgetPlugin\"]\n";
-    fs::write(home.settings(), budget).ok();
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(
-        found.is_some(),
-        "no picker: {:?}",
-        app.world().resource::<Told>().0
-    );
-    let Some((list, _)) = found else {
-        return;
-    };
-    tick(&mut app, list, &[], &["reload", "telemetry"]);
-    let shown = app.world().get::<Picker>(list).cloned().unwrap_or_default();
+    let mut s = PluginsSession::with_settings("plugins-branch-question", budget);
+    let (list, _) = need!(s.open_picker(), "no picker: {:?}", s.told());
+    s.tick(list, &[], &["reload", "telemetry"]);
+    let shown = s.picker_of(list);
     assert_eq!(
         detail(&shown, "Usage"),
         "- off with its branch",
         "{shown:#?}"
     );
-    pick(&mut app, list, None);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no question");
-    let Some((question, asked)) = found else {
-        return;
-    };
-    // The essentials the branch holds, and the plugins that go with it.
+    s.cancel(list);
+    let (question, asked) = need!(s.picker(), "no question");
     for said in [
         "/reload",
         "/plugins itself",
@@ -1193,48 +988,29 @@ fn the_question_adds_up_what_a_branch_takes_away_and_keep_editing_keeps_it() {
         assert!(asked.body.contains(said), "{said} not in {}", asked.body);
     }
 
-    let keep = at(&asked, "Keep editing");
-    pick(&mut app, question, keep.map(Chosen::item));
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no list");
-    let Some((_, again)) = found else {
-        return;
-    };
-    let checked = |label: &str| {
-        (again.items.iter().find(|item| item.label == label)).map(|item| item.checked)
-    };
-    assert_eq!(checked("reload"), Some(false));
-    assert_eq!(checked("telemetry"), Some(false));
-    assert_eq!(checked("Reload"), Some(true), "its own choice is kept");
+    s.choose(question, &asked, KEEP);
+    let (_, again) = need!(s.picker(), "no list");
+    assert_eq!(checked(&again, "reload"), Some(false));
+    assert_eq!(checked(&again, "telemetry"), Some(false));
+    assert_eq!(
+        checked(&again, "Reload"),
+        Some(true),
+        "its own choice is kept"
+    );
     assert!(
         detail(&again, "Plugins picker").contains("- off"),
         "{again:#?}"
     );
-    assert_eq!(settings(&home), budget);
+    assert_eq!(s.settings(), budget);
 }
 
 #[test]
 fn the_way_back_to_an_essential_names_every_command_it_needs() {
-    let home = scratch_home("plugins-essential-back");
-    let (mut app, agent) = app(&home, true);
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no picker");
-    let Some((list, _)) = found else {
-        return;
-    };
-    tick(
-        &mut app,
-        list,
-        &[],
-        &["rig-basics", "reload", "Plugins picker"],
-    );
-    pick(&mut app, list, None);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no question");
-    let Some((_, asked)) = found else {
-        return;
-    };
+    let mut s = PluginsSession::new("plugins-essential-back");
+    let (list, _) = need!(s.open_picker(), "no picker");
+    s.tick(list, &[], &["rig-basics", "reload", "Plugins picker"]);
+    s.cancel(list);
+    let (_, asked) = need!(s.picker(), "no question");
     // A changed own tick is not counted again as a branch-only change.
     let branched = asked
         .body
@@ -1248,12 +1024,12 @@ fn the_way_back_to_an_essential_names_every_command_it_needs() {
     assert!(!branched.contains("Plugins picker"), "{branched}");
     // Each essential's own warning, with its commands one per line.
     let warning = |name: &str| {
-        (asked
+        asked
             .body
             .split("Turning off ")
-            .find(|part| part.starts_with(name)))
-        .map(|part| part.lines().map(str::trim).collect::<Vec<_>>())
-        .unwrap_or_default()
+            .find(|part| part.starts_with(name))
+            .map(|part| part.lines().map(str::trim).collect::<Vec<_>>())
+            .unwrap_or_default()
     };
     let branches = [
         "rig plugin enable rig-basics",
@@ -1261,8 +1037,8 @@ fn the_way_back_to_an_essential_names_every_command_it_needs() {
     ];
     let own = "rig plugin enable rig_basics::reload::plugins::PluginsPlugin";
     for (name, commands) in [
-        ("Reload ", &branches[..]),
-        ("Plugins picker ", &branches[..]),
+        ("Reload ", branches.as_slice()),
+        ("Plugins picker ", branches.as_slice()),
     ] {
         let said = warning(name);
         for command in commands {
@@ -1294,29 +1070,30 @@ fn typing_a_name_in_plugins_selects_the_row_of_that_name() {
         ("", "Plugins picker"),
         ("off = [\"rig-basics\"]", "rig-basics"),
     ] {
-        let home = scratch_home("plugins-typed-name");
-        fs::create_dir_all(home.root()).ok();
-        fs::write(home.settings(), format!("[plugins]\n{off}\n")).ok();
-        let (mut app, agent) = app_with(&home, true, crate::reload::ReloadPlugin, |app| {
-            app.insert_resource(rig_tui::TuiTestScreen::new(120, 40));
-            rig_harness_test_support::tui_view(app);
-        });
+        let toml = format!("[plugins]\n{off}\n");
+        let mut s = PluginsSession::custom(
+            "plugins-typed-name",
+            Some(&toml),
+            true,
+            crate::reload::ReloadPlugin,
+            |app| {
+                app.insert_resource(rig_tui::TuiTestScreen::new(120, 40));
+                rig_harness_test_support::tui_view(app);
+            },
+        );
         // No `finish`: on a terminal the view's would add itself again.
-        app.update();
-        app.world_mut()
-            .trigger(rig_tui::ShowAgent { entity: agent });
-        open(&mut app, agent);
+        s.app.update();
+        s.app
+            .world_mut()
+            .trigger(rig_tui::ShowAgent { entity: s.agent });
+        s.open();
         let keys: Vec<&str> = (typed.split(""))
             .filter(|key| !key.is_empty())
             .map(|key| if key == " " { "space" } else { key })
             .collect();
-        rig_harness_test_support::press(&mut app, &keys.join(" "));
-        let found = picker(&mut app);
-        assert!(found.is_some(), "no picker");
-        let Some((list, shown)) = found else {
-            return;
-        };
-        let highlighted = app.world().get::<Highlighted>(list).copied();
+        rig_harness_test_support::press(&mut s.app, &keys.join(" "));
+        let (list, shown) = need!(s.picker(), "no picker");
+        let highlighted = s.app.world().get::<Highlighted>(list).copied();
         assert_eq!(
             highlighted.map(|row| row.0),
             at(&shown, typed),
@@ -1332,62 +1109,83 @@ const COST: rig_tui::StatusItem = rig_tui::StatusItem::new("cost", rig_tui::Side
 #[cfg(feature = "tui")]
 const BUDGET: rig_tui::StatusItem = rig_tui::StatusItem::new("budget", rig_tui::Side::Right, 35, 6);
 
-/// [`app`] on a terminal with the status line, `settings` in its file, the
-/// parts `Cost` and `Budget left` declared, and `cost` and the undeclared
-/// `git` drawn on the agent.
 #[cfg(feature = "tui")]
-fn status_app(home: &rig_harness::harness_protocol::Home, settings: &str) -> (App, Entity) {
-    use rig_tui::status::{AppStatusPartsExt, StatusLinePlugin};
-    use rig_tui::{Side, StatusItem, StatusItems, Tone};
+impl PluginsSession {
+    /// Session on a terminal with the status line, `toml` in its file, the
+    /// parts `Cost` and `Budget left` declared, and `cost` and the undeclared
+    /// `git` drawn on the agent.
+    fn with_status(name: &str, toml: &str) -> Self {
+        use rig_tui::status::{AppStatusPartsExt, StatusLinePlugin};
+        use rig_tui::{Side, StatusItem, StatusItems, Tone};
 
-    fs::create_dir_all(home.root()).ok();
-    fs::write(home.settings(), settings).ok();
-    let (mut app, agent) = app(home, true);
-    app.add_plugins(StatusLinePlugin)
-        .add_status_part(&COST, "Cost")
-        .add_status_part(&BUDGET, "Budget left");
-    let mut items = StatusItems::default();
-    items.show(COST.says("$0.12", Tone::Dim));
-    items.show(StatusItem::new("git", Side::Left, 50, 5).says("main", Tone::Plain));
-    app.world_mut().entity_mut(agent).insert(items);
-    app.update();
-    (app, agent)
-}
+        let mut s = Self::with_settings(name, toml);
+        s.app
+            .add_plugins(StatusLinePlugin)
+            .add_status_part(&COST, "Cost")
+            .add_status_part(&BUDGET, "Budget left");
+        let mut items = StatusItems::default();
+        items.show(COST.says("$0.12", Tone::Dim));
+        items.show(StatusItem::new("git", Side::Left, 50, 5).says("main", Tone::Plain));
+        s.app.world_mut().entity_mut(s.agent).insert(items);
+        s.app.update();
+        s
+    }
 
-/// The running `[status] hide`.
-#[cfg(feature = "tui")]
-fn hidden(app: &App) -> Vec<String> {
-    let settings = app
-        .world()
-        .get_resource::<rig_tui::status::StatusSettings>();
-    settings
-        .map(|settings| settings.hide.clone())
-        .unwrap_or_default()
-}
+    fn hidden(&self) -> Vec<String> {
+        self.app
+            .world()
+            .get_resource::<rig_tui::status::StatusSettings>()
+            .map(|settings| settings.hide.clone())
+            .unwrap_or_default()
+    }
 
-/// Whether the item labelled `label` of `picker` is ticked.
-#[cfg(feature = "tui")]
-fn checked(picker: &Picker, label: &str) -> Option<bool> {
-    let item = picker.items.iter().find(|item| item.label == label);
-    item.map(|item| item.checked)
+    fn written_hide(&self) -> Option<Vec<String>> {
+        let file = config::SettingsFile::read(&self.home.settings()).ok()?;
+        let hide = file.document.get("status")?.get("hide")?.as_array()?;
+        Some(
+            hide.iter()
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect(),
+        )
+    }
+
+    /// Enter on the item labelled `label` as the view does: its tick flipped
+    /// among the ticks the view holds for the list, then the frame after it.
+    fn press_row(&mut self, list: Entity, label: &str) {
+        let Some(shown) = self.app.world().get::<Picker>(list).cloned() else {
+            return;
+        };
+        let mut ticked = self.app.world().get::<Ticked>(list).map_or_else(
+            || {
+                (shown.items.iter().enumerate())
+                    .filter(|(_, item)| item.checked)
+                    .map(|(index, _)| index)
+                    .collect()
+            },
+            |ticked| ticked.0.clone(),
+        );
+        let Some(index) = at(&shown, label) else {
+            return;
+        };
+        match ticked.binary_search(&index) {
+            Ok(found) => {
+                ticked.remove(found);
+            }
+            Err(found) => ticked.insert(found, index),
+        }
+        self.app.world_mut().entity_mut(list).insert(Ticked(ticked));
+        self.app.update();
+    }
 }
 
 #[cfg(feature = "tui")]
 #[test]
 fn status_line_parts_are_a_branch_of_settings_declared_or_drawn() {
-    let home = scratch_home("plugins-status-parts");
-    let file = "[status]\nhide = [\"budget\", \"by-hand\"]\n";
-    let (mut app, agent) = status_app(&home, file);
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(
-        found.is_some(),
-        "no picker: {:?}",
-        app.world().resource::<Told>().0
+    let mut s = PluginsSession::with_status(
+        "plugins-status-parts",
+        "[status]\nhide = [\"budget\", \"by-hand\"]\n",
     );
-    let Some((_, shown)) = found else {
-        return;
-    };
+    let (_, shown) = need!(s.open_picker(), "no picker: {:?}", s.told());
     let branch = "Status line parts";
     assert_eq!(parent_of(&shown, branch), None);
     // Declared, drawn or not, and drawn though undeclared, by its name.
@@ -1398,7 +1196,6 @@ fn status_line_parts_are_a_branch_of_settings_declared_or_drawn() {
     assert!(at(&shown, "by-hand").is_none());
     assert_eq!(checked(&shown, "Cost"), Some(true));
     assert_eq!(checked(&shown, "Budget left"), Some(false));
-    // They read as settings, not plugins.
     assert!(detail(&shown, "Cost").contains("shown"), "{shown:#?}");
     assert!(
         detail(&shown, "Budget left").contains("hidden"),
@@ -1409,104 +1206,69 @@ fn status_line_parts_are_a_branch_of_settings_declared_or_drawn() {
 #[cfg(feature = "tui")]
 #[test]
 fn a_status_part_switch_writes_status_hide_at_once_and_leaving_asks_nothing() {
-    let home = scratch_home("plugins-status-switch");
-    let file = "# mine\n[status]\nhide = [\"by-hand\"]\n";
-    let (mut app, agent) = status_app(&home, file);
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no picker");
-    let Some((list, _)) = found else {
-        return;
-    };
-    tick(&mut app, list, &[], &["Cost"]);
-    let written = config::SettingsFile::read(&home.settings());
-    let hide = written.ok().and_then(|file| {
-        let hide = file.document.get("status")?.get("hide")?.as_array()?;
-        Some(
-            hide.iter()
-                .filter_map(|name| name.as_str().map(str::to_owned))
-                .collect(),
-        )
-    });
-    assert_eq!(hide, Some(vec!["by-hand".to_owned(), "cost".to_owned()]));
-    assert!(settings(&home).contains("# mine"), "{}", settings(&home));
-    assert_eq!(hidden(&app), ["by-hand", "cost"]);
-    let shown = app.world().get::<Picker>(list).cloned().unwrap_or_default();
+    let mut s = PluginsSession::with_status(
+        "plugins-status-switch",
+        "# mine\n[status]\nhide = [\"by-hand\"]\n",
+    );
+    let (list, _) = need!(s.open_picker(), "no picker");
+    s.tick(list, &[], &["Cost"]);
+    assert_eq!(
+        s.written_hide(),
+        Some(vec!["by-hand".to_owned(), "cost".to_owned()])
+    );
+    assert!(s.settings().contains("# mine"), "{}", s.settings());
+    assert_eq!(s.hidden(), ["by-hand", "cost"]);
+    let shown = s.picker_of(list);
     assert!(detail(&shown, "Cost").contains("hidden"), "{shown:#?}");
     assert!(!shown.body.contains("change"), "{}", shown.body);
 
     // Shown again, the name leaves the list; leaving asks nothing.
-    tick(&mut app, list, &["Cost"], &[]);
-    assert_eq!(hidden(&app), ["by-hand"]);
-    assert!(!settings(&home).contains("cost"), "{}", settings(&home));
-    pick(&mut app, list, None);
-    assert!(
-        picker(&mut app).is_none(),
-        "the leave question ignores parts"
-    );
+    s.tick(list, &["Cost"], &[]);
+    assert_eq!(s.hidden(), ["by-hand"]);
+    assert!(!s.settings().contains("cost"), "{}", s.settings());
+    s.cancel(list);
+    assert!(s.picker().is_none(), "the leave question ignores parts");
 }
 
 #[cfg(feature = "tui")]
 #[test]
 fn plugins_defaults_shows_every_status_part_again() {
-    let home = scratch_home("plugins-status-defaults");
-    let file = "# mine\n[status]\nhide = [\"cost\", \"by-hand\"]\n";
-    let (mut app, agent) = status_app(&home, file);
-    run(&mut app, agent, "plugins defaults");
-    assert_eq!(hidden(&app), [] as [String; 0]);
-    assert!(!settings(&home).contains("cost"), "{}", settings(&home));
-    // The emptied table keeps the comment above it.
-    assert!(settings(&home).contains("# mine"), "{}", settings(&home));
-    let told = &app.world().resource::<Told>().0;
-    assert!(
-        told.iter().any(|text| text.contains("status line")),
-        "{told:?}"
+    let mut s = PluginsSession::with_status(
+        "plugins-status-defaults",
+        "# mine\n[status]\nhide = [\"cost\", \"by-hand\"]\n",
     );
-    // The plugins were at the defaults already: nothing is asked.
-    assert!(picker(&mut app).is_none());
+    s.run("plugins defaults");
+    assert_eq!(s.hidden(), [] as [String; 0]);
+    assert!(!s.settings().contains("cost"), "{}", s.settings());
+    // The emptied table keeps the comment above it.
+    assert!(s.settings().contains("# mine"), "{}", s.settings());
+    assert!(
+        s.told().iter().any(|text| text.contains("status line")),
+        "{:?}",
+        s.told()
+    );
+    assert!(s.picker().is_none());
 }
 
 #[cfg(feature = "tui")]
 #[test]
 fn a_status_part_switch_that_cannot_be_written_flips_back_with_a_notice() {
-    let home = scratch_home("plugins-status-unwritable");
-    let (mut app, agent) = status_app(&home, "");
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no picker");
-    let Some((list, _)) = found else {
-        return;
-    };
+    let mut s = PluginsSession::with_status("plugins-status-unwritable", "");
+    let (list, _) = need!(s.open_picker(), "no picker");
     // The file can no longer be read or written.
-    fs::remove_file(home.settings()).ok();
-    fs::create_dir_all(home.settings()).ok();
-    tick(&mut app, list, &[], &["Cost"]);
-    assert_eq!(hidden(&app), [] as [String; 0]);
-    let told = &app.world().resource::<Told>().0;
+    fs::remove_file(s.home.settings()).ok();
+    fs::create_dir_all(s.home.settings()).ok();
+    s.tick(list, &[], &["Cost"]);
+    assert_eq!(s.hidden(), [] as [String; 0]);
     assert!(
-        told.iter().any(|text| text.contains("is unchanged")),
-        "{told:?}"
+        s.told().iter().any(|text| text.contains("is unchanged")),
+        "{:?}",
+        s.told()
     );
-    app.update();
-    let found = picker(&mut app);
-    assert!(found.is_some(), "the list stays open");
-    let Some((_, shown)) = found else {
-        return;
-    };
+    s.app.update();
+    let (_, shown) = need!(s.picker(), "the list stays open");
     assert_eq!(checked(&shown, "Cost"), Some(true));
     assert!(detail(&shown, "Cost").contains("shown"), "{shown:#?}");
-}
-
-/// The names of the settings file's `[status] hide`.
-#[cfg(feature = "tui")]
-fn written_hide(home: &rig_harness::harness_protocol::Home) -> Option<Vec<String>> {
-    let file = config::SettingsFile::read(&home.settings()).ok()?;
-    let hide = file.document.get("status")?.get("hide")?.as_array()?;
-    Some(
-        hide.iter()
-            .filter_map(|name| name.as_str().map(str::to_owned))
-            .collect(),
-    )
 }
 
 #[cfg(feature = "tui")]
@@ -1517,20 +1279,14 @@ fn a_status_part_switch_keeps_every_comment_on_status_hide() {
         "[status]\nhide = [\n  # mine\n  \"budget\",\n  \"by-hand\",\n]\n",
         "[status]\n# mine\nhide = [\"budget\", \"by-hand\"]\n",
     ];
-    for (at, file) in files.into_iter().enumerate() {
-        let home = scratch_home(&format!("plugins-status-comment-{at}"));
-        let (mut app, agent) = status_app(&home, file);
-        open(&mut app, agent);
-        let found = picker(&mut app);
-        assert!(found.is_some(), "no picker for {file}");
-        let Some((list, _)) = found else {
-            return;
-        };
-        tick(&mut app, list, &["Budget left"], &["Cost"]);
-        let text = settings(&home);
+    for (idx, file) in files.into_iter().enumerate() {
+        let mut s = PluginsSession::with_status(&format!("plugins-status-comment-{idx}"), file);
+        let (list, _) = need!(s.open_picker(), "no picker for {file}");
+        s.tick(list, &["Budget left"], &["Cost"]);
+        let text = s.settings();
         assert!(text.contains("# mine"), "{file} became {text}");
         assert_eq!(
-            written_hide(&home),
+            s.written_hide(),
             Some(vec!["by-hand".to_owned(), "cost".to_owned()]),
             "{text}"
         );
@@ -1540,19 +1296,18 @@ fn a_status_part_switch_keeps_every_comment_on_status_hide() {
 #[cfg(feature = "tui")]
 #[test]
 fn plugins_defaults_off_a_terminal_writes_no_status_hide_and_says_how_to_clear_it() {
-    let home = scratch_home("plugins-status-defaults-print");
     let file = "[status]\nhide = [\"cost\", \"by-hand\"]\n";
-    let (mut app, agent) = status_app(&home, file);
-    app.insert_resource(Invoked {
+    let mut s = PluginsSession::with_status("plugins-status-defaults-print", file);
+    s.app.insert_resource(Invoked {
         args: Invocation::default(),
         terminal: false,
     });
-    run(&mut app, agent, "plugins defaults");
-    assert_eq!(settings(&home), file);
-    assert_eq!(hidden(&app), ["cost", "by-hand"]);
-    let told = app.world().resource::<Told>().0.join("\n");
+    s.run("plugins defaults");
+    assert_eq!(s.settings(), file);
+    assert_eq!(s.hidden(), ["cost", "by-hand"]);
+    let told = s.told().join("\n");
     assert!(
-        told.contains("hide") && told.contains(&home.settings().display().to_string()),
+        told.contains("hide") && told.contains(&s.home.settings().display().to_string()),
         "{told}"
     );
     assert!(!told.contains("shown again"), "{told}");
@@ -1561,95 +1316,48 @@ fn plugins_defaults_off_a_terminal_writes_no_status_hide_and_says_how_to_clear_i
 #[cfg(feature = "tui")]
 #[test]
 fn a_status_part_ticked_and_left_in_one_frame_is_hidden() {
-    let home = scratch_home("plugins-status-enter-esc");
-    let (mut app, agent) = status_app(&home, "[status]\nhide = [\"by-hand\"]\n");
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no picker");
-    let Some((list, _)) = found else {
-        return;
-    };
-    tick_unseen(&mut app, list, &[], &["Cost"]);
-    pick(&mut app, list, None);
-    assert_eq!(hidden(&app), ["by-hand", "cost"]);
+    let mut s = PluginsSession::with_status(
+        "plugins-status-enter-esc",
+        "[status]\nhide = [\"by-hand\"]\n",
+    );
+    let (list, _) = need!(s.open_picker(), "no picker");
+    s.tick_unseen(list, &[], &["Cost"]);
+    s.cancel(list);
+    assert_eq!(s.hidden(), ["by-hand", "cost"]);
     assert_eq!(
-        written_hide(&home),
+        s.written_hide(),
         Some(vec!["by-hand".to_owned(), "cost".to_owned()])
     );
-}
-
-/// Enter on the item labelled `label` as the view does: its tick flipped
-/// among the ticks the view holds for the list (a list just opened holds
-/// its items ticked at first), then the frame after it.
-#[cfg(feature = "tui")]
-fn press(app: &mut App, list: Entity, label: &str) {
-    let Some(shown) = app.world().get::<Picker>(list).cloned() else {
-        return;
-    };
-    let mut ticked = app.world().get::<Ticked>(list).map_or_else(
-        || {
-            (shown.items.iter().enumerate())
-                .filter(|(_, item)| item.checked)
-                .map(|(index, _)| index)
-                .collect()
-        },
-        |ticked| ticked.0.clone(),
-    );
-    let Some(index) = at(&shown, label) else {
-        return;
-    };
-    match ticked.binary_search(&index) {
-        Ok(found) => {
-            ticked.remove(found);
-        }
-        Err(found) => ticked.insert(found, index),
-    }
-    app.world_mut().entity_mut(list).insert(Ticked(ticked));
-    app.update();
 }
 
 #[cfg(feature = "tui")]
 #[test]
 fn a_status_part_ticked_after_unticking_its_branch_is_shown() {
-    let home = scratch_home("plugins-status-branch-child");
-    let (mut app, agent) = status_app(&home, "");
-    open(&mut app, agent);
-    let found = picker(&mut app);
-    assert!(found.is_some(), "no picker");
-    let Some((list, _)) = found else {
-        return;
-    };
-    tick(&mut app, list, &[], &["Status line parts"]);
-    assert!(hidden(&app).iter().any(|name| name == "cost"));
-    let found = picker(&mut app);
-    assert!(found.is_some(), "the list stays open");
-    let Some((list, _)) = found else {
-        return;
-    };
-    press(&mut app, list, "Cost");
+    let mut s = PluginsSession::with_status("plugins-status-branch-child", "");
+    let (list, _) = need!(s.open_picker(), "no picker");
+    s.tick(list, &[], &["Status line parts"]);
+    assert!(s.hidden().iter().any(|name| name == "cost"));
+    let (list, _) = need!(s.picker(), "the list stays open");
+    s.press_row(list, "Cost");
     assert!(
-        !hidden(&app).iter().any(|name| name == "cost"),
+        !s.hidden().iter().any(|name| name == "cost"),
         "{:?}",
-        hidden(&app)
+        s.hidden()
     );
-    assert!(!settings(&home).contains("cost"), "{}", settings(&home));
-    let shown = picker(&mut app).map(|(_, shown)| shown).unwrap_or_default();
+    assert!(!s.settings().contains("cost"), "{}", s.settings());
+    let shown = s.picker().map(|(_, shown)| shown).unwrap_or_default();
     assert!(detail(&shown, "Cost").contains("shown"), "{shown:#?}");
 }
 
 #[test]
 fn plugins_defaults_clears_status_hide_without_the_status_line() {
-    let home = scratch_home("plugins-status-defaults-off");
-    fs::create_dir_all(home.root()).ok();
-    fs::write(
-        home.settings(),
+    let mut s = PluginsSession::with_settings(
+        "plugins-status-defaults-off",
         "[keep]\nthis = 1\n\n[status]\nhide = [\"cost\"]\n",
-    )
-    .ok();
-    let (mut app, agent) = app(&home, true);
-    run(&mut app, agent, "plugins defaults");
-    let text = settings(&home);
-    let file = config::SettingsFile::read(&home.settings());
+    );
+    s.run("plugins defaults");
+    let text = s.settings();
+    let file = config::SettingsFile::read(&s.home.settings());
     assert!(file.is_ok(), "{text}");
     let status = (file.iter()).find_map(|file| file.document.get("status"));
     assert!(
@@ -1657,20 +1365,23 @@ fn plugins_defaults_clears_status_hide_without_the_status_line() {
         "{text}"
     );
     assert!(text.contains("[keep]\nthis = 1"), "{text}");
-    let told = app.world().resource::<Told>().0.join("\n");
+    let told = s.told().join("\n");
     assert!(told.contains("shown again"), "{told}");
 }
 
 #[test]
 fn plugins_defaults_off_a_terminal_names_the_status_hide_line_in_any_build() {
-    let home = scratch_home("plugins-status-defaults-print-any");
-    fs::create_dir_all(home.root()).ok();
     let file = "[status]\nhide = [\"cost\"]\n";
-    fs::write(home.settings(), file).ok();
-    let (mut app, agent) = app(&home, false);
-    run(&mut app, agent, "plugins defaults");
-    assert_eq!(settings(&home), file);
-    let told = app.world().resource::<Told>().0.join("\n");
+    let mut s = PluginsSession::custom(
+        "plugins-status-defaults-print-any",
+        Some(file),
+        false,
+        crate::reload::ReloadPlugin,
+        |_| {},
+    );
+    s.run("plugins defaults");
+    assert_eq!(s.settings(), file);
+    let told = s.told().join("\n");
     assert!(
         told.contains("delete the `hide` line under [status]"),
         "{told}"

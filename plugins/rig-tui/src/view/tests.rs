@@ -3,7 +3,24 @@ use rig_harness::prelude::*;
 use rig_harness::rig_memory::MemoryStore;
 
 use super::*;
-use crate::tests::{data, line_of, say, transcript, view_app};
+use crate::tests::{data, line_of, need, say, transcript, view_app};
+
+fn assert_order(lines: &[String], expected: &[&str]) {
+    let at: Vec<Option<usize>> = expected.iter().map(|text| line_of(lines, text)).collect();
+    assert!(at.iter().all(Option::is_some), "{lines:#?}");
+    assert!(at.is_sorted(), "{lines:#?}");
+}
+
+fn view_on(session: &MemoryStore) -> (App, Entity) {
+    let (mut app, agent) = view_app();
+    app.insert_resource(data(session));
+    (app, agent)
+}
+
+fn notify(app: &mut App, notice: Notice) {
+    app.world_mut().write_message(notice);
+    app.update();
+}
 
 #[test]
 fn a_notice_stays_before_what_an_edit_adds_to_the_message_it_followed() {
@@ -13,9 +30,7 @@ fn a_notice_stays_before_what_an_edit_adds_to_the_message_it_followed() {
     let note = Deliver::new(agent, "first", DeliveryMode::Inform);
     app.world_mut().trigger(note);
     app.update();
-    app.world_mut()
-        .write_message(Notice::info(agent, "Interrupted."));
-    app.update();
+    notify(&mut app, Notice::info(agent, "Interrupted."));
     // A plugin's edit adds a second text to the message, which keeps its id.
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent)
         && let Some(mut entry) = conversation.entry(0)
@@ -31,9 +46,7 @@ fn a_notice_stays_before_what_an_edit_adds_to_the_message_it_followed() {
         .map(|c| c.messages().len());
     assert_eq!(messages, Some(1));
     let lines = transcript(&mut app, agent);
-    let order = ["first", "Interrupted.", "second"].map(|text| line_of(&lines, text));
-    assert!(order.iter().all(Option::is_some), "{lines:#?}");
-    assert!(order.is_sorted(), "{lines:#?}");
+    assert_order(&lines, &["first", "Interrupted.", "second"]);
 
     // A compaction that takes the message out keeps the notice in it.
     let world = app.world_mut();
@@ -49,44 +62,33 @@ fn a_notice_stays_before_what_an_edit_adds_to_the_message_it_followed() {
     }
     app.update();
     let lines = transcript(&mut app, agent);
-    let order = ["first", "Interrupted.", "second", "the summary"];
-    let order = order.map(|text| line_of(&lines, text));
-    assert!(order.iter().all(Option::is_some), "{lines:#?}");
-    assert!(order.is_sorted(), "{lines:#?}");
+    assert_order(&lines, &["first", "Interrupted.", "second", "the summary"]);
 }
 
 #[test]
 fn notices_are_kept_for_the_build_a_reload_starts_and_for_no_other_run() {
     let session = MemoryStore::default();
     let build = || {
-        let (mut app, agent) = view_app();
+        let (mut app, agent) = view_on(&session);
         app.world_mut()
             .entity_mut(agent)
             .insert(AgentId("a1".to_owned()));
-        app.insert_resource(data(&session));
-        let loaded = app.world_mut().run_system_once(load_notices);
-        assert!(loaded.is_ok());
+        assert!(app.world_mut().run_system_once(load_notices).is_ok());
         (app, agent)
     };
-    let shown = |app: &mut App, agent: Entity, text: &str| {
-        let lines = transcript(app, agent);
-        line_of(&lines, text).is_some()
-    };
+    let shown =
+        |app: &mut App, agent: Entity, text: &str| line_of(&transcript(app, agent), text).is_some();
     // A run that quits keeps nothing for the next run, nor for a fork,
     // which copies the session's files.
     let (mut app, agent) = build();
-    app.world_mut()
-        .write_message(Notice::warn(agent, "Shown in the run that quit."));
-    app.update();
+    notify(&mut app, Notice::warn(agent, "Shown in the run that quit."));
     app.insert_resource(ExitReason::Quit);
     assert!(app.world_mut().run_system_once(keep_notices).is_ok());
     drop(app);
     let (mut app, agent) = build();
     assert!(!shown(&mut app, agent, "Shown in the run that quit."));
     // A reload keeps them for its build, once.
-    app.world_mut()
-        .write_message(Notice::warn(agent, "Kept across a reload."));
-    app.update();
+    notify(&mut app, Notice::warn(agent, "Kept across a reload."));
     app.insert_resource(ExitReason::Reload);
     assert!(app.world_mut().run_system_once(keep_notices).is_ok());
     drop(app);
@@ -115,8 +117,7 @@ fn a_notice_sent_as_a_reload_exits_is_kept_for_its_build() {
     app.world_mut().write_message(AppExit::Success);
     app.update();
     drop(app);
-    let (mut app, _) = view_app();
-    app.insert_resource(data(&session));
+    let (mut app, _) = view_on(&session);
     assert!(app.world_mut().run_system_once(load_notices).is_ok());
     let notices = &app.world().resource::<Notices>().shown;
     let texts: Vec<&str> = notices.iter().map(|notice| notice.text.as_str()).collect();
@@ -126,9 +127,8 @@ fn a_notice_sent_as_a_reload_exits_is_kept_for_its_build() {
 #[test]
 fn what_was_typed_and_not_sent_is_kept_across_a_reload() {
     let session = MemoryStore::default();
-    let (mut app, _) = view_app();
-    app.insert_resource(data(&session))
-        .insert_resource(ExitReason::Reload);
+    let (mut app, _) = view_on(&session);
+    app.insert_resource(ExitReason::Reload);
     // The draft, not the earlier prompt shown over it, is kept.
     let typed = "/tools draft";
     crate::tests::edit(&mut app, |input| {
@@ -138,13 +138,11 @@ fn what_was_typed_and_not_sent_is_kept_across_a_reload() {
     });
     assert!(app.world_mut().run_system_once(keep_draft).is_ok());
     drop(app);
-    let (mut app, _) = view_app();
-    app.insert_resource(data(&session));
+    let (mut app, _) = view_on(&session);
     assert!(app.world_mut().run_system_once(load_draft).is_ok());
     assert_eq!(crate::tests::input(&app).text(), typed);
     // Once: the build after this one starts empty.
-    let (mut app, _) = view_app();
-    app.insert_resource(data(&session));
+    let (mut app, _) = view_on(&session);
     assert!(app.world_mut().run_system_once(load_draft).is_ok());
     assert!(crate::tests::input(&app).is_empty());
 }
@@ -159,9 +157,10 @@ fn a_notice_says_which_transcript_draws_it_and_where() {
     say(&mut app, agent, Message::user("question"));
     say(&mut app, agent, Message::assistant("answer"));
     // About every agent: drawn where the shown agent was.
-    app.world_mut()
-        .write_message(Notice::info(Option::<Entity>::None, "Every agent."));
-    app.update();
+    notify(
+        &mut app,
+        Notice::info(Option::<Entity>::None, "Every agent."),
+    );
     say(&mut app, agent, Message::user("next"));
     let world = app.world();
     let notice = world.resource::<crate::view::Notices>().shown.first();
@@ -202,9 +201,7 @@ fn a_notice_is_an_item_a_plugin_scrolls_to() {
     for index in 0..10 {
         say(&mut app, agent, question(index));
     }
-    app.world_mut()
-        .write_message(Notice::warn(agent, "Rate limited."));
-    app.update();
+    notify(&mut app, Notice::warn(agent, "Rate limited."));
     for index in 10..30 {
         say(&mut app, agent, question(index));
     }
@@ -231,11 +228,8 @@ fn a_notice_keeps_its_name_once_older_ones_are_dropped() {
         agent,
         rig_core::completion::Message::user("question"),
     );
-    let notice = |app: &mut App, index: usize| {
-        let text = format!("notice {index}");
-        app.world_mut().write_message(Notice::info(agent, text));
-        app.update();
-    };
+    let notice =
+        |app: &mut App, index: usize| notify(app, Notice::info(agent, format!("notice {index}")));
     let scroll_to = |app: &mut App, item: TranscriptItem| {
         let row = ItemRow::Top(0);
         app.world_mut().trigger(ScrollTo {
@@ -275,9 +269,7 @@ fn rows_a_line_wrapped_into_rejoin_into_it() {
         "alpha beta  gamma delta epsilon zeta",
         "abcdefghijklmnopqrstuvwxyz",
     ];
-    let laid_out = laid_out_narrow(&said);
-    assert!(laid_out.is_some());
-    let Some(drawn) = laid_out else { return };
+    let drawn = need!(laid_out_narrow(&said));
     let rows: Vec<&str> = drawn.rows().iter().map(|row| row.text.as_str()).collect();
     assert!(
         !rows.iter().any(|row| row.contains("gamma delta")),
@@ -285,9 +277,10 @@ fn rows_a_line_wrapped_into_rejoin_into_it() {
     );
     let lines: Vec<DrawnLine> = drawn.lines().collect();
     for text in said {
-        let line = lines.iter().find(|line| line.text.ends_with(text));
-        assert!(line.is_some(), "{text} not rejoined: {lines:#?}");
-        let Some(line) = line else { return };
+        let line = need!(
+            lines.iter().find(|line| line.text.ends_with(text)),
+            "{text} not rejoined: {lines:#?}"
+        );
         assert_eq!(line.text, format!("› {text}"));
         assert!(line.rows.len() > 1, "{rows:#?}");
         let continued = drawn.rows().get(line.rows.clone()).unwrap_or_default();
@@ -303,12 +296,11 @@ fn rows_a_line_wrapped_into_rejoin_into_it() {
 
 #[test]
 fn a_line_says_where_each_of_its_rows_starts_in_it() {
-    let laid_out = laid_out_narrow(&["alpha beta  gamma delta epsilon zeta"]);
-    assert!(laid_out.is_some());
-    let Some(drawn) = laid_out else { return };
-    let line = drawn.lines().find(|line| line.text.contains("gamma"));
-    assert!(line.is_some(), "{drawn:#?}");
-    let Some(line) = line else { return };
+    let drawn = need!(laid_out_narrow(&["alpha beta  gamma delta epsilon zeta"]));
+    let line = need!(
+        drawn.lines().find(|line| line.text.contains("gamma")),
+        "{drawn:#?}"
+    );
     assert_eq!(line.starts.len(), line.rows.len());
     for (row, start) in line.rows.clone().zip(&line.starts) {
         let drawn_row = drawn.rows().get(row).map(|row| row.text.trim_start());
@@ -378,53 +370,30 @@ fn switching_agents_preserves_after_paste_and_dismissed_completion() {
         |_: In<CommandArgs>| {},
     );
 
-    // Pasting `/comp` enters `AfterPaste`; switching agents must not clear it.
-    push(&mut app, KeyInput::Event(Event::Paste("/comp".to_owned())));
-    app.update();
-    assert!(
-        app.world()
-            .resource::<TuiView>()
-            .completion
-            .open()
-            .is_none()
-    );
-    app.world_mut().trigger(ShowAgent { entity: other });
-    app.update();
-    press(&mut app, "left");
-    assert!(
-        app.world()
-            .resource::<TuiView>()
-            .completion
-            .open()
-            .is_none()
-    );
-
-    // Dismissing with Esc enters `DismissedAt`; switching agents must keep it dismissed while editing the token.
-    press(&mut app, "ctrl+c");
-    type_text(&mut app, "/comp");
-    assert!(
+    let completion_open = |app: &App| {
         app.world()
             .resource::<TuiView>()
             .completion
             .open()
             .is_some()
-    );
+    };
+    // Pasting `/comp` enters `AfterPaste`; switching agents must not clear it.
+    push(&mut app, KeyInput::Event(Event::Paste("/comp".to_owned())));
+    app.update();
+    assert!(!completion_open(&app));
+    app.world_mut().trigger(ShowAgent { entity: other });
+    app.update();
+    press(&mut app, "left");
+    assert!(!completion_open(&app));
+
+    // Dismissing with Esc enters `DismissedAt`; switching agents must keep it dismissed while editing the token.
+    press(&mut app, "ctrl+c");
+    type_text(&mut app, "/comp");
+    assert!(completion_open(&app));
     press(&mut app, "esc");
-    assert!(
-        app.world()
-            .resource::<TuiView>()
-            .completion
-            .open()
-            .is_none()
-    );
+    assert!(!completion_open(&app));
     app.world_mut().trigger(ShowAgent { entity: first });
     app.update();
     type_text(&mut app, "a");
-    assert!(
-        app.world()
-            .resource::<TuiView>()
-            .completion
-            .open()
-            .is_none()
-    );
+    assert!(!completion_open(&app));
 }

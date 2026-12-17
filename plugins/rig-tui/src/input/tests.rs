@@ -11,16 +11,57 @@ use super::super::view::{self, TuiView};
 use super::send;
 use crate::pick::PickerInput;
 use crate::tests::{
-    Delivered as Accepted, input, main_view, press, push, type_text, typed, view_app,
+    Delivered as Accepted, input, main_view, need, press, push, record_delivered, screen_rows,
+    type_text, typed, view_app, view_screen,
 };
-use crate::{KeyInput, TuiTestScreen};
+use std::time::{Duration, Instant};
+
 use rig_ecs::commands::{AppCommandsExt, CommandArgs};
+use rig_ecs::stage::{ForAgent, Outcome};
+use rig_harness::ask::Ask;
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::pick::Picker;
 use rig_harness::prelude::Conversation;
+use rig_harness::rig_ecs::spawn::spawn_root;
 
 use crate::selection::{ClickClock, MULTI_CLICK_WINDOW};
-use std::time::{Duration, Instant};
+use crate::{
+    InputAction, InputContext, InputSystems, KeyFocus, KeyInput, PendingInput, Placement,
+    TranscriptPane, TranscriptSource, TuiKeys, TuiPanel, TuiTestScreen,
+};
+use ratatui::layout::Constraint;
+
+fn set_focus(app: &mut App, focus: Option<Entity>) {
+    app.world_mut().resource_mut::<KeyFocus>().0 = focus;
+}
+
+fn send_action(app: &mut App, action: InputAction) {
+    push(app, KeyInput::Action(action));
+    app.update();
+}
+
+fn spawn_ask(app: &mut App, agent: Entity, ask: Ask) -> Entity {
+    let id = app.world_mut().spawn((ask, ForAgent(agent))).id();
+    app.update();
+    id
+}
+
+fn is_answered(app: &App, ask: Entity) -> bool {
+    app.world().get::<Outcome>(ask).is_some()
+}
+
+fn accepted(app: &App) -> &[String] {
+    &app.world().resource::<Accepted>().0
+}
+
+fn push_messages(app: &mut App, agent: Entity, messages: impl IntoIterator<Item = Message>) {
+    if let Some(mut conv) = app.world_mut().get_mut::<Conversation>(agent) {
+        for message in messages {
+            conv.push(message);
+        }
+    }
+    app.update();
+}
 
 fn advance_clock(app: &mut App) {
     let mut clock = app.world_mut().resource_mut::<ClickClock>();
@@ -32,6 +73,23 @@ fn click(app: &mut App, column: u16, row: u16) {
     mouse(app, MouseEventKind::Down(MouseButton::Left), column, row);
     mouse(app, MouseEventKind::Up(MouseButton::Left), column, row);
     app.update();
+}
+
+fn double_click(app: &mut App, column: u16, row: u16) {
+    click(app, column, row);
+    click(app, column, row);
+}
+
+fn drag(app: &mut App, from: (u16, u16), to: (u16, u16)) {
+    mouse(app, MouseEventKind::Down(MouseButton::Left), from.0, from.1);
+    mouse(app, MouseEventKind::Up(MouseButton::Left), to.0, to.1);
+    app.update();
+}
+
+fn screen_app(width: u16, height: u16) -> (App, Entity) {
+    let (mut app, agent) = view_screen(width, height);
+    advance_clock(&mut app);
+    (app, agent)
 }
 
 fn last_copied(app: &App) -> Option<String> {
@@ -58,9 +116,7 @@ fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
 /// An app with a screen and `questions` numbered messages in its
 /// transcript, then three with characters two or three cells wide.
 fn transcript_app(questions: usize) -> App {
-    let (mut app, agent) = view_app();
-    app.insert_resource(TuiTestScreen::new(60, 20));
-    advance_clock(&mut app);
+    let (mut app, agent) = screen_app(60, 20);
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
         for index in 0..questions {
             conversation.push(Message::user(format!("question {index}")));
@@ -107,32 +163,37 @@ fn the_wheel_scrolls_the_transcript_or_moves_a_lists_choice() {
 
 #[test]
 fn wheel_does_not_hit_hidden_completion_when_a_panel_is_focused() {
-    use crate::{KeyFocus, Placement, TranscriptPane, TranscriptSource, TuiPanel};
-    use ratatui::layout::Constraint;
-
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(60, 20))
-        .add_command("model", "Choose the model", |_: In<CommandArgs>| {})
+    let (mut app, _) = view_screen(60, 20);
+    app.add_command("model", "Choose the model", |_: In<CommandArgs>| {})
         .add_command("pair", "Two arguments", |_: In<CommandArgs>| {});
-    let mut conv = rig_core::conversation::Conversation::default();
-    (0..30).for_each(|i| {
+    let mut conv = Conversation::default();
+    for i in 0..30 {
         conv.push(Message::user(format!("side {i}")));
-    });
+    }
     let panel = TuiPanel::new(Placement::Right(Constraint::Length(25)));
     let side = app
         .world_mut()
-        .spawn((TranscriptPane::new(TranscriptSource::Value(conv)), panel))
+        .spawn((TranscriptPane::new(TranscriptSource::Value(conv.0)), panel))
         .id();
     app.update();
     type_text(&mut app, "/");
-    app.world_mut().resource_mut::<KeyFocus>().0 = Some(side);
+    set_focus(&mut app, Some(side));
     app.update();
     mouse(&mut app, MouseEventKind::ScrollUp, 40, 5);
     app.update();
-    let open = app.world().resource::<TuiView>().completion.open();
-    assert_eq!(open.map(|c| c.selected), Some(0));
-    let view = app.world().get::<crate::TranscriptView>(side);
-    assert!(view.is_some_and(|v| v.top().is_some()));
+    assert_eq!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .map(|c| c.selected),
+        Some(0)
+    );
+    assert!(
+        app.world()
+            .get::<crate::TranscriptView>(side)
+            .is_some_and(|v| v.top().is_some())
+    );
 }
 
 /// A drag copies the text it showed when the button came up, once, also
@@ -141,27 +202,19 @@ fn wheel_does_not_hit_hidden_completion_when_a_panel_is_focused() {
 #[test]
 fn a_drag_copies_the_text_under_it_and_a_click_copies_nothing() {
     let mut app = transcript_app(3);
-    let rows = app.world().resource::<TuiTestScreen>().rows();
-    let found = rows.iter().enumerate().find_map(|(row, text)| {
-        let (before, _) = text.split_once("question 1")?;
-        Some((
-            u16::try_from(before.chars().count()).ok()?,
-            u16::try_from(row).ok()?,
-        ))
-    });
-    assert!(found.is_some(), "{rows:?}");
-    let (column, row) = found.unwrap_or_default();
+    let pos = need!(
+        screen_position(&app, "question 1"),
+        "{:?}",
+        screen_rows(&app)
+    );
+    let (column, row) = (pos.x, pos.y);
     let left = MouseButton::Left;
 
-    mouse(&mut app, MouseEventKind::Down(left), column, row);
-    mouse(&mut app, MouseEventKind::Up(left), column, row);
-    app.update();
+    click(&mut app, column, row);
     assert_eq!(copy_count(&app), 0);
     advance_clock(&mut app);
 
-    mouse(&mut app, MouseEventKind::Down(left), column, row);
-    mouse(&mut app, MouseEventKind::Up(left), column + 2, row);
-    app.update();
+    drag(&mut app, (column, row), (column + 2, row));
     assert_eq!(copy_count(&app), 1);
     assert_eq!(last_copied(&app).as_deref(), Some("que"));
     mouse(&mut app, MouseEventKind::Up(left), column + 4, row);
@@ -188,15 +241,14 @@ fn a_drag_copies_the_text_under_it_and_a_click_copies_nothing() {
     for (symbol, from, to) in wide {
         let text = format!("{symbol}x");
         let buffer = app.world().resource::<TuiTestScreen>().buffer();
-        let wide = buffer.area.positions().find(|at| {
-            let cell = buffer.cell(*at);
-            cell.is_some_and(|cell| cell.symbol() == symbol)
-        });
-        assert!(wide.is_some(), "{symbol}");
-        let wide = wide.unwrap_or_default();
-        mouse(&mut app, MouseEventKind::Down(left), wide.x + from, wide.y);
-        mouse(&mut app, MouseEventKind::Up(left), wide.x + to, wide.y);
-        app.update();
+        let wide = need!(
+            buffer
+                .area
+                .positions()
+                .find(|at| { buffer.cell(*at).is_some_and(|cell| cell.symbol() == symbol) }),
+            "{symbol}"
+        );
+        drag(&mut app, (wide.x + from, wide.y), (wide.x + to, wide.y));
         assert_eq!(last_copied(&app), Some(text));
     }
 }
@@ -207,30 +259,31 @@ fn a_drag_copies_the_text_under_it_and_a_click_copies_nothing() {
 #[test]
 fn a_drag_says_how_many_lines_it_copied_until_the_next_click_or_key() {
     let mut app = transcript_app(3);
-    let rows = |app: &App| app.world().resource::<TuiTestScreen>().rows();
+    let rows = screen_rows;
     let says = |app: &App, text: &str| rows(app).iter().any(|row| row.contains(text));
     let left = MouseButton::Left;
-    let release = |app: &mut App, column, row| {
-        mouse(app, MouseEventKind::Up(left), column, row);
+    let span = |app: &mut App, from: (u16, u16), to: (u16, u16)| {
+        mouse(app, MouseEventKind::Down(left), from.0, from.1);
+        mouse(app, MouseEventKind::Up(left), to.0, to.1);
         app.update();
         app.update();
     };
-    mouse(&mut app, MouseEventKind::Down(left), 2, 1);
-    release(&mut app, 2, 1);
+    span(&mut app, (2, 1), (2, 1));
     assert!(!says(&app, "Copied"));
     advance_clock(&mut app);
 
     mouse(&mut app, MouseEventKind::Down(left), 2, 1);
     mouse(&mut app, MouseEventKind::Drag(left), 4, 2);
-    release(&mut app, 6, 3);
+    mouse(&mut app, MouseEventKind::Up(left), 6, 3);
+    app.update();
+    app.update();
     assert!(says(&app, "Copied 3 lines"), "{:?}", rows(&app));
     mouse(&mut app, MouseEventKind::Down(left), 2, 1);
     app.update();
     assert!(!says(&app, "Copied"));
     advance_clock(&mut app);
 
-    mouse(&mut app, MouseEventKind::Down(left), 2, 1);
-    release(&mut app, 6, 1);
+    span(&mut app, (2, 1), (6, 1));
     assert!(says(&app, "Copied 1 line"));
     press(&mut app, "left");
     assert!(!says(&app, "Copied"));
@@ -241,22 +294,15 @@ fn a_drag_says_how_many_lines_it_copied_until_the_next_click_or_key() {
         after_text.position(|(above, row)| !above.trim().is_empty() && row.trim().is_empty());
     let blank = u16::try_from(blank.unwrap_or_default().saturating_add(1)).unwrap_or_default();
     assert!(blank > 1, "{shown:?}");
-    mouse(&mut app, MouseEventKind::Down(left), 40, 1);
-    release(&mut app, 50, 1);
+    span(&mut app, (40, 1), (50, 1));
     assert!(!says(&app, "Copied"), "{:?}", rows(&app));
-    mouse(&mut app, MouseEventKind::Down(left), 0, blank);
-    release(&mut app, 50, blank);
+    span(&mut app, (0, blank), (50, blank));
     assert!(!says(&app, "Copied"), "{:?}", rows(&app));
 
     let text = blank.saturating_sub(1);
-    mouse(&mut app, MouseEventKind::Down(left), 0, text);
-    release(&mut app, 50, blank);
+    span(&mut app, (0, text), (50, blank));
     assert!(says(&app, "Copied 1 line"), "{:?}", rows(&app));
 }
-
-/// The texts agents accepted.
-#[derive(Resource, Default)]
-struct Delivered(Vec<String>);
 
 /// Types `text` in the view and presses Enter.
 fn enter(app: &mut App, text: &str) {
@@ -292,16 +338,8 @@ fn a_refused_command_comes_back_whole_and_enter_sends_it_as_a_message() {
         .init_resource::<TuiView>()
         .init_resource::<view::Notices>()
         .init_resource::<ShownAgent>()
-        .init_resource::<Delivered>()
-        .add_observer(
-            |accepted: On<Add<Started>>,
-             messages: Query<&Incoming>,
-             mut delivered: ResMut<Delivered>| {
-                if let Ok(message) = messages.get(accepted.entity) {
-                    delivered.0.push(message.text().to_owned());
-                }
-            },
-        )
+        .init_resource::<Accepted>()
+        .add_observer(record_delivered)
         .add_systems(
             Update,
             (view::collect_notices, view::recall_messages).after(AgentLoop),
@@ -343,7 +381,7 @@ fn a_refused_command_comes_back_whole_and_enter_sends_it_as_a_message() {
     );
     enter(&mut app, "/gui still doesnt do anything");
     assert_eq!(
-        app.world().resource::<Delivered>().0,
+        app.world().resource::<Accepted>().0,
         ["/gui still doesnt do anything"]
     );
 }
@@ -354,7 +392,6 @@ fn a_refused_command_comes_back_whole_and_enter_sends_it_as_a_message() {
 fn a_refused_command_typed_again_after_ctrl_c_is_refused_again() {
     let (mut app, _) = view_app();
     app.add_command("echo", "Echoes", |_: In<CommandArgs>| {});
-    let delivered = |app: &App| app.world().resource::<Accepted>().0.clone();
     type_text(&mut app, "/zzzfoo");
     press(&mut app, "enter");
     assert_eq!(typed(&app), "/zzzfoo");
@@ -363,9 +400,9 @@ fn a_refused_command_typed_again_after_ctrl_c_is_refused_again() {
     type_text(&mut app, "/zzzfoo");
     press(&mut app, "enter");
     assert_eq!(typed(&app), "/zzzfoo");
-    assert!(delivered(&app).is_empty(), "{:?}", delivered(&app));
+    assert!(accepted(&app).is_empty(), "{:?}", accepted(&app));
     press(&mut app, "enter");
-    assert_eq!(delivered(&app), ["/zzzfoo"]);
+    assert_eq!(accepted(&app), ["/zzzfoo"]);
 }
 
 /// A refused command says Enter sends it to the model only for an agent
@@ -380,32 +417,24 @@ fn a_refused_command_names_the_model_only_when_one_is_connected() {
 
 #[test]
 fn a_paste_goes_to_the_panel_with_the_keys_not_the_input() {
-    use crate::tests::{push, typed, view_app};
-    use crate::{KeyFocus, KeyInput, Placement, TuiPanel};
-    use crossterm::event::Event;
-    use ratatui::layout::Constraint;
-
     let (mut app, _) = view_app();
-    let panel = TuiPanel::new(Placement::Top(Constraint::Length(3)));
-    let panel = app.world_mut().spawn(panel).id();
-    app.world_mut().resource_mut::<KeyFocus>().0 = Some(panel);
-    let paste = |app: &mut App| {
-        push(app, KeyInput::Event(Event::Paste("cargo test".to_owned())));
-        app.update();
-    };
-    paste(&mut app);
+    let panel = app
+        .world_mut()
+        .spawn(TuiPanel::new(Placement::Top(Constraint::Length(3))))
+        .id();
+    set_focus(&mut app, Some(panel));
+    paste(&mut app, "cargo test");
     assert_eq!(typed(&app), "");
     // Given back the keys, the input takes it.
-    app.world_mut().resource_mut::<KeyFocus>().0 = None;
-    paste(&mut app);
+    set_focus(&mut app, None);
+    paste(&mut app, "cargo test");
     assert_eq!(typed(&app), "cargo test");
 }
 
 /// Keys a modal filter turned into actions, one at a time, as vim's
 /// normal mode would: `d` waits for its motion.
-fn normal_mode(mut events: ResMut<crate::PendingInput>, mut deleting: Local<bool>) {
-    use crate::{InputAction, KeyInput, KeyPress};
-    use crossterm::event::{Event, KeyCode};
+fn normal_mode(mut events: ResMut<PendingInput>, mut deleting: Local<bool>) {
+    use crate::KeyPress;
     let key = |item: &KeyInput| match item {
         KeyInput::Event(Event::Key(key)) => Some(KeyPress::of(key).code),
         _ => None,
@@ -427,9 +456,6 @@ fn normal_mode(mut events: ResMut<crate::PendingInput>, mut deleting: Local<bool
 
 #[test]
 fn a_filter_turns_the_frames_keys_into_actions_in_their_order() {
-    use crate::tests::{press, type_text, typed, view_app};
-    use crate::{InputSystems, TuiKeys};
-
     let (mut app, _) = view_app();
     type_text(&mut app, "hello world");
     app.add_systems(TuiKeys, normal_mode.in_set(InputSystems::Filter));
@@ -460,9 +486,6 @@ fn note_input(
 
 #[test]
 fn a_filter_sees_each_key_with_the_input_the_keys_before_it_left() {
-    use crate::tests::{press, view_app};
-    use crate::{InputSystems, TuiKeys};
-
     let (mut app, _) = view_app();
     app.init_resource::<Seen>()
         .add_systems(TuiKeys, note_input.in_set(InputSystems::Filter));
@@ -476,12 +499,10 @@ struct Searches(usize);
 
 /// `/` on an empty input opens a search instead of a slash command.
 fn slash_searches(
-    mut events: ResMut<crate::PendingInput>,
+    mut events: ResMut<PendingInput>,
     input: Single<&Editor, With<crate::MainEditor>>,
     mut searches: ResMut<Searches>,
 ) {
-    use crate::KeyInput;
-    use crossterm::event::{Event, KeyCode};
     let slash = |item: &KeyInput| matches!(item, KeyInput::Event(Event::Key(key)) if key.code == KeyCode::Char('/'));
     if input.is_empty() && events.0.first().is_some_and(slash) {
         events.0.remove(0);
@@ -491,9 +512,6 @@ fn slash_searches(
 
 #[test]
 fn a_plugin_takes_slash_on_an_empty_input_and_leaves_it_typed_elsewhere() {
-    use crate::tests::{press, typed, view_app};
-    use crate::{InputSystems, TuiKeys};
-
     let (mut app, _) = view_app();
     app.init_resource::<Searches>()
         .add_systems(TuiKeys, slash_searches.in_set(InputSystems::Filter));
@@ -518,11 +536,9 @@ struct Searched(usize);
 
 #[test]
 fn the_transcript_has_the_keys_while_an_item_is_selected_until_typing() {
-    use crate::tests::{press, typed, view_app};
     use crate::{
         AppKeyBindingsExt, CallItem, KeyBinding, KeyPress, KeyPressed, KeyScope, TranscriptItem,
     };
-    use crossterm::event::KeyCode;
 
     let (mut app, _) = view_app();
     let slash = KeyBinding::new(KeyPress::key(KeyCode::Char('/')), "Search the transcript");
@@ -555,19 +571,9 @@ fn the_transcript_has_the_keys_while_an_item_is_selected_until_typing() {
 
 #[test]
 fn keys_type_into_the_editor_of_the_panel_that_has_them() {
-    use ratatui::layout::Constraint;
-
-    use crate::tests::{press, type_text, typed, view_app};
-    use crate::{KeyFocus, Placement, TuiPanel};
-
     let (mut app, _) = view_app();
-    let placement = Placement::Over {
-        width: Constraint::Length(30),
-        height: Constraint::Length(3),
-    };
-    let search = (Editor::default(), TuiPanel::new(placement));
-    let search = app.world_mut().spawn(search).id();
-    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    let search = search_panel(&mut app);
+    set_focus(&mut app, Some(search));
     type_text(&mut app, "flaky");
     let text = |app: &App| {
         app.world()
@@ -591,7 +597,6 @@ struct Quits(usize);
 
 #[test]
 fn ctrl_d_on_an_empty_input_quits_and_on_a_draft_does_nothing() {
-    use crate::tests::{press, type_text, typed, view_app};
     use rig_harness::prelude::Exit;
 
     let (mut app, _) = view_app();
@@ -860,44 +865,29 @@ fn a_key_acts_on_the_list_for_what_the_keys_before_it_typed() {
 /// agent and leaves the question, here another agent's, open.
 #[test]
 fn enter_in_another_editor_does_not_answer_the_question_in_the_main_input() {
-    use ratatui::layout::Constraint;
-    use rig_ecs::stage::{ForAgent, Outcome};
-    use rig_harness::ask::Ask;
-    use rig_harness::rig_ecs::spawn::spawn_root;
-
-    use crate::{InputAction, KeyFocus, Placement, TuiPanel};
-
     let (mut app, _) = view_app();
-    let placement = Placement::Over {
-        width: Constraint::Length(30),
-        height: Constraint::Length(3),
-    };
-    let search = (Editor::default(), TuiPanel::new(placement));
-    let search = app.world_mut().spawn(search).id();
+    let search = search_panel(&mut app);
     let helper = spawn_root(app.world_mut(), Conversation::default()).id();
-    let title = Ask::new("PR title").initial("Fix the parser");
-    let ask = app.world_mut().spawn((title, ForAgent(helper))).id();
-    app.update();
+    let ask = spawn_ask(
+        &mut app,
+        helper,
+        Ask::new("PR title").initial("Fix the parser"),
+    );
     assert_eq!(typed(&app), "Fix the parser");
-    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    set_focus(&mut app, Some(search));
     type_text(&mut app, "flaky");
-    push(&mut app, KeyInput::Action(InputAction::Send));
-    app.update();
-    let answered = |app: &App| app.world().get::<Outcome>(ask).is_some();
-    assert!(!answered(&app));
+    send_action(&mut app, InputAction::Send);
+    assert!(!is_answered(&app, ask));
     assert_eq!(typed(&app), "Fix the parser");
-    assert_eq!(app.world().resource::<Accepted>().0, ["flaky"]);
+    assert_eq!(accepted(&app), ["flaky"]);
     // With the keys back, Enter answers it from the editor that holds it.
-    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    set_focus(&mut app, None);
     press(&mut app, "enter");
-    assert!(answered(&app));
+    assert!(is_answered(&app, ask));
 }
 
 /// A panel over the screen with an editor of its own.
 fn search_panel(app: &mut App) -> Entity {
-    use crate::{Placement, TuiPanel};
-    use ratatui::layout::Constraint;
-
     let placement = Placement::Over {
         width: Constraint::Length(30),
         height: Constraint::Length(3),
@@ -910,8 +900,6 @@ fn search_panel(app: &mut App) -> Entity {
 /// on the list for what those before it typed.
 #[test]
 fn the_keys_a_filter_makes_of_one_complete_what_they_typed() {
-    use crate::{InputSystems, PendingInput, TuiKeys};
-
     let (mut app, _) = view_app();
     let expand = |mut events: ResMut<PendingInput>| {
         let expands = |item: &KeyInput| matches!(item, KeyInput::Event(Event::Key(key)) if key.code == KeyCode::F(5));
@@ -933,8 +921,6 @@ fn the_keys_a_filter_makes_of_one_complete_what_they_typed() {
 /// and a filter sees no list.
 #[test]
 fn a_panels_editor_does_not_act_on_the_main_inputs_list() {
-    use crate::{InputAction, InputContext, KeyFocus};
-
     let (mut app, _) = view_app();
     app.add_command("help", "Shows help", |_: In<CommandArgs>| {});
     let search = search_panel(&mut app);
@@ -943,17 +929,16 @@ fn a_panels_editor_does_not_act_on_the_main_inputs_list() {
     if let Some(mut editor) = app.world_mut().get_mut::<Editor>(search) {
         editor.set("/he");
     }
-    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    set_focus(&mut app, Some(search));
     for action in [InputAction::Tab, InputAction::Stop] {
-        push(&mut app, KeyInput::Action(action));
-        app.update();
+        send_action(&mut app, action);
         let text = app.world().get::<Editor>(search).map(Editor::text);
         assert_eq!(text, Some("/he"), "{action:?}");
         assert!(completing(&app), "{action:?}");
         let state = app.world().resource::<InputContext>();
         assert!(state.completion().is_none(), "{action:?}");
     }
-    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    set_focus(&mut app, None);
     press(&mut app, "tab");
     assert_eq!(typed(&app), "/help ");
 }
@@ -962,12 +947,6 @@ fn a_panels_editor_does_not_act_on_the_main_inputs_list() {
 /// goes to the main input, where Enter answers it once the keys are back.
 #[test]
 fn a_question_after_a_picker_closed_from_a_panel_goes_to_the_main_input() {
-    use rig_ecs::stage::{ForAgent, Outcome};
-    use rig_harness::ask::Ask;
-    use rig_harness::rig_ecs::spawn::spawn_root;
-
-    use crate::KeyFocus;
-
     let (mut app, _) = view_app();
     let search = search_panel(&mut app);
     let helper = spawn_root(app.world_mut(), Conversation::default()).id();
@@ -975,7 +954,7 @@ fn a_question_after_a_picker_closed_from_a_panel_goes_to_the_main_input() {
     app.update();
     let title = Ask::new("PR title").initial("Fix the parser");
     let ask = app.world_mut().spawn((title, ForAgent(helper))).id();
-    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    set_focus(&mut app, Some(search));
     app.update();
     press(&mut app, "enter");
     let held = app.world().get::<Editor>(search);
@@ -984,7 +963,7 @@ fn a_question_after_a_picker_closed_from_a_panel_goes_to_the_main_input() {
     assert_eq!(typed(&app), "Fix the parser");
     press(&mut app, "esc");
     press(&mut app, "enter");
-    assert!(app.world().get::<Outcome>(ask).is_some());
+    assert!(is_answered(&app, ask));
 }
 
 /// What the view told the user.
@@ -1007,24 +986,19 @@ fn note_told(app: &mut App) {
 /// text as typed, the question `ask` stays open, nothing reaches the
 /// agent and the user is told where to answer.
 fn refused_from_the_panel(app: &mut App, search: Entity, ask: Entity, text: &str) {
-    use rig_ecs::stage::Outcome;
-
-    use crate::{InputAction, InputContext};
-
     type_text(app, text);
     assert_eq!(app.world().resource::<InputContext>().answering(), None);
     for (action, times) in [(InputAction::Send, 1), (InputAction::Tab, 2)] {
-        push(app, KeyInput::Action(action));
+        send_action(app, action);
         app.update();
-        app.update();
-        assert!(app.world().get::<Outcome>(ask).is_none(), "{action:?}");
+        assert!(!is_answered(app, ask), "{action:?}");
         let held = app.world().get::<Editor>(search).map(Editor::text);
         assert_eq!(held, Some(text), "{action:?}");
         let told = &app.world().resource::<Told>().0;
         let told_where = told.iter().filter(|told| told.contains("main input"));
         assert_eq!(told_where.count(), times, "{action:?}: {told:?}");
     }
-    assert!(app.world().resource::<Accepted>().0.is_empty());
+    assert!(accepted(app).is_empty());
 }
 
 /// The shown agent takes its next line as the answer to its question in
@@ -1033,25 +1007,24 @@ fn refused_from_the_panel(app: &mut App, search: Entity, ask: Entity, text: &str
 /// answer. The question is the keys' only while the main input has them.
 #[test]
 fn a_panels_send_waits_for_the_shown_agents_question_in_the_main_input() {
-    use rig_ecs::stage::{ForAgent, Outcome};
-    use rig_harness::ask::Ask;
-
-    use crate::{InputContext, KeyFocus};
-
     let (mut app, agent) = view_app();
     note_told(&mut app);
     app.world_mut().spawn(TurnOf(agent));
     let search = search_panel(&mut app);
-    let title = Ask::new("PR title").initial("Fix the parser");
-    let ask = app.world_mut().spawn((title, ForAgent(agent))).id();
-    app.update();
-    let answering = app.world().resource::<InputContext>().answering();
-    assert_eq!(answering, Some(ask));
-    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    let ask = spawn_ask(
+        &mut app,
+        agent,
+        Ask::new("PR title").initial("Fix the parser"),
+    );
+    assert_eq!(
+        app.world().resource::<InputContext>().answering(),
+        Some(ask)
+    );
+    set_focus(&mut app, Some(search));
     refused_from_the_panel(&mut app, search, ask, "flaky");
-    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    set_focus(&mut app, None);
     press(&mut app, "enter");
-    assert!(app.world().get::<Outcome>(ask).is_some());
+    assert!(is_answered(&app, ask));
 }
 
 /// A question shown beside the work that the user chose to answer in the
@@ -1059,26 +1032,23 @@ fn a_panels_send_waits_for_the_shown_agents_question_in_the_main_input() {
 /// refused as typed, not given a new line.
 #[test]
 fn a_panels_send_waits_for_a_question_beside_the_work_taken_to_the_main_input() {
-    use rig_ecs::stage::{ForAgent, Outcome};
-    use rig_harness::ask::Ask;
-
-    use crate::KeyFocus;
-
     let (mut app, agent) = view_app();
     note_told(&mut app);
     app.world_mut().spawn(TurnOf(agent));
     let search = search_panel(&mut app);
-    let offer = Ask::yes_no("Save the rule?").free_text().inline();
-    let ask = app.world_mut().spawn((offer, ForAgent(agent))).id();
-    app.update();
+    let ask = spawn_ask(
+        &mut app,
+        agent,
+        Ask::yes_no("Save the rule?").free_text().inline(),
+    );
     press(&mut app, "alt+3");
     assert_eq!(input(&app).answering(), Some(ask));
-    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    set_focus(&mut app, Some(search));
     refused_from_the_panel(&mut app, search, ask, "flaky\\");
-    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    set_focus(&mut app, None);
     type_text(&mut app, "only in Go");
     press(&mut app, "enter");
-    assert!(app.world().get::<Outcome>(ask).is_some());
+    assert!(is_answered(&app, ask));
 }
 
 fn screen_position(app: &App, text: &str) -> Option<ratatui::layout::Position> {
@@ -1101,11 +1071,8 @@ fn screen_position(app: &App, text: &str) -> Option<ratatui::layout::Position> {
 fn clicks_in_a_titled_scrolled_pane_use_logical_rows_but_not_the_badge_or_popup() {
     use crate::{MainPane, TranscriptPane};
     const URL: &str = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
-    let (mut app, agent) = view_app();
-    app.insert_resource(TuiTestScreen::new(32, 12));
-    advance_clock(&mut app);
+    let (mut app, agent) = screen_app(32, 12);
     app.add_command("model", "Choose model", |_: In<CommandArgs>| {});
-    app.update();
     let world = app.world_mut();
     let mut panes = world.query_filtered::<&mut TranscriptPane, With<MainPane>>();
     for mut pane in panes.iter_mut(world) {
@@ -1124,24 +1091,18 @@ fn clicks_in_a_titled_scrolled_pane_use_logical_rows_but_not_the_badge_or_popup(
     mouse(&mut app, MouseEventKind::ScrollUp, 0, 2);
     app.update();
     for cell in [0, 1] {
-        let wide = screen_position(&app, "界");
-        assert!(wide.is_some());
-        let wide = wide.unwrap_or_default();
+        let wide = need!(screen_position(&app, "界"));
         advance_clock(&mut app);
         let before = copy_count(&app);
-        click(&mut app, wide.x + cell, wide.y);
-        click(&mut app, wide.x + cell, wide.y);
+        double_click(&mut app, wide.x + cell, wide.y);
         assert_eq!(copy_count(&app), before + 1);
         assert_eq!(last_copied(&app).as_deref(), Some("界"));
     }
     for piece in ["https://", "Rust_("] {
-        let link = screen_position(&app, piece);
-        assert!(link.is_some());
-        let link = link.unwrap_or_default();
+        let link = need!(screen_position(&app, piece));
         advance_clock(&mut app);
         let before = copy_count(&app);
-        click(&mut app, link.x, link.y);
-        click(&mut app, link.x, link.y);
+        double_click(&mut app, link.x, link.y);
         assert_eq!(copy_count(&app), before + 1);
         assert_eq!(last_copied(&app).as_deref(), Some(URL));
         click(&mut app, link.x, link.y);
@@ -1150,8 +1111,7 @@ fn clicks_in_a_titled_scrolled_pane_use_logical_rows_but_not_the_badge_or_popup(
         if piece == "Rust_(" {
             let blank = copy_count(&app);
             advance_clock(&mut app);
-            click(&mut app, 0, link.y);
-            click(&mut app, 0, link.y);
+            double_click(&mut app, 0, link.y);
             assert_eq!(
                 copy_count(&app),
                 blank,
@@ -1160,37 +1120,19 @@ fn clicks_in_a_titled_scrolled_pane_use_logical_rows_but_not_the_badge_or_popup(
         }
     }
     for (shown, word) in [("Transcript", "Transcript"), ("more below", "more")] {
-        let at = screen_position(&app, shown);
-        assert!(at.is_some());
-        let at = at.unwrap_or_default();
-        click(&mut app, at.x, at.y);
-        click(&mut app, at.x, at.y);
+        let at = need!(screen_position(&app, shown));
+        double_click(&mut app, at.x, at.y);
         assert_eq!(last_copied(&app).as_deref(), Some(word));
     }
-    let under = screen_position(&app, "after 0");
+    let under = need!(screen_position(&app, "after 0"));
     type_text(&mut app, "/");
-    let model = screen_position(&app, "model");
-    assert!(under.is_some() && model.is_some());
-    assert_eq!(under.map(|at| at.y), model.map(|at| at.y));
-    let model = model.unwrap_or_default();
-    click(&mut app, model.x, model.y);
-    click(&mut app, model.x, model.y);
+    let model = need!(screen_position(&app, "model"));
+    assert_eq!(under.y, model.y);
+    double_click(&mut app, model.x, model.y);
     assert_eq!(last_copied(&app).as_deref(), Some("/model"));
-    let link = screen_position(&app, "https://").unwrap_or_default();
+    let link = need!(screen_position(&app, "https://"));
     advance_clock(&mut app);
-    mouse(
-        &mut app,
-        MouseEventKind::Down(MouseButton::Left),
-        link.x,
-        link.y,
-    );
-    mouse(
-        &mut app,
-        MouseEventKind::Up(MouseButton::Left),
-        model.x,
-        model.y,
-    );
-    app.update();
+    drag(&mut app, (link.x, link.y), (model.x, model.y));
     assert_eq!(last_copied(&app), Some(format!("{URL}).")));
 }
 
@@ -1202,19 +1144,17 @@ fn copy_count(app: &App) -> usize {
 
 #[test]
 fn a_backward_word_drag_keeps_the_whole_anchor_and_a_block_stops_at_blank_lines() {
-    let (mut app, agent) = view_app();
-    app.insert_resource(TuiTestScreen::new(48, 14));
+    let (mut app, agent) = screen_app(48, 14);
     advance_clock(&mut app);
-    if let Some(mut conv) = app.world_mut().get_mut::<Conversation>(agent) {
-        conv.push(Message::assistant(
+    push_messages(
+        &mut app,
+        agent,
+        [Message::assistant(
             "first paragraph\n\nalpha foo_bar omega  \nnext hard line\n\nlast paragraph",
-        ));
-    }
-    app.update();
-    let anchor = screen_position(&app, "omega");
-    let head = screen_position(&app, "alpha");
-    assert!(anchor.is_some() && head.is_some());
-    let (anchor, head) = (anchor.unwrap_or_default(), head.unwrap_or_default());
+        )],
+    );
+    let anchor = need!(screen_position(&app, "omega"));
+    let head = need!(screen_position(&app, "alpha"));
     click(&mut app, anchor.x + 1, anchor.y);
     mouse(
         &mut app,
@@ -1248,18 +1188,13 @@ fn a_backward_word_drag_keeps_the_whole_anchor_and_a_block_stops_at_blank_lines(
 fn released_highlight_does_not_move_when_streaming_scrolls_the_view() {
     use ratatui::style::Modifier;
     use rig_ecs::agent::{CallOf, Partial, TurnOf};
-    let (mut app, agent) = view_app();
-    app.insert_resource(TuiTestScreen::new(40, 10));
-    advance_clock(&mut app);
-    if let Some(mut conv) = app.world_mut().get_mut::<Conversation>(agent) {
-        for n in 0..10 {
-            conv.push(Message::user(format!("question {n}")));
-        }
-    }
-    app.update();
-    let at = screen_position(&app, "question 9");
-    assert!(at.is_some());
-    let at = at.unwrap_or_default();
+    let (mut app, agent) = screen_app(40, 10);
+    push_messages(
+        &mut app,
+        agent,
+        (0..10).map(|n| Message::user(format!("question {n}"))),
+    );
+    let at = need!(screen_position(&app, "question 9"));
     let reversed = |app: &App| {
         app.world()
             .resource::<TuiTestScreen>()
@@ -1267,8 +1202,7 @@ fn released_highlight_does_not_move_when_streaming_scrolls_the_view() {
             .cell(at)
             .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED))
     };
-    click(&mut app, at.x, at.y);
-    click(&mut app, at.x, at.y);
+    double_click(&mut app, at.x, at.y);
     assert!(reversed(&app));
     assert_eq!(last_copied(&app).as_deref(), Some("question"));
     let before = copy_count(&app);
@@ -1288,15 +1222,12 @@ fn released_highlight_does_not_move_when_streaming_scrolls_the_view() {
 #[test]
 fn the_pickers_list_and_its_transcript_preview_each_own_their_text() {
     use rig_harness::pick::PickPreview;
-    let (mut app, agent) = view_app();
-    app.insert_resource(TuiTestScreen::new(70, 16));
-    advance_clock(&mut app);
-    if let Some(mut conv) = app.world_mut().get_mut::<Conversation>(agent) {
-        for _ in 0..10 {
-            conv.push(Message::user("hidden transcript ".repeat(3)));
-        }
-    }
-    app.update();
+    let (mut app, agent) = screen_app(70, 16);
+    push_messages(
+        &mut app,
+        agent,
+        (0..10).map(|_| Message::user("hidden transcript ".repeat(3))),
+    );
     let picker = Picker::new("Select").item("choiceword", "");
     let conversation = rig_core::conversation::Conversation::from_messages([Message::assistant(
         "preview paragraph that wraps inside the picker column and stays one logical line",
@@ -1310,18 +1241,12 @@ fn the_pickers_list_and_its_transcript_preview_each_own_their_text() {
     ));
     app.update();
     app.update();
-    let choice = screen_position(&app, "choiceword");
-    assert!(choice.is_some());
-    let choice = choice.unwrap_or_default();
-    click(&mut app, choice.x, choice.y);
-    click(&mut app, choice.x, choice.y);
+    let choice = need!(screen_position(&app, "choiceword"));
+    double_click(&mut app, choice.x, choice.y);
     assert_eq!(last_copied(&app).as_deref(), Some("choiceword"));
 
-    let preview = screen_position(&app, "preview paragraph");
-    assert!(preview.is_some());
-    let preview = preview.unwrap_or_default();
-    click(&mut app, preview.x, preview.y);
-    click(&mut app, preview.x, preview.y);
+    let preview = need!(screen_position(&app, "preview paragraph"));
+    double_click(&mut app, preview.x, preview.y);
     assert_eq!(last_copied(&app).as_deref(), Some("preview"));
     click(&mut app, preview.x, preview.y);
     assert_eq!(
@@ -1333,32 +1258,23 @@ fn the_pickers_list_and_its_transcript_preview_each_own_their_text() {
 #[test]
 fn keys_wheel_resize_paste_and_other_buttons_break_a_click_streak() {
     let mut app = transcript_app(3);
-    let text = screen_position(&app, "question 1");
-    assert!(text.is_some());
-    let at = text.unwrap_or_default();
+    let at = need!(screen_position(&app, "question 1"));
     click(&mut app, at.x, at.y);
+    let mouse_ev = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: at.x,
+            row: at.y,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
     for event in [
         Event::Key(KeyCode::Left.into()),
-        Event::Mouse(MouseEvent {
-            kind: MouseEventKind::ScrollLeft,
-            column: at.x,
-            row: at.y,
-            modifiers: KeyModifiers::NONE,
-        }),
+        mouse_ev(MouseEventKind::ScrollLeft),
         Event::Resize(60, 20),
         Event::Paste("pasted".to_owned()),
-        Event::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Right),
-            column: at.x,
-            row: at.y,
-            modifiers: KeyModifiers::NONE,
-        }),
-        Event::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Middle),
-            column: at.x,
-            row: at.y,
-            modifiers: KeyModifiers::NONE,
-        }),
+        mouse_ev(MouseEventKind::Down(MouseButton::Right)),
+        mouse_ev(MouseEventKind::Down(MouseButton::Middle)),
     ] {
         push(&mut app, KeyInput::Event(event));
         app.update();
@@ -1387,7 +1303,6 @@ fn adjacent_click_jitter_cannot_walk_the_streak_anchor() {
 #[test]
 fn an_overlay_opening_under_the_mouse_breaks_a_click_streak() {
     use crate::selection::{SelectUnit, Selection};
-    use crate::{Placement, TuiPanel};
     use ratatui::layout::Constraint;
 
     let mut app = transcript_app(3);
