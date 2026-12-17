@@ -401,6 +401,7 @@ fn sync_editor(
 }
 
 fn draw(
+    voice: Option<Res<crate::voice::VoiceBridge>>,
     mut client: ResMut<NativeClient>,
     ui: Res<ClientUi>,
     mut areas: ResMut<PaneAreas>,
@@ -489,7 +490,22 @@ fn draw(
     if let Some(picker) = &ui.picker {
         draw_picker(picker, body, canvas.buffer_mut());
     }
-    Paragraph::new(rail_text(client, &ui)).render(rail, canvas.buffer_mut());
+    let text = rail_text(client, &ui);
+    let text = if let Some(voice) = voice.as_ref().filter(|v| v.is_active()) {
+        let status = voice.status();
+        let mic = if status.mic_stream_open {
+            "MIC OPEN"
+        } else {
+            "mic off"
+        };
+        let link = status
+            .active_provider
+            .map_or("offline", |kind| kind.as_str());
+        format!("{mic} · {link} │ {text}")
+    } else {
+        text
+    };
+    Paragraph::new(text).render(rail, canvas.buffer_mut());
 }
 
 fn draw_picker(picker: &super::picker::Picker, body: Rect, buf: &mut ratatui::buffer::Buffer) {

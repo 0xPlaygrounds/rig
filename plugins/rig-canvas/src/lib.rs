@@ -133,6 +133,10 @@ impl Plugin for CanvasPlugin {
         client::plugin::install(app);
         desktop::install(app);
         voice::install(app);
+        // Only the native front opts in, never the owner or a headless tool.
+        if std::env::var_os("RIG_VOICE_HANDS_FREE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            app.add_systems(Startup, voice::hands_free_start);
+        }
 
         app.add_systems(
             Startup,

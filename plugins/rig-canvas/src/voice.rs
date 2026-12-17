@@ -63,6 +63,29 @@ pub(crate) fn install(app: &mut App) {
         .add_systems(Update, drive_voice);
 }
 
+/// Start only the explicitly named provider; a missing key never opens the mic.
+pub(crate) fn hands_free_start(mut client: ResMut<NativeClient>, mut bridge: ResMut<VoiceBridge>) {
+    let Some(kind) = std::env::var("RIG_VOICE_PROVIDER")
+        .ok()
+        .and_then(|name| VoiceProviderKind::parse(&name))
+    else {
+        push_note(
+            &mut client,
+            "mic off: choose RIG_VOICE_PROVIDER explicitly".into(),
+        );
+        return;
+    };
+    if !rig_native_voice::ProviderCredentials::from_env().has_key(kind) {
+        push_note(
+            &mut client,
+            format!("mic off: missing credentials for {}", kind.as_str()),
+        );
+        return;
+    }
+    bridge.desired_provider = Some(kind);
+    client.voice.push(VoiceOp::Toggle);
+}
+
 #[derive(Clone, Debug)]
 struct OnsetSnapshot {
     id: u64,
