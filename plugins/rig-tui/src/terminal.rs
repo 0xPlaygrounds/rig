@@ -28,7 +28,7 @@ use crossterm::terminal::{
 use crossterm::{execute, queue};
 use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Rect, Size};
+use ratatui::layout::{Position, Rect, Size};
 use ratatui::{Frame, Terminal};
 
 use super::input::TerminalInput;
@@ -331,9 +331,56 @@ impl TuiTestScreen {
     }
 }
 
-/// Whether the view has a screen to draw to: the terminal, or a test's.
-pub(crate) fn has_screen(tui: Option<Res<Tui>>, test: Option<Res<TuiTestScreen>>) -> bool {
+/// An external screen that hosts the view without opening a TTY, such as a
+/// windowed Bevy renderer.
+pub trait ExternalScreen: Send + Sync + 'static {
+    /// The mutable Bevy resource that holds the screen.
+    type Res: Resource<Mutability = bevy_ecs::component::Mutable>;
+
+    /// The grid size now, or `None` while the host has not fitted one yet.
+    fn screen_size(screen: &Self::Res) -> Option<Size>;
+
+    /// Draws one frame onto the host's [`Frame`], positioning the cursor at
+    /// `cursor` when `Some`.
+    fn draw_screen(
+        screen: &mut Self::Res,
+        cursor: Option<Position>,
+        draw: impl FnOnce(&mut Frame),
+    ) -> io::Result<()>;
+}
+
+/// The grid size reported by an [`ExternalScreen`], updated each frame in
+/// [`TuiSystems::Prepare`](crate::TuiSystems::Prepare).
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExternalScreenSize(pub(crate) Option<Size>);
+
+/// Syncs an [`ExternalScreen`]'s current grid size into [`ExternalScreenSize`]
+/// and [`TerminalSize`], so layout and redraw follow external resizes.
+pub(crate) fn sync_external_size<S: ExternalScreen>(
+    screen: Option<Res<S::Res>>,
+    mut external: ResMut<ExternalScreenSize>,
+    mut terminal_size: ResMut<TerminalSize>,
+) {
+    let size = screen.as_deref().and_then(S::screen_size);
+    external.set_if_neq(ExternalScreenSize(size));
+    if let Some(size) = size {
+        terminal_size.set_if_neq(TerminalSize(Rect::new(0, 0, size.width, size.height)));
+    }
+}
+
+/// Whether the view has a built-in screen (the TTY or a test's).
+pub(crate) fn has_builtin_screen(tui: Option<Res<Tui>>, test: Option<Res<TuiTestScreen>>) -> bool {
     tui.is_some() || test.is_some()
+}
+
+/// Whether the view has any screen to lay out and draw to: the terminal, a
+/// test's, or a fitted [`ExternalScreen`].
+pub(crate) fn has_screen(
+    tui: Option<Res<Tui>>,
+    test: Option<Res<TuiTestScreen>>,
+    external: Option<Res<ExternalScreenSize>>,
+) -> bool {
+    tui.is_some() || test.is_some() || external.is_some_and(|size| size.0.is_some())
 }
 
 impl Drop for Tui {
@@ -438,18 +485,27 @@ pub(crate) fn run_in_terminal(world: &mut World) {
     }
     #[cfg(unix)]
     let mode = screen.as_ref().and_then(|_| TerminalMode::now());
+    let external = screen.is_none() && world.contains_resource::<ExternalScreenSize>();
     for entity in runs {
-        let Some(mut run) = world.get_mut::<RunInTerminal>(entity) else {
-            continue;
+        let exit = if external {
+            Err(
+                "running interactive terminal programs is not supported in this windowed front"
+                    .to_owned(),
+            )
+        } else {
+            let Some(mut run) = world.get_mut::<RunInTerminal>(entity) else {
+                continue;
+            };
+            let exit = run_with(&mut run.0, screen.as_ref());
+            #[cfg(unix)]
+            if let Some(mode) = &mode {
+                mode.restore();
+            }
+            if let Some(screen) = &screen {
+                hold_on_terminal(&exit, screen);
+            }
+            exit
         };
-        let exit = run_with(&mut run.0, screen.as_ref());
-        #[cfg(unix)]
-        if let Some(mode) = &mode {
-            mode.restore();
-        }
-        if let Some(screen) = &screen {
-            hold_on_terminal(&exit, screen);
-        }
         world.entity_mut(entity).insert(TerminalExit(exit));
     }
     let size = world.get_resource_mut::<Tui>().and_then(|mut tui| {

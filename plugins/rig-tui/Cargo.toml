@@ -25,7 +25,9 @@ crossterm = { workspace = true }
 unicode-width = { workspace = true }
 # Graphemes, which the cursor moves over and text is cut at.
 unicode-segmentation = { workspace = true }
-ratatui = { workspace = true }
+# Enabled here too so a build with the windowed front (which enables it)
+# and one without compile the same `Backend` trait.
+ratatui = { workspace = true, features = ["scrolling-regions"] }
 rig-core = { workspace = true }
 rig-ecs = { path = "../../crates/rig-ecs", version = "0.48.0-rc.2" }
 # Markdown in replies, and wrapped text.

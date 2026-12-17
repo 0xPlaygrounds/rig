@@ -17,7 +17,7 @@ use crossterm::cursor::MoveTo;
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::backend::Backend;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListState, Padding, Paragraph};
@@ -40,7 +40,7 @@ use super::renderers::{
 };
 use super::selection::{Selection, SurfaceId, Surfaces};
 use super::status::{AppStatus, StatusItems, StatusLine};
-use super::terminal::{CopyToClipboard, Tui, TuiTestScreen};
+use super::terminal::{CopyToClipboard, ExternalScreen, ExternalScreenSize, Tui, TuiTestScreen};
 use super::theme::Theme;
 use super::transcript::{
     Annotation, CallFacts, CallTree, Look, Part, Replaced, ShownEntries, Stops, Transcript,
@@ -127,10 +127,11 @@ pub(crate) fn needs_redraw(
             )>,
         ),
     >,
-    (app_status, hidden, test): (
+    (app_status, hidden, test, external): (
         Option<Res<AppStatus>>,
         Option<Res<crate::status::StatusSettings>>,
         Option<Res<TuiTestScreen>>,
+        Option<Res<ExternalScreenSize>>,
     ),
     (mut requests, mut repaints): (MessageReader<RequestRedraw>, MessageReader<RedrawArea>),
     revision: Res<crate::RenderRevision>,
@@ -150,6 +151,7 @@ pub(crate) fn needs_redraw(
         || app_status.is_some_and(|status| status.is_changed())
         || hidden.is_some_and(|hidden| hidden.is_changed())
         || test.is_some_and(|test| test.is_changed())
+        || external.is_some_and(|external| external.is_changed())
         || !changed.is_empty()
         || !messages.is_empty()
         || !calls.is_empty();
@@ -264,7 +266,11 @@ pub(crate) fn lay_out_fitted(world: &mut World, panels: &mut QueryState<Ref<TuiP
 /// (the default screen's first), an editor as tall as its text and a strip
 /// as tall as what it shows.
 pub(crate) fn layout(
-    screens: (Option<Res<Tui>>, Option<Res<TuiTestScreen>>),
+    screens: (
+        Option<Res<Tui>>,
+        Option<Res<TuiTestScreen>>,
+        Option<Res<ExternalScreenSize>>,
+    ),
     (view, previewed): (
         Res<TuiView>,
         Query<(Entity, &PickerInput), With<PickPreview>>,
@@ -280,9 +286,10 @@ pub(crate) fn layout(
     (spawns, ticks): (Query<SpawnDetails, With<TuiPanel>>, SystemChangeTick),
 ) {
     let size = match screens {
-        (Some(tui), _) => tui.terminal.size().ok(),
-        (None, Some(test)) => Some(test.size()),
-        (None, None) => None,
+        (Some(tui), ..) => tui.terminal.size().ok(),
+        (None, Some(test), _) => Some(test.size()),
+        (None, None, Some(external)) => external.0,
+        (None, None, None) => None,
     };
     let Some(size) = size else {
         return;
@@ -885,182 +892,255 @@ pub(crate) fn light(
 /// text of a question answered in the input above the editor with the
 /// keys, the picker or question shown, the completion list, and the caret
 /// of the editor with the keys.
-pub(crate) fn render(
-    (mut tui, mut test): (Option<ResMut<Tui>>, Option<ResMut<TuiTestScreen>>),
-    mut drew: ResMut<TuiFrame>,
-    mut view: ResMut<TuiView>,
-    (state, focus, choices): (Res<InputContext>, Res<KeyFocus>, Choices),
-    mut frame_layout: ResMut<FrameLayout>,
-    (panels, carets, panes): (
-        Query<(Entity, &TuiPanel, &PanelCanvas)>,
-        Query<&Caret>,
-        Query<&PaneState, With<TranscriptPane>>,
-    ),
-    (spawns, ticks): (Query<SpawnDetails, With<TuiPanel>>, SystemChangeTick),
-    mut showing: Query<(Entity, &mut PickerInput, Option<&PickPreview>)>,
-    (mut repaints, mut copies): (MessageReader<RedrawArea>, MessageWriter<CopyToClipboard>),
-    (theme, wake): (Res<Theme>, Option<Res<Wake>>),
-) -> Result {
-    if !std::mem::take(&mut frame_layout.due) {
-        return Ok(());
-    }
-    let repaint: Vec<Rect> = repaints.read().map(|repaint| repaint.0).collect();
-    let picker = showing
-        .iter()
-        .find(|(_, c, _)| !c.in_input())
-        .map(|(e, ..)| e);
-    // The panels at the sides, then the boxes over the screen, then those
-    // within another, those within the picker over it.
-    let layer = |panel: &TuiPanel| match panel.placement {
-        Placement::Over { .. } => 1,
-        Placement::Within { panel, .. } if Some(panel) == picker => 3,
-        Placement::Within { .. } => 2,
-        _ => 0,
-    };
-    let keyed = state
-        .editor()
-        .and_then(|e| panels.get(e).ok())
-        .map(|(.., c)| c.area());
-    let mut panels: Vec<_> = panels.iter().collect();
-    let order = |entity| panel::spawn_order(ticks.this_run(), &spawns, entity);
-    panels.sort_by_key(|(entity, panel, _)| (layer(panel), order(*entity)));
-    let split = panels.partition_point(|(_, panel, _)| layer(panel) < 3);
-    let (under, over_picker) = panels.split_at(split);
-    // The question the editor with the keys holds the answer to.
-    let edit = state.answering().and_then(|ask| choices.shown(ask));
-    let cursor = carets
-        .iter()
-        .find_map(|caret| caret.0)
-        .map(|at| MoveTo(at.x, at.y));
-    let pending = matches!(view.selection, Some(Selection::CopyPending(_)));
-    let mut released = None;
-    let mut areas = TuiFrame::default();
-    let mut surfaces = Surfaces::default();
-    let draw_frame = |frame: &mut Frame| {
-        let screen = frame.area();
-        let mut overlays = Vec::new();
-        let mut drawn = Vec::new();
-        surfaces.0.push((SurfaceId::Screen, screen));
-        let mut copy = |frame: &mut Frame,
-                        (entity, panel, canvas): &(Entity, &TuiPanel, &PanelCanvas),
-                        surfaces: &mut Surfaces| {
-            canvas.copy_to(frame.buffer_mut());
-            drawn.push((*entity, canvas.area()));
-            surfaces.0.push((
-                SurfaceId::Panel(*entity),
-                canvas.area().intersection(screen),
-            ));
-            if layer(panel) > 0 {
-                overlays.push(canvas.area());
-            }
-        };
-        for panel in under {
-            copy(frame, panel, &mut surfaces);
+/// Shared compositor inputs used by both built-in screens and
+/// [`ExternalScreen`] backends.
+#[derive(SystemParam)]
+pub(crate) struct RenderState<'w, 's> {
+    drew: ResMut<'w, TuiFrame>,
+    draw_state: ResMut<'w, TuiDrawState>,
+    view: ResMut<'w, TuiView>,
+    state: Res<'w, InputContext>,
+    focus: Res<'w, KeyFocus>,
+    choices: Choices<'w, 's>,
+    frame_layout: ResMut<'w, FrameLayout>,
+    panels: Query<'w, 's, (Entity, &'static TuiPanel, &'static PanelCanvas)>,
+    carets: Query<'w, 's, &'static Caret>,
+    panes: Query<'w, 's, &'static PaneState, With<TranscriptPane>>,
+    spawns: PanelSpawns<'w, 's>,
+    ticks: SystemChangeTick,
+    showing: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static mut PickerInput,
+            Option<&'static PickPreview>,
+        ),
+    >,
+    copies: MessageWriter<'w, CopyToClipboard>,
+    theme: Res<'w, Theme>,
+    wake: Option<Res<'w, Wake>>,
+}
+
+impl RenderState<'_, '_> {
+    /// Composes the due frame and passes its draw closure and caret to `submit`.
+    fn render_with(
+        self,
+        submit: impl FnOnce(Option<Position>, &mut dyn FnMut(&mut Frame)) -> std::io::Result<()>,
+    ) -> Result {
+        let RenderState {
+            mut drew,
+            mut draw_state,
+            mut view,
+            state,
+            focus,
+            choices,
+            mut frame_layout,
+            panels,
+            carets,
+            panes,
+            spawns,
+            ticks,
+            mut showing,
+            mut copies,
+            theme,
+            wake,
+        } = self;
+        if !std::mem::take(&mut frame_layout.due) {
+            return Ok(());
         }
-        let body = edit.as_ref().zip(keyed);
-        let body = body.and_then(|(edit, at)| draw_body(frame, &theme, edit.body, at));
-        // Drawing the picker keeps its scroll within its body: drawing's
-        // own bookkeeping, not a change to redraw for.
-        let shown = picker.and_then(|picker| {
-            let (_, choosing, preview) = showing.get_mut(picker).ok()?;
-            Some((choices.shown(picker)?, choosing, preview))
-        });
-        let mut over = body.into_iter().collect::<Vec<_>>();
-        surfaces
-            .0
-            .extend(body.map(|area| (SurfaceId::Overlay(0), area)));
-        match (shown, view.completion.open(), keyed) {
-            (Some((shown, mut choosing, preview)), ..) => {
-                let preview = preview.zip(frame_layout.picker);
-                let choosing = choosing.bypass_change_detection();
-                let area = draw_choice(frame, &theme, choosing, &shown, preview);
-                over.push(area);
-                surfaces.0.push((SurfaceId::Overlay(1), area));
-                if side_by_side(&shown, preview) {
-                    for panel in over_picker {
-                        copy(frame, panel, &mut surfaces);
+        let picker = showing
+            .iter()
+            .find(|(_, c, _)| !c.in_input())
+            .map(|(e, ..)| e);
+        // The panels at the sides, then the boxes over the screen, then those
+        // within another, those within the picker over it.
+        let layer = |panel: &TuiPanel| match panel.placement {
+            Placement::Over { .. } => 1,
+            Placement::Within { panel, .. } if Some(panel) == picker => 3,
+            Placement::Within { .. } => 2,
+            _ => 0,
+        };
+        let keyed = state
+            .editor()
+            .and_then(|e| panels.get(e).ok())
+            .map(|(.., c)| c.area());
+        let mut panels: Vec<_> = panels.iter().collect();
+        let order = |entity| panel::spawn_order(ticks.this_run(), &spawns, entity);
+        panels.sort_by_key(|(entity, panel, _)| (layer(panel), order(*entity)));
+        let (under, over_picker): (Vec<_>, Vec<_>) = panels
+            .into_iter()
+            .partition(|(_, panel, _)| layer(panel) < 3);
+        // The question the editor with the keys holds the answer to.
+        let edit = state.answering().and_then(|ask| choices.shown(ask));
+        let cursor = carets.iter().find_map(|caret| caret.0);
+        let pending = matches!(view.selection, Some(Selection::CopyPending(_)));
+        let mut released = None;
+        let mut areas = TuiFrame::default();
+        let mut surfaces = Surfaces::default();
+        let mut draw_frame = |frame: &mut Frame| {
+            let screen = frame.area();
+            let mut overlays = Vec::new();
+            let mut drawn = Vec::new();
+            surfaces.0.push((SurfaceId::Screen, screen));
+            let mut copy = |frame: &mut Frame,
+                            (entity, panel, canvas): &(Entity, &TuiPanel, &PanelCanvas),
+                            surfaces: &mut Surfaces| {
+                canvas.copy_to(frame.buffer_mut());
+                drawn.push((*entity, canvas.area()));
+                surfaces.0.push((
+                    SurfaceId::Panel(*entity),
+                    canvas.area().intersection(screen),
+                ));
+                if layer(panel) > 0 {
+                    overlays.push(canvas.area());
+                }
+            };
+            for panel in &under {
+                copy(frame, panel, &mut surfaces);
+            }
+            let body = edit.as_ref().zip(keyed);
+            let body = body.and_then(|(edit, at)| draw_body(frame, &theme, edit.body, at));
+            // Drawing the picker keeps its scroll within its body: drawing's
+            // own bookkeeping, not a change to redraw for.
+            let shown = picker.and_then(|picker| {
+                let (_, choosing, preview) = showing.get_mut(picker).ok()?;
+                Some((choices.shown(picker)?, choosing, preview))
+            });
+            let mut over = body.into_iter().collect::<Vec<_>>();
+            surfaces
+                .0
+                .extend(body.map(|area| (SurfaceId::Overlay(0), area)));
+            match (shown, view.completion.open(), keyed) {
+                (Some((shown, mut choosing, preview)), ..) => {
+                    let preview = preview.zip(frame_layout.picker);
+                    let choosing = choosing.bypass_change_detection();
+                    let area = draw_choice(frame, &theme, choosing, &shown, preview);
+                    over.push(area);
+                    surfaces.0.push((SurfaceId::Overlay(1), area));
+                    if side_by_side(&shown, preview) {
+                        for panel in &over_picker {
+                            copy(frame, panel, &mut surfaces);
+                        }
                     }
                 }
+                (None, Some(completion), Some(at)) if focus.0.is_none() => {
+                    if let Some(area) = draw_completion(frame, &theme, completion, at) {
+                        surfaces.0.push((SurfaceId::Overlay(2), area));
+                        over.push(area);
+                    }
+                }
+                _ => {}
             }
-            (None, Some(completion), Some(at)) if focus.0.is_none() => {
-                if let Some(area) = draw_completion(frame, &theme, completion, at) {
-                    surfaces.0.push((SurfaceId::Overlay(2), area));
-                    over.push(area);
+            overlays.extend(over);
+            if theme.plain {
+                for cell in &mut frame.buffer_mut().content {
+                    (cell.fg, cell.bg, cell.underline_color) =
+                        (Color::Reset, Color::Reset, Color::Reset);
                 }
             }
-            _ => {}
-        }
-        overlays.extend(over);
-        if theme.plain {
-            for cell in &mut frame.buffer_mut().content {
-                (cell.fg, cell.bg, cell.underline_color) =
-                    (Color::Reset, Color::Reset, Color::Reset);
-            }
-        }
-        let pane = |entity: Option<Entity>| panes.get(entity?).ok();
-        let buffer = frame.buffer_mut();
-        match &view.selection {
-            Some(Selection::Dragging(drag)) | Some(Selection::CopyPending(drag)) => {
-                let hit = pane(surfaces.panel_at(drag.from));
-                let resolved = drag.resolve(buffer, &surfaces, hit);
-                if let Some(resolved) = &resolved {
-                    resolved.mark(buffer, &surfaces, hit);
+            let pane = |entity: Option<Entity>| panes.get(entity?).ok();
+            let buffer = frame.buffer_mut();
+            match &view.selection {
+                Some(Selection::Dragging(drag)) | Some(Selection::CopyPending(drag)) => {
+                    let hit = pane(surfaces.panel_at(drag.from));
+                    let resolved = drag.resolve(buffer, &surfaces, hit);
+                    if let Some(resolved) = &resolved {
+                        resolved.mark(buffer, &surfaces, hit);
+                    }
+                    if pending {
+                        released = resolved;
+                    }
                 }
-                if pending {
-                    released = resolved;
-                }
+                Some(Selection::Done(done)) => done.mark(buffer, &surfaces, pane(done.panel())),
+                None => {}
             }
-            Some(Selection::Done(done)) => done.mark(buffer, &surfaces, pane(done.panel())),
-            None => {}
-        }
-        areas = TuiFrame {
-            screen,
-            areas: drawn,
-            overlays,
+            areas = TuiFrame {
+                screen,
+                areas: drawn,
+                overlays,
+            };
         };
-    };
-    let drawn = match (tui.as_deref_mut(), test.as_mut()) {
-        (Some(tui), _) => {
-            tui.begin_frame()?;
-            let cells = tui.terminal.draw(draw_frame).map(|completed| {
-                let buf = completed.buffer;
-                repaint
-                    .iter()
-                    .flat_map(|area| area.intersection(buf.area).positions())
-                    .filter_map(|at| Some((at.x, at.y, buf.cell(at)?.clone())))
-                    .collect::<Vec<_>>()
-            });
-            let drawn = cells.and_then(|cells| {
-                tui.terminal
-                    .backend_mut()
-                    .draw(cells.iter().map(|(x, y, cell)| (*x, *y, cell)))
-            });
-            tui.end_frame(cursor.filter(|_| drawn.is_ok()))?;
-            drawn
-        }
-        (None, Some(test)) => {
-            // Drawing is not a change to redraw for; a resize is.
-            test.bypass_change_detection().draw(draw_frame, &repaint);
-            Ok(())
-        }
-        (None, None) => Ok(()),
-    };
-    drew.set_if_neq(areas);
-    drawn?;
-    view.bypass_change_detection().surfaces = surfaces;
-    if pending {
-        if let Some(resolved) = released {
-            copies.write(CopyToClipboard(resolved.text.clone()));
-            // The status line has already drawn. Ask for the frame that shows the count.
-            view.selection = Some(Selection::Done(resolved));
-            if let Some(wake) = wake.as_deref() {
-                wake.wake();
+        let drawn = submit(cursor, &mut draw_frame);
+        drew.set_if_neq(areas);
+        drawn?;
+        draw_state.generation = draw_state.generation.wrapping_add(1);
+        draw_state.cursor = cursor;
+        view.bypass_change_detection().surfaces = surfaces;
+        if pending {
+            if let Some(resolved) = released {
+                copies.write(CopyToClipboard(resolved.text.clone()));
+                // The status line has already drawn. Ask for the frame that shows the count.
+                view.selection = Some(Selection::Done(resolved));
+                if let Some(wake) = wake.as_deref() {
+                    wake.wake();
+                }
+            } else {
+                view.bypass_change_detection().selection = None;
             }
-        } else {
-            view.bypass_change_detection().selection = None;
         }
+        Ok(())
     }
-    Ok(())
+}
+
+/// Draws the frame [`layout`] laid out: a compositor. It copies every
+/// panel's canvas in z-order (the sides and the rest, then the boxes over
+/// the screen), then draws the view's own overlays over everything: the
+/// text of a question answered in the input above the editor with the
+/// keys, the picker or question shown, the completion list, and the caret
+/// of the editor with the keys.
+pub(crate) fn render(
+    (mut tui, mut test): (Option<ResMut<Tui>>, Option<ResMut<TuiTestScreen>>),
+    mut repaints: MessageReader<RedrawArea>,
+    state: RenderState,
+) -> Result {
+    let repaint: Vec<Rect> = repaints.read().map(|repaint| repaint.0).collect();
+    state.render_with(
+        |cursor, draw_frame| match (tui.as_deref_mut(), test.as_mut()) {
+            (Some(tui), _) => {
+                tui.begin_frame()?;
+                let cells = tui
+                    .terminal
+                    .draw(|frame| draw_frame(frame))
+                    .map(|completed| {
+                        let buf = completed.buffer;
+                        repaint
+                            .iter()
+                            .flat_map(|area| area.intersection(buf.area).positions())
+                            .filter_map(|at| Some((at.x, at.y, buf.cell(at)?.clone())))
+                            .collect::<Vec<_>>()
+                    });
+                let drawn = cells.and_then(|cells| {
+                    tui.terminal
+                        .backend_mut()
+                        .draw(cells.iter().map(|(x, y, cell)| (*x, *y, cell)))
+                });
+                let cursor = cursor.map(|at| MoveTo(at.x, at.y));
+                tui.end_frame(cursor.filter(|_| drawn.is_ok()))?;
+                drawn
+            }
+            (None, Some(test)) => {
+                // Drawing is not a change to redraw for; a resize is.
+                test.bypass_change_detection()
+                    .draw(|frame| draw_frame(frame), &repaint);
+                Ok(())
+            }
+            (None, None) => Ok(()),
+        },
+    )
+}
+
+/// Draws the due frame to an [`ExternalScreen`] backend.
+pub(crate) fn render_external<S: ExternalScreen>(
+    mut screen: ResMut<S::Res>,
+    mut repaints: MessageReader<RedrawArea>,
+    state: RenderState,
+) -> Result {
+    // Drain repaint requests so they do not re-trigger built-in redraw checks.
+    let _ = repaints.read().count();
+    state.render_with(|cursor, draw_frame| {
+        S::draw_screen(&mut screen, cursor, |frame| draw_frame(frame))
+    })
 }
 
 /// Whether a selection moves through `item`: all but a decoration's rows,
@@ -1079,6 +1159,19 @@ pub(crate) fn selectable(item: &TranscriptItem) -> bool {
 /// All empty in a run without the terminal.
 ///
 /// [`TerminalWrite`]: crate::TerminalWrite
+/// Generation and cursor position of the most recently drawn TUI frame.
+///
+/// Unlike [`TuiFrame`], which only marks change when panel geometry changes,
+/// `generation` increments on every actual draw so external hosts can observe
+/// fresh pixels separately from layout changes.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TuiDrawState {
+    /// Monotonic counter incremented each time a frame is drawn.
+    pub generation: u64,
+    /// Caret cell placed by the focused editor during the last drawn frame.
+    pub cursor: Option<Position>,
+}
+
 #[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
 pub struct TuiFrame {
     /// The whole screen.

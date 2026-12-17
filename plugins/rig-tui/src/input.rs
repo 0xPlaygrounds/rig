@@ -112,6 +112,17 @@ pub enum KeyInput {
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TuiKeys;
 
+/// Where the terminal view runs [`PendingInput`] in `PreUpdate`.
+///
+/// External fronts that translate window input into [`PendingInput`] order
+/// their translator `.before(TuiPreUpdateSystems::RunKeys)` so input is
+/// dispatched on the same frame.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TuiPreUpdateSystems {
+    /// Drains [`PendingInput`] through [`TuiKeys`].
+    RunKeys,
+}
+
 /// Where the terminal view handles each item of the [`PendingInput`],
 /// in [`TuiKeys`], in this order.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
